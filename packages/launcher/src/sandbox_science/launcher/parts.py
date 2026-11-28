@@ -14,11 +14,11 @@ settings hold the digests of the two clients' tokens:
 
 The run service and the workspace share the control store and need no token between
 them; the browser logs in to the workspace with the address the workspace makes at
-each start. With ``[mcp_direct]`` the workspace asks the control service to check a
-server's availability with a token of its own, ``workspace-control``, whose digest the
-control service holds (orchestrator.py), through the connector of the project its MCP
-services view shows: the first connector project, until it shows each project's (lane C6
-of docs/specs/connector-sandboxes.md).
+each start. With ``[mcp_direct]`` the workspace's MCP services view shows the first
+connector project's services, with no availability check and no connector's canary, until
+it shows each project's own (lane C6 of docs/specs/connector-sandboxes.md); the control
+service holds the digest of a token of the workspace's own, ``workspace-control``, for its
+check routes (orchestrator.py).
 """
 
 from __future__ import annotations
@@ -405,12 +405,8 @@ def workspace_argv(config: LauncherConfig, layout: Layout) -> list[str]:
         services = ["--mcp-project", shown]
         for server in config.connector_servers(shown):
             services += ["--mcp-service", f"{server}={direct.about.get(server, '')}"]
-        # The user's "Check availability": a listing by the project's connector, asked of
-        # the control service with the workspace's own token.
-        services += [
-            "--mcp-check", f"http://{config.orchestrator.control_listen}",
-            "--mcp-check-token-file", str(layout.token(CHECK_CALLER)),
-        ]  # fmt: skip
+        # No "Check availability", and no connector project's canary, until the workspace
+        # shows each project's own services (docs/specs/connector-sandboxes.md, lane C6).
     named = workspace.preview_name
     viewer = [] if named is None else ["--preview-name", named]
     return [

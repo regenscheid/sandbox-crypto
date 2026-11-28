@@ -73,7 +73,6 @@ class AvailabilityClient:
         interval: float = CHECK_INTERVAL,
         clock: Callable[[], float] = time.monotonic,
         ca_file: Path | None = None,
-        project: str | None = None,
     ) -> None:
         parts = urlsplit(url)
         if parts.scheme not in ("http", "https") or not parts.hostname:
@@ -88,9 +87,6 @@ class AvailabilityClient:
             raise ValueError("a CA file is for a control service reached over https")
         self._tls = client_tls(ca_file) if ca_file is not None else None
         self.url, self._token = url.rstrip("/"), token
-        self.project = project
-        """The project whose connector lists, which control's check names on connector
-        sandboxes (docs/specs/connector-sandboxes.md, CS-20)."""
         self.checks: dict[str, AvailabilityCheck] = {}
         self.lock = asyncio.Lock()
         self._interval, self._clock = interval, clock
@@ -119,8 +115,7 @@ class AvailabilityClient:
                 ) as http,
                 http.post(
                     self.url + "/mcp-check",
-                    json={"server": server}
-                    | ({} if self.project is None else {"project": self.project}),
+                    json={"server": server},
                     headers={"Authorization": "Bearer " + self._token},
                     allow_redirects=False,
                 ) as response,

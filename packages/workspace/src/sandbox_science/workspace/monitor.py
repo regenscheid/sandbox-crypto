@@ -159,7 +159,8 @@ def _records(
     context.projects.get(project)
     config = request.app.get(CONFIGURATION, Configuration())
     names = [item.name for item in config.services] if config.project == project else []
-    latest = CanaryStore.of(context.documents).latest(names) if names else {}
+    # The direct path's canaries alone, until the view of each project's own (lane C6).
+    latest = CanaryStore.of(context.documents).latest_of(None, names) if names else {}
     canaries = [CanaryRow(server=name, canary=canary_view(latest.get(name))) for name in names]
     return (
         _spend(RunState(context.projects), project, since),

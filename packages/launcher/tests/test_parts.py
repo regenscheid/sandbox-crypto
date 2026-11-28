@@ -469,9 +469,11 @@ def test_a_private_write_is_synced_before_its_rename_and_its_directory_after(
 def test_the_workspace_gets_the_direct_paths_services_and_its_check(
     make_config: Any, commands: Path, tmp_path: Path
 ) -> None:
-    """With [mcp_direct] (D98), the workspace shows the configured servers and asks the
-    control service, with a token of its own, for the user's availability check; no MCP
-    proxy part is needed, made or started (it retired on 2026-10-26)."""
+    """With [mcp_direct] (D98), the workspace shows the first connector project's servers,
+    with no availability check until it shows each project's own (lane C6 of
+    docs/specs/connector-sandboxes.md), and the control service holds the digest of a token
+    of the workspace's own for its check routes; no MCP proxy part is needed, made or
+    started (it retired on 2026-10-26)."""
 
     from .test_direct_mcp import direct_files
 
@@ -492,8 +494,6 @@ def test_the_workspace_gets_the_direct_paths_services_and_its_check(
     assert workspace[workspace.index("--mcp-project") :] == [
         "--mcp-project", "crypto",
         "--mcp-service", "crypto-research-mcp=the portal",
-        "--mcp-check", "http://127.0.0.1:8202",
-        "--mcp-check-token-file", str(layout.token("workspace-control")),
     ]  # fmt: skip
     assert "IACR ePrint papers" not in workspace  # behind-service purpose is not top-level
     assert not {"--mcp-proxy", "--mcp-token-file"} & set(parts.harness_argv(config, layout))

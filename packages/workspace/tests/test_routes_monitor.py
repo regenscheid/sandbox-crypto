@@ -119,6 +119,8 @@ def seed(state_dir: Path) -> None:
     canaries = CanaryStore(store.control)
     canaries.record(CanaryResult("papers", now, "listed", 12, "d" * 64, 340, None))
     canaries.record(CanaryResult("other", now, "listed", 1, "e" * 64, 5, None))
+    # A connector project's canary is not shown until lane C6 (connector-sandboxes.md).
+    canaries.record(CanaryResult("papers", now, "timeout", None, None, 9, "timeout", "p1"))
     store.close()
 
 
@@ -157,6 +159,9 @@ async def test_the_monitor_combines_the_workers_figures_spend_and_canaries(
         ("papers", True),
         ("web", False),
     ]
+    (papers, _) = found.canaries
+    assert papers.canary is not None
+    assert papers.canary.status == "listed"  # the direct path's, not the connector's
     week = ProjectMonitor.model_validate(
         await (await client.get("/api/v0/projects/p1/monitor?window=7d")).json()
     )

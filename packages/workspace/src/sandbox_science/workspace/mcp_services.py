@@ -25,7 +25,10 @@ does not offer a service turned off, and a running run's calls to it are refused
 
 Each service also shows its latest scheduled canary (``canary``), read from the control
 store, where the launcher's canary runner records one bounded listing per server every
-interval (docs/MCP-CONNECTORS.md, "Canaries"); reading it calls nothing.
+interval (docs/MCP-CONNECTORS.md, "Canaries"); reading it calls nothing. Only the direct
+path's canaries are shown: a connector project's, which name their project, wait for the
+view of each project's own services (docs/specs/connector-sandboxes.md, lane C6), as does
+the check, which the launcher configures only on the direct path.
 
 A project the launcher's connectors are not bound to lists no service, and ``elsewhere``
 says that they serve another project, without naming it.
@@ -253,7 +256,9 @@ def _inventory(
     configured = config.services if config.project == project else ()
     names = {item.name for item in configured}
     observations, inspected, skipped = _observations(store, project, names) if names else ({}, 0, 0)
-    canaries = canary_store.latest(names) if names else {}
+    # The direct path's canaries alone: a connector project's (C4) wait for the view of
+    # each project's own services (docs/specs/connector-sandboxes.md, lane C6).
+    canaries = canary_store.latest_of(None, names) if names else {}
     return McpInventory(
         project_id=project,
         policy_revision=record.policy,

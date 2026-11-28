@@ -172,6 +172,10 @@ async def test_each_service_shows_its_latest_canary_beside_the_users_check(
     later = when + timedelta(minutes=15)
     canaries.record(CanaryResult("papers", later, "timeout", None, None, 15000, "timeout"))
     canaries.record(CanaryResult("unconfigured", later, "listed", 1, "e" * 64, 5, None))
+    # A connector project's canary waits for the view of each project's own services
+    # (docs/specs/connector-sandboxes.md, lane C6): the direct path's is shown, not it.
+    newest = later + timedelta(minutes=1)
+    canaries.record(CanaryResult("papers", newest, "listed", 3, "f" * 64, 9, None, "p1"))
     client = await workspace(
         aiohttp_client,
         state_dir,
