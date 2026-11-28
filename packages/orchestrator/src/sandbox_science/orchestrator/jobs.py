@@ -1223,9 +1223,27 @@ class JobNotices(TurnHook):
     async def notices(self, point: Point, run: RunView) -> Sequence[Notice]:
         if point == "turn":
             return _notices(self._late(), JOBS.text)
+        self._given(run)
         if point == "start":
             return _notices(await self._all(), JOBS.text)
         return _notices(await self._attached(), JOBS_ATTACHED.text)
+
+    def _given(self, run: RunView) -> None:
+        """Only a notice the model was given counts as given: one an earlier point made
+        that the run did not attach or offer, as when that point's notices together passed
+        their bound (``loop.attach_notices``), is made again from here on, at the next
+        point with room; those a making still holds wait for it."""
+        seen: set[str] | None = getattr(self.jobs, "seen", None)
+        if not seen:
+            return
+        offered = run.offered.get(self.name, frozenset[str]())
+        task = self.making
+        held = (
+            {str(n.get("notice_id")) for n in task.result()}
+            if task is not None and task.done() and not task.cancelled() and not task.exception()
+            else set[str]()
+        )
+        seen.difference_update([key for key in seen if key not in offered and key not in held])
 
     async def gate(self, effect: Effect) -> CallRefusal | None:
         """A tool call runs once the notices an earlier result stopped waiting for are
@@ -1252,6 +1270,7 @@ class JobNotices(TurnHook):
         # On the last turn a job notice waits for the next run; the answer stands.
         if run.turns_left <= 0:
             return Closing()
+        self._given(run)
         found = _notices(await self._all(), JOBS.text)
         return Closing("continue", found) if found else Closing()
 

@@ -369,7 +369,10 @@ The notice of a lost attempt of a job that a later result showed ended is not gi
 says the job runs on, and the job's completion notice says how it ended, with its
 attempts. A listing slower than the bound is logged with how long it took. One making of
 the notices is under way at a time. Fetch failures
-do not mark any undelivered notice seen. Notices a successful model call saw enter the run's
+do not mark any undelivered notice seen, and a notice counts as given only once the run
+attached it to a result or offered it: one a point had no room for, as when the notices
+riding on a result together passed half the output limit, comes at the run's next point
+with room. Notices a successful model call saw enter the run's
 `delivered["jobs"]`, and are acknowledged only after `harness.save` keeps that
 run's record in the control store. A failed turn or save can
 repeat a notice; it cannot consume it silently. Jobs completed while the

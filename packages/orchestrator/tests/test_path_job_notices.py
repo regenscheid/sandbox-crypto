@@ -21,8 +21,9 @@ the run delivered it, which its acknowledgement covers.
 
 Beside the table, a test each for: a closing after a making that failed; a job wait that
 notices made meanwhile end; the next tool call's gate, which waits for the ended job's
-files to be recorded; a run stopped while its notices are made; and the confined host
-path, where the runtime's loop reaches the host's notice hook over the channel.
+files to be recorded; a job notice a tool result had no room for; a run stopped while its
+notices are made; and the confined host path, where the runtime's loop reaches the host's
+notice hook over the channel.
 
 The local rows run on the system clock with a short ``notice_wait``; the confined one runs
 the run service's own job tools, with ``NOTICE_WAIT_SECONDS``. A held listing or
@@ -51,7 +52,7 @@ from sandbox_science.contracts import (
     JobListing,
 )
 from sandbox_science.orchestrator.context.history import body
-from sandbox_science.orchestrator.hooks import Effect, Refusal, RunView, TurnHook
+from sandbox_science.orchestrator.hooks import Effect, Notice, Point, Refusal, RunView, TurnHook
 from sandbox_science.orchestrator.jobs import JOB_NOTICE, NOTICE_CHARS, JobNotices, JobTools
 from sandbox_science.orchestrator.loop import run_task
 from sandbox_science.orchestrator.model import Message, ModelTurn, ToolSpec
@@ -501,6 +502,59 @@ async def test_a_lost_attempts_notice_a_later_result_superseded_is_not_given(
     assert set(transcript.delivered_ids("jobs")) == {"exe-1"}
     (ended,) = job_notices(model.requests[3])
     assert (ended["state"], [a["state"] for a in ended["attempts"]]) == ("succeeded", ["lost"])
+
+
+class Outcome(TurnHook):
+    """A child's first outcome at the run's first tool point, ``chars`` long, as one may be
+    past its own 5,000-character bound (``delegation.hook``): it takes most of the room the
+    point's notices have together (half the output limit), and comes first."""
+
+    name = "outcomes"
+
+    def __init__(self, chars: int) -> None:
+        self.chars = chars
+        self.given = False
+
+    async def notices(self, point: Point, run: RunView) -> Sequence[Notice]:
+        if point != "tool" or self.given:
+            return ()
+        self.given = True
+        return (
+            Notice(self.name, ("dlg-1",), "delegation_outcomes", {"summary": "x" * self.chars}),
+        )
+
+
+@pytest.mark.parametrize("then", ["tool", "closing"])
+async def test_a_job_notice_its_point_had_no_room_for_comes_at_the_next_point(
+    then: str, tmp_path: Path
+) -> None:
+    """A tool result's notices together take at most half the output limit, and a child's
+    outcome before the job's takes nearly all of it: the job notice is not attached. It
+    counts as given only once it is, so it comes at the run's next point with room, the
+    next tool result or the closing, in this run, not only in the next run."""
+    worker = FakeWorker()
+    jobs = tools(worker, tmp_path, SYSTEM_CLOCK, notice_wait=WAIT)
+
+    class Model(ScriptedModel):
+        async def complete(
+            self, messages: Sequence[Message], tools: Sequence[ToolSpec]
+        ) -> ModelTurn:
+            if not self.requests:
+                worker.records["exe-1"] = execution(state=ExecutionState.SUCCEEDED)
+            return await super().complete(messages, tools)
+
+    later = [status("exe-1", 1)] if then == "tool" else []
+    model = Model([status("exe-1", 0), *later, ModelTurn("Done."), ModelTurn("Done.")])
+    toolbox, notices = box(jobs)
+    room = toolbox.output_chars // 2
+    transcript = await run(model, toolbox, [Outcome(room - 100), notices], max_turns=5)
+    assert transcript.stopped == "answered", transcript.stopped
+    # The first result carries the outcome, not the job notice; the next point, the job's.
+    first = model.requests[1][-1]
+    assert "delegation_outcomes" in str(first["content"])
+    counts = [noticed(request, "exe-1") for request in model.requests]
+    assert counts == [0, 0, 1], counts
+    assert "exe-1" in transcript.delivered_ids("jobs")
 
 
 async def test_a_run_stopped_while_its_notices_are_made_leaves_them_for_the_next(
