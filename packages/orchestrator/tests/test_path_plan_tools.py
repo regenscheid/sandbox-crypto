@@ -89,6 +89,8 @@ GIVING_UP: Final[list[Row]] = [
     Row("an-active-plan-abandoned-before-any-step-began-is-abandoned-at-once"),
     Row("an-abandon-that-carries-its-steps-into-the-next-plan-needs-no-other-account"),
     Row("a-finish-that-completes-its-plan-carries-nothing"),
+    Row("a-revision-that-changes-a-refused-steps-text-is-asked-about-again"),
+    Row("each-gap-no-step-names-is-refused-once-on-its-own"),
 ]
 """The review of K4 added the rows from ``a-delegated-runs-blocked-step`` on, with the
 plan's record of what a finish taken as given left unaccounted; its re-check those from
@@ -598,6 +600,77 @@ async def walk_giving_up(row: Row, harness: Harness) -> None:
             assert message.startswith("remaining_work_incomplete:"), refused
             assert "remaining_work[0] (cells) is carried, which only an abandon" in message, message
             assert kept_outcome(harness) is None, "the finish was kept"
+        case "a-revision-that-changes-a-refused-steps-text-is-asked-about-again":
+            # Refused for the cells; a revision changes the cells' text, keeping its ID,
+            # and the step is recorded blocked again: the next finish is refused once more
+            # for it, not for the text entry it was refused for before, and the one after
+            # is taken as given (the second re-check of K4).
+            revised = json.loads(json.dumps(PLAN_BODY))
+            revised["phases"][0]["steps"][0]["description"] = (
+                "Measure the rank of both high-degree cells by block Wiedemann"
+            )
+            revise = Reply(
+                calls_from=lambda m: [
+                    call(
+                        "plan_revise",
+                        operation_id="revise",
+                        base=standing(m)["ref"],
+                        body=revised,
+                        reason="By block Wiedemann.",
+                    )
+                ]
+            )
+            again = recording(
+                "blocked-again", CELLS, "blocked", "Block Wiedemann did not finish either."
+            )
+            record = await harness.run(
+                "root",
+                [
+                    *planned(),
+                    finishing("finish", ["The other cell."]),
+                    revise,
+                    again,
+                    finishing("finish-again", ["The other cell."]),
+                    finishing("finish-last", ["The other cell."]),
+                    Reply(FINAL),
+                ],
+            )
+            answers = tool_results(record)
+            first, refused, last = answers[-5], answers[-2], answers[-1]
+            assert "step cells" in str(cast(Json, first.get("error") or {}).get("message"))
+            message = str(cast(Json, refused.get("error") or {}).get("message"))
+            assert message.startswith("remaining_work_incomplete:"), refused
+            assert "step cells (blocked: Measure both cells) has no remaining_work entry" in (
+                message
+            ), message
+            assert "is text" not in message, message
+            assert "error" not in last, last
+        case "each-gap-no-step-names-is-refused-once-on-its-own":
+            # Refused for an entry given as text; the next finish names a step the plan
+            # does not have, another gap no step names: it is refused once more for that
+            # gap alone, and the one after is taken as given (the second re-check of K4).
+            ghost = {**ENTRY, "item": "The ghost cell's rank", "step_id": "ghost"}
+            record = await harness.run(
+                "root",
+                [
+                    *planned(),
+                    finishing("finish", ["The other cell.", ENTRY]),
+                    finishing("finish-again", [ENTRY, ghost]),
+                    finishing("finish-last", [ENTRY, ghost]),
+                    Reply(FINAL),
+                ],
+            )
+            first, refused, last = tool_results(record)[-3:]
+            said = str(cast(Json, first.get("error") or {}).get("message"))
+            assert "remaining_work[0] is text" in said, first
+            message = str(cast(Json, refused.get("error") or {}).get("message"))
+            assert message.startswith("remaining_work_incomplete:"), refused
+            assert "remaining_work[1] names step ghost, which the plan does not have" in (
+                message
+            ), message
+            assert "is text" not in message, message
+            assert "error" not in last, last
+            assert any("ghost" in gap for gap in kept_unaccounted(harness))
         case "a-finish-is-refused-again-only-for-a-step-it-had-not-been-refused-for":
             # Refused at the first version for the cells; a revision adds a step, recorded
             # blocked: the next finish is refused once more, for that step alone, and the

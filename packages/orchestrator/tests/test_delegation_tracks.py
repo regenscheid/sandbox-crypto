@@ -565,3 +565,44 @@ async def test_a_resumed_task_is_told_of_a_grant_its_predecessor_was_not_shown(
     finally:
         store.close()
         documents.close()
+
+
+async def test_a_revision_that_changes_a_refused_track_step_asks_about_it_again(
+    delegating: Harness,
+) -> None:
+    """The task's blocked step is refused once for what it gave up; the user revises the
+    step's text, keeping its ID; the task, shown the change, records the step the same way
+    and is refused once more, for the step as it now is, and its next record is taken as
+    given (the second re-check of K4)."""
+    ref = active_plan(delegating)
+    changed = json.loads(json.dumps(TRACKED))
+    changed["phases"][0]["steps"][0]["description"] = "Tabulate a^16 mod 17 for a = 1..16"
+    blocked = call(
+        "track_progress",
+        step_id="table",
+        status="blocked",
+        note="The table was not made.",
+        tried=[
+            {
+                "method": "tabulating a = 1..16 in the kernel",
+                "limit": "the kernel's memory",
+                "set_by": "agent",
+            }
+        ],
+    )
+    root = await delegating.run(
+        "root",
+        [READ, Reply(calls=[on_track()]), wait(), READ, Reply("Done.")],
+        delegated=[
+            Reply(calls=[blocked]),
+            Reply(calls=[call("track_read")], before=_revising(delegating, ref, changed)),
+            Reply(calls=[blocked]),
+            Reply(calls=[blocked]),
+            *submitted(DONE, "Done."),
+        ],
+    )
+    (child,) = children(delegating, root)
+    first, again, last = answer(child, 0), answer(child, 2), answer(child, 3)
+    assert first["error"]["message"].startswith("left_undone:"), first
+    assert again.get("error", {}).get("message", "").startswith("left_undone:"), again
+    assert "error" not in last, last

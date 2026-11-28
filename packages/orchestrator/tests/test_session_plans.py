@@ -1011,3 +1011,22 @@ def test_compact_summary_reads_one_plan_state(plans):
     assert summary.event_cursor == compact.event_cursor == 2
     assert summary.last_event.action == "progress"
     assert compact.steps[0].latest is not None
+
+
+def test_refusals_of_work_given_up_are_kept_and_bounded(plans) -> None:
+    """A gap is refused once a plan and research work, by its key; past ``MAX_REFUSED``
+    keys kept, a gap is taken as given, so that no refusal loops (the second re-check of
+    K4)."""
+    from sandbox_science.orchestrator.session_plans import MAX_REFUSED
+
+    scope = actor().scope
+    plan_id = made(plans).ref.plan_id
+    first = plans.refused_for(scope, plan_id, "work-1", {"step:a:1", "gap:x"})
+    assert first == {"step:a:1", "gap:x"}
+    assert plans.refused_for(scope, plan_id, "work-1", {"step:a:1"}) == frozenset()
+    # Another research work is refused on its own.
+    assert plans.refused_for(scope, plan_id, "work-2", {"step:a:1"}) == {"step:a:1"}
+    many = {f"gap:{n:04d}" for n in range(MAX_REFUSED + 10)}
+    kept = plans.refused_for(scope, plan_id, "work-1", many)
+    assert len(kept) == MAX_REFUSED - 2
+    assert plans.refused_for(scope, plan_id, "work-1", {"gap:new"}) == frozenset()

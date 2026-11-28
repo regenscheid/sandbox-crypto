@@ -4133,9 +4133,10 @@ def _kept_results(schema: Schema) -> None:
     with its wider CHECK, its rows, indexes and triggers as they were. The step copies
     ``delegation_results`` whole, as version 93 copies ``run_events``: the store needs that
     much free disk, and the first start of this version takes longer on a store with many
-    results. ``giving_up_refusals`` keeps, for each plan and run's research work, the steps
-    an account of work given up was refused for there (``steps``, and ``entries`` for gaps
-    no step names), so that a later finish is refused only for steps it was not refused for
+    results. ``giving_up_refusals`` keeps, for each plan and run's research work, the gaps
+    an account of work given up was refused for there (``steps``: a step's by its ID and
+    its text, a gap no step names by its own text, ``giving_up.step_key`` and
+    ``gap_key``), so that a later finish is refused only for gaps it was not refused for
     before, a Resume or a reopened task's next run among them, and is otherwise taken as
     given (PD-10)."""
     outcome = (

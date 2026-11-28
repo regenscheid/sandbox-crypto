@@ -278,6 +278,9 @@ class PlanProgress(PlanModel):
 
 MAX_UNACCOUNTED: Final = 24
 """The gaps a finish taken as given keeps of its account (``giving_up``)."""
+MAX_REFUSED: Final = 128
+"""The gaps an account of work given up is refused for at most, a plan and research work
+(``refused_for``): past them, each is taken as given, so that no refusal loops."""
 
 
 def _finished_outcome(status: PlanStatus, outcome: GoalOutcome | None) -> None:
@@ -941,12 +944,15 @@ class SessionPlans:
     def refused_for(
         self, scope: PlanScope, plan_id: str, work: str, keys: Collection[str]
     ) -> frozenset[str]:
-        """Of ``keys``, the steps (and ``entries``, for gaps no step names) an account of
-        work given up on ``plan_id`` leaves unaccounted, those it was not refused for
-        before in ``work``, the run's durable research work, which a Resume or a reopened
-        task's next run continues; each is kept as refused now (``giving_up``). An account
-        none of whose gaps is new is taken as given, so that a plan's steps bound its
-        refusals: a new version's or a follow-on run's new gaps are refused once more."""
+        """Of ``keys``, the gaps an account of work given up on ``plan_id`` leaves
+        unaccounted, each by its key (a step's, by its ID and its text as the plan's version
+        gives it, ``giving_up.step_key``; a gap no step names by its own text,
+        ``giving_up.gap_key``), those it was not refused for before in ``work``, the run's
+        durable research work, which a Resume or a reopened task's next run continues;
+        each is kept as refused now (``giving_up``). An account none of whose gaps is new is
+        taken as given: a new version's changed step, or a follow-on run's new gap, is
+        refused once more. At most ``MAX_REFUSED`` gaps are kept a plan and work, which
+        bounds the refusals, so that none loops: past them, a gap is taken as given."""
         scope = _checked(PlanScope, scope)
         plan_id = _checked(PlanRef, PlanRef(plan_id=plan_id, version=1)).plan_id
         if not 1 <= len(work.encode()) <= 256:
@@ -958,7 +964,8 @@ class SessionPlans:
                 (scope.project_id, scope.session_id, plan_id, work),
             ).fetchone()
             before = set(cast(list[str], json.loads(row[0]))) if row is not None else set[str]()
-            new = frozenset(keys) - before
+            room = max(0, MAX_REFUSED - len(before))
+            new = frozenset(sorted(frozenset(keys) - before)[:room])
             if new:
                 tx.sql.execute(
                     "INSERT INTO giving_up_refusals (project,session,plan_id,work,refused_at,"

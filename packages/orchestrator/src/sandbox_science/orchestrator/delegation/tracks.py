@@ -44,6 +44,7 @@ from sandbox_science.orchestrator.giving_up import (
     gaps,
     kept,
     named,
+    step_key,
 )
 from sandbox_science.orchestrator.hooks import Effect
 from sandbox_science.orchestrator.model import ToolSpec
@@ -466,7 +467,8 @@ class TrackTools:
             raise DocumentError(
                 CONFLICT, "plan_changed: the session's plan changed as you recorded; record again"
             )
-        titles = {s["step_id"]: s["title"] for s in steps_of(current.version.body, self.track)}
+        listed = steps_of(current.version.body, self.track)
+        titles = {s["step_id"]: s["title"] for s in listed}
         if request.step_id not in titles:
             raise DocumentError(NOT_FOUND, f"your track has no step {request.step_id!r}")
         if self.grant.unseen(granted, request.step_id):
@@ -482,10 +484,18 @@ class TrackTools:
             missing = gaps(
                 request.tried, request.other_methods, asked=None, reported=self._reported
             )
+            step = next(s for s in listed if s["step_id"] == request.step_id)
+            key = step_key(
+                request.step_id,
+                str(step["title"]),
+                str(step["description"]),
+                str(step["evidence_standard"]),
+            )
             if missing and self.plans.refused_for(
-                self.authority.scope, granted.plan_id, self.work, {f"step:{request.step_id}"}
+                self.authority.scope, granted.plan_id, self.work, {key}
             ):
-                # Refused once for each step a plan and work: never held for good.
+                # Refused once for each step a plan and work, as its text stands: never
+                # held for good, and asked again of a step a revision changed.
                 raise DocumentError(
                     INVALID_REQUEST,
                     f"{GIVEN_UP}{named(missing)}. Give them, then record the step again.",
