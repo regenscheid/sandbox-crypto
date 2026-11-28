@@ -640,3 +640,41 @@ def test_a_take_over_waits_for_a_tasks_own_tasks_and_a_depth_that_delegates(
         assert "delegation depth is 0" in refused[1], refused
     finally:
         projects.close()
+
+
+def test_a_works_latest_hand_over_is_the_last_written_whichever_delegation_names_it(
+    tmp_path: Path,
+) -> None:
+    """Version 96: a research work's root and parent change only as its latest hand-over
+    names them, latest by the order hand-overs were written: two delegations of one work
+    (a Resume's continuation is a delegation of its own) number their hand-overs each from
+    1, so the latest is not found by its number (the second re-check of K4)."""
+    first, second, third, work = (
+        "20261128T100000000000Z-first",
+        "20261128T110000000000Z-second",
+        "20261128T120000000000Z-third",
+        "20261128T100001000000Z-task",
+    )
+    path = store_path(tmp_path)
+    projects, _ = store(tmp_path)
+    projects.close()
+    with sqlite3.connect(path) as db:
+        db.execute("PRAGMA foreign_keys=OFF")
+        db.execute(
+            "INSERT INTO research_work VALUES ('p','s',?,?,?,?,'delegated',NULL,'completed',NULL)",
+            (work, second, second, work),
+        )
+        # The first delegation of the work handed over to the second tree, then the
+        # second delegation, its continuation, to the third: both are hand-over 1.
+        for delegation, earlier, later in (
+            ("dlg-" + "4" * 24, first, second),
+            ("dlg-" + "5" * 24, second, third),
+        ):
+            db.execute(
+                "INSERT INTO delegation_handovers VALUES (?,1,'p','s',1,?,?,?,?,?,?,?)",
+                (delegation, earlier, earlier, later, later, work, later, "2026-11-28T12:00:00"),
+            )
+        db.execute("UPDATE research_work SET root=?, parent=? WHERE work=?", (third, third, work))
+        assert db.execute(
+            "SELECT root, parent FROM research_work WHERE work=?", (work,)
+        ).fetchone() == (third, third)

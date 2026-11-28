@@ -4280,9 +4280,13 @@ _REROOTED: Final = (
     "coalesce((SELECT h.work = NEW.work AND h.to_root = NEW.root AND h.to_work = NEW.parent "
     "AND h.from_root = OLD.root FROM delegation_handovers AS h "
     "WHERE h.project_id = NEW.project AND h.session_id = NEW.session AND h.work = NEW.work "
-    "ORDER BY h.number DESC LIMIT 1), 0)"
+    "ORDER BY h.rowid DESC LIMIT 1), 0)"
 )
-"""A task's research work moved under the tree that took it over, by its latest hand-over."""
+"""A task's research work moved under the tree that took it over, by its latest hand-over
+in the order hand-overs were written (their rowid, which the table's no-delete trigger
+keeps rising), whichever delegation of the work names it: a work's delegations, a Resume's
+continuation among them, each number their own hand-overs from 1, so a number does not
+order them (the second re-check of K4)."""
 
 
 def _handovers(schema: Schema) -> None:
