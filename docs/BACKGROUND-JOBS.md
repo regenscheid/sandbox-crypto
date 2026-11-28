@@ -353,7 +353,8 @@ that take longer to make (the worker's job listing, then each ended job's status
 files' record) go on being made while the model answers (`JobTools.making`). The run's
 next tool call runs once they are made (`JobNotices.gate`), so the ended jobs' files are
 recorded before it can read or publish them, and they ride on its result; a `wait_jobs`
-it begins ends at once for them (`job_notice`). The turn's own check follows the result
+or `wait_delegations` it begins ends at once for them (`job_notice`), while a long shell
+or cell call carries them only on its own result. The turn's own check follows the result
 at once, so it gives them, as a message of their own, only when they were made by then.
 A closing answer waits for them; a making that failed is logged, and its notices are
 made again with the rest, all within the 10,000 characters one point gives

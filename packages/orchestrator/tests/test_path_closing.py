@@ -30,7 +30,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Awaitable, Callable, Coroutine, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import Any, Final, cast
 
 import pytest
@@ -1179,6 +1179,7 @@ WAKES: Final[tuple[Wake, ...]] = (
     # runs once they are made, and the wait ends at once for them.
     Wake("wait_jobs", JOB_NOTICE, None),
     Wake("wait_delegations", "plan_edit", V8),
+    Wake("wait_delegations", JOB_NOTICE, None),
     Wake("wait_delegations", "finding", V8),
     Wake(
         "ask_user",
@@ -1209,8 +1210,8 @@ async def woken(harness: Harness, monkeypatch: pytest.MonkeyPatch, wake: Wake) -
     harness.gateway.reviewer = Recorder(flags=0)
     finished_plan(harness)
     free, taken = asyncio.Event(), list[bool]()
-    watched = asyncio.Event()
-    """Set once the watch saw the wait begin: a wait that ends at once is seen too."""
+    released = asyncio.Event()
+    """Set as the model asks for a wait that job notices are to end (``release``)."""
 
     async def blocked() -> None:
         await free.wait()
@@ -1225,7 +1226,7 @@ async def woken(harness: Harness, monkeypatch: pytest.MonkeyPatch, wake: Wake) -
     task = "Tabulate the cases."
     script: list[Reply]
     match wake.wait:
-        case "wait_jobs" if wake.arrives == JOB_NOTICE:
+        case "wait_jobs" | "wait_delegations" if wake.arrives == JOB_NOTICE:
             listing = harness.worker.listing
 
             async def end_and_hold() -> None:
@@ -1236,26 +1237,38 @@ async def woken(harness: Harness, monkeypatch: pytest.MonkeyPatch, wake: Wake) -
                 assert listing.until is not None
                 assert listing.held, "the result did not go on without its notices"
                 listing.until.set()
+                released.set()
 
             def started(messages: list[Message]) -> list[str]:
                 return [str(r["job_id"]) for r in map(_json, messages) if "job_id" in r]
 
+            on_jobs = wake.wait == "wait_jobs"
+            # The wait is on job go, or on a child that runs until the test frees it.
+            waited = (
+                (lambda seen: [call("wait_jobs", job_ids=started(seen)[:1])])
+                if on_jobs
+                else wait().calls_from
+            )
+            assert waited is not None
             script = [
-                Reply(calls=[start_job("go"), start_job("y")]),
                 Reply(
-                    calls_from=lambda seen: [call("job_status", job_id=started(seen)[1])],
+                    calls=[start_job("go"), start_job("y")]
+                    if on_jobs
+                    else [start_job("y"), call("delegate", task=task)]
+                ),
+                Reply(
+                    calls_from=lambda seen: [call("job_status", job_id=started(seen)[-1])],
                     before=end_and_hold,
                 ),
-                Reply(
-                    calls_from=lambda seen: [call("wait_jobs", job_ids=started(seen)[:1])],
-                    before=release,
-                ),
+                Reply(calls_from=waited, before=release),
             ]
 
             async def fallback() -> None:
                 if listing.until is not None:
                     listing.until.set()
-                await harness.end_job("go")
+                if on_jobs:
+                    await harness.end_job("go")
+                free.set()
 
         case "wait_jobs":
 
@@ -1299,18 +1312,19 @@ async def woken(harness: Harness, monkeypatch: pytest.MonkeyPatch, wake: Wake) -
 
     async def watch() -> None:
         try:
-            # The input arrives once the run's wait is recorded as begun, not after a while.
-            if wake.wait in ("closing_children", "wait_delegations"):
+            # The input arrives once the run's wait is recorded as begun, not after a while;
+            # job notices, made as the model asks for the wait, end it as it begins.
+            if wake.arrives == JOB_NOTICE:
+                await eventually(released.is_set, describe="the wait's call")
+            elif wake.wait in ("closing_children", "wait_delegations"):
                 await awaiting_children(harness)
             elif wake.wait == "wait_jobs":
                 await eventually(lambda: waiting_on(harness, "job_ids"), describe="wait_jobs")
             else:
                 await eventually(lambda: open_questions(harness), describe="the question")
-            watched.set()
             await arrive()
             taken.append(await bounded(lambda: len(harness.gateway.main) > waits_at, WAKE_SECONDS))
         finally:
-            watched.set()
             await fallback()
 
     if wake.wait == "final_review":
@@ -1327,13 +1341,12 @@ async def woken(harness: Harness, monkeypatch: pytest.MonkeyPatch, wake: Wake) -
         return
     delegating = wake.wait in ("wait_delegations", "closing_children")
     # Today's sequence after the wait: the closing's own wait takes a turn for the child.
-    answers = [
-        Reply(ANSWER.format(n)) for n in (1, 2)[: 2 if wake.wait == "closing_children" else 1]
-    ]
-    if wake.arrives == JOB_NOTICE:
-        # The answer after a wait the notices end at once waits for the watch to see the
-        # wait, which the run's end would otherwise race.
-        answers[0] = replace(answers[0], before=watched.wait)
+    # A wait on a child that ends before the child does leaves it to the closing's own
+    # wait, which then takes a turn for it, as with the closing's wait itself.
+    twice = wake.wait == "closing_children" or (
+        wake.wait == "wait_delegations" and wake.arrives == JOB_NOTICE
+    )
+    answers = [Reply(ANSWER.format(n)) for n in (1, 2)[: 2 if twice else 1]]
     watcher = asyncio.create_task(watch())
     try:
         await harness.run(
@@ -1347,16 +1360,15 @@ async def woken(harness: Harness, monkeypatch: pytest.MonkeyPatch, wake: Wake) -
         await watcher
     assert taken == [True]
     if wake.arrives == JOB_NOTICE:
-        # The wait's result: woken by y's notice, which rides on it, with go running.
+        # The wait's result: woken by y's notice, which rides on it, with what it waits
+        # on running.
         (result, *_) = [m for m in reversed(harness.gateway.main[waits_at]) if m["role"] == "tool"]
         outer = _json(result)
         notices = cast(list[Json], outer["job_notices"])
         assert [n["purpose"] for n in notices] == ["wait for y"]
         woken = cast(Json, json.loads(str(outer["tool_result"])))
-        assert (woken["reason"], [job["state"] for job in woken["jobs"]]) == (
-            JOB_NOTICE,
-            ["running"],
-        )
+        waited = woken["jobs" if wake.wait == "wait_jobs" else "delegations"]
+        assert (woken["reason"], [w["state"] for w in waited]) == (JOB_NOTICE, ["running"])
         return
     given = [kind(m) for m in harness.gateway.main[waits_at] if m["role"] == "user"]
     assert (PLANS_SHOWN if wake.arrives == "plan_edit" else RF[0]) in given

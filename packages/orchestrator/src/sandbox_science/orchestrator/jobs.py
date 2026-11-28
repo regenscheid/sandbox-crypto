@@ -927,7 +927,7 @@ class JobTools:
         wakes += [asyncio.create_task(_reason(wake(), None)) for wake in self.wakes]
         # So does a notice made after an earlier result went on without it, which rides
         # on this one.
-        wakes.append(asyncio.create_task(self._notices_made()))
+        wakes.append(asyncio.create_task(self.notices_made()))
         try:
             done, _ = await asyncio.wait((running, *wakes), return_when=asyncio.FIRST_COMPLETED)
             if running in done:
@@ -1021,9 +1021,10 @@ class JobTools:
             for job, found in keys.items()
         }
 
-    async def _notices_made(self) -> str:
+    async def notices_made(self) -> str:
         """``job_notice`` once notices a tool result stopped waiting for are made, which
-        then ride on the wait's result; never while there are none to give."""
+        then ride on the result of the wait they end (``wait``, ``with_notices``); never
+        while there are none to give."""
         task = self.making
         if task is not None:
             await asyncio.wait({task})
@@ -1342,6 +1343,31 @@ class JobNotices(TurnHook):
         ids = record.delivered.get(self.name)
         if self.jobs.state is not None and ids:
             await asyncio.to_thread(self.jobs.state.acknowledge, record.context, record.run_id, ids)
+
+
+def with_notices(
+    jobs: JobTools, wake: Callable[[], Awaitable[str | None]] | None
+) -> Callable[[], Awaitable[str | None]]:
+    """A wait's ``wake`` that also ends it, with ``job_notice``, once the notices a tool
+    result went on without are made (``JobTools.notices_made``): a ``wait_delegations``
+    ends for them as a ``wait_jobs`` does, and they ride on its result."""
+
+    async def made() -> str | None:
+        return await jobs.notices_made()
+
+    async def woken() -> str | None:
+        waits = [asyncio.ensure_future(made())]
+        if wake is not None:
+            waits.append(asyncio.ensure_future(wake()))
+        try:
+            done, _ = await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+            return next(iter(done)).result()
+        finally:
+            for future in waits:
+                future.cancel()
+            await asyncio.gather(*waits, return_exceptions=True)
+
+    return woken
 
 
 async def _within(task: asyncio.Task[Any], clock: Clock, seconds: float) -> bool:
