@@ -110,6 +110,36 @@ describe("how a run's review ended", () => {
     ]);
   });
 
+  it('says which re-checks are no longer tried, why, and what the owner can do', () => {
+    // CR-42 as amended: the end of a finding's tries is never silent.
+    const lines = shown({
+      final_review: {
+        open: { fail: 2 },
+        fixes_claimed: 0,
+        rechecks_ended: [
+          {
+            finding: 'fnd-1',
+            severity: 'fail',
+            statement: 'Paragraph b3 does not agree with the output.',
+            ended: ['hour', 'hour', 'failure'],
+            limits: [],
+          },
+        ],
+        rechecks_ended_count: 3,
+      },
+    });
+    expect(lines).toEqual([
+      'Open findings: 2 fail.',
+      'The re-check of the fail finding "Paragraph b3 does not agree with the output." is no ' +
+        "longer tried: its 3 tries ran out (2 cut short by the project's hourly reviewer " +
+        'calls, 1 failed). Decide it yourself: set it fixed if the fix holds, or dismiss it ' +
+        "with a reason. For later re-checks, raise the project's hourly reviewer calls; read " +
+        "the failed reviews' summaries for why the reviewer failed.",
+      '2 more re-checks are no longer tried.',
+    ]);
+    expect(lines.join(' ')).not.toMatch(/fnd-/);
+  });
+
   it('gives the reason when no final review ran', () => {
     const reason = 'No final review: consistency reviews are disabled for the project.';
     expect(shown({ no_final_review: reason })).toEqual([reason]);

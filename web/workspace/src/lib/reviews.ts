@@ -77,6 +77,18 @@ export interface QueuedRecheck {
   queued: number;
   attempts: number;
 }
+/** How a re-check try that ran out a finding's tries ended (CR-42 as amended). */
+export type TryEnding = 'undecided' | 'hour' | 'limit' | 'failure' | 'restart';
+/**
+ * A queued re-check whose tries in its session ran out: no re-check of the finding runs
+ * there again. The tries that ran them out, oldest first, each with how it ended.
+ */
+export interface RecheckEnded {
+  session: string;
+  bound: 'verdicts' | 'stopped';
+  attempts: number;
+  tries: { review: string; ended: TryEnding; limit?: string }[];
+}
 export interface Finding {
   finding_id: string;
   review_id: string | null;
@@ -94,6 +106,8 @@ export interface Finding {
   dismissal?: Dismissal | null;
   /** A queued re-check. */
   recheck?: QueuedRecheck | null;
+  /** The queued re-check's tries ran out: it is not tried again in its session. */
+  recheck_ended?: RecheckEnded | null;
   /** Open at its re-flag bound: not offered to the agent again. */
   at_bound?: boolean;
   revision: number;
@@ -266,6 +280,11 @@ export function finalReviewLine(final: FinalReviewSummary | undefined): string |
       : 'No open findings.',
   );
   if (final.fixes_claimed) parts.push(`${final.fixes_claimed} fix claimed, its re-check pending.`);
+  const ended = final.rechecks_ended_count ?? final.rechecks_ended?.length ?? 0;
+  if (ended)
+    parts.push(
+      `${ended} ${ended === 1 ? 're-check' : 're-checks'} no longer tried: the tries ran out.`,
+    );
   const left = final.unreviewed ?? [];
   if (final.complete || !left.length) parts.push('All work reviewed.');
   else {
@@ -319,6 +338,43 @@ function reason(name: string): string {
   if (name in UNREVIEWED_REASONS) return UNREVIEWED_REASONS[name]!;
   if (name.startsWith('final_')) return 'the final review ended without covering it';
   return name.replace(/_/g, ' ');
+}
+
+/** How a re-check try that ran out a finding's tries ended, in plain words. */
+const ENDINGS: Record<string, string> = {
+  undecided: 'reached a verdict without deciding it',
+  hour: "cut short by the project's hourly reviewer calls",
+  limit: 'ended by a limit of the review',
+  failure: 'failed',
+  restart: 'lost to a restart',
+};
+
+/**
+ * Why a finding's re-check is no longer tried, and what the owner can do, in plain words
+ * (CR-42 as amended): `how` its tries ended, by how many ended each way, and `owner`:
+ * decide the finding, and for later re-checks raise the limit that ended them.
+ */
+export function triesEnded(
+  ended: readonly string[],
+  limits: readonly string[] = [],
+): { how: string; owner: string } {
+  const counts = new Map<string, number>();
+  for (const ending of ended) counts.set(ending, (counts.get(ending) ?? 0) + 1);
+  const named = limits.length ? ` (${limits.join(', ')})` : '';
+  const each = [...counts]
+    .map(([ending, n]) => `${n} ${ENDINGS[ending] ?? ending}${ending === 'limit' ? named : ''}`)
+    .join(', ');
+  const later = [
+    counts.has('hour') ? "raise the project's hourly reviewer calls" : '',
+    counts.has('limit') ? `raise the review limit that ended them${named}` : '',
+    counts.has('failure') ? "read the failed reviews' summaries for why the reviewer failed" : '',
+  ].filter(Boolean);
+  return {
+    how: `its ${ended.length} ${ended.length === 1 ? 'try' : 'tries'} ran out (${each})`,
+    owner:
+      'Decide it yourself: set it fixed if the fix holds, or dismiss it with a reason.' +
+      (later.length ? ` For later re-checks, ${later.join('; ')}.` : ''),
+  };
 }
 
 /**
@@ -382,6 +438,18 @@ export function finalReviewEnd(
       ? `Open findings: ${open.map(([severity, n]) => `${n} ${severity}`).join(', ')}.`
       : 'No open findings.',
   );
+  // A re-check whose tries ran out is never silent: which finding, why, and what to do.
+  const ended = final.rechecks_ended ?? [];
+  for (const found of ended) {
+    const { how, owner } = triesEnded(found.ended, found.limits ?? []);
+    lines.push(
+      `The re-check of the ${found.severity} finding "${found.statement}" is no longer ` +
+        `tried: ${how}. ${owner}`,
+    );
+  }
+  const more = (final.rechecks_ended_count ?? ended.length) - ended.length;
+  if (more > 0)
+    lines.push(`${more} more ${more === 1 ? 're-check is' : 're-checks are'} no longer tried.`);
   const findings = final.findings ?? [];
   if (findings.length) {
     const answered = final.answered

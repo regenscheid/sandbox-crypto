@@ -191,7 +191,12 @@ export interface FinalReviewSummary {
   answered?: boolean;
   /** Open findings by severity. */
   open?: Record<string, number>;
+  /** Open findings whose queued re-check is still to be tried. */
   fixes_claimed?: number;
+  /** Open findings whose re-check is no longer tried, its tries run out (CR-42), the
+   * first 16, and how many there are. */
+  rechecks_ended?: FinalReviewRecheckEnded[];
+  rechecks_ended_count?: number;
   reviewed_through?: number;
   feed_end?: number;
   /** The ranges left unreviewed, the first 16, each with its new items and why. */
@@ -247,6 +252,16 @@ export interface FinalReviewByHash {
   path: string | null;
   why: string;
   agent_reads_given: boolean;
+}
+
+/** An open finding whose re-check is no longer tried in the session, its tries run out
+ * (CR-42 as amended): how each try that ran them out ended, and the limits named. */
+export interface FinalReviewRecheckEnded {
+  finding: string;
+  severity: string;
+  statement: string;
+  ended: string[];
+  limits?: string[];
 }
 
 /** A final review's finding and how it ended (CR-48). */

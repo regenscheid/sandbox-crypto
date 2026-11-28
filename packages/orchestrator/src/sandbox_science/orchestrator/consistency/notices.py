@@ -3,7 +3,8 @@
 
 from __future__ import annotations
 
-from typing import Any, Final
+import json
+from typing import Any, Final, cast
 
 from sandbox_science.orchestrator.control.notices import (
     MAX_PER_RUN,
@@ -11,6 +12,7 @@ from sandbox_science.orchestrator.control.notices import (
     NoticeTable,
 )
 
+from .findings import ended_text
 from .store import Json, ReviewStore, clipped
 
 FINDINGS: Final = NoticeTable(
@@ -50,8 +52,8 @@ class FindingNotices:
         self.store.scope(project, session)
 
         def notice(row: tuple[Any, ...]) -> Json:
-            finding, revision, severity, statement, review, status = row
-            return {
+            finding, revision, severity, statement, review, status, ended = row
+            found: Json = {
                 "notice_id": f"{finding}-r{revision}",
                 "finding": finding,
                 "revision": revision,
@@ -61,6 +63,11 @@ class FindingNotices:
                 "statement": clipped(statement, 2048),
                 "detail": "Read review_finding_read for the full finding and evidence.",
             }
+            if ended is not None:
+                # Its re-check's tries ran out: no re-check of it follows (CR-42 as amended).
+                tries = cast(Json, json.loads(ended))
+                found["recheck_ended"] = {**tries, "said": ended_text(tries)}
+            return found
 
         # The latest state is authoritative. A response made before delivery
         # makes the older open notice unnecessary, without hiding its history.
@@ -74,7 +81,8 @@ class FindingNotices:
             batch=20,
             max_chars=max_chars,
             select="""SELECT n.finding_id,n.revision,f.severity,f.statement,f.review_id,
-                f.status
+                f.status,CASE WHEN json_valid(f.recheck) THEN
+                json_extract(f.recheck,'$.ended') END
                 FROM review_notices n JOIN review_findings f USING(finding_id)
                 JOIN review_transitions t ON t.finding_id=n.finding_id
                 AND t.revision=n.revision

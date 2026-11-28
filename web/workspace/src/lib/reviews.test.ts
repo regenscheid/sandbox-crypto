@@ -57,6 +57,21 @@ describe("a run's final review line", () => {
     expect(finalReviewLine({ mode: 'hold', finished: false, complete: true, open: {} })).toBe(
       'Final review: did not finish, before the answer. No open findings. All work reviewed.',
     );
+    // A re-check whose tries ran out is said apart from one still to come (CR-42).
+    expect(
+      finalReviewLine({
+        mode: 'after',
+        outcome: 'passed',
+        finished: true,
+        complete: true,
+        open: { fail: 2 },
+        fixes_claimed: 1,
+        rechecks_ended_count: 1,
+      }),
+    ).toBe(
+      'Final review: passed, after the answer. Open: 2 fail. 1 fix claimed, its re-check ' +
+        'pending. 1 re-check no longer tried: the tries ran out. All work reviewed.',
+    );
     expect(
       finalReviewLine({
         mode: 'hold',

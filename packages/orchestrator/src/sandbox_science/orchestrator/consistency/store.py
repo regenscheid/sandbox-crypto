@@ -15,7 +15,7 @@ import time
 from collections.abc import Callable, Collection, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
-from typing import Any, Final, Literal, cast
+from typing import Any, Final, Literal, NamedTuple, cast
 
 from pydantic import ValidationError
 
@@ -135,6 +135,19 @@ UNREVIEWED_SHOWN: Final = 16
 """The most unreviewed ranges a summary or a final review's record lists."""
 _HANDLE: Final = re.compile(r"(?<![\w-])(?:REF|[ICRADT])-[1-9][0-9]{0,8}(?![\w-])")
 """A ledger entry's handle as a final answer names it."""
+_RECHECK: Final = ("confirmation",)
+"""The kind of review a re-check is."""
+_AUTHOR_WORK: Final = ("checkpoint", "terminal")
+"""The kinds of review of the session's work."""
+
+
+class _Wait(NamedTuple):
+    """A session's recorded wait for the hour's calls (``ReviewStore._waiting``): its
+    event, what it recorded, and when, in epoch seconds."""
+
+    seq: int
+    payload: Json
+    since: float
 
 
 def final_config(config: ReviewConfig) -> ReviewConfig:
@@ -853,18 +866,50 @@ class ReviewStore:
     ) -> Json:
         """What a run's final review found, for its record and the workspace (CR-48): the
         review and how it ended, whether the session's work is reviewed to its end, the
-        open findings by severity, those whose fix waits for its re-check, and the
-        session's position and unreviewed ranges (``coverage``)."""
+        open findings by severity, those whose fix waits for its re-check, those whose
+        re-check is no longer tried, its tries run out, with how each ended (CR-42 as
+        amended), and the session's position and unreviewed ranges (``coverage``)."""
+        from .findings import tries_ended
+
         state = "pending"
         if review is not None:
             state = str(self.run(project, session, review)["state"])
         with self.documents.control.read() as tx:
-            rows = tx.sql.execute(
-                "SELECT severity,count(*),sum(recheck IS NOT NULL) FROM review_findings "
+            db = tx.sql
+            rows = db.execute(
+                "SELECT severity,count(*) FROM review_findings "
                 "WHERE project=? AND session=? AND status='open' "
                 "AND category NOT IN ('math','handle_citation') GROUP BY severity",
                 (project, session),
             ).fetchall()
+            claimed = 0
+            ended: list[Json] = []
+            for finding, severity, statement, queued in db.execute(
+                "SELECT finding_id,severity,statement,recheck FROM review_findings "
+                "WHERE project=? AND session=? AND status='open' AND recheck IS NOT NULL "
+                "AND category NOT IN ('math','handle_citation') ORDER BY rowid",
+                (project, session),
+            ):
+                tries = tries_ended(db, finding, str(stored_json(queued).get("session") or session))
+                if tries is None:
+                    claimed += 1
+                    continue
+                ended.append(
+                    {
+                        "finding": finding,
+                        "severity": severity,
+                        "statement": clipped(statement, 256),
+                        "ended": [t["ended"] for t in cast(list[Json], tries["tries"])],
+                        # The limits other than the hour's that ended them, by name.
+                        "limits": sorted(
+                            {
+                                str(t["limit"])
+                                for t in cast(list[Json], tries["tries"])
+                                if t["ended"] == "limit" and t.get("limit")
+                            }
+                        ),
+                    }
+                )
         coverage = self.coverage(project, session)
         found: list[Json] = []
         if review is not None:
@@ -906,8 +951,11 @@ class ReviewStore:
             "outcome": "pending" if state == "running" else state,
             "finished": state not in ("pending", "running", "dropped", "failed"),
             "complete": coverage["complete"],
-            "open": {severity: count for severity, count, _ in rows},
-            "fixes_claimed": sum(int(claimed or 0) for _, _, claimed in rows),
+            "open": {str(severity): int(count) for severity, count in rows},
+            # A queued re-check waits for its turn; one whose tries ran out is said apart.
+            "fixes_claimed": claimed,
+            "rechecks_ended": ended[:UNREVIEWED_SHOWN],
+            "rechecks_ended_count": len(ended),
             **coverage,
             # A deleted working file is nothing to read, not an item not read.
             "items": {
@@ -1183,36 +1231,48 @@ class ReviewStore:
         after = 0
         while True:
             with self.documents.control.read() as tx:
-                # A try recorded before tries were told apart counts as one with a verdict.
-                rows = tx.sql.execute(
-                    "SELECT f.rowid,f.finding_id,f.revision FROM review_findings f WHERE "
-                    "f.project=:project AND recheck IS NOT NULL "
-                    "AND coalesce(json_extract(recheck,'$.session'),f.session)=:session "
-                    "AND category NOT IN ('math','handle_citation') "
-                    "AND status IN ('open','stale') "
-                    "AND (SELECT count(*) FROM review_finding_history h JOIN review_runs r "
-                    "ON r.review_id=h.review_id WHERE h.finding_id=f.finding_id "
-                    "AND h.answer='inconclusive' AND r.session=:session "
-                    "AND coalesce(json_extract(h.recheck,'$.counted'),1))<:attempts "
-                    "AND (SELECT count(*) FROM review_finding_history h JOIN review_runs r "
-                    "ON r.review_id=h.review_id WHERE h.finding_id=f.finding_id "
-                    "AND h.answer='inconclusive' AND r.session=:session "
-                    "AND coalesce(json_extract(h.recheck,'$.stopped'),0))<:attempts "
-                    "AND NOT EXISTS(SELECT 1 FROM review_confirmation_targets t JOIN "
-                    "review_runs r USING(review_id) WHERE t.finding_id=f.finding_id "
-                    "AND t.revision=f.revision AND r.state='running') "
-                    "AND f.rowid>:after ORDER BY f.rowid LIMIT 100",
-                    {
-                        "project": project,
-                        "session": session,
-                        "attempts": RECHECK_ATTEMPTS,
-                        "after": after,
-                    },
-                ).fetchall()
+                rows = self._targets(tx.sql, project, session, after, 100)
             found.extend((row[1], row[2]) for row in rows)
             if len(rows) < 100:
                 return found
             after = rows[-1][0]
+
+    @staticmethod
+    def _targets(
+        db: sqlite3.Connection, project: str, session: str, after: int, limit: int
+    ) -> list[tuple[int, str, int]]:
+        """A page of ``confirmation_targets``: each queued re-check's finding by its row,
+        after the row ``after``, with its ID and revision."""
+        # A try recorded before tries were told apart counts as one with a verdict.
+        return [
+            (int(row[0]), str(row[1]), int(row[2]))
+            for row in db.execute(
+                "SELECT f.rowid,f.finding_id,f.revision FROM review_findings f WHERE "
+                "f.project=:project AND recheck IS NOT NULL "
+                "AND coalesce(json_extract(recheck,'$.session'),f.session)=:session "
+                "AND category NOT IN ('math','handle_citation') "
+                "AND status IN ('open','stale') "
+                "AND (SELECT count(*) FROM review_finding_history h JOIN review_runs r "
+                "ON r.review_id=h.review_id WHERE h.finding_id=f.finding_id "
+                "AND h.answer='inconclusive' AND r.session=:session "
+                "AND coalesce(json_extract(h.recheck,'$.counted'),1))<:attempts "
+                "AND (SELECT count(*) FROM review_finding_history h JOIN review_runs r "
+                "ON r.review_id=h.review_id WHERE h.finding_id=f.finding_id "
+                "AND h.answer='inconclusive' AND r.session=:session "
+                "AND coalesce(json_extract(h.recheck,'$.stopped'),0))<:attempts "
+                "AND NOT EXISTS(SELECT 1 FROM review_confirmation_targets t JOIN "
+                "review_runs r USING(review_id) WHERE t.finding_id=f.finding_id "
+                "AND t.revision=f.revision AND r.state='running') "
+                "AND f.rowid>:after ORDER BY f.rowid LIMIT :limit",
+                {
+                    "project": project,
+                    "session": session,
+                    "attempts": RECHECK_ATTEMPTS,
+                    "after": after,
+                    "limit": limit,
+                },
+            ).fetchall()
+        ]
 
     def dispatch(
         self,
@@ -1280,17 +1340,23 @@ class ReviewStore:
             classifier = {**(classifier or {}), "final": True, "recheck": True}
         if kind == "confirmation" and not targets and not (recheck_of is not None and dismissals):
             return None
+        # What a re-check may use of the hour, which the session's author work leaves it
+        # once a review of that work has taken a waiting re-check's place (``_reserved``).
+        recheck = window_calls(config, 0, "confirmation")
         if (
             kind == "confirmation"
             and recheck_of is None
             and self._left(project, config) < window_calls(config, 0, kind)
         ):
-            # The re-check waits for the hour to cover every call it may make, queued; the
-            # session's work is reviewed meanwhile, as far as the hour covers it, and with
-            # none waiting, nothing starts and the re-check's wait is recorded (CR-42 as
-            # amended).
-            if not self._estimated_items(project, session, config):
-                self._short(project, session, kind, config)
+            # The re-check waits for the hour to cover every call it may make, queued, and
+            # its wait is recorded. The session's work may be reviewed in its place once,
+            # as far as the hour covers it; after that, only a review that leaves the
+            # re-check its calls starts, and none does while the hour has fewer than the
+            # re-check alone needs (CR-42 as amended).
+            self._short(project, session, kind, config)
+            if self._passed_over(project, session) or not self._estimated_items(
+                project, session, config
+            ):
                 return None
             kind = "checkpoint"
         if recheck_of is None and self._short(project, session, kind, config):
@@ -1301,7 +1367,7 @@ class ReviewStore:
             # A backlog is skipped past eight grown windows of the configured window, however
             # far the hour lets this one grow: a short hour defers, it never skips (CR-49).
             grown = min(config.max_feed_items * WINDOW_GROWTH, _FEED_ITEMS_BOUND)
-            config = self._grown(project, session, config)
+            config = self._grown(project, session, config, recheck)
         plan = self._plan(
             project,
             session,
@@ -1347,30 +1413,42 @@ class ReviewStore:
                 config=config,
                 config_revision=config_revision,
                 classifier=classifier,
+                recheck=recheck,
             )
         return review if committed else None
 
-    def _grown(self, project: str, session: str, config: ReviewConfig) -> ReviewConfig:
+    def _grown(
+        self, project: str, session: str, config: ReviewConfig, recheck: int
+    ) -> ReviewConfig:
         """A checkpoint's settings for the backlog after the watermark (``window_config``),
-        grown only as far as the calls left in the project's hour cover, or ``config``
-        while a failed window waits for its retry, whose window shrinks."""
+        grown only as far as the calls left in the project's hour cover, less those it
+        leaves the session's re-check (``_reserved``, of ``recheck``), or ``config`` while
+        a failed window waits for its retry, whose window shrinks."""
         with self.documents.control.read() as tx:
-            window = snapshot_reads.dispatch_window(tx.sql, project, session)
+            db = tx.sql
+            window = snapshot_reads.dispatch_window(db, project, session)
             if window.retry is not None or window.failures:
                 return config
-            waiting = snapshot_reads.backlog(tx.sql, project, session, window.watermark)
-            hourly, held = self._spent(tx.sql, project)
-        return window_config(config, waiting, config.calls_per_hour - hourly - held)
+            waiting = snapshot_reads.backlog(db, project, session, window.watermark)
+            hourly, held = self._spent(db, project)
+            reserved = self._reserved(db, project, session, recheck)
+        return window_config(config, waiting, config.calls_per_hour - hourly - held - reserved)
 
     def _short(self, project: str, session: str, kind: ReviewType, config: ReviewConfig) -> bool:
         """Whether the project's hour has fewer calls left than a review of ``kind`` would
-        need (``_estimated``), which defers it (``_deferred``) before its snapshot is
+        need (``_estimated``), with, for author work, those it leaves the session's
+        re-check (``_reserved``), which defers it (``_deferred``) before its snapshot is
         planned; the review as planned is checked again when it is committed."""
         with self.documents.control.write() as tx:
             db = tx.sql
             self._window(db, project, session)
             needed = self._estimated(db, project, session, kind, config)
-            return self._deferred(db, project, session, config, needed, kind)
+            reserved = (
+                0
+                if kind == "confirmation"
+                else self._reserved(db, project, session, window_calls(config, 0, "confirmation"))
+            )
+            return self._deferred(db, project, session, config, needed + reserved, kind, reserved)
 
     @staticmethod
     def _estimated(
@@ -1966,10 +2044,12 @@ class ReviewStore:
         config: ReviewConfig,
         config_revision: str,
         classifier: Json | None,
+        recheck: int = 0,
     ) -> bool:
         """Commit the planned review, unless its window, a pinned response body or its
-        macro context changed since, a review is already running, or its confirmation
-        failed too often."""
+        macro context changed since, a review is already running, its confirmation failed
+        too often, or the project's hour no longer has the calls it needs, with those an
+        author-work review leaves the session's re-check (``_reserved``, of ``recheck``)."""
         self._window(db, project, session)
         window = plan.window
         actual = db.execute(
@@ -2003,11 +2083,15 @@ class ReviewStore:
             return False
         final = (classifier or {}).get("final") is True
         # A final review has a budget of its own; the hourly calls limit the run's others,
-        # each starting only with the calls its window needs (CR-31 as amended).
-        if not final and self._deferred(
-            db, project, session, config, self._needs(db, project, session, plan, config), plan.kind
-        ):
-            return False
+        # each starting only with the calls its window needs (CR-31 as amended), an
+        # author-work review with those it leaves a re-check it took the place of (CR-42).
+        if not final:
+            reserved = (
+                0 if plan.kind == "confirmation" else self._reserved(db, project, session, recheck)
+            )
+            needed = self._needs(db, project, session, plan, config) + reserved
+            if self._deferred(db, project, session, config, needed, plan.kind, reserved):
+                return False
         db.execute(
             """INSERT INTO review_runs(review_id,project,session,kind,author_run,owner,state,
           start_seq,end_seq,created,lease_until,alias,rubric,config,config_revision,classifier,
@@ -2072,6 +2156,17 @@ class ReviewStore:
             "UPDATE review_windows SET last_dispatch=?,requested=0 WHERE project=? AND session=?",
             (self.clock(), project, session),
         )
+        if (
+            plan.kind != "confirmation"
+            and self._waiting(db, project, session, _RECHECK) is not None
+            and self._targets(db, project, session, 0, 1)
+        ):
+            # A review of the session's work while its re-check waits leaves the re-check
+            # asked for: the next safe point after it tries it again (CR-42 as amended).
+            db.execute(
+                "UPDATE review_windows SET requested=1 WHERE project=? AND session=?",
+                (project, session),
+            )
         # What the review is not given is said, not walked (CR-48, CR-49): a checkpoint's
         # skipped backlog, past which the watermark moves now, and a final review's ranges
         # its budget left out.
@@ -2125,15 +2220,18 @@ class ReviewStore:
         config: ReviewConfig,
         needed: int,
         kind: ReviewType,
+        reserved: int = 0,
     ) -> bool:
         """Whether the project's hour has fewer calls left than a review of ``kind`` needs
-        (``needed``, ``window_calls``; lab 38, CR-31 as amended): what the last hour's
-        calls and the project's running reviews hold is spent (``_spent``). Then no review
-        starts, and the session's work waits as one pending review, covering all of it
-        since the last, which the next safe point or run boundary starts once the calls
-        are left. A deferral is recorded once until a review is dispatched again, one the
-        user asked for included, with the calls it needs; the session's review list gives
-        them as they stand when it is read (``listing``)."""
+        (``needed``, ``window_calls``, of which ``reserved`` an author-work review leaves
+        the session's re-check; lab 38, CR-31 as amended): what the last hour's calls and
+        the project's running reviews hold is spent (``_spent``). Then no review starts,
+        and the session's work waits as one pending review, covering all of it since the
+        last, which the next safe point or run boundary starts once the calls are left; or
+        its re-check waits, queued. A wait is recorded once until a review of its kind, a
+        re-check or one of the session's work, is dispatched again, one the user asked
+        for included, with the calls it needs; the session's review list gives them as
+        they stand when it is read (``listing``)."""
         hourly, held = self._spent(db, project)
         if config.calls_per_hour - hourly - held >= needed:
             return False
@@ -2141,13 +2239,8 @@ class ReviewStore:
             "UPDATE review_windows SET requested=1 WHERE project=? AND session=?",
             (project, session),
         )
-        said = self.review_log.recent(db, project, session, "review.deferred", 1)
-        started = self.review_log.recent(db, project, session, "review.dispatched", 1)
-        if (
-            not said
-            or (started and started[0].seq > said[0].seq)
-            or said[0].payload.get("reason") != "calls_per_hour"
-        ):
+        kinds = _RECHECK if kind == "confirmation" else _AUTHOR_WORK
+        if self._waiting(db, project, session, kinds) is None:
             # No review exists yet: the event is the session's.
             self.review_log.append(
                 db,
@@ -2161,11 +2254,88 @@ class ReviewStore:
                     "calls": hourly,
                     "running": held,
                     "needed": needed,
+                    **({"reserved": reserved} if reserved else {}),
                     "limit": config.calls_per_hour,
                 },
                 datetime.fromtimestamp(self.clock(), UTC),
             )
         return True
+
+    @staticmethod
+    def _waiting(
+        db: sqlite3.Connection, project: str, session: str, kinds: Sequence[str]
+    ) -> _Wait | None:
+        """The session's recorded wait for the hour's calls of a review of ``kinds``
+        (``_deferred``) when no review that answers it was dispatched after it: its
+        re-check's (``_RECHECK``), which a re-check under the hourly calls answers, not the
+        one after a final review's answering turn, which holds its own findings only; or
+        its author work's (``_AUTHOR_WORK``), which any review of that work answers, a
+        final review included."""
+        wanted = dump(list(kinds))
+        row = db.execute(
+            "SELECT seq,time,payload FROM control_events WHERE project=? "
+            "AND subject_type='review' AND session=? AND kind='review.deferred' "
+            "AND json_extract(payload,'$.reason')='calls_per_hour' "
+            "AND coalesce(json_extract(payload,'$.type'),'checkpoint') IN "
+            "(SELECT value FROM json_each(?)) ORDER BY seq DESC LIMIT 1",
+            (project, session, wanted),
+        ).fetchone()
+        if row is None or ReviewStore._dispatched_since(
+            db, project, session, kinds, row[0], hourly=kinds == _RECHECK
+        ):
+            return None
+        return _Wait(int(row[0]), stored_json(row[2]), datetime.fromisoformat(row[1]).timestamp())
+
+    @staticmethod
+    def _dispatched_since(
+        db: sqlite3.Connection,
+        project: str,
+        session: str,
+        kinds: Sequence[str],
+        seq: int,
+        *,
+        hourly: bool = False,
+    ) -> bool:
+        """Whether a review of the session of one of ``kinds`` was dispatched after the
+        event ``seq``; with ``hourly``, one under the project's hourly calls, not a run's
+        final review or the re-check after it (CR-48)."""
+        return (
+            db.execute(
+                "SELECT 1 FROM control_events WHERE project=? AND subject_type='review' "
+                "AND session=? AND kind='review.dispatched' AND seq>? "
+                "AND json_extract(payload,'$.type') IN (SELECT value FROM json_each(?)) "
+                "AND (? OR json_extract(payload,'$.final') IS NULL) LIMIT 1",
+                (project, session, seq, dump(list(kinds)), int(not hourly)),
+            ).fetchone()
+            is not None
+        )
+
+    def _passed_over(self, project: str, session: str) -> bool:
+        """Whether a review of the session's work took the place of its waiting re-check
+        (``_passed_over_in``)."""
+        with self.documents.control.read() as tx:
+            return self._passed_over_in(tx.sql, project, session)
+
+    @staticmethod
+    def _passed_over_in(db: sqlite3.Connection, project: str, session: str) -> bool:
+        """Whether the session's re-check waits for the hour's calls (``_waiting``) and a
+        review of its work under those calls was dispatched after its wait was recorded:
+        one took its place while it waited (CR-42 as amended). A run's final review, with
+        a budget of its own, takes none of the calls the re-check waits for."""
+        wait = ReviewStore._waiting(db, project, session, _RECHECK)
+        return wait is not None and ReviewStore._dispatched_since(
+            db, project, session, _AUTHOR_WORK, wait.seq, hourly=True
+        )
+
+    def _reserved(self, db: sqlite3.Connection, project: str, session: str, recheck: int) -> int:
+        """The calls of the project's hour a review of the session's work leaves its
+        re-check (CR-42 as amended): once one has taken the place of the re-check while it
+        waits for the hour's calls (``_passed_over_in``), every call the re-check may make
+        (``recheck``), while it is still queued; otherwise none. A re-check waits behind
+        the session's work once, then the session's work waits behind it."""
+        if not self._passed_over_in(db, project, session):
+            return 0
+        return recheck if self._targets(db, project, session, 0, 1) else 0
 
     def _hourly(self, db: sqlite3.Connection, project: str) -> int:
         """The project's reviewer calls in the last hour, over all its sessions."""
@@ -2202,11 +2372,12 @@ class ReviewStore:
         config: ReviewConfig,
     ) -> int:
         """The calls the planned review needs left in the project's hour (``window_calls``):
-        a re-check's the least, an author-work review's by the new items its window holds."""
+        a re-check every call it may make, as when it was dispatched; an author-work
+        review by the new items its window holds."""
         if plan.kind == "confirmation":
-            return window_calls(config, 0)
+            return window_calls(config, 0, "confirmation")
         (items,) = snapshot_reads.items_in(db, project, session, [(plan.first, plan.selected_end)])
-        return window_calls(config, items)
+        return window_calls(config, items, plan.kind)
 
     def off(self, project: str, session: str, reason: str) -> bool:
         """Record that the session's reviews are off, and why, once: not when its latest
@@ -2899,31 +3070,57 @@ class ReviewStore:
         return min(left)
 
     def refusal(
-        self, project: str, session: str, review: str, estimated_tokens: int
+        self,
+        project: str,
+        session: str,
+        review: str,
+        estimated_tokens: int,
+        *,
+        told: str | None = None,
     ) -> tuple[str, str]:
         """Why ``reserve_call`` refused a call of ``estimated_tokens``: the limit
         (``state``, ``calls_per_hour``, ``calls`` or ``tokens``), and in words, with what
-        the review and the project used of it, for its summary (lab 38)."""
+        the review and the project used of it, for its summary (lab 38). With ``told``,
+        the limit the review was told left it no call after its last, which is the one
+        given (CR-42 as amended). Otherwise the one that refuses the call now; when none
+        does, the hourly calls, the one limit that lapses, which refused it before the
+        hour rolled over."""
         found = self.run(project, session, review)
         config = ReviewConfig.model_validate(found["config"])
         with self.documents.control.read() as tx:
             hourly = self._hourly(tx.sql, project)
         used = max(found["estimated_tokens"], found["input_tokens"] + found["output_tokens"])
         calls = f"after {found['calls']} {'call' if found['calls'] == 1 else 'calls'}"
-        if found["state"] != "running":
+        if told is None and found["state"] != "running":
             return "state", f"The review was no longer running ({found['state']}) {calls}."
-        if hourly >= config.calls_per_hour and not is_final(found):
-            return "calls_per_hour", (
+        limit = told
+        if limit is None:
+            if hourly >= config.calls_per_hour and not is_final(found):
+                limit = "calls_per_hour"
+            elif found["calls"] >= config.max_turns:
+                limit = "calls"
+            elif config.token_budget is not None and used + estimated_tokens > config.token_budget:
+                limit = "tokens"
+            else:
+                limit = "calls_per_hour"
+        if limit == "calls":
+            return limit, (
+                f"The review's call limit was reached: {config.max_turns} calls without an outcome."
+            )
+        if limit == "tokens":
+            return limit, (
+                f"The review's token budget was reached: {used:,} of "
+                f"{config.token_budget or 0:,} tokens used {calls}, and the next call needed "
+                f"about {estimated_tokens:,} more."
+            )
+        if hourly >= config.calls_per_hour:
+            return limit, (
                 f"The project's reviewer call cap was reached: {hourly} of "
                 f"{config.calls_per_hour} calls in the last hour, {calls} of this review."
             )
-        if found["calls"] >= config.max_turns:
-            return "calls", (
-                f"The review's call limit was reached: {config.max_turns} calls without an outcome."
-            )
-        return "tokens", (
-            f"The review's token budget was reached: {used:,} of {config.token_budget or 0:,} "
-            f"tokens used {calls}, and the next call needed about {estimated_tokens:,} more."
+        return limit, (
+            f"The project's reviewer call cap was reached: {config.calls_per_hour} calls in "
+            f"an hour, {calls} of this review; the hour has rolled over since."
         )
 
     def call_provenance(self, project: str, session: str, review: str, call: int) -> ProvenanceRead:
@@ -3428,19 +3625,37 @@ class ReviewStore:
             started = self.review_log.recent(db, project, session, "review.dispatched", 1)
             waiting = (
                 {**deferred[0].payload, "since": deferred[0].time.timestamp()}
-                if deferred and (not started or started[0].seq < deferred[0].seq)
+                if deferred
+                and (not started or started[0].seq < deferred[0].seq)
+                and deferred[0].payload.get("reason") != "calls_per_hour"
                 else None
             )
-            if waiting is not None and waiting.get("reason") == "calls_per_hour":
+            # A wait for the hour's calls lasts until a review of its kind is dispatched:
+            # the session's re-check's while it is queued, which its work waits behind once
+            # a review of that work took its place, or else its work's (CR-42 as amended).
+            hour = self._waiting(db, project, session, _RECHECK)
+            if hour is None or not self._targets(db, project, session, 0, 1):
+                hour = self._waiting(db, project, session, _AUTHOR_WORK)
+            if hour is not None:
                 # Recorded once; its calls are given as they stand now (CR-31 as amended).
-                kind = cast(ReviewType, waiting.get("type") or "checkpoint")
+                kind = cast(ReviewType, hour.payload.get("type") or "checkpoint")
                 hourly, held = self._spent(db, project)
-                waiting.update(
-                    calls=hourly,
-                    running=held,
-                    needed=self._estimated(db, project, session, kind, config),
-                    limit=config.calls_per_hour,
+                reserved = (
+                    0
+                    if kind == "confirmation"
+                    else self._reserved(
+                        db, project, session, window_calls(config, 0, "confirmation")
+                    )
                 )
+                waiting = {
+                    **{k: v for k, v in hour.payload.items() if k != "reserved"},
+                    "since": hour.since,
+                    "calls": hourly,
+                    "running": held,
+                    "needed": self._estimated(db, project, session, kind, config) + reserved,
+                    **({"reserved": reserved} if reserved else {}),
+                    "limit": config.calls_per_hour,
+                }
             # Reviews off, and none dispatched since: the session's work goes unreviewed.
             stopped = self.review_log.recent(db, project, session, "review.off", 1)
             off = (

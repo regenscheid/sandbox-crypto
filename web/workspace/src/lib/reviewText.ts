@@ -148,15 +148,28 @@ export function unreviewedText(window: Json): string {
   return `Feed entries ${text(found['start'])} to ${text(found['end'])} were left unreviewed after ${failures} failed reviews.`;
 }
 
-/** Why the session's next review waits (lab 38): the reviewer's hourly calls are spent. */
+/**
+ * Why the session's next review waits (lab 38): the reviewer's hourly calls are spent. A
+ * re-check waits for every call it may make; once a review of the session's work took
+ * its place, that work waits too, until it can leave the re-check its calls (CR-42).
+ */
 export function waitingText(waiting: Json): string {
   const found =
     typeof waiting === 'object' && waiting !== null && !Array.isArray(waiting) ? waiting : {};
-  return (
+  const used =
     `The project's reviewer used ${text(found['calls'])} of its ${text(found['limit'])} ` +
-    `calls in the hour before ${when(found['since'] as number | undefined)}. The session's ` +
-    'work since its last review waits for one review, which starts at the next run once ' +
-    'calls are left.'
+    `calls in the hour before ${when(found['since'] as number | undefined)}.`;
+  if (found['type'] === 'confirmation')
+    return (
+      `${used} A re-check of the session's findings waits for the ${text(found['needed'])} ` +
+      "calls it may make, and starts at the next run once they are left; the session's " +
+      'work is reviewed in its place at most once meanwhile.'
+    );
+  const reserved = text(found['reserved']);
+  return (
+    `${used} The session's work since its last review waits for one review, which starts ` +
+    'at the next run once calls are left' +
+    (reserved ? `, with ${reserved} of them left for the re-check waiting before it.` : '.')
   );
 }
 

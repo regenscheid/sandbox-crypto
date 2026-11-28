@@ -123,6 +123,43 @@ describe('the finding card', () => {
     ]);
   });
 
+  it('says plainly when a re-check is no longer tried, why, and what the owner can do', () => {
+    // CR-42 as amended: the queue entry stays, its tries spent; the card must not say queued.
+    const tries = [
+      { review: 'rv-1', ended: 'hour' as const, limit: 'calls_per_hour' },
+      { review: 'rv-2', ended: 'limit' as const, limit: 'time' },
+      { review: 'rv-3', ended: 'restart' as const },
+    ];
+    expect(
+      queuedText({
+        recheck: { cause: 'fix', attempts: 0 } as never,
+        recheck_ended: { session: 's', bound: 'stopped', attempts: 3, tries },
+        at_bound: false,
+      }),
+    ).toEqual([
+      'Its re-check is no longer tried in this session: its 3 tries ran out (1 cut short by ' +
+        "the project's hourly reviewer calls, 1 ended by a limit of the review (time), 1 lost " +
+        'to a restart).',
+      'Decide it yourself: set it fixed if the fix holds, or dismiss it with a reason. For ' +
+        "later re-checks, raise the project's hourly reviewer calls; raise the review limit " +
+        'that ended them (time).',
+    ]);
+    const undecided = Array.from({ length: 3 }, (_, n) => ({
+      review: `rv-${n}`,
+      ended: 'undecided' as const,
+    }));
+    expect(
+      queuedText({
+        recheck: { cause: 'revision' } as never,
+        recheck_ended: { session: 's', bound: 'verdicts', attempts: 3, tries: undecided },
+      }),
+    ).toEqual([
+      'Its re-check is no longer tried in this session: its 3 tries ran out (3 reached a ' +
+        'verdict without deciding it).',
+      'Decide it yourself: set it fixed if the fix holds, or dismiss it with a reason.',
+    ]);
+  });
+
   it('shows the latest re-check with its answer, reviewer, evidence and places', () => {
     const latest = {
       review: 'rv-2',

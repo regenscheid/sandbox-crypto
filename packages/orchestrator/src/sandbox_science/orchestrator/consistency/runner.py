@@ -577,9 +577,10 @@ class ReviewerRunner:
         size = len(dump(messages))
         for _ in range(self.config.max_turns):
             if self.last is not None:
-                # It was told its last call had come, and that call gave no verdict.
-                limit, why = await self._spent(self.last, messages)
-                await self._finish("capped", why, limit=limit)
+                # It was told its last call had come, and that call gave no verdict: the
+                # limit it was told ended it, whatever the hour holds by now.
+                why = await self._spent(self.last, messages)
+                await self._finish("capped", why, limit=self.last)
                 return
             encoded = dump(messages)
             self.growth = max(self.growth, len(encoded) - size)
@@ -839,18 +840,20 @@ class ReviewerRunner:
             owner=self.owner,
         )
 
-    async def _spent(self, limit: str, messages: Sequence[Message]) -> tuple[str, str]:
-        """Why a review whose announced last call gave no verdict ended: the limit, as the
-        store finds it for those it counts, and the store's words or the estimated
-        bound's."""
+    async def _spent(self, limit: str, messages: Sequence[Message]) -> str:
+        """Why a review whose announced last call gave no verdict ended, in words: the
+        limit it was told left no call after that one (``limit``, as ``_budget`` told it),
+        in the store's words for those it counts, told which (``refusal``), and else the
+        estimated bound's. It is the limit it was told, never one read again: the hour can
+        roll over during that call (CR-42 as amended)."""
         if limit in ("calls", "calls_per_hour", "tokens"):
             estimate = self._estimate(messages, dump(messages))
-            found, why = await threaded(
-                self.store.refusal, self.project, self.session, self.review, estimate
+            _, why = await threaded(
+                self.store.refusal, self.project, self.session, self.review, estimate, told=limit
             )
-            return found, why + " Recorded findings are retained."
+            return why + " Recorded findings are retained."
         bound = "context bound" if limit == "context" else "time budget"
-        return limit, (
+        return (
             f"The review's {bound} left no call after its last{await self._calls()}, which "
             "gave no verdict. Recorded findings are retained."
         )

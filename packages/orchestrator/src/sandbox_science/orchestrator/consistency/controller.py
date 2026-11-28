@@ -1394,6 +1394,8 @@ class Reviews(TurnHook):
                         **cast(Json, final),
                         "open": found["open"],
                         "fixes_claimed": found["fixes_claimed"],
+                        "rechecks_ended": found["rechecks_ended"],
+                        "rechecks_ended_count": found["rechecks_ended_count"],
                     }
 
     def summary(self) -> object | None:
