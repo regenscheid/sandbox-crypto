@@ -213,6 +213,8 @@ def release(
     if not apply:
         with inventory.documents.control.read() as tx:
             return _decided(tx.sql, transfer, verified, clock)
+    if verified and transfer.sha256 is not None:
+        verified = _archived(inventory, Blob(transfer.sha256, transfer.bytes))
     with inventory.documents.control.write() as tx:
         db = tx.sql
         current = _one(db, clock.now(), identity)
@@ -239,6 +241,19 @@ def _verified(inventory: ArtifactInventory, transfer: HeldTransfer) -> bool:
             return True
     except (DocumentError, ValueError):
         return False
+
+
+def _archived(inventory: ArtifactInventory, blob: Blob) -> bool:
+    """Whether, with S3 backing, the blob's remote copy is uploaded and reads back whole,
+    as it must be before a publication commits and its acknowledgement lets the worker
+    free its replica (durable-artifact-blobs); always so without backing."""
+    try:
+        if inventory.blobs.backing is None:
+            return True
+        inventory.blobs.archive(blob)
+    except DocumentError:
+        return False
+    return True
 
 
 def _decided(

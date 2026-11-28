@@ -439,8 +439,9 @@ exiting 1, while the project may still be using the reservation: a run of the pr
 holds a live lease, an active reservation this version made in the project is held
 less than `HELD_SECONDS`, or, for an upload, a request owns its upload ID. It completes
 the publication the reservation was made for when it still can (that operation is still
-a pinned transfer of the reservation's bytes, the installed blob verifies, and the
-quota admits the revision); its worker acknowledgement is then pending, for the next
+a pinned transfer of the reservation's bytes, the installed blob verifies, with S3
+backing its remote copy is uploaded and read back first, as for any publication, and
+the quota admits the revision); its worker acknowledgement is then pending, for the next
 run or `acknowledge`. Otherwise it deletes only the reservation, never the bytes, and
 marks the publications still pinned to its bytes failed (`released by an operator:
 <reason>`), so that a retry of one starts fresh. An upload's reservation is deleted

@@ -14,7 +14,9 @@ from pathlib import Path
 import pytest
 
 from sandbox_science.contracts.slots import HELD_SECONDS
+from sandbox_science.orchestrator import artifact_s3
 from sandbox_science.orchestrator.artifact_blobs import Blob
+from sandbox_science.orchestrator.artifact_config import install as configure
 from sandbox_science.orchestrator.artifacts import RELEASED, ArtifactInventory, ArtifactLimits
 from sandbox_science.orchestrator.cli_artifacts import main
 from sandbox_science.orchestrator.control import migrations
@@ -26,6 +28,7 @@ from sandbox_science.testing import FakeClock
 
 from .test_artifact_blobs import install
 from .test_artifact_inventory import SOURCE, snapshot
+from .test_artifact_s3 import SETTINGS, FakeS3, SDKError
 from .test_uploads import prepared
 
 PDF = b"%PDF the paper the agent downloaded"
@@ -195,6 +198,55 @@ def test_a_release_completes_the_publication_its_reservation_was_made_for(
         assert tx.sql.execute("SELECT outcome FROM transfer_releases").fetchall() == [
             ("completed",)
         ]
+
+
+def _unarchived(inventory: ArtifactInventory, data: bytes, operation: str) -> tuple[str, Blob]:
+    """A publication whose blob was installed but whose remote copy failed: its
+    reservation orphaned, its operation still a pinned transfer."""
+    worker = snapshot(data, id=f"art-{operation}")
+    inventory.begin(SOURCE, operation, "out.bin", None)
+    inventory.pin(SOURCE, operation, "out.bin", None, worker)
+    identity = inventory.reserve_transfer(
+        "p1", len(data), worker.sha256, actor="s1", operation=operation
+    )
+    blob = Blob(worker.sha256, len(data))
+    writer = inventory.blobs.writer(blob)
+    writer.write(data)
+    with pytest.raises(DocumentError, match="archival failed"):
+        writer.commit()
+    writer.discard()
+    assert writer.installed
+    assert inventory.release_transfer("p1", identity, installed=blob) == "orphaned"
+    return identity, blob
+
+
+def test_a_release_completes_only_once_the_remote_copy_reads_back(
+    inventory: ArtifactInventory, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With S3 backing a publication succeeds only once its bytes are uploaded and read
+    back; so does an operator's completion, before its acknowledgement lets the worker
+    free its replica. A remote that refuses leaves the release a release."""
+    remote = FakeS3()
+    monkeypatch.setattr(artifact_s3, "connect", lambda *_: (remote, (SDKError,)))
+    configure(inventory.blobs.root, SETTINGS)
+
+    def refuse() -> None:
+        raise SDKError(503)
+
+    remote.on_put = refuse
+    first, blob = _unarchived(inventory, b"bytes the remote never took", "first")
+    second, other = _unarchived(inventory, b"bytes the remote takes later", "second")
+    done = release(inventory, first, reason="the remote is down", apply=True, clock=clock)
+    assert (done.action, done.applied, done.failed) == ("release", True, ("first",))
+    assert SETTINGS.key(blob.sha256) not in remote.objects
+    with inventory.documents.control.read() as tx:
+        assert tx.sql.execute("SELECT count(*) FROM artifact_retention_outbox").fetchone() == (0,)
+    remote.on_put = None
+    done = release(inventory, second, reason="the remote is back", apply=True, clock=clock)
+    assert (done.action, done.completed) == ("complete", "second")
+    assert remote.objects[SETTINGS.key(other.sha256)] == b"bytes the remote takes later"
+    with inventory.documents.control.read() as tx:
+        assert tx.sql.execute("SELECT count(*) FROM artifact_retention_outbox").fetchone() == (1,)
 
 
 def test_a_publication_that_cannot_complete_now_is_released_instead(
