@@ -37,7 +37,7 @@ from sandbox_science.contracts import (
 from sandbox_science.contracts.child_environments import RetainedFile, is_child_environment
 from sandbox_science.contracts.context import ExecutionAuthority
 from sandbox_science.contracts.logs import log_context
-from sandbox_science.contracts.permission_requests import PermissionSupersession
+from sandbox_science.contracts.permission_requests import PermissionRefusal, PermissionSupersession
 from sandbox_science.contracts.recovery import RecoveryFence
 from sandbox_science.contracts.worker import Language
 
@@ -76,7 +76,7 @@ from .continuity.records import Ownership, WorkRecords, authority
 from .continuity.resources import ResourceRequests
 from .continuity.transient import classify
 from .control import ControlError, ControlStore
-from .control.errors import NOT_FOUND
+from .control.errors import CONFLICT, NOT_FOUND, UNAVAILABLE
 from .delegation import prompt as delegated_prompt
 from .delegation.child_inputs import InventoryContent
 from .delegation.environments import (
@@ -2247,6 +2247,25 @@ class Harness:
             clock=self.clock,
         )
 
+    async def _refuse(self, project: str, request: int) -> None:
+        """Have the worker deny permission request ``request``, a child's call of
+        ``project``, for the parent that withdraws it, while nobody answered it (D99): a
+        conflict, when the user answered it first, is the parent's ``ControlError``."""
+        try:
+            await self.client.refuse_permission_request(
+                request, PermissionRefusal(project_id=project)
+            )
+        except WorkerAPIError as error:
+            if error.kind == "conflict":
+                raise ControlError(
+                    CONFLICT,
+                    f"request {request} no longer waits: {error.message}; the call goes on "
+                    "as it was answered",
+                ) from None
+            raise ControlError(
+                UNAVAILABLE, f"request {request} was not withdrawn: {error.message}"
+            ) from None
+
     async def _supersede(self, project: str, superseded: int, request: int) -> None:
         """Have the worker withdraw permission request ``superseded``, which a held call of
         ``project`` waited on, for ``request``, a later request of the same call under
@@ -2570,6 +2589,7 @@ class Harness:
                 chat.arrived if chat is not None and admitted.request.delegation is None else None
             ),
             requests=ChildRequests(stores.projects.control, clock=self.clock),
+            refuse=functools.partial(self._refuse, context.project_id),
             clock=self.clock,
         )
         resources = (

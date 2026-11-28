@@ -235,3 +235,16 @@ class PermissionSuperseded(Contract):
     """The request withdrawn."""
     by: Annotated[int, Field(ge=1)]
     """The request the call waits on in its place."""
+
+
+class PermissionRefusal(Contract):
+    """Deny MCP permission request ``seq`` (the route's), one call's, for the run that
+    delegated its caller (D99), while nobody has answered it: a request ends one way only,
+    so the user's answer and this refusal never both land."""
+
+    project_id: Identifier
+
+
+class PermissionRefused(Contract):
+    seq: Annotated[int, Field(ge=1)]
+    """The request denied."""

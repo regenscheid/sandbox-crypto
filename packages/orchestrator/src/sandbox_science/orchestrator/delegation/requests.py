@@ -10,10 +10,13 @@ workspace's card in the session's chat shows them beside the request, and the pa
 told through the agent mailbox.
 
 The parent may withdraw a request, never approve it. A withdrawal only refuses: the
-workspace then denies that one call and no longer shows its card, so the
-child's call ends as a denied one does. Only the user approves (DA-8, PD-16). Records
-are kept: a request's attribution, words and times never change once written, and a
-withdrawal or end is written once.
+worker denies that one call, and the workspace no longer shows its card, so the child's
+call ends as a denied one does. Only the user approves (DA-8, PD-16). A request ends one
+way only: the worker takes the user's answer and the parent's refusal under one lock,
+refusing whichever comes second, and the withdrawal is recorded here only once the worker
+took it, so the parent and the call see the same end. Records are kept: a request's
+attribution, words and times never change once written, and a withdrawal or end is
+written once.
 """
 
 from __future__ import annotations
@@ -222,29 +225,66 @@ class ChildRequests:
                 (self._now(), project, session, request, run),
             )
 
-    def withdraw(
+    def _waiting(
+        self,
+        db: sqlite3.Connection,
+        project: str,
+        session: str,
+        *,
+        parent: str,
+        delegation: str,
+        request: int,
+        refused: bool,
+    ) -> ChildRequest:
+        found = self._get(db, project, session, request)
+        if found is None or found.delegation_id != delegation:
+            raise ControlError(
+                NOT_FOUND, f"no request {request} of delegation {delegation!r} waits"
+            )
+        if found.parent != parent:
+            raise ControlError(
+                CONFLICT,
+                "not_permitted_for_role: only the run that delegated the child may "
+                "withdraw its request",
+            )
+        if found.withdrawn_by is None and found.ended_at is not None and not refused:
+            raise ControlError(CONFLICT, f"request {request} no longer waits")
+        return found
+
+    def waiting(
         self, project: str, session: str, *, parent: str, delegation: str, request: int
+    ) -> ChildRequest:
+        """``parent``'s direct child's request ``request``, while it waits or once withdrawn:
+        what ``withdraw`` checks before the worker is asked to refuse it."""
+        with self.control.read() as tx:
+            return self._waiting(
+                tx.sql, project, session, parent=parent, delegation=delegation,
+                request=request, refused=False,
+            )  # fmt: skip
+
+    def withdraw(
+        self,
+        project: str,
+        session: str,
+        *,
+        parent: str,
+        delegation: str,
+        request: int,
+        refused: bool = False,
     ) -> ChildRequest:
         """The parent ``parent`` withdraws its direct child's waiting request. Only the
         run that delegated the child may; a request that no longer waits is refused, and
-        one withdrawn already is the same withdrawal."""
+        one withdrawn already is the same withdrawal. With ``refused``, the worker denied
+        the call for this withdrawal first (D99): it is the withdrawal's, even should the
+        child's wait have ended on that denial since."""
         with self.control.write() as tx:
             db = tx.sql
-            found = self._get(db, project, session, request)
-            if found is None or found.delegation_id != delegation:
-                raise ControlError(
-                    NOT_FOUND, f"no request {request} of delegation {delegation!r} waits"
-                )
-            if found.parent != parent:
-                raise ControlError(
-                    CONFLICT,
-                    "not_permitted_for_role: only the run that delegated the child may "
-                    "withdraw its request",
-                )
+            found = self._waiting(
+                db, project, session, parent=parent, delegation=delegation, request=request,
+                refused=refused,
+            )  # fmt: skip
             if found.withdrawn_by is not None:
                 return found
-            if found.ended_at is not None:
-                raise ControlError(CONFLICT, f"request {request} no longer waits")
             db.execute(
                 "UPDATE child_requests SET withdrawn_by=?, withdrawn_at=? WHERE project_id=? "
                 "AND session_id=? AND request=?",

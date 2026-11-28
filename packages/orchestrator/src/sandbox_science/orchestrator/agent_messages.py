@@ -676,10 +676,15 @@ class AgentMailbox(TurnHook):
         may_message_child: bool,
         user_arrived: Callable[[], Awaitable[None]] | None = None,
         requests: ChildRequests | None = None,
+        refuse: Callable[[int], Awaitable[None]] | None = None,
         clock: Clock = SYSTEM_CLOCK,
     ) -> None:
         """``requests`` are the children's requests that wait for the user: with them, a
-        run that may message its children may also withdraw theirs (D99)."""
+        run that may message its children may also withdraw theirs (D99). ``refuse`` has
+        the worker deny a request for this run while nobody answered it, ``ControlError``
+        (conflict) when the user did first: with it, the user's answer and a withdrawal
+        never both land."""
+        self.refuse = refuse
         self.store, self.context, self.run = store, context, run
         self.delegation, self.clock = delegation, clock
         self.user_arrived = user_arrived
@@ -828,13 +833,28 @@ class AgentMailbox(TurnHook):
         if self.requests is None:
             raise ControlError(CONFLICT, "this run has no child requests to withdraw")
         request = Withdrawal.model_validate(args)
+        project, session = self.context.project_id, self.context.session_id
+        if self.refuse is not None:
+            found = await threaded(
+                self.requests.waiting,
+                project,
+                session,
+                parent=self.run,
+                delegation=request.delegation_id,
+                request=request.permission_request,
+            )
+            if found.withdrawn_by is None:
+                # The worker decides how the request ends: this refusal, or the user's
+                # answer should it have come first, when the withdrawal is refused (D99).
+                await self.refuse(request.permission_request)
         withdrawn = await threaded(
             self.requests.withdraw,
-            self.context.project_id,
-            self.context.session_id,
+            project,
+            session,
             parent=self.run,
             delegation=request.delegation_id,
             request=request.permission_request,
+            refused=self.refuse is not None,
         )
         result = {
             "permission_request": withdrawn.request,

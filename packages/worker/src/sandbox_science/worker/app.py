@@ -107,6 +107,7 @@ from sandbox_science.contracts.permission_requests import (
     GrantWithdrawal,
     PermissionConfirmation,
     PermissionConfirmed,
+    PermissionRefusal,
     PermissionSupersession,
     WorkerPermissionAnswer,
 )
@@ -399,6 +400,7 @@ def create_app(
                 web.post("/v1/permission-requests/{seq}/answer", answer_permission_request),
                 web.post("/v1/permission-requests/{seq}/confirm", confirm_permission_request),
                 web.post("/v1/permission-requests/{seq}/supersede", supersede_permission_request),
+                web.post("/v1/permission-requests/{seq}/refuse", refuse_permission_request),
                 web.post("/v1/permission-grants/withdraw", withdraw_permission_grant),
             ]
         )
@@ -1304,6 +1306,30 @@ async def supersede_permission_request(request: web.Request) -> web.Response:
     except PermissionStoreError as exc:
         raise WorkerError(ErrorKind.UNAVAILABLE, str(exc)) from None
     return _json(superseded)
+
+
+async def refuse_permission_request(request: web.Request) -> web.Response:
+    """Deny MCP request ``seq``, one call's, for the run that delegated its caller (D99),
+    while nobody has answered it: any client, for its own projects. The harness asks when a
+    parent withdraws its child's request; a request the user answered first is a conflict,
+    and the parent is told so."""
+    desk = request.app[PERMISSION_DESK]
+    raw = request.match_info["seq"]
+    if not raw.isascii() or not raw.isdigit() or len(raw) > 18:
+        raise WorkerError(ErrorKind.INVALID_REQUEST, "invalid permission request")
+    asked = PermissionRefusal.model_validate_json(await _body(request))
+    _allowed(request, asked.project_id)
+    try:
+        refused = await asyncio.to_thread(
+            desk.refuse, int(raw), _client(request).allows, asked, desk.clock.now()
+        )
+    except PermissionRequestError as exc:
+        if exc.missing:
+            raise WorkerError(ErrorKind.NOT_FOUND, str(exc)) from None
+        raise WorkerError(ErrorKind.CONFLICT, str(exc)) from None
+    except PermissionStoreError as exc:
+        raise WorkerError(ErrorKind.UNAVAILABLE, str(exc)) from None
+    return _json(refused)
 
 
 async def monitor(request: web.Request) -> web.Response:

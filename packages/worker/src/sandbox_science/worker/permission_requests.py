@@ -45,6 +45,8 @@ from sandbox_science.contracts.permission_requests import (
     PackagesAsked,
     PackageSource,
     PermissionConfirmation,
+    PermissionRefusal,
+    PermissionRefused,
     PermissionSuperseded,
     PermissionSupersession,
     WorkerPermissionAnswer,
@@ -180,6 +182,22 @@ class PermissionDesk:
         except ValueError as exc:
             raise PermissionRequestError(str(exc)) from None
         return PermissionSuperseded(seq=seq, by=asked.by)
+
+    def refuse(
+        self, seq: int, allows: Callable[[str], bool], asked: PermissionRefusal, now: datetime
+    ) -> PermissionRefused:
+        """Deny MCP request ``seq`` of ``asked``'s project for the run that delegated its
+        caller (D99), while nobody has answered it, in one step with that check, under the
+        lock answers take: the user's answer and the refusal never both land. Blocking."""
+        if not allows(asked.project_id):
+            raise PermissionRequestError(f"no project {asked.project_id}", missing=True)
+        self.permissions.refresh()
+        self._mcp_key(seq, asked.project_id)
+        try:
+            self.permissions.refuse(seq, now)
+        except ValueError as exc:
+            raise PermissionRequestError(str(exc)) from None
+        return PermissionRefused(seq=seq)
 
     def _mcp_key(self, seq: int, project_id: str) -> dict[str, str | int]:
         """The key's fields of MCP request ``seq`` of ``project_id``; missing otherwise."""

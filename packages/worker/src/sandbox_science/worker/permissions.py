@@ -194,10 +194,13 @@ class Permissions:
     ) -> tuple[int, str]:
         """Record the user's answer to request ``seq``, which the workspace relays, as the
         source ``workspace``, naming the grants it comes from and the user who gave it: the
-        record's number and kind. ValueError if it cannot be answered so: one withdrawn or
-        superseded before it, as an answer and a supersession decide in turn. Blocking."""
+        record's number and kind. ValueError if it cannot be answered so: a request ends
+        one way only, so one answered already, refused by the run that delegated its
+        caller, withdrawn or superseded is refused, as an answer, a refusal and a
+        supersession decide in turn. Blocking."""
         with self._deciding:
             self.refresh()
+            self._unended(seq)
             kind, payload = prepare_answer(
                 self._approvals, seq, approve=approve, scope=scope, hours=hours, now=now,
                 grants=grants, by=by,
@@ -228,6 +231,38 @@ class Permissions:
             if self._approvals.withdrawn(seq):
                 return
             self._withdraw(seq, reason, by)
+
+    def refuse(self, seq: int, now: datetime) -> int:
+        """Deny request ``seq``, one call's, for the run that delegated its caller (D99), only
+        while it is unanswered and not withdrawn, under the lock answers take: a request
+        ends one way only, so whichever comes first of the user's answer and this refusal
+        decides, and the other is refused. The denial's record number; ValueError when the
+        request has ended already. Blocking."""
+        with self._deciding:
+            self.refresh()
+            self._unended(seq)
+            kind, payload = prepare_answer(
+                self._approvals, seq, approve=False, scope="call", hours=None, now=now
+            )
+            try:
+                # The worker's own record: the user did not answer it.
+                record = self._store().append(kind, SOURCE, payload)
+            except EventStoreError as exc:
+                raise PermissionStoreError(f"the refusal could not be recorded: {exc}") from exc
+        try:
+            self.refresh()
+        except PermissionStoreError as exc:
+            _log.warning("request %d was refused, but the store cannot be read: %s", seq, exc)
+        return record.seq
+
+    def _unended(self, seq: int) -> None:
+        """ValueError for a request that has ended: answered, refused or withdrawn."""
+        if self._approvals.withdrawn(seq):
+            return  # prepare_answer says how it was withdrawn
+        found = self._approvals.answer_to(seq)
+        if found is not None:
+            said = "approved" if found.kind == "approval" else "denied"
+            raise ValueError(f"permission request {seq} was {said} already")
 
     def supersede(self, seq: int, by: int, now: datetime) -> None:
         """Withdraw MCP request ``seq`` for ``by``, a later request of the same call under

@@ -658,3 +658,78 @@ async def test_an_answer_and_a_supersession_of_one_request_never_both_land(
     )
     assert response.status == 409
     assert not permissions.withdrawn(new)
+
+
+@pytest.mark.parametrize("answered_first", [False, True], ids=["refused-first", "answered-first"])
+def test_a_request_ends_one_way_whichever_of_an_answer_and_a_refusal_comes_first(
+    tmp_path: Path, answered_first: bool
+) -> None:
+    """D99, on the store: the user's answer and the parent's refusal of one held call are
+    each refused once the other landed, and a second answer is refused too; the request
+    keeps the one end that came first."""
+    events = tmp_path / "events.db"
+    with EventStore(events, timeout=5, clock=lambda: NOW) as sink:
+        seq = held_call(sink)
+        other = held_call(sink, tool="other")
+        permissions = Permissions(events)
+        try:
+            if answered_first:
+                permissions.answer_request(seq, approve=True, scope="call", hours=None, now=NOW)
+                with pytest.raises(ValueError, match="approved already"):
+                    permissions.refuse(seq, NOW)
+            else:
+                permissions.refuse(seq, NOW)
+                with pytest.raises(ValueError, match="denied already"):
+                    permissions.answer_request(seq, approve=True, scope="call", hours=None, now=NOW)
+            permissions.answer_request(other, approve=False, scope="call", hours=None, now=NOW)
+            with pytest.raises(ValueError, match="denied already"):
+                permissions.answer_request(other, approve=True, scope="call", hours=None, now=NOW)
+        finally:
+            permissions.close()
+    with StoreReader(events) as reader:
+        answers = [
+            (record.kind, record.data()["request_seq"])
+            for record in reader.records(kinds=KINDS)
+            if record.kind != "escalation"
+        ]
+    assert answers == [("approval" if answered_first else "denial", seq), ("denial", other)]
+
+
+async def test_the_harness_refuses_a_held_call_for_its_projects_until_it_is_answered(
+    api: tuple[TestClient[Any, Any], EventStore, Permissions],
+) -> None:
+    """D99: the run service has the worker deny a child's held call its parent withdrew,
+    for its own projects, while nobody has answered it."""
+    client, sink, _ = api
+    seq, later, theirs = (
+        held_call(sink),
+        held_call(sink, tool="later"),
+        held_call(sink, project="p2"),
+    )
+
+    async def refuse(number: int, project: str = "p1") -> int:
+        response = await client.post(
+            f"/v1/permission-requests/{number}/refuse",
+            json={"project_id": project},
+            headers=headers("harness"),
+        )
+        return response.status
+
+    assert await refuse(seq) == 200
+    assert await refuse(seq) == 409  # it ended: denied already
+    answered = await client.post(
+        f"/v1/permission-requests/{seq}/answer",
+        json={"approve": True, "scope": "call"},
+        headers=headers("workspace"),
+    )
+    assert answered.status == 409
+    assert "denied already" in await answered.text()
+    assert await refuse(theirs) == 404  # another project's
+    assert await refuse(theirs, "p2") == 403  # not this client's project
+    approved = await client.post(
+        f"/v1/permission-requests/{later}/answer",
+        json={"approve": True, "scope": "call"},
+        headers=headers("workspace"),
+    )
+    assert approved.status == 201
+    assert await refuse(later) == 409  # the user answered first
