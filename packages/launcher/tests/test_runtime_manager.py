@@ -18,7 +18,7 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 import yaml
@@ -33,6 +33,8 @@ from sandbox_science.launcher.runtime_manager import (
     RuntimeManagerSettings,
     request,
 )
+from sandbox_science.launcher.runtime_manager import status as runtime_status
+from sandbox_science.launcher.runtime_manager.cluster import Cluster
 from sandbox_science.launcher.runtime_manager.control import ControlClient
 from sandbox_science.launcher.runtime_manager.fence import Reader
 from sandbox_science.launcher.runtime_manager.manager import request_deadline
@@ -42,6 +44,7 @@ from sandbox_science.policy.store import Acceptance, PolicyStore
 from sandbox_science.testing import eventually as _eventually
 from sandbox_science.worker.classifications import runtime_classifications
 
+from .cluster_support import GIB, NAMESPACE, FakeCluster, claim_of, longhorn_node
 from .conftest import openshell_stand_in
 from .manager_support import (
     WAIT,
@@ -91,17 +94,22 @@ class Site:
         self,
         binding: runtime_owner.Binding | None = None,
         classifications: Reader | None = None,
+        cluster: Cluster | None = None,
         **changes: Any,
     ) -> RuntimeManager:
         return RuntimeManager(
             self.settings(**changes),
             binding=binding,
             classifications=classifications,
+            cluster=cluster,
             poll=0.02,
             health_interval=0.05,
             delays=(0.02,) * 6,
             gateway_backoff=(0.05, 0.2),
             gateway_interval=0.5,
+            volumes_interval=0.2,
+            room_wait=3.0,
+            room_poll=0.05,
         )
 
     def fake(self) -> dict[str, Any]:
@@ -127,6 +135,10 @@ class Site:
 
     def status(self) -> dict[str, Any]:
         return json.loads((self.root / "status.json").read_text())
+
+    def volumes(self) -> dict[str, Any]:
+        """The manager's last look at its runtime's volumes."""
+        return json.loads((self.root / "volumes.json").read_text())
 
     def uploaded(self, name: str, file: str) -> str:
         return (self.tmp_path / "uploads" / name / file).read_text()
@@ -1234,3 +1246,180 @@ async def test_a_rolled_back_record_is_cleared_only_on_confirmed_absence(site: S
         assert "gateway is not reachable" in error
         assert site.record() == record
     assert site.count("openshell sandbox create") == 1
+
+
+# The runtime's workspace volumes (``volumes``), with a cluster that follows the fake CLI
+
+VOLUMES = {"namespace": NAMESPACE, "size": "20Gi"}
+RESEARCH = "ss-0123456789abcdef"
+"""A research environment's sandbox, whose volume the manager never touches."""
+
+
+def claims_left(cluster: FakeCluster) -> set[str]:
+    return {pv["spec"]["claimRef"]["name"] for pv in cluster.pvs.values()}
+
+
+async def runtimes(site: Site, manager: RuntimeManager, replaces: int) -> list[str]:
+    """Bootstrap, then ``replaces`` replaces; the runtime sandboxes' names in turn."""
+    assert await site.ask(manager, "bootstrap") is None
+    names: list[str] = []
+    for _ in range(replaces + 1):
+        if names:
+            assert await site.ask(manager, "replace") is None
+        record = site.record()
+        assert record is not None
+        names.append(record["name"])
+    return names
+
+
+async def test_each_replace_keeps_the_newest_previous_runtime_volume(site: Site) -> None:
+    cluster = FakeCluster(follow=site.state)
+    research = cluster.volume(RESEARCH)
+    async with serving(site.manager(cluster=cluster, volumes=VOLUMES)) as manager:
+        names = await runtimes(site, manager, 3)
+        await eventually(running(site))
+        assert claims_left(cluster) == {
+            claim_of(names[-1]),
+            claim_of(names[-2]),
+            claim_of(RESEARCH),
+        }
+        assert research in cluster.pvs
+        report = site.volumes()
+        assert report["retained"] == names[-1]
+        assert [line["claim"] for line in report["kept"]] == [claim_of(names[-2])]
+        assert report["kept"][0]["why"] == "the newest previous runtime volume"
+        journal = json.loads((site.root / "volume-journal.json").read_text())["entries"]
+        assert [(entry["sandbox"], entry["phase"]) for entry in journal] == [
+            (names[0], "intent"),
+            (names[0], "done"),
+            (names[1], "intent"),
+            (names[1], "done"),
+        ]
+        shown = cast(dict[str, Any], runtime_status(site.settings(volumes=VOLUMES))["volumes"])
+        assert shown["retained"] == names[-1]
+        history = json.loads((site.root / "runtimes.json").read_text())["runtimes"]
+        assert [entry["name"] for entry in history] == names
+
+
+async def test_a_create_without_room_is_refused_at_once_and_the_runtime_kept(
+    site: Site,
+) -> None:
+    cluster = FakeCluster(follow=site.state)
+    cluster.longhorn = {"node-a": longhorn_node("node-a", maximum=100 * GIB)}
+    async with serving(site.manager(cluster=cluster, volumes=VOLUMES)) as manager:
+        (name,) = await runtimes(site, manager, 0)
+        await eventually(running(site))
+        record = site.record()
+        cluster.volume(RESEARCH, size=70 * GIB)  # the node fills with research
+        started = asyncio.get_running_loop().time()
+        error = await site.ask(manager, "replace")
+        assert asyncio.get_running_loop().time() - started < site.settings().start_timeout
+        assert error is not None
+        assert "no room for a new runtime volume of 20.0 GiB" in error
+        assert "node node-a can schedule 10.0 GiB more" in error
+        assert "request replace again" in error
+        assert "the running runtime is left as it was" in error
+        assert site.record() == record
+        assert site.count("openshell sandbox delete") == 0
+        assert site.count("openshell sandbox create") == 1
+        assert name in site.fake()["sandboxes"]
+        await eventually(running(site))
+        assert cluster.sent == []
+
+
+async def test_a_create_short_of_room_deletes_the_old_runtime_volumes_first(
+    site: Site,
+) -> None:
+    cluster = FakeCluster(follow=site.state)
+    cluster.longhorn = {"node-a": longhorn_node("node-a", maximum=100 * GIB)}
+    # An earlier manager kept two previous runtime volumes.
+    async with serving(site.manager(cluster=cluster, volumes=VOLUMES | {"keep": 2})) as manager:
+        names = await runtimes(site, manager, 2)
+    assert claims_left(cluster) == {claim_of(name) for name in names}
+    cluster.volume(RESEARCH, size=30 * GIB)  # 90 GiB of 100 scheduled: no room
+    async with serving(site.manager(cluster=cluster, volumes=VOLUMES)) as manager:
+        await eventually(running(site))
+        assert await site.ask(manager, "replace") is None
+        record = site.record()
+        assert record is not None
+        newest = record["name"]
+    # The oldest went before the running runtime's sandbox was touched; after the create
+    # the next went, the running one's becoming the newest previous.
+    assert [change.path for change in cluster.sent][:1] == [
+        "/api/v1/persistentvolumes/" + cluster.followed[names[0]]
+    ]
+    assert names[2] in cluster.sandboxes_at_send[0]
+    assert claims_left(cluster) == {claim_of(newest), claim_of(names[2]), claim_of(RESEARCH)}
+
+
+async def test_an_uncertain_record_blocks_the_retention_before_a_create(site: Site) -> None:
+    cluster = FakeCluster(follow=site.state)
+    cluster.longhorn = {"node-a": longhorn_node("node-a", maximum=100 * GIB)}
+    async with serving(site.manager(cluster=cluster, volumes=VOLUMES | {"keep": 2})) as manager:
+        names = await runtimes(site, manager, 2)
+    cluster.volume(RESEARCH, size=30 * GIB)
+    record = site.record()
+    assert record is not None
+    (site.root / "sandbox.json").write_text(json.dumps(record | {"id": None}))
+    async with serving(site.manager(cluster=cluster, volumes=VOLUMES)) as manager:
+        error = await site.ask(manager, "replace")
+        assert error is not None
+        assert "no room for a new runtime volume" in error
+        assert "the runtime sandbox's creation outcome is unknown" in error
+    assert cluster.sent == []
+    assert claims_left(cluster) == {claim_of(name) for name in (*names, RESEARCH)}
+
+
+async def test_a_runtime_the_gateway_does_not_confirm_blocks_its_retention(site: Site) -> None:
+    cluster = FakeCluster(follow=site.state)
+    async with serving(site.manager(cluster=cluster, volumes=VOLUMES | {"keep": 2})) as manager:
+        names = await runtimes(site, manager, 2)
+        await eventually(running(site))
+    async with serving(site.manager(cluster=cluster, volumes=VOLUMES | {"keep": 0})) as manager:
+        await eventually(running(site))
+        sandboxes = site.fake()["sandboxes"]
+        sandboxes[names[-1]]["id"] = "another-id"  # the gateway's sandbox is another now
+        site.set_fake(sandboxes=sandboxes)
+        (site.root / "volumes.json").unlink()  # the retention is due again
+        await eventually(noted(site, "volumes"))
+        assert "old runtime volume(s) left" in site.status()["note"]
+        assert "under its recorded ID" in site.status()["note"]
+    assert cluster.sent == []
+    assert claims_left(cluster) == {claim_of(name) for name in names}
+
+
+async def test_a_node_with_room_for_fewer_than_two_more_is_noted(
+    site: Site, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cluster = FakeCluster(follow=site.state)
+    cluster.longhorn = {"node-a": longhorn_node("node-a", maximum=50 * GIB)}
+    async with serving(site.manager(cluster=cluster, volumes=VOLUMES)) as manager:
+        await runtimes(site, manager, 0)
+        await eventually(noted(site, "volumes"))
+        assert "node node-a has room for only 1 more runtime volume(s)" in site.status()["note"]
+        disk = cluster.longhorn["node-a"]["status"]["diskStatus"]["disk-1"]
+        disk["storageMaximum"] = disk["storageAvailable"] = 200 * GIB  # a larger disk
+        await eventually(noted(site, None))
+    said = capsys.readouterr().out
+    assert "note volumes since" in said
+    assert "runtime volumes: room on node node-a: 1 more of 20.0 GiB" in said
+
+
+async def test_every_runtime_name_is_in_the_history_before_its_create(site: Site) -> None:
+    site.set_fake(record=str(site.root / "runtimes.json"))
+    async with serving(site.manager()) as manager:
+        (name,) = await runtimes(site, manager, 0)
+    (seen,) = [step for step in site.steps() if "record at create" in step]
+    history = json.loads(seen.split("record at create ", 1)[1])
+    assert [entry["name"] for entry in history["runtimes"]] == [name]
+
+
+async def test_without_volume_settings_the_manager_uses_no_kubernetes_api(site: Site) -> None:
+    cluster = FakeCluster(follow=site.state)
+    cluster.volume(runtime_name := "ss-orch-0000000000")
+    async with serving(site.manager(cluster=cluster)) as manager:
+        await runtimes(site, manager, 1)
+        await site.ticks()
+    assert cluster.calls == []
+    assert not (site.root / "volumes.json").exists()
+    assert claim_of(runtime_name) in claims_left(cluster)

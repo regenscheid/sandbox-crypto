@@ -23,7 +23,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Final, cast
+from typing import Final, Literal, cast
 
 from sandbox_science.contracts.workspace_checkpoint import (
     CheckpointInventory,
@@ -835,76 +835,13 @@ class Operator:
                 self.actor,
             )
 
-        # The worker journals the intent first, and refuses it if its records forbid it.
-        # Then the PV's reclaim policy becomes Delete, so its provisioner frees the storage
-        # once no claim holds it (at once for a Released PV); then the claim, if any, goes.
-        # Both act only on the objects surveyed: the patch tests the PV's claim UID and
-        # phase, and the claim's deletion carries its UID as a precondition.
-        patch = [
-            {"op": "test", "path": "/spec/claimRef/uid", "value": row.claim_uid},
-            {"op": "test", "path": "/status/phase", "value": row.phase},
-            {"op": "replace", "path": "/spec/persistentVolumeReclaimPolicy", "value": "Delete"},
-        ]
+        # The worker journals the intent first, and refuses it if its records forbid it;
+        # then the cluster's changes, each journaled as failed if it fails; then done.
         steps = [Step(journal("intent"))]
-        # A finished checkpoint Job's Pod still names the claim; the claim would stay
-        # Terminating until it went. Each goes with the UID the survey saw.
         steps.extend(
-            Step(
-                [
-                    *self.kubectl,
-                    "delete",
-                    "--raw",
-                    f"/apis/batch/v1/namespaces/{self.sandbox_namespace}/jobs/{job.name}",
-                    "-f",
-                    "-",
-                ],
-                journal("failed"),
-                stdin=json.dumps(
-                    {
-                        "kind": "DeleteOptions",
-                        "apiVersion": "v1",
-                        "preconditions": {"uid": job.uid},
-                        "propagationPolicy": "Background",
-                    }
-                ).encode(),
-            )
-            for job in row.jobs
+            change.step(self.kubectl, journal("failed"))
+            for change in volume_changes(row, self.sandbox_namespace)
         )
-        steps.append(
-            Step(
-                [
-                    *self.kubectl,
-                    "patch",
-                    "pv",
-                    row.volume,
-                    "--type=json",
-                    "-p",
-                    json.dumps(patch, separators=(",", ":")),
-                ],
-                journal("failed"),
-            )
-        )
-        if row.claim_exists and row.claim is not None:
-            options = {
-                "kind": "DeleteOptions",
-                "apiVersion": "v1",
-                "preconditions": {"uid": row.claim_uid},
-            }
-            steps.append(
-                Step(
-                    [
-                        *self.kubectl,
-                        "delete",
-                        "--raw",
-                        f"/api/v1/namespaces/{self.sandbox_namespace}"
-                        f"/persistentvolumeclaims/{row.claim}",
-                        "-f",
-                        "-",
-                    ],
-                    journal("failed"),
-                    stdin=json.dumps(options).encode(),
-                )
-            )
         steps.append(Step(journal("done")))
         return steps
 
@@ -1078,6 +1015,81 @@ class Survey:
     checkpoints: list[CheckpointRow] = field(default_factory=list[CheckpointRow])
     now: datetime = field(default_factory=lambda: datetime.now(UTC))
     environments: tuple[InventoryEnvironment, ...] = ()
+
+
+PV_PATH = "/api/v1/persistentvolumes/"
+
+
+@dataclass(frozen=True)
+class Change:
+    """One change of a volume's deletion as the API server takes it: a JSON patch of a PV,
+    or a deletion with its preconditions. The operator's cleanup sends it through
+    ``kubectl`` (``step``) and the runtime manager sends it itself
+    (``runtime_manager.cluster``), so both delete a volume by the same changes."""
+
+    method: Literal["PATCH", "DELETE"]
+    path: str
+    body: bytes
+
+    def step(self, kubectl: Sequence[str], on_failure: list[str] | None) -> Step:
+        """The ``kubectl`` command that makes the change."""
+        if self.method == "PATCH":
+            volume = self.path.removeprefix(PV_PATH)
+            return Step(
+                [*kubectl, "patch", "pv", volume, "--type=json", "-p", self.body.decode()],
+                on_failure,
+            )
+        return Step([*kubectl, "delete", "--raw", self.path, "-f", "-"], on_failure, self.body)
+
+
+def volume_changes(row: VolumeRow, namespace: str) -> list[Change]:
+    """What deleting ``row``'s volume changes, in order, whoever journals it around them.
+
+    Finished checkpoint Jobs whose Pods still name the claim go first: the claim would stay
+    Terminating until they went. Then the PV's reclaim policy becomes Delete, so its
+    provisioner frees the storage once no claim holds it (at once for a Released PV); then
+    the claim, if any, goes. Each acts only on the objects surveyed: a Job and the claim go
+    with the UIDs the survey saw as preconditions, and the patch tests the PV's claim UID
+    and phase."""
+    if row.claim_uid is None:
+        raise OperationError(f"{row.volume}: its claim reference carries no UID to check against")
+    changes = [
+        Change(
+            "DELETE",
+            f"/apis/batch/v1/namespaces/{namespace}/jobs/{job.name}",
+            json.dumps(
+                {
+                    "kind": "DeleteOptions",
+                    "apiVersion": "v1",
+                    "preconditions": {"uid": job.uid},
+                    "propagationPolicy": "Background",
+                }
+            ).encode(),
+        )
+        for job in row.jobs
+    ]
+    patch = [
+        {"op": "test", "path": "/spec/claimRef/uid", "value": row.claim_uid},
+        {"op": "test", "path": "/status/phase", "value": row.phase},
+        {"op": "replace", "path": "/spec/persistentVolumeReclaimPolicy", "value": "Delete"},
+    ]
+    changes.append(
+        Change("PATCH", PV_PATH + row.volume, json.dumps(patch, separators=(",", ":")).encode())
+    )
+    if row.claim_exists and row.claim is not None:
+        options = {
+            "kind": "DeleteOptions",
+            "apiVersion": "v1",
+            "preconditions": {"uid": row.claim_uid},
+        }
+        changes.append(
+            Change(
+                "DELETE",
+                f"/api/v1/namespaces/{namespace}/persistentvolumeclaims/{row.claim}",
+                json.dumps(options).encode(),
+            )
+        )
+    return changes
 
 
 def _dict(value: object) -> dict[str, object]:

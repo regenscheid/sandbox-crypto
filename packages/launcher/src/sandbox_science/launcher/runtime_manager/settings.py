@@ -105,6 +105,37 @@ class ManagerMcp(Contract):
         return value
 
 
+Label = Annotated[str, StringConstraints(pattern=r"^[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?$")]
+"""A Kubernetes namespace's name: a DNS label."""
+SERVICE_ACCOUNT = Path("/var/run/secrets/kubernetes.io/serviceaccount")
+"""Where the bundle mounts the manager's service account token and the cluster's CA."""
+
+
+class ManagerVolumes(Contract):
+    """The runtime's workspace volumes (``volumes``): kept to the newest ``keep`` previous
+    ones after each runtime the manager creates, and room for the next checked before it,
+    through the Kubernetes API as the manager Pod's service account."""
+
+    namespace: Label
+    """The sandbox namespace, where OpenShell makes the runtime's workspace claim."""
+    keep: int = Field(default=1, ge=0, le=16)
+    """The previous runtime volumes kept, newest first, for rollback and inspection."""
+    size: str | None = Field(default=None, pattern=r"^[0-9]{1,15}(?:Ki|Mi|Gi|Ti)?$")
+    """A runtime volume's size (the gateway's workspace claim size, such as ``20Gi``); by
+    default the current runtime volume's, as the cluster reports it."""
+    longhorn_namespace: Label | None = "longhorn-system"
+    """Where Longhorn's nodes and settings are, which room is counted from; None, room is
+    not counted and only the retention runs first when the old volumes exceed ``keep``."""
+    api_url: Origin = "https://kubernetes.default.svc:443"
+    token_file: Path = SERVICE_ACCOUNT / "token"
+    ca_file: Path = SERVICE_ACCOUNT / "ca.crt"
+
+    @field_validator("api_url")
+    @classmethod
+    def _api(cls, value: str) -> str:
+        return _origin(value)
+
+
 class ControlModels(BaseModel):
     """The non-secret model part of ``control.json``; its other keys are ignored, so the
     copy may be the whole file."""
@@ -188,6 +219,9 @@ class RuntimeManagerSettings(Contract):
     the sandbox, and the policy middleware refuses its MCP requests (``sandbox_unbound``)."""
     mcp: ManagerMcp | None = None
     """The direct MCP path (D98): needs ``worker``, which binds the sandbox."""
+    volumes: ManagerVolumes | None = None
+    """When given, the manager deletes its runtime's old workspace volumes and checks room
+    before each create (``volumes``); without it, it uses no Kubernetes API."""
     start_timeout: float = Field(default=300.0, gt=0, le=3600)
     stop_timeout: float = Field(default=30.0, gt=0, le=600)
     recover_infrastructure: bool = False

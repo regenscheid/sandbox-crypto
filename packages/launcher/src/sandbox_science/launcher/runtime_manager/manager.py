@@ -30,6 +30,11 @@ on its own: the first one comes from the operator's ``request bootstrap`` (KRB-1
   name absent, as ``forget`` would.
 - SIGTERM ends the exec session and exits; nothing is deleted (KRB-15).
 - One ``serve`` per state directory: it holds ``serve.lock`` while it runs.
+- With ``volumes`` in its settings, every create is preceded by a check that its volume has
+  room, which may delete old runtime volumes first or refuse the create before anything is
+  stopped, and the runtime it makes is followed, once it runs, by the deletion of all but
+  the newest previous runtime volumes; a look every ``volumes_interval`` counts the room
+  that is left (``volumes``).
 """
 
 from __future__ import annotations
@@ -62,6 +67,7 @@ from sandbox_science.launcher.sandboxes import WorkerApi
 from sandbox_science.launcher.state import private_dir, write_private
 from sandbox_science.policy.openshell import compile_orchestrator
 
+from .cluster import MAX_ITEMS, PAGE, Cluster, KubernetesApi
 from .control import ControlClient, ControlError, Issued, OccupiedError, SupersededError
 from .fence import Reader, compile_egress, worker_reader
 from .records import (
@@ -71,10 +77,23 @@ from .records import (
     NoteKind,
     Placement,
     Result,
+    RuntimeHistory,
     Status,
+    VolumeReport,
     read_bounded,
 )
 from .settings import RuntimeManagerSettings
+from .volumes import (
+    PASS_BOUND,
+    ROOM_POLL,
+    ROOM_WAIT,
+    RoomError,
+    RuntimeVolumes,
+    attention,
+    needs_room,
+    refusal,
+    short,
+)
 
 _CLAIMED = "request.claimed.json"
 """``request.json`` once the serving process has taken it."""
@@ -89,6 +108,8 @@ _CONTROL_CALL = 10.0
 """``ControlClient``'s bound on one call to control."""
 _GATEWAY_CALL = 30.0
 """The bound on one look at the gateway (``RuntimeManager._gateway``)."""
+_CLUSTER_CALL = 10.0
+"""``KubernetesApi``'s bound on one call to the Kubernetes API."""
 _PROBE = "ss-orch-gateway-probe"
 """The name the gateway is asked about when none is recorded: one ``NAME`` never
 matches, so its answer is only ever a sign of life."""
@@ -97,6 +118,7 @@ _PRIORITY: tuple[NoteKind, ...] = (
     "gateway_unreachable",
     "control_unreachable",
     "action_failed",
+    "volumes",
 )
 """Which note ``status.json`` shows when several conditions hold at once."""
 
@@ -112,7 +134,12 @@ def request_deadline(settings: RuntimeManagerSettings) -> float:
     attach = 3 * _CONTROL_CALL + stop + 6 * _CLI_CALL + start  # credentials, upload, exec
     replace = stop_exec + delete + drain + create + attach
     reconcile = stop_exec + 2 * _CLI_CALL + attach  # an automatic attempt under way
-    return replace + reconcile + _GATEWAY_CALL + 30
+    # Room before the create (a look, the retention, the wait and its last look) and the
+    # retention after it, each confirming the runtime's sandbox with the gateway first; a
+    # look's last list may page past its bound.
+    look = PASS_BOUND + (MAX_ITEMS // PAGE) * _CLUSTER_CALL
+    volumes = 4 * look + ROOM_WAIT + 2 * _CLI_CALL if settings.volumes is not None else 0
+    return replace + reconcile + volumes + _GATEWAY_CALL + 30
 
 
 def say(text: str) -> None:
@@ -179,6 +206,7 @@ class RuntimeManager:
         control: ControlClient | None = None,
         binding: runtime_owner.Binding | None = None,
         classifications: Reader | None = None,
+        cluster: Cluster | None = None,
         clock: Clock = SYSTEM_CLOCK,
         poll: float = 1.0,
         health_interval: float = 5.0,
@@ -186,6 +214,9 @@ class RuntimeManager:
         delays: tuple[float, ...] = (2, 4, 8, 16, 32, 60),
         gateway_backoff: tuple[float, float] = (5.0, 60.0),
         gateway_interval: float = 60.0,
+        volumes_interval: float = 600.0,
+        room_wait: float = ROOM_WAIT,
+        room_poll: float = ROOM_POLL,
     ) -> None:
         self.settings = settings
         self.root = private_dir(settings.state_dir)
@@ -202,8 +233,35 @@ class RuntimeManager:
         self.clock, self.poll = clock, poll
         self.health_interval, self.steady = health_interval, steady
         self.gateway_backoff, self.gateway_interval = gateway_backoff, gateway_interval
-        self.ownership = ManagerOwnership(self.root / "sandbox.json")
+        self.history = RuntimeHistory(self.root / "runtimes.json", clock)
+        self.ownership = ManagerOwnership(self.root / "sandbox.json", self.history)
         self.instance = "instance-" + secrets.token_hex(16)
+        configured = settings.volumes
+        self.volumes = (
+            RuntimeVolumes(
+                configured,
+                settings.runtime,
+                self.root,
+                self.history,
+                cluster
+                or KubernetesApi(
+                    configured.api_url,
+                    token_file=configured.token_file,
+                    ca_file=configured.ca_file,
+                    timeout=_CLUSTER_CALL,
+                ),
+                by=f"runtime-manager {self.instance}",
+                clock=clock,
+                say=say,
+            )
+            if configured is not None
+            else None
+        )
+        """The runtime's workspace volumes, with ``volumes`` in the settings."""
+        self.volumes_interval = volumes_interval
+        self.room_wait, self.room_poll = room_wait, room_poll
+        self._volumes_next = 0.0
+        """When the next look at the runtime's volumes is due (monotonic)."""
         self.stopping = asyncio.Event()
         self.requested = asyncio.Event()
         self.recovery = InfrastructureRecovery(
@@ -278,6 +336,7 @@ class RuntimeManager:
     async def run(self) -> None:
         """Serve until ``stopping`` is set, then end the exec session; never delete."""
         self._wanted = self._attachable()
+        self.history.start(self.ownership.read())  # the record made before the history
         (self.root / _CLAIMED).unlink(missing_ok=True)  # a dead process's request
         self._status("starting")  # names this process before the first reconcile
         serving = asyncio.create_task(self._serve())
@@ -318,6 +377,7 @@ class RuntimeManager:
                         )
                     )
                 self._wanted = self.alive() is not True and self._attachable()
+            await self._look()
             self._steady()
             self._status()
             await wait_or_sleep(self.clock, self.requested, self.poll)
@@ -661,6 +721,7 @@ class RuntimeManager:
             record = {"sandbox": owned.name, "mcp": egress.runtime()}
             write_private(self.root / RUNTIME_MCP, json.dumps(record) + "\n")
         self._created = True
+        self._volumes_next = 0.0  # its retention, as soon as it runs
         await self._attach(owned)
 
     async def _delete(self) -> bool:
@@ -679,8 +740,12 @@ class RuntimeManager:
         return deleted
 
     async def _replace(self, driver_config: str) -> None:
-        """Compile, stop, confirmed identity-checked deletion, drain, create, attach (KRB-14)."""
+        """Compile, room for the new volume, stop, confirmed identity-checked deletion,
+        drain, create, attach (KRB-14)."""
         egress = await self._egress()
+        owned = self.ownership.read()
+        if owned is not None:
+            await self._room(owned, "replace")
         await self._stop_exec()
         if not await self._delete():
             raise LauncherError("no runtime sandbox is recorded; request bootstrap")
@@ -708,6 +773,7 @@ class RuntimeManager:
         egress = await self._egress()
         if self.ownership.read() is not None:
             await self._clear_rolled_back()
+        await self._room(None, "bootstrap")
         self.recovery.save(RecoveryState())
         (self.root / "credentials.json").unlink(missing_ok=True)
         await self._stop_exec()
@@ -760,6 +826,97 @@ class RuntimeManager:
             say("no runtime sandbox is recorded; nothing to delete")
         (self.root / "credentials.json").unlink(missing_ok=True)
 
+    def _uncertain(self) -> str | None:
+        """Why the manager's record of its runtime is uncertain, which blocks deleting any
+        runtime volume: a create whose outcome is unknown, or one the gateway rolled back."""
+        owned = self.ownership.read()
+        if owned is not None and self.ownership.rolled_back() is not None:
+            return "the gateway rolled back the runtime sandbox's creation"
+        if owned is not None and owned.id is None:
+            return "the runtime sandbox's creation outcome is unknown"
+        return None
+
+    async def _confirmed(self, owned: Owned) -> str | None:
+        """Why the gateway does not confirm ``owned`` as the running runtime's sandbox, Ready
+        under its recorded ID, if it does not."""
+        try:
+            found = await self.cli.sandbox(owned.name)
+        except (LauncherError, OSError, ValueError) as exc:
+            return f"the gateway gave no answer for {owned.name}: {error_text(exc)}"
+        if found is None or found.get("id") != owned.id or found.get("phase") != "Ready":
+            return f"the gateway does not report {owned.name} Ready under its recorded ID"
+        return None
+
+    async def _room(self, current: Owned | None, action: str) -> None:
+        """Before a create: room for its volume on every node the runtime may land on. Where
+        a node has none, the old runtime volumes go first, then the create waits up to
+        ``room_wait`` for Longhorn to show the space; where one still has none, it is
+        refused, before anything is stopped or deleted. Room that cannot be counted never
+        refuses a create (``volumes``)."""
+        volumes = self.volumes
+        if volumes is None:
+            return
+        report = await asyncio.to_thread(volumes.run, current, delete=False)
+        if report.error is not None:
+            say(f"room for the new runtime volume cannot be counted ({report.error}); creating")
+            return
+        if not needs_room(report):
+            return
+        blocked = self._uncertain()
+        if blocked is None and current is not None:
+            try:
+                found = await self.cli.sandbox(current.name)
+            except (LauncherError, OSError, ValueError) as exc:
+                blocked = f"the gateway gave no answer for {current.name}: {error_text(exc)}"
+            else:
+                if found is None:
+                    current = None  # confirmed gone: its volume is a previous runtime's
+                elif found.get("id") != current.id:
+                    blocked = f"the gateway reports {current.name} under another ID"
+        say(f"runtime volumes: room is short for the {action}; the old runtime volumes go first")
+        report = await asyncio.to_thread(volumes.run, current, delete=True, blocked=blocked)
+        self._volumes_noted(report)
+        kept = "" if current is None else "; the running runtime is left as it was"
+        if short(report):  # even with the deleted volumes' space counted as freed
+            why = report.blocked or report.error
+            left = f"; the old runtime volumes were not all deleted: {why}" if why else ""
+            raise RoomError(refusal(report, action) + left + kept)
+        deadline = self.clock.monotonic() + self.room_wait
+        while True:
+            report = await asyncio.to_thread(volumes.run, current, delete=False)
+            if report.error is not None or not short(report):
+                return
+            if self.clock.monotonic() >= deadline:
+                late = "; Longhorn had not freed the deleted volumes' space in time"
+                raise RoomError(refusal(report, action) + late + kept)
+            await self.clock.sleep(self.room_poll)
+
+    async def _look(self) -> None:
+        """A look at the runtime's volumes when one is due and the runtime runs: at once
+        after a create, then every ``volumes_interval``. Until a look has deleted the
+        current runtime's old volumes, each one deletes, once the gateway confirms the
+        runtime's sandbox; the others count room. It never fails what called it."""
+        volumes, owned = self.volumes, self.ownership.read()
+        if volumes is None or owned is None or self.alive() is not True:
+            return
+        if self.clock.monotonic() < self._volumes_next:
+            return
+        self._volumes_next = self.clock.monotonic() + self.volumes_interval
+        try:
+            due = volumes.due(owned)
+            blocked = (self._uncertain() or await self._confirmed(owned)) if due else None
+            report = await asyncio.to_thread(volumes.run, owned, delete=due, blocked=blocked)
+        except (LauncherError, OSError, ValueError) as exc:
+            report = VolumeReport(at=self.clock.now(), error=error_text(exc)[:512])
+        self._volumes_noted(report)
+
+    def _volumes_noted(self, report: VolumeReport) -> None:
+        text = attention(report)
+        if text is None:
+            self._cleared("volumes")
+        else:
+            self._noted("volumes", "volumes", text)
+
     async def _answer(self) -> None:
         """Carry out the operator's request and write its receipt (``operations.request``)."""
         # Claimed by a rename, so a newer request written meanwhile is the next one.
@@ -794,6 +951,7 @@ class RuntimeManager:
             self.recovery.save(RecoveryState())
             self._wanted = False
             self._cleared("action", "exited")
+            await self._look()  # the retention of a runtime just made, before the receipt
         except (LauncherError, OSError, ValueError) as exc:
             error = error_text(exc)
             if self._created and self.ownership.read() is not None:
