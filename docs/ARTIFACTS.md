@@ -395,10 +395,11 @@ the code gives it back on its own failures:
   itself before the commit, the publisher releases it when no blob was installed, or
   when a committed revision or upload already references the blob, which charges its
   bytes; otherwise it is `orphaned`: its bytes stay charged against the retention quota
-  until it is released, but it takes no slot. A later commit of the same bytes in the
-  project, whose revision references the blob, releases the project's orphaned
-  reservations of them. A crash, or a store that fails at that moment, leaves the
-  reservation `active`.
+  until it is released, but it takes no slot. A blob is charged once: a failure whose
+  bytes an orphan of the project already charges releases its reservation, and a
+  transfer of those bytes is not refused for the orphan's charge, since its commit,
+  whose revision references the blob, releases the project's orphaned reservations of
+  them. A crash, or a store that fails at that moment, leaves the reservation `active`.
 - An upload's reservation records its time the same way. A failure once its bytes are
   pinned releases it when a committed upload or revision references them, and orphans
   it otherwise; a retry of the same upload ID takes it over again, taking a slot.

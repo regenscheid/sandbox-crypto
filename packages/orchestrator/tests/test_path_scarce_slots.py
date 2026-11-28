@@ -395,6 +395,26 @@ async def test_a_failed_publication_leaves_no_slot_held(
     assert [state for _, state in slots] == ["orphaned"] * max(0, case.orphaned - 1)
 
 
+async def test_an_orphan_charges_its_blob_once_and_never_refuses_its_own_retry(
+    publications: Publications,
+) -> None:
+    """An orphan charges its blob's bytes, which a commit of the same bytes releases:
+    it must not refuse that commit, and a second failure of the same bytes adds no
+    second charge."""
+    bench = publications
+    bench.inventory.limits = ArtifactLimits(project_bytes=1500)
+    data = b"x" * 600
+    await bench.write("big.bin", data)
+    _trigger(bench.documents, "BEFORE INSERT ON artifact_revisions")
+    for _ in range(2):
+        assert (await bench.publish("big.bin")).receipt.state == "held"
+    _sql(bench.documents, "DROP TRIGGER injected_fault")
+    assert [state for _, state in _slots(bench.documents, "artifact_transfers")] == ["orphaned"]
+    retried = await bench.publish("big.bin")
+    assert retried.receipt.state == "recorded", retried.receipt.message
+    assert _slots(bench.documents, "artifact_transfers") == []
+
+
 def _upload(
     uploads: UserUploads, upload_id: str, data: bytes, *, declared: int | None = None
 ) -> None:

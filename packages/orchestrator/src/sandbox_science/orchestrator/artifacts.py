@@ -229,12 +229,19 @@ class ArtifactInventory:
                         )
         return tuple(found)
 
-    def _reserved(self, db: sqlite3.Connection, project: str | None) -> Reserved:
+    def _reserved(
+        self, db: sqlite3.Connection, project: str | None, own: tuple[str, Blob] | None = None
+    ) -> Reserved:
+        """The reservations of ``project`` (``None``: of all projects). ``own`` is a
+        transfer's project and blob: its project's orphaned reservations of the same
+        bytes are not charged against it, since its commit releases them."""
+        mine, blob = own if own is not None else ("", Blob(_EMPTY, 0))
         row = db.execute(
             "SELECT coalesce(sum(state='active'),0),"
             "coalesce(sum(CASE WHEN state='active' THEN bytes ELSE 0 END),0),"
-            "coalesce(sum(bytes),0) FROM artifact_transfers WHERE (? IS NULL OR project=?)",
-            (project, project),
+            "coalesce(sum(CASE WHEN state='orphaned' AND project=? AND sha256=? AND bytes=? "
+            "THEN 0 ELSE bytes END),0) FROM artifact_transfers WHERE (? IS NULL OR project=?)",
+            (mine, blob.sha256, blob.size, project, project),
         ).fetchone()
         return Reserved(row[0], row[1], row[2])
 
@@ -279,7 +286,7 @@ class ArtifactInventory:
                 ) from None
             for scope, count_limit, stage_limit in _ADMISSION:
                 scoped = project if scope else None
-                reserved = self._reserved(db, scoped)
+                reserved = self._reserved(db, scoped, (project, Blob(sha256, size)))
                 if reserved.active >= count_limit or reserved.staged + size > stage_limit:
                     raise self._refusal(db, scoped, size, count_limit, stage_limit, now)
                 kept = self._usage(db, scoped)[1]
@@ -359,9 +366,10 @@ class ArtifactInventory:
     ) -> Literal["released", "orphaned"] | None:
         """Release this caller's reservation once its own transfer has drained, after a
         failure before its commit: delete it when nothing was ``installed``, or when the
-        blob installed is referenced by a committed revision or upload, which charges
-        its bytes; otherwise mark it ``orphaned``, which keeps its bytes charged but takes
-        no slot. Content is never removed. ``None`` when there is no such reservation."""
+        blob installed is referenced by a committed revision or upload, or an orphan of
+        the project already charges its bytes; otherwise mark it ``orphaned``, which keeps
+        its bytes charged but takes no slot. Content is never removed. ``None`` when there
+        is no such reservation."""
         with self.documents.control.write() as tx:
             db = tx.sql
             if (
@@ -372,7 +380,18 @@ class ArtifactInventory:
                 is None
             ):
                 return None
-            if installed is None or referenced(db, installed):
+            # An orphan of the same bytes charges them already: a second would charge
+            # them again.
+            if (
+                installed is None
+                or referenced(db, installed)
+                or db.execute(
+                    "SELECT 1 FROM artifact_transfers WHERE project=? AND sha256=? AND bytes=? "
+                    "AND state='orphaned' AND identity!=?",
+                    (project, installed.sha256, installed.size, identity),
+                ).fetchone()
+                is not None
+            ):
                 db.execute(
                     "DELETE FROM artifact_transfers WHERE identity=? AND project=?",
                     (identity, project),
