@@ -3,7 +3,8 @@
 
 Status: Proposed design (2026-11-28, lane M1, phase 1), amended after an independent
 review the same day; not decided. Lanes C1 to C3 are being built (phase 2, part 1): C1, the
-fence inputs per project, is built; C4 waits for a lab of two OpenShell behaviours (CS-36). It proposes an amendment to D98
+fence inputs per project, is built; the lab of OpenShell behaviours C4 relies on (CS-36) has
+run. It proposes an amendment to D98
 ([decisions](../DECISIONS.md)) and the amendments to other specs [listed
 below](#amendments-to-other-specs). Requirements are numbered CS-n. A reference such as
 `orchestrator/harness.py:2279` names a file under `packages/<member>/src/sandbox_science/`
@@ -103,14 +104,25 @@ no placeholder             record; mcp_request(relay)          revision) ─► 
   The middleware refuses a request from an MCP sandbox whose binding records no project, or
   another project than its compiled config's (`config_invalid`), beside its `policy_stale`
   check (`policy_middleware/evaluator.py:479-484`); the middleware's own `bind` command
-  takes the project for such a sandbox.
+  takes the project for such a sandbox. The label held across a sandbox's stop and start and
+  a gateway restart, and the worker bound each connector only for its own project
+  (the local lab of 2026-11-28 on OpenShell 0.1.10 with the VM driver); Kubernetes is not tested (lane C8).
 - CS-6. **Where the placeholders live.** The providers its compiled endpoints bind, of
   `[mcp_direct] providers`, are attached to it (`--provider`, `launcher/runtime_owner.py:281`)
   and to nothing else: its processes see placeholders only, which OpenShell resolves toward
-  the bound hosts alone. The runtime's sandbox, control and the workspace hold none. A
-  project whose policy binds a provider of its own for a server gets that provider when
-  `[mcp_direct] providers` lists it, so per-project tokens ([later
-  phases](../MCP-CONNECTORS.md#later-phases)) need nothing more.
+  the bound hosts alone. The runtime's sandbox, control and the workspace hold none. One
+  provider attached to several sandboxes gives each the **same placeholder string**, which
+  OpenShell resolves in each toward the bound hosts, and a placeholder sent to an admitted but
+  unbound endpoint is refused (`credential_endpoint_mismatch`) with nothing sent (the local lab of 2026-11-28 on OpenShell 0.1.10 with the VM driver).
+  So the deployment's connectors share its providers by default, and what keeps project B's
+  credentials from project A's calls is the binding, not the string: A's requests leave A's
+  sandbox, under A's compiled config and binding (F9). A project whose policy binds a
+  provider of its own for a server gets that provider when `[mcp_direct] providers` lists
+  it; its placeholder then differs, and with an upstream token of its own (Cloudflare's
+  service token per project, the [later phases](../MCP-CONNECTORS.md#later-phases)' token
+  separation) the upstream can tell the projects apart and revoke one alone. Per-project
+  providers holding one upstream value would add nothing the binding does not show, and
+  each provider update disconnects every sandbox it is attached to (CS-31).
 - CS-7. **Its settings**, `connector.json`, uploaded with its token under `/sandbox/connector`
   (`launcher/runtime_owner.py:317-331`): control's connector URL (and CA in Kubernetes), the
   token's file, the project, and each server's URL, credential headers and the tool names its
@@ -131,7 +143,11 @@ no placeholder             record; mcp_request(relay)          revision) ─► 
   (`launcher/orchestrator.py:93-115`). The network does not separate the two: in Kubernetes
   TCP 8445 is open to every supervisor of the gateway, as 8443 is (`network.runtimes`), and on
   a host `127.0.0.1:8203` to every process of the host. What keeps the runtime off it is each
-  sandbox's OpenShell policy, which only its owner compiles, and the token. A connection
+  sandbox's OpenShell policy, which only its owner compiles, and the token: a sandbox whose
+  policy does not name an endpoint is refused it at once (`EACCES`), and so is a binary its
+  policy does not name, while one that may connect out held its connection for 420 s across
+  300 s of silence; a guest has no routable interface and no port of its own on the host
+  (the local lab of 2026-11-28 on OpenShell 0.1.10 with the VM driver). A connection
   names its project (`X-Sandbox-Connector-Project`) and presents that project's current
   connector token, which control compares in constant time with the one registered for the
   project; anything else is 404. One connection per project is current: another with the
@@ -346,7 +362,7 @@ no placeholder             record; mcp_request(relay)          revision) ─► 
   from its revision in force, and registers its token. Making the deployment's list follow
   `project create` and `policy add --project` without a redeploy changes whom the worker and
   control act for, and is a lane of its own after this one ([open
-  questions](#open-questions), 9); the owners then reconcile connector sandboxes against the
+  questions](#open-questions), 11); the owners then reconcile connector sandboxes against the
   new list unchanged.
 
 ## Lifecycle
@@ -409,9 +425,23 @@ no placeholder             record; mcp_request(relay)          revision) ─► 
   first (CS-10). When control restarts, every relay it knew ends with it (its calls in
   flight are `no_usable_answer`, or re-issued reads), the connectors' connections drop and
   each connector exits (CS-35); in Kubernetes every connector token is revoked with the
-  runtime's, and the owner attaches each connector with a new one. After a provider rotation
-  (`--refresh-provider`) the connectors are attached again, so that new processes take the
-  credential's new revision; the runtime is not replaced for it. `down` on a host and
+  runtime's, and the owner attaches each connector with a new one. **A provider update
+  disconnects every sandbox it is attached to:** each `provider update`, even of an unchanged
+  value, makes a new revision and closes every established connection of every attached
+  sandbox within milliseconds of the sandbox applying it, so each connector's control
+  connection drops, its relays in flight are `connector_lost` (a confirmed read sent again
+  once, CS-34) and it exits (CS-35). A process started after the update (a new exec, in the
+  same sandbox) takes the new placeholder and value; a running one keeps the old value for
+  the connections it opens, and a placeholder copied from before still resolves to its old
+  value in a running sandbox (the local lab of 2026-11-28 on OpenShell 0.1.10 with the VM driver). So the owner updates a provider only on a real change
+  (on a host `--refresh-provider`; in Kubernetes the manager's init container creates the
+  provider when the gateway lacks it and updates it only on the operator's `request
+  refresh-provider`, where today it updates it at every start of the manager's Pod,
+  `docs/KUBERNETES-PREP.md`, which would disconnect every connector at each manager restart;
+  lane C5), then attaches every connector again; no sandbox is replaced for it, nor the
+  runtime once it holds no provider. Rotation is not revocation inside OpenShell: a
+  credential that must stop working is revoked upstream, or every sandbox it is attached to
+  is replaced. `down` on a host and
   `request stop --delete` in Kubernetes delete every connector sandbox by identity and unbind
   it (CS-25); replacing the runtime leaves the connectors alone.
 
@@ -428,13 +458,15 @@ no placeholder             record; mcp_request(relay)          revision) ─► 
   130 MiB), a project costs about 0.35 CPU and 390 MiB of requests on the Kata nodes,
   besides the supervisor Pod OpenShell sizes. On a host a connector sandbox is a microVM of
   the VM driver's default size, since the VM driver applies no per-sandbox CPU or memory
-  limit, as the worker's environments find ([threat model](../THREAT-MODEL.md), A4); the
-  same 64 MiB bound holds its answers, and lane C8 records its memory there and on the
-  cluster. The process runs the client alone.
+  limit, as the worker's environments find ([threat model](../THREAT-MODEL.md), A4): a
+  `--memory 768Mi` still gave a 2 GiB guest, and an idle sandbox cost about 300 MB of the
+  host's memory (the local lab of 2026-11-28 on OpenShell 0.1.10 with the VM driver). The same 64 MiB bound holds its answers; lane C8 measures the
+  connector's own memory on the cluster. The process runs the client alone.
   The middleware's share of response-stream threads per sandbox (`sandbox_streams`, [MCP
   traffic inspection](../POLICY-MIDDLEWARE.md#mcp-traffic-inspection)) becomes a share per
   project.
-- CS-33. **Start time.** On babbage a sandbox was Ready in 6 to 11 s ([lab
+- CS-33. **Start time.** On a host the first sandbox of a fresh gateway was Ready in 22 s and
+  each later one in 3.3 to 4.4 s (the local lab of 2026-11-28 on OpenShell 0.1.10 with the VM driver; earlier labs found 6 to 11 s, [lab
   2](../../.agents/docs/agent-reports/babbage-openshell-lab-2026-10-10.md), [lab
   7](../../.agents/docs/agent-reports/babbage-openshell-lab-7-2026-10-11.md), [lab
   17](../../.agents/docs/agent-reports/babbage-openshell-lab-17-2026-10-11.md)), followed by
@@ -467,15 +499,19 @@ no placeholder             record; mcp_request(relay)          revision) ─► 
   one replica, `Recreate`, `launcher/kubernetes_bundle.py:818-819`), so the hub's relays live
   in its memory. A connector exits when its control connection drops, as the runtime does
   (`orchestrator/confinement/runtime.py:227-231`), so an orphaned process can hold no
-  connection past its supersession. The manager never writes a connector token to its
-  volume, and the launcher writes a host's only beside control's settings, mode 600.
-- CS-36. **OpenShell behaviours the design relies on and the code does not prove,** for a lab
-  on a local OpenShell before C4: one provider attached to several sandboxes at once, and
-  rotated (`provider update`) while they run; and a process started after a rotation
-  resolving the credential's new revision while one started before keeps the old
-  ([rotation](../MCP-CONNECTORS.md#crypto-research-mcp-a-cloudflare-access-service-token)). Job
-  sandboxes attach a session environment's providers (JS-14), but no lab has rotated a
-  provider under several sandboxes.
+  connection past its supersession. An orphan is real: a process an exec started outlives the
+  stopped exec client (two loops ran on until killed, the local lab of 2026-11-28 on OpenShell 0.1.10 with the VM driver). Fencing keeps relays from it;
+  it does not take back the credential values the process holds, which only upstream
+  revocation or the sandbox's replacement does (CS-31), and what it can do with them is
+  bounded by its project's fence and middleware (CS-17). The manager never writes a
+  connector token to its volume, and the launcher writes a host's only beside control's
+  settings, mode 600.
+- CS-36. **OpenShell behaviours the design relies on, proven by the local lab of 2026-11-28 on OpenShell 0.1.10 with the VM driver** before C4, with
+  made-up credentials: one provider attached to several sandboxes at once delivers its value
+  in each, under one placeholder (CS-6); an update closes every attached sandbox's
+  connections, a new process takes the new revision and a running one keeps the old (CS-31);
+  a sandbox connects out to a host's listener only as its policy names it (CS-9); labels
+  hold (CS-5). Kubernetes is not tested: lane C8 checks the same there.
 - CS-37. **A superseded permission request.** When a held call's retry is refused naming
   another request than the one it waits on (a policy revision changed the request's key,
   CS-30), the call ends its wait on the old request and announces the new one (a `waiting`
@@ -560,7 +596,7 @@ decides where a fixture names it, and every token is synthetic.
 | F6 | A's connector with a call in flight | A's token is superseded while it is connected | A new call waits for the next connector and is sent on it; the reply in flight, and its callbacks, are taken on the old connection, which then closes; a call unanswered at `RELAY_SECONDS` is `no_usable_answer`; the old token is refused at a new connection, so an orphaned process holding it gets no relay |
 | F7 | No connector of A connected | A run of A starts and calls a tool | The run waits once within `CONNECTOR_WAIT` (a fake clock); the index names A's servers `connector_unavailable`; the call is `unavailable` and nothing is sent; once A's connector connects, `mcp_tools` lists them again |
 | F8 | Projects A and B, B's policy not declaring server S2 | `up` with a fake OpenShell CLI | Two connector sandboxes, each labelled for its project, bound with the revision its fence names, its middleware config naming its project, attaching only the providers its endpoints bind; B's has no S2 endpoint; the runtime's sandbox has no MCP endpoint, middleware, provider, label or binding |
-| F9 | F8's deployment, with connector processes over a fake proxy and the real middleware | A scripted run of A calls a tool | The request leaves A's connector with A's placeholder; the `mcp-call` record names project A and A's sandbox; B's proxy sees nothing, and B's placeholder is in no request of A's |
+| F9 | F8's deployment, with connector processes over a fake proxy and the real middleware | A scripted run of A calls a tool | The request leaves A's connector sandbox: the `mcp-call` record names project A and A's sandbox, decided under A's revision, and B's proxy and middleware records see nothing; each sandbox attaches only the providers its endpoints bind. With a shared provider both hold one placeholder (CS-6), so no string tells them apart; with a provider of B's own, its placeholder is in no request of A's |
 | F10 | A's connector bound to R1 | R2 is granted to A; later a classification revision of A is accepted | Within `FENCE_POLL` A's connector is fenced, then one bound to R2 is created, and A's waiting call goes out under R2; the classification change creates first; B's connector is untouched |
 | F11 | A sandbox bound for project B, or bound with no project, whose compiled config names A | It sends an MCP request | The middleware refuses it as `config_invalid` |
 | F12 | A `binding_only` client for A and B | It binds a connector with a revision other than A's in force, or with none, and reads C's fence inputs | The bind is `conflict`, or refused as invalid; C's read is refused; A's read answers A's revision with its file |
@@ -581,14 +617,14 @@ lines, M 300 to 600, L 600 to 800.
 | C1 | Fence inputs per project | `policy/openshell.py` (`compile_connector`), `launcher/direct_mcp.py` (per-project servers, CS-22), `worker/app.py`, `worker/environments.py` (a connector's bind and its revision, `policy` in the fence inputs), `contracts/environments.py`, `contracts/classifications.py`, `contracts/worker.py` (protocol 27), `policy_middleware/evaluator.py` and `cli.py` (CS-5's check, `bind --project`) | F11, F12; two projects' compiled policies, each naming its own project and revision; a server one project's policy lacks left out of that one only; a connector's policy has no worker API, model gateway, package cache or runtime listener endpoint | S |
 | C2 | Control's connector listener, the hub, relays by project, and the connector process | `orchestrator/confinement/connector.py`, `connector_hub.py` (new), `server.py`, `host.py`, `connector_calls.py`, `wire.py`, `transport.py` (protocol 12), `orchestrator/harness.py` (`McpAccess` per project) | F1 to F6, over the real transport and control service with fake connectors; the connector channel refuses every runtime capability; CS-13's project check with a mismatched or missing host context; callbacks after `mcp_release` or after the attempt ended; `publish_mcp_binary` outside a `tools/call`; a registration superseded while the connector is connected, and while an older one drains; a control restart with relays in flight; an orphaned process's reconnect with a superseded token; at most `CONNECTOR_CALLS` requests at once; a `control.json` with both `direct` and `connectors` refused, and one with `direct` alone working as now | L |
 | C3 | Canaries, checks and status per project; the no-connectors reasons; the wait, the relisting, superseded requests and re-issued reads | `orchestrator/mcp_canaries.py`, `orchestrator/control/migrations.py` (`mcp_canaries.project`), `orchestrator/confinement/canaries.py`, `server.py` (`/mcp-check`, `/mcp-status`), `orchestrator/connectors.py`, `orchestrator/tools.py`, `orchestrator/harness.py`, `worker/app.py` and `worker/permissions.py` (`…/supersede`), `contracts/permission_requests.py` | F7, F14, F15; a canary per project and server, each through its connector; the migration; `not_configured` and `policy`; a supersession the worker refuses (another call, another project, an answered request) | M |
-| C4 | The host launcher owns connector sandboxes; the runtime's sandbox loses its MCP egress | `launcher/connectors.py` (new), `launcher/orchestrator.py`, `launcher/runtime_owner.py` (name and directory), `launcher/config.py` (`projects`, `max_connectors`, CS-21, where they are first read), `launcher/cli.py`, `launcher/parts.py` | F8, F9, F10 with the fake CLI; the configuration's `projects`, `project` and the refusal with neither; the runtime's compiled policy has no connector-listener endpoint; every attach registers a new token first; recovery's bound; `down` deletes them; an upgrade from a one-project deployment; `test_up.py` end to end with two projects. Waits for the lab of CS-36 | M |
-| C5 | The Kubernetes runtime manager owns connector sandboxes; site and bundle | `launcher/runtime_manager/connectors.py` (new), `manager.py`, `settings.py`, `control.py`, `orchestrator/confinement/credentials.py` and `server.py` (`/connectors/credentials`), `launcher/kubernetes_config.py`, `kubernetes_site.py`, `kubernetes_bundle.py` | Credentials per project (one project's issue never revokes another's; an issue while connected or draining answers, never 409; replay); the manager's reconcile, only while the runtime's record exists, blocked by an uncertain record; its attach after a control restart and its replacement, with the fake CLI; `request replace` removes the old runtime sandbox's binding; an upgrade from a one-project site; site and render: `connectors`, the clients' projects, port 8445 | L |
+| C4 | The host launcher owns connector sandboxes; the runtime's sandbox loses its MCP egress | `launcher/connectors.py` (new), `launcher/orchestrator.py`, `launcher/runtime_owner.py` (name and directory), `launcher/config.py` (`projects`, `max_connectors`, CS-21, where they are first read), `launcher/cli.py`, `launcher/parts.py` | F8, F9, F10 with the fake CLI; the configuration's `projects`, `project` and the refusal with neither; the runtime's compiled policy has no connector-listener endpoint; every attach registers a new token first; after a provider update (`--refresh-provider`) every connector is attached again, and no update is made without one; recovery's bound; `down` deletes them; an upgrade from a one-project deployment; `test_up.py` end to end with two projects. The lab of CS-36 has run | M |
+| C5 | The Kubernetes runtime manager owns connector sandboxes; site and bundle | `launcher/runtime_manager/connectors.py` (new), `manager.py`, `settings.py`, `control.py`, `orchestrator/confinement/credentials.py` and `server.py` (`/connectors/credentials`), `launcher/kubernetes_config.py`, `kubernetes_site.py`, `kubernetes_bundle.py` | Credentials per project (one project's issue never revokes another's; an issue while connected or draining answers, never 409; replay); the manager's reconcile, only while the runtime's record exists, blocked by an uncertain record; its attach after a control restart and its replacement, with the fake CLI; `request replace` removes the old runtime sandbox's binding; the init container creates the provider when the gateway lacks it and updates it only on `request refresh-provider`, then every connector is attached again; an upgrade from a one-project site; site and render: `connectors`, the clients' projects, port 8445 | L |
 | C6 | The workspace's per-project views, after C5 | `workspace/mcp_services.py`, `workspace/mcp_metadata.py`, `workspace/cli.py`, `workspace/app.py`, `web/workspace` (Connectors page, Monitor) | Each project's own services and states; a check names its project and reaches that project's connector; vitest for the states | M |
 | C7 | Retire the runtime's MCP client | `orchestrator/confinement/runtime.py`, `canaries.py` (`RuntimeSource`), `server.py` (`direct`), `launcher/orchestrator.py`, the manager's `runtime-mcp.json`, `orchestrator/harness.py` (`other_project`) | The runtime refuses `mcp_request` and `list_mcp_tools`; a `control.json` with `direct` is refused, naming `connectors` | S, mostly deletions |
 | C8 | Labs | An ops brief: babbage with two projects against the owner's portal, then the cluster | F13; on the cluster, a connector's start time and memory under Kata | Lab |
 
 C1 to C3 have no production caller until C4 (working rule 1): they wait in stacked branches
-and merge with it. C4 follows the lab of CS-36; C5 follows C4; C6 follows C5; C7 follows C4
+and merge with it. C4 follows the lab of CS-36, which has run; C5 follows C4; C6 follows C5; C7 follows C4
 and C5; C8's babbage part follows C4, and its cluster part C5.
 
 ## Open questions
@@ -603,26 +639,34 @@ Each is decided here as the safer option, to be confirmed:
    does now; research environments follow the project record's revision (`project revise`).
    The two agree when an operator grants and revises together; whether one source should
    decide both is open.
-3. **Always on**: a connector sandbox per project runs while the deployment runs, so canaries
+3. **Providers are shared by default** (CS-6): one placeholder in every connector sandbox,
+   kept apart by the binding, which F9 checks; a project's own provider, with an upstream
+   token of its own, is opt-in through its policy. Per-project providers holding one
+   upstream value would add no separation and multiply the updates that disconnect every
+   attached sandbox (CS-31).
+4. **A provider is updated only on a real change** (CS-31), and every connector is attached
+   again after it; the Kubernetes manager's init container stops updating it at each start
+   (lane C5).
+5. **Always on**: a connector sandbox per project runs while the deployment runs, so canaries
    and first calls need no start; starting one on demand and stopping it when idle would save
    its resources (CS-32) for a quiet project.
-4. **Projects get connectors only by name** (CS-21): `[mcp_direct] project` keeps its one
+6. **Projects get connectors only by name** (CS-21): `[mcp_direct] project` keeps its one
    project, a configuration naming neither key keeps its one project or is refused with
    several, and `projects` lists the rest, so the owner names every project that should get
    connectors.
-5. **The Kubernetes manager creates connectors without an operator command** while the
+7. **The Kubernetes manager creates connectors without an operator command** while the
    runtime's record exists (CS-25), unlike the runtime's bootstrap, and **recovers them
    whatever `recover_infrastructure` says** (CS-31).
-6. **The same image** as the runtime's (CS-3); a smaller image of the client alone would add
+8. **The same image** as the runtime's (CS-3); a smaller image of the client alone would add
    a build, lock and license set.
-7. **A listener of its own** for connectors (CS-9), so that the runtime's policy cannot reach
+9. **A listener of its own** for connectors (CS-9), so that the runtime's policy cannot reach
    it, beside the token; a route on the runtime's listener would save a port.
-8. **At most 8 connector sandboxes by default** (`max_connectors`, CS-1), and the sizes of
-   CS-32, until the cluster qualification measures them.
-9. **Projects without a redeploy** (CS-27): the worker's clients and control's `projects`
-   taken from the projects `project create` and `policy add --project` record, a lane of its
-   own.
-10. **A lost answer of a confirmed read is sent again once** (CS-34); any other lost answer
+10. **At most 8 connector sandboxes by default** (`max_connectors`, CS-1), and the sizes of
+    CS-32, until the cluster qualification measures them.
+11. **Projects without a redeploy** (CS-27): the worker's clients and control's `projects`
+    taken from the projects `project create` and `policy add --project` record, a lane of its
+    own.
+12. **A lost answer of a confirmed read is sent again once** (CS-34); any other lost answer
     stops the attempt for reconciliation, as now.
 
 ## Sources
