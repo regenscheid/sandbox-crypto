@@ -1078,6 +1078,31 @@ async def test_a_file_written_in_another_environment_is_left_to_a_run_that_reach
     assert waiting[1].reference == reference
 
 
+async def test_a_result_check_leaves_a_file_a_full_quota_cannot_keep(
+    recording: Recording,
+) -> None:
+    """A file the quota left with only its hash, while no transfer is in progress that
+    could free room: submit_result's keeping does not capture it for nothing, as its
+    bytes cannot be kept until an operator frees space or raises the quota."""
+    await recording.call("write_file", path="first.txt", content="the first file\n")
+    used = recording.head("first.txt").reference.size
+    recording.inventory.limits = ArtifactLimits(project_bytes=used)  # full
+    await recording.call("write_file", path="table.txt", content="2 4 6\n")
+    first = recording.head("table.txt")
+    assert (first.content_retained, first.content_note) == (False, "quota")
+
+    def operations() -> int:
+        with recording.documents.control.read() as tx:
+            (count,) = tx.sql.execute("SELECT count(*) FROM artifact_operations").fetchone()
+        return int(count)
+
+    before = operations()
+    assert await recording.recorder.keep_now() == []
+    assert operations() == before  # nothing captured
+    (waiting,) = recording.inventory.waiting("p1", "s1", limit=10)
+    assert waiting[1].reference == first.reference  # it waits for room
+
+
 async def test_two_recording_points_at_once_keep_a_waiting_file_once(
     recording: Recording,
 ) -> None:

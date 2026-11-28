@@ -1146,6 +1146,13 @@ class ArtifactInventory:
                 (project, reference.artifact_id, reference.revision, run),
             )
 
+    def fits_after(self, project: str, blob: Blob) -> bool:
+        """Whether a transfer of ``blob`` would fit the quota once the transfers in
+        progress have finished (``_fits_after``): when not, only an operator frees room."""
+        self._scope(project)
+        with self.documents.control.read() as tx:
+            return self._fits_after(tx.sql, project, blob)
+
     def unkeepable(
         self, project: str, reference: ArtifactRevisionRef, run: str, reason: str
     ) -> None:

@@ -181,6 +181,12 @@ class ArtifactPublisher:
             lambda: self.inventory.claim_keeping(self.context.project_id, reference, self.run_id)
         )
 
+    async def fits_after(self, reference: ArtifactRevisionRef) -> bool:
+        """Whether a waiting file's bytes would fit the quota once the transfers in
+        progress have finished (``ArtifactInventory.fits_after``)."""
+        blob = Blob(reference.sha256, reference.size)
+        return await self._sql(lambda: self.inventory.fits_after(self.context.project_id, blob))
+
     async def unkeepable(self, reference: ArtifactRevisionRef, reason: str) -> None:
         """Say that a waiting file's bytes can no longer be kept, and why
         (``ArtifactInventory.unkeepable``)."""

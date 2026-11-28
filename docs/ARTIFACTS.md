@@ -576,7 +576,8 @@ before the result goes back to the model, it records the files the worker report
   delegated child's own, is tried only by a run in that environment. A delegated run's `submit_result` first keeps the bytes of
   the files that wait, each publication waiting for a slot or quota as `publish` does,
   all of it within two minutes (`TRANSFER_WAIT_SECONDS`), a keeping in the background it
-  waits for included; a file not kept by then stays hash-only, named with its hash in
+  waits for included, though not a file the quota left by its hash while no transfer in
+  progress can free room, which only an operator can; a file not kept by then stays hash-only, named with its hash in
   the result. Its result check takes every revision the run kept such bytes in, at any
   point, a job's recording included, unless a later revision of the path came since.
 - A deleted file that is a live artifact gets a tombstone.

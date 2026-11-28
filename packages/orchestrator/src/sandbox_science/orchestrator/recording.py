@@ -359,6 +359,8 @@ class FileRecorder:
                     return
                 if room == "full" or (room != "content" and wait <= 0):
                     continue  # still no room: a later point tries again
+                if room == "metadata" and not await self.publisher.fits_after(reference):
+                    continue  # the quota is full, and no transfer in progress can free it
                 if not await self.publisher.claim_keeping(reference):
                     continue  # another run of the session keeps it, or it cannot be kept
                 tried += 1
