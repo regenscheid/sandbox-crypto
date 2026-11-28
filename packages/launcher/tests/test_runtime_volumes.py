@@ -810,3 +810,29 @@ def test_the_api_client_refuses_a_server_its_ca_does_not_sign(api: Any, tmp_path
     client.ca_file = localhost_tls(tmp_path / "other").certificate
     with pytest.raises(ClusterError, match="unreachable"):
         client.get("/api/v1/nodes")
+
+
+def test_a_previous_runtime_whose_claim_is_still_there_keeps_the_retention_due(
+    tmp_path: Path,
+) -> None:
+    """The replaced runtime's claim not yet collected when the new runtime is up: its volume
+    is not yet one to decide, so the retention is not over until the claim has gone."""
+    cluster = FakeCluster()
+    with_current(cluster)
+    oldest = cluster.volume(runtime("a"), created=stamp(1))
+    cluster.volume(runtime("b"), created=stamp(2), claimed=True)  # its deletion under way
+    volumes = Volumes(tmp_path, cluster)
+    volumes.recorded(runtime("a"), runtime("b"))
+    made = volumes.make()
+    report = made.run(CURRENT, delete=True)
+    assert cluster.sent == []  # the oldest is the newest previous while b is undecided
+    assert report.waiting == f"the claims of {runtime('b')} still exist"
+    assert made.due(CURRENT)
+    note = attention(report)
+    assert note is not None
+    assert "not all decided" in note
+    cluster.release(runtime("b"))
+    report = made.run(CURRENT, delete=True)
+    assert cluster.patched() == [oldest]
+    assert report.waiting is None
+    assert not made.due(CURRENT)

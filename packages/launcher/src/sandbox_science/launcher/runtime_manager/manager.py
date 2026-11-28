@@ -87,6 +87,7 @@ from .volumes import (
     PASS_BOUND,
     ROOM_POLL,
     ROOM_WAIT,
+    WAITING_RETRY,
     RoomError,
     RuntimeVolumes,
     attention,
@@ -908,6 +909,9 @@ class RuntimeManager:
             report = await asyncio.to_thread(volumes.run, owned, delete=due, blocked=blocked)
         except (LauncherError, OSError, ValueError) as exc:
             report = VolumeReport(at=self.clock.now(), error=error_text(exc)[:512])
+        if report.waiting is not None:  # a replaced runtime's claim, most likely still going
+            soon = self.clock.monotonic() + WAITING_RETRY
+            self._volumes_next = min(self._volumes_next, soon)
         self._volumes_noted(report)
 
     def _volumes_noted(self, report: VolumeReport) -> None:

@@ -10,7 +10,8 @@ settings the manager therefore looks at its runtime's volumes through the Kubern
 
 - **after each runtime it creates** is running and Ready, it deletes every previous runtime
   volume but the newest ``keep`` (1 by default; 0 keeps none), and looks again every
-  ``volumes_interval`` until such a look has deleted what it should;
+  ``volumes_interval`` until such a look has deleted what it should with every previous
+  runtime's claim gone (``WAITING_RETRY`` while one is still there);
 - **before each create** it checks that every node the runtime may land on has room for one
   more runtime volume. Where one has not, the retention runs first and the create waits up
   to ``ROOM_WAIT`` for Longhorn to show the space; where one still has not, the create is
@@ -96,6 +97,8 @@ ROOM_WAIT = 60.0
 """How long a create waits, after the retention, for Longhorn to show the space freed."""
 ROOM_POLL = 5.0
 """Seconds between looks while a create waits for room."""
+WAITING_RETRY = 30.0
+"""How soon a deleting look that found a previous runtime's claim still there looks again."""
 PASS_BOUND = 60.0
 """How long one look may take, its deletions included: no call starts after it, though a
 list begun before it reads its further pages."""
@@ -544,6 +547,8 @@ def attention(report: VolumeReport) -> str | None:
         said.append(f"the runtime's volumes could not be looked at: {report.error}")
     if report.blocked is not None and report.pending:
         said.append(f"{len(report.pending)} old runtime volume(s) left: {report.blocked}")
+    if report.waiting is not None:
+        said.append(f"the old runtime volumes are not all decided: {report.waiting}")
     said.extend(
         f"node {room.node} has room for only {room.fits} more runtime volume(s)"
         f" ({gib(room.schedulable)} schedulable, {room.previous} previous runtime volume(s))"
@@ -602,7 +607,13 @@ class RuntimeVolumes:
             report = self._decide(api, seen, current, delete, blocked, now)
         except (LauncherError, OperationError, ValueError) as exc:
             report = VolumeReport(at=now, error=error_text(exc)[:512])
-        if delete and current is not None and report.error is None and report.blocked is None:
+        if (
+            delete
+            and current is not None
+            and report.error is None
+            and report.blocked is None
+            and report.waiting is None
+        ):
             retained = current.name
         report = report.model_copy(update={"retained": retained})
         write_private(self.path, report.model_dump_json() + "\n")
@@ -661,6 +672,14 @@ class RuntimeVolumes:
             seen, history, current.name if current is not None else None, workspaces
         )
         decided = plan(rows, self.settings.keep)
+        previous = {entry.name for entry in history.runtimes} - {current.name if current else ""}
+        claimed = sorted(
+            sandbox
+            for claim in seen.claims
+            if _name(claim).startswith(CLAIM_PREFIX)
+            and (sandbox := claim_sandbox(_name(claim))) in previous
+        )
+        waiting = f"the claims of {', '.join(claimed)} still exist" if claimed else None
         deleted: list[VolumeRow] = []
         pending: list[VolumeRow] = list(decided.delete)
         error: str | None = None
@@ -718,6 +737,7 @@ class RuntimeVolumes:
             rooms=rooms,
             room=room,
             blocked=blocked if delete else None,
+            waiting=waiting[:512] if waiting is not None else None,
             error=error,
         )
 

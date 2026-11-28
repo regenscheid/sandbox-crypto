@@ -405,5 +405,8 @@ class VolumeReport(Contract):
     """Why room is not known on some node, when it is not."""
     blocked: Why | None = None
     """Why this look deleted nothing it would have."""
+    waiting: Why | None = None
+    """The previous runtime sandboxes whose claims still exist (their deletion under way, or
+    stuck): until they are gone the retention is not over, and the next look decides."""
     error: Why | None = None
     """What failed, when the look itself failed."""
