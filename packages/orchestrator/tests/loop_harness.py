@@ -256,7 +256,8 @@ class Held:
 class Worker:
     url: str
     lineage: Lineage
-    listing: Held = field(default_factory=Held)
+    listing: Held = field(default_factory=Held, kw_only=True)
+    """Holds the worker's job listing while the test says (``Held``)."""
 
 
 @pytest_asyncio.fixture
@@ -300,7 +301,7 @@ async def worker(tmp_path: Path) -> AsyncIterator[Worker]:
     await manager.start()
     try:
         async with TestServer(app) as server:
-            yield Worker(str(server.make_url("/")).rstrip("/"), lineage, listing)
+            yield Worker(str(server.make_url("/")).rstrip("/"), lineage, listing=listing)
     finally:
         await manager.close()
         store.close()
