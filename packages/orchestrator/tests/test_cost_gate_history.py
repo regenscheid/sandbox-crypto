@@ -1,0 +1,213 @@
+# SPDX-License-Identifier: MIT
+"""The local cost gate's reading of a project's spend (D102, RS-6a) over a realistic
+history. A legacy auxiliary row whose charge an observed canonical call holds is left
+out of the spend (``materializations.fallback``); those rows are found once for the
+query, where they were searched again for each row in the window, which read the
+project's observations for every review call of a long run's day. The rows and the
+gate's answer are the row-by-row search's, which ``REFERENCE`` keeps as it was."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from collections import Counter
+from collections.abc import Iterator
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+from sandbox_science.orchestrator.continuity import materializations
+from sandbox_science.orchestrator.continuity.materializations import Table, link
+from sandbox_science.orchestrator.continuity.records import WorkRecords, authority
+from sandbox_science.orchestrator.projects import ProjectStore
+from sandbox_science.orchestrator.runstate import WINDOW, RunState
+
+from .test_model_usage_journal import START
+from .test_tool_journal import RUN
+
+KINDS: dict[Table, str] = {
+    "review_calls": "reviewer",
+    "job_watcher_calls": "watcher",
+    "skill_metadata_calls": "skills",
+    "skill_embedding_calls": "embedding",
+}
+SHARES: dict[Table, tuple[int, int]] = {
+    "review_calls": (70, 6),
+    "job_watcher_calls": (12, 4),
+    "skill_metadata_calls": (6, 2),
+    "skill_embedding_calls": (6, 3),
+}
+"""Each legacy table's rows in a project: copies of observed calls, linked to them, and
+copies an older consumer kept without a link; reviews most, as a long run's day has."""
+UNOBSERVED = 2
+"""Each legacy table's copies in a project linked to a call never observed, whose charge
+is the copy's still, as a link an older consumer recorded may be; and beside them one
+link that names no row."""
+HOURS = 30
+"""The history's span, longer than the gate's window."""
+
+
+def reference(table: Table, alias: str) -> str:
+    """``materializations.fallback`` as it was, which took no parameter: it reads the
+    project bound for the new fragment and ignores it, and searches row by row."""
+    return (
+        "(? IS NOT NULL AND NOT EXISTS (SELECT 1 FROM research_observations paid "
+        "JOIN research_model_calls canonical ON canonical.project=paid.project "
+        "AND canonical.session=paid.session "
+        "AND canonical.run=json_extract(paid.detail,'$.run') AND canonical.identity=paid.identity "
+        f"WHERE paid.project={alias}.project AND paid.kind='model_materialization' "
+        f"AND json_extract(paid.detail,'$.table')='{table}' "
+        f"AND json_extract(paid.detail,'$.row')={alias}.rowid AND canonical.usage IS NOT NULL))"
+    )
+
+
+@pytest.fixture
+def projects(tmp_path: Path) -> Iterator[ProjectStore]:
+    store = ProjectStore(tmp_path)
+    for project in ("p", "q"):
+        store.create(project, "minimal", "sha256:" + "a" * 64)
+        store.open_session(project, "s", dedicated=False)
+    yield store
+    store.close()
+
+
+def legacy_row(
+    sql: sqlite3.Connection, table: Table, project: str, at: datetime, cost: float | None
+) -> int:
+    """A legacy consumer's row of ``table``, as each writes it."""
+    when = at.timestamp()
+    if table == "review_calls":
+        cursor = sql.execute(
+            "INSERT INTO review_calls(project,review_id,created,estimated_tokens,input_tokens,"
+            "output_tokens,cost,cost_source) VALUES(?,'review',?,10,10,2,?,'gateway')",
+            (project, when, cost),
+        )
+    elif table == "job_watcher_calls":
+        cursor = sql.execute(
+            "INSERT INTO job_watcher_calls(project,requested_at,input_tokens,output_tokens,"
+            "cost,cost_source) VALUES(?,?,10,2,?,'gateway')",
+            (project, when, cost),
+        )
+    elif table == "skill_metadata_calls":
+        cursor = sql.execute(
+            "INSERT INTO skill_metadata_calls(project,created,snapshot,model,input_tokens,"
+            "output_tokens,cost,cost_source) VALUES(?,?,'s','m',10,2,?,'gateway')",
+            (project, when, cost),
+        )
+    else:
+        cursor = sql.execute(
+            "INSERT INTO skill_embedding_calls VALUES(?,?,'m',1,?)", (project, when, cost)
+        )
+    assert cursor.lastrowid is not None
+    return cursor.lastrowid
+
+
+def unobserved(sql: sqlite3.Connection, table: Table, project: str, serial: int) -> None:
+    """A copy linked to a call with no observed usage, and an observed call's link that
+    names no row."""
+    at = START + timedelta(hours=serial % HOURS)
+    row = legacy_row(sql, table, project, at, round(0.002 * serial, 6))
+    for number, (detail, usage) in enumerate(
+        (
+            ({"run": RUN, "table": table, "row": row}, None),
+            ({"run": RUN, "table": table}, json.dumps({"cost": 0.5})),
+        )
+    ):
+        identity = f"model-{serial:020x}{number:04x}"
+        sql.execute(
+            "INSERT INTO research_model_calls VALUES (?,?,?,?,?,?,?,?)",
+            (project, "s", RUN, identity, KINDS[table], "fixture", at.timestamp(), usage),
+        )
+        sql.execute(
+            "INSERT INTO research_observations VALUES (?,?,?,?,?,?,?)",
+            (
+                project,
+                "s",
+                RUN,
+                materializations.KIND,
+                identity,
+                at.timestamp(),
+                json.dumps(detail),
+            ),
+        )
+
+
+def history(projects: ProjectStore) -> None:
+    """Two projects' auxiliary spend over ``HOURS``: each observed call, as its consumer
+    copies it into its legacy table and links the copy to it, unlinked copies of an older
+    consumer's, and copies linked to calls never observed; some calls unpriced, some free,
+    their costs all different."""
+    serial = 0
+    for project in ("p", "q"):
+        owner = WorkRecords(projects.control).admit(project, "s", RUN)
+        with authority(owner), projects.control.write() as tx:
+            for table, (linked, unlinked) in SHARES.items():
+                for n in range(linked + unlinked):
+                    serial += 1
+                    at = START + timedelta(hours=HOURS * n / (linked + unlinked))
+                    cost = None if n % 9 == 4 else 0.0 if n % 11 == 5 else round(0.001 * serial, 6)
+                    row = legacy_row(tx.sql, table, project, at, cost)
+                    if n >= linked:
+                        continue
+                    identity = f"model-{serial:024x}"
+                    usage = {"cost": cost, "input_tokens": 10, "output_tokens": 2}
+                    tx.sql.execute(
+                        "INSERT INTO research_model_calls VALUES (?,?,?,?,?,?,?,?)",
+                        (
+                            project,
+                            "s",
+                            RUN,
+                            identity,
+                            KINDS[table],
+                            "fixture",
+                            at.timestamp(),
+                            json.dumps(usage),
+                        ),
+                    )
+                    link(tx.sql, table, row, identity)
+                for _ in range(UNOBSERVED):
+                    serial += 1
+                    unobserved(tx.sql, table, project, serial)
+
+
+def spend(state: RunState, since: datetime | None) -> tuple[object, ...]:
+    """What the project's readers of its spend say since ``since``: its usage by session,
+    run and role, its costs by role, and its unpriced calls."""
+    return (
+        Counter(state.usage_rows("p", since=since)),
+        state.model_costs("p", since),
+        state.unpriced_calls("p", since or START - timedelta(days=1)),
+    )
+
+
+@pytest.mark.parametrize("hours", [None, 0, 6, 20, HOURS])
+def test_the_spend_read_once_is_the_spend_read_row_by_row(
+    projects: ProjectStore, monkeypatch: pytest.MonkeyPatch, hours: int | None
+) -> None:
+    history(projects)
+    state = RunState(projects.control)
+    since = None if hours is None else START + timedelta(hours=hours)
+    found = spend(state, since)
+    with monkeypatch.context() as before:
+        before.setattr(materializations, "fallback", reference)
+        assert found == spend(state, since)
+    # A copy linked to an observed call is that call's, counted once; any other is its own,
+    # and an observed call whose link names no row is counted as itself.
+    calls = sum(row[5] for row in state.usage_rows("p"))
+    assert calls == sum(linked + unlinked + 2 * UNOBSERVED for linked, unlinked in SHARES.values())
+
+
+@pytest.mark.parametrize("limit", [0.05, 0.5, 5.0])
+def test_the_gate_answers_as_the_row_by_row_search_did(
+    projects: ProjectStore, monkeypatch: pytest.MonkeyPatch, limit: float
+) -> None:
+    history(projects)
+    state = RunState(projects.control)
+    state.set_cost_limit("p", limit)
+    for hours in range(0, HOURS + WINDOW // timedelta(hours=1) + 1, 7):
+        now = START + timedelta(hours=hours)
+        answer = state.cost_gate("p", now), state.unpriced_calls("p", now - WINDOW)
+        with monkeypatch.context() as before:
+            before.setattr(materializations, "fallback", reference)
+            assert answer == (state.cost_gate("p", now), state.unpriced_calls("p", now - WINDOW))
