@@ -581,9 +581,11 @@ def delegated(
     tools: list[dict[str, Any]],
     summary: str,
     brief: str = "Factor the twist order.",
+    files: dict[str, Any] | None = None,
 ) -> None:
     """Run author-1 of session s, and its delegation ``DELEGATION``, a task run task-1
-    asked ``brief``, whose tool records are ``tools``, ended with ``summary``."""
+    asked ``brief``, whose tool records are ``tools``, ended with ``summary`` and the
+    recorded ``files`` its outcome pinned."""
     from datetime import UTC, datetime, timedelta
 
     from sandbox_science.orchestrator.delegation.records import (
@@ -610,7 +612,7 @@ def delegated(
              "started_at": start.isoformat()}))  # fmt: skip
         records.end("p", "s", DELEGATION, Ending(
             "returned", "answered", summary,
-            result={"status": "complete", "summary": summary}))  # fmt: skip
+            result={"status": "complete", "summary": summary}, files=files))  # fmt: skip
         projects.save_run(
             RunRecord(run_id="task-1", role="delegated", parent=parent, delegation=DELEGATION,
                       context=context, task="t", started_at=later, ended_at=later,
@@ -876,6 +878,65 @@ async def test_an_output_cut_short_brings_the_file_it_was_saved_to(
     assert output["locator"]["delegated"]["delegation"] == DELEGATION
     payload = reviews.evidence("p", "s", review, output["evidence"])["payload"]
     assert "line 999: residue 000999" in json.dumps(payload)
+
+
+def hashed(documents: Any, tmp_path: Path, path: str, data: bytes) -> dict[str, Any]:
+    """A revision of project p at ``path`` that kept only the hash and size of ``data``,
+    as recording keeps a file no transfer slot admitted: its entry in a call's record."""
+    import hashlib
+
+    from sandbox_science.orchestrator.artifacts import ArtifactInventory
+
+    from .test_ledger_evidence import source
+
+    sha256 = hashlib.sha256(data).hexdigest()
+    reference, _ = ArtifactInventory(documents).record_metadata(
+        source(tmp_path), path, sha256=sha256, size=len(data), media_type="text/plain",
+        note="admission",
+    )  # fmt: skip
+    return {"path": path, "artifact_id": reference.artifact_id, "revision": reference.revision,
+            "size": len(data), "sha256": sha256, "content_retained": False, "deleted": False,
+            "reproduced": False}  # fmt: skip
+
+
+@pytest.mark.asyncio
+async def test_a_delegations_files_kept_by_their_hash_reach_the_review_by_reference(
+    store: Any, tmp_path: Path
+) -> None:
+    """A delegated run's saved output and its result file, which recording kept by their
+    hash and size only, since no transfer slot was free: the review is told they exist
+    and that their bytes were not kept, as the session's own review is, and its coverage
+    is not complete, instead of holding neither."""
+    reviews, documents, _ = store
+    whole = "".join(f"line {n}: residue {n:06d}\n" for n in range(1000))
+    path = "call-output/exe-1/stdout.txt"
+    output = hashed(documents, tmp_path, path, whole.encode())
+    result = hashed(documents, tmp_path, "results/table.txt", b"1 1 1 1\n")
+    delegated(
+        documents,
+        [cell(1, whole, saved_output={"stdout": path},
+              recorded_files={"recorded": 1, "without_content": 1, "files": [output]})],
+        "The last residue is 999.",
+        files={"results": [{**result, "role": "result"}], "files": [], "total": 1},
+    )  # fmt: skip
+    controller = ReviewController(
+        reviews, context_for(reviews), run_id="author-1", model=None, alias=None
+    )
+    await controller.safe_point([])
+    review = dispatch(reviews)
+    items = evidence(reviews, review)
+    (saved,) = [i for i in items if "output_of" in i["locator"]]
+    (kept,) = [
+        i for i in items if i["kind"] == "artifact" and i["locator"].get("path", "").endswith(
+            "results/table.txt")
+    ]  # fmt: skip
+    for item, entry in ((saved, output), (kept, result)):
+        assert item["locator"]["artifact"]["sha256"] == entry["sha256"]
+        payload = reviews.evidence("p", "s", review, item["evidence"])["payload"]
+        assert payload["availability"] == "unavailable"
+        assert payload["reason"].startswith("the file exists, with its SHA-256 and size, but")
+        assert "transfer slots were held" in payload["reason"]
+    assert not reviews.run("p", "s", review)["coverage_complete"]
 
 
 def test_open_findings_keep_their_slots_before_feed_rows(

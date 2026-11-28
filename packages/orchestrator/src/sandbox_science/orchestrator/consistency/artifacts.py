@@ -234,6 +234,19 @@ def pinned_artifact(
     item that is not complete would leave the review's coverage incomplete, and the
     entry's evidence names the pin anyway. The locator names the artifact's path, for
     the reader."""
+    found = revision_evidence(store, project, artifact, revision, sha256)
+    return (found[0], found[1]) if found is not None and found[2] else None
+
+
+def revision_evidence(
+    store: ReviewStore, project: str, artifact: str, revision: int, sha256: str | None
+) -> tuple[Json, Json, bool] | None:
+    """An artifact revision of the project, copied as ``project_artifact`` copies one,
+    whichever session published it: its locator, which names its path, its projection,
+    and whether that holds its text whole. A revision that kept only its hash and size
+    comes by reference, its projection saying why its bytes were not kept, as the
+    session's own review gives it. None when there is no inventory or the revision is
+    not the project's."""
     inventory = store.artifacts
     if inventory is None or sha256 is None:
         return None
@@ -251,7 +264,7 @@ def pinned_artifact(
         locator, payload, ready = project_artifact(store, project, found.reference)
     except (DocumentError, ValidationError):
         return None
-    return ({**locator, "path": found.path}, payload) if ready else None
+    return {**locator, "path": found.path}, payload, ready
 
 
 @dataclass(frozen=True, slots=True)

@@ -9,8 +9,10 @@ below it (to three levels) that has ended and whose run record is kept brings in
 parent's window, once, its outcome as a `delegation` item, the delegated run's actions
 read from its run record (as many as 200, each naming its delegation), its executions
 with their output from the same records (lab 42's B3), and the result files its outcome
-pinned (as many as 8, copied whole as ledger pins are, `delegated` in the locator);
-none makes a review due. Each execution is one item for each state its calls saw it
+pinned (as many as 8, copied whole as ledger pins are, `delegated` in the locator; one
+recorded by its hash and size only, when no transfer slot was free, comes by reference,
+saying its bytes were not kept, as the session's own review gives it, and leaves the
+review's coverage incomplete); none makes a review due. Each execution is one item for each state its calls saw it
 in, bounded as the run's own are, naming the run, the delegation and the run its work
 was brought for (`for_run`). A busy run has more than a review holds: as many as 100
 come in, within 2 MiB. First, for each number the outcome's result and report state
@@ -21,9 +23,9 @@ of it; then the latest. An output's numbers are matched as a set, exact matches 
 and a delegation's choice makes at most 2,000 near comparisons, so it cannot stall the
 parent's safe point. The outcome says how many it holds and how many were left out
 (`executions`). An execution whose stdout or stderr was cut short brings the file the
-harness saved its whole output to, when the run recorded it with its content, copied
-whole as a ledger pin is (at most 64 KiB of text, as many as 8 a run), its locator
-naming `output_of`. A delegation's observations are written in one change, the outcome
+harness saved its whole output to, when the run recorded it, copied whole as a ledger
+pin is (at most 64 KiB of text, as many as 8 a run), or by reference when the run kept
+only its hash and size, its locator naming `output_of`. A delegation's observations are written in one change, the outcome
 first, and a review window never splits them: one that would overflow ends before the
 outcome, and the next takes the batch whole (a batch a window begins with comes whole),
 so a review that holds a delegated execution holds its outcome. The rubric has the

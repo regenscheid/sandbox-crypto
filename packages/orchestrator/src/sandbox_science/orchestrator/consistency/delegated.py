@@ -42,7 +42,7 @@ from sandbox_science.orchestrator.projects import ProjectStore, run_id_of
 
 from .actions import action_from
 from .archived import results
-from .artifacts import pinned_artifact
+from .artifacts import revision_evidence
 from .executions import execution_projection
 from .ledger import delegation_outcome
 from .numbers import distance, numbers
@@ -200,7 +200,7 @@ def delegated_work(
                     complete,
                 )
             )
-            for stream, (locator, output) in saved.items():
+            for stream, (locator, output, whole) in saved.items():
                 output_of = {"execution": execution["execution_id"], "stream": stream}
                 found.append(
                     Delegated(
@@ -208,15 +208,18 @@ def delegated_work(
                         "artifact",
                         {**locator, "delegated": located, "output_of": output_of},
                         output,
+                        whole,
                     )
                 )
     found += _results(store, project, delegation, files[0] if files else None, located)
     return found
 
 
-Chosen = tuple[Json, Json, bool, dict[str, tuple[Json, Json]]]
+Saved = tuple[Json, Json, bool]
+"""A saved output's locator, its copy, and whether that holds its text whole."""
+Chosen = tuple[Json, Json, bool, dict[str, Saved]]
 """An execution chosen for a review: its record, its projection, whether that is complete,
-and the saved outputs of its streams cut short, each its locator and copy."""
+and the saved outputs of its streams cut short."""
 
 
 def _chosen(
@@ -250,7 +253,7 @@ def _pick(
     taken = set(first)
     rest = (index for index in reversed(range(len(every))) if index not in taken)
     order = chain(first, rest)
-    picked: dict[int, tuple[Json, bool, dict[str, tuple[Json, Json]]]] = {}
+    picked: dict[int, tuple[Json, bool, dict[str, Saved]]] = {}
     size = saved = 0
     for index in order:
         if len(picked) >= MAX_DELEGATED_EXECUTIONS:
@@ -261,7 +264,7 @@ def _pick(
         if size + cost > MAX_DELEGATED_BYTES:
             continue
         size += cost
-        outputs: dict[str, tuple[Json, Json]] = {}
+        outputs: dict[str, Saved] = {}
         for stream in ("stdout", "stderr"):
             if saved >= MAX_SAVED or not payload.get(f"{stream}_truncated"):
                 continue
@@ -350,12 +353,11 @@ def _held(execution: Json) -> dict[int, set[str]]:
     return lengths
 
 
-def _saved_output(
-    store: ReviewStore, project: str, call: Json | None, stream: str
-) -> tuple[Json, Json] | None:
+def _saved_output(store: ReviewStore, project: str, call: Json | None, stream: str) -> Saved | None:
     """The file the harness saved ``stream``'s whole output of ``call`` to (tools spec
     Shell 5), as the run recorded it, copied as a ledger entry's pins are, so at most
-    64 KiB of text; None when there is none, it was not recorded with its content, or it
+    64 KiB of text, or, recorded by its hash and size only, by reference, saying its bytes
+    were not kept (``revision_evidence``); None when there is none, or its kept bytes
     cannot be copied whole."""
     if call is None:
         return None
@@ -370,21 +372,30 @@ def _saved_output(
             continue
         artifact, revision, sha256 = (entry.get(k) for k in ("artifact_id", "revision", "sha256"))
         if (
-            entry.get("content_retained") is not True
+            entry.get("deleted") is True
             or not isinstance(artifact, str)
             or not isinstance(revision, int)
             or not isinstance(sha256, str)
         ):
             return None
-        return pinned_artifact(store, project, artifact, revision, sha256)
+        found = revision_evidence(store, project, artifact, revision, sha256)
+        return None if found is None or not _given(found, entry) else found
     return None
+
+
+def _given(found: Saved, entry: Json) -> bool:
+    """Whether a recorded file's copy goes to the review: kept bytes only whole, as a
+    ledger entry's pins are; bytes not kept by reference, saying so."""
+    return found[2] or entry.get("content_retained") is not True
 
 
 def _results(
     store: ReviewStore, project: str, delegation: str, files: str | None, located: Json
 ) -> list[Delegated]:
     """The result files a delegation's outcome pinned (``files``, as its record keeps
-    them), as many as ``MAX_RESULTS``, copied as a ledger entry's pins are."""
+    them), as many as ``MAX_RESULTS``, copied as a ledger entry's pins are, or, kept by
+    their hash and size only, by reference, saying their bytes were not kept, which
+    leaves the review's coverage incomplete (``revision_evidence``)."""
     recorded = cast(Json, json.loads(files)) if files else {}
     results = [
         cast(Json, item)
@@ -400,21 +411,22 @@ def _results(
         artifact, revision = item.get("artifact_id"), item.get("revision")
         if not isinstance(artifact, str) or not isinstance(revision, int):
             continue
-        if (artifact, revision) in seen or item.get("content_retained") is not True:
+        if (artifact, revision) in seen or item.get("deleted") is True:
             continue
         seen.add((artifact, revision))
         sha256 = item.get("sha256")
-        copied = pinned_artifact(
+        copied = revision_evidence(
             store, project, artifact, revision, sha256 if isinstance(sha256, str) else None
         )
-        if copied is not None:
-            locator, payload = copied
+        if copied is not None and _given(copied, item):
+            locator, payload, whole = copied
             found.append(
                 Delegated(
                     f"delegated:{delegation}:file:{artifact}:{revision}",
                     "artifact",
                     {**locator, "delegated": located},
                     payload,
+                    whole,
                 )
             )
     return found
