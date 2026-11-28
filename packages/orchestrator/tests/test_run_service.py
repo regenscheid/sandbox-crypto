@@ -151,13 +151,25 @@ def states(harness: Harness) -> dict[str, str]:
 
 
 async def ended(harness: Harness, count: int = 1, *, timeout: float = 45) -> list[RunRecord]:
-    """Wait until the session keeps ``count`` records and the last one's events end."""
+    """Wait until the session keeps ``count`` records and the last one's events end.
+
+    The looks read one store, kept open, a twentieth of a second apart. A look runs on
+    the service's event loop, and opening a store takes the control store's write lock to
+    check its migrations: looks that opened two every 5 ms held up the run they waited
+    for on a loaded machine."""
+    store = ProjectStore(harness.state)
+    state = RunState(store.control)
 
     def done() -> bool:
-        found = names(harness)
-        return len(found) == count and runs(harness).ended(PROJECT, SESSION, found[-1])
+        found = [entry.name for entry in store.runs(PROJECT, SESSION)]
+        return len(found) == count and state.ended(PROJECT, SESSION, found[-1])
 
-    await eventually(done, timeout=timeout, describe=f"{count} run records to end")
+    try:
+        await eventually(
+            done, timeout=timeout, interval=0.05, describe=f"{count} run records to end"
+        )
+    finally:
+        store.close()
     return records(harness)
 
 
@@ -1026,7 +1038,7 @@ async def test_research_state_hold_covers_more_than_one_input_page(
     for number in range(205):
         post(harness, f"m-{number}", "Review the current decisions.")
     async with serving(harness, Reply("Never sent.")):
-        await ended(harness)
+        await ended(harness, timeout=120)  # a run given 205 inputs takes over 30 s loaded
     first = runs(harness).messages(PROJECT, SESSION)
     second = runs(harness).messages(PROJECT, SESSION, after=first[-1].number)
     assert len(first) + len(second) == 205
