@@ -72,7 +72,8 @@ WATCHER_TIMEOUT = 60.0
 NOTICE_WAIT_SECONDS: Final = 5.0
 """The longest a tool result waits for the job notices it may carry: making them takes
 the worker's job listing and the ended jobs' records, and once it takes longer they go
-on being made and come at the run's next safe point (``JobNotices``)."""
+on being made while the model answers, and the run's next tool call runs once they are
+made (``JobNotices``)."""
 NOTICE_CHARS: Final = 10_000
 """The most characters of job notices one safe point gives (``JobTools.notices``)."""
 JOB_NOTICE: Final = "job_notice"
@@ -1220,11 +1221,6 @@ class JobNotices(TurnHook):
     def environment_id(self) -> str | None:  # pyright: ignore[reportIncompatibleVariableOverride]
         """The run's environment, which the job tools read (``hooks.unavailable``)."""
         return self.jobs.context.environment_id
-
-    @property
-    def pending(self) -> asyncio.Task[list[dict[str, object]]] | None:
-        """The notices a tool result stopped waiting for (``JobTools.making``)."""
-        return self.jobs.making
 
     def lease(self) -> AbstractAsyncContextManager[None]:
         return self._leased()
