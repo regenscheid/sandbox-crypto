@@ -2,12 +2,13 @@
 """What the ``pending``, ``approve`` and ``deny`` commands of the policy middleware and the
 MCP proxy share: each reads its own event store and appends to it as the operator.
 
-A request ends one way only, whoever ends it (``prepare_answer``): the operator's answer,
-the user's, the worker's refusal for a delegating run, its withdrawal or supersession.
-Each writer decides on the records it read and decides again, in the store's write
-transaction that appends its record, on those stored since (``EventStore.append_checked``),
-so that the command line, another process than the worker, never ends a request the
-worker ended meanwhile, nor the other way round."""
+The operator's newest answer decides (D76): ``approve`` and ``deny`` answer a request
+answered already, as when an operator takes an approval back, but only one whose answers
+the command read. An answer is decided on what the command read, and refused if another
+ending of the request was stored after that read, in the store's write transaction that
+would record it (``EventStore.append_checked``), so that two writers never both win a race;
+the worker's own endings refuse a request answered already, whoever answered it
+(``sandbox_science.worker.permissions``)."""
 
 from __future__ import annotations
 
@@ -45,10 +46,7 @@ def prepare_answer(
     """The kind and payload of an approval or denial of request ``seq``; ValueError if invalid.
 
     The scope defaults to the request itself; an approval lasts ``hours``. ``grants`` names
-    the workspace's grants the answer comes from, and ``by`` the user who gave it. A request
-    ends one way only, so one answered already, withdrawn or superseded is refused, saying
-    how it ended; a later request of the same call, once an approval expired, is answered
-    on its own.
+    the workspace's grants the answer comes from, and ``by`` the user who gave it.
     """
     request = approvals.request(seq)
     if request is None:
@@ -70,10 +68,6 @@ def prepare_answer(
             f"permission request {seq} was withdrawn when its grant was revoked; "
             "a new try asks again"
         )
-    found = approvals.answer_to(seq)
-    if found is not None:
-        said = "approved" if found.kind == "approval" else "denied"
-        raise ValueError(f"permission request {seq} was {said} already")
     scope = scope or DEFAULT_SCOPES[request.key.kind]
     problem = check_scope(request.key.kind, scope)
     if problem is not None:
@@ -115,9 +109,9 @@ def answer(
     now: datetime,
 ) -> int:
     """Append an approval or a denial of permission request ``seq``; the exit status. The
-    answer is decided on ``records`` and decided again on those stored since, in the
-    transaction that appends it, so that a request another writer ended meanwhile is
-    refused as one that had ended before."""
+    answer is decided on ``records``, and an earlier answer it read it replaces (D76); one
+    stored after that read, by another writer, refuses it, in the transaction that would
+    append it, as does a withdrawal or supersession stored meanwhile."""
     approvals = Approvals()
     approvals.load(records)
     seen = approvals.last_seq
@@ -126,8 +120,17 @@ def answer(
         return prepare_answer(approvals, seq, approve=approve, scope=scope, hours=hours, now=now)
 
     def again(later: Sequence[RecordLike]) -> None:
+        read = approvals.answer_to(seq)
         approvals.load(later)
-        decide()
+        decide()  # a withdrawal or supersession stored meanwhile refuses it, saying which
+        found = approvals.answer_to(seq)
+        if found is not None and found != read:
+            said = "approved" if found.kind == "approval" else "denied"
+            raise ValueError(
+                f"permission request {seq} was {said} meanwhile, after this command read the "
+                "store; nothing was recorded: see it with pending, and answer again to "
+                "replace that answer"
+            )
 
     try:
         kind, payload = decide()

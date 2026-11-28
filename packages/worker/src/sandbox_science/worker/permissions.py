@@ -28,11 +28,11 @@ workspace, add to (``record_acceptance``; docs/MCP-CONNECTORS.md, CL-3, CL-4).
 The store is the middleware's (``events.db`` in its state directory, which the worker's
 ``policy_store`` names). Writes and reads are blocking: callers run them in a thread.
 
-A request ends one way only. The worker's answers, refusals and supersessions decide under
-a lock of its own, and each decides again in the store's write transaction that appends
-its record, on the records other writers stored since it read (``_ending``): the
-middleware's command line, another process, answers outside that lock, and whichever of
-the two stores its ending first decides.
+The worker's answers, refusals and supersessions end a request one way only: each refuses
+a request answered already, whoever answered it, under a lock of its own, and decides again
+in the store's write transaction that appends its record, on the records other writers
+stored since it read (``_ending``), since the middleware's command line, another process,
+answers outside that lock. The operator's newest answer still decides there (D76).
 """
 
 from __future__ import annotations
@@ -208,6 +208,7 @@ class Permissions:
             self.refresh()
 
             def decide() -> tuple[str, dict[str, object]]:
+                self._unended(seq)
                 return prepare_answer(
                     self._approvals, seq, approve=approve, scope=scope, hours=hours, now=now,
                     grants=grants, by=by,
@@ -250,6 +251,7 @@ class Permissions:
             self.refresh()
 
             def decide() -> tuple[str, dict[str, object]]:
+                self._unended(seq)
                 return prepare_answer(
                     self._approvals, seq, approve=False, scope="call", hours=None, now=now
                 )
@@ -265,11 +267,20 @@ class Permissions:
             _log.warning("request %d was refused, but the store cannot be read: %s", seq, exc)
         return record.seq
 
+    def _unended(self, seq: int) -> None:
+        """ValueError for a request that has ended: answered, refused or withdrawn."""
+        if self._approvals.withdrawn(seq):
+            return  # prepare_answer says how it was withdrawn
+        found = self._approvals.answer_to(seq)
+        if found is not None:
+            said = "approved" if found.kind == "approval" else "denied"
+            raise ValueError(f"permission request {seq} was {said} already")
+
     def _ending(self, source: str, decide: Callable[[], tuple[str, dict[str, object]]]) -> Record:
         """Append the request's ending that ``decide`` makes from the ledger as read, and
         made again, in the store's write transaction that appends it, on the records any
-        other writer stored since: ValueError, from ``decide``, when the request ended
-        meanwhile, as when the middleware's command line answered it. Call holding
+        other writer stored since: ValueError, from ``decide``, when the request has ended,
+        as when the middleware's command line answered it meanwhile. Call holding
         ``_deciding``; EventStoreError when the store fails."""
         seen = self._approvals.last_seq
         kind, payload = decide()

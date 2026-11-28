@@ -193,27 +193,16 @@ def test_a_denial_refuses_retries(
     assert f"permission request {seq} was denied" in denied.reason
 
 
-def test_a_request_is_answered_once(
-    middleware: PolicyMiddleware,
-    facts: FactsFactory,
-    settings: Path,
-    events: EventStore,
-    capsys: pytest.CaptureFixture[str],
+def test_the_latest_answer_decides(
+    middleware: PolicyMiddleware, facts: FactsFactory, settings: Path
 ) -> None:
-    """A request ends one way only, from the command line as from the workspace: one
-    answered already is not answered again, in any scope, and its answer stands."""
     seq = request_number(middleware.evaluate_http(facts()).reason)
     assert main(["approve", "--settings", str(settings), "--request", str(seq)]) == 0
-    capsys.readouterr()
-    assert main(["deny", "--settings", str(settings), "--request", str(seq)]) == 1
-    assert f"error: permission request {seq} was approved already" in capsys.readouterr().err
-    again = ["approve", "--settings", str(settings), "--request", str(seq), "--scope", "host"]
-    assert main(again) == 1
-    assert middleware.evaluate_http(facts()).allowed
-    assert kinds(events).count(APPROVAL) == 1
-    assert DENIAL not in kinds(events)
+    assert main(["deny", "--settings", str(settings), "--request", str(seq)]) == 0
+    assert middleware.evaluate_http(facts()).reason_code == reasons.APPROVAL_DENIED
 
 
+@pytest.mark.parametrize("by", ["worker", "operator"])
 def test_an_ending_stored_while_the_command_line_decides_refuses_its_answer(
     middleware: PolicyMiddleware,
     facts: FactsFactory,
@@ -221,31 +210,38 @@ def test_an_ending_stored_while_the_command_line_decides_refuses_its_answer(
     events: EventStore,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    by: str,
 ) -> None:
-    """The command line's check that a request has not ended and its answer's record are
-    one store transaction, as the worker's are: it runs in another process, outside the
-    worker's lock, so an ending the worker stored after the command line read the store,
-    here the refusal for the run that delegated the caller (D99), refuses the answer, and
-    the request keeps the end that came first."""
+    """The operator's newest answer decides (D76), but only over the answers it saw: the
+    command line decides on what it read, and an ending stored after that read refuses its
+    answer, in the store transaction that would record it, so two writers never both win a
+    race. Here the command line reads the request approved, to take the approval back,
+    and meanwhile the worker refuses the call for the run that delegated its caller
+    (D99), or another operator answers it again; the answer that came first stands."""
     seq = request_number(middleware.evaluate_http(facts()).reason)
+    assert main(["approve", "--settings", str(settings), "--request", str(seq)]) == 0
     read = cli._read_records
 
-    def read_then_refused(path: Path, after: int) -> list[Record]:
+    def read_then_answered(path: Path, after: int) -> list[Record]:
         records = read(path, after)
         approvals = Approvals()
         approvals.load(records)
         kind, payload = prepare_answer(
-            approvals, seq, approve=False, scope=None, hours=None, now=datetime.now(UTC)
-        )
-        events.append(kind, "worker", payload)  # after the read, before the answer
+            approvals, seq, approve=by == "operator", scope=None, hours=None,
+            now=datetime.now(UTC),
+        )  # fmt: skip
+        events.append(kind, by, payload)  # after the read, before the answer
         return records
 
-    monkeypatch.setattr(cli, "_read_records", read_then_refused)
-    assert main(["approve", "--settings", str(settings), "--request", str(seq)]) == 1
-    assert f"error: permission request {seq} was denied already" in capsys.readouterr().err
-    refused = middleware.evaluate_http(facts(request_id="req-2"))
-    assert refused.reason_code == reasons.APPROVAL_DENIED
-    assert [kind for kind in kinds(events) if kind in (APPROVAL, DENIAL)] == [DENIAL]
+    monkeypatch.setattr(cli, "_read_records", read_then_answered)
+    capsys.readouterr()
+    assert main(["deny", "--settings", str(settings), "--request", str(seq)]) == 1
+    said = "approved" if by == "operator" else "denied"
+    assert f"error: permission request {seq} was {said} meanwhile" in capsys.readouterr().err
+    later = middleware.evaluate_http(facts(request_id="req-2"))
+    assert later.allowed == (by == "operator")
+    answers = [kind for kind in kinds(events) if kind in (APPROVAL, DENIAL)]
+    assert answers == [APPROVAL, APPROVAL if by == "operator" else DENIAL]
 
 
 def test_an_approval_expires(
@@ -492,13 +488,10 @@ def test_an_approved_file_set_downloads_and_nothing_else(
         approved = [record for record in reader.records() if record.kind == "approved"]
     assert [record.data()["grant"] for record in approved] == ["packages", "packages"]
     assert {record.data()["request_seq"] for record in approved} == {seq}
-    # Nothing else: another file, another sandbox, or once the worker withdraws the set as
-    # its operation ends; the operator does not answer it again.
+    # Nothing else: another file, another sandbox, or once a denial withdraws the set.
     assert fetch(FLINT).reason_code == reasons.APPROVAL_REQUIRED
     assert fetch(PARI, "sbx-0002").reason_code == reasons.APPROVAL_REQUIRED
-    assert main(["deny", "--settings", str(settings), "--request", str(seq)]) == 1
-    assert fetch(GMP).allowed
-    events.append(DENIAL, "worker", withdrawal_payload(seq, key, "the operation ended"))
+    assert main(["deny", "--settings", str(settings), "--request", str(seq)]) == 0
     assert fetch(GMP).reason_code == reasons.APPROVAL_REQUIRED
     # And not once the approval expires.
     second = RequestKey.packages(sandbox_id, policy.digest, "prv-2", [FLINT])

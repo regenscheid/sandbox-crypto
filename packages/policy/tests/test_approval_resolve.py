@@ -302,10 +302,8 @@ def test_an_answer_names_the_grants_it_comes_from() -> None:
         approvals, 1, approve=True, scope="host", hours=1, now=NOW, grants=(GRANT,)
     )
     assert (kind, payload["grants"]) == (APPROVAL, [GRANT])
-    _, plain = prepare_answer(approvals, 1, approve=True, scope="host", hours=1, now=NOW)
-    assert "grants" not in plain  # an answer from no grant is recorded as it always was
     approvals.load([Record(2, NOW.isoformat(), kind, payload)])
     assert approvals.granted_by(GRANT, NOW) == [1]
     assert approvals.granted_by(GRANT, NOW + timedelta(hours=2)) == []  # expired
-    with pytest.raises(ValueError, match="approved already"):  # a request ends one way
-        prepare_answer(approvals, 1, approve=False, scope="host", hours=None, now=NOW)
+    _, plain = prepare_answer(approvals, 1, approve=True, scope="host", hours=1, now=NOW)
+    assert "grants" not in plain  # an answer from no grant is recorded as it always was
