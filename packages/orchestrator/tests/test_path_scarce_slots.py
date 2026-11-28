@@ -31,6 +31,7 @@ import json
 import sys
 import tempfile
 from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final, Literal, cast
@@ -64,6 +65,7 @@ from sandbox_science.orchestrator.file_settings import ProjectFiles
 from sandbox_science.orchestrator.held_transfers import release
 from sandbox_science.orchestrator.jobs import JobTools
 from sandbox_science.orchestrator.loop import Transcript
+from sandbox_science.orchestrator.projects import ProjectStore
 from sandbox_science.orchestrator.recording import FileRecorder
 from sandbox_science.orchestrator.tools import Toolbox, ToolOutcome
 from sandbox_science.orchestrator.upload_streams import acquire
@@ -821,13 +823,15 @@ async def test_a_recording_cancelled_mid_transfer_leaves_no_slot_held(
             "active"
         ]
 
-    await eventually(reserved, timeout=30)
-    making.cancel()
-    await asyncio.wait({making})
-    assert making.cancelled()
-    assert reserved()  # its owned transfer goes on
-    channel.arm("GET /v1/artifacts/", 503)
-    gate.set()
+    try:
+        await eventually(reserved, timeout=30)
+        making.cancel()
+        await asyncio.wait({making})
+        assert making.cancelled()
+        assert reserved()  # its owned transfer goes on
+        channel.arm("GET /v1/artifacts/", 503)
+    finally:
+        gate.set()  # a failed row must not hold the worker's request at teardown
     publisher = recording.toolbox.artifacts
     assert publisher is not None
     await publisher.aclose()  # the run's close
@@ -854,6 +858,104 @@ async def test_two_recording_points_at_once_keep_a_waiting_file_once(
     assert [entry["path"] for entry in kept] == ["table.txt"]
     head = recording.head("table.txt")
     assert (head.reference.revision, head.content_retained) == (2, True)
+
+
+LIVE_RUN: Final = "20261128T060000000000Z-run-live"
+
+
+def _live(recording: Recording, tmp_path: Path) -> None:
+    """Session s1 has a live run: its project and session exist, and the run holds the
+    session's lease, renewed now by the inventory's clock."""
+    with closing(ProjectStore(tmp_path)) as projects:
+        projects.create("p1", "minimal", "sha256:" + "a" * 64)
+        projects.open_session("p1", "s1", dedicated=False)
+    now = recording.clock.now()
+    _sql(
+        recording.documents,
+        f"INSERT INTO run_leases VALUES ('p1','s1','{LIVE_RUN}','holder','{now.isoformat()}',"
+        f"{now.timestamp()})",
+    )
+
+
+def _stuck(recording: Recording, content: bytes) -> str:
+    """A reservation from before version 95 of ``content``'s bytes, as the cluster has:
+    no owner, held since the upgrade. Its identity."""
+    _sql(
+        recording.documents,
+        "INSERT INTO artifact_transfers(identity,project,bytes,sha256,created_at) VALUES "
+        f"('transfer-stuck','p1',{len(content)},'{hashlib.sha256(content).hexdigest()}',"
+        f"'{recording.clock.now().isoformat()}')",
+    )
+    return "transfer-stuck"
+
+
+async def test_a_release_leaves_a_live_runs_waiting_publish_of_the_same_bytes_alone(
+    recording: Recording, tmp_path: Path
+) -> None:
+    """The cluster's step: an operator releases a stuck reservation of a file's bytes
+    while the live run's publish of the same bytes waits for a slot. The publish is not
+    failed: it takes the freed slot and keeps the bytes."""
+    content = b"6 6 6\n"
+    await recording.call("write_file", path="table.txt", content=content.decode())
+    _live(recording, tmp_path)
+    stuck = _stuck(recording, content)
+    recording.inventory.reserve_transfer("p1", 1, "c" * 64, actor="s9", operation="busy")
+    publisher = recording.toolbox.artifacts
+    assert publisher is not None
+    publisher.transfer_poll = 0.05
+
+    def pinned() -> bool:
+        with recording.documents.control.read() as tx:
+            found = tx.sql.execute("SELECT 1 FROM artifact_operations WHERE state='transfer'")
+            return found.fetchone() is not None
+
+    waiting = asyncio.create_task(recording.call("publish", path="table.txt"))
+    await eventually(pinned, timeout=30)
+    await asyncio.sleep(0.2)  # it met both slots held, and waits
+    done = release(
+        recording.inventory, stuck, reason="the cluster's stuck row", apply=True,
+        clock=recording.clock,
+    )  # fmt: skip
+    assert (done.action, done.applied, done.failed) == ("release", True, ())
+    published = await waiting
+    assert "error" not in json.loads(published.text), published.text
+
+
+async def test_a_release_leaves_a_live_runs_keeping_of_the_same_bytes_alone(
+    recording: Recording, worker: tuple[str, Channel], tmp_path: Path
+) -> None:
+    """An operator releases a stuck reservation of a file's bytes while the live run's
+    recorder keeps the bytes of the same file, which busy slots left with only its hash,
+    its transfer under way. The keeping is not failed: it commits, kept later."""
+    busy = _busy(recording)
+    content = b"7 7 7\n"
+    await recording.call("write_file", path="table.txt", content=content.decode())
+    assert not recording.head("table.txt").content_retained
+    _live(recording, tmp_path)
+    for identity in busy:
+        recording.inventory.release_transfer("p1", identity, installed=None)
+    stuck = _stuck(recording, content)
+    _, channel = worker
+    gate = asyncio.Event()
+    channel.holds["GET /v1/artifacts/"] = gate  # the keeping's transfer waits
+
+    def keeping() -> bool:
+        return len(_slots(recording.documents, "artifact_transfers")) == 2
+
+    point = asyncio.create_task(recording.call("shell", script="true"))
+    try:
+        await eventually(keeping, timeout=30)
+        done = release(
+            recording.inventory, stuck, reason="the cluster's stuck row", apply=True,
+            clock=recording.clock,
+        )  # fmt: skip
+        assert (done.action, done.applied, done.failed) == ("release", True, ())
+    finally:
+        gate.set()  # a failed row must not hold the worker's request at teardown
+    later = await point
+    (kept,) = later.record["recorded_files"]["kept_later_files"]
+    assert kept["path"] == "table.txt"
+    assert recording.head("table.txt").content_retained
 
 
 async def test_a_publish_waits_for_a_slot_transfers_in_progress_hold(

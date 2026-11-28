@@ -36,6 +36,7 @@ from .artifact_blobs import Blob
 from .artifact_references import referenced
 from .artifacts import RELEASED, ArtifactInventory, live_holder, stale_transfer
 from .documents.errors import CONFLICT, INVALID_REQUEST, NOT_FOUND, DocumentError
+from .runstate import LEASE_SECONDS
 from .upload_streams import acquire
 
 MAX_REASON: Final = 400
@@ -52,9 +53,10 @@ class HeldTransfer:
     ``holder`` is the run that held a publication's session lease when it was made, and
     ``live`` whether that run still holds it (``None`` for an upload, whose request holds
     its upload ID's lock instead); ``operations`` are the publications still pinned to
-    its bytes (state ``transfer``), each with its latest hold observation; ``referenced``
-    whether a committed revision or upload references its blob, which then charges its
-    bytes."""
+    its bytes (state ``transfer``), each with its latest hold observation and whether a
+    run of its session holds a live lease (``live``), whose publication a release leaves
+    alone; ``referenced`` whether a committed revision or upload references its blob,
+    which then charges its bytes."""
 
     kind: SlotKind
     identity: str
@@ -66,7 +68,7 @@ class HeldTransfer:
     state: str
     age_seconds: int | None
     referenced: bool
-    operations: tuple[dict[str, str | None], ...] = ()
+    operations: tuple[dict[str, str | bool | None], ...] = ()
     holder: str = ""
     live: bool | None = None
 
@@ -139,7 +141,7 @@ def _held(db: sqlite3.Connection, now: datetime, identity: str | None = None) ->
                 state,
                 _age(created, now),
                 referenced(db, Blob(sha256, size)),
-                _pinned(db, project, sha256, size),
+                _pinned(db, project, sha256, size, now),
                 holder,
                 live_holder(db, project, actor, holder, now),
             )
@@ -183,17 +185,23 @@ def _age(created: str, now: datetime) -> int | None:
 
 
 def _pinned(
-    db: sqlite3.Connection, project: str, sha256: str, size: int
-) -> tuple[dict[str, str | None], ...]:
+    db: sqlite3.Connection, project: str, sha256: str, size: int, now: datetime
+) -> tuple[dict[str, str | bool | None], ...]:
     """The project's publications still pinned to these bytes, each with its latest
-    hold observation: those a release marks failed."""
+    hold observation and whether a run of its session holds a live lease (``live``):
+    a release marks failed those whose session has none, and its own."""
     rows = db.execute(
-        "SELECT actor,operation,json_extract(receipt,'$.message') FROM artifact_operations "
-        "WHERE project=? AND state='transfer' AND json_extract(worker,'$.sha256')=? "
-        "AND json_extract(worker,'$.size')=? ORDER BY rowid",
-        (project, sha256, size),
+        "SELECT o.actor,o.operation,json_extract(o.receipt,'$.message'),EXISTS(SELECT 1 "
+        "FROM run_leases l WHERE l.project_id=o.project AND l.session_id=o.actor "
+        "AND l.renewed_at>?) FROM artifact_operations o WHERE o.project=? "
+        "AND o.state='transfer' AND json_extract(o.worker,'$.sha256')=? "
+        "AND json_extract(o.worker,'$.size')=? ORDER BY o.rowid",
+        (now.timestamp() - LEASE_SECONDS, project, sha256, size),
     ).fetchall()
-    return tuple({"actor": a, "operation": o, "held": message} for a, o, message in rows)
+    return tuple(
+        {"actor": a, "operation": o, "held": message, "live": bool(live)}
+        for a, o, message, live in rows
+    )
 
 
 def release(
@@ -353,13 +361,18 @@ def _complete(
 def _release_artifact(
     db: sqlite3.Connection, transfer: HeldTransfer, reason: str
 ) -> list[dict[str, str]]:
-    """Delete only the reservation, and mark the publications pinned to its bytes failed:
-    each by its session and operation."""
+    """Delete only the reservation, and mark failed its own publication and the others
+    pinned to its bytes whose session no run holds a live lease of: each by its session
+    and operation. A live run's publication of the same bytes, waiting for a slot or in
+    progress, as the recorder's keeping of a file's bytes is, goes on."""
     db.execute("DELETE FROM artifact_transfers WHERE identity=?", (transfer.identity,))
+    own = (transfer.owner.get("actor"), transfer.owner.get("operation"))
     failed: list[dict[str, str]] = []
     for pinned in transfer.operations:
         actor, operation = pinned["actor"], pinned["operation"]
-        if actor is None or operation is None:
+        if not isinstance(actor, str) or not isinstance(operation, str):
+            continue
+        if pinned["live"] and (actor, operation) != own:
             continue
         receipt = ArtifactReceipt(
             state="failed", operation_id=operation, message=(RELEASED + reason)[:512]

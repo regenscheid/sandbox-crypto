@@ -456,24 +456,28 @@ sandbox-science-artifacts transfers --database /srv/research/control.sqlite3 \
 `--list` prints one JSON line per reservation: kind, identity, project, bytes, hash,
 owner, a publication's holder and whether it still lives, state, when it was made and
 its age, whether a committed revision or upload references its blob, and the
-publications still pinned to its bytes with their latest hold observation. `--release`
-without `--apply` says what a release would do and changes nothing; an upload's preview
-takes no lock, so it never gets in a request's way and works on a store opened only to
-read, and only the release learns whether a request owns the upload ID. With `--apply`
-and a `--reason`, it works in one write and refuses, exiting 1, while the reservation's
-transfer may still be in progress: its holder still holds its session's lease (a later
-run of the session does not stop a release of a crashed run's reservation), one made
-with no run holding the lease is held less than `HELD_SECONDS`, or, for an upload, a
-request owns its upload ID. It completes the publication the reservation was made for
-when it still can (that operation is still a pinned transfer of the reservation's bytes,
-the installed blob verifies, with S3 backing its remote copy is uploaded and read back
-first, as for any publication, and the quota admits the revision); its worker
-acknowledgement is then pending, for the next run or `acknowledge`. Otherwise it deletes
-only the reservation, never the bytes, and marks the publications still pinned to its
-bytes failed (`released by an operator: <reason>`), so that a retry of one starts fresh.
-An upload's reservation is deleted only. Each release is kept in `transfer_releases`,
-written once, with its reason (at most 400 bytes) and the operations it completed or
-failed, each with its session.
+publications still pinned to its bytes, each with its latest hold observation and
+whether a run of its session holds a live lease (`live`). `--release` without `--apply`
+says what a release would do and changes nothing; an upload's preview takes no lock, so
+it never gets in a request's way and works on a store opened only to read, and only the
+release learns whether a request owns the upload ID. With `--apply` and a `--reason`, it
+works in one write and refuses, exiting 1, while the reservation's transfer may still be
+in progress: its holder still holds its session's lease (a later run of the session does
+not stop a release of a crashed run's reservation), one made with no run holding the
+lease is held less than `HELD_SECONDS`, or, for an upload, a request owns its upload ID.
+It completes the publication the reservation was made for when it still can (that
+operation is still a pinned transfer of the reservation's bytes, the installed blob
+verifies, with S3 backing its remote copy is uploaded and read back first, as for any
+publication, and the quota admits the revision); its worker acknowledgement is then
+pending, for the next run or `acknowledge`. Otherwise it deletes only the reservation,
+never the bytes, and marks failed (`released by an operator: <reason>`) its own
+publication and the others still pinned to its bytes whose session no run holds a live
+lease of, so that a retry of one starts fresh. A live run's publication of the same
+bytes, waiting for a slot or under way, and the recorder's keeping of a file's bytes
+too, goes on: releasing the cluster's stuck rows while a new run publishes the same file
+fails only the stuck ones' publications. An upload's reservation is deleted only. Each
+release is kept in `transfer_releases`, written once, with its reason (at most 400
+bytes) and the operations it completed or failed, each with its session.
 
 ## Revisions without bytes, tombstones and recorded files
 

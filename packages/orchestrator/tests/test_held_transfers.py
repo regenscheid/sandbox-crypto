@@ -28,6 +28,7 @@ from sandbox_science.orchestrator.control import migrations
 from sandbox_science.orchestrator.documents import DocumentError, DocumentStore
 from sandbox_science.orchestrator.documents.errors import INVALID_REQUEST
 from sandbox_science.orchestrator.held_transfers import held, release
+from sandbox_science.orchestrator.projects import ProjectStore
 from sandbox_science.orchestrator.upload_streams import acquire
 from sandbox_science.orchestrator.uploads import UserUploads
 from sandbox_science.testing import FakeClock
@@ -155,6 +156,50 @@ def test_a_release_reason_is_bounded_in_bytes_as_the_store_checks_it(
     assert len(held(inventory, clock=clock)) == 2
     done = release(inventory, first, reason="\u00e9" * 200, apply=True, clock=clock)
     assert done.applied
+
+
+def test_a_release_leaves_a_live_runs_publication_of_the_same_bytes_alone(
+    inventory: ArtifactInventory, clock: FakeClock, tmp_path: Path
+) -> None:
+    """The cluster's step: a reservation from before version 95, of the PDF's bytes, is
+    released while a live run of another session has pinned and reserved the same bytes
+    for its own publication. The release fails the stuck publications of the session no
+    run holds, and leaves the live one alone, which then commits."""
+    _cluster(inventory, clock)
+    # The calibration file's row goes first, so that the live run gets a slot.
+    assert release(inventory, "transfer-calibration", reason=REASON, apply=True, clock=clock)
+    with closing(ProjectStore(tmp_path)) as projects:
+        projects.open_session("p1", "s2", dedicated=False)
+    live = SOURCE.model_copy(
+        update={"context": SOURCE.context.model_copy(update={"session_id": "s2"})}
+    )
+    worker = snapshot(PDF, path="beullens.pdf", id="art-live")
+    inventory.begin(live, "live-op", "beullens.pdf", None)
+    inventory.pin(live, "live-op", "beullens.pdf", None, worker)
+    with inventory.documents.control.write() as tx:
+        tx.sql.execute(
+            "INSERT INTO run_leases VALUES ('p1','s2',?,'holder',?,?)",
+            (LATER, clock.now().isoformat(), clock.now().timestamp()),
+        )
+    reserved = inventory.reserve_transfer(
+        "p1", len(PDF), hashlib.sha256(PDF).hexdigest(), actor="s2", operation="live-op"
+    )
+    done = release(inventory, "transfer-beullens", reason=REASON, apply=True, clock=clock)
+    assert (done.action, done.failed) == ("release", ("t35-beullens.pdf", "t50-beullens.pdf"))
+    # The listing says which pinned publication's session a run holds.
+    (own,) = [t for t in held(inventory, clock=clock) if t.identity == reserved]
+    assert [(o["operation"], o["live"]) for o in own.operations] == [("live-op", True)]
+    receipt = inventory.finish(
+        live,
+        "live-op",
+        "beullens.pdf",
+        None,
+        worker,
+        b"",
+        blob=Blob(hashlib.sha256(PDF).hexdigest(), len(PDF)),
+        transfer=reserved,
+    )
+    assert receipt.state == "recorded", receipt.message
 
 
 CRASHED = "20261128T040000000000Z-run-crashed"
