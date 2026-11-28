@@ -539,9 +539,8 @@ CUT: dict[str, Any] = {"length": 30_000, "shown": [[0, 4_000], [26_000, 30_000]]
             False,
         ),
         (_replaced(4, {**WHOLE[4], "error": {"kind": "internal"}}), True, False),
-        # A result cut to its head and tail before the model saw it, by the toolbox or by
-        # the notices riding on it (``cut``, CM-12): the entry, the lemma, the document's
-        # block and the file.
+        # A result the toolbox cut to its head and tail before the model saw it (``cut``,
+        # CM-12): the entry, the lemma, the document's block and the file.
         (_replaced(0, {**WHOLE[0], "cut": CUT}), False, False),
         (_replaced(2, {**WHOLE[2], "cut": CUT}), True, False),
         (_replaced(3, {**WHOLE[3], "cut": CUT}), True, False),

@@ -119,10 +119,10 @@ def reads_of(
 
 
 def _cut(read: Read, cut: Json) -> Read:
-    """A read whose result was cut before the model saw it, by the toolbox or by the
-    notices riding on it (``loop.attach_notices``): never ``whole``, and none of its pages
-    or ranges count toward the whole, since the model saw only the head and tail of what
-    the tool returned, which ``cut`` names."""
+    """A read whose result the toolbox cut before the model saw it: never ``whole``, and
+    none of its pages or ranges count toward the whole, since the model saw only the head
+    and tail of what the tool returned, which ``cut`` names. The notices riding on a
+    result never cut it (``loop.attach_notices``)."""
     extent = "partial" if read.extent == "whole" else read.extent
     kept = {k: v for k, v in read.detail.items() if k in ("document", "final", "query", "aliases")}
     detail: Json = {**kept, "cut": {"length": cut.get("length"), "shown": cut.get("shown")}}

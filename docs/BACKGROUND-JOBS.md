@@ -346,9 +346,10 @@ last attempt left, which files may be its (`survived`: those changed since it st
 its workspace survived). A restarted job's lost attempt has a notice of its own while the
 job goes on, `<ID>.lost-<attempt>` (an identifier, as a run record keeps notice IDs) in the delivered and acknowledged notices, with what was
 lost, the attempt that follows and the lost attempt's logs. After a tool call,
-the notices ride on its result; a long result keeps its head and tail, and its record
-says so (`cut`), so a read cut this way counts as read in part (context management,
-CM-12). Fetch failures
+the notices ride on its result, beside it and never cutting it: together they take at
+most half the output limit, and one that does not fit waits for a later safe point, so
+what the result read counts as the toolbox bounded it (context management, CM-12).
+Fetch failures
 do not mark any undelivered notice seen. Notices a successful model call saw enter the run's
 `delivered["jobs"]`, and are acknowledged only after `harness.save` keeps that
 run's record in the control store. A failed turn or save can

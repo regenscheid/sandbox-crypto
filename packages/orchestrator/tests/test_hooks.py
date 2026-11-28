@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 from datetime import UTC, datetime
 from typing import Any, Literal, cast
 
@@ -96,36 +95,28 @@ async def test_a_notice_too_long_for_a_tool_result_is_not_attached() -> None:
 
 
 @pytest.mark.parametrize("toolbox_cut", [False, True], ids=["whole", "cut_by_the_toolbox"])
-def test_a_result_the_notices_cut_says_what_the_model_was_shown(toolbox_cut: bool) -> None:
-    """The notices riding on a result cut it to its head and tail to fit; its record says
-    so (``cut``), in the characters of what the tool returned, so that the read register
-    never takes it for a whole read (CM-12). A result the toolbox had cut already narrows
-    the head and tail the toolbox kept; one the notices did not cut keeps no ``cut``."""
+def test_the_notices_ride_beside_a_result_and_never_cut_it(toolbox_cut: bool) -> None:
+    """The notices riding on a result go beside it, within half the output limit, and
+    never cut it, however long the two are together: the model gets what the tool returned
+    as the toolbox bounded it, and the record keeps the toolbox's own cut, if it made one,
+    as it was, so the read register counts what the result read (CM-12; the review of lane
+    K5). A notice past that half is not attached (above)."""
     returned = "".join(chr(ord("a") + n % 26) for n in range(40_000))
     text, record = returned[:30_000], {}
     if toolbox_cut:
         text = bound(returned, 10_000)
         record = {"cut": {"length": 40_000, "shown": [[0, 5_000], [35_000, 40_000]]}}
+    kept = json.loads(json.dumps(record))
     outcome = ToolOutcome(text, cast(dict[str, Any], record))
     notice = Notice("a", ("a-1",), "notices", ["x" * 1_000])
-    attach_notices(Transcript(context=AgentContext(messages=[])), outcome, 8_000, [notice])
-    shown = json.loads(outcome.text)["tool_result"]
-    head, omitted, tail = re.split(r"\n\[… (\d+) characters omitted …\]\n", shown)
-    assert head
-    assert len(head) == len(tail) < 5_000
-    length = 40_000 if toolbox_cut else 30_000
-    assert outcome.record["cut"] == {
-        "length": length,
-        "shown": [[0, len(head)], [length - len(tail), length]],
-    }
-    source = returned if toolbox_cut else text
-    assert source.startswith(head)
-    assert source.endswith(tail)
-    assert int(omitted) == len(text) - 2 * len(head)
-    small = ToolOutcome("short", {})
-    attach_notices(Transcript(context=AgentContext(messages=[])), small, 8_000, [notice])
-    assert json.loads(small.text)["tool_result"] == "short"
-    assert "cut" not in small.record
+    transcript = Transcript(context=AgentContext(messages=[]))
+    attach_notices(transcript, outcome, 8_000, [notice])
+    sent = json.loads(outcome.text)
+    assert sent == {"tool_result": text, "notices": ["x" * 1_000]}
+    assert len(outcome.text) > 8_000  # past the limit the two together, and whole
+    assert outcome.record == {**kept, "notices": ["x" * 1_000]}
+    assert transcript.delivered_ids("a") == frozenset()  # offered; a model call delivers it
+    assert transcript.identities("a") == {"a-1"}
 
 
 class Failing(TurnHook):

@@ -11,8 +11,8 @@ of the per-return copy under ``.handback/returned/<n>/`` or of the path the resu
 counts alike, and its reads together are whole when one showed every byte, or their byte
 ranges, or a PDF's pages, cover it (``merged``), as a delegated run's whole read of a
 check's proof is counted (PD-18). A file they read, but not whole, is read in part: a
-range of it, or a result cut to its head and tail before the model saw it, by the
-toolbox or by the notices riding on it. Only the reads of the accepting run and of the
+range of it, or a result the toolbox cut to its head and tail before the model saw it.
+Only the reads of the accepting run and of the
 task's parent run count, made at or after the task's return.
 """
 

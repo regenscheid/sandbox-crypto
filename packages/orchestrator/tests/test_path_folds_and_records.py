@@ -48,13 +48,15 @@ import pytest
 
 from sandbox_science.contracts import ExecutionContext, ExecutionState
 from sandbox_science.orchestrator.accounting import account
+from sandbox_science.orchestrator.capabilities import DEFAULT_OUTPUT_CHARS
 from sandbox_science.orchestrator.cli_tool_mix import measure
 from sandbox_science.orchestrator.confinement.wire import HOOK_ASKS
 from sandbox_science.orchestrator.context.folding import FoldLifecycle, FoldPoint
 from sandbox_science.orchestrator.context.history import Archive, body
 from sandbox_science.orchestrator.context.history.memory import RunMemory
-from sandbox_science.orchestrator.context.history.reads import Register
+from sandbox_science.orchestrator.context.history.reads import Register, reads_of
 from sandbox_science.orchestrator.context.history.snapshot import INLINE_BYTES
+from sandbox_science.orchestrator.delegation.outcome import Outcome, Target
 from sandbox_science.orchestrator.documents import USER
 from sandbox_science.orchestrator.hooks import Closing as HookClosing
 from sandbox_science.orchestrator.hooks import Notice, RunView, TurnHook, overrides
@@ -982,13 +984,13 @@ async def test_a_record_says_where_its_calls_usage_is(harness: Harness, row: Kep
     assert calibration  # the latest calls, read from wherever the record keeps them
 
 
-# --- The table: a read whose text the notices riding on it cut (CM-12, PD-46) -----------
+# --- The table: a read a notice rides on (CM-12, PD-46, PD-18) -------------------------
 
 READ_TASK: Final = "Tabulate the residues and save the table."
 TABLE_TEXT: Final = "a^16 mod 17, one row each:\n" + "\n" * 9_000 + "1 1 1 1 1 1 1 1\n"
 """A table ``read_file`` shows whole, 9,043 characters, which its result escapes to some
-18,000: with a job's notice riding on it, the result passes the 20,000 characters a
-tool result takes (``capabilities.DEFAULT_OUTPUT_CHARS``) and is cut to fit."""
+18,000: with a job's notice riding on it, the two together pass the 20,000 characters
+a tool result takes (``capabilities.DEFAULT_OUTPUT_CHARS``), and the result stays whole."""
 NOISY: Final = call(
     "start_job",
     script="while [ ! -e go ]; do sleep 0.02; done; head -c 3000 /dev/zero | tr '\\0' o",
@@ -1005,21 +1007,44 @@ def table_path(messages: list[Message]) -> str:
     return f"work/{delegation}/table.txt"
 
 
-@pytest.mark.parametrize("riding", [True, False], ids=["notices_cut_it", "read_whole"])
-async def test_a_read_cut_by_its_notices_is_partial_and_acceptance_says_so(
-    delegating: Harness, riding: bool
+@dataclass(frozen=True)
+class TableRead:
+    """The parent's read of a returned task's table, and what the read register and the
+    acceptance then say of it: read whole, or read in part."""
+
+    name: str
+    riding: bool
+    """Whether a job's completion notice rides on the read's result."""
+    length: int | None
+    """The read's ``length``: ``None`` reads the table whole."""
+    whole: bool
+
+
+TABLE_READS: Final[tuple[TableRead, ...]] = (
+    TableRead("a_notice_rides_on_it", True, None, True),
+    TableRead("read_alone", False, None, True),
+    TableRead("read_in_part", False, 1_000, False),
+)
+
+
+@pytest.mark.parametrize("row", TABLE_READS, ids=[row.name for row in TABLE_READS])
+async def test_a_read_a_notice_rides_on_is_whole_and_acceptance_says_so(
+    delegating: Harness, row: TableRead
 ) -> None:
-    """A ``read_file`` result whose riding notices cut its text was not read whole: the
-    read register records what the model was shown, a partial read with the characters
-    it saw, and the acceptance of the task whose file it was names the file as read in
-    part, not read. The control: the same read with nothing riding on it is whole."""
+    """A ``read_file`` result a job's notice rides on stays whole, the notice beside it:
+    the read register records the read whole, and the acceptance of the task whose file it
+    was names the file read. Before, the notice cut the result to its head and tail, and
+    the read counted for nothing (the review of lane K5). The controls: the read alone,
+    and a read of a range, which the register records in part and the acceptance names as
+    read in part."""
     harness = delegating
 
     async def end() -> None:
         await harness.end_job()
 
     def read(messages: list[Message]) -> list[tuple[str, Json]]:
-        return [call("read_file", path=table_path(messages))]
+        ranged = {"length": row.length} if row.length is not None else {}
+        return [call("read_file", path=table_path(messages), **ranged)]
 
     def accept(messages: list[Message]) -> list[tuple[str, Json]]:
         (delegation,) = dict.fromkeys(re.findall(r"dlg-[0-9a-f]{24}", json.dumps(messages)))
@@ -1042,16 +1067,16 @@ async def test_a_read_cut_by_its_notices_is_partial_and_acceptance_says_so(
         Reply("Done."),
     ]
     script = [
-        Reply(calls=[call("delegate", task=READ_TASK), *([NOISY] if riding else [])]),
+        Reply(calls=[call("delegate", task=READ_TASK), *([NOISY] if row.riding else [])]),
         Reply(calls_from=waits_for_the_child),
-        Reply(calls_from=read, before=end if riding else None),
+        Reply(calls_from=read, before=end if row.riding else None),
         Reply(calls_from=accept),
         Reply("The table is in hand."),
     ]
     record = await harness.run("root", script, routed={READ_TASK: child})
     assert record.stopped == "answered"
-    # What the model was given for the read: the result, with the job's notice riding on
-    # it and the result's text cut to fit, or the result alone and whole.
+    # What the model was given for the read: the result whole, with the job's notice
+    # beside it, or the result alone.
     given = next(
         str(m["content"])
         for m in harness.gateway.main[-2]
@@ -1059,38 +1084,148 @@ async def test_a_read_cut_by_its_notices_is_partial_and_acceptance_says_so(
     )
     message = given[1:21]
     shown = cast(Json, json.loads(body(given)))
-    assert ("job_notices" in shown) is riding
-    assert ("characters omitted" in str(shown.get("tool_result"))) is riding
+    assert ("job_notices" in shown) is row.riding
+    result = cast(Json, json.loads(str(shown["tool_result"]))) if row.riding else shown
+    assert result["content"] == TABLE_TEXT[: row.length]
+    if row.riding:
+        assert len(body(given)) > DEFAULT_OUTPUT_CHARS  # the two together, past the bound
     store = ProjectStore(harness.state)
     try:
         ((_, found),) = Register(store.control).of_messages(PROJECT, [message])
     finally:
         store.close()
     assert found.kind == "file"
-    assert found.extent == ("partial" if riding else "whole"), found
-    assert ("cut" in found.detail) is riding
-    if riding:  # the characters of the result the model was shown, its head and its tail
-        head, omitted, tail = re.split(
-            r"\n\[… (\d+) characters omitted …\]\n", str(shown["tool_result"])
-        )
-        length = len(head) + int(omitted) + len(tail)
-        assert found.detail["cut"] == {
-            "length": length,
-            "shown": [[0, len(head)], [length - len(tail), length]],
-        }
-        assert "ranges" not in found.detail  # nothing of it counts toward the whole
+    assert found.extent == ("whole" if row.whole else "partial"), found
+    assert "cut" not in found.detail
     accepted = next(
         cast(Json, json.loads(body(str(m["content"]))))
         for m in harness.gateway.main[-1]
         if m["role"] == "tool" and "accept_delegation" in str(m["content"])[:120]
     )
     (table,) = cast(list[Json], accepted["files"])
-    assert table["read"] is not riding
-    assert table.get("read_in_part", False) is riding
-    if riding:
-        assert "read in part" in str(accepted["unread"])
-    else:
+    assert table["read"] is row.whole
+    assert table.get("read_in_part", False) is not row.whole
+    if row.whole:
         assert "unread" not in accepted
+    else:
+        assert "(revision 1, read in part)" in str(accepted["unread"])
+
+
+NOTICE: Final = [{"job_id": "exe-" + "1" * 24, "tail": "o" * 3_000}]
+"""A job's completion notice of some 3,000 characters, as rides on a tool result."""
+
+
+class Riding(TurnHook):
+    """Offers ``NOTICE`` at the first tool point, as the session's jobs do."""
+
+    name = "jobs"
+
+    def __init__(self) -> None:
+        self.done = False
+
+    async def notices(self, point: str, run: RunView) -> tuple[Notice, ...]:
+        if point != "tool" or self.done:
+            return ()
+        self.done = True
+        return (Notice(self.name, ("exe-" + "1" * 24,), "job_notices", NOTICE),)
+
+
+def reading(tool: str, text: str, record: Json) -> ToolEntry:
+    """A reading tool that returns ``text`` with ``record``, as the real one does."""
+
+    async def handle(request: Request) -> ToolOutcome:
+        return ToolOutcome(text, json.loads(json.dumps(record)))
+
+    spec = ToolSpec(tool, f"The {tool} tool.", {"type": "object", "properties": {}})
+    return ToolEntry(spec, "read", handle)
+
+
+EVIDENCE: Final = [
+    {"evidence_id": f"evidence-{n:024x}", "role": "derivation", "type": "finite_test",
+     "summary": f"Case {n}: " + "the residue is 1 for every nonzero a; " * 21}
+    for n in range(18)
+]  # fmt: skip
+"""Eighteen evidence links of some 800 characters each, as an entry's read lists them."""
+PAGE: Final = "\n".join(f"p1:{n} a^16 = 1 (mod 17) holds for a = {n % 16 + 1}." for n in range(420))
+"""One PDF page of 420 lines, as ``pdf_pages`` gives it with each line's citation."""
+SHA: Final = "ab" * 32
+
+
+@dataclass(frozen=True)
+class Reading:
+    """A reading tool's result within its bound, which ``NOTICE`` rides on, and what its
+    reader counts of it once the result reached the model: a check's account of the
+    entry and the blocks it read (PD-18), or the read register's pages (CM-12)."""
+
+    name: str
+    tool: str
+    text: str
+    record: Json
+
+
+READINGS: Final[tuple[Reading, ...]] = (
+    Reading(
+        "ledger_read",
+        "ledger_read",
+        json.dumps({"entry": "C-9", "revision": 1, "statement": "a^16 = 1 (mod 17). " * 120,
+                    "evidence": EVIDENCE}),
+        {"ledger": "ledger_read",
+         "read": {"entry": "entry-9", "revision": 1, "complete": True,
+                  "evidence": [e["evidence_id"] for e in EVIDENCE]}},
+    ),
+    Reading(
+        "document_read_block",
+        "document_read",
+        json.dumps({"document": "doc-1", "revision": 3,
+                    "blocks": [{"id": "b0", "text": "Setup. " * 1_200},
+                               {"id": "b1", "text": "The proof: a^16 = 1 (mod 17). " * 300}]}),
+        {"read": {"document": "doc-1", "revision": 3, "blocks": ["b0", "b1"]}},
+    ),
+    Reading(
+        "pdf_page",
+        "pdf_pages",
+        PAGE,
+        {"pdf": {"source": {"sha256": SHA, "path": "paper.pdf"}, "page_count": 1,
+                 "pages": [{"index": 1, "label": "1", "lines": []}]}},
+    ),
+)  # fmt: skip
+
+
+@pytest.mark.parametrize("row", READINGS, ids=[row.name for row in READINGS])
+async def test_a_reading_result_a_notice_rides_on_stays_whole_and_counts(row: Reading) -> None:
+    """A reading result within its bound, with a job's notice riding on it, reaches the
+    model whole, the notice beside it, and its reader counts what it read: the check's
+    entry read whole (so the ledger's gate counts its independent check), the document's
+    block seen, the PDF's page read. Before, the notice's frame escaped the result again,
+    the two passed the bound together, and the result was cut to its head and tail and
+    counted for nothing (the review of lane K5)."""
+    assert len(row.text) < DEFAULT_OUTPUT_CHARS  # the result within its bound
+    assert len(json.dumps({"tool_result": row.text, "job_notices": NOTICE})) > (
+        DEFAULT_OUTPUT_CHARS
+    )  # the two together pass it, which cut the result before
+    outcome = Outcome(Target("entry-9", "C-9", 1))
+    tools = Toolbox(cast(WorkerClient, object()), CONTEXT)
+    tools.entries[row.tool] = reading(row.tool, row.text, row.record)
+    transcript = await run_task(
+        ScriptedModel([turn(row.tool), ModelTurn("Done.")]),
+        tools,
+        "Read it.",
+        run_id="r",
+        hooks=(Riding(), outcome),
+    )
+    assert transcript.failure is None
+    sent = next(str(m["content"]) for m in transcript.context.messages if m["role"] == "tool")
+    assert json.loads(sent) == {"tool_result": row.text, "job_notices": NOTICE}
+    (kept,) = transcript.tool_records
+    assert "cut" not in kept
+    match row.tool:
+        case "ledger_read":
+            assert outcome.read is True  # the entry's whole statement, at its revision
+        case "document_read":
+            assert ("block", "doc-1", "3", "b1") in outcome.seen
+        case _:
+            (found,) = reads_of(row.tool, "{}", kept, sent)
+            assert (found.kind, found.extent, found.detail["pages"]) == ("pdf", "whole", [1])
 
 
 def waits_for_the_child(messages: list[Message]) -> list[tuple[str, Json]]:

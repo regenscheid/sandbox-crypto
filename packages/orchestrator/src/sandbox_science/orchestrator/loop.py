@@ -78,7 +78,7 @@ from .skills.tool import NAME as SKILLS_TOOL
 from .stock_prompts import select_template
 from .tool_entry import LOAD_TOOLS
 from .tool_mix import ToolMix
-from .tools import MCP_TOOLS, Toolbox, ToolOutcome, bound, operation_id
+from .tools import MCP_TOOLS, Toolbox, ToolOutcome, operation_id
 from .worker_client import dump
 from .wraps import POLLS as POLLS
 from .wraps import RUNAWAY as RUNAWAY
@@ -669,7 +669,7 @@ async def _ask(hook: TurnHook, transcript: Transcript, answer: str | None) -> De
 async def _attach(
     hooks: Sequence[TurnHook], transcript: Transcript, outcome: ToolOutcome, limit: int
 ) -> None:
-    """Notices at the tool point ride on its result, which keeps its head and tail.
+    """Notices at the tool point ride on its result, which stays whole.
 
     Each notice has a key of its own, not one the tool's record uses, and together they
     take at most half of ``limit``. A hook that fails here offers nothing, and its
@@ -693,9 +693,11 @@ def attach_notices(
 ) -> None:
     """Deterministic bounded tool attachment shared with the trusted capability handler.
     The tool groups the attached notices make relevant are loaded; a notice not attached
-    loads none. A result the notices cut to its head and tail says so in its record
-    (``record['cut']``, as the toolbox's own cut does), so that the read register records
-    what the model was given, never a whole read (CM-12)."""
+    loads none. The result is never cut to make room: the notices ride beside it, at most
+    half of ``limit`` together, so the model gets what the tool returned as the toolbox
+    bounded it, and the read register and a check's reads count what it read (CM-12; the
+    review of lane K5). A notice past that half is not attached, and waits as its source
+    says (``_attach``)."""
     if outcome.whole:
         return
     extra: dict[str, object] = {}
@@ -716,43 +718,8 @@ def attach_notices(
         return
     if transcript.notified is not None:
         transcript.notified(attached)
-    text, size = outcome.text, len(outcome.text)
-    combined = dump({"tool_result": text, **extra})
-    while len(combined) > limit and size > 100:
-        size //= 2
-        text = bound(outcome.text, size)
-        combined = dump({"tool_result": text, **extra})
-    if size < len(outcome.text):
-        _narrowed(outcome.record, len(outcome.text), size // 2)
-    outcome.text = combined
+    outcome.text = dump({"tool_result": outcome.text, **extra})
     outcome.record.update(extra)
-
-
-def _narrowed(record: dict[str, Any], length: int, half: int) -> None:
-    """``record['cut']`` once a result of ``length`` characters keeps only its first and
-    last ``half`` (``tools.bound``): the characters of what the tool returned that the
-    model was shown. A result the toolbox cut already keeps the head and tail of the
-    tool's own text, so its ranges narrow to what is left of them."""
-    cut = record.get("cut")
-    prior = cast(dict[str, Any], cut) if isinstance(cut, dict) else {}
-    total, shown = prior.get("length"), prior.get("shown")
-    if (
-        type(total) is int
-        and isinstance(shown, list)
-        and len(cast(list[object], shown)) == 2
-        and all(
-            isinstance(r, list) and len(cast(list[object], r)) == 2
-            and all(type(n) is int for n in cast(list[object], r))
-            for r in cast(list[object], shown)
-        )
-    ):  # fmt: skip
-        (_, head), (tail, _) = cast(list[list[int]], shown)
-        record["cut"] = {
-            "length": total,
-            "shown": [[0, min(head, half)], [max(tail, total - half), total]],
-        }
-    else:
-        record["cut"] = {"length": length, "shown": [[0, half], [length - half, length]]}
 
 
 def _model_call(
