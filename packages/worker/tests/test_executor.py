@@ -14,6 +14,7 @@ import shlex
 import socket
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -866,6 +867,182 @@ def test_capture_keeps_head_and_tail() -> None:
     assert summary["total_bytes"] == 20
     assert summary["text"].startswith("abcde\n[… 10 bytes omitted …]\n")
     assert summary["text"].endswith("56789")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["shell", "job"])
+async def test_a_commands_output_is_read_whole_while_its_live_output_waits(
+    tmp_path: Path, kind: str
+) -> None:
+    """Shell 5, Jobs 3: the result keeps all that a command printed, and a job's log all
+    of it, though the command's live output cannot be sent until long after the command
+    has ended (a worker that reads the executor slowly, as under load): reading a stream
+    never waits for its live output to be taken, and that output still comes before the
+    end."""
+    gate, release = tmp_path / "go", asyncio.Event()
+    messages: list[dict[str, Any]] = []
+
+    async def send(message: dict[str, Any]) -> None:
+        if message.get("event") == "stream":
+            gate.touch()  # the command prints the rest only once its first line waits here
+            await release.wait()
+        messages.append(message)
+
+    def ended() -> dict[str, Any] | None:
+        return next((m for m in messages if m.get("event") == "end"), None)
+
+    instance = executor.Executor(tmp_path, send)
+    execution = "exe-" + "c" * 24
+    expected = "first\n" + "".join(f"{number}\n" for number in range(1, 15001))
+    script = (
+        f"printf 'first\\n'; while [ ! -e {shlex.quote(str(gate))} ]; do sleep 0.01; done; "
+        "seq 1 15000"
+    )
+    try:
+        await instance.handle(
+            {
+                "id": 0,
+                "op": "package_gate",
+                "incarnation": instance.admission.incarnation,
+                "generation": 0,
+                "mode": "ready",
+                "operation": "",
+                "revision": None,
+            }
+        )
+        request = {"op": kind, "session": "s1", "script": script, "timeout": 60}
+        await instance.handle({"id": 1, **request, "execution": execution, "limit": 1 << 20})
+        running = instance.lifecycle.running[execution]
+
+        def read() -> int:
+            capture = running.captures.get("stdout")
+            return 0 if capture is None else capture.total
+
+        # Held until the executor has read all of it, or has ended the call without.
+        await eventually(lambda: read() == len(expected) or ended(), timeout=60)
+        release.set()
+        end = await eventually(ended, timeout=60)
+        assert end["state"] == "succeeded"
+        assert end["result"]["stdout"] == {
+            "name": "stdout",
+            "text": expected,
+            "total_bytes": len(expected),
+            "truncated": False,
+        }
+        streams = [m for m in messages if m.get("event") == "stream"]
+        assert "".join(m["text"] for m in streams) == expected
+        assert messages.index(end) > max(messages.index(m) for m in streams)
+        if kind == "job":
+            log = tmp_path / "sessions" / "s1" / ".jobs" / execution / "stdout.log"
+            assert log.read_text() == expected
+    finally:
+        release.set()
+        await instance.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_live_output_that_cannot_be_sent_costs_the_command_nothing(tmp_path: Path) -> None:
+    """Live output is a view: when it cannot be sent, the command runs to its end and its
+    result keeps its output."""
+    messages: list[dict[str, Any]] = []
+
+    async def send(message: dict[str, Any]) -> None:
+        if message.get("event") == "stream":
+            raise ConnectionError("synthetic broken transport")
+        messages.append(message)
+
+    instance = executor.Executor(tmp_path, send)
+    execution = "exe-" + "e" * 24
+    try:
+        await instance.handle(
+            {
+                "id": 0,
+                "op": "package_gate",
+                "incarnation": instance.admission.incarnation,
+                "generation": 0,
+                "mode": "ready",
+                "operation": "",
+                "revision": None,
+            }
+        )
+        script = "printf 'one\\n'; printf 'two\\n'"
+        request = {"op": "shell", "session": "s1", "script": script, "timeout": 60}
+        await instance.handle({"id": 1, **request, "execution": execution, "limit": 4096})
+        end = await eventually(
+            lambda: next((m for m in messages if m.get("event") == "end"), None), timeout=60
+        )
+        assert end["state"] == "succeeded"
+        assert end["result"]["error"] is None
+        assert end["result"]["stdout"]["text"] == "one\ntwo\n"
+    finally:
+        await instance.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_stream_not_read_to_its_end_is_marked_as_cut(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Shell 5, Jobs 3: a stream the executor cannot read to its end within its grace of
+    the command's end, here as the job's log takes no write, is kept as far as it was read
+    and marked as cut, never passed off as whole."""
+    gate, unblock = tmp_path / "go", threading.Event()
+    original = executor.write_log
+
+    def stalled(descriptor: int, data: bytes) -> None:
+        gate.touch()  # the command prints its second line only once this write waits
+        assert unblock.wait(60)
+        original(descriptor, data)
+
+    monkeypatch.setattr(executor, "write_log", stalled)
+    messages: list[dict[str, Any]] = []
+
+    async def send(message: dict[str, Any]) -> None:
+        messages.append(message)
+
+    instance = executor.Executor(tmp_path, send, output_grace=0.1)
+    execution = "exe-" + "d" * 24
+    script = (
+        f"printf 'first\\n'; while [ ! -e {shlex.quote(str(gate))} ]; do sleep 0.01; done; "
+        "printf 'second\\n'"
+    )
+    try:
+        await instance.handle(
+            {
+                "id": 0,
+                "op": "package_gate",
+                "incarnation": instance.admission.incarnation,
+                "generation": 0,
+                "mode": "ready",
+                "operation": "",
+                "revision": None,
+            }
+        )
+        request = {"op": "job", "session": "s1", "script": script, "timeout": 60, "limit": 4096}
+        await instance.handle({"id": 1, **request, "execution": execution})
+        running = instance.lifecycle.running[execution]
+
+        def cut() -> bool:
+            capture = running.captures.get("stdout")
+            return capture is not None and capture.unread is not None
+
+        await eventually(cut, timeout=60)  # given up on, while its first write still waits
+        unblock.set()
+        end = await eventually(
+            lambda: next((m for m in messages if m.get("event") == "end"), None), timeout=60
+        )
+        assert end["state"] == "succeeded"
+        assert end["result"]["stdout"] == {
+            "name": "stdout",
+            "text": "first\n\n[… not read to its end within 0.1 s of the command's end …]\n",
+            "total_bytes": len("first\n"),
+            "truncated": True,
+        }
+        assert end["result"]["stderr"]["truncated"] is False  # read to its end at once
+        log = tmp_path / "sessions" / "s1" / ".jobs" / execution / "stdout.log"
+        assert log.read_text() == "first\n"
+    finally:
+        unblock.set()
+        await instance.shutdown()
 
 
 def test_the_environments_tools_come_first_on_path(tmp_path: Path) -> None:
