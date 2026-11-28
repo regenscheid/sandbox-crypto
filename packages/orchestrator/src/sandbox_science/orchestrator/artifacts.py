@@ -1146,6 +1146,35 @@ class ArtifactInventory:
                 (project, reference.artifact_id, reference.revision, run),
             )
 
+    def unkeepable(
+        self, project: str, reference: ArtifactRevisionRef, run: str, reason: str
+    ) -> None:
+        """Say that the bytes of ``reference``, a revision that kept only its file's hash,
+        can no longer be kept, and why: the file is gone, or no longer holds them. It is
+        no longer listed as waiting; the revision stays hash-only."""
+        with self.documents.control.write() as tx:
+            tx.sql.execute(
+                "INSERT OR REPLACE INTO artifact_keeping VALUES (?,?,?,'unkept',?,?,?)",
+                (
+                    project,
+                    reference.artifact_id,
+                    reference.revision,
+                    run,
+                    self.clock.now().timestamp(),
+                    reason.encode()[:512].decode(errors="ignore"),
+                ),
+            )
+
+    def unkept_reason(self, project: str, reference: ArtifactRevisionRef) -> str | None:
+        """Why the bytes of ``reference`` can no longer be kept; ``None`` while they may."""
+        with self.documents.control.read() as tx:
+            row = tx.sql.execute(
+                "SELECT reason FROM artifact_keeping WHERE project=? AND artifact=? "
+                "AND revision=? AND state='unkept'",
+                (project, reference.artifact_id, reference.revision),
+            ).fetchone()
+        return None if row is None else str(row[0])
+
     def abandon(
         self,
         source: ArtifactPublicationSource,

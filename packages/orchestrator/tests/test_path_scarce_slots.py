@@ -1027,6 +1027,57 @@ async def test_a_keeping_that_slips_past_an_expired_claim_ends_as_a_reproduction
     assert sorted(receipts) == [("recorded", 0), ("recorded", 1)]
 
 
+@pytest.mark.parametrize("change", ["rewritten", "gone"])
+async def test_a_waiting_file_that_can_never_be_kept_stops_waiting(
+    recording: Recording, tmp_path: Path, change: str
+) -> None:
+    """A file a busy slot left with only its hash, then changed without a new record (a
+    file request rewrote it) or gone: its bytes can never be kept. The first recording
+    point that finds so says it in the store, with why, and the file waits no more, so
+    that no later point or run hashes it again; its revision stays hash-only."""
+    busy = _busy(recording)
+    await recording.call("write_file", path="table.txt", content="3 3 3\n")
+    first = recording.head("table.txt")
+    for identity in busy:
+        recording.inventory.release_transfer("p1", identity, installed=None)
+    if change == "rewritten":
+        content = base64.b64encode(b"other bytes\n").decode()
+        await recording.toolbox.client.write_file(
+            WriteFileRequest(context=CONTEXT, path="table.txt", content_b64=content)
+        )
+    else:
+        (found,) = [p for p in (tmp_path / "worker").rglob("table.txt") if p.is_file()]
+        found.unlink()
+    await recording.call("shell", script="true")
+    assert recording.inventory.waiting("p1", "s1", limit=10) == []
+    reason = recording.inventory.unkept_reason("p1", first.reference)
+    assert reason == (
+        "the file no longer holds the bytes its revision recorded"
+        if change == "rewritten"
+        else "the file is gone"
+    )
+    assert not recording.head("table.txt").content_retained
+
+
+async def test_a_file_written_in_another_environment_is_left_to_a_run_that_reaches_it(
+    recording: Recording,
+) -> None:
+    """A delegated child in an environment of its own recorded a file by its hash only:
+    a run in another environment cannot reach it, so it neither tries to keep it nor
+    says it is gone; the file waits for a run that can."""
+    elsewhere = CONTEXT.model_copy(update={"environment_id": "env-child"})
+    publisher = recording.toolbox.artifacts
+    assert publisher is not None
+    source = publisher.source("call-child").model_copy(update={"context": elsewhere})
+    reference, _ = recording.inventory.record_metadata(
+        source, "child.txt", sha256="e" * 64, size=6, media_type="text/plain", note="admission"
+    )
+    await recording.call("shell", script="true")
+    assert recording.inventory.unkept_reason("p1", reference) is None
+    (waiting,) = recording.inventory.waiting("p1", "s1", limit=10)
+    assert waiting[1].reference == reference
+
+
 async def test_two_recording_points_at_once_keep_a_waiting_file_once(
     recording: Recording,
 ) -> None:

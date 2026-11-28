@@ -181,6 +181,15 @@ class ArtifactPublisher:
             lambda: self.inventory.claim_keeping(self.context.project_id, reference, self.run_id)
         )
 
+    async def unkeepable(self, reference: ArtifactRevisionRef, reason: str) -> None:
+        """Say that a waiting file's bytes can no longer be kept, and why
+        (``ArtifactInventory.unkeepable``)."""
+        await self._sql(
+            lambda: self.inventory.unkeepable(
+                self.context.project_id, reference, self.run_id, reason
+            )
+        )
+
     async def release_keeping(self, reference: ArtifactRevisionRef) -> None:
         """Give up this run's claim to keep a waiting file's bytes."""
         await self._sql(

@@ -569,7 +569,11 @@ before the result goes back to the model, it records the files the worker report
   keeping outlives). A keeping that cannot finish is ended, failed, never left pinned,
   and one that finds another run kept the bytes first ends as a reproduction of that
   revision, its worker copy acknowledged; a run tries one file at most 3 times, then
-  leaves it to a later run. A delegated run's `submit_result` first keeps the bytes of
+  leaves it to a later run. A file whose bytes can never be kept, gone or rewritten
+  without a new record (a file request's write), is said so in `artifact_keeping`, with
+  why, by the first point that finds it, and waits no more, so that no run hashes it
+  again; its revision stays hash-only. A file written in another environment, a
+  delegated child's own, is tried only by a run in that environment. A delegated run's `submit_result` first keeps the bytes of
   the files that wait, each publication waiting for a slot or quota as `publish` does,
   all of it within two minutes (`TRANSFER_WAIT_SECONDS`), a keeping in the background it
   waits for included; a file not kept by then stays hash-only, named with its hash in

@@ -31,6 +31,7 @@ from dataclasses import dataclass, field
 from typing import Any, Final
 
 from sandbox_science.contracts import (
+    ErrorKind,
     Execution,
     ExecutionState,
     FileEntry,
@@ -346,6 +347,8 @@ class FileRecorder:
                 if (
                     self._tries[(reference.artifact_id, reference.revision)] >= MAX_KEEP_TRIES
                     or reference.size > budget
+                    # Only a run in the environment the file was written in can reach it.
+                    or revision.publication.context.environment_id != self.context.environment_id
                 ):
                     continue
                 requires = revision.publication.execution_id is not None
@@ -366,6 +369,12 @@ class FileRecorder:
                 if done is not None:
                     budget -= reference.size
                     kept.append(done)
+
+    async def _unkeepable(self, reference: ArtifactRevisionRef, path: str, reason: str) -> None:
+        """The file's bytes can no longer be kept: say so in the store, so that no run of
+        the session hashes it again; its revision stays hash-only."""
+        _log.warning("the bytes of %s can no longer be kept: %s", path, reason)
+        await self.publisher.unkeepable(reference, reason)
 
     async def _try_keep(
         self, revision: ArtifactRevision, budget: int, *, wait: float
@@ -396,11 +405,20 @@ class FileRecorder:
             return None  # a later revision is the head
         key = (reference.artifact_id, reference.revision)
         self._tries[key] += 1
-        content = await self.client.read_file(
-            ReadFileRequest(context=self.context, path=path, length=0)
-        )
+        try:
+            content = await self.client.read_file(
+                ReadFileRequest(context=self.context, path=path, length=0)
+            )
+        except WorkerAPIError as error:
+            if error.kind is not ErrorKind.NOT_FOUND:
+                raise
+            await self._unkeepable(reference, path, "the file is gone")
+            return None
         if (content.sha256, content.size) != (reference.sha256, reference.size):
-            return None  # the file no longer holds the bytes recorded by their hash
+            await self._unkeepable(
+                reference, path, "the file no longer holds the bytes its revision recorded"
+            )
+            return None
         operation = (
             "rec-"
             + hashlib.sha256(
