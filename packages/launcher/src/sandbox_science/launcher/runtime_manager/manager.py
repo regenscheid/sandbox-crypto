@@ -877,11 +877,11 @@ class RuntimeManager:
         say(f"runtime volumes: room is short for the {action}; the old runtime volumes go first")
         report = await asyncio.to_thread(volumes.run, current, delete=True, blocked=blocked)
         self._volumes_noted(report)
-        kept = "" if current is None else "; the running runtime is left as it was"
+        kept = "" if current is None else "the running runtime is left as it was: "
         if short(report):  # even with the deleted volumes' space counted as freed
             why = report.blocked or report.error
             left = f"; the old runtime volumes were not all deleted: {why}" if why else ""
-            raise RoomError(refusal(report, action) + left + kept)
+            raise RoomError(kept + refusal(report, action) + left)
         deadline = self.clock.monotonic() + self.room_wait
         while True:
             report = await asyncio.to_thread(volumes.run, current, delete=False)
@@ -889,7 +889,7 @@ class RuntimeManager:
                 return
             if self.clock.monotonic() >= deadline:
                 late = "; Longhorn had not freed the deleted volumes' space in time"
-                raise RoomError(refusal(report, action) + late + kept)
+                raise RoomError(kept + refusal(report, action) + late)
             await self.clock.sleep(self.room_poll)
 
     async def _look(self) -> None:

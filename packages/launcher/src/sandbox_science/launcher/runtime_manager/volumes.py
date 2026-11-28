@@ -524,19 +524,19 @@ def short(report: VolumeReport) -> list[NodeRoom]:
 
 
 def refusal(report: VolumeReport, action: str) -> str:
-    """Why a create is refused, what holds the room and what to do."""
-    lacking = short(report)
-    nodes = {room.node for room in lacking}
+    """Why a create is refused, and what to do, before what holds the room: the operator's
+    receipt keeps 512 characters."""
     rooms = "; ".join(
         f"node {room.node} can schedule {gib(room.schedulable)} more"
-        f" ({room.previous} previous runtime volume(s) there)"
-        for room in lacking
+        f" ({room.previous} previous runtime volume(s) there, kept: "
+        + (", ".join(line.volume for line in report.kept if line.node == room.node) or "none")
+        + ")"
+        for room in short(report)
     )
-    kept = ", ".join(line.volume for line in report.kept if line.node in nodes) or "none"
     return (
-        f"no room for a new runtime volume of {gib(report.size)}: {rooms}; the runtime volumes "
-        f"kept there: {kept}. Free space on that node (sandbox-science-kubernetes cleanup lists "
-        f"leftover volumes and deletes the ones it is given), then request {action} again"
+        f"no room for a new runtime volume of {gib(report.size)} where the runtime may land; free "
+        f"space there (sandbox-science-kubernetes cleanup deletes leftover volumes by name) or "
+        f"keep the runtime off that node, then request {action} again: {rooms}"
     )
 
 
