@@ -4127,7 +4127,9 @@ def _held_reservations(schema: Schema) -> None:
     (docs/ARTIFACTS.md, "Held reservations"). A reservation made before keeps no owner
     and the time of this upgrade. ``artifact_revisions_waiting`` finds a session's
     revisions that kept only their hash and size for want of a transfer slot or quota,
-    whose bytes a later recording point keeps (``ArtifactInventory.waiting``)."""
+    whose bytes a later recording point keeps (``ArtifactInventory.waiting``);
+    ``artifact_keeping`` holds a run's claim to keep one, so that no two runs of the
+    session keep it at once, or the word that it can no longer be kept, and why."""
     state = "state TEXT NOT NULL DEFAULT 'active' CHECK (state IN ('active', 'orphaned'))"
     for statement in (
         "ALTER TABLE artifact_transfers ADD COLUMN actor TEXT NOT NULL DEFAULT ''",
@@ -4158,6 +4160,16 @@ BEGIN SELECT RAISE(ABORT, 'a transfer release is written once'); END""",
 BEGIN SELECT RAISE(ABORT, 'a transfer release is written once'); END""",
         f"""CREATE INDEX artifact_revisions_waiting ON artifact_revisions(
     project, {WAITING_SESSION}) WHERE {WAITING_REVISION}""",
+        """CREATE TABLE artifact_keeping (
+    project TEXT NOT NULL,
+    artifact TEXT NOT NULL,
+    revision INTEGER NOT NULL CHECK (revision >= 1),
+    state TEXT NOT NULL CHECK (state IN ('keeping', 'unkept')),
+    run TEXT NOT NULL CHECK (length(CAST(run AS BLOB)) BETWEEN 1 AND 256),
+    at REAL NOT NULL,
+    reason TEXT NOT NULL DEFAULT '' CHECK (length(CAST(reason AS BLOB)) <= 512),
+    PRIMARY KEY (project, artifact, revision)
+) STRICT""",
     ):
         schema.execute(statement)
     upgraded = datetime.now(UTC).isoformat()

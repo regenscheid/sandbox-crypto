@@ -52,6 +52,7 @@ from sandbox_science.orchestrator.artifact_publisher import (
     ArtifactPublisher,
 )
 from sandbox_science.orchestrator.artifacts import (
+    KEEP_CLAIM_SECONDS,
     ArtifactInventory,
     ArtifactLimits,
     TransferRefusedError,
@@ -933,6 +934,97 @@ async def test_a_result_check_keeps_the_files_that_wait_within_its_bound(
     assert "error" not in json.loads(text), text
     (pinned,) = outcome.pinned
     assert (pinned["revision"], pinned["content_retained"]) == (1, False)
+
+
+async def test_a_parent_and_a_child_keep_a_waiting_file_once(
+    recording: Recording, worker: tuple[str, Channel]
+) -> None:
+    """A parent's and a delegated child's recorders read the session's waiting files
+    alike, each with its own lock. The first to reach a file claims it in the store, so
+    that the other does not capture, transfer and hold a slot for it as well: one keeps
+    its bytes, and no publication is left pinned, nor any slot held."""
+    busy = _busy(recording)
+    await recording.call("write_file", path="table.txt", content="5 6 7\n")
+    for identity in busy:
+        recording.inventory.release_transfer("p1", identity, installed=None)
+    url, channel = worker
+    gate = asyncio.Event()
+    channel.holds["GET /v1/artifacts/"] = gate  # each keeping's transfer waits
+
+    def pinned() -> int:
+        with recording.documents.control.read() as tx:
+            (count,) = tx.sql.execute(
+                "SELECT count(*) FROM artifact_operations WHERE state='transfer'"
+            ).fetchone()
+        return int(count)
+
+    async with WorkerClient(url, TOKEN) as client:
+        publisher = ArtifactPublisher(recording.inventory, client, CONTEXT, run_id="run-child")
+        child = FileRecorder(publisher, ProjectFiles(recording.documents), role="delegated")
+        points = [
+            asyncio.create_task(recorder.record(Written(), tool_call=call, model=None))
+            for recorder, call in ((recording.recorder, "call-parent"), (child, "call-child"))
+        ]
+        try:
+            await eventually(lambda: pinned() >= 1, timeout=30)
+            await asyncio.sleep(0.5)  # the other run reaches the file too, if it may
+        finally:
+            gate.set()
+        done = await asyncio.gather(*points)
+        await publisher.aclose()
+    kept = [entry for recorded in done for entry in recorded.kept_later]
+    assert [entry["path"] for entry in kept] == ["table.txt"]
+    assert pinned() == 0
+    assert _slots(recording.documents, "artifact_transfers") == []
+    assert recording.head("table.txt").content_retained
+
+
+async def test_a_keeping_that_slips_past_an_expired_claim_ends_as_a_reproduction(
+    recording: Recording, worker: tuple[str, Channel]
+) -> None:
+    """A claim outlives only a run that stopped while keeping; past it another run takes
+    the file over. Should the first still be keeping, both transfer: the one that commits
+    second finds the bytes kept already and ends as a reproduction of that revision, its
+    worker copy acknowledged, so no publication is left pinned and the review reports no
+    unresolved one."""
+    busy = _busy(recording)
+    await recording.call("write_file", path="table.txt", content="8 7 6\n")
+    for identity in busy:
+        recording.inventory.release_transfer("p1", identity, installed=None)
+    url, channel = worker
+    gate = asyncio.Event()
+    channel.holds["GET /v1/artifacts/"] = gate
+
+    def pinned() -> int:
+        with recording.documents.control.read() as tx:
+            (count,) = tx.sql.execute(
+                "SELECT count(*) FROM artifact_operations WHERE state='transfer'"
+            ).fetchone()
+        return int(count)
+
+    async with WorkerClient(url, TOKEN) as client:
+        publisher = ArtifactPublisher(recording.inventory, client, CONTEXT, run_id="run-later")
+        later = FileRecorder(publisher, ProjectFiles(recording.documents), role="main")
+        first = asyncio.create_task(recording.recorder.record(Written(), tool_call="a", model=None))
+        try:
+            await eventually(lambda: pinned() == 1, timeout=30)
+            recording.clock.advance(KEEP_CLAIM_SECONDS + 1)  # the first run's claim lapses
+            second = asyncio.create_task(later.record(Written(), tool_call="b", model=None))
+            await eventually(lambda: pinned() == 2, timeout=30)
+        finally:
+            gate.set()
+        done = await asyncio.gather(first, second)
+        await publisher.aclose()
+    kept = [entry for recorded in done for entry in recorded.kept_later]
+    assert [entry["path"] for entry in kept] == ["table.txt"]
+    assert pinned() == 0
+    with recording.documents.control.read() as tx:
+        receipts = tx.sql.execute(
+            "SELECT json_extract(receipt,'$.state'),json_extract(receipt,'$.reproduced') "
+            "FROM artifact_operations WHERE operation GLOB 'rec-*' AND json_extract("
+            "receipt,'$.worker_snapshot') IS NOT NULL ORDER BY rowid"
+        ).fetchall()
+    assert sorted(receipts) == [("recorded", 0), ("recorded", 1)]
 
 
 async def test_two_recording_points_at_once_keep_a_waiting_file_once(

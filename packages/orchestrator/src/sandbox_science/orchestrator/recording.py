@@ -356,8 +356,13 @@ class FileRecorder:
                     return
                 if room == "full" or (room != "content" and wait <= 0):
                     continue  # still no room: a later point tries again
+                if not await self.publisher.claim_keeping(reference):
+                    continue  # another run of the session keeps it, or it cannot be kept
                 tried += 1
-                done = await self._try_keep(revision, budget, wait=wait)
+                try:
+                    done = await self._try_keep(revision, budget, wait=wait)
+                finally:
+                    await self.publisher.release_keeping(reference)
                 if done is not None:
                     budget -= reference.size
                     kept.append(done)
@@ -380,8 +385,9 @@ class FileRecorder:
         same bytes, with them (bytes kept now are no reproduction of a revision that kept
         only a hash), under an operation of its own and the attribution of the call that
         wrote the file. Its entry, or ``None`` when it is not kept now. A publication
-        refused again is closed as a reproduction of the revision that kept the hash, so
-        that it holds nothing while the file waits."""
+        that cannot finish is ended by the publisher, failed, so that nothing stays pinned
+        while the file waits; one that finds another run kept the bytes first is a
+        reproduction of its revision."""
         reference = revision.reference
         path = _workspace(revision.path, self.context.session_id)
         heads, _, _ = await self.publisher.find(path=path)
@@ -414,18 +420,13 @@ class FileRecorder:
             like=like,
         )
         receipt = outcome.receipt
-        if receipt.state == "recorded" and receipt.revision is not None:
-            if receipt.worker_snapshot is None:
-                return None
-            _log.info("kept the bytes of %s, recorded by their hash only", path)
-            entry = _entry(path, receipt.revision, reproduced=receipt.reproduced)
-            return {**entry, "kept_for": reference.revision}
-        if outcome.unkept is not None and outcome.worker is not None:
-            await self.publisher.finish_unretained(
-                self.publisher.kept_source(like), operation, path, outcome.worker,
-                outcome.unkept, replaces=reference,
-            )  # fmt: skip
-        return None
+        if receipt.state != "recorded" or receipt.revision is None:
+            return None  # the publisher ended it: nothing stays pinned while the file waits
+        if receipt.worker_snapshot is None or receipt.reproduced:
+            return None  # another run kept these bytes first
+        _log.info("kept the bytes of %s, recorded by their hash only", path)
+        entry = _entry(path, receipt.revision, reproduced=receipt.reproduced)
+        return {**entry, "kept_for": reference.revision}
 
     async def _record(
         self,

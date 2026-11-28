@@ -563,8 +563,12 @@ before the result goes back to the model, it records the files the worker report
   only a hash. There is no cap on how many wait: a burst of files is kept twenty at a
   point. That point's record names them under `kept_later_files`, with `kept_for` the
   revision that kept only the hash, and its model result counts them (`kept_later`). A
-  publication refused again is closed as a reproduction of that revision, so that
-  nothing is held while the file waits; a run tries one file at most 3 times, then
+  run claims a file in the store (`artifact_keeping`) before it keeps it, so that the
+  session's other runs, a parent and its delegated children, skip it while the claim
+  lives (an hour at most, `KEEP_CLAIM_SECONDS`, which only a run that stopped while
+  keeping outlives). A keeping that cannot finish is ended, failed, never left pinned,
+  and one that finds another run kept the bytes first ends as a reproduction of that
+  revision, its worker copy acknowledged; a run tries one file at most 3 times, then
   leaves it to a later run. A delegated run's `submit_result` first keeps the bytes of
   the files that wait, each publication waiting for a slot or quota as `publish` does,
   all of it within two minutes (`TRANSFER_WAIT_SECONDS`), a keeping in the background it

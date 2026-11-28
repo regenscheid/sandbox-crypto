@@ -174,6 +174,19 @@ class ArtifactPublisher:
             }
         )
 
+    async def claim_keeping(self, reference: ArtifactRevisionRef) -> bool:
+        """Claim, for this run, the keeping of a waiting file's bytes
+        (``ArtifactInventory.claim_keeping``)."""
+        return await self._sql(
+            lambda: self.inventory.claim_keeping(self.context.project_id, reference, self.run_id)
+        )
+
+    async def release_keeping(self, reference: ArtifactRevisionRef) -> None:
+        """Give up this run's claim to keep a waiting file's bytes."""
+        await self._sql(
+            lambda: self.inventory.release_keeping(self.context.project_id, reference, self.run_id)
+        )
+
     async def waiting(self, *, after: int = 0, limit: int) -> list[tuple[int, ArtifactRevision]]:
         """The session's files whose latest revision kept only their hash and size for
         want of a transfer slot or quota (``ArtifactInventory.waiting``)."""
@@ -494,10 +507,11 @@ class ArtifactPublisher:
                 )
             receipt = ArtifactReceipt(state="held", operation_id=operation, message=message)
             try:
+                # A keeping that cannot finish now ends: a later point or run keeps the
+                # file under an operation of its own, so none stays pinned for it.
+                end = self.inventory.abandon if keeps is not None else self.inventory.hold
                 receipt = await self._sql(
-                    lambda: self.inventory.hold(
-                        source, operation, request.path, request.media_type, message
-                    )
+                    lambda: end(source, operation, request.path, request.media_type, message)
                 )
             except (
                 DocumentError,

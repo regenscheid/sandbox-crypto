@@ -51,6 +51,10 @@ from .documents.store import DocumentStore
 from .runstate import LEASE_SECONDS
 
 _IDENTIFIER = TypeAdapter[str](Identifier)
+KEEP_CLAIM_SECONDS: Final = 3600.0
+"""How long a run's claim to keep a waiting file's bytes lives unless it gives it up:
+longer than a publication's whole transfer may take, so that it outlives only a run that
+stopped while keeping, after which another run of the session takes it over."""
 _MAX_RECORD: Final = 16 * 1024
 _MAX_REQUEST: Final = 8 * 1024
 _EMPTY: Final = hashlib.sha256(b"").hexdigest()
@@ -874,7 +878,7 @@ class ArtifactInventory:
             raise DocumentError(
                 CONFLICT, "artifact transfer no longer matches its pinned worker outcome"
             )
-        _still_head(db, project, logical_path, replaces)
+        self._follows(db, project, logical_path, replaces)
         self._budget(db, project)
         appended = self._append(
             db,
@@ -951,7 +955,7 @@ class ArtifactInventory:
                 raise DocumentError(
                     CONFLICT, "artifact transfer no longer matches its pinned worker outcome"
                 )
-            _still_head(db, project, logical_path, replaces)
+            self._follows(db, project, logical_path, replaces)
             self._budget(db, project)
             appended = self._append(
                 db,
@@ -1086,19 +1090,120 @@ class ArtifactInventory:
         hash and size for want of a transfer slot or quota (``admission``, ``quota``),
         after row ``after``, the earliest first, each with its row: those whose bytes a
         later recording point of any run of the session keeps once there is room
-        (``FileRecorder``)."""
+        (``FileRecorder``). One another run has claimed to keep (``claim_keeping``), or
+        that can no longer be kept, is left out."""
         self._scope(project)
         with self.documents.control.read() as tx:
             rows = tx.sql.execute(
                 "SELECT r.rowid,r.record FROM artifact_revisions r JOIN artifact_objects o "  # noqa: S608 - fixed text
                 "ON o.id=r.artifact AND o.head=r.number "
                 f"WHERE r.project=? AND {WAITING_SESSION}=? AND {WAITING_REVISION} "
+                "AND NOT EXISTS (SELECT 1 FROM artifact_keeping k WHERE k.project=r.project "
+                "AND k.artifact=r.artifact AND k.revision=r.number "
+                "AND (k.state='unkept' OR k.at>?)) "
                 "AND r.rowid>? ORDER BY r.rowid LIMIT ?",
-                (project, session, after, limit),
+                (
+                    project,
+                    session,
+                    self.clock.now().timestamp() - KEEP_CLAIM_SECONDS,
+                    after,
+                    limit,
+                ),
             ).fetchall()
         return [
             (int(rowid), ArtifactRevision.model_validate_json(record)) for rowid, record in rows
         ]
+
+    def claim_keeping(self, project: str, reference: ArtifactRevisionRef, run: str) -> bool:
+        """Claim, for ``run``, the keeping of the bytes of ``reference``, a revision that
+        kept only its file's hash: refused while another run's claim lives
+        (``KEEP_CLAIM_SECONDS``) or once the bytes can no longer be kept, so that no two
+        runs of the session capture, transfer and hold slots for the same file at once."""
+        now = self.clock.now().timestamp()
+        with self.documents.control.write() as tx:
+            db = tx.sql
+            row = db.execute(
+                "SELECT state,run,at FROM artifact_keeping "
+                "WHERE project=? AND artifact=? AND revision=?",
+                (project, reference.artifact_id, reference.revision),
+            ).fetchone()
+            if row is not None and (
+                row[0] == "unkept" or (row[1] != run and row[2] > now - KEEP_CLAIM_SECONDS)
+            ):
+                return False
+            db.execute(
+                "INSERT OR REPLACE INTO artifact_keeping VALUES (?,?,?,'keeping',?,?,'')",
+                (project, reference.artifact_id, reference.revision, run, now),
+            )
+        return True
+
+    def release_keeping(self, project: str, reference: ArtifactRevisionRef, run: str) -> None:
+        """Give up ``run``'s claim to keep the bytes of ``reference``."""
+        with self.documents.control.write() as tx:
+            tx.sql.execute(
+                "DELETE FROM artifact_keeping WHERE project=? AND artifact=? AND revision=? "
+                "AND state='keeping' AND run=?",
+                (project, reference.artifact_id, reference.revision, run),
+            )
+
+    def abandon(
+        self,
+        source: ArtifactPublicationSource,
+        operation: str,
+        path: str,
+        media_type: str | None,
+        message: str,
+    ) -> ArtifactReceipt:
+        """End a publication that keeps a file's bytes and cannot now: done and failed,
+        with why, so that no operation stays pinned, as a held one would, for a keeping a
+        later point or run does under an operation of its own."""
+        _, digest = self.publication_request(source, path, media_type)
+        receipt = ArtifactReceipt(state="failed", operation_id=operation, message=message[:512])
+        with self.documents.control.write() as tx:
+            db = tx.sql
+            found = self.find_operation(db, source, operation, digest)
+            if found is None:
+                raise DocumentError(NOT_FOUND, "no reserved artifact publication intent")
+            if found.state == "done":
+                assert found.receipt is not None  # noqa: S101 - done validated above
+                return found.receipt
+            db.execute(
+                "UPDATE artifact_operations SET state='done',receipt=? "
+                "WHERE project=? AND actor=? AND operation=? AND state!='done'",
+                (_json(receipt), source.context.project_id, source.context.session_id, operation),
+            )
+            return receipt
+
+    def _follows(
+        self,
+        db: sqlite3.Connection,
+        project: str,
+        logical_path: str,
+        replaces: ArtifactRevisionRef | None,
+    ) -> None:
+        """Refuse a commit meant to follow ``replaces`` once another revision has followed
+        it at its path, unless that one kept the same bytes, as another run that kept them
+        first did: then the commit is a reproduction of it. A recorder keeping the bytes
+        of a file it recorded by their hash only never puts older bytes back at the head."""
+        if replaces is None:
+            return
+        row = db.execute(
+            "SELECT id,head FROM artifact_objects WHERE project=? AND path=?",
+            (project, logical_path),
+        ).fetchone()
+        if row is not None and tuple(row) == (replaces.artifact_id, replaces.revision):
+            return
+        if row is not None and row[0] == replaces.artifact_id:
+            head = self._revision(db, project, row[0], row[1])
+            if (
+                head.content_retained
+                and not head.deleted
+                and (head.reference.sha256, head.reference.size) == (replaces.sha256, replaces.size)
+            ):
+                return
+        raise DocumentError(
+            CONFLICT, f"revision {replaces.revision} of {logical_path} is no longer its head"
+        )
 
     def _recording(self, source: ArtifactPublicationSource, path: str) -> str:
         artifact_path(path)
@@ -1598,23 +1703,6 @@ def _not_kept(revision: ArtifactRevision) -> str:
     """Why a revision's bytes were not kept, in words."""
     note = revision.content_note
     return NOT_KEPT.get(note, "the store did not keep them") if note else "they were not kept"
-
-
-def _still_head(
-    db: sqlite3.Connection, project: str, logical_path: str, replaces: ArtifactRevisionRef | None
-) -> None:
-    """Refuse a commit meant to follow ``replaces`` once another revision has followed it
-    at its path: a recorder keeping the bytes of a file it recorded by their hash only
-    must not put older bytes back at the head."""
-    if replaces is None:
-        return
-    head = db.execute(
-        "SELECT id,head FROM artifact_objects WHERE project=? AND path=?", (project, logical_path)
-    ).fetchone()
-    if head is None or tuple(head) != (replaces.artifact_id, replaces.revision):
-        raise DocumentError(
-            CONFLICT, f"revision {replaces.revision} of {logical_path} is no longer its head"
-        )
 
 
 def live_holder(
