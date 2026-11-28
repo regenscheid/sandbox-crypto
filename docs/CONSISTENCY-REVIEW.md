@@ -423,8 +423,9 @@ do (set it fixed if the fix holds, or dismiss it with a reason; for later re-che
 the hourly calls or the limit that ended them, or read the failed reviews' summaries); the
 end summary lists such findings (`rechecks_ended`, the first 16, and
 `rechecks_ended_count`) apart from `fixes_claimed`, the fixes still to be re-checked; and
-the try that reached the bound offers the finding to the run once more (its transition
-notifies; others carry), the queued entry keeping `ended`, which the notice holds as
+the try that reached the bound offers the finding once more to the run whose review
+tried it, when the run is offered it at all (its transition notifies, and carries an
+undelivered notice as the others do), the queued entry keeping `ended`, which the notice holds as
 `recheck_ended` with its words (`findings.ended_text`). A try the reviewer was told was its
 last, which gave no verdict, records the limit it was told (`ReviewerRunner._spent`), not
 one read again after the call, as the hour can roll over during it; a refused call that no
