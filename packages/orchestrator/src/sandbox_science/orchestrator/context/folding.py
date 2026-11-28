@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: MIT
-"""Folding sees context and a diagnostic call index, independent of loop policy."""
+"""Folding sees context and a diagnostic call index, independent of loop policy; the
+lifecycle hook tells it when the run is closing, which it reads from the run's turns."""
 
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator, Sequence
+from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Any, Final, Protocol
 
 from sandbox_science.orchestrator.hooks import TurnHook
 
@@ -77,6 +78,11 @@ class Folds(Protocol):
 class FoldEngine(Folds, Protocol):
     """The authoritative engine's lifecycle; remote folding need not own cleanup."""
 
+    closing: Callable[[], str | None] | None
+    """Why the run is closing, or ``None`` while it works
+    (``FoldLifecycle.closing_reason``): under the hard wall a closing run's folds wait
+    (docs/specs/context-management.md, CM-24)."""
+
     async def finish_background(self) -> None:
         """Cancel unfinished enrichment, account it, and join any canonical save."""
         ...
@@ -90,13 +96,41 @@ class FoldEngine(Folds, Protocol):
         ...
 
 
+FINISHING: Final = frozenset({"plan_finish", "submit_result"})
+"""The tools whose success finishes a run's work: the session plan, or a delegated run's
+result."""
+STARTING: Final = frozenset({"plan_create", "plan_revise", "plan_activate"})
+"""The plan tools whose success starts work again after a finish."""
+
+
 class FoldLifecycle(TurnHook):
-    """Keep folding at its existing hook position while context owns its lifecycle."""
+    """Keep folding at its existing hook position while context owns its lifecycle, and
+    tell the engine when the run is closing (``closing_reason``, CM-24): after it finished
+    its work, at the call after an answer of its, and in its report round at a limit."""
 
     name = "folds"
 
     def __init__(self, engine: FoldEngine) -> None:
         self.engine = engine
+        self.finished = False
+        """Whether the run finished its work (``FINISHING``) and has not started it again
+        (``STARTING``)."""
+        self.answered = False
+        """Whether the run's latest reply was an answer, with no tool call: the next call
+        is its closing's, or carries it on."""
+        self.run: RunView | None = None
+        """The run, as the hook last saw it: the same transcript for the whole run."""
+        engine.closing = self.closing_reason
+
+    def closing_reason(self) -> str | None:
+        """Why the run is closing: ``report`` in its report round at a limit (RS-6f),
+        ``finished`` once it finished its work, ``answered`` at the call after an answer;
+        ``None`` while it works."""
+        if self.run is not None and self.run.halted is not None:
+            return "report"
+        if self.finished:
+            return "finished"
+        return "answered" if self.answered else None
 
     def lease(self) -> AbstractAsyncContextManager[None]:
         return self._held()
@@ -109,7 +143,21 @@ class FoldLifecycle(TurnHook):
             await self.engine.finish_background()
 
     async def model_returned(self, run: RunView) -> None:
+        self.run = run
+        messages = run.context.messages
+        last: Message = messages[-1] if messages else {}
+        self.answered = last.get("role") == "assistant" and not last.get("tool_calls")
         await self.engine.response_returned()
+
+    async def observe_tool(self, run: RunView, record: dict[str, Any]) -> None:
+        self.run = run
+        if record.get("error") is not None or not run.tool_records:
+            return
+        tool = run.tool_records[-1].get("tool")
+        if tool in FINISHING:
+            self.finished = True
+        elif tool in STARTING:
+            self.finished = False
 
     def summary(self) -> object | None:
         return self.engine.summary()

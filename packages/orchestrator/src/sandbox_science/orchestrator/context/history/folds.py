@@ -18,9 +18,13 @@ the run sends, and the next call's size is a fresh estimate (CM-28).
 
 Past the hard wall, a running fold is waited for, at most ``WAIT``, and applied, or its
 span folds skeleton-only if it is not ready by then; then the run folds again,
-skeleton-only, until the view is under the wall or the raw tail is at its floor. A fold
-ready when its run ends is archived already, and the next run's start applies it; one
-still running is cancelled with the run, which records that its call was (CM-24a).
+skeleton-only, until the view is under the wall or the raw tail is at its floor. Under
+the wall, a run that is closing (``closing``: its work finished, an answer of its taking
+its closing, its report round) neither starts nor applies a fold or a merge, so that its
+last calls read the prompt cache its earlier calls wrote; each such wait is a ``fold``
+event ``held``. A fold ready when its run ends is archived already, and the next run's
+start applies it; one still running is cancelled with the run, which records that its
+call was (CM-24a).
 Without an enrichment model, as a scripted run's or with the skeleton-only setting (the
 control arm of question 4), every fold is skeleton-only and applied at once.
 
@@ -208,6 +212,13 @@ class Folder:
         self.rebuilds: MutableSequence[Json] = Collection[Json](archive.control, scope, "rebuilds")
         self.spent: MutableSequence[Json] = Collection[Json](archive.control, scope, "fold_calls")
         """Each enrichment call's usage, as the run's costs count it."""
+        self.closing: Callable[[], str | None] | None = None
+        """Why the run is closing, or ``None`` while it works: its folds then wait for the
+        wall (CM-24). The lifecycle hook sets it (``FoldLifecycle.closing_reason``)."""
+        self.held = 0
+        """The safe points at which a fold that was due, or ready, waited for the wall."""
+        self.holding: str | None = None
+        """Why the last of them waited, until the run works again: its event says so once."""
         self.weak = 0
         self.overflows = 0
         self.over = False
@@ -295,11 +306,13 @@ class Folder:
                 await self._rebuild(point)  # the budgets shrink with λ
             if self.switched is not None and not await self._switch(point):
                 return False
-        if self.running is not None and self.running.kept is not None:
+        wall, closing = self.geometry.wall, self.closing() if self.closing else None
+        ready = self.running is not None and self.running.kept is not None
+        if ready and (closing is None or self.tokens(point) > wall):
             await self._finish(point, self.tokens(point))
         if self.view.stop is not None:  # before any fold, merge or call (CM-45)
             return self._research_state()
-        wall, size = self.geometry.wall, self.tokens(point)
+        size = self.tokens(point)
         if size > wall and self.running is not None:
             await self._wait(point, size)
             size = self.tokens(point)
@@ -307,6 +320,9 @@ class Folder:
             size = self.tokens(point)
         while size > wall and await self._merge(point, size):  # no time for a call
             size = self.tokens(point)
+        if closing is not None and size <= wall:
+            return await self._closing(closing, size)
+        self.holding = None
         running = self.running
         if size > self.geometry.trigger and running is not None and running.parts:
             # A fold is due: the merge's call gives way, its overview built by code, so
@@ -340,6 +356,24 @@ class Folder:
         if self.tripped:
             return self._stop("breaker", f"three weak folds, and the view is {size:,} tokens")
         return self._stop("irreducible", f"nothing left to fold, and the view is {size:,} tokens")
+
+    async def _closing(self, why: str, size: int) -> bool:
+        """Under the wall, a closing run's call goes out on its view as it stands: a fold
+        that is due waits, and one that is ready is kept for the next run (CM-24, CM-24a),
+        so the call reads the prompt cache the run's earlier calls wrote (CM-32); merges
+        wait too. Whether the call goes, which it does unless the view's decisions do not
+        fit (CM-45)."""
+        assert self.geometry is not None  # noqa: S101 - set at the first call
+        if self.view.stop is not None:
+            return self._research_state()
+        running = self.running
+        due = running is None and size > self.geometry.trigger and not self.tripped
+        if due or (running is not None and running.kept is not None):
+            self.held += 1
+            if self.holding != why:
+                self.holding = why
+                await self._event({"state": "held", "reason": why, "tokens": size})
+        return True
 
     async def overflow(self, point: FoldPoint) -> bool:
         self.overflows += 1
@@ -924,6 +958,8 @@ class Folder:
             found["capped"] = self.capped
         if self.overs:
             found["region_over_budget"] = self.overs
+        if self.held:
+            found["held"] = self.held
         if self.refitted is not None:
             found["refit"] = self.refitted
         if running is not None and running.kept is not None:
