@@ -643,7 +643,8 @@ lease of its own the same way once its publication has ended, when the store fai
 record its completion: the next publication that finds admission full does it, before it
 asks the executors. Capture never triggers a VM recycle. Each lease records when it was
 reserved, and the worker logs `event: scarce_slot_held` with `kind: capture_lease`
-every minute while it holds any, with the oldest's age, for the operator's alert
+every minute while it holds any, with the age of the oldest stale one (`held`, or older
+than ten minutes), for the operator's alert
 ([held reservations](ARTIFACTS.md#held-reservations)). A lease whose sandbox the
 operator knows cleaned up or is gone, but whose executor will never say so, is cleared
 with the worker stopped:

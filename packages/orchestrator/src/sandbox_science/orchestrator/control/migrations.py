@@ -4108,15 +4108,18 @@ ON delegation_track_grants BEGIN SELECT RAISE(ABORT, 'a track grant is written o
 
 
 def _held_reservations(schema: Schema) -> None:
-    """Version 95: every transfer reservation says who holds it and since when, and
-    whether its owner gave it up after a failure before its commit (``orphaned``: its
-    bytes stay charged, but it takes no slot); an operator's release of one is kept,
-    with its reason, in ``transfer_releases`` (docs/ARTIFACTS.md, "Held reservations").
-    A reservation made before keeps no owner and the time of this upgrade."""
+    """Version 95: every transfer reservation says who holds it and since when, a
+    publication's also the run that held its session's lease (``holder``), whose lease
+    says whether it still lives, and whether its owner gave it up after a failure before
+    its commit (``orphaned``: its bytes stay charged, but it takes no slot); an
+    operator's release of one is kept, with its reason, in ``transfer_releases``
+    (docs/ARTIFACTS.md, "Held reservations"). A reservation made before keeps no owner
+    and the time of this upgrade."""
     state = "state TEXT NOT NULL DEFAULT 'active' CHECK (state IN ('active', 'orphaned'))"
     for statement in (
         "ALTER TABLE artifact_transfers ADD COLUMN actor TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE artifact_transfers ADD COLUMN operation TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE artifact_transfers ADD COLUMN holder TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE artifact_transfers ADD COLUMN created_at TEXT NOT NULL DEFAULT ''",
         f"ALTER TABLE artifact_transfers ADD COLUMN {state}",
         "ALTER TABLE user_upload_transfers ADD COLUMN created_at TEXT NOT NULL DEFAULT ''",

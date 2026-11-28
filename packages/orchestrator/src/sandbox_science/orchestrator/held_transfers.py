@@ -34,13 +34,12 @@ from sandbox_science.contracts.slots import HELD_SECONDS, SlotKind
 
 from .artifact_blobs import Blob
 from .artifact_references import referenced
-from .artifacts import RELEASED, ArtifactInventory
+from .artifacts import RELEASED, ArtifactInventory, live_holder, stale_transfer
 from .documents.errors import CONFLICT, INVALID_REQUEST, NOT_FOUND, DocumentError
-from .runstate import LEASE_SECONDS
 from .upload_streams import acquire
 
 MAX_REASON: Final = 400
-"""Characters of an operator's reason, which a released publication's receipt quotes."""
+"""Bytes of an operator's reason, which a released publication's receipt quotes."""
 MAX_LISTED: Final = 100
 """Reservations one listing shows of each kind: more than there are slots."""
 
@@ -50,9 +49,12 @@ Action = Literal["complete", "release"]
 @dataclass(frozen=True)
 class HeldTransfer:
     """One reservation as an operator reads it: whose, since when, and what it touches.
-    ``operations`` are the publications still pinned to its bytes (state ``transfer``),
-    each with its latest hold observation; ``referenced`` whether a committed revision or
-    upload references its blob, which then charges its bytes."""
+    ``holder`` is the run that held a publication's session lease when it was made, and
+    ``live`` whether that run still holds it (``None`` for an upload, whose request holds
+    its upload ID's lock instead); ``operations`` are the publications still pinned to
+    its bytes (state ``transfer``), each with its latest hold observation; ``referenced``
+    whether a committed revision or upload references its blob, which then charges its
+    bytes."""
 
     kind: SlotKind
     identity: str
@@ -65,6 +67,8 @@ class HeldTransfer:
     age_seconds: int | None
     referenced: bool
     operations: tuple[dict[str, str | None], ...] = ()
+    holder: str = ""
+    live: bool | None = None
 
     def shown(self) -> dict[str, object]:
         return {
@@ -74,6 +78,8 @@ class HeldTransfer:
             "bytes": self.bytes,
             "sha256": self.sha256,
             "owner": self.owner,
+            "holder": self.holder or None,
+            "live": self.live,
             "created_at": self.created_at or None,
             "age_seconds": self.age_seconds,
             "state": self.state,
@@ -115,8 +121,8 @@ def held(inventory: ArtifactInventory, *, clock: Clock = SYSTEM_CLOCK) -> list[H
 
 def _held(db: sqlite3.Connection, now: datetime, identity: str | None = None) -> list[HeldTransfer]:
     found: list[HeldTransfer] = []
-    for key, project, size, sha256, actor, operation, created, state in db.execute(
-        "SELECT identity,project,bytes,sha256,actor,operation,created_at,state "
+    for key, project, size, sha256, actor, operation, holder, created, state in db.execute(
+        "SELECT identity,project,bytes,sha256,actor,operation,holder,created_at,state "
         "FROM artifact_transfers WHERE ? IS NULL OR identity=? "
         "ORDER BY created_at,identity LIMIT ?",
         (identity, identity, MAX_LISTED),
@@ -134,6 +140,8 @@ def _held(db: sqlite3.Connection, now: datetime, identity: str | None = None) ->
                 _age(created, now),
                 referenced(db, Blob(sha256, size)),
                 _pinned(db, project, sha256, size),
+                holder,
+                live_holder(db, project, actor, holder, now),
             )
         )
     for key, project, session, upload, size, sha256, created, state in db.execute(
@@ -200,9 +208,9 @@ def release(
     what that would do. ``not_found`` for no such reservation; ``reason`` is kept with
     the release, and a publication it marks failed quotes it."""
     reason = " ".join(reason.split())
-    if not 1 <= len(reason) <= MAX_REASON:
+    if not 1 <= len(reason.encode()) <= MAX_REASON:
         raise DocumentError(
-            INVALID_REQUEST, f"a release gives its reason in 1 to {MAX_REASON} characters"
+            INVALID_REQUEST, f"a release gives its reason in 1 to {MAX_REASON} bytes"
         )
     with inventory.documents.control.read() as tx:
         transfer = _one(tx.sql, clock.now(), identity)
@@ -224,11 +232,14 @@ def release(
         if decided.refused is not None:
             return decided
         completed = _complete(inventory, db, current) if decided.action == "complete" else None
-        failed = () if completed is not None else _release_artifact(db, current, reason)
-        operations = [completed] if completed is not None else list(failed)
+        if completed is not None:
+            operations = [{"actor": current.owner["actor"], "operation": completed}]
+        else:
+            operations = _release_artifact(db, current, reason)
         outcome: Literal["completed", "released"] = "completed" if completed else "released"
         _record(db, current, outcome, operations, reason, clock)
         action: Action = "complete" if completed is not None else "release"
+        failed = () if completed is not None else tuple(o["operation"] for o in operations)
         return Release(current, action, True, None, failed, completed)
 
 
@@ -276,31 +287,31 @@ def _decided(
 
 
 def _in_use(db: sqlite3.Connection, transfer: HeldTransfer, clock: Clock) -> str | None:
-    """Why the project may still be using the reservation: a run with a live lease, or
-    an active reservation this version made held less than ``HELD_SECONDS``, whose
-    publication may still be in progress. ``None`` when neither is so."""
-    now = clock.now()
-    live = db.execute(
-        "SELECT session_id,run FROM run_leases WHERE project_id=? AND renewed_at>? LIMIT 1",
-        (transfer.project, now.timestamp() - LEASE_SECONDS),
-    ).fetchone()
-    if live is not None:
+    """Why the reservation's publication may still be in progress: an active one's while
+    the run that held its session's lease still holds it, however long its transfer
+    takes, or, made with no run holding the lease, while it is held less than
+    ``HELD_SECONDS``. An orphaned one's owner gave it up, and one made before its owner
+    was recorded waits for no run. ``None`` when it is not in use."""
+    owner = transfer.owner
+    if transfer.state != "active" or stale_transfer(
+        db,
+        transfer.project,
+        owner["actor"],
+        transfer.holder,
+        owner["operation"],
+        transfer.created_at,
+        clock.now(),
+    ):
+        return None
+    if transfer.holder:
         return (
-            f"project {transfer.project} has a live run, {live[1]} in session {live[0]}: "
-            "release once its runs have ended"
+            f"its run {transfer.holder} in session {owner['actor']} is live: release once "
+            "it has ended"
         )
-    for other, created in db.execute(
-        "SELECT identity,created_at FROM artifact_transfers "
-        "WHERE project=? AND state='active' AND operation!='' ORDER BY created_at DESC",
-        (transfer.project,),
-    ).fetchall():
-        age = _age(created, now)
-        if age is None or age < HELD_SECONDS:
-            return (
-                f"transfer {other} of project {transfer.project} has been held for {age} s, "
-                f"under {HELD_SECONDS}: its publication may still be in progress"
-            )
-    return None
+    return (
+        f"it has been held for {transfer.age_seconds} s, under {HELD_SECONDS}, with no run "
+        "recorded: its publication may still be in progress"
+    )
 
 
 def _complete(
@@ -341,10 +352,11 @@ def _complete(
 
 def _release_artifact(
     db: sqlite3.Connection, transfer: HeldTransfer, reason: str
-) -> tuple[str, ...]:
-    """Delete only the reservation, and mark the publications pinned to its bytes failed."""
+) -> list[dict[str, str]]:
+    """Delete only the reservation, and mark the publications pinned to its bytes failed:
+    each by its session and operation."""
     db.execute("DELETE FROM artifact_transfers WHERE identity=?", (transfer.identity,))
-    failed: list[str] = []
+    failed: list[dict[str, str]] = []
     for pinned in transfer.operations:
         actor, operation = pinned["actor"], pinned["operation"]
         if actor is None or operation is None:
@@ -357,8 +369,8 @@ def _release_artifact(
             "WHERE project=? AND actor=? AND operation=? AND state='transfer'",
             (receipt.model_dump_json(), transfer.project, actor, operation),
         )
-        failed.append(operation)
-    return tuple(failed)
+        failed.append({"actor": actor, "operation": operation})
+    return failed
 
 
 def _release_upload(
@@ -372,6 +384,9 @@ def _release_upload(
     request receiving the upload holds for as long as it lives; a retry of the upload
     is admitted again."""
     owner = transfer.owner
+    if not apply:
+        # A preview takes no lock: it may run on a store opened to read.
+        return Release(transfer, "release", False)
     try:
         lease = acquire(
             inventory.blobs.root, transfer.project, owner["session"], owner["upload_id"]
@@ -379,8 +394,6 @@ def _release_upload(
     except DocumentError as error:
         return Release(transfer, "release", False, f"an upload is in progress: {error.message}")
     try:
-        if not apply:
-            return Release(transfer, "release", False)
         with inventory.documents.control.write() as tx:
             gone = tx.sql.execute(
                 "DELETE FROM user_upload_transfers WHERE identity=? AND state=? AND created_at=?",
@@ -400,7 +413,7 @@ def _record(
     db: sqlite3.Connection,
     transfer: HeldTransfer,
     outcome: Literal["completed", "released"],
-    operations: list[str],
+    operations: list[dict[str, str]],
     reason: str,
     clock: Clock,
 ) -> None:

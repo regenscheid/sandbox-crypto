@@ -3,17 +3,21 @@
 (``contracts/slots.py``; docs/KUBERNETES-BUNDLE.md, "Alert rules").
 
 Every ``interval`` the control service logs ``event: scarce_slot_held`` for each kind of
-reservation it holds any of, ``artifact_transfer`` and ``upload_transfer``: how many,
-how many of them are orphaned, and the oldest's age and identity. A reservation older
-than ``HELD_SECONDS`` is logged at warning, and the bundle's alert fires on it; the
-operator's ``sandbox-science-artifacts transfers`` lists and releases them.
+reservation it holds any of, ``artifact_transfer`` and ``upload_transfer``: how many
+take a slot, how many of those are stale, how many are orphaned, and the oldest stale
+one's age and identity. A publication's reservation is stale once the run that held
+its session's lease is gone (``stale_transfer``), an upload's once it is held longer
+than ``HELD_SECONDS``, the upload request's bound. A stale one older than that is logged
+at warning, and the bundle's alert fires on it; the operator's
+``sandbox-science-artifacts transfers`` lists and releases them.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Final
+import sqlite3
+from datetime import datetime
 
 from sandbox_science.contracts import SYSTEM_CLOCK, Clock
 from sandbox_science.contracts.clock import wait_or_sleep
@@ -21,19 +25,14 @@ from sandbox_science.contracts.slots import (
     HELD_SECONDS,
     REPORT_SECONDS,
     SLOT_EVENT,
-    SlotKind,
+    Held,
     held_record,
 )
 
+from .artifacts import stale_transfer
 from .control import ControlError, ControlStore
 
 _log = logging.getLogger(__name__)
-
-_KINDS: Final[tuple[tuple[SlotKind, str], ...]] = (
-    ("artifact_transfer", "artifact_transfers"),
-    ("upload_transfer", "user_upload_transfers"),
-)
-"""Each kind of reservation, and its table."""
 
 
 class SlotReport:
@@ -55,23 +54,41 @@ class SlotReport:
         if self.control.missing:
             return []
         now = self.clock.now()
-        found: list[dict[str, str | int]] = []
         with self.control.read() as tx:
-            for kind, table in _KINDS:
-                rows = tx.sql.execute(
-                    f"SELECT identity,created_at,state='orphaned' FROM {table}"  # noqa: S608 - fixed names
+            db = tx.sql
+            transfers = [
+                Held(
+                    identity,
+                    created,
+                    state == "active"
+                    and stale_transfer(db, project, actor, holder, operation, created, now),
+                    state == "orphaned",
+                )
+                for identity, project, actor, holder, operation, created, state in db.execute(
+                    "SELECT identity,project,actor,holder,operation,created_at,state "
+                    "FROM artifact_transfers"
                 ).fetchall()
-                held = [(str(i), str(at), bool(orphaned)) for i, at, orphaned in rows]
-                if (record := held_record(kind, held, now)) is not None:
-                    found.append(record)
-        return found
+            ]
+            uploads = [
+                Held(
+                    identity, created, state == "active" and _old(created, now), state == "orphaned"
+                )
+                for identity, created, state in db.execute(
+                    "SELECT identity,created_at,state FROM user_upload_transfers"
+                ).fetchall()
+            ]
+        found = (
+            held_record("artifact_transfer", transfers, now),
+            held_record("upload_transfer", uploads, now),
+        )
+        return [record for record in found if record is not None]
 
     async def run_once(self) -> list[dict[str, str | int]]:
         """Log the records once; a store that cannot be read is logged as an error."""
         try:
             found = await asyncio.to_thread(self.records)
-        except ControlError as error:
-            _log.error("could not read the held transfer reservations: %s", error.message)
+        except (ControlError, sqlite3.Error) as error:
+            _log.error("could not read the held transfer reservations: %s", error)
             return []
         for record in found:
             stale = int(record["oldest_seconds"]) >= HELD_SECONDS
@@ -92,3 +109,11 @@ class SlotReport:
             await self.run_once()
             if await wait_or_sleep(self.clock, stop, self.interval):
                 return
+
+
+def _old(created: str, now: datetime) -> bool:
+    """Whether a reservation made at ``created`` is older than ``HELD_SECONDS``."""
+    try:
+        return (now - datetime.fromisoformat(created)).total_seconds() >= HELD_SECONDS
+    except ValueError:
+        return True

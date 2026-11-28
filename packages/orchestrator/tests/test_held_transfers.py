@@ -17,10 +17,16 @@ from sandbox_science.contracts.slots import HELD_SECONDS
 from sandbox_science.orchestrator import artifact_s3
 from sandbox_science.orchestrator.artifact_blobs import Blob
 from sandbox_science.orchestrator.artifact_config import install as configure
-from sandbox_science.orchestrator.artifacts import RELEASED, ArtifactInventory, ArtifactLimits
+from sandbox_science.orchestrator.artifacts import (
+    RELEASED,
+    ArtifactInventory,
+    ArtifactLimits,
+    TransferRefusedError,
+)
 from sandbox_science.orchestrator.cli_artifacts import main
 from sandbox_science.orchestrator.control import migrations
 from sandbox_science.orchestrator.documents import DocumentError, DocumentStore
+from sandbox_science.orchestrator.documents.errors import INVALID_REQUEST
 from sandbox_science.orchestrator.held_transfers import held, release
 from sandbox_science.orchestrator.upload_streams import acquire
 from sandbox_science.orchestrator.uploads import UserUploads
@@ -120,7 +126,12 @@ def test_the_clusters_rows_are_listed_and_released_and_a_retry_starts_fresh(
     assert [(identity, outcome, reason) for identity, outcome, _, reason in releases] == [
         (identity, "released", REASON) for identity in sorted(identities)
     ]
-    assert all(len(json.loads(operations)) == 2 for _, _, operations, _ in releases)
+    # Each operation a release failed is kept with its session, as its receipt is keyed.
+    actor = SOURCE.context.session_id
+    assert [json.loads(operations) for _, _, operations, _ in releases] == [
+        [{"actor": actor, "operation": f"{attempt}-{path}"} for attempt in ("t35", "t50")]
+        for path in ("beullens.pdf", "calibration.json")
+    ]
     # A replay of a released publication reads its failed receipt; a new one is admitted.
     replay = inventory.begin(SOURCE, "t35-beullens.pdf", "beullens.pdf", None)
     assert replay.receipt is not None
@@ -132,33 +143,76 @@ def test_the_clusters_rows_are_listed_and_released_and_a_retry_starts_fresh(
         assert inventory.blobs.path(hashlib.sha256(data).hexdigest()).exists()
 
 
-def test_a_release_waits_for_the_projects_live_run_and_young_transfers(
+def test_a_release_reason_is_bounded_in_bytes_as_the_store_checks_it(
     inventory: ArtifactInventory, clock: FakeClock
 ) -> None:
-    first, second = _cluster(inventory, clock)
+    """300 accented letters are 600 bytes, over ``transfer_releases``' 512-byte check:
+    the release refuses them as an invalid request, before it writes anything."""
+    first, _ = _cluster(inventory, clock)
+    with pytest.raises(DocumentError, match="1 to 400 bytes") as refused:
+        release(inventory, first, reason="\u00e9" * 300, apply=True, clock=clock)
+    assert refused.value.kind == INVALID_REQUEST
+    assert len(held(inventory, clock=clock)) == 2
+    done = release(inventory, first, reason="\u00e9" * 200, apply=True, clock=clock)
+    assert done.applied
+
+
+CRASHED = "20261128T040000000000Z-run-crashed"
+LATER = "20261128T050000000000Z-run-later"
+
+
+def _lease(inventory: ArtifactInventory, clock: FakeClock, run: str) -> None:
+    """Session s1's run lease, held by ``run`` and renewed now, as the run service holds it."""
     with inventory.documents.control.write() as tx:
         tx.sql.execute(
-            "INSERT INTO run_leases VALUES ('p1','s1','run-live','holder',?,?)",
-            (clock.now().isoformat(), clock.now().timestamp()),
+            "INSERT OR REPLACE INTO run_leases VALUES ('p1','s1',?,'holder',?,?)",
+            (run, clock.now().isoformat(), clock.now().timestamp()),
         )
-    refused = release(inventory, first, reason=REASON, apply=True, clock=clock)
-    assert refused.applied is False
+
+
+def test_a_reservation_is_released_only_once_the_run_that_held_it_is_gone(
+    inventory: ArtifactInventory, clock: FakeClock
+) -> None:
+    """A reservation names the run that held its session's lease when it was made. A
+    release waits while that run lives, however long its transfer takes, and goes ahead
+    once it is gone, while a later run of the session works. One from before version 95,
+    with no owner, waits for no run."""
+    legacy, _ = _cluster(inventory, clock)
+    assert release(inventory, legacy, reason=REASON, apply=True, clock=clock).applied
+    _lease(inventory, clock, CRASHED)
+    crashed = inventory.reserve_transfer("p1", 1, "c" * 64, actor="s1", operation="crashed")
+    _lease(inventory, clock, LATER)  # the run crashed; a later run of the session works
+    assert release(inventory, crashed, reason=REASON, apply=True, clock=clock).applied
+    long = inventory.reserve_transfer("p1", 1, "d" * 64, actor="s1", operation="long")
+    clock.advance(2 * HELD_SECONDS)  # a long transfer, its run still renewing its lease
+    _lease(inventory, clock, LATER)
+    (found,) = [t for t in held(inventory, clock=clock) if t.identity == long]
+    assert (found.holder, found.live) == (LATER, True)
+    refused = release(inventory, long, reason=REASON, apply=True, clock=clock)
     assert refused.refused is not None
-    assert "live run, run-live in session s1" in refused.refused
-    clock.advance(120)  # the lease lapsed: its run's process is gone
-    assert release(inventory, first, reason=REASON, apply=True, clock=clock).applied
-    young = inventory.reserve_transfer("p1", 1, "c" * 64, actor="s1", operation="young")
-    refused = release(inventory, second, reason=REASON, apply=True, clock=clock)
-    assert refused.refused is not None
-    assert f"{young} of project p1" in refused.refused
-    assert "may still be in progress" in refused.refused
-    with pytest.raises(DocumentError, match="in progress: retry when they finish"):
-        inventory.reserve_transfer("p1", 1, "d" * 64, actor="s1", operation="waiting")
-    clock.advance(HELD_SECONDS)
-    with pytest.raises(DocumentError, match="retrying will not help until they are released"):
-        inventory.reserve_transfer("p1", 1, "d" * 64, actor="s1", operation="waiting")
-    assert release(inventory, young, reason=REASON, apply=True, clock=clock).applied
-    assert release(inventory, second, reason=REASON, apply=True, clock=clock).applied
+    assert f"its run {LATER} in session s1 is live" in refused.refused
+    clock.advance(120)  # its lease lapsed: the run's process is gone
+    assert release(inventory, long, reason=REASON, apply=True, clock=clock).applied
+
+
+def test_whether_retrying_helps_follows_the_holder_not_the_age(
+    inventory: ArtifactInventory, clock: FakeClock
+) -> None:
+    """Slots held past ``HELD_SECONDS`` by a run that still lives are a long transfer in
+    progress: retrying helps. Held by a run that is gone, they free only when released."""
+    _lease(inventory, clock, CRASHED)
+    for sha in ("a" * 64, "b" * 64):
+        inventory.reserve_transfer("p1", 1, sha, actor="s1", operation=f"op-{sha[0]}")
+    clock.advance(2 * HELD_SECONDS)
+    _lease(inventory, clock, CRASHED)
+    with pytest.raises(TransferRefusedError) as busy:
+        inventory.reserve_transfer("p1", 1, "c" * 64, actor="s1", operation="op-c")
+    assert busy.value.retry is True
+    _lease(inventory, clock, LATER)
+    with pytest.raises(TransferRefusedError) as stuck:
+        inventory.reserve_transfer("p1", 1, "c" * 64, actor="s1", operation="op-c")
+    assert stuck.value.retry is False
+    assert stuck.value.message.endswith("retrying will not help until they are released")
 
 
 def _orphaned(inventory: ArtifactInventory, data: bytes, operation: str) -> tuple[str, Blob]:
@@ -233,7 +287,7 @@ def test_a_release_completes_only_once_the_remote_copy_reads_back(
     def refuse() -> None:
         raise SDKError(503)
 
-    remote.on_put = refuse
+    monkeypatch.setattr(remote, "on_put", refuse)
     first, blob = _unarchived(inventory, b"bytes the remote never took", "first")
     second, other = _unarchived(inventory, b"bytes the remote takes later", "second")
     done = release(inventory, first, reason="the remote is down", apply=True, clock=clock)
@@ -241,7 +295,7 @@ def test_a_release_completes_only_once_the_remote_copy_reads_back(
     assert SETTINGS.key(blob.sha256) not in remote.objects
     with inventory.documents.control.read() as tx:
         assert tx.sql.execute("SELECT count(*) FROM artifact_retention_outbox").fetchone() == (0,)
-    remote.on_put = None
+    monkeypatch.setattr(remote, "on_put", None)
     done = release(inventory, second, reason="the remote is back", apply=True, clock=clock)
     assert (done.action, done.completed) == ("complete", "second")
     assert remote.objects[SETTINGS.key(other.sha256)] == b"bytes the remote takes later"
@@ -279,6 +333,10 @@ def test_an_uploads_reservation_is_released_once_no_request_owns_it(
     assert transfer.owner == {"session": "s1", "upload_id": "u1"}
     owner = acquire(uploads.blobs.root, "p1", "s1", "u1")
     try:
+        # A preview takes no lock, so it never gets in a request's way; only a release
+        # learns that a request owns the upload ID.
+        preview = release(inventory, transfer.identity, reason=REASON, clock=clock)
+        assert (preview.action, preview.applied, preview.refused) == ("release", False, None)
         refused = release(inventory, transfer.identity, reason=REASON, apply=True, clock=clock)
     finally:
         owner.close()

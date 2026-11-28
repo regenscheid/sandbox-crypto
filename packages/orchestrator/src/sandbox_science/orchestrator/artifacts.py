@@ -47,6 +47,7 @@ from .artifact_references import referenced
 from .artifact_retention import enqueue
 from .documents.errors import CONFLICT, INTERNAL, INVALID_REQUEST, NOT_FOUND, DocumentError
 from .documents.store import DocumentStore
+from .runstate import LEASE_SECONDS
 
 _IDENTIFIER = TypeAdapter[str](Identifier)
 _MAX_RECORD: Final = 16 * 1024
@@ -251,9 +252,24 @@ class ArtifactInventory:
         for scope, limit in ((None, self.limits.total_bytes), (project, self.limits.project_bytes)):
             reserved = self._reserved(db, scope, (project, blob))
             kept = self._usage(db, scope)[1]
-            if kept + reserved.charged - reserved.staged + blob.size > limit:
+            if kept + reserved.charged - self._in_progress(db, scope) + blob.size > limit:
                 return False
         return True
+
+    def _in_progress(self, db: sqlite3.Connection, project: str | None) -> int:
+        """The bytes of the active reservations of ``project`` (``None``: of all
+        projects) whose transfers may still finish (``stale_transfer``)."""
+        now = self.clock.now()
+        rows = db.execute(
+            "SELECT project,actor,holder,operation,created_at,bytes FROM artifact_transfers "
+            "WHERE state='active' AND (? IS NULL OR project=?)",
+            (project, project),
+        ).fetchall()
+        return sum(
+            size
+            for held, actor, holder, operation, created, size in rows
+            if not stale_transfer(db, held, actor, holder, operation, created, now)
+        )
 
     def _admits(self, db: sqlite3.Connection, project: str, size: int) -> bool:
         """Whether a transfer of ``size`` bytes would get a slot now."""
@@ -313,11 +329,26 @@ class ArtifactInventory:
                         note="quota",
                         retry=retry,
                     )
+            # The run holding the session's lease is the one whose process does the
+            # transfer, a delegated run's included: its lease says whether it lives.
+            lease = db.execute(
+                "SELECT run FROM run_leases WHERE project_id=? AND session_id=? AND renewed_at>?",
+                (project, actor, now.timestamp() - LEASE_SECONDS),
+            ).fetchone()
             db.execute(
                 "INSERT INTO artifact_transfers"
-                "(identity,project,bytes,sha256,actor,operation,created_at,state) "
-                "VALUES (?,?,?,?,?,?,?,'active')",
-                (identity, project, size, sha256, actor, operation, now.isoformat()),
+                "(identity,project,bytes,sha256,actor,operation,holder,created_at,state) "
+                "VALUES (?,?,?,?,?,?,?,?,'active')",
+                (
+                    identity,
+                    project,
+                    size,
+                    sha256,
+                    actor,
+                    operation,
+                    lease[0] if lease is not None else "",
+                    now.isoformat(),
+                ),
             )
         return identity
 
@@ -332,18 +363,16 @@ class ArtifactInventory:
     ) -> TransferRefusedError:
         """A transfer the slots of ``project`` (``None``: of all projects) have no room
         for: who holds them, since when, and whether retrying helps, which it does only
-        once those still in progress have finished: held under ``HELD_SECONDS`` by an
-        owner this version recorded."""
+        once those still in progress have finished (``stale_transfer``)."""
         rows = db.execute(
-            "SELECT identity,operation,created_at,bytes FROM artifact_transfers "
-            "WHERE state='active' AND (? IS NULL OR project=?) ORDER BY created_at,identity",
+            "SELECT identity,operation,created_at,bytes,project,actor,holder "
+            "FROM artifact_transfers WHERE state='active' AND (? IS NULL OR project=?) "
+            "ORDER BY created_at,identity",
             (project, project),
         ).fetchall()
         times = [_moment(row[2]) for row in rows]
         stale = [
-            row
-            for row, at in zip(rows, times, strict=True)
-            if not row[1] or at is None or (now - at).total_seconds() >= HELD_SECONDS
+            row for row in rows if stale_transfer(db, row[4], row[5], row[6], row[1], row[2], now)
         ]
         retry = len(stale) < count_limit and sum(row[3] for row in stale) + size <= stage_limit
         owners = ", ".join(
@@ -438,7 +467,7 @@ class ArtifactInventory:
         ):
             count, size, operations, _ = self._usage(db, scope)
             reserved = self._reserved(db, scope)
-            charged = reserved.charged if in_progress else reserved.charged - reserved.staged
+            charged = reserved.charged - (0 if in_progress else self._in_progress(db, scope))
             if (
                 count > revision_limit
                 or size + charged > byte_limit
@@ -1538,6 +1567,41 @@ def _not_kept(revision: ArtifactRevision) -> str:
     """Why a revision's bytes were not kept, in words."""
     note = revision.content_note
     return NOT_KEPT.get(note, "the store did not keep them") if note else "they were not kept"
+
+
+def live_holder(
+    db: sqlite3.Connection, project: str, actor: str, holder: str, now: datetime
+) -> bool:
+    """Whether the run ``holder`` still holds session ``actor``'s run lease, renewed within
+    ``LEASE_SECONDS``: the transfer it holds a reservation for may still be in progress."""
+    if not holder:
+        return False
+    found = db.execute(
+        "SELECT 1 FROM run_leases WHERE project_id=? AND session_id=? AND run=? AND renewed_at>?",
+        (project, actor, holder, now.timestamp() - LEASE_SECONDS),
+    ).fetchone()
+    return found is not None
+
+
+def stale_transfer(
+    db: sqlite3.Connection,
+    project: str,
+    actor: str,
+    holder: str,
+    operation: str,
+    created: str,
+    now: datetime,
+) -> bool:
+    """Whether an active reservation will not free by itself, so that retrying will not
+    help until it is released: one made before its owner was recorded, or one whose run is
+    gone, however long a transfer takes; one made with no run holding its session's lease
+    by its age (``HELD_SECONDS``)."""
+    if not operation:
+        return True
+    if holder:
+        return not live_holder(db, project, actor, holder, now)
+    at = _moment(created)
+    return at is None or (now - at).total_seconds() >= HELD_SECONDS
 
 
 def _quota_advice(retry: bool) -> str:

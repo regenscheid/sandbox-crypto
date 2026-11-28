@@ -389,13 +389,15 @@ all (capture leases, above). A reservation that outlives its owner refuses the
 project's transfers for good, so each one names its owner and when it was made, and
 the code gives it back on its own failures:
 
-- A publication's reservation records its session and operation and its time
-  (control store version 95; one made before keeps no owner and the time of the
-  upgrade). It is `active` while its transfer runs. After a failure the code raised
-  itself before the commit, the publisher releases it when no blob was installed, or
-  when a committed revision or upload already references the blob, which charges its
-  bytes; otherwise it is `orphaned`: its bytes stay charged against the retention quota
-  until it is released, but it takes no slot. A blob is charged once: a failure whose
+- A publication's reservation records its session and operation, its time, and the
+  run that held its session's run lease when it was made (its `holder`: a delegated
+  run's publication names the run whose process does its work), whose lease says
+  whether it still lives (control store version 95; one made before keeps no owner and
+  the time of the upgrade). It is `active` while its transfer runs. After a failure
+  the code raised itself before the commit, the publisher releases it when no blob was
+  installed, or when a committed revision or upload already references the blob, which
+  charges its bytes; otherwise it is `orphaned`: its bytes stay charged against the
+  retention quota until it is released, but it takes no slot. A blob is charged once: a failure whose
   bytes an orphan of the project already charges releases its reservation, and a
   transfer of those bytes is not refused for the orphan's charge, since its commit,
   whose revision references the blob, releases the project's orphaned reservations of
@@ -406,23 +408,31 @@ the code gives it back on its own failures:
   a retry that fails after taking it over leaves it orphaned again.
 - A refusal names its cause and says whether retrying helps: `2 transfers of project p
   held since 2026-11-28 04:32:57 UTC by operations …; retrying will not help until they
-  are released` when the slots are held past `HELD_SECONDS` (600 s, longer than any
-  transfer may take) or by reservations with no recorded owner, and `…; they are in
-  progress: retry when they finish` otherwise; a quota refusal says retrying will not
-  help until an operator frees space or raises the quota, unless the transfer would fit
-  once the transfers in progress have finished, when it says to retry then. `publish`
-  then omits its usual "the call may be made again".
+  are released` when the slots are held by stale reservations, which will not free by
+  themselves, and `…; they are in progress: retry when they finish` otherwise. A
+  publication's reservation is stale once its holder no longer holds its session's
+  lease, however long a transfer takes; one with no recorded owner is stale, and one
+  made with no run holding the lease is stale once held past `HELD_SECONDS` (600 s). A
+  quota refusal says retrying will not help until an operator frees space or raises
+  the quota, unless the transfer would fit once the transfers in progress have
+  finished, when it says to retry then. `publish` then omits its usual "the call may be
+  made again".
 - `room()` counts the slots too, so recording records a file whose transfer no slot
   would admit by its hash and size (`content_note: admission`) rather than capture it
   in the worker for nothing.
 
 The control service logs `event: scarce_slot_held` every minute while its store holds
-any reservation, one record per kind (`artifact_transfer`, `upload_transfer`), with
-how many, how many are orphaned, and the oldest's age and identity; the worker logs the
-same for its capture leases (`capture_lease`, its `held` ones counted as orphaned). A
-reservation held past `HELD_SECONDS` is logged at warning, and the bundle's
-`SandboxScienceSlotHeld` alert fires on it
-([alert rules](KUBERNETES-BUNDLE.md#alert-rules)).
+any reservation, one record per kind (`artifact_transfer`, `upload_transfer`): how many
+take a slot (`held`), how many of those are `stale`, how many are `orphaned`, and the
+oldest stale one's age and identity (`oldest_seconds`, `oldest`). An upload's
+reservation is stale once held past `HELD_SECONDS`, longer than an upload request may
+take. The worker logs the same for its capture leases (`capture_lease`): a `held` lease,
+whose guest cleanup is unknown, or one older than `HELD_SECONDS` is stale, and a lease
+is never orphaned, since it holds its slot until it goes. A stale reservation held past
+`HELD_SECONDS` is logged at warning, and the bundle's `SandboxScienceSlotHeld` alert
+fires on it ([alert rules](KUBERNETES-BUNDLE.md#alert-rules)). Orphans hold bytes, not
+slots: they are counted in the record and listed by the command below, and charged
+until a commit of their bytes or an operator releases them, but not alerted on.
 
 The operator lists and releases the transfer reservations with the control store's own
 command (in the app Pod's control container on Kubernetes):
@@ -434,22 +444,26 @@ sandbox-science-artifacts transfers --database /srv/research/control.sqlite3 \
 ```
 
 `--list` prints one JSON line per reservation: kind, identity, project, bytes, hash,
-owner, state, when it was made and its age, whether a committed revision or upload
-references its blob, and the publications still pinned to its bytes with their latest
-hold observation. `--release` without `--apply` says what a release would do and
-changes nothing. With `--apply` and a `--reason`, it works in one write and refuses,
-exiting 1, while the project may still be using the reservation: a run of the project
-holds a live lease, an active reservation this version made in the project is held
-less than `HELD_SECONDS`, or, for an upload, a request owns its upload ID. It completes
-the publication the reservation was made for when it still can (that operation is still
-a pinned transfer of the reservation's bytes, the installed blob verifies, with S3
-backing its remote copy is uploaded and read back first, as for any publication, and
-the quota admits the revision); its worker acknowledgement is then pending, for the next
-run or `acknowledge`. Otherwise it deletes only the reservation, never the bytes, and
-marks the publications still pinned to its bytes failed (`released by an operator:
-<reason>`), so that a retry of one starts fresh. An upload's reservation is deleted
-only. Each release is kept in `transfer_releases`, written once, with its reason and
-the operations it completed or failed.
+owner, a publication's holder and whether it still lives, state, when it was made and
+its age, whether a committed revision or upload references its blob, and the
+publications still pinned to its bytes with their latest hold observation. `--release`
+without `--apply` says what a release would do and changes nothing; an upload's preview
+takes no lock, so it never gets in a request's way and works on a store opened only to
+read, and only the release learns whether a request owns the upload ID. With `--apply`
+and a `--reason`, it works in one write and refuses, exiting 1, while the reservation's
+transfer may still be in progress: its holder still holds its session's lease (a later
+run of the session does not stop a release of a crashed run's reservation), one made
+with no run holding the lease is held less than `HELD_SECONDS`, or, for an upload, a
+request owns its upload ID. It completes the publication the reservation was made for
+when it still can (that operation is still a pinned transfer of the reservation's bytes,
+the installed blob verifies, with S3 backing its remote copy is uploaded and read back
+first, as for any publication, and the quota admits the revision); its worker
+acknowledgement is then pending, for the next run or `acknowledge`. Otherwise it deletes
+only the reservation, never the bytes, and marks the publications still pinned to its
+bytes failed (`released by an operator: <reason>`), so that a retry of one starts fresh.
+An upload's reservation is deleted only. Each release is kept in `transfer_releases`,
+written once, with its reason (at most 400 bytes) and the operations it completed or
+failed, each with its session.
 
 ## Revisions without bytes, tombstones and recorded files
 

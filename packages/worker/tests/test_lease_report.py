@@ -69,7 +69,9 @@ def test_the_report_names_the_oldest_lease_and_warns_past_the_bound(
         assert found == {
             "kind": "capture_lease",
             "held": 2,
-            "orphaned": 1,  # its host work drained, its guest cleanup unknown
+            # The held one's guest cleanup is unknown; the active one outlived any capture.
+            "stale": 2,
+            "orphaned": 0,  # a lease holds its slot until it goes
             "oldest_seconds": HELD_SECONDS,
             "oldest": first.publication_id,
         }

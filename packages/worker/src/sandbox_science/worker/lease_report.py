@@ -3,20 +3,29 @@
 (``contracts/slots.py``; docs/KUBERNETES-BUNDLE.md, "Alert rules").
 
 Every ``interval`` the worker logs ``event: scarce_slot_held`` with ``kind:
-capture_lease`` while it holds any: how many, how many are ``held`` (their host work
-drained, their guest cleanup unknown, reported as ``orphaned``), and the oldest's age
-and publication. A lease older than ``HELD_SECONDS`` is logged at warning, and the
-bundle's alert fires on it; ``captures`` lists them, and ``captures --clear`` forgets
-one on the operator's word with the worker stopped.
+capture_lease`` while it holds any: how many, how many are stale (``held``, their host
+work drained and their guest cleanup unknown, or older than ``HELD_SECONDS``, longer
+than a capture may take), and the oldest stale one's age and publication. A lease holds
+its slot until it goes, so none is reported as orphaned. A stale one older than
+``HELD_SECONDS`` is logged at warning, and the bundle's alert fires on it; ``captures``
+lists them, and ``captures --clear`` forgets one on the operator's word with the worker
+stopped.
 """
 
 from __future__ import annotations
 
 import logging
 import sqlite3
+from datetime import datetime
 
 from sandbox_science.contracts import Clock
-from sandbox_science.contracts.slots import HELD_SECONDS, REPORT_SECONDS, SLOT_EVENT, held_record
+from sandbox_science.contracts.slots import (
+    HELD_SECONDS,
+    REPORT_SECONDS,
+    SLOT_EVENT,
+    Held,
+    held_record,
+)
 
 from .store import Store
 
@@ -33,11 +42,16 @@ class LeaseReport:
 
     def record(self) -> dict[str, str | int] | None:
         """The record of the leases held now; ``None`` when none is."""
-        leases = self.store.capture_leases()
+        now = self.clock.now()
         held = [
-            (lease.publication_id, lease.reserved_at, lease.phase == "held") for lease in leases
+            Held(
+                lease.publication_id,
+                lease.reserved_at,
+                lease.phase == "held" or _old(lease.reserved_at, now),
+            )
+            for lease in self.store.capture_leases()
         ]
-        return held_record("capture_lease", held, self.clock.now())
+        return held_record("capture_lease", held, now)
 
     def report(self) -> dict[str, str | int] | None:
         """Log the record once; a store that cannot be read is logged as an error."""
@@ -63,3 +77,11 @@ class LeaseReport:
         while True:
             self.report()
             await self.clock.sleep(self.interval)
+
+
+def _old(reserved_at: str, now: datetime) -> bool:
+    """Whether a lease reserved at ``reserved_at`` is older than ``HELD_SECONDS``."""
+    try:
+        return (now - datetime.fromisoformat(reserved_at)).total_seconds() >= HELD_SECONDS
+    except ValueError:
+        return True

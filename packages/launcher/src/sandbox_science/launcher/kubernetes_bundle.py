@@ -1023,15 +1023,17 @@ def alert_rules(config: BundleConfig, alerts: Alerts) -> dict[str, object]:
                 f' | unwrap oldest_seconds | __error__="" [{SLOT_WINDOW}])) > {HELD_SECONDS})'
                 for streams in (control, worker)
             ),
-            f"a {{{{ $labels.kind }}}} reservation has been held for over {HELD_SECONDS // 60}"
-            " minutes",
-            "A service holds a reservation of a scarce slot (an artifact or upload transfer "
-            "in control, a capture lease in the worker) longer than any transfer or capture "
-            "may take: its owner is gone or stuck, and the project's transfers or "
-            "captures may be refused until it is released. Each service logs event: "
-            "scarce_slot_held every minute while it holds any, with the oldest's age. List "
-            "and release them with sandbox-science-artifacts transfers in the control "
-            "container, or sandbox-science-worker captures with the pool stopped.",
+            f"a stale {{{{ $labels.kind }}}} reservation has been held for over "
+            f"{HELD_SECONDS // 60} minutes",
+            "A service has held a scarce slot for over the bound for a reservation that will "
+            "not free by itself: an artifact transfer whose run no longer holds its "
+            "session's lease, an upload transfer, or a capture lease whose guest cleanup is "
+            "unknown. While a project's slots are full its transfers or captures are "
+            "refused. Each service logs event: scarce_slot_held every minute while it holds "
+            "any, with the oldest stale one's age; orphaned reservations, which hold bytes "
+            "but no slot, are counted there but not alerted on. List and release them with "
+            "sandbox-science-artifacts transfers in the control container, or "
+            "sandbox-science-worker captures with the pool stopped.",
         ),
     ]
     return {"groups": [{"name": f"sandbox-science-{config.name}", "rules": rules}]}
