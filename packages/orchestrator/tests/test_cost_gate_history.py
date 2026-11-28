@@ -23,11 +23,11 @@ from sandbox_science.orchestrator import runstate
 from sandbox_science.orchestrator.continuity import materializations
 from sandbox_science.orchestrator.continuity.materializations import Table, link
 from sandbox_science.orchestrator.continuity.records import WorkRecords, authority
-from sandbox_science.orchestrator.projects import ProjectStore
+from sandbox_science.orchestrator.projects import ModelUsage, ProjectStore, RunRecord, run_name
 from sandbox_science.orchestrator.runstate import WINDOW, RunState
 
-from .test_model_usage_journal import START
-from .test_tool_journal import RUN
+from .test_model_usage_journal import START, append_usage
+from .test_tool_journal import CONTEXT, RUN
 
 KINDS: dict[Table, str] = {
     "review_calls": "reviewer",
@@ -49,6 +49,10 @@ is the copy's still, as a link an older consumer recorded may be; and beside the
 link that names no row."""
 HOURS = 30
 """The history's span, longer than the gate's window."""
+BOUNDED_CALLS = 40
+"""The calls of a run whose calls passed its record's inline bound: its record keeps
+``usage: []`` beside the count its stored history keeps, and the usage journal has every
+call (``stored_history.collections.usage``)."""
 
 
 def reference(table: Table, alias: str) -> str:
@@ -136,6 +140,39 @@ def unobserved(sql: sqlite3.Connection, table: Table, project: str, serial: int)
         )
 
 
+def past_its_bound(projects: ProjectStore) -> None:
+    """A run of project ``p`` whose calls passed its record's inline bound: its calls,
+    each priced differently, are in the usage journal over a day of the history, and its
+    record keeps an empty usage beside the count its stored history keeps."""
+    started = START + timedelta(hours=2)
+    name = run_name(started, "run-bounded")
+    for ordinal in range(1, BOUNDED_CALLS + 1):
+        used = ModelUsage(input_tokens=10, output_tokens=2, cost=0.0003 * ordinal)
+        append_usage(
+            projects, ordinal, used, when=started + timedelta(minutes=20 * ordinal), run=name
+        )
+    projects.save_run(
+        RunRecord(
+            run_id="run-bounded",
+            context=CONTEXT,
+            task="Compute",
+            started_at=started,
+            ended_at=started + timedelta(hours=14),
+            stopped="answered",
+            messages=[],
+            tools=[],
+            usage=[],
+            stored_history={
+                "collections": {"usage": BOUNDED_CALLS, "messages": 2 * BOUNDED_CALLS},
+                "format": "run-history-v1",
+                "project": "p",
+                "session": "s",
+                "run": name,
+            },
+        )
+    )
+
+
 def history(projects: ProjectStore) -> None:
     """Two projects' auxiliary spend over ``HOURS``: each observed call, as its consumer
     copies it into its legacy table and links the copy to it, unlinked copies of an older
@@ -172,6 +209,7 @@ def history(projects: ProjectStore) -> None:
                 for _ in range(UNOBSERVED):
                     serial += 1
                     unobserved(tx.sql, table, project, serial)
+    past_its_bound(projects)
 
 
 def spend(state: RunState, since: datetime | None) -> tuple[object, ...]:
@@ -196,9 +234,11 @@ def test_the_spend_read_once_is_the_spend_read_row_by_row(
         before.setattr(materializations, "fallback", reference)
         assert found == spend(state, since)
     # A copy linked to an observed call is that call's, counted once; any other is its own,
-    # and an observed call whose link names no row is counted as itself.
+    # and an observed call whose link names no row is counted as itself. A record past its
+    # inline bound counts its journal's calls, and nothing for its empty usage.
     calls = sum(row[5] for row in state.usage_rows("p"))
-    assert calls == sum(linked + unlinked + 2 * UNOBSERVED for linked, unlinked in SHARES.values())
+    legacy = sum(linked + unlinked + 2 * UNOBSERVED for linked, unlinked in SHARES.values())
+    assert calls == legacy + BOUNDED_CALLS
 
 
 @pytest.mark.parametrize("limit", [0.05, 0.5, 5.0])
