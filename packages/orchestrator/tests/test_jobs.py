@@ -15,6 +15,7 @@ from typing import Any, cast
 import pytest
 
 from sandbox_science.contracts import (
+    Clock,
     ErrorKind,
     Execution,
     ExecutionContext,
@@ -116,10 +117,9 @@ class FakeWorker:
 POLL = 1.0
 
 
-def tools(
-    fake: FakeWorker, tmp_path: Path, clock: FakeClock | None = None, **kwargs: Any
-) -> JobTools:
-    """Job tools whose polls, heartbeats and watcher schedule follow ``clock``."""
+def tools(fake: FakeWorker, tmp_path: Path, clock: Clock | None = None, **kwargs: Any) -> JobTools:
+    """Job tools whose polls, heartbeats, watcher schedule and wait for a tool result's
+    notices follow ``clock``: a fake one by default."""
     clock = clock or FakeClock(datetime.now(UTC))
     return JobTools(
         cast(WorkerClient, fake),

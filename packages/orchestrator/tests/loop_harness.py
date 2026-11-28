@@ -243,9 +243,20 @@ class Lineage:
 
 
 @dataclass
+class Held:
+    """The worker's job listing (``GET /v1/jobs``) held, as a worker that does not answer
+    it: while ``until`` is an event not set yet, each listing waits for it."""
+
+    until: asyncio.Event | None = None
+    held: int = 0
+    """The listings it held."""
+
+
+@dataclass
 class Worker:
     url: str
     lineage: Lineage
+    listing: Held = field(default_factory=Held)
 
 
 @pytest_asyncio.fixture
@@ -261,12 +272,17 @@ async def worker(tmp_path: Path) -> AsyncIterator[Worker]:
         max_artifact_size=1 << 20,
         state_dir=root,
     )
-    lineage = Lineage()
+    lineage, listing = Lineage(), Held()
 
     @web.middleware
     async def synthetic_kernels(
         request: web.Request, handler: Callable[[web.Request], Awaitable[web.StreamResponse]]
     ) -> web.StreamResponse:
+        if request.path == "/v1/jobs" and request.method == "GET":
+            until = listing.until
+            if until is not None and not until.is_set():
+                listing.held += 1
+                await until.wait()
         if request.path == "/v1/kernels/observe" and lineage.fail:
             return web.json_response(
                 {"error": {"kind": "unavailable", "message": "synthetic failure"}}, status=503
@@ -284,7 +300,7 @@ async def worker(tmp_path: Path) -> AsyncIterator[Worker]:
     await manager.start()
     try:
         async with TestServer(app) as server:
-            yield Worker(str(server.make_url("/")).rstrip("/"), lineage)
+            yield Worker(str(server.make_url("/")).rstrip("/"), lineage, listing)
     finally:
         await manager.close()
         store.close()

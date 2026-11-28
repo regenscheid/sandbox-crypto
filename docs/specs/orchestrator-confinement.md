@@ -342,7 +342,10 @@ request, such as the Responses API's instructions and tools; the archive keeps t
 answer whole. The runtime keeps its view as it is sent: each message of its scratch
 history is read once, with those added since, in reads of at most 64 messages, and
 replayed once, and the messages from the view's start on stay in memory with their
-capture parts, so a call prepares only what was added since the last.
+capture parts, so a call prepares only what was added since the last. What the model is
+sent is the same as before, byte for byte, but for job notices whose making outlasts a
+tool result's wait for them, which reach it on a later request
+([background jobs](../BACKGROUND-JOBS.md#notices-and-persistence)).
 
 How long each request may wait:
 

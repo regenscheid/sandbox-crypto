@@ -264,7 +264,10 @@ wait also ends when an agent message reaches the run or a delegated run it start
 (PD-44): the result's `reason` is `agent_message` or `delegation_ended`, it lists the
 jobs as they stand, which keep running, and says to call `wait_jobs` again; the message
 or the outcome follows as its notice. The run's capabilities give its job tools these
-wakes (`capabilities.main` and `task`, `JobTools.wakes`).
+wakes (`capabilities.main` and `task`, `JobTools.wakes`). A wait also ends at once for
+job notices that an earlier tool result went on without and that are made by the time it
+begins (`reason: job_notice`, [notices](#notices-and-persistence)): they ride on its
+result, which lists the waited jobs as they stand and says to call `wait_jobs` again.
 
 A job belongs to the run that started it (`job_origins`), and the worker's close of a
 run stops its kernels but cancels no job, since a job names no run. So when a delegated
@@ -341,13 +344,24 @@ its workspace survived). A restarted job's lost attempt has a notice of its own 
 job goes on, `<ID>.lost-<attempt>` (an identifier, as a run record keeps notice IDs) in the delivered and acknowledged notices, with what was
 lost, the attempt that follows and the lost attempt's logs. After a tool call,
 the notices ride on its result; a long result keeps its head and tail. The result
-waits for them at most `NOTICE_WAIT_SECONDS` (5 s): notices that take longer to make
-(the worker's job listing, then each ended job's status and its files' record) go on
-being made, and come at the next safe point once they are made, at a turn as a message
-of their own, before the next model call at the earliest, or on a later result; the
-run's start and a closing answer wait for them, and a run that ends first leaves them
-for the next run. A listing slower than that bound is logged with how long it took.
-One making of the notices is under way at a time. Fetch failures
+waits for them at most `NOTICE_WAIT_SECONDS` (5 s) of the job tools' clock: notices
+that take longer to make (the worker's job listing, then each ended job's status and its
+files' record) go on being made while the model answers (`JobTools.making`). The run's
+next tool call runs once they are made (`JobNotices.gate`), so the ended jobs' files are
+recorded before it can read or publish them, and they ride on its result; a `wait_jobs`
+it begins ends at once for them (`job_notice`). The turn's own check follows the result
+at once, so it gives them, as a message of their own, only when they were made by then.
+A closing answer waits for them; a making that failed is logged, and its notices are
+made again with the rest, all within the 10,000 characters one point gives
+(`NOTICE_CHARS`). The run's end waits for them as long as a result does, then stops
+their making, and the next run makes them again; a recording under way is the artifact
+publisher's own work, which finishes and frees its transfer. Notices made after the
+bound reach the model on a later request than the result's, so the requests of a run
+whose notices took that long differ from those of a run whose notices were made in time.
+The notice of a lost attempt of a job that a later result showed ended is not given: it
+says the job runs on, and the job's completion notice says how it ended, with its
+attempts. A listing slower than the bound is logged with how long it took. One making of
+the notices is under way at a time. Fetch failures
 do not mark any undelivered notice seen. Notices a successful model call saw enter the run's
 `delivered["jobs"]`, and are acknowledged only after `harness.save` keeps that
 run's record in the control store. A failed turn or save can

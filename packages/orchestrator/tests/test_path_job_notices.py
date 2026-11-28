@@ -10,21 +10,31 @@ start carries no notice of it, and ends while the model makes its first call; th
 calls ``job_status``, then answers.
 
 A tool result waits for its job notices at most the job tools' ``notice_wait``
-(``jobs.NOTICE_WAIT_SECONDS``); notices that take longer to make go on being made and
-come at the next safe point once they are made, never dropped. Each row asserts at its
-far end: that the run reached the row's release point while the listing was still held
-(so the first tool result did not wait for it), the model call that first saw the job's
-notice, that no call saw it twice, and whether the run delivered it, which its
-acknowledgement covers; a notice the run never gave waits for the next run.
+(``jobs.NOTICE_WAIT_SECONDS``) of their clock; notices that take longer to make go on
+being made while the model answers, and are never dropped. The run's next tool call runs
+once they are made (``JobNotices.gate``), and they ride on its result; a closing waits
+for them, and makes them again if their making failed; a run that ends first leaves them
+for the next run. Each row asserts at its far end: that the run reached the row's release
+point while the listing was still held (so the first tool result did not wait for it),
+the model call that first saw the job's notice, that no call saw it twice, and whether
+the run delivered it, which its acknowledgement covers.
 
-A held listing is let go at the latest after ``SAFETY`` seconds, so that a tool result
-that waits for it shows as a failed row rather than a hung one.
+Beside the table, a test each for: a closing after a making that failed; a job wait that
+notices made meanwhile end; the next tool call's gate, which waits for the ended job's
+files to be recorded; a run stopped while its notices are made; and the confined host
+path, where the runtime's loop reaches the host's notice hook over the channel.
+
+The local rows run on the system clock with a short ``notice_wait``; the confined one runs
+the run service's own job tools, with ``NOTICE_WAIT_SECONDS``. A held listing or
+recording is let go at the latest after ``SAFETY`` seconds, so that a call that waits for
+it shows as a failed row rather than a hung one.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -32,21 +42,34 @@ from typing import Any, Final, Literal, cast
 
 import pytest
 
-from sandbox_science.contracts import ErrorKind, ExecutionContext, ExecutionState, JobListing
-from sandbox_science.orchestrator.hooks import RunView, TurnHook
-from sandbox_science.orchestrator.jobs import JobTools
+from sandbox_science.contracts import (
+    SYSTEM_CLOCK,
+    ErrorKind,
+    ExecutionContext,
+    ExecutionState,
+    JobListing,
+)
+from sandbox_science.orchestrator.context.history import body
+from sandbox_science.orchestrator.hooks import Effect, Refusal, RunView, TurnHook
+from sandbox_science.orchestrator.jobs import JOB_NOTICE, JobTools
 from sandbox_science.orchestrator.loop import run_task
 from sandbox_science.orchestrator.model import Message, ModelTurn, ToolSpec
 from sandbox_science.orchestrator.notices import JOBS, JOBS_ATTACHED
+from sandbox_science.orchestrator.recording import FileRecorder, Written
 from sandbox_science.orchestrator.tools import Toolbox
 from sandbox_science.orchestrator.worker_client import WorkerAPIError, WorkerClient
 from sandbox_science.testing import eventually
 
+from .loop_harness import Harness, Json, Reply, call, start_job
+from .loop_harness import gateway as gateway
+from .loop_harness import harness as harness
+from .loop_harness import worker as worker
 from .scripted import ScriptedModel, ToolCall
+from .test_confinement_loop import confined
 from .test_jobs import CONTEXT, FakeWorker, execution, tools
 
 WAIT: Final = 1.0
-"""The rows' ``notice_wait``: long beside an unheld listing, short beside ``SAFETY``."""
+"""The local rows' ``notice_wait``: long beside an unheld listing, short beside ``SAFETY``."""
 SAFETY: Final = 15.0
 
 Release = Literal["none", "second_call", "turn"]
@@ -86,15 +109,17 @@ CASES: Final = (
 class HeldWorker(FakeWorker):
     """The fake worker, whose job listing, once ``armed``, does not answer until it is
     let go (``released``), at the latest after ``SAFETY`` (``timed_out``), and may then
-    fail."""
+    fail with an error of the kind ``fails`` names."""
 
-    def __init__(self, fails: bool) -> None:
+    def __init__(self, fails: ErrorKind | None = None) -> None:
         super().__init__()
         self.fails = fails
         self.armed = False
         self.released = asyncio.Event()
         self.timed_out = False
         self.failed = False
+        self.stopped = False
+        """Whether a held listing was cancelled before it was let go."""
 
     async def jobs(
         self, context: ExecutionContext, *, limit: int = 100, after: str | None = None
@@ -105,10 +130,40 @@ class HeldWorker(FakeWorker):
                 await asyncio.wait_for(self.released.wait(), SAFETY)
             except TimeoutError:
                 self.timed_out = True
-            if self.fails:
+            except asyncio.CancelledError:
+                self.stopped = True
+                raise
+            if self.fails is not None:
                 self.failed = True
-                raise WorkerAPIError(ErrorKind.INTERNAL, "synthetic listing failure")
+                raise WorkerAPIError(self.fails, "synthetic listing failure")
         return await super().jobs(context, limit=limit, after=after)
+
+
+class Report:
+    """A recording's report, as ``recording.Recorded.summary`` makes it."""
+
+    def summary(self) -> dict[str, Any]:
+        return {"recorded": 1, "deleted": 0, "without_content": 0}
+
+
+class HeldRecorder:
+    """Records an ended job's files once let go (``released``), at the latest after
+    ``SAFETY`` (``timed_out``): a recording that outlasts a tool result's wait."""
+
+    def __init__(self) -> None:
+        self.released = asyncio.Event()
+        self.started = False
+        self.done = False
+        self.timed_out = False
+
+    async def record(self, written: Written, *, tool_call: str, model: str | None) -> Report:
+        self.started = True
+        try:
+            await asyncio.wait_for(self.released.wait(), SAFETY)
+        except TimeoutError:
+            self.timed_out = True
+        self.done = True
+        return Report()
 
 
 class Releasing(TurnHook):
@@ -128,10 +183,11 @@ class Releasing(TurnHook):
 
 
 def noticed(messages: Sequence[Message], job: str) -> int:
-    """How many of ``messages`` carry ``job``'s notice: on a tool result or as a notice."""
+    """How many of ``messages`` carry ``job``'s notice: on a tool result or as a notice,
+    after the archive header a message may begin with."""
     found = 0
     for message in messages:
-        content = str(message.get("content") or "")
+        content = body(str(message.get("content") or ""))
         notices: list[object] = []
         if message.get("role") == "tool" and content.startswith("{"):
             parsed = cast(dict[str, Any], json.loads(content))
@@ -142,10 +198,44 @@ def noticed(messages: Sequence[Message], job: str) -> int:
     return found
 
 
+def result_of(messages: Sequence[Message], call_id: str) -> dict[str, Any]:
+    """The result of the tool call ``call_id`` in ``messages``, without the notices beside
+    it."""
+    (message,) = [m for m in messages if m.get("tool_call_id") == call_id]
+    parsed = cast(dict[str, Any], json.loads(str(message["content"])))
+    return (
+        cast(dict[str, Any], json.loads(parsed["tool_result"]))
+        if "tool_result" in parsed
+        else parsed
+    )
+
+
+def status(job: str, number: int) -> ModelTurn:
+    return ModelTurn(None, (ToolCall(f"call-{number}", "job_status", json.dumps({"job_id": job})),))
+
+
+async def run(
+    model: ScriptedModel, jobs: JobTools, *, hooks: Sequence[TurnHook] = (), **options: Any
+) -> Any:
+    """The run of ``model`` with ``jobs``, their notice hook and ``hooks`` after it."""
+    toolbox = Toolbox(jobs.client, CONTEXT, features=("jobs",), jobs=jobs)
+    return await asyncio.wait_for(
+        run_task(
+            model,
+            toolbox,
+            "watch",
+            run_id="run-1",
+            hooks=[*toolbox.turn_hooks(), *hooks],
+            **options,
+        ),
+        2 * SAFETY,
+    )
+
+
 @pytest.mark.parametrize("case", CASES, ids=[case.id for case in CASES])
 async def test_a_tool_results_job_notices(case: Case, tmp_path: Path) -> None:
-    worker = HeldWorker(case.fails)
-    jobs: JobTools = tools(worker, tmp_path, notice_wait=WAIT)
+    worker = HeldWorker(ErrorKind.INTERNAL if case.fails else None)
+    jobs: JobTools = tools(worker, tmp_path, SYSTEM_CLOCK, notice_wait=WAIT)
 
     class Model(ScriptedModel):
         async def complete(
@@ -162,24 +252,9 @@ async def test_a_tool_results_job_notices(case: Case, tmp_path: Path) -> None:
                 await eventually(lambda: "exe-1" in jobs.seen)  # the notices are made
             return await super().complete(messages, tools)
 
-    status = json.dumps({"job_id": "exe-1"})
-    model = Model(
-        [
-            *(
-                ModelTurn(None, (ToolCall(f"call-{n}", "job_status", status),))
-                for n in range(case.calls)
-            ),
-            ModelTurn("Done."),
-        ]
-    )
-    toolbox = Toolbox(cast(WorkerClient, worker), CONTEXT, features=("jobs",), jobs=jobs)
-    hooks: list[TurnHook] = list(toolbox.turn_hooks())
-    if case.release == "turn":
-        hooks.append(Releasing(worker))
-    transcript = await asyncio.wait_for(
-        run_task(model, toolbox, "watch", run_id="run-1", hooks=hooks, max_turns=case.calls + 1),
-        2 * SAFETY,
-    )
+    model = Model([*(status("exe-1", n) for n in range(case.calls)), ModelTurn("Done.")])
+    hooks = [Releasing(worker)] if case.release == "turn" else []
+    transcript = await run(model, jobs, hooks=hooks, max_turns=case.calls + 1)
     assert transcript.stopped == "answered", transcript.stopped
     # The row let the listing go: the run got there while it was held.
     assert not worker.timed_out
@@ -189,5 +264,252 @@ async def test_a_tool_results_job_notices(case: Case, tmp_path: Path) -> None:
     assert ("exe-1" in transcript.delivered_ids("jobs")) is (case.seen_at is not None)
     if case.seen_at is None:
         # Nothing acknowledged it, so the next run's notices give it.
-        later = await tools(worker, tmp_path).notices()
+        later = await tools(worker, tmp_path, SYSTEM_CLOCK).notices()
         assert [notice["job_id"] for notice in later] == ["exe-1"]
+
+
+@pytest.mark.parametrize("kind", [ErrorKind.INTERNAL, ErrorKind.UNAVAILABLE], ids=str)
+async def test_a_closing_makes_again_the_notices_whose_making_failed(
+    kind: ErrorKind, tmp_path: Path
+) -> None:
+    """The listing a tool result went on without fails during the model's next call, as
+    a worker error (``internal``) or a restarting worker (``unavailable``) would, and the
+    model answers: the closing logs the failure and makes the notices again, and the run
+    goes on with them, then answers."""
+    worker = HeldWorker(kind)
+    jobs = tools(worker, tmp_path, SYSTEM_CLOCK, notice_wait=WAIT)
+
+    class Model(ScriptedModel):
+        async def complete(
+            self, messages: Sequence[Message], tools: Sequence[ToolSpec]
+        ) -> ModelTurn:
+            number = len(self.requests) + 1
+            if number == 1:
+                worker.records["exe-1"] = execution(state=ExecutionState.SUCCEEDED)
+                worker.armed = True
+            if number == 2:
+                worker.released.set()
+                await eventually(lambda: jobs.making is not None and jobs.making.done())
+            return await super().complete(messages, tools)
+
+    model = Model([status("exe-1", 0), ModelTurn("Done."), ModelTurn("Done.")])
+    transcript = await run(model, jobs, max_turns=4)
+    assert worker.failed
+    assert not worker.timed_out
+    assert (transcript.stopped, transcript.failure) == ("answered", None)
+    assert [noticed(request, "exe-1") for request in model.requests] == [0, 0, 1]
+    assert "exe-1" in transcript.delivered_ids("jobs")
+
+
+async def test_a_job_wait_ends_for_the_notices_a_result_went_on_without(tmp_path: Path) -> None:
+    """Job exe-1 ends while the model makes its first call, and the recording of its files
+    outlasts that call's result, which goes on without its notice; the model then waits
+    for exe-2, which ends long after. The wait ends at once for the notice, made by then
+    (``job_notice``), with exe-2 still running: the model hears of exe-1 then, not when
+    exe-2 ends."""
+    worker = FakeWorker()
+    worker.records["exe-2"] = execution("exe-2")
+    jobs = tools(worker, tmp_path, SYSTEM_CLOCK, notice_wait=WAIT)
+    recorder = HeldRecorder()
+    jobs.recorder = cast(FileRecorder, recorder)
+    ended = asyncio.Event()
+    ending: list[asyncio.Task[None]] = []
+
+    async def end_later() -> None:
+        # The wait's fallback, long after the notice: a wait the notice did not end
+        # ends here.
+        await asyncio.sleep(6 * WAIT)
+        worker.records["exe-2"] = execution("exe-2", ExecutionState.SUCCEEDED)
+        ended.set()
+
+    saw: list[tuple[int, bool]] = []
+    """For each model call: exe-1's notices it saw, and whether exe-2 had ended."""
+
+    class Model(ScriptedModel):
+        async def complete(
+            self, messages: Sequence[Message], tools: Sequence[ToolSpec]
+        ) -> ModelTurn:
+            number = len(self.requests) + 1
+            saw.append((noticed(messages, "exe-1"), ended.is_set()))
+            if number == 1:
+                worker.records["exe-1"] = execution(state=ExecutionState.SUCCEEDED)
+            if number == 2:
+                # The result went on without the recording.
+                assert recorder.started
+                assert not recorder.done
+                ending.append(asyncio.create_task(end_later()))
+                recorder.released.set()
+            return await super().complete(messages, tools)
+
+    wait = ModelTurn(None, (ToolCall("call-1", "wait_jobs", json.dumps({"job_ids": ["exe-2"]})),))
+    model = Model([status("exe-2", 0), wait, ModelTurn("Done.")])
+    try:
+        transcript = await run(model, jobs, max_turns=4)
+    finally:
+        recorder.released.set()
+        for task in ending:
+            task.cancel()
+        await asyncio.gather(*ending, return_exceptions=True)
+    assert transcript.stopped == "answered", transcript.stopped
+    assert not recorder.timed_out
+    assert saw == [(0, False), (0, False), (1, False)]
+    woken = result_of(model.requests[2], "call-1")
+    assert (woken["reason"], [job["state"] for job in woken["jobs"]]) == (JOB_NOTICE, ["running"])
+
+
+async def test_the_next_tool_call_runs_once_the_ended_jobs_files_are_recorded(
+    tmp_path: Path,
+) -> None:
+    """The recording of an ended job's files outlasts the tool result that made its
+    notice: the result goes on without it, and the run's next tool call, which may read
+    or publish those files, runs once they are recorded (``JobNotices.gate``), with the
+    notice on its result. ``Gates``, a gate after the job notices', sees the recording
+    done only then; ``Letting``, one before them, lets the recording go as that call is
+    gated, so that a gate that did not wait for it would see it still under way."""
+    worker = FakeWorker()
+    jobs = tools(worker, tmp_path, SYSTEM_CLOCK, notice_wait=WAIT)
+    recorder = HeldRecorder()
+    jobs.recorder = cast(FileRecorder, recorder)
+
+    class Letting(TurnHook):
+        name = "letting"
+
+        async def gate(self, effect: Effect) -> Refusal | None:
+            if jobs.making is not None:
+                recorder.released.set()
+            return None
+
+    class Gates(TurnHook):
+        name = "gates"
+
+        def __init__(self) -> None:
+            self.seen: list[bool] = []
+
+        async def gate(self, effect: Effect) -> Refusal | None:
+            self.seen.append(recorder.done)
+            return None
+
+    class Model(ScriptedModel):
+        async def complete(
+            self, messages: Sequence[Message], tools: Sequence[ToolSpec]
+        ) -> ModelTurn:
+            if not self.requests:
+                worker.records["exe-1"] = execution(state=ExecutionState.SUCCEEDED)
+            return await super().complete(messages, tools)
+
+    model = Model([status("exe-1", 0), status("exe-1", 1), ModelTurn("Done.")])
+    toolbox = Toolbox(cast(WorkerClient, worker), CONTEXT, features=("jobs",), jobs=jobs)
+    (notices,) = toolbox.turn_hooks()
+    gates = Gates()
+    try:
+        transcript = await asyncio.wait_for(
+            run_task(
+                model,
+                toolbox,
+                "watch",
+                run_id="run-1",
+                hooks=[Letting(), notices, gates],
+                max_turns=4,
+            ),
+            2 * SAFETY,
+        )
+    finally:
+        recorder.released.set()
+    assert transcript.stopped == "answered", transcript.stopped
+    assert gates.seen == [False, True]
+    assert [noticed(request, "exe-1") for request in model.requests] == [0, 0, 1]
+
+
+async def test_a_run_stopped_while_its_notices_are_made_leaves_them_for_the_next(
+    tmp_path: Path,
+) -> None:
+    """The user stops the run while the notices a tool result went on without are still
+    being made (the listing is held): the run ends ``cancelled`` and stops their making
+    with it, nothing marks them given, and the next run's notices give them."""
+    worker = HeldWorker()
+    jobs = tools(worker, tmp_path, SYSTEM_CLOCK, notice_wait=WAIT)
+    calling = asyncio.Event()
+
+    class Model(ScriptedModel):
+        async def complete(
+            self, messages: Sequence[Message], tools: Sequence[ToolSpec]
+        ) -> ModelTurn:
+            if not self.requests:
+                worker.records["exe-1"] = execution(state=ExecutionState.SUCCEEDED)
+                worker.armed = True
+                return await super().complete(messages, tools)
+            calling.set()
+            await asyncio.Event().wait()  # the user stops the run during this call
+            raise AssertionError("the run was not stopped")
+
+    model = Model([status("exe-1", 0)])
+    stop = asyncio.Event()
+    stopped = asyncio.create_task(run(model, jobs, stop=stop, max_turns=4))
+    await asyncio.wait_for(calling.wait(), 2 * SAFETY)
+    making = jobs.making
+    assert making is not None
+    assert not making.done()  # the listing is still held
+    stop.set()
+    stopped.cancel()
+    transcript = await stopped
+    assert transcript.stopped == "cancelled"
+    assert making.cancelled()
+    assert worker.stopped
+    assert jobs.making is None
+    assert "exe-1" not in transcript.delivered_ids("jobs")
+    later = await tools(worker, tmp_path, SYSTEM_CLOCK).notices()
+    assert [notice["job_id"] for notice in later] == ["exe-1"]
+
+
+_JOB: Final = re.compile(r'"job_id":\s*"(exe-[0-9a-f]+)"')
+
+
+def started(messages: Sequence[Message]) -> str:
+    """The job the run started first, as its ``start_job`` result names it."""
+    for message in messages:
+        if message.get("role") == "tool" and (found := _JOB.search(str(message.get("content")))):
+            return found[1]
+    raise AssertionError("no job was started")
+
+
+@pytest.mark.slow  # the worker runs the job as a process of its own
+async def test_a_confined_runs_tool_result_goes_on_without_the_notices_it_waits_for(
+    harness: Harness, tmp_path: Path
+) -> None:
+    """The confined path: the runtime's loop asks the host's job notice hook for a tool
+    result's notices over the channel, and the run service's job tools make them, with
+    ``NOTICE_WAIT_SECONDS``. A job ends while the model makes its second call, and the
+    worker's job listing is held (``Held``): that call's result goes on without the
+    notice. The listing goes on as the model makes its third call, whose tool call runs
+    once the notice is made, and whose result carries it; the run answers, having
+    delivered it once."""
+    listing = harness.worker.listing
+
+    async def end_and_hold() -> None:
+        await harness.end_job("go")
+        listing.until = asyncio.Event()
+
+    async def release() -> None:
+        assert listing.until is not None
+        assert listing.held, "the listing was not held"
+        listing.until.set()
+
+    def asked(messages: list[Message]) -> list[tuple[str, Json]]:
+        return [call("job_status", job_id=started(messages))]
+
+    try:
+        (record,) = await confined(
+            harness,
+            tmp_path,
+            Reply(calls=[start_job("go")]),
+            Reply(calls_from=asked, before=end_and_hold),
+            Reply(calls_from=asked, before=release),
+            Reply("The job ended."),
+        )
+    finally:
+        if listing.until is not None:
+            listing.until.set()
+    job = started(harness.gateway.main[1])
+    assert (record.stopped, record.failure) == ("answered", None)
+    assert [noticed(request, job) for request in harness.gateway.main] == [0, 0, 0, 1]
+    assert list(record.delivered.get("jobs", [])) == [job]
