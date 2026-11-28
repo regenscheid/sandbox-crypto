@@ -1179,6 +1179,7 @@ RETURNS: Final[list[Walk]] = [
     Walk("another-trees-accepted-task-takes-no-follow-on-work"),
     Walk("an-accepted-task-on-a-busy-track-makes-no-environment-for-its-reopening"),
     Walk("a-reopening-refused-at-its-message-ends-the-environment-made-for-it"),
+    Walk("a-reopening-its-message-refuses-makes-no-environment-and-uses-up-nothing"),
 ]
 """Not walked here: a task past ``review_max`` (60 s at least, and a CLI run reads the
 system clock; ``test_parent_review`` walks it on the hook with a fake clock)."""
@@ -1543,10 +1544,11 @@ async def accepted_then_reopened(
     # Its own environment went at acceptance: it works in a new one, seeded with its write
     # area, and is told what did not survive.
     seeded = [r for r in service.requests if r.seeds]
+    # Keyed by the reopening's run, the task's own key its first environment's.
     verdicts.check(
         "environment",
         [(r.delegation_id, r.seeds) for r in seeded]
-        == [(f"{delegation_id}.2", (f"work/{delegation_id}",))],
+        == [(f"{delegation_id}.{runs[1].run_id}", (f"work/{delegation_id}",))],
         seeded,
     )
     verdicts.check(
@@ -1574,6 +1576,8 @@ async def test_the_return_path(
     verdicts = Verdicts(row.known)
     if row.name.startswith("a-reopening-refused-at-its-message"):
         await reopening_refused_at_its_message(delegating, verdicts, service, monkeypatch)
+    elif row.name.startswith("a-reopening-its-message-refuses"):
+        await reopening_its_message_refuses(delegating, verdicts, service)
     else:
         await walk_return(row, delegating, verdicts, service)
     verdicts.settle()
@@ -1628,6 +1632,50 @@ async def busy_track_reopening(harness: Harness, verdicts: Verdicts, service: Ch
     verdicts.check("refused", delegation(harness, first).results == 1)
     made = [r for r in service.requests if r.seeds]
     verdicts.check("environment", not made, made)
+
+
+TABLE_THEN_AGAIN: Final = [
+    Reply(calls=[call("write_file", path=TABLE, content="1 1 1 1 1 1 1 1\n")]),
+    Reply(calls=[call("submit_result", **FIRST)]),
+    Reply("Done."),
+    Reply(calls=[call("read_file", path=TABLE)]),
+    Reply(calls=[call("submit_result", **SECOND)]),
+    Reply("Done again."),
+]
+"""A task's replies: it writes its table and returns; reopened, it reads the table where
+it left it and returns again."""
+
+
+async def reopening_its_message_refuses(
+    harness: Harness, verdicts: Verdicts, service: ChildService
+) -> None:
+    """A task in an environment of its own returns and its parent accepts it, which
+    releases the environment; five messages its message's own checks refuse (a text of
+    blanks) make no environment for its reopening and use up nothing, so the next message
+    reopens it (the re-check of K4)."""
+    configure(harness, depth=1, child_environments="tasks")
+    blank = on_first("message_child", text="   ")
+    _, root = await drive(
+        harness,
+        "root",
+        [
+            Reply(calls=[call("delegate", task=TASK_TEXT)]),
+            waiting(),
+            on_first("accept_delegation"),
+            *[blank for _ in range(5)],
+            on_first("message_child", text=FEEDBACK),
+            waiting(),
+            Reply(FINAL),
+        ],
+        routed={TASK_TEXT: TABLE_THEN_AGAIN},
+    )
+    answers = tool_results(root)
+    refused = [cast(Json, a.get("error") or {}) for a in answers[3:8]]
+    verdicts.check("refused", all("1 to" in str(r.get("message")) for r in refused), refused)
+    seeded = [r for r in service.requests if r.seeds]
+    verdicts.check("environment", len(seeded) == 1, [r.delegation_id for r in seeded])
+    sent = cast(Json, answers[8].get("reopened") or {}) if len(answers) > 8 else {}
+    verdicts.check("again", sent.get("result") == 2, answers[8:9])
 
 
 async def reopening_refused_at_its_message(
@@ -1685,8 +1733,8 @@ async def reopening_refused_at_its_message(
     keys = [r.delegation_id for r in seeded]
     made = {c.delegation_id: c for c in service.made.values()}
     # The refused reopening's environment is ended as one nothing will use, nothing left
-    # behind.
-    first = made.get(f"{delegation_id}.2")
+    # behind; each attempt has its own key, by its run.
+    first = made.get(keys[0]) if keys else None
     ends = dict(zip(service.ended, service.reasons, strict=True))
     verdicts.check(
         "left_behind",

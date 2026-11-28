@@ -122,6 +122,11 @@ class Reopener(Protocol):
         """Run the reopened task's next run, as the parent's child."""
         ...
 
+    @property
+    def work(self) -> str | None:
+        """The parent's durable work, when it is a Resume's continuation."""
+        ...
+
     async def unused(self, plan: ReopenPlan) -> None:
         """End what ``plan`` made for a reopening that did not happen: an accepted task's
         new environment, so that none is left behind."""
@@ -325,37 +330,16 @@ class AgentMessageStore:
                 db, project, session, operation, sender, target, body, references
             ):
                 return Sent(found)
-            parent, _, ended = self._delegation(db, project, session, target)
-            review = _review(db, project, session, target)
-            reviewing = review in ("awaiting", "accepted")
-            work = reopen.work if reopen is not None else None
-            if parent != sender and not (
-                reviewing and _same_work(db, project, session, parent, work)
-            ):
-                if (
-                    review == "accepted"
-                    and sender_delegation is None
-                    and (refusal := _accepted(db, project, session, target))
-                ):
-                    # A later main run: follow-on work goes through the tree that owns the
-                    # task, or a new delegation of its own.
-                    raise ControlError(CONFLICT, refusal)
-                raise ControlError(CONFLICT, "only a direct child may receive a message")
-            if references and _kind(db, project, session, target) != "task":
-                raise ControlError(
-                    POLICY_DENIED,
-                    "reference_refused: a check takes no references: it sees only its brief, "
-                    "never its parent's records (LG-17, CM-37a)",
-                )
-            root = sender
-            if sender_delegation is not None:
-                ancestor, run, sender_ended = self._delegation(
-                    db, project, session, sender_delegation
-                )
-                if run != sender or sender_ended is not None:
-                    raise ControlError(CONFLICT, "the sender is not this delegation's live run")
-                root, _ = self._ancestor(db, project, session, ancestor)
-            self._live(db, project, session, root)
+            ended, reviewing = self._admitted(
+                db,
+                project,
+                session,
+                sender,
+                sender_delegation,
+                target,
+                references,
+                reopen.work if reopen is not None else None,
+            )
             reopened = None
             if ended is not None and reviewing:
                 if reopen is None:
@@ -394,6 +378,79 @@ class AgentMessageStore:
                 references,
             )
             return Sent(message, reopened)
+
+    def check_child(
+        self,
+        project: str,
+        session: str,
+        sender: str,
+        sender_delegation: str | None,
+        target: str,
+        body: str,
+        operation: str,
+        references: tuple[dict[str, Any], ...] = (),
+        *,
+        work: str | None = None,
+    ) -> None:
+        """Refuse, in a read, a message to ``target`` that ``deliver_child`` would refuse
+        for itself or its sender, as it would (``_admitted``), before anything is made for
+        the reopening it may bring: its text, its sender, its references, and that the
+        sender's tree holds the session. An exact retry of a message already kept passes.
+        What passes may still be refused in the message's own transaction if the records
+        change meanwhile (PD-46)."""
+        body = _body(body)
+        with self.control.read() as tx:
+            db = tx.sql
+            if self._existing(db, project, session, operation, sender, target, body, references):
+                return
+            self._admitted(
+                db, project, session, sender, sender_delegation, target, references, work
+            )
+
+    def _admitted(
+        self,
+        db: sqlite3.Connection,
+        project: str,
+        session: str,
+        sender: str,
+        sender_delegation: str | None,
+        target: str,
+        references: tuple[dict[str, Any], ...],
+        work: str | None,
+    ) -> tuple[object, bool]:
+        """The checks a message to ``target`` meets before it is kept, the same in the
+        message's own transaction and in the read before it (``check_child``): its sender
+        is the task's parent, or a later attempt of the parent's durable work for a task
+        that awaits review or was accepted; a check takes no references; a delegated
+        sender is its delegation's live run; the sender's tree holds the session. The
+        task's ending and whether it awaits review or was accepted."""
+        parent, _, ended = self._delegation(db, project, session, target)
+        review = _review(db, project, session, target)
+        reviewing = review in ("awaiting", "accepted")
+        if parent != sender and not (reviewing and _same_work(db, project, session, parent, work)):
+            if (
+                review == "accepted"
+                and sender_delegation is None
+                and (refusal := _accepted(db, project, session, target))
+            ):
+                # A later main run: follow-on work goes through the tree that owns the
+                # task, or a new delegation of its own.
+                raise ControlError(CONFLICT, refusal)
+            raise ControlError(CONFLICT, "only a direct child may receive a message")
+        if references and _kind(db, project, session, target) != "task":
+            raise ControlError(
+                POLICY_DENIED,
+                "reference_refused: a check takes no references: it sees only its brief, "
+                "never its parent's records (LG-17, CM-37a)",
+            )
+        root = sender
+        if sender_delegation is not None:
+            ancestor, run, sender_ended = self._delegation(db, project, session, sender_delegation)
+            if run != sender or sender_ended is not None:
+                raise ControlError(CONFLICT, "the sender is not this delegation's live run")
+            root, _ = self._ancestor(db, project, session, ancestor)
+        self._live(db, project, session, root)
+        return ended, reviewing
 
     def reported(self, project: str, session: str, delegation: str, message_id: str) -> bool:
         """Whether ``message_id`` is a message a run of ``delegation`` sent its parent
@@ -765,6 +822,20 @@ class AgentMailbox(TurnHook):
                 await threaded(self._references, request.references) if request.references else ()
             )
             reopener = self.reopener
+            # What the message's own checks would refuse is refused before an environment
+            # is made for the reopening it may bring (the re-check of K4).
+            await threaded(
+                self.store.check_child,
+                project,
+                session,
+                self.run,
+                self.delegation,
+                request.delegation_id,
+                request.text,
+                operation,
+                references,
+                work=reopener.work if reopener is not None else None,
+            )
             plan = (
                 await reopener.plan_reopen(request.delegation_id) if reopener is not None else None
             )
