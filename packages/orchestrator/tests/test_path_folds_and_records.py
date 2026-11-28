@@ -47,6 +47,7 @@ from typing import Any, Final, cast
 import pytest
 
 from sandbox_science.contracts import ExecutionContext, ExecutionState
+from sandbox_science.orchestrator.accounting import account
 from sandbox_science.orchestrator.cli_tool_mix import measure
 from sandbox_science.orchestrator.context.folding import FoldLifecycle, FoldPoint
 from sandbox_science.orchestrator.context.history import Archive, body
@@ -753,8 +754,9 @@ each, as many as a call's record keeps (``model.MAX_UPSTREAM``)."""
 
 @dataclass(frozen=True)
 class Kept:
-    """A run's model calls, and what its saved record, the command's transcript and the
-    time reader say of them: inline, or ``null`` with how many the stored history keeps."""
+    """A run's model calls, and what its saved record, the command's transcript, the time
+    reader and the accounts say of them: inline, or an empty list beside how many the
+    stored history keeps."""
 
     name: str
     calls: int
@@ -770,9 +772,11 @@ RECORDS: Final[tuple[Kept, ...]] = (
 @pytest.mark.parametrize("row", RECORDS, ids=[row.name for row in RECORDS])
 async def test_a_record_says_where_its_calls_usage_is(harness: Harness, row: Kept) -> None:
     """The third test run's record said ``usage: []`` for 336 calls its stored history
-    kept, which reads as none. Past the inline bound the record's usage is ``null``, its
-    stored history counts the calls and says where they are, and the readers count them
-    all: the time reader (``tool-mix``) and the record's own reader for calibration."""
+    kept, which its readers took for none. Past the inline bound the record's usage stays
+    an empty list, its stored history counts the calls and says where they are, and the
+    readers count them all from that count: the time reader (``tool-mix``), the record's
+    own reader for calibration, and the accounts, each call once, by its model, with no
+    call of no model added (a null usage was read as one, the review of lane K5)."""
     harness.gateway.upstream, harness.gateway.version = dict(UPSTREAM), VERSION
     # Each call is a new search: a call repeated, or a run of calls with nothing new, is
     # one the runaway guard or the resource check-ins would stop.
@@ -791,21 +795,23 @@ async def test_a_record_says_where_its_calls_usage_is(harness: Harness, row: Kep
         name(record),
     )
     written = json.loads((harness.tmp / "run-1.json").read_text())
-    if row.inline:
-        assert record.usage is not None
-        assert len(record.usage) == row.calls
-        assert len(written["usage"]) == row.calls
-    else:
-        assert record.usage is None
-        assert written["usage"] is None
+    assert record.usage is not None
+    assert len(record.usage) == (row.calls if row.inline else 0)
+    assert written["usage"] == [u.model_dump(mode="json") for u in record.usage]
     store = ProjectStore(harness.state)
     try:
         # Where the record says: the run's stored history, every call of it.
         kept = list(RunMemory(store.control, (PROJECT, SESSION, name(record))).usage())
         timed = measure(store, PROJECT, SESSION)
         calibration = store.usage(PROJECT, SESSION, "main")
+        state = RunState(store.control)
+        models = state.usage_by_model(PROJECT)
+        accounted = account(state, PROJECT).total.calls
     finally:
         store.close()
+    ((role, model, *_, calls, _),) = models  # one row, of the run's one model
+    assert (role, calls, accounted) == ("main", row.calls, row.calls)
+    assert model is not None
     assert len(kept) == row.calls
     size = sum(len(json.dumps(u.model_dump(mode="json"), ensure_ascii=False)) for u in kept)
     assert (size > INLINE_BYTES) is not row.inline, size

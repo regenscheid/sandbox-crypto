@@ -285,9 +285,10 @@ class RunRecord(Contract):
     """Each notice source's IDs that a successful model call saw, such as ``jobs`` or
     ``requests``. The source's hook acknowledges them only after this record is saved."""
     usage: list[ModelUsage] | None = Field(default_factory=list[ModelUsage])
-    """Each answered model call's usage, in order; older records have none. ``None`` when
+    """Each answered model call's usage, in order; older records have none. Empty when
     the calls outgrew the record's inline bound: the run's stored history keeps every
-    one, and ``stored_history`` says how many and where (``collections.usage``)."""
+    one, and ``stored_history`` says how many and where (``collections.usage``). Never
+    written ``None`` (the review of lane K5); a reader takes one as an empty list."""
     summaries: dict[Identifier, JsonValue] = Field(default_factory=dict[Identifier, JsonValue])
     """What a source reported at the run's end, such as the consistency review's outcome."""
     final_text: str | None = None

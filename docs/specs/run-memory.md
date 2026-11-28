@@ -9,13 +9,16 @@ runs retain the existing in-memory representation.
 Per-run historical message, tool, usage and delivery collections use scoped durable
 storage. Final records contain an explicit versioned reference to those collections;
 readers must page that reference rather than treating omitted inline history as empty.
-The reference counts each collection (`collections`). A record's `usage` that the
-inline bound left out is `null`, so that no reader takes it for a run without model
-calls; its `messages` and `tools` stay the empty lists the record's contract requires,
-which the counts beside them explain. The readers of usage page it from the reference:
-the time reader of `tool-mix` for a run without model intents, the calibration of a
-view's characters per token, and the workspace's run view, which says how many calls
-the stored history keeps.
+The reference counts each collection (`collections`). A record's `usage`, `messages`
+and `tools` that the inline bound left out are empty lists, and the counts beside them
+say how many the stored history keeps: a reader takes an empty list with a count above
+zero as kept there, never as a run without model calls. The readers of usage page it
+from the reference: the time reader of `tool-mix` for a run without model intents, the
+calibration of a view's characters per token, and the workspace's run view, which says
+how many calls the stored history keeps. A record's `usage` is never `null`: SQLite's
+`json_each` reads a null as one call, which every usage count would add as a call of no
+model, and code before 2026-11-28 rejects the record; the readers still take a null as
+an empty list (the review of lane K5, 2026-11-28).
 Saving validates and serializes bounded metadata, then acknowledges deliveries in
 bounded pages only after the final record commits. Recovery follows the same pages.
 No persistence failure permits further model/tool dispatch.

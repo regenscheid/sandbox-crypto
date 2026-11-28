@@ -206,7 +206,7 @@ def _models(control: ControlStore, project: str, session: str, run: str, timing:
 def scan(control: ControlStore, project: str, session: str, run: str) -> RunTiming:
     """One recorded run's time, from its record, its tool records and its model calls'
     intents (or, for a run without intents, its calls' usage: in its stored history, or
-    inline in its record, whose ``usage`` is null when only the stored history keeps
+    inline in its record, whose ``usage`` is empty when only the stored history keeps
     it)."""
     timing = RunTiming()
     with control.read() as tx:

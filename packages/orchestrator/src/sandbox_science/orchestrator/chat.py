@@ -419,7 +419,8 @@ class EventLog(TurnHook):
         )
 
     async def acknowledge(self, record: RunRecord) -> None:
-        # A record whose calls only its stored history keeps has no usage inline (None).
+        # A record whose calls only its stored history keeps has none inline: an empty
+        # list, as its messages are, or None as no writer makes it now.
         usage = record.usage or ()
         await self._catch_up(record.messages, usage, record.tools, {}, None)
         kept, self.kept = self.kept, None

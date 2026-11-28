@@ -220,16 +220,16 @@ export function usageLine(
   usage: readonly ModelUsage[] | null | undefined,
   stored?: number,
 ): string | null {
-  if (usage === null) {
-    // Past the record's inline bound: its stored history keeps every call, and counts them.
+  if (!usage || usage.length === 0) {
+    // Past the record's inline bound its usage is empty (null from no writer now), and its
+    // stored history keeps every call and counts them; a record with neither had none.
     const count = stored ?? 0;
     if (count === 0) return null;
-    return (
-      `${count.toLocaleString('en-US')} model ${count === 1 ? 'call' : 'calls'}, ` +
-      "their usage kept in the run's stored history, which Context management shows"
-    );
+    return count === 1
+      ? "1 model call, its usage kept in the run's stored history, which Context management shows"
+      : `${count.toLocaleString('en-US')} model calls, their usage kept in the run's stored ` +
+          'history, which Context management shows';
   }
-  if (!usage || usage.length === 0) return null;
   const total = (key: 'input_tokens' | 'output_tokens') =>
     usage.reduce((sum, call) => sum + (call[key] ?? 0), 0).toLocaleString('en-US');
   const models = [...new Set(usage.map((call) => call.model).filter((name) => name !== null))];

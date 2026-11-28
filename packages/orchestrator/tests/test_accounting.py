@@ -21,7 +21,7 @@ from sandbox_science.orchestrator.runstate import RunState
 from .test_resource_requests import setup
 from .test_tool_journal import RUN
 from .test_tool_journal import projects as projects
-from .test_work_ownership import CHILD
+from .test_work_ownership import CHILD, record
 
 
 def answered(
@@ -107,6 +107,30 @@ def test_usage_by_model_names_each_model_and_leaves_unnamed_ones_unknown(project
     }
     later = datetime.now(UTC).replace(year=datetime.now(UTC).year + 1)
     assert RunState(projects.control).usage_by_model("p", later) == []
+
+
+@pytest.mark.parametrize("kept", ["empty", "empty_and_stored", "null"])
+def test_a_record_whose_calls_its_stored_history_keeps_adds_no_call(projects, kept):
+    """Two answered calls, then the run's record saved with its usage as a run past its
+    inline bound keeps it: an empty list, with or without the count its stored history
+    keeps, or null, as no writer makes it now. Each call counts once, by its model, and
+    none of no model is added: SQLite's json_each reads a null as one row (the review of
+    lane K5)."""
+    setup(projects)
+    answered(projects, RUN, 1, cost=2.0, tokens=1000, model="gpt-x")
+    answered(projects, RUN, 2, cost=1.0, tokens=500, model="gpt-x")
+    update: dict[str, object] = {"usage": None if kept == "null" else []}
+    if kept == "empty_and_stored":
+        reference = {"format": "run-history-v1", "project": "p", "session": "s", "run": RUN}
+        update["stored_history"] = {**reference, "collections": {"usage": 2}}
+    projects.save_run(record(RUN).model_copy(update=update))
+    rows = RunState(projects.control).usage_by_model("p")
+    found = {
+        (role, model): (cost, tokens, calls, unpriced)
+        for role, model, cost, tokens, calls, unpriced in rows
+    }
+    assert found == {("main", "gpt-x"): (3.0, 1500, 2, 0)}
+    assert account(RunState(projects.control), "p").total.calls == 2
 
 
 def test_cost_notices_are_recorded_once_and_never_stop(projects):
