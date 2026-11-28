@@ -7,12 +7,15 @@ dismissed and the obstructions it claims, recorded on its issue as work."""
 from __future__ import annotations
 
 import json
-from typing import Any
+from datetime import UTC, datetime
+from typing import Any, cast
 
 from sandbox_science.orchestrator.context.history import body
+from sandbox_science.orchestrator.delegation.records import DelegationRecords
 from sandbox_science.orchestrator.documents import USER
 from sandbox_science.orchestrator.ledger import Ledger
 from sandbox_science.orchestrator.ledger.models import WorkRecord
+from sandbox_science.orchestrator.projects import ProjectStore
 from sandbox_science.orchestrator.session_plans import PlanBody, PlanRef, SessionPlans
 
 from .loop_harness import PLAN, PROJECT, USER_PLANS, Harness, Reply, call, own
@@ -493,3 +496,72 @@ async def test_a_reopened_tasks_new_grant_is_written_back_and_names_its_steps(
     finally:
         store.close()
     assert found == (ref.plan_id, 2, "tables")
+
+
+async def test_a_resumed_task_is_told_of_a_grant_its_predecessor_was_not_shown(
+    delegating: Harness,
+) -> None:
+    """A task's plan is revised while it runs, its track granted again at the new version
+    and written back; its run is interrupted before its fence's notice reaches its model.
+    The Resume's continuation starts from the request its blueprint kept, the grant its
+    brief gave: it is counted as shown that grant only, so it is told of the new one at
+    its first model call (the re-check of K4)."""
+    from types import SimpleNamespace
+
+    from sandbox_science.contracts import ExecutionContext
+    from sandbox_science.orchestrator.delegation.fence import ChildFence
+    from sandbox_science.orchestrator.delegation.records import Delegation
+    from sandbox_science.orchestrator.harness import _running_grant
+
+    ref = active_plan(delegating)
+    delegation_id = "dlg-" + "4" * 24
+    documents = delegating.documents()
+    store = ProjectStore(delegating.state)
+    try:
+        plans = SessionPlans(documents)
+        records = DelegationRecords(store.control)
+        records.start(
+            PROJECT,
+            "s",
+            Delegation(
+                delegation_id=delegation_id,
+                parent="20261128T100000000000Z-root",
+                run="20261128T100001000000Z-task",
+                kind="task",
+                brief={
+                    "task": "Tabulate a^16 mod 17.",
+                    "track": {"plan": ref.model_dump(mode="json"), "track_id": "tables"},
+                },
+                started_at=datetime(2026, 11, 28, 10, tzinfo=UTC),
+            ),
+        )
+        body = json.loads(json.dumps(TRACKED))
+        body["phases"][0]["steps"][0]["description"] = "Tabulate a^16 mod 17 in hexadecimal"
+        revised = plans.revise(
+            USER_PLANS, "revise", ref, PlanBody.model_validate_json(json.dumps(body)), "Hex."
+        )
+        records.grant_track(
+            PROJECT, "s", delegation_id, (revised.ref.plan_id, revised.ref.version), "tables"
+        )
+        snapshot = store.session_snapshot(PROJECT, "s")
+        context = ExecutionContext(
+            project_id=PROJECT, session_id="s", environment_id=snapshot.context.environment_id
+        )
+        admitted = SimpleNamespace(
+            request=SimpleNamespace(track=(ref, "tables"), delegation=delegation_id),
+            context=context,
+        )
+        stores = SimpleNamespace(projects=store, documents=documents)
+        grant = _running_grant(cast(Any, stores), cast(Any, admitted))
+        assert grant is not None
+        fence = ChildFence(
+            plans, store, context, run_id="20261128T110000000000Z-resumed", grant=grant
+        )
+        told = fence._track_notice()
+        assert told is not None, "the resumed task was not told of its track's new grant"
+        assert told.get("granted_again_at_version") == revised.ref.version, told
+        lines = cast(list[str], told.get("steps"))
+        assert any(line.startswith("table:") and "changed since" in line for line in lines), told
+    finally:
+        store.close()
+        documents.close()

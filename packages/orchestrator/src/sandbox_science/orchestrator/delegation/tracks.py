@@ -282,17 +282,22 @@ class TrackGrant:
         delegation_id: str | None,
         granted: PlanRef,
         track: str,
+        shown: PlanRef | None = None,
     ) -> None:
         """``granted`` is the grant the run started under; ``delegation_id`` names the
-        delegation whose grants are written back, ``None`` for a run that keeps none."""
+        delegation whose grants are written back, ``None`` for a run that keeps none;
+        ``shown`` is the grant whose track the run was shown as it started, its brief's or
+        its reopening's first message's, ``granted`` itself without it: a Resume's
+        continuation of a run that was granted its track again and lost before its notice
+        is told of the newer grant (the re-check of K4)."""
         self.plans, self.records, self.context = plans, records, context
         self.delegation_id, self.granted, self.track = delegation_id, granted, track
         self.reader = _reader(context, "track-grant")
         self._lock = threading.Lock()
-        self.told: PlanRef | str = granted
-        """The grant the run was last told of by a notice, the one it started under at
-        first, or why its track takes no progress."""
-        self.shown: PlanRef = granted
+        self.told: PlanRef | str = shown or granted
+        """The grant the run was last told of by a notice, the one it was shown as it
+        started at first, or why its track takes no progress."""
+        self.shown: PlanRef = shown or granted
         """The last grant whose track the run was shown, by a notice or its
         ``track_read``: its steps as they stand at it."""
 

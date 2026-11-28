@@ -2713,6 +2713,10 @@ def _running_grant(stores: Stores, admitted: Admitted) -> TrackGrant | None:
     track = _granted_track(stores.projects.control, admitted)
     if track is None:
         return None
+    # The run was shown its request's grant, its brief's or its reopening's first
+    # message's: a later one written back while a predecessor ran, which that predecessor
+    # may never have been told of, is told to this run (the re-check of K4).
+    requested = admitted.request.track
     return TrackGrant(
         SessionPlans(stores.documents),
         DelegationRecords(stores.projects.control),
@@ -2720,6 +2724,7 @@ def _running_grant(stores: Stores, admitted: Admitted) -> TrackGrant | None:
         delegation_id=admitted.request.delegation,
         granted=track[0],
         track=track[1],
+        shown=requested[0] if requested is not None and requested[1] == track[1] else None,
     )
 
 
