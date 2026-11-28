@@ -594,8 +594,11 @@ async def test_invalid_watcher_output_wakes_without_authority(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["model", "timeout", "cancel"])
 async def test_watcher_failure_and_cancellation_preserve_reserved_input(
-    tmp_path: Path, failure: str
+    tmp_path: Path, failure: str, caplog: pytest.LogCaptureFixture
 ) -> None:
+    """A failed check writes its call's outcome once, the note's answer, and a cancelled
+    one once, the failure marker; the service's log names the error's class, never its
+    text, which can quote the gateway (the review of lane K5)."""
     entered = asyncio.Event()
 
     class Model:
@@ -618,6 +621,16 @@ async def test_watcher_failure_and_cancellation_preserve_reserved_input(
         first_check_seconds=5,
         watcher_timeout=0.01 if failure == "timeout" else 60,
     )
+    written: list[str] = []
+    store = jobs.state
+    assert store is not None
+    finish = store.finish_call
+
+    def recorded(call: int, outcome: str, *rest: Any) -> None:
+        written.append(outcome)
+        finish(call, outcome, *rest)
+
+    setattr(store, "finish_call", recorded)  # noqa: B010 - a spy on the one call
     status = await worker.job_status("exe-1", project_id="p")
     task = asyncio.create_task(jobs._check(status))
     await asyncio.wait_for(entered.wait(), 5)
@@ -647,7 +660,11 @@ async def test_watcher_failure_and_cancellation_preserve_reserved_input(
     assert outcome == (
         "invalid_or_failed" if failure == "cancel" else json.dumps(answer, separators=(",", ":"))
     )
+    assert written == [outcome]  # written once
     assert "test-secret" not in outcome
+    assert "test-secret" not in caplog.text
+    if failure == "model":
+        assert "failed: ModelError" in caplog.text
     assert (model, input_tokens, output_tokens) == (None, None, None)
     assert worker.cancelled == []
     assert worker.records["exe-1"].state is ExecutionState.RUNNING

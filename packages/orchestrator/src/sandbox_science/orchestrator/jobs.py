@@ -96,7 +96,8 @@ def check_failure(error: BaseException, timeout: float) -> str:
     """Why a watcher check failed, in a few words for its note: the kind of failure and,
     for the gateway's, the HTTP status it answered, never an error's text, which can
     quote the gateway's answer (a failed run's record keeps only its phase for the same
-    reason). The service's log keeps the error whole."""
+    reason). The service's log keeps the error's class and the gateway's status, never its
+    text either (``JobTools._check``)."""
     if isinstance(error, _UnusableAnswerError):
         return str(error)
     if isinstance(error, TimeoutError):
@@ -1113,7 +1114,13 @@ class JobTools:
                     intent_id,
                 )
                 raise
-            _log.warning("the watcher check of job %s failed: %r", execution.execution_id, error)
+            answered = getattr(error, "status", None)
+            _log.warning(  # the class and the status: the text can quote the gateway's answer
+                "the watcher check of job %s failed: %s%s",
+                execution.execution_id,
+                type(error).__name__,
+                f", the gateway answered HTTP {answered}" if isinstance(answered, int) else "",
+            )
             # Failure wakes the main agent with why; the watcher never takes action.
             note = CHECK_FAILED.format(check_failure(error, self.watcher_timeout))
             answer = WatcherAnswer(state="needs_attention", note=note)

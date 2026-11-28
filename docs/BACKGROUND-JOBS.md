@@ -306,7 +306,8 @@ that needs attention, whose note says why and that the job is not affected: such
 `The watcher could not check this job (its model call failed: the gateway answered HTTP
 400); the job itself is not affected.` The note names the kind of failure, with the HTTP
 status when the gateway answered one, never an error's text, which can quote the
-gateway's answer; the service's log keeps the error whole (`jobs.check_failure`). The wait's result, the
+gateway's answer, and so does the service's log, which keeps the error's class and the
+gateway's status (`jobs.check_failure`). The wait's result, the
 job's check-in in the jobs view and the watcher call's record all carry that note. A
 job completing during the check takes precedence when evaluating the wait's
 completion condition. Only the main agent decides what to do next.
