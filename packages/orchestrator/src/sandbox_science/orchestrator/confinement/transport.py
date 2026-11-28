@@ -28,7 +28,7 @@ from sandbox_science.orchestrator.effects import UnknownEffectError
 
 _log = logging.getLogger(__name__)
 
-CONTROL_PROTOCOL: Final = 11
+CONTROL_PROTOCOL: Final = 12
 CONTROL_HEADER: Final = "X-Sandbox-Control-Protocol"
 MAX_FRAME_BYTES: Final = 24 * 1024 * 1024
 MAX_PENDING: Final = 128
@@ -108,9 +108,11 @@ class Capability(StrEnum):
     """Host to runtime: one bounded canary listing of a server's tools through the runtime's
     direct MCP client, never a tool call (D98, D103)."""
     MCP_REQUEST = "mcp_request"
-    """Host to runtime: one MCP request (``tools/list`` or ``tools/call``) of an attempt's
-    connector tools, made by the runtime's direct MCP client on the direct path, after the
-    host's toolbox admitted the call (D98)."""
+    """Host to runtime, or to a project's connector: one MCP request (``tools/list`` or
+    ``tools/call``) of an attempt's connector tools, made by the direct MCP client, after
+    the host's toolbox admitted the call (D98, docs/specs/connector-sandboxes.md)."""
+    MCP_RELEASE = "mcp_release"
+    """Host to a connector: an attempt's relay ended, so its client may close."""
 
 
 class Request(Contract):

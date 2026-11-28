@@ -1,0 +1,559 @@
+# SPDX-License-Identifier: MIT
+"""Connector sandboxes' connections to control, and the relays of attempts' MCP requests
+to them (docs/specs/connector-sandboxes.md, CS-9 to CS-14).
+
+Each project with connectors has a connector sandbox whose one process makes that
+project's MCP requests (``confinement.connector``). It connects to control's connector
+listener with the token its owner registered for the project (``ConnectorRegistration``):
+the connection is the project. Control sends it only the requests the host's toolbox
+admitted for attempts of that project, each naming a relay the hub gave the attempt on
+that connection, never the attempt's capability or a project. The connector's callbacks
+(``confirm_request``, ``report_mcp_listing``, ``publish_mcp_binary``) name a relay, and
+the hub takes each only for a relay with a request in flight on that very connection; a
+listing report naming none is a canary's or a check's, bound to the connection's project.
+
+The registration is read again at the handshake and before each new relay. When its token
+changed, the connection that presented the old one is superseded: it is sent no new relay,
+and takes only the replies and callbacks of its relays in flight, until they end or
+``RELAY_SECONDS`` pass, when the hub closes it. A superseded token opens no connection, so
+a process that outlived its exec gets no relay (KRB-11); what it can still do with its
+sandbox's credentials is bounded by its project's fence and middleware alone (CS-17).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import hashlib
+import hmac
+import logging
+import secrets
+import stat
+from collections.abc import Callable, Coroutine, Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Final, Protocol, cast
+
+from aiohttp import WSCloseCode, web
+from pydantic import Field, JsonValue, ValidationError, model_validator
+
+from sandbox_science.contracts import SYSTEM_CLOCK, Clock
+from sandbox_science.contracts.clock import wait_or_sleep
+from sandbox_science.contracts.model import Contract, Identifier
+from sandbox_science.orchestrator.connectors import ConnectorError
+from sandbox_science.orchestrator.continuity.records import Ownership
+from sandbox_science.orchestrator.mcp_direct import HeldCall, RequestCheck
+
+from .listings import WorkerListings, report
+from .requests import confirm
+from .transport import (
+    CONTROL_HEADER,
+    CONTROL_PROTOCOL,
+    MAX_FRAME_BYTES,
+    Capability,
+    Channel,
+    TransportError,
+    serve_socket,
+)
+from .wire import (
+    Attempt,
+    BinaryResult,
+    ConnectorHello,
+    ConnectorReady,
+    ListingReportRequest,
+    McpAnswer,
+    McpRequest,
+    RequestConfirmation,
+    RequestConfirmed,
+    payload,
+    typed,
+)
+
+_log = logging.getLogger(__name__)
+
+CONNECTOR_HEADER: Final = "X-Sandbox-Connector-Project"
+"""The project a connection to control's connector listener says it is, beside its token."""
+CONNECTOR_CALLS: Final = 8
+"""Requests the hub sends one connector at once: with the client's 8 MiB bound on an
+answer, a connector holds at most 64 MiB of answers (CS-14)."""
+CONNECTOR_WAIT: Final = 120.0
+"""How long a request waits for its project's connector to connect, or for one of its
+slots, before it fails with nothing sent (CS-34)."""
+RELAY_SECONDS: Final = 1800.0
+"""How long the host waits for the answer to one relayed MCP request, a call's own bound
+(``CALL_SECONDS``) and the publication of its binary results; a superseded connection is
+kept for its relays in flight as long."""
+RELEASE_SECONDS: Final = 5.0
+"""How long the hub waits for a connector to take ``mcp_release``; it is a courtesy, since
+the connector forgets the least recently used relay's client anyway."""
+MAX_REGISTRATION_BYTES: Final = 64 * 1024
+"""A registration file's bound: its token and at most 64 server names."""
+
+
+class ConnectorRegistration(Contract):
+    """The owner's registration of a project's connector (CS-10): its token and the
+    servers it serves. A project that gets no server is registered with none and no
+    token, and no connection is ever accepted for it."""
+
+    token: str | None = Field(default=None, min_length=32, max_length=256, pattern=r"^[!-~]+$")
+    servers: tuple[Identifier, ...] = Field(default=(), max_length=64)
+
+    @model_validator(mode="after")
+    def _token_with_servers(self) -> ConnectorRegistration:
+        if (self.token is None) != (not self.servers):
+            raise ValueError("a registration has a token exactly when it has servers")
+        return self
+
+
+def read_registration(path: Path) -> ConnectorRegistration | None:
+    """The registration in ``path``: a private regular file, or None when there is none
+    or it is not one control can take, which refuses every connection of the project."""
+    try:
+        found = path.lstat()
+        if not stat.S_ISREG(found.st_mode) or found.st_mode & 0o077:
+            _log.warning("the connector registration %s is not a private regular file", path)
+            return None
+        if found.st_size > MAX_REGISTRATION_BYTES:
+            _log.warning("the connector registration %s exceeds its bound", path)
+            return None
+        return ConnectorRegistration.model_validate_json(path.read_bytes())
+    except FileNotFoundError:
+        return None
+    except (OSError, ValidationError) as exc:
+        _log.warning("the connector registration %s cannot be read: %s", path, exc)
+        return None
+
+
+class RelayTarget(Protocol):
+    """What a relay's callbacks reach of the attempt: the requests the host confirmed for
+    it, and the publication of a relayed call's binary items (``host.Prepared``)."""
+
+    confirmed: dict[int, HeldCall]
+
+    async def publish(self, value: JsonValue) -> JsonValue: ...
+
+
+@dataclass(eq=False)
+class Relay:
+    """One attempt's relay on one connector connection."""
+
+    identity: str
+    attempt: str
+    """The attempt's capability on the runtime's channel, never sent to the connector."""
+    owner: Ownership
+    servers: tuple[str, ...]
+    target: Callable[[], RelayTarget | None]
+    """The attempt's state while it runs; None while it is prepared."""
+    in_flight: int = 0
+    calls: set[str] = field(default_factory=set[str])
+    """The model's calls whose requests are in flight on this relay."""
+
+
+@dataclass(eq=False)
+class Link:
+    """One connection of a project's connector."""
+
+    project: str
+    token: bytes
+    """The SHA-256 of the token the connection presented: the one current at its start."""
+    socket: web.WebSocketResponse
+    channel: Channel | None = None
+    servers: tuple[str, ...] = ()
+    ready: bool = False
+    superseded: bool = False
+    relays: dict[str, Relay] = field(default_factory=dict[str, Relay])
+    by_attempt: dict[str, str] = field(default_factory=dict[str, str])
+    in_flight: int = 0
+    idle: asyncio.Event = field(default_factory=asyncio.Event)
+    slots: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(CONNECTOR_CALLS))
+    """The requests the hub may send this connection at once (``ConnectorHub.calls``)."""
+
+    @property
+    def closed(self) -> bool:
+        return self.channel is None or self.channel.closed
+
+
+def _digest(token: str) -> bytes:
+    return hashlib.sha256(token.encode()).digest()
+
+
+class ConnectorHub:
+    """The connectors of the projects ``registrations`` names, each by the file its owner
+    writes (CS-10), and the relays of attempts' requests to them."""
+
+    def __init__(
+        self,
+        registrations: Mapping[str, Path],
+        *,
+        image_revision: str,
+        requests: RequestCheck | None = None,
+        listings: WorkerListings | None = None,
+        clock: Clock = SYSTEM_CLOCK,
+        wait: float = CONNECTOR_WAIT,
+        calls: int = CONNECTOR_CALLS,
+        drain: float = RELAY_SECONDS,
+    ) -> None:
+        self._files = dict(registrations)
+        self.image_revision = image_revision
+        self.requests, self.listings = requests, listings
+        self.clock, self.wait, self.calls, self.drain = clock, wait, calls, drain
+        self._links: dict[str, list[Link]] = {project: [] for project in registrations}
+        self._current: dict[str, Link] = {}
+        self._changed: dict[str, asyncio.Event] = {p: asyncio.Event() for p in registrations}
+        self._down: set[str] = set()
+        """Projects whose wait ran out: their next waits end at once until one connects."""
+        self._tasks: set[asyncio.Task[None]] = set()
+        self._closing = False
+
+    @property
+    def projects(self) -> frozenset[str]:
+        return frozenset(self._files)
+
+    def registration(self, project: str) -> ConnectorRegistration | None:
+        path = self._files.get(project)
+        return read_registration(path) if path is not None else None
+
+    def current(self, project: str) -> Link | None:
+        """The project's connection that takes new relays, once handshaken and current."""
+        link = self._current.get(project)
+        if link is None or link.closed or link.superseded:
+            return None
+        registration = self.registration(project)
+        if registration is None or registration.token is None:
+            self._supersede(link)
+            return None
+        if not hmac.compare_digest(_digest(registration.token), link.token):
+            self._supersede(link)
+            return None
+        return link
+
+    async def accept(self, request: web.Request) -> web.StreamResponse:
+        """The ``/connector`` WebSocket: a project's connector, by its token (CS-9)."""
+        project = request.headers.get(CONNECTOR_HEADER, "")
+        header = request.headers.get("Authorization", "")
+        supplied = header.removeprefix("Bearer ") if header.startswith("Bearer ") else ""
+        registration = self.registration(project) if project in self._files else None
+        token = registration.token if registration is not None else None
+        if token is None or not hmac.compare_digest(supplied.encode(), token.encode()):
+            raise web.HTTPNotFound()
+        if request.headers.get(CONTROL_HEADER) != str(CONTROL_PROTOCOL):
+            raise web.HTTPUnprocessableEntity(text="control protocol mismatch")
+        if self._closing:
+            raise web.HTTPServiceUnavailable(text="control service is stopping")
+        digest = _digest(supplied)
+        if any(
+            link.token == digest and not link.superseded and not link.closed
+            for link in self._links[project]
+        ):
+            raise web.HTTPConflict(text="a connector of this project already holds the token")
+        socket = web.WebSocketResponse(max_msg_size=MAX_FRAME_BYTES, heartbeat=15)
+        link = Link(project, digest, socket, slots=asyncio.Semaphore(self.calls))
+        link.idle.set()
+        link.channel = Channel(
+            socket.send_str, lambda kind, value: self._handle(link, kind, value), clock=self.clock
+        )
+        self._links[project].append(link)
+        try:
+            await socket.prepare(request)
+            await serve_socket(socket, link.channel)
+        finally:
+            self._ended(link)
+        return socket
+
+    def _ended(self, link: Link) -> None:
+        links = self._links[link.project]
+        if link in links:
+            links.remove(link)
+        if self._current.get(link.project) is link:
+            del self._current[link.project]
+            self._changed[link.project].set()
+
+    def _supersede(self, link: Link) -> None:
+        """Send the connection no new relay; close it once its relays in flight end, at
+        most ``drain`` seconds from now."""
+        if link.superseded:
+            return
+        link.superseded = True
+        if self._current.get(link.project) is link:
+            del self._current[link.project]
+        _log.info("project %s's connector connection is superseded", link.project)
+        self._spawn(self._drained(link))
+
+    async def _drained(self, link: Link) -> None:
+        await wait_or_sleep(self.clock, link.idle, self.drain)
+        await link.socket.close(message=b"superseded")
+
+    async def _handle(self, link: Link, kind: Capability, value: JsonValue) -> JsonValue:
+        if kind is Capability.HANDSHAKE:
+            return self._handshake(link, value)
+        if not link.ready:
+            raise TransportError("denied", "connector handshake required")
+        if kind is Capability.REPORT_MCP_LISTING and _named(value) is None:
+            # A canary's listing or a check's: the connection's own project and servers.
+            if link.superseded:
+                raise TransportError("denied", "this connector connection is superseded")
+            asked = typed(ListingReportRequest, value)
+            return payload(
+                await report(self.listings, asked, project=link.project, servers=link.servers)
+            )
+        if kind not in (
+            Capability.CONFIRM_REQUEST,
+            Capability.REPORT_MCP_LISTING,
+            Capability.PUBLISH_MCP_BINARY,
+        ):
+            raise TransportError("denied", "a connector's channel carries no such capability")
+        relay = self._relay_in_flight(link, value)
+        if kind is Capability.CONFIRM_REQUEST:
+            reply = await confirm(self.requests, relay.owner.project, value)
+            target = relay.target()
+            if typed(RequestConfirmed, reply).confirmed and target is not None:
+                asked = typed(RequestConfirmation, value)
+                target.confirmed[asked.request] = HeldCall(
+                    relay.owner.project, asked.server, asked.method, asked.tool, asked.arguments
+                )
+            return reply
+        if kind is Capability.PUBLISH_MCP_BINARY:
+            asked = typed(BinaryResult, value)
+            target = relay.target()
+            if target is None or asked.call not in relay.calls:
+                raise TransportError("denied", "no call of the relay is in flight")
+            return await target.publish(value)
+        owner = relay.owner
+        return payload(
+            await report(
+                self.listings,
+                typed(ListingReportRequest, value),
+                project=owner.project,
+                servers=relay.servers,
+                session=owner.session,
+                run=owner.run,
+            )
+        )
+
+    def _handshake(self, link: Link, value: JsonValue) -> JsonValue:
+        if link.ready:
+            raise TransportError("conflict", "the connector already made its handshake")
+        hello = typed(ConnectorHello, value)
+        registration = self.registration(link.project)
+        if (
+            registration is None
+            or registration.token is None
+            or not hmac.compare_digest(_digest(registration.token), link.token)
+        ):
+            raise TransportError("denied", "the connector's registration was superseded")
+        if (
+            hello.project != link.project
+            or hello.image_revision != self.image_revision
+            or set(hello.servers) != set(registration.servers)
+        ):
+            raise TransportError("conflict", "connector project, image or servers mismatch")
+        link.servers, link.ready = tuple(sorted(registration.servers)), True
+        previous = self._current.get(link.project)
+        if previous is not None and previous is not link:
+            self._supersede(previous)
+        self._current[link.project] = link
+        self._down.discard(link.project)
+        self._changed[link.project].set()
+        _log.info("project %s's connector connected", link.project)
+        return payload(ConnectorReady(project=link.project, servers=link.servers))
+
+    def _relay_in_flight(self, link: Link, value: JsonValue) -> Relay:
+        named = _named(value)
+        relay = link.relays.get(named) if named is not None else None
+        if relay is None or relay.in_flight == 0:
+            raise TransportError("denied", "relay is absent, released or not in flight here")
+        return relay
+
+    async def _link(self, project: str) -> Link:
+        """The project's current connection, waited for within ``wait`` once, and at once
+        while a wait for it ran out and none connected since."""
+        if project not in self._files:
+            raise ConnectorError("connector_unavailable", "the project has no connector")
+        deadline = self.clock.monotonic() + self.wait
+        while True:
+            link = self.current(project)
+            if link is not None:
+                return link
+            remaining = deadline - self.clock.monotonic()
+            if project in self._down or remaining <= 0:
+                self._down.add(project)
+                raise ConnectorError(
+                    "connector_unavailable",
+                    "the project's connector sandbox is not running; nothing was sent",
+                )
+            changed = self._changed[project]
+            changed.clear()
+            await wait_or_sleep(self.clock, changed, remaining)
+
+    def _relay(
+        self,
+        link: Link,
+        attempt: str,
+        owner: Ownership,
+        target: Callable[[], RelayTarget | None],
+    ) -> Relay:
+        identity = link.by_attempt.get(attempt)
+        if identity is not None:
+            return link.relays[identity]
+        identity = "relay-" + secrets.token_hex(24)
+        relay = Relay(identity, attempt, owner, link.servers, target)
+        link.relays[identity] = relay
+        link.by_attempt[attempt] = identity
+        return relay
+
+    async def request(
+        self,
+        project: str,
+        attempt: str,
+        owner: Ownership,
+        target: Callable[[], RelayTarget | None],
+        *,
+        server: str,
+        method: str,
+        params: Mapping[str, object],
+        session: str,
+        run: str | None,
+        call: str | None,
+    ) -> McpAnswer:
+        """One MCP request of ``attempt`` (of ``owner.project``) on its project's
+        connector. Nothing is sent while no connector of the project is connected; a
+        request whose answer is lost after it was sent is ``connector_lost`` when the
+        connection went, else, for a call, ``no_usable_answer``."""
+        if owner.project != project:
+            raise ConnectorError("denied", "the attempt is not this connector's project")
+        while True:
+            link = await self._link(project)
+            if not await _acquire(self.clock, link.slots, self.wait):
+                raise ConnectorError(
+                    "connector_unavailable", "the project's connector is busy; nothing was sent"
+                )
+            if not link.closed and not link.superseded:
+                break
+            # It went, or was superseded, while the request waited for a slot: the request
+            # waits for the project's next connector instead (CS-29).
+            link.slots.release()
+        relay = self._relay(link, attempt, owner, target)
+        try:
+            try:
+                asked = McpRequest(
+                    attempt=relay.identity,
+                    call=call,
+                    server=server,
+                    method=cast(Any, method),
+                    params=cast(dict[str, JsonValue], dict(params)),
+                    session=session,
+                    run=run,
+                )
+            except ValueError:
+                raise ConnectorError("unavailable", "the MCP request cannot be relayed") from None
+            relay.in_flight += 1
+            link.in_flight += 1
+            link.idle.clear()
+            if call is not None:
+                relay.calls.add(call)
+            assert link.channel is not None  # noqa: S101 - set before the link is current
+            try:
+                answered = await link.channel.request(
+                    Capability.MCP_REQUEST, payload(asked), timeout=RELAY_SECONDS
+                )
+            except (ConnectionError, RuntimeError):
+                # The frame could not be written: the socket closed under it, so the
+                # connector read no request.
+                raise ConnectorError(
+                    "connector_unavailable", "the connector's connection closed; nothing was sent"
+                ) from None
+            except TransportError as error:
+                if link.closed:
+                    raise ConnectorError(
+                        "connector_lost",
+                        "the connector's connection was lost"
+                        + (": the call may have been made" if method == "tools/call" else ""),
+                    ) from None
+                if method == "tools/call" and error.kind not in ("denied", "invalid_request"):
+                    raise ConnectorError(
+                        "no_usable_answer", "the connector's answer was lost"
+                    ) from None
+                raise ConnectorError(
+                    "unavailable", f"the connector did not make the request ({error.kind})"
+                ) from None
+            finally:
+                relay.in_flight -= 1
+                link.in_flight -= 1
+                if call is not None:
+                    relay.calls.discard(call)
+                if link.in_flight == 0:
+                    link.idle.set()
+        finally:
+            link.slots.release()
+        try:
+            return typed(McpAnswer, answered)
+        except ValidationError:
+            # The connector answered, but not an answer: a call may have been made.
+            kind = "no_usable_answer" if method == "tools/call" else "unavailable"
+            raise ConnectorError(kind, "the connector's answer is malformed") from None
+
+    def release(self, attempt: str) -> None:
+        """Forget ``attempt``'s relays at once, so that no callback naming one is taken
+        again, and tell each connector it may close their clients (``mcp_release``)."""
+        for links in self._links.values():
+            for link in list(links):
+                identity = link.by_attempt.pop(attempt, None)
+                if identity is None:
+                    continue
+                link.relays.pop(identity, None)
+                if not link.closed:
+                    self._spawn(self._released(link, identity))
+
+    async def _released(self, link: Link, identity: str) -> None:
+        # A courtesy, which the attempt's end does not wait for: the connector forgets the
+        # least recently used client anyway.
+        assert link.channel is not None  # noqa: S101 - a link that is not closed has one
+        with contextlib.suppress(TransportError):
+            await link.channel.request(
+                Capability.MCP_RELEASE, payload(Attempt(attempt=identity)), timeout=RELEASE_SECONDS
+            )
+
+    def _spawn(self, work: Coroutine[Any, Any, None]) -> None:
+        task = asyncio.ensure_future(work)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    async def close(self) -> None:
+        """Close every connector's connection, as control stops: their relays end with it,
+        and each connector exits (CS-31, CS-35)."""
+        self._closing = True
+        for task in list(self._tasks):
+            task.cancel()
+        await asyncio.gather(*self._tasks, return_exceptions=True)
+        links = [link for found in self._links.values() for link in found]
+        await asyncio.gather(
+            *(
+                link.socket.close(code=WSCloseCode.GOING_AWAY, message=b"control stopping")
+                for link in links
+            ),
+            return_exceptions=True,
+        )
+
+
+def _named(value: JsonValue) -> str | None:
+    if not isinstance(value, dict):
+        return None
+    named = value.get("attempt")
+    return named if isinstance(named, str) else None
+
+
+async def _acquire(clock: Clock, slots: asyncio.Semaphore, seconds: float) -> bool:
+    """Take one of ``slots`` within ``seconds`` of ``clock`` time; a slot taken as the wait
+    ends is kept, never leaked."""
+    if not slots.locked():
+        await slots.acquire()
+        return True
+    task = asyncio.ensure_future(slots.acquire())
+    done = asyncio.Event()
+    task.add_done_callback(lambda _: done.set())
+    await wait_or_sleep(clock, done, seconds)
+    if not task.done():
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+    return task.done() and not task.cancelled()

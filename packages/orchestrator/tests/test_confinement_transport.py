@@ -17,6 +17,8 @@ from sandbox_science.orchestrator.confinement.transport import (
     TransportError,
 )
 from sandbox_science.orchestrator.confinement.wire import (
+    ConnectorHello,
+    ConnectorReady,
     Hello,
     Ready,
     RunGiven,
@@ -247,11 +249,23 @@ async def test_near_response_cap_assistant_append_sends_native_once() -> None:
         await right.close()
 
 
-def test_handshake_request_and_reply_accept_eleven_and_reject_older() -> None:
+def test_handshake_request_and_reply_accept_twelve_and_reject_older() -> None:
     hello = {"image_revision": "a" * 40}
     ready = {"generation": "runtime-test", "projects": ["p"], "control_schema": 1}
-    assert Hello.model_validate({**hello, "protocol": 11}).protocol == 11
-    assert Ready.model_validate({**ready, "protocol": 11}).protocol == 11
+    assert Hello.model_validate({**hello, "protocol": 12}).protocol == 12
+    assert Ready.model_validate({**ready, "protocol": 12}).protocol == 12
+    # A connector's handshake (docs/specs/connector-sandboxes.md, CS-11) is of the same.
+    connector = {"image_revision": "a" * 40, "project": "p", "servers": ["s"]}
+    assert ConnectorHello.model_validate({**connector, "protocol": 12}).protocol == 12
+    assert ConnectorReady.model_validate({"project": "p", "servers": ["s"]}).protocol == 12
+    with pytest.raises(ValidationError, match="literal_error"):
+        ConnectorHello.model_validate({**connector, "protocol": 11})
+    with pytest.raises(ValidationError, match="too_short"):
+        ConnectorHello.model_validate({**connector, "servers": []})
+    with pytest.raises(ValidationError, match="literal_error"):
+        Hello.model_validate({**hello, "protocol": 11})
+    with pytest.raises(ValidationError, match="literal_error"):
+        Ready.model_validate({**ready, "protocol": 11})
     assert Hello.model_validate({**hello, "apis": {"claude": "messages"}}).apis == {
         "claude": "messages"
     }

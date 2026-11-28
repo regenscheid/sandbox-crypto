@@ -149,7 +149,7 @@ In a Kubernetes deployment the site generator writes control's canaries (`[mcp_d
 
 ## Connectors for every project (proposed)
 
-*Proposed design, not decided or built: a proposed amendment of D98 ([decisions](DECISIONS.md)), whose requirements, the code it reuses (with its lines), its fixtures and its build lanes are in [connector sandboxes](specs/connector-sandboxes.md). Until it is built, the connectors serve one project, as above.*
+*Proposed design, not decided: a proposed amendment of D98 ([decisions](DECISIONS.md)), whose requirements, the code it reuses (with its lines), its fixtures and its build lanes are in [connector sandboxes](specs/connector-sandboxes.md). Its first lanes are in the tree with no production caller (each project's fence inputs, control's connector listener and hub, the connector process); until the launcher and the runtime manager own connector sandboxes, the connectors serve one project, as above.*
 
 Every project of a deployment gets the deployment's MCP servers, each project under its own policy, through a **connector sandbox** of its own: a small OpenShell sandbox, from the `orchestrator` image, that makes that project's MCP requests and nothing else. The agent runtime serves every project and makes no MCP request.
 

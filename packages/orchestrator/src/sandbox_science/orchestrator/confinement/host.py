@@ -68,6 +68,7 @@ from sandbox_science.orchestrator.wraps import STREAK
 
 from .binaries import CallBinaries
 from .connector_calls import failure
+from .connector_hub import RELAY_SECONDS, ConnectorHub
 from .listings import WorkerListings, report
 from .models import CallbackModel
 from .requests import confirm
@@ -106,9 +107,11 @@ from .wire import (
 )
 
 _log = logging.getLogger(__name__)
-RELAY_SECONDS = 1800.0
-"""How long the host waits for the runtime's answer to one relayed MCP request: a call's
-own bound (``CALL_SECONDS``) and the publication of its binary results."""
+CONNECTOR_CALLBACKS: Final = frozenset(
+    {Capability.CONFIRM_REQUEST, Capability.PUBLISH_MCP_BINARY, Capability.REPORT_MCP_LISTING}
+)
+"""The callbacks of an MCP request's client: the runtime's on the direct path, a
+connector's on connector sandboxes (docs/specs/connector-sandboxes.md, CS-12)."""
 RUNTIME_SUMMARIES: Final = frozenset(
     {"length", "empty_answers", "runaway", "model_fallback", "failure", "refusal", "budget",
      "memory"}
@@ -800,16 +803,21 @@ class HostLoops:
         requests: RequestCheck | None = None,
         listings: WorkerListings | None = None,
         mcp_servers: Sequence[str] = (),
+        hub: ConnectorHub | None = None,
     ) -> None:
         """``run_share`` is the part of a configured project cost limit one run may use;
         ``requests`` checks a refusal that names an MCP permission request for an attempt
         (``confirm_request``, D98), for the attempt's project only; ``mcp_servers`` are
-        the direct path's servers, whose listings an attempt being prepared may report."""
+        the direct path's servers, whose listings an attempt being prepared may report.
+        With ``hub``, the attempts' MCP requests go to their projects' connector
+        sandboxes instead of the runtime, whose channel then carries no connector
+        callback (docs/specs/connector-sandboxes.md, CS-12)."""
         self.channel, self.projects = channel, projects
         self.requests = requests
         self.listings = listings
         """Forwards the listings an attempt's direct client reports to the worker (D98)."""
         self.mcp_servers = tuple(mcp_servers)
+        self.hub = hub
         self.control, self.model_roles = control, model_roles or {}
         self.run_share = run_share
         self.attempts: dict[str, Prepared] = {}
@@ -834,6 +842,9 @@ class HostLoops:
             self.tokens.pop(key, None)
             self.owners.pop(identity, None)
             self.profiles.pop(identity, None)
+            if self.hub is not None:
+                # Its relays end with it: no connector's callback names them again.
+                self.hub.release(identity)
 
     def model_capability(self) -> str:
         owner = CURRENT.get()
@@ -843,6 +854,10 @@ class HostLoops:
         return self.tokens[key]
 
     async def capability(self, kind: Capability, value: JsonValue) -> JsonValue:
+        if self.hub is not None and kind in CONNECTOR_CALLBACKS:
+            # The runtime makes no MCP request on connector sandboxes: these are a
+            # connector's, on its own channel, whatever they name (CS-12).
+            raise TransportError("denied", "connector callbacks come from connectors")
         # Only the connection's random opaque IDs select an existing authority object.
         identity = typed(
             Attempt, {"attempt": value.get("attempt") if isinstance(value, dict) else None}
@@ -1008,42 +1023,103 @@ class HostLoops:
         relayed, so that the runtime can publish its binary results; a held call's failure
         is taken only for a request the host confirmed for this attempt."""
         identity = self.model_capability()
+
+        async def send(call: str | None) -> McpAnswer:
+            try:
+                asked = McpRequest(
+                    attempt=identity,
+                    call=call,
+                    server=server,
+                    method=cast(Any, method),
+                    params=cast(dict[str, JsonValue], dict(params)),
+                    session=session,
+                    run=run,
+                )
+            except ValueError:
+                raise ConnectorError("unavailable", "the MCP request cannot be relayed") from None
+            try:
+                return typed(
+                    McpAnswer,
+                    await self.channel.request(
+                        Capability.MCP_REQUEST, payload(asked), timeout=RELAY_SECONDS
+                    ),
+                )
+            except TransportError as error:
+                # A call may have left before the runtime's answer was lost: its effect is
+                # unknown. A listing changes nothing.
+                if method == "tools/call" and error.kind not in ("denied", "invalid_request"):
+                    raise ConnectorError(
+                        "no_usable_answer", "the agent runtime's answer was lost"
+                    ) from None
+                raise ConnectorError(
+                    "unavailable", f"the agent runtime did not make the request ({error.kind})"
+                ) from None
+
+        return await self._relayed(identity, server, method, params, send)
+
+    async def relay_connector(
+        self,
+        project: str,
+        server: str,
+        method: str,
+        params: Mapping[str, object],
+        *,
+        session: str,
+        run: str | None,
+    ) -> dict[str, Any]:
+        """One MCP request of the current attempt's connectors, made by the connector
+        sandbox of ``project`` (docs/specs/connector-sandboxes.md, CS-13), the project the
+        run's client was made for. It goes out only for an attempt whose durable owner is of
+        that project, and only to that project's connector; nothing is sent otherwise."""
+        hub = self.hub
+        try:
+            identity = self.model_capability()
+        except TransportError:
+            raise ConnectorError(
+                "denied", "no attempt holds this request; nothing was sent"
+            ) from None
+        owner = self.owners.get(identity)
+        if hub is None or owner is None or owner.project != project:
+            raise ConnectorError(
+                "denied", "the attempt is not of this connector's project; nothing was sent"
+            )
+
+        async def send(call: str | None) -> McpAnswer:
+            return await hub.request(
+                project,
+                identity,
+                owner,
+                lambda: self.attempts.get(identity),
+                server=server,
+                method=method,
+                params=params,
+                session=session,
+                run=run,
+                call=call,
+            )
+
+        return await self._relayed(identity, server, method, params, send)
+
+    async def _relayed(
+        self,
+        identity: str,
+        server: str,
+        method: str,
+        params: Mapping[str, object],
+        send: Callable[[str | None], Awaitable[McpAnswer]],
+    ) -> dict[str, Any]:
+        """The result of one relayed request, ``send`` making it under the model's call ID
+        while the attempt relays it, a held call's failure taken only for a request the host
+        confirmed for this very call."""
         prepared = self.attempts.get(identity)
         call: ToolCall | None = None
         if prepared is not None and method == "tools/call":
             intent = prepared.intent
             call = intent.call if intent is not None and prepared.tool is None else None
-        try:
-            asked = McpRequest(
-                attempt=identity,
-                call=call.id if call is not None else None,
-                server=server,
-                method=cast(Any, method),
-                params=cast(dict[str, JsonValue], dict(params)),
-                session=session,
-                run=run,
-            )
-        except ValueError:
-            raise ConnectorError("unavailable", "the MCP request cannot be relayed") from None
         if prepared is not None:
             prepared.relaying = call
         try:
-            answer = typed(
-                McpAnswer,
-                await self.channel.request(
-                    Capability.MCP_REQUEST, payload(asked), timeout=RELAY_SECONDS
-                ),
-            )
-        except TransportError as error:
-            # A call may have left before the runtime's answer was lost: its effect is
-            # unknown. A listing changes nothing.
-            if method == "tools/call" and error.kind not in ("denied", "invalid_request"):
-                raise ConnectorError(
-                    "no_usable_answer", "the agent runtime's answer was lost"
-                ) from None
-            raise ConnectorError(
-                "unavailable", f"the agent runtime did not make the request ({error.kind})"
-            ) from None
+            answer = await send(call.id if call is not None else None)
         finally:
             if prepared is not None:
                 prepared.relaying = None

@@ -3,8 +3,8 @@
 
 Status: Proposed design (2026-11-28, lane M1, phase 1), amended after an independent
 review the same day; not decided. Lanes C1 to C3 are being built (phase 2, part 1): C1, the
-fence inputs per project, is built; the lab of OpenShell behaviours C4 relies on (CS-36) has
-run. It proposes an amendment to D98
+fence inputs per project, and C2, control's connector listener, its hub and the connector
+process, are built; the lab of OpenShell behaviours C4 relies on (CS-36) has run. It proposes an amendment to D98
 ([decisions](../DECISIONS.md)) and the amendments to other specs [listed
 below](#amendments-to-other-specs). Requirements are numbered CS-n. A reference such as
 `orchestrator/harness.py:2279` names a file under `packages/<member>/src/sandbox_science/`
@@ -212,11 +212,14 @@ no placeholder             record; mcp_request(relay)          revision) ─► 
      relaying (`orchestrator/confinement/host.py:1028-1060`). A canary listing's or a check's
      report names no relay and is bound to the connector's own project and servers.
 - CS-14. **Relays.** The hub gives each attempt an opaque relay ID on each connector channel
-  it relays for (`relay-<24 hex>`), never the attempt's capability
-  (`orchestrator/confinement/host.py:828`), and forgets it when the attempt ends, saying so
-  with `mcp_release`. A relay names its channel, attempt and project; a callback naming a
-  relay of another channel, a released relay, or an attempt that ended is refused, and so is
-  a `publish_mcp_binary` while its relay carries no `tools/call`. The hub sends a connector at
+  it relays for (`relay-` and 48 hex digits, as random as the attempt's `cap-`), never the
+  attempt's capability (`orchestrator/confinement/host.py:828`), and forgets it at once when
+  the attempt ends, saying so with `mcp_release`, a courtesy the attempt's end does not wait
+  for, since the connector forgets its least recently used client anyway (64 at once,
+  `MAX_CLIENTS`). A relay names its channel, attempt and project; a callback naming a
+  relay of another channel, a released relay, an attempt that ended, or a relay with no
+  request in flight on that channel is refused, and so is a `publish_mcp_binary` naming a
+  call its relay is not carrying, a listing's included. The hub sends a connector at
   most `CONNECTOR_CALLS` (8) requests at once, and another waits for a slot within
   `CONNECTOR_WAIT` (CS-34): with the client's bound of `MAX_ANSWER_BYTES` (8 MiB,
   `orchestrator/connectors.py:105`) an answer, a connector holds at most 64 MiB of answers
@@ -411,7 +414,8 @@ no placeholder             record; mcp_request(relay)          revision) ─► 
   place of the old, withdrawing the old (CS-37). A call whose answer is lost on a connector
   loss is re-issued once when the trusted side classes its tool `read` (CS-34), and is
   otherwise `no_usable_answer`, its attempt stopping for reconciliation, as when the runtime
-  is lost today (`orchestrator/confinement/host.py:1037-1046`). Once control's connector status
+  is lost today (`orchestrator/confinement/host.py:1037-1046`); a connector's answer that is
+  not an MCP answer is lost the same way. Once control's connector status
   (CS-20) shows the old connection's relays ended, the owner stops the old exec, deletes
   the old sandbox by identity and unbinds it (`launcher/runtime_owner.py:140-238`), so a
   compromised old connector keeps the superseded revision no longer than its relays. While
@@ -423,8 +427,9 @@ no placeholder             record; mcp_request(relay)          revision) ─► 
   `InfrastructureRecovery` (`launcher/infrastructure.py:37`, KRB-16), whatever
   `recover_infrastructure` says, since it holds no state; each attach registers a new token
   first (CS-10). When control restarts, every relay it knew ends with it (its calls in
-  flight are `no_usable_answer`, or re-issued reads), the connectors' connections drop and
-  each connector exits (CS-35); in Kubernetes every connector token is revoked with the
+  flight are `connector_lost`, or re-issued reads): a stopping control closes every
+  connector's connection first and refuses new ones (503), and each connector exits
+  (CS-35); in Kubernetes every connector token is revoked with the
   runtime's, and the owner attaches each connector with a new one. **A provider update
   disconnects every sandbox it is attached to:** each `provider update`, even of an unchanged
   value, makes a new revision and closes every established connection of every attached
@@ -622,6 +627,14 @@ lines, M 300 to 600, L 600 to 800.
 | C6 | The workspace's per-project views, after C5 | `workspace/mcp_services.py`, `workspace/mcp_metadata.py`, `workspace/cli.py`, `workspace/app.py`, `web/workspace` (Connectors page, Monitor) | Each project's own services and states; a check names its project and reaches that project's connector; vitest for the states | M |
 | C7 | Retire the runtime's MCP client | `orchestrator/confinement/runtime.py`, `canaries.py` (`RuntimeSource`), `server.py` (`direct`), `launcher/orchestrator.py`, the manager's `runtime-mcp.json`, `orchestrator/harness.py` (`other_project`) | The runtime refuses `mcp_request` and `list_mcp_tools`; a `control.json` with `direct` is refused, naming `connectors` | S, mostly deletions |
 | C8 | Labs | An ops brief: babbage with two projects against the owner's portal, then the cluster | F13; on the cluster, a connector's start time and memory under Kata | Lab |
+
+While building, C2 took the hub's side of CS-34 (a request waits for its project's connector
+within `CONNECTOR_WAIT`, and once a wait ran out, later ones fail at once until it connects)
+and the reasons a project gets no connector (`not_configured`, `policy`) in control's
+`ConnectorAccess`; C3 keeps the run's one wait before it lists, the index's
+`connector_unavailable`, the reasons in the runs' records and events, and the relisting. In
+C2 a call whose connection was lost (`connector_lost`) leaves its effect unknown, as
+`no_usable_answer` does; C3 sends a confirmed read once more.
 
 C1 to C3 have no production caller until C4 (working rule 1): they wait in stacked branches
 and merge with it. C4 follows the lab of CS-36, which has run; C5 follows C4; C6 follows C5; C7 follows C4

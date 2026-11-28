@@ -416,6 +416,50 @@ class RunRequest:
 
 
 @dataclass(frozen=True)
+class McpOffer:
+    """What a run of one project is offered of the deployment's connectors: the client its
+    requests go through, the servers, and where their tools' classes come from."""
+
+    client: McpClient
+    servers: tuple[str, ...]
+    classes: ToolClassSource | None = None
+
+
+class McpReach(Protocol):
+    """The deployment's connectors as runs of each project get them: one project's on the
+    direct path (``McpAccess``), each project's own on connector sandboxes
+    (``confinement.connector_access.ConnectorAccess``, docs/specs/connector-sandboxes.md)."""
+
+    @property
+    def servers(self) -> tuple[str, ...]:
+        """The deployment's servers, which a brief's narrowing is checked against (DA-6)."""
+        ...
+
+    @property
+    def about(self) -> Mapping[str, str]:
+        """The operator's word on what each server is for, by its name in the index."""
+        ...
+
+    @property
+    def shown(self) -> tuple[str, ...] | None:
+        """The servers whose tools the index lists one by one; ``None`` lists every one."""
+        ...
+
+    def offer(self, project: str) -> McpOffer | None:
+        """What a run of ``project`` gets; None when it gets no connector."""
+        ...
+
+    def withheld(self, project: str) -> dict[str, object] | None:
+        """For a project that gets no connector, what its runs' ``started`` event and
+        record's ``summaries.connectors`` say instead; None for one that gets them."""
+        ...
+
+    def why(self, project: str) -> str:
+        """The operator's log line's reason a run of ``project`` gets no connector."""
+        ...
+
+
+@dataclass(frozen=True)
 class McpAccess:
     """The MCP client the harness calls, and the servers whose tools a run gets (D-08).
 
@@ -436,6 +480,17 @@ class McpAccess:
     """Where the listed tools' classes come from: the project's classification in force,
     on the trusted side (DA-7); without it, no connector tool has a class."""
 
+    def offer(self, project: str) -> McpOffer | None:
+        if project != self.project:
+            return None
+        return McpOffer(self.client, self.servers, self.classes)
+
+    def withheld(self, project: str) -> dict[str, object] | None:
+        return dict(WITHHELD) if project != self.project else None
+
+    def why(self, project: str) -> str:
+        return f"the deployment's connectors serve project {self.project}, not {project}"
+
 
 WITHHELD: Final = {"offered": False, "reason": "other_project"}
 """What a run's ``started`` event and its record's ``summaries.connectors`` say when the
@@ -447,12 +502,13 @@ NOT_OFFERED_CONNECTORS: Final = {"offered": False, "reason": "none"}
 tools: the deployment has none, or none could be listed."""
 
 
-def withheld(mcp: McpAccess | None, project: str) -> bool:
+def withheld(mcp: McpReach | None, project: str) -> bool:
     """Whether a run of ``project`` gets no connectors although the deployment has them:
-    they serve another project. Its model is told so, and its records say why; a
+    they serve another project, or on connector sandboxes none is named for it or its
+    policy leaves them all out. Its model is told so, and its records say why; a
     deployment without connectors says nothing, as the skills say connectors come only
     when the project configures them."""
-    return mcp is not None and mcp.project != project
+    return mcp is not None and mcp.withheld(project) is not None
 
 
 class RunSink(Protocol):
@@ -764,7 +820,7 @@ class Harness:
         checker: Checker | None = None,
         settings: Settings | None = None,
         clock: Clock = SYSTEM_CLOCK,
-        mcp: McpAccess | None = None,
+        mcp: McpReach | None = None,
         delegated: Role | None = None,
         gateway: ModelGateway | None = None,
         vectors: SkillVectors | None = None,
@@ -1360,8 +1416,9 @@ class Harness:
                 raise
             else:
                 transcript.fail("cleanup")
-        if withheld(self.mcp, admitted.context.project_id):
-            contribute(transcript.summaries, "connectors", dict(WITHHELD))
+        held = self.mcp.withheld(admitted.context.project_id) if self.mcp is not None else None
+        if held is not None:
+            contribute(transcript.summaries, "connectors", held)
         else:
             transcript.summaries.setdefault("connectors", dict(NOT_OFFERED_CONNECTORS))
         return Finished(
@@ -2276,7 +2333,8 @@ class Harness:
         if "jobs" in features:
             bundles.append(caps.jobs(jobs))
         connectors = None
-        if self.mcp is not None and self.mcp.project == context.project_id:
+        offer = self.mcp.offer(context.project_id) if self.mcp is not None else None
+        if self.mcp is not None and offer is not None:
             # Listed at the run's start: a server added later is offered to the next run.
             # The servers the project's user turned off are not offered (narrowing only).
             # A delegated run's calls go through the same client under the same policy,
@@ -2295,8 +2353,8 @@ class Harness:
                 else None
             )
             connectors = Connectors(
-                self.mcp.client,
-                [server for server in self.mcp.servers if server not in off],
+                offer.client,
+                [server for server in offer.servers if server not in off],
                 session=context.session_id,
                 run=run_name(admitted.started_at, admitted.run_id),
                 reads_only=delegated and admitted.request.target is not None,
@@ -2307,22 +2365,17 @@ class Harness:
                 on_approval=self._on_approval(chat, admitted),
                 # Binary results the runtime's client gets become artifacts (D98).
                 binaries=ArtifactBinaries(self.client, context),
-                classes=self.mcp.classes,
+                classes=offer.classes,
             )
             await connectors.load(taken=HARNESS_TOOL_NAMES)
             if chat is not None and connectors.failed:
                 chat.unavailable = dict(connectors.failed)
         elif self.mcp is not None:
-            # The operator's log names the bound project; the run's records and its model
-            # are told only that the connectors serve another one (WITHHELD, NO_CONNECTORS).
-            _log.info(
-                "run %s: the deployment's connectors serve project %s, not %s: none offered",
-                run_id,
-                self.mcp.project,
-                context.project_id,
-            )
+            # The operator's log says why; the run's records and its model are told only
+            # that the project has no connectors (WITHHELD, NO_CONNECTORS).
+            _log.info("run %s: %s: none offered", run_id, self.mcp.why(context.project_id))
             if chat is not None:
-                chat.connectors = WITHHELD
+                chat.connectors = self.mcp.withheld(context.project_id)
         if delegations is not None:
             # A task brief's narrowing is checked against these (DA-6).
             delegations.connectors = connectors

@@ -48,8 +48,9 @@ def loopback(value: str) -> bool:
     return ipaddress.ip_address(bind_address(value)[0]).is_loopback
 
 
-def control_endpoint(value: str) -> str:
-    """An operator-selected HTTP(S) origin and exact capability route, without redirects."""
+def control_endpoint(value: str, route: str = "/control") -> str:
+    """An operator-selected HTTP(S) origin and exact capability route, without redirects:
+    the runtime's ``/control``, or a connector's ``/connector``."""
     parsed = urlsplit(value)
     host = parsed.hostname
     if (
@@ -58,14 +59,14 @@ def control_endpoint(value: str) -> str:
         or not host
         or parsed.username is not None
         or parsed.password is not None
-        or parsed.path != "/control"
+        or parsed.path != route
         or parsed.query
         or parsed.fragment
         or "?" in value
         or "#" in value
         or any(ord(char) <= 32 or ord(char) >= 127 for char in value)
     ):
-        raise ValueError("control URL must be an explicit HTTP(S) /control endpoint")
+        raise ValueError(f"control URL must be an explicit HTTP(S) {route} endpoint")
     if ":" not in host and not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?", host):
         raise ValueError("control URL has an invalid host")
     if ":" in host:

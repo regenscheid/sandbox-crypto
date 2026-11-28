@@ -332,7 +332,21 @@ host's hook decides, recording the plan state's continuation, and only then are 
 notices admitted. Both refuse unless the last committed message is an answer with no
 tool call. The loop's state carries that answer (`carried`), which is the run's answer
 if the run ends before another stands. The plan's state, and the record that its state
-had its continuation, stay in control. Older control/runtime peers are refused.
+had its continuation, stay in control. Private control protocol 12 adds a second kind of
+peer, each project's connector sandbox ([connector sandboxes](connector-sandboxes.md),
+CS-9 to CS-14), on a listener of its own whose one route is `/connector`: a connection
+names its project and presents that project's registered token, and its `handshake`
+(`ConnectorHello`) names the project, control's image revision and the servers registered
+for it. Control sends a connector `mcp_request`, `list_mcp_tools`, and `mcp_release` when
+an attempt's relay ends; a connector sends `confirm_request`, `report_mcp_listing` and
+`publish_mcp_binary`, each naming a relay (`relay-` and 48 hex digits) the hub gave an
+attempt on that very connection, and taken only while a request of that relay is in
+flight there, or a listing report naming none, bound to the connection's project. A
+connector's channel refuses every other capability, and a control service with
+connectors (`control.json`'s `connectors`, never with `direct`) refuses those three on the
+runtime's channel, whatever they name. An identifier an attempt-scoped request names is
+the runtime's `cap-` capability or a connector's `relay-`, and each channel finds only its
+own. Older control/runtime peers are refused.
 
 How long each request may wait:
 
@@ -343,7 +357,8 @@ How long each request may wait:
 | `model` | host to runtime | patience: the runtime's client retries a slow gateway, 600 s a try |
 | `cancel` | host to runtime | patience: the cancelled loop exits its hooks' leases |
 | `run`, `resume_branch`, `list_mcp_tools` | either | none: they last as long as the run, and end with the connection |
-| `mcp_request` | host to runtime | 1,800 s: a call's own 330 s bound and its binary results |
+| `mcp_request` | host to runtime, or to a project's connector | 1,800 s: a call's own 330 s bound and its binary results |
+| `mcp_release` | host to a connector | 5 s, and the attempt's end does not wait for it |
 | `embedding` | host to runtime | 120 s; a failure is an embedding error, not a failed run |
 | `log_init`, `log_tool`, `log_append`, `tool_done`, `model_intent`, `model_observed`, `confirm_request`, `handshake`, `queue`, `admit`, `resume_next`, `publish_mcp_binary`, `report_mcp_listing` | either | 30 to 300 s: bounded store writes, reads and checks |
 

@@ -15,6 +15,7 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import asdict
 from functools import partial
 from pathlib import Path
+from typing import Final
 
 from aiohttp import WSCloseCode, web
 from pydantic import Field, JsonValue, ValidationError, field_validator, model_validator
@@ -51,7 +52,9 @@ from sandbox_science.orchestrator.skills.store import SkillStore
 from sandbox_science.orchestrator.worker_client import WorkerClient
 
 from .canaries import RuntimeSource
+from .connector_access import ConnectorAccess
 from .connector_calls import RuntimeMcpClient
+from .connector_hub import ConnectorHub
 from .credentials import (
     JOURNAL,
     MAX_REQUEST_BYTES,
@@ -107,6 +110,37 @@ class DirectAccessSettings(Contract):
     index: tuple[str, ...] | None = None
 
 
+MAX_CONNECTORS: Final = 32
+"""Projects one deployment gives connector sandboxes (docs/specs/connector-sandboxes.md,
+CS-1); a site names at most as many, 8 by default."""
+
+
+class ConnectorProject(Contract):
+    """One project's connector sandbox, as control finds its owner's registration."""
+
+    registration_file: Path
+    """The owner's registration of the project's connector: its token and servers (CS-10)."""
+
+
+class ConnectorAccessSettings(Contract):
+    """The run service's connectors on connector sandboxes (docs/specs/connector-sandboxes.md):
+    the deployment's servers, what the index says of them, the listener connectors reach
+    control on, and the projects that get connectors."""
+
+    listen: str
+    """Control's connector listener, a port of its own (CS-9)."""
+    servers: tuple[Identifier, ...] = Field(min_length=1, max_length=64)
+    about: dict[str, str] = Field(default_factory=dict[str, str])
+    index: tuple[str, ...] | None = None
+    projects: dict[Identifier, ConnectorProject] = Field(min_length=1, max_length=MAX_CONNECTORS)
+
+    @field_validator("listen")
+    @classmethod
+    def valid_listen(cls, value: str) -> str:
+        bind_address(value)
+        return value
+
+
 class CanarySettings(Contract):
     """MCP canaries on the direct path (D103): each server listed by the runtime's direct
     client every ``interval`` seconds, recorded in the control store's ``mcp_canaries``."""
@@ -153,8 +187,10 @@ class ControlSettings(Contract):
     agent_models: tuple[ModelAlias, ...] = Field(default_factory=tuple, max_length=64)
     settings: Settings = Field(default_factory=Settings)
     direct: DirectAccessSettings | None = None
-    """The run service's connectors on the direct MCP path (D98), the only one since the
-    MCP proxy retired (2026-10-26)."""
+    """The run service's connectors on the direct MCP path (D98), made by the runtime."""
+    connectors: ConnectorAccessSettings | None = None
+    """The run service's connectors on connector sandboxes, one for each project that gets
+    them (docs/specs/connector-sandboxes.md); never with ``direct``."""
     embedding: ModelAlias | None = None
     metadata: ModelAlias | None = None
     checks: CheckSettings | None = None
@@ -182,6 +218,24 @@ class ControlSettings(Contract):
                 "the provider_compaction context mode runs in the run service only, not in "
                 "the confined agent runtime"
             )
+        return self
+
+    @model_validator(mode="after")
+    def one_path(self) -> ControlSettings:
+        """The direct path or connector sandboxes, never both; a connector's project is one
+        of control's, its listener a port of its own (CS-9, CS-38)."""
+        connectors = self.connectors
+        if connectors is None:
+            return self
+        if self.direct is not None or self.canaries is not None:
+            raise ValueError("connectors replace direct and its canaries: name one path")
+        if not set(connectors.projects) <= set(self.projects):
+            raise ValueError("a connector's project is one of control's projects")
+        ports = {bind_address(self.listen)[1], bind_address(self.manager_listen)[1]}
+        if bind_address(connectors.listen)[1] in ports:
+            raise ValueError("the connector listener needs a port of its own")
+        if not loopback(connectors.listen) and self.tls is None:
+            raise ValueError("a non-loopback connector listener requires TLS")
         return self
 
     @model_validator(mode="after")
@@ -270,6 +324,7 @@ def create_app(settings: ControlSettings) -> web.Application:
     # A new value per process lets the manager see a control restart in /health.
     instance = secrets.token_hex(16) if settings.manager_token_sha256_file else None
     runtime_seen = asyncio.Event()
+    hub = _connector_hub(app, settings) if settings.connectors is not None else None
 
     async def health(request: web.Request) -> web.Response:
         status: dict[str, bool | int | str] = dict(lifecycle.health())
@@ -436,6 +491,7 @@ def create_app(settings: ControlSettings) -> web.Application:
                     requests=WorkerRequestCheck(worker),
                     listings=listings,
                     mcp_servers=settings.direct.servers if settings.direct is not None else (),
+                    hub=hub,
                 )
                 scope = loops.model_capability
                 gateway = CallbackGateway(
@@ -452,8 +508,22 @@ def create_app(settings: ControlSettings) -> web.Application:
                     JobState(settings.state_dir, control=documents.control),
                     RunState(projects.control),
                 )
-                access = None
-                if settings.direct is not None:
+                access: McpAccess | ConnectorAccess | None = None
+                if settings.connectors is not None and hub is not None:
+                    connectors = settings.connectors
+                    # Admitted here, made by each project's own connector sandbox, which
+                    # alone holds its placeholders (docs/specs/connector-sandboxes.md).
+                    access = ConnectorAccess(
+                        loops,
+                        hub,
+                        connectors.servers,
+                        connectors.about,
+                        connectors.index,
+                        lambda project: WorkerToolClasses(
+                            worker, project, ControlGrants(documents, project)
+                        ),
+                    )
+                elif settings.direct is not None:
                     direct = settings.direct
                     if direct.project not in settings.projects:
                         raise ValueError("direct MCP project is outside runtime scope")
@@ -661,6 +731,46 @@ def create_app(settings: ControlSettings) -> web.Application:
         app.on_startup.append(start_manager)
         app.on_cleanup.append(stop_manager)
     return app
+
+
+def _connector_hub(app: web.Application, settings: ControlSettings) -> ConnectorHub:
+    """The connectors' hub and listener (docs/specs/connector-sandboxes.md, CS-9): it lives
+    as long as the service, beside every runtime connection, with a worker client of its
+    own for the connectors' held calls and listing reports."""
+    connectors = settings.connectors
+    assert connectors is not None  # noqa: S101 - called only with connectors
+    hub = ConnectorHub(
+        {project: entry.registration_file for project, entry in connectors.projects.items()},
+        image_revision=settings.image_revision,
+    )
+    listener = web.Application(client_max_size=MAX_FRAME_BYTES)
+    listener.router.add_get("/connector", hub.accept)
+    runner = web.AppRunner(listener)
+    worker: WorkerClient | None = None
+
+    async def start(app: web.Application) -> None:
+        nonlocal worker
+        worker = WorkerClient(
+            settings.worker,
+            private_token(settings.worker_token_file),
+            ca_file=settings.worker_ca_file,
+        )
+        hub.requests, hub.listings = WorkerRequestCheck(worker), WorkerListings(worker)
+        await runner.setup()
+        host, port = bind_address(connectors.listen)
+        ssl = settings.tls.context() if settings.tls is not None else None
+        await web.TCPSite(runner, host, port, ssl_context=ssl).start()
+
+    async def stop(app: web.Application) -> None:
+        # Every connector's connection first, so the listener's cleanup waits on none.
+        await hub.close()
+        await runner.cleanup()
+        if worker is not None:
+            await worker.close()
+
+    app.on_startup.append(start)
+    app.on_cleanup.append(stop)
+    return hub
 
 
 def _canaries(

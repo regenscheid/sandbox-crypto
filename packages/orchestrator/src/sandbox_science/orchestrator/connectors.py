@@ -50,8 +50,10 @@ runtime's sandbox (``mcp_direct``). The MCP proxy that stood there before retire
 - a refusal comes back as the tool's error with its reason. ``approval_required``
   says the call waits for the user's answer in the workspace, and the agent calls again
   later, with the same arguments, which the client sends in one order;
-- a call sent whose answer cannot be read is ``no_usable_answer``: the server may have
-  done the work, so the harness leaves its intent pending for reconciliation;
+- a call sent whose answer cannot be read is ``no_usable_answer``, or ``connector_lost``
+  when its project's connector sandbox lost its connection with the call in flight
+  (docs/specs/connector-sandboxes.md, CS-34): the server may have done the work, so the
+  harness leaves its intent pending for reconciliation;
 - a result whose brackets nest deeper than ``MAX_NESTING`` is ``result_too_nested``, and
   its text is neither shown nor kept: the archive's readers parse what it keeps
   (``jsontext``);
@@ -808,7 +810,7 @@ class Connectors:
                             )  # fmt: skip
                         await asyncio.sleep(APPROVAL_POLL[0 if elapsed < 60 else 1])
                         continue
-                    if error.kind == "no_usable_answer":
+                    if error.kind in LOST:
                         raise UnknownEffectError(error.kind, error.message) from error
                     record["error"] = error.kind
                     if error.kind in _ANSWERED and "request" in error.data:
@@ -865,6 +867,8 @@ after. Each retry is one more audited request at the policy middleware."""
 MAX_APPROVAL_WAIT: Final = 2 * 3600.0
 """The longest a call waits for an answer; the policy's timeout usually ends it first."""
 _ANSWERED: Final = frozenset({"approval_required", "approval_denied", "escalation_timed_out"})
+LOST: Final = frozenset({"no_usable_answer", "connector_lost"})
+"""A call's failures after it was sent: its effect is unknown."""
 
 
 def _digest(server: str, name: str, tool: Mapping[str, Any]) -> str | None:
