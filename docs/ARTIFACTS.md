@@ -73,8 +73,11 @@ paths must be relative, bounded and free of empty, dot, parent or control-charac
 segments. The control ID starts with `artifact-`, distinct from the worker's
 `art-` snapshot ID. Publishing changed bytes at the same scoped path appends a
 revision with a parent, SHA-256, exact size, media type and timestamp. Publishing
-the same hash/size as the current head retains that revision and appends an
-attributed `artifact.reproduced` event. Its original revision metadata stays intact.
+the same hash, size and media type as the current head retains that revision and
+appends an attributed `artifact.reproduced` event. Its original revision metadata stays
+intact. The same bytes published with another media type are a new revision, so a
+receipt and its worker snapshot always agree on the media type the worker's
+acknowledgement repeats.
 The publication still makes the artifact a result (RA-9, RA-37): its receipt pins that
 revision, so a file a call recorded and the agent then published unchanged is listed
 under results.
@@ -315,7 +318,9 @@ refusal, which the publisher keeps beside the held receipt
 (`ArtifactPublicationOutcome.refused`), so a path with no file is `not_found` and a
 directory `invalid_request`, as a path outside the workspace is; `internal` for a
 `failed` receipt; otherwise `unavailable`, for a worker or store that could not finish
-it, whose message says the call may be made again. A replay of the same operation
+it, whose message says the call may be made again, unless the store refused the bytes
+for a cause it names with whether retrying helps ([held reservations](#held-reservations)).
+A replay of the same operation
 after a refusal finds the held intent, which is never published again under that
 operation, and answers `unavailable`. For
 `path` the entry is the result's `published`, or the call's `error`; for `paths`,
@@ -363,11 +368,44 @@ artifact content reads stay bounded by the caller's limit. Logical budgets do no
 usage or total process RSS; operation retries, receipts and revision bytes consume
 their documented retention budgets. Durable transfer reservations count against
 retained headroom. Logical bytes charge every retained revision; a reproduction
-adds none, even when hashes deduplicate physically. Failed metadata commits after
-blob installation leave the blob and reservation charged. Crashes can leave staged
-files and reservations; there is no automatic GC, purge or retention UI. Explicit
-operator recovery must prove inactivity and lack of references before removal.
+adds none, even when hashes deduplicate physically. A failure before a commit, after
+its blob was installed, keeps the blob and, unless a committed revision references the
+blob, its reservation charged ([held reservations](#held-reservations)). Crashes can
+leave staged files and reservations; there is no automatic GC, purge or retention UI.
 See [durable artifact blobs](specs/durable-artifact-blobs.md).
+
+### Held reservations
+
+A transfer slot is a scarce resource: a project may hold two transfers at once and the
+store four (`artifact_transfers`), and the same for original uploads
+(`user_upload_transfers`); the worker admits two captures per environment and four in
+all (capture leases, above). A reservation that outlives its owner refuses the
+project's transfers for good, so each one names its owner and when it was made, and
+the code gives it back on its own failures:
+
+- A publication's reservation records its session and operation and its time
+  (control store version 95; one made before keeps no owner and the time of the
+  upgrade). It is `active` while its transfer runs. After a failure the code raised
+  itself before the commit, the publisher releases it when no blob was installed, or
+  when a committed revision or upload already references the blob, which charges its
+  bytes; otherwise it is `orphaned`: its bytes stay charged against the retention quota
+  until it is released, but it takes no slot. A later commit of the same bytes in the
+  project, whose revision references the blob, releases the project's orphaned
+  reservations of them. A crash, or a store that fails at that moment, leaves the
+  reservation `active`.
+- An upload's reservation records its time the same way. A failure once its bytes are
+  pinned releases it when a committed upload or revision references them, and orphans
+  it otherwise; a retry of the same upload ID takes it over again, taking a slot.
+- A refusal names its cause and says whether retrying helps: `2 transfers of project p
+  held since 2026-11-28 04:32:57 UTC by operations …; retrying will not help until they
+  are released` when the slots are held past `HELD_SECONDS` (600 s, longer than any
+  transfer may take) or by reservations with no recorded owner, and `…; they are in
+  progress: retry when they finish` otherwise; a quota refusal says retrying will not
+  help until an operator frees space or raises the quota. `publish` then omits its
+  usual "the call may be made again".
+- `room()` counts the slots too, so recording records a file whose transfer no slot
+  would admit by its hash and size (`content_note: admission`) rather than capture it
+  in the worker for nothing.
 
 ## Revisions without bytes, tombstones and recorded files
 
@@ -375,11 +413,13 @@ Besides published revisions, the inventory records (research artifacts, RA-31 to
 RA-34):
 
 - a file's SHA-256 and size without its bytes, with `content_retained: false` and
-  `content_note` `too_large` or `quota` (`record_metadata`). Its hash came from the file
-  read in the sandbox (`hash_source: sandbox`), which the platform cannot check, unlike a
-  captured revision's (`capture`). Its content read refuses, saying the bytes were not
-  kept; the same hash and size as the head adds only a reproduction, but bytes kept
-  later after a hash-only head are a new revision;
+  `content_note` `too_large` (larger than a revision may keep), `quota` (the project's
+  retention quota was full) or `admission` (no transfer of its bytes was admitted: the
+  transfer slots were held) (`record_metadata`, `finish_unretained`). Its hash came from
+  the file read in the sandbox (`hash_source: sandbox`), which the platform cannot check,
+  unlike a captured revision's (`capture`). Its content read refuses, saying the bytes
+  were not kept and why; the same hash, size and media type as the head adds only a
+  reproduction, but bytes kept later after a hash-only head are a new revision;
 - a tombstone for a deleted file (`record_deletion`): a revision with `deleted: true`,
   no bytes, and an `artifact.deleted` event, checked against the budget like any
   revision; nothing when the path has no live artifact. Earlier revisions stay readable, and content written again later is a new
@@ -390,7 +430,8 @@ deleted during an execution, which it names with the attempt's end) or
 `declared_result` beside `agent_publication`, with the run's role, its parent run and
 delegation for a delegated run. None claims the execution wrote the file. The
 consistency review sees a revision without bytes, or a tombstone, as `unavailable`
-evidence with that reason, and counts it as a change.
+evidence with that reason (for one without bytes: the file exists, with its SHA-256 and
+size, but its bytes were not kept, and why), and counts it as a change.
 
 ## Recording the files calls write
 
@@ -410,6 +451,9 @@ before the result goes back to the model, it records the files the worker report
   per answer), so a replay finds the first receipt; a
   larger file, or one the budget has no room for, is recorded with its hash and size
   (read through the worker, which hashes the whole file) and `content_retained: false`.
+  So is one whose transfer no slot would admit (`admission`), and one whose transfer the
+  store refused anyway, by the hash and size of its worker snapshot: the file stays in
+  the record, which the result check, `view_image` and the review read.
   When the project's revision count is full, recording stops.
 - A deleted file that is a live artifact gets a tombstone.
 - One call tries at most 100 files, tombstones and failures included, and keeps at most
@@ -419,8 +463,9 @@ before the result goes back to the model, it records the files the worker report
   recorded, and one the inventory refused are counted as left out, by reason. The source is `execution_record`, with the run's role, parent run and
   delegation, the tool call, the model the gateway named, and the execution with its
   attempt's end; it says the worker reported the file, not that the call wrote it.
-- The call's record keeps `recorded_files` (counts, the files left out by reason, and
-  up to 100 entries), the model's result carries the counts, and the run's record
+- The call's record keeps `recorded_files` (counts, the files left out by reason, up to
+  100 entries, and under `unrecorded` up to 100 of the files left out, each with its
+  reason and what the store said), the model's result carries the counts, and the run's record
   keeps up to 200 of its recorded files with their total in `summaries["files"]`.
   Recording never fails a call: if it stops part way, the files recorded before stay,
   and the report says it stopped.
@@ -432,7 +477,9 @@ the job and its execution; the notice carries the counts. A notice made again, a
 a run that failed, records them again, which keeps the first revisions. A delegated
 run's calls record files the same way. Its delegation's outcome lists them (RA-36) and,
 for a task, pins the result files it declared, each one a revision its own calls made
-(RA-38; [research artifacts](specs/research-artifacts.md)). The GUI's artifact list shows
+(RA-38; [research artifacts](specs/research-artifacts.md)); a result file its calls wrote
+that recording left out is refused as written but not recorded, with the reason, not as
+a file they did not write. The GUI's artifact list shows
 results first and every other recorded file under **All files**, the most recently
 changed first, with who made each latest revision; it filters by session, run and a
 path's text ([workspace](WORKSPACE.md); RA-37).

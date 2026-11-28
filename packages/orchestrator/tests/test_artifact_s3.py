@@ -273,8 +273,11 @@ async def test_unknown_put_keeps_reservation_and_retry_uses_original_worker_snap
         remote.put_failure = True
         first = await publisher.publish(request, "op1", tool_call="call1")
         assert first.receipt.state == "held"
+        # Installed with no committed reference: still charged, but taking no slot.
         with documents.control.read() as tx:
-            assert tx.sql.execute("SELECT count(*) FROM artifact_transfers").fetchone()[0] == 1
+            assert tx.sql.execute("SELECT state FROM artifact_transfers").fetchall() == [
+                ("orphaned",)
+            ]
         assert inventory.list("p1").entries == ()
         worker.data = b"changed mutable path"
         remote.put_failure = False
@@ -283,9 +286,9 @@ async def test_unknown_put_keeps_reservation_and_retry_uses_original_worker_snap
         assert second.receipt.revision is not None
         assert inventory.content("p1", second.receipt.revision) == b"original"
         assert worker.publishes == 1
-        # The earlier uncertain transfer stays charged until explicit recovery.
+        # The revision now references the blob, which releases the earlier reservation.
         with documents.control.read() as tx:
-            assert tx.sql.execute("SELECT count(*) FROM artifact_transfers").fetchone()[0] == 1
+            assert tx.sql.execute("SELECT count(*) FROM artifact_transfers").fetchone()[0] == 0
     finally:
         await publisher.aclose()
         documents.close()
@@ -371,7 +374,7 @@ def test_cli_archives_references_only_then_evicts_and_reopens_pins(tmp_path, rem
     orphan = write(inventory.blobs, b"unreferenced orphan")
     staging = inventory.blobs.root / "staging" / "owned-partial"
     staging.write_bytes(b"do not sweep")
-    held = inventory.reserve_transfer("p1", 10, "a" * 64)
+    held = inventory.reserve_transfer("p1", 10, "a" * 64, actor="s1", operation="held")
     base = ["--database", str(database)]
     try:
         assert (

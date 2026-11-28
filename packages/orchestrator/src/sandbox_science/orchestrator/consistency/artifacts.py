@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Final, Literal, cast
 from pydantic import Field, ValidationError
 
 from sandbox_science.contracts.artifact_inventory import (
+    NOT_KEPT,
     ArtifactEvent,
     ArtifactLink,
     ArtifactPublicationSource,
@@ -142,7 +143,11 @@ def project_artifact(
     if revision.deleted:
         available, reason = "unavailable", "the file was deleted"
     elif not revision.content_retained:
-        available, reason = "unavailable", f"the bytes were not kept ({revision.content_note})"
+        why = NOT_KEPT.get(revision.content_note or "", "the store did not keep them")
+        available, reason = (
+            "unavailable",
+            f"the file exists, with its SHA-256 and size, but its bytes were not kept: {why}",
+        )
     elif not text_media(reference.media_type):
         available, reason = "binary", "media type is outside the raw text evidence allowlist"
     elif reference.size > TEXT_BYTES:

@@ -1149,7 +1149,10 @@ class Toolbox:
             else:
                 report = recorded.summary()
                 if report is not None:
-                    outcome.record["recorded_files"] = {**report, "files": recorded.files[:100]}
+                    kept: dict[str, Any] = {**report, "files": recorded.files[:100]}
+                    if recorded.unrecorded:
+                        kept["unrecorded"] = recorded.listed()  # the files left out, by path
+                    outcome.record["recorded_files"] = kept
                     if not entry.whole:
                         outcome.text = with_recorded(outcome.text, report)
         if entry.whole:
@@ -2306,14 +2309,15 @@ def _held(path: str, outcome: ArtifactPublicationOutcome) -> dict[str, str]:
     """A publication the inventory kept no revision of, as the model reads its error,
     naming the path: the worker's refusal as it gave it (``not_found`` for no file,
     ``invalid_request`` for a directory); ``internal`` for a ``failed`` receipt; else
-    ``unavailable``, which says the call may be made again."""
+    ``unavailable``, which says the call may be made again, unless the store's refusal
+    said whether retrying helps, which its message names with the cause."""
     receipt = outcome.receipt
     message = f"{path}: {receipt.message or f'the publication was {receipt.state}'}"
     if outcome.refused is not None:
         kind = outcome.refused
     else:
         kind = ErrorKind.UNAVAILABLE if receipt.state == "held" else ErrorKind.INTERNAL
-    if kind == ErrorKind.UNAVAILABLE:
+    if kind == ErrorKind.UNAVAILABLE and outcome.retry is None:
         message += "; the worker or the store could not finish it, and the call may be made again"
     return {"kind": kind.value, "message": message}
 

@@ -8,7 +8,7 @@ import logging
 import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Literal, TypeVar
+from typing import Any, TypeVar
 
 from pydantic import ValidationError
 
@@ -19,12 +19,20 @@ from sandbox_science.contracts.artifact_inventory import (
     ArtifactRevision,
     ArtifactRevisionRef,
     ArtifactSnapshot,
+    ContentNote,
 )
 
 from .aio import OwnedExecutor, owned
 from .artifact_blobs import Blob, BlobWriter
 from .artifact_retention import RetentionDrain, RetentionOutbox, drain
-from .artifacts import ArtifactInventory, ArtifactOperation, ExecutionReplay, Room, scoped_path
+from .artifacts import (
+    ArtifactInventory,
+    ArtifactOperation,
+    ExecutionReplay,
+    Room,
+    TransferRefusedError,
+    scoped_path,
+)
 from .documents.errors import DocumentError
 from .worker_client import WorkerAPIError, WorkerClient
 
@@ -42,6 +50,12 @@ class ArtifactPublicationOutcome:
     """The kind of the worker's definite refusal that held this publication, such as
     ``not_found`` for a path with no file; ``None`` when the outcome is unknown, the
     store held it, or it was recorded."""
+    unkept: ContentNote | None = None
+    """Why the store's transfer admission or retention quota refused the bytes
+    (``admission``, ``quota``), which the receipt's message names; ``None`` otherwise."""
+    retry: bool | None = None
+    """Whether that refusal says retrying can succeed without an operator: only while
+    the slots are held by transfers in progress. ``None`` for any other outcome."""
 
 
 class ArtifactPublisher:
@@ -141,7 +155,7 @@ class ArtifactPublisher:
         sha256: str,
         size: int,
         media_type: str,
-        note: Literal["too_large", "quota"],
+        note: ContentNote,
     ) -> ArtifactReceipt:
         return await self._sql(
             lambda: self.inventory.finish_execution_metadata(
@@ -152,6 +166,22 @@ class ArtifactPublisher:
                 size=size,
                 media_type=media_type,
                 note=note,
+            )
+        )
+
+    async def finish_unretained(
+        self,
+        source: ArtifactPublicationSource,
+        operation: str,
+        path: str,
+        worker: ArtifactRef,
+        note: ContentNote,
+        media_type: str | None = None,
+    ) -> ArtifactReceipt:
+        """Record a pinned transfer the store refused by its snapshot's hash and size."""
+        return await self._sql(
+            lambda: self.inventory.finish_unretained(
+                source, operation, path, media_type, worker, note
             )
         )
 
@@ -200,7 +230,7 @@ class ArtifactPublisher:
         sha256: str,
         size: int,
         media_type: str,
-        note: Literal["too_large", "quota"],
+        note: ContentNote,
     ) -> tuple[ArtifactRevisionRef, bool]:
         """A revision with the file's hash and size, without its bytes."""
         return await self._sql(
@@ -267,6 +297,7 @@ class ArtifactPublisher:
         worker: ArtifactRef | None = None
         transfer: str | None = None
         staged: BlobWriter | None = None
+        committed = False
         try:
             self._binding()
             state = await self._sql(
@@ -311,7 +342,11 @@ class ArtifactPublisher:
                 raise ValueError("artifact exceeds retained byte allowance")
             transfer = await self._sql(
                 lambda: self.inventory.reserve_transfer(
-                    self.context.project_id, snapshot.size, snapshot.sha256
+                    self.context.project_id,
+                    snapshot.size,
+                    snapshot.sha256,
+                    actor=self.context.session_id,
+                    operation=operation,
                 )
             )
             staged = await self._sql(
@@ -338,6 +373,7 @@ class ArtifactPublisher:
                     transfer=reservation,
                 )
             )
+            committed = True
             return ArtifactPublicationOutcome(worker, receipt)
         except (
             WorkerAPIError,
@@ -354,6 +390,7 @@ class ArtifactPublisher:
             refused = (
                 error.kind if isinstance(error, WorkerAPIError) and not error.uncertain else None
             )
+            refusal = error if isinstance(error, TransferRefusedError) else None
             receipt = ArtifactReceipt(state="held", operation_id=operation, message=message)
             try:
                 receipt = await self._sql(
@@ -377,16 +414,33 @@ class ArtifactPublisher:
                         ]
                     }
                 )
-            return ArtifactPublicationOutcome(worker, receipt, refused)
+            return ArtifactPublicationOutcome(
+                worker,
+                receipt,
+                refused,
+                unkept=None if refusal is None else refusal.note,
+                retry=None if refusal is None else refusal.retry,
+            )
         finally:
+            installed = staged.expected if staged is not None and staged.installed else None
             if staged is not None:
                 await self._sql(staged.discard)
-            # An installed blob without a committed reference stays charged. A
-            # crash or DB failure is not permission to remove possibly used bytes.
-            if transfer is not None and (staged is None or not staged.installed):
-                await self._sql(
-                    lambda: self.inventory.release_transfer(self.context.project_id, transfer)
+            if transfer is not None and not committed:
+                await self._release(transfer, installed)
+
+    async def _release(self, transfer: str, installed: Blob | None) -> None:
+        """Give back a reservation after a failure before its commit: released, or, when
+        its installed blob has no committed reference, orphaned, so that it takes no slot
+        while its bytes stay charged. Possibly used bytes are never removed. A store that
+        fails here leaves it active, for an operator to release."""
+        try:
+            await self._sql(
+                lambda: self.inventory.release_transfer(
+                    self.context.project_id, transfer, installed=installed
                 )
+            )
+        except (DocumentError, ValidationError, ValueError, sqlite3.DatabaseError) as error:
+            _log.error("transfer reservation %s stays held (%s)", transfer, type(error).__name__)
 
     async def aclose(self) -> None:
         """Stop admission and drain actual admitted tasks, under repeated cancellation.

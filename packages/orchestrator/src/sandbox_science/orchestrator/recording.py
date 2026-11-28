@@ -4,13 +4,14 @@ artifacts, RA-27 to RA-35).
 
 After a call ends, the recorder takes the files the worker reported written and
 deleted, leaves out the project's ignore patterns, and records each one: its bytes up
-to 1 GiB while the project's budget allows, otherwise its hash and size; a deleted
-artifact gets a tombstone. One call records at most 100 files and 2 GiB of bytes; what
-it leaves out, and why, is reported with the call. A project that records results only
-records nothing here. The worker reported the files written while the call ran; that
-is what a revision says, never that the call wrote them (RA-34). Files the worker did
-not attribute to the call, and any file in another session's upload area, are not
-recorded as the call's.
+to 1 GiB while the project's budget allows and a transfer of them is admitted,
+otherwise its hash and size, with the reason; a deleted artifact gets a tombstone. One
+call records at most 100 files and 2 GiB of bytes; what it leaves out, and why, is
+reported with the call, and the call's record names each file left out with its reason.
+A project that records results only records nothing here. The worker reported the
+files written while the call ran; that is what a revision says, never that the call
+wrote them (RA-34). Files the worker did not attribute to the call, and any file in
+another session's upload area, are not recorded as the call's.
 """
 
 from __future__ import annotations
@@ -23,7 +24,7 @@ import posixpath
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Any, Final, Literal
+from typing import Any, Final
 
 from sandbox_science.contracts import (
     Execution,
@@ -34,9 +35,11 @@ from sandbox_science.contracts import (
     ReadFileRequest,
 )
 from sandbox_science.contracts.artifact_inventory import (
+    NOT_KEPT,
     ArtifactPublicationSource,
     ArtifactReceipt,
     ArtifactRevisionRef,
+    ContentNote,
     artifact_path,
 )
 from sandbox_science.contracts.context import other_sessions_upload
@@ -59,6 +62,8 @@ MAX_HASHED: Final = 4 * 1024**3
 """The largest file hashed; a larger one is a gap (RA-31)."""
 MAX_LISTED: Final = 200
 """Recorded files a run keeps the list of (RA-36)."""
+MAX_REASON: Final = 600
+"""Characters of the reason a call's record gives for one file it left out."""
 _TERMINAL: Final = {
     ExecutionState.SUCCEEDED: "succeeded",
     ExecutionState.FAILED: "failed",
@@ -141,11 +146,28 @@ class Recorded:
     files: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
     left_out: Counter[str] = field(default_factory=Counter[str])
     """Files not recorded, by reason."""
+    unrecorded: dict[str, str] = field(default_factory=dict[str, str])
+    """Up to ``MAX_FILES`` of those files, each with its reason, for the call's record:
+    the files it wrote that no revision names (``unrecorded``)."""
     incomplete: bool = False
     failed: str | None = None
     """Why recording stopped part way; the files recorded before stay."""
     unattributed: int = 0
     """Files not recorded as the call's, since the worker did not attribute them to it."""
+
+    def leave(self, paths: Sequence[str], reason: str, detail: str | None = None) -> None:
+        """``paths`` are left out for ``reason``, which counts them; each one's record
+        says ``detail`` too, such as what the store said."""
+        if not paths:
+            return
+        self.left_out[reason] += len(paths)
+        said = f"{reason}: {detail}" if detail else reason
+        for path in paths[: max(0, MAX_FILES - len(self.unrecorded))]:
+            self.unrecorded.setdefault(path, said[:MAX_REASON])
+
+    def listed(self) -> list[dict[str, str]]:
+        """The files left out, as the call's record names them."""
+        return [{"path": path, "reason": reason} for path, reason in self.unrecorded.items()]
 
     def summary(self) -> dict[str, Any] | None:
         """The call's report for the model and its record; ``None`` when nothing happened."""
@@ -239,7 +261,7 @@ class FileRecorder:
             settings = self.settings.get(self.context.project_id)
         except DocumentError:
             _log.exception("the project's file settings could not be read")
-            recorded.left_out["settings unavailable"] += len(written.paths) + len(written.deleted)
+            recorded.leave([*written.paths, *written.deleted], "settings unavailable")
             return
         if settings.recording == "results":
             return
@@ -247,8 +269,7 @@ class FileRecorder:
         # Matching is bounded, but a thousand paths are still kept off the event loop.
         paths, unusable = await asyncio.to_thread(_kept, rules, written.paths)
         gone, unusable_gone = await asyncio.to_thread(_kept, rules, written.deleted)
-        if unusable + unusable_gone:
-            recorded.left_out["a name no artifact can have"] += unusable + unusable_gone
+        recorded.leave([*unusable, *unusable_gone], "a name no artifact can have")
         execution = written.execution
         attribution: dict[str, Any] = {
             "kind": "execution_record",
@@ -281,7 +302,7 @@ class FileRecorder:
         for path in [p for p in paths if p in written.earlier and p not in prior]:
             refusal = await self._unchanged(path, written.earlier[path])
             if refusal is not None:
-                recorded.left_out[refusal] += 1
+                recorded.leave([path], refusal)
                 paths.remove(path)
         sizes, unlisted = await self._sizes([path for path in paths if path not in prior])
         budget = MAX_BYTES
@@ -289,7 +310,7 @@ class FileRecorder:
         attempts = 0
         for index, path in enumerate(paths):
             if attempts >= MAX_FILES:
-                recorded.left_out["over the 100-file limit of a call"] += len(paths) - index
+                recorded.leave(paths[index:], "over the 100-file limit of a call")
                 break
             attempts += 1  # every file tried counts, recorded or not
             replay = prior.get(path)
@@ -301,10 +322,10 @@ class FileRecorder:
                         )
                     except (WorkerAPIError, DocumentError, ValueError) as error:
                         _log.warning("resuming recorded transfer %s failed: %s", path, error)
-                        recorded.left_out["could not be recorded"] += 1
+                        recorded.leave([path], "could not be recorded", str(error))
                         continue
-                    if entry is None:
-                        recorded.left_out["original transfer remains held"] += 1
+                    if isinstance(entry, str):
+                        recorded.leave([path], "original transfer remains held", entry)
                     else:
                         if entry["content_retained"]:
                             budget -= entry["size"]
@@ -323,49 +344,50 @@ class FileRecorder:
                         budget = max(0, budget - entry["size"])
                     recorded.files.append(entry)
                 elif receipt.state != "failed":
-                    recorded.left_out[receipt.message or "execution capture unavailable"] += 1
+                    recorded.leave([path], receipt.message or "execution capture unavailable")
                 continue
             size = sizes.get(path)
             if size is None:
-                recorded.left_out[unlisted.get(path, "gone, or not a regular file")] += 1
+                recorded.leave([path], unlisted.get(path, "gone, or not a regular file"))
                 continue
             if size > MAX_HASHED:
-                recorded.left_out["larger than 4 GiB"] += 1
+                recorded.leave([path], "larger than 4 GiB")
                 continue
             try:
                 room = await self.publisher.room(size, requires_operation=execution is not None)
                 if room == "full":
-                    recorded.left_out["the project's artifact storage is full"] += (
-                        len(paths) - index
-                    )
+                    recorded.leave(paths[index:], "the project's artifact storage is full")
                     break
                 if room == "content" and size > budget:
                     room = "metadata"
+                note: ContentNote = (
+                    "too_large" if size > limit else "admission" if room == "admission" else "quota"
+                )
                 entry = await (
                     self._content(path, key, tool_call, model, attribution, budget)
                     if room == "content"
-                    else self._metadata(source, key, path, "too_large" if size > limit else "quota")
+                    else self._metadata(source, key, path, note)
                 )
             except (WorkerAPIError, DocumentError, ValueError) as error:
                 _log.warning("recording %s failed: %s", path, error)
-                recorded.left_out["could not be recorded"] += 1
+                recorded.leave([path], "could not be recorded", str(error))
                 continue
-            if entry is None:
-                recorded.left_out["could not be recorded"] += 1
+            if entry is None or isinstance(entry, str):
+                recorded.leave([path], "could not be recorded", entry)
                 continue
             if entry["content_retained"]:
                 budget -= entry["size"]  # the bytes kept, which the transfer bounded
             recorded.files.append(entry)
         for index, path in enumerate(gone):
             if attempts >= MAX_FILES:
-                recorded.left_out["over the 100-file limit of a call"] += len(gone) - index
+                recorded.leave(gone[index:], "over the 100-file limit of a call")
                 break
             attempts += 1
             try:
                 entry = await self._deletion(source, key, path)
             except (DocumentError, ValueError) as error:
                 _log.warning("recording the deletion of %s failed: %s", path, error)
-                recorded.left_out["could not be recorded"] += 1
+                recorded.leave([path], "could not be recorded", str(error))
                 continue
             if entry is not None:
                 recorded.files.append(entry)
@@ -418,7 +440,10 @@ class FileRecorder:
         model: str | None,
         attribution: dict[str, Any],
         budget: int,
-    ) -> dict[str, Any] | None:
+    ) -> dict[str, Any] | str:
+        """The file's revision with its bytes; when the store's transfer admission or
+        quota refuses them, its revision by the hash and size the worker's snapshot gave,
+        which says why the bytes were not kept (RA-31, RA-32); else why it was held."""
         artifact_path(path)
         operation = self._content_operation(key, path)
         outcome = await self.publisher.publish(
@@ -430,14 +455,24 @@ class FileRecorder:
             max_bytes=budget,  # a grown file cannot pass the call's limit
         )
         receipt = outcome.receipt
+        source = self.publisher.source(tool_call, model, **attribution)
         if receipt.state != "recorded" and "publisher binding" in receipt.message:
-            source = self.publisher.source(tool_call, model, **attribution)
             replay = await self.publisher.prior_execution(operation, path, source)
             if replay is not None:
                 receipt = replay.receipt
+        if receipt.state != "recorded" and outcome.unkept is not None and outcome.worker:
+            receipt = await self.publisher.finish_unretained(
+                source, operation, path, outcome.worker, outcome.unkept
+            )
+            _log.warning(
+                "recorded %s without its bytes (%s): %s",
+                path,
+                NOT_KEPT[outcome.unkept],
+                outcome.receipt.message,
+            )
         if receipt.state != "recorded" or receipt.revision is None:
             _log.warning("recording %s was held: %s", path, receipt.message)
-            return None
+            return receipt.message or f"the publication was {receipt.state}"
         return _entry(
             path,
             receipt.revision,
@@ -454,7 +489,7 @@ class FileRecorder:
         source: ArtifactPublicationSource,
         key: str,
         path: str,
-        note: Literal["too_large", "quota"],
+        note: ContentNote,
     ) -> dict[str, Any] | None:
         artifact_path(path)
         operation = self._content_operation(key, path)
@@ -596,14 +631,14 @@ def with_recorded(text: str, report: dict[str, Any]) -> str:
     return f"{text}\n[recorded files: {json.dumps(report, ensure_ascii=False)}]"
 
 
-def _kept(rules: IgnoreRules, paths: Sequence[str]) -> tuple[list[str], int]:
-    """The paths the patterns keep, and how many have a name nothing can match."""
+def _kept(rules: IgnoreRules, paths: Sequence[str]) -> tuple[list[str], list[str]]:
+    """The paths the patterns keep, and those with a name nothing can match."""
     kept: list[str] = []
-    unusable = 0
+    unusable: list[str] = []
     for path in paths:
         try:
             if not rules.ignores(path):
                 kept.append(path)
         except ValueError:
-            unusable += 1
+            unusable.append(path)
     return kept, unusable
