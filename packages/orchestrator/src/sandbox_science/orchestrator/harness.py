@@ -2456,6 +2456,8 @@ class Harness:
                 clock=self.clock,
             )
             bundles.append(caps.questions(questions))
+            if reviews is not None:
+                reviews.asks = True  # its final review is told the run could ask the user
         # A delegated run's cells run in kernels of its own, which stop when it ends
         # (PD-37); a main run uses the session's, and its kernel check closes those its
         # session's earlier runs left (PD-40) at its first observation of a connected

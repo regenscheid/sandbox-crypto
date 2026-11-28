@@ -114,19 +114,30 @@ REFUSED_ERRORS: Final = 4
 
 
 def why_refused(error: ValidationError | DocumentError) -> str:
-    """Why the reviewer's final output was refused, in a line: each field and what was
-    wrong with it, as the check found it, without the output's own text, at most
-    ``REFUSED_ERRORS`` of them and 500 characters."""
+    """Why the reviewer's final output was refused, in a line of the platform's own words:
+    each field and what was wrong with it, as the check found it, at most
+    ``REFUSED_ERRORS`` of them. Nothing of the output is quoted: a field it named that
+    ``ReviewerFinish`` does not take is "another field", and any character but printable
+    ASCII is a ``?``, within 500 characters."""
     if isinstance(error, DocumentError):
-        return clipped(error.message, 500)
-    found = error.errors(include_url=False, include_context=False, include_input=False)
-    parts = [
-        ": ".join(part for part in (".".join(str(p) for p in e["loc"]), e["msg"]) if part)
-        for e in found[:REFUSED_ERRORS]
-    ]
-    if len(found) > REFUSED_ERRORS:
-        parts.append(f"and {len(found) - REFUSED_ERRORS} more")
-    return clipped("; ".join(parts), 500)
+        found_text = error.message
+    else:
+        found = error.errors(include_url=False, include_context=False, include_input=False)
+        parts: list[str] = []
+        for entry in found[:REFUSED_ERRORS]:
+            place = entry["loc"]
+            known = bool(place) and place[0] in ReviewerFinish.model_fields
+            where = (
+                ".".join(str(p) for p in place)
+                if known and all(type(p) is int for p in place[1:])
+                else ("another field" if place else "")
+            )
+            parts.append(": ".join(part for part in (where, entry["msg"]) if part))
+        if len(found) > REFUSED_ERRORS:
+            parts.append(f"and {len(found) - REFUSED_ERRORS} more")
+        found_text = "; ".join(parts)
+    shown = "".join(c if " " <= c <= "~" else "?" for c in found_text)
+    return shown if len(shown) <= 500 else shown[:497] + "..."
 
 
 def schema(name: str, description: str, properties: Json, required: list[str]) -> ToolSpec:
@@ -495,7 +506,7 @@ class ReviewerRunner:
                 "capped",
                 f"The review's time budget ended: {self.config.time_seconds:g} seconds"
                 f"{await self._calls()}. Recorded findings are retained.",
-                cap=True,
+                limit="time",
             )
         except asyncio.CancelledError:
             await self._finish("dropped", "The live reviewer task ended before a durable outcome.")
@@ -535,7 +546,14 @@ class ReviewerRunner:
         }
         if is_final(self.record) and self.record["kind"] != "confirmation":
             # The run's final review: its new items are listed newest first (CR-48).
-            opening["final"] = {"order": "newest first"}
+            # Whether the run could ask the user, which a finding on a limit of the
+            # user's turns on (CR-48 as amended).
+            classifier = self.record.get("classifier")
+            asks = isinstance(classifier, dict) and cast(Json, classifier).get("ask_user") is True
+            opening["final"] = {
+                "order": "newest first",
+                "ask_user": "offered" if asks else "not offered",
+            }
         if not self.chronological_complete:
             opening["coverage_instruction"] = (
                 "Later review-feed records are outside this bounded snapshot. Do not infer "
@@ -560,7 +578,8 @@ class ReviewerRunner:
         for _ in range(self.config.max_turns):
             if self.last is not None:
                 # It was told its last call had come, and that call gave no verdict.
-                await self._finish("capped", await self._spent(self.last, messages), cap=True)
+                limit, why = await self._spent(self.last, messages)
+                await self._finish("capped", why, limit=limit)
                 return
             encoded = dump(messages)
             self.growth = max(self.growth, len(encoded) - size)
@@ -570,7 +589,7 @@ class ReviewerRunner:
                     f"The review's context reached {len(encoded):,} characters, over its "
                     f"{self.config.max_input_chars:,}-character bound{await self._calls()}. "
                     "Recorded findings are retained.",
-                    cap=True,
+                    limit="context",
                 )
                 return
             native_bytes = sum(
@@ -585,7 +604,7 @@ class ReviewerRunner:
                     f"{native_bytes:,} bytes, over its "
                     f"{REVIEWER_MAX_REPLAY_NATIVE_BYTES:,}-byte confined transport "
                     f"budget{await self._calls()}. Recorded findings are retained.",
-                    cap=True,
+                    limit="replay",
                 )
                 return
             await self._budget(messages, encoded)
@@ -602,10 +621,10 @@ class ReviewerRunner:
                 prompt_provenance=bundle.provenance,
             )
             if reservation is None:
-                why = await threaded(
+                limit, why = await threaded(
                     self.store.refusal, self.project, self.session, self.review, estimate
                 )
-                await self._finish("capped", why + " Recorded findings are retained.", cap=True)
+                await self._finish("capped", why + " Recorded findings are retained.", limit=limit)
                 return
             await threaded(self.store.renew, self.project, self.session, self.review, self.owner)
             clock = asyncio.get_running_loop().time
@@ -736,14 +755,17 @@ class ReviewerRunner:
                 # says which were (CR-49).
                 outcome = "inconclusive"
             await self._finish(
-                outcome, finish.summary, cap=finish.cap_reached, unreviewed=finish.unreviewed
+                outcome,
+                finish.summary,
+                limit="findings" if finish.cap_reached else None,
+                unreviewed=finish.unreviewed,
             )
             return
         await self._finish(
             "capped",
             f"The review's call limit was reached: {self.config.max_turns} calls without an "
             "outcome. Recorded findings are retained.",
-            cap=True,
+            limit="calls",
         )
 
     async def _profile(self) -> None:
@@ -817,19 +839,18 @@ class ReviewerRunner:
             owner=self.owner,
         )
 
-    async def _spent(self, limit: str, messages: Sequence[Message]) -> str:
-        """Why a review whose announced last call gave no verdict ended: the limit's
-        refusal, as the store words it, or the estimated bound's."""
+    async def _spent(self, limit: str, messages: Sequence[Message]) -> tuple[str, str]:
+        """Why a review whose announced last call gave no verdict ended: the limit, as the
+        store finds it for those it counts, and the store's words or the estimated
+        bound's."""
         if limit in ("calls", "calls_per_hour", "tokens"):
             estimate = self._estimate(messages, dump(messages))
-            return (
-                await threaded(
-                    self.store.refusal, self.project, self.session, self.review, estimate
-                )
-                + " Recorded findings are retained."
+            found, why = await threaded(
+                self.store.refusal, self.project, self.session, self.review, estimate
             )
+            return found, why + " Recorded findings are retained."
         bound = "context bound" if limit == "context" else "time budget"
-        return (
+        return limit, (
             f"The review's {bound} left no call after its last{await self._calls()}, which "
             "gave no verdict. Recorded findings are retained."
         )
@@ -844,13 +865,14 @@ class ReviewerRunner:
         outcome: Literal["passed", "findings", "inconclusive", "capped", "failed", "dropped"],
         summary: str,
         *,
-        cap: bool = False,
+        limit: str | None = None,
         unreviewed: Sequence[str] = (),
     ) -> None:
-        """End the review. With a verdict it covers its window up to the first item it
-        names ``unreviewed``, and once it was given a budget notice, up to the first it did
-        not examine; a review without a verdict, or that covered nothing, leaves its window
-        to be reviewed again (CR-31, CR-34 as amended)."""
+        """End the review, ``capped`` when a ``limit`` ended it, which its record names.
+        With a verdict it covers its window up to the first item it names ``unreviewed``,
+        and once it was given a budget notice, up to the first it did not examine; a review
+        without a verdict, or that covered nothing, leaves its window to be reviewed again
+        (CR-31, CR-34 as amended)."""
         try:
             await threaded(
                 self.store.finish,
@@ -860,9 +882,10 @@ class ReviewerRunner:
                 self.owner,
                 outcome,
                 summary,
-                cap_reached=cap,
+                cap_reached=limit is not None,
                 unreviewed=unreviewed,
                 exhausted=bool(self.told),
+                limit=limit,
             )
         except DocumentError as error:
             # An expired/recovered owner cannot overwrite the replacement's outcome.

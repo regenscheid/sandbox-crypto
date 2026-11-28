@@ -266,8 +266,9 @@ async def test_with_no_calls_left_this_hour_the_work_waits_as_one_review(store) 
         claim(reviews, f"Later step {n}.", key=f"later{n}")
         assert reviews.dispatch("p", "s", "terminal", **start) is None
     listing = reviews.listing("p", "s")
-    assert listing["waiting"] == {"reason": "calls_per_hour", "calls": 4, "running": 0,
-                                  "needed": 4, "limit": 4, "since": now[0]}  # fmt: skip
+    assert listing["waiting"] == {"reason": "calls_per_hour", "type": "terminal", "calls": 4,
+                                  "running": 0, "needed": 4, "limit": 4,
+                                  "since": now[0]}  # fmt: skip
     assert len(deferrals(documents)) == 1
     now[0] += 3601
     assert reviews.due("p", "s")

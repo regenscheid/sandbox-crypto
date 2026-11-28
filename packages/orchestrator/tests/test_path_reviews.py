@@ -2,58 +2,80 @@
 """What a review can do and see, where it depends on what the review does not control,
 walked end to end (consistency review CR-31, CR-33, CR-42, CR-48 and CR-49 as amended).
 
-Each table is data, a row a case, driven through the review store and the reviewer's own
-loop (``ReviewerRunner`` with a scripted reviewer) against a real control store, and each
-case reads what is left: whether a review started and with what window and calls, what a
+Each table is data, a row a case, driven through the review store, the reviewer's own
+loop (``ReviewerRunner`` with a scripted reviewer) and, for the agent's reads, the
+toolbox's ``read_file`` and the run's archive, against a real control store; each case
+reads what is left: whether a review started and with what window and calls, what a
 deferral records, a finding's queue and the tries it used, a failed review's summary, the
-items a snapshot holds, and how its coverage counts them.
+items a snapshot holds, and how its coverage and the final summary count them.
 
 - ``BUDGETS``: a checkpoint due when some of the project's hourly calls are spent, or
   held by a review running in another session: it starts with the calls its window
   needs, its window grown only as far as the hour covers, or waits, recorded once, with
-  the calls it needs (CR-31 as amended);
+  the calls it needs as they stand; a short hour never makes a checkpoint skip; a
+  re-check starts only when the hour covers every call it may make, and the session's
+  author work does not wait behind it (CR-31 as amended);
 - ``RECHECKS``: how a finding's re-check tries end, and whether its re-check is still
-  queued after them: only a try that reached a verdict uses up one of its three, a try a
-  limit or a failure ended has a bound of its own, and one the project's hourly calls
-  capped counts for neither (CR-42 as amended);
+  queued after them: only a try that reached a verdict uses up one of its three; a try a
+  limit, a failure or a restart ended, the hourly calls among them, has a bound of its
+  own; the record names the limit that ended it (CR-42 as amended);
 - ``REFUSED``: a reviewer whose final output is refused twice: the retry and the failed
-  review's summary say why (CR-33);
+  review's summary say why, in the platform's words only (CR-33);
 - ``WITHHELD``: a file the artifact store recorded by its hash, its bytes not kept, and
-  the agent's own reads of it: what the reviewer is given, labelled as the agent's, and
-  how coverage counts the item (CR-49 as amended);
-- the final review's rubric on an answer that finishes short of what was asked (CR-48).
+  the agent's own reads of it: what the reviewer is given, labelled as the agent's, how
+  coverage counts the item, and what the final summary says of it (CR-49 as amended);
+- the final review on an answer that finishes short of what was asked: its rubric, the
+  plan's remaining work it is given, and whether the run could ask the user (CR-48).
 """
 
 from __future__ import annotations
 
+import asyncio
+import base64
 import hashlib
 import json
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Final, TypedDict
+from typing import Any, Final, TypedDict, cast
 
 import pytest
 
+from sandbox_science.contracts import ExecutionContext
 from sandbox_science.contracts.artifact_inventory import ArtifactPublicationSource
-from sandbox_science.orchestrator.consistency.artifacts import ingest_artifacts
+from sandbox_science.contracts.worker import FileContent, ReadFileRequest
+from sandbox_science.orchestrator.consistency.artifacts import TEXT_BYTES, ingest_artifacts
+from sandbox_science.orchestrator.consistency.controller import ReviewController
 from sandbox_science.orchestrator.consistency.findings import Findings
+from sandbox_science.orchestrator.consistency.models import ReviewConfig
 from sandbox_science.orchestrator.consistency.rubric import RUBRIC
 from sandbox_science.orchestrator.consistency.runner import ReviewerRunner
+from sandbox_science.orchestrator.consistency.snapshot_reads import AGENT_READ_BYTES
 from sandbox_science.orchestrator.consistency.store import ReviewStore
+from sandbox_science.orchestrator.context import agent
 from sandbox_science.orchestrator.context.history import Archive
-from sandbox_science.orchestrator.context.history.archive import Entry
-from sandbox_science.orchestrator.context.history.reads import reads_of
+from sandbox_science.orchestrator.context.history.log import RunArchive
 from sandbox_science.orchestrator.documents import USER
+from sandbox_science.orchestrator.hooks import Appended, Notice
+from sandbox_science.orchestrator.loop import Transcript, attach_notices
 from sandbox_science.orchestrator.model import ModelTurn
+from sandbox_science.orchestrator.session_plans import (
+    GoalOutcome,
+    PlanAuthority,
+    PlanScope,
+    SessionPlans,
+)
+from sandbox_science.orchestrator.tools import Toolbox
+from sandbox_science.orchestrator.worker_client import WorkerClient
 
-from .scripted import ScriptedModel
+from .scripted import ScriptedModel, ToolCall
 from .test_artifact_review import build
-from .test_consistency import MAIN, claim
+from .test_consistency import MAIN, claim, context_for
 from .test_consistency import store as store
 from .test_consistency_budget import claims
 from .test_finding_lifecycle import P2, R1, R2, raise_on
-from .test_review_limits import LabReviewer, deferrals
+from .test_review_limits import deferrals
+from .test_session_plans import body, step
 
 Json = dict[str, Any]
 
@@ -124,21 +146,25 @@ BUDGETS: Final = (
 )
 
 
+def other_review(reviews: ReviewStore) -> None:
+    """A review of the other session, running: it holds the 24 calls it may still make."""
+    reviews.observe(
+        "p",
+        "other",
+        "o1",
+        "transcript",
+        {"run": "author-2", "message": 1},
+        {"role": "assistant", "content": "The other session's step."},
+    )
+    assert reviews.dispatch("p", "other", "checkpoint", **Start(START, owner="owner-2"))
+
+
 @pytest.mark.parametrize("case", [pytest.param(c, id=c.name) for c in BUDGETS])
 def test_a_review_starts_only_with_the_calls_its_window_needs(store, case: Budget) -> None:
     reviews, documents, now = store
     spend(reviews, case.used)
     if case.held:
-        reviews.observe(
-            "p",
-            "other",
-            "o1",
-            "transcript",
-            {"run": "author-2", "message": 1},
-            {"role": "assistant", "content": "The other session's step."},
-        )
-        other = reviews.dispatch("p", "other", "checkpoint", **Start(START, owner="owner-2"))
-        assert other is not None
+        other_review(reviews)
     seqs = claims(reviews, case.backlog)
     if case.requested:
         reviews.request("p", "s")
@@ -151,15 +177,22 @@ def test_a_review_starts_only_with_the_calls_its_window_needs(store, case: Budge
         assert (deferral.payload["calls"], deferral.payload["needed"]) == (case.used, case.needed)
         assert waiting is not None
         assert waiting["needed"] == case.needed
+        # Asked again, it still waits, recorded once, and the list says how it stands now.
+        spend(reviews, 1)
+        assert reviews.dispatch("p", "s", "checkpoint", **START) is None
+        assert len(deferrals(documents)) == 1
+        now_waiting = reviews.listing("p", "s")["waiting"]
+        assert now_waiting is not None
+        assert now_waiting["calls"] == case.used + 1
         # Once the hour's calls are back, the waiting work is reviewed from the watermark.
         now[0] += 3601
         later = reviews.dispatch("p", "s", "checkpoint", **START)
         assert later is not None
+        # Positions are the project's: the other session's item may come first.
         assert reviews.run("p", "s", later)["start_seq"] <= seqs[0]
         return
     assert review is not None, "the review waited with the calls its window needs left"
     run = reviews.run("p", "s", review)
-    # Positions are the project's: the other session's item may come first.
     assert run["start_seq"] <= seqs[0]
     assert run["end_seq"] == seqs[case.window - 1]
     assert run["config"]["max_turns"] == case.turns
@@ -175,34 +208,31 @@ def test_the_final_review_is_not_held_by_the_hour(store) -> None:
     assert reviews.dispatch("p", "s", "terminal", final=True, answer="Done.", **START)
 
 
-# --- A finding's re-check tries --------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class Recheck:
-    """How each of a finding's re-check tries ends: an outcome of its review, or ``hour``
-    for one the project's hourly calls capped; then whether the re-check is still queued
-    and how many tries count against its three (``recheck.attempts``)."""
-
-    name: str
-    tries: tuple[str, ...]
-    queued: bool
-    counted: int
-
-
-RECHECKS: Final = (
-    Recheck("verdicts_without_an_answer_use_up_the_three", ("inconclusive",) * 3, False, 3),
-    # Tries the hour capped would use up a finding's three re-checks within minutes.
-    Recheck("tries_the_hour_capped_count_for_nothing", ("hour",) * 4, True, 0),
-    Recheck(
-        "a_limit_does_not_use_up_the_three",
-        ("capped", "capped", "inconclusive", "inconclusive"),
-        True,
-        2,
-    ),
-    Recheck("tries_a_failure_ended_have_a_bound_of_their_own", ("failed",) * 3, False, 0),
-    Recheck("a_verdict_after_two_failures", ("failed", "failed", "inconclusive"), True, 1),
+@pytest.mark.parametrize(
+    ("backlog", "used", "skipped"),
+    [
+        pytest.param(150, 216, 0, id="a_short_hour_defers_never_skips"),
+        pytest.param(300, 0, 268, id="past_eight_grown_windows_the_newest_is_reviewed"),
+    ],
 )
+def test_a_checkpoint_skips_only_for_its_backlog_never_for_the_hour(
+    store, backlog: int, used: int, skipped: int
+) -> None:
+    """A checkpoint skips to the newest grown window only past eight grown windows of
+    backlog (CR-49); an hour that shrinks the window moves the skip point nowhere."""
+    reviews, _, _ = store
+    spend(reviews, used)
+    seqs = claims(reviews, backlog)
+    review = reviews.dispatch("p", "s", "checkpoint", **START)
+    assert review is not None
+    run = reviews.run("p", "s", review)
+    assert run["start_seq"] == seqs[skipped]
+    ranges = [
+        (r["start"], r["end"])
+        for r in reviews.listing("p", "s")["unreviewed"]
+        if r.get("reason") == "backlog"
+    ]
+    assert ranges == ([(seqs[0], seqs[skipped - 1])] if skipped else [])
 
 
 def queued_finding(reviews: ReviewStore) -> str:
@@ -221,28 +251,122 @@ def queued_finding(reviews: ReviewStore) -> str:
     return finding
 
 
-@pytest.mark.parametrize("case", [pytest.param(c, id=c.name) for c in RECHECKS])
-def test_only_a_try_that_reached_a_verdict_uses_up_a_recheck(store, case: Recheck) -> None:
+def queued(reviews: ReviewStore, finding: str) -> bool:
+    return finding in {target for target, _ in reviews.confirmation_targets("p", "s")}
+
+
+def test_a_recheck_waits_for_every_call_it_may_make_and_author_work_goes_on(store) -> None:
+    """A re-check may use every call it is given, 24 by default: it starts only when the
+    hour covers them all, so that the hour never caps it; meanwhile the session's work
+    is reviewed by checkpoints that fit (CR-42 as amended)."""
     reviews, _, now = store
     finding = queued_finding(reviews)
+    now[0] += 200
+    spend(reviews, 236)
+    # Nothing fits: no review starts, and the re-check stays queued, untried, its wait
+    # recorded with the calls it may make.
+    assert reviews.dispatch("p", "s", "confirmation", **START) is None
+    (deferral,) = deferrals(reviews.documents)
+    assert (deferral.payload["type"], deferral.payload["needed"]) == ("confirmation", 24)
+    # With calls for author work but not for the re-check, and no author work waiting,
+    # still none starts: no empty checkpoint is made in the re-check's place.
+    now[0] += 3601
+    spend(reviews, 225)
+    assert reviews.dispatch("p", "s", "confirmation", **START) is None
+    seqs = claims(reviews, 4)
+    review = reviews.dispatch("p", "s", "confirmation", **START)
+    assert review is not None
+    run = reviews.run("p", "s", review)
+    assert run["kind"] == "checkpoint", "the session's work waited behind the re-check"
+    assert run["end_seq"] == seqs[-1]
+    reviews.finish("p", "s", review, "owner", "passed", "Checked.")
+    assert queued(reviews, finding)
+    assert not [e for e in Findings(reviews).get("p", "s", finding)["history"] if e["answer"]]
+    # With the hour's calls back, the re-check runs.
+    now[0] += 3601
+    recheck = reviews.dispatch("p", "s", "confirmation", **START)
+    assert recheck is not None
+    assert reviews.run("p", "s", recheck)["kind"] == "confirmation"
+
+
+# --- A finding's re-check tries --------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Recheck:
+    """How each of a finding's re-check tries ends: an outcome its review is ended with,
+    or, through the reviewer's own loop, ``hour`` for a try the project's hourly calls
+    ended and ``time`` for one its own time ended while other sessions filled the hour;
+    then whether the re-check is still queued, how many tries count against its three
+    (``recheck.attempts``), and the limit the last try's record names."""
+
+    name: str
+    tries: tuple[str, ...]
+    queued: bool
+    counted: int
+    limit: str | None = None
+
+
+RECHECKS: Final = (
+    Recheck("verdicts_without_an_answer_use_up_the_three", ("inconclusive",) * 3, False, 3),
+    Recheck(
+        "a_limit_does_not_use_up_the_three",
+        ("capped", "capped", "inconclusive", "inconclusive"),
+        True,
+        2,
+    ),
+    Recheck("tries_a_failure_ended_have_a_bound_of_their_own", ("failed",) * 3, False, 0),
+    Recheck("a_verdict_after_two_failures", ("failed", "failed", "inconclusive"), True, 1),
+    # A re-check the hour capped must not be retried for ever, the checkpoints behind it.
+    Recheck("tries_the_hour_capped_have_that_bound_too", ("hour",) * 3, False, 0, "calls_per_hour"),
+    # The limit that ended a try is the one the reviewer's loop met, not a full hour's.
+    Recheck("a_time_limit_while_the_hour_fills_is_a_limit", ("time",) * 3, False, 0, "time"),
+)
+
+
+class HourSpender:
+    """A reviewer that reads the manifest while the other sessions spend the hour: its
+    next call is refused."""
+
+    def __init__(self, reviews: ReviewStore) -> None:
+        self.reviews, self.calls = reviews, 0
+
+    async def complete(self, messages: Sequence[Any], tools: Sequence[Any]) -> ModelTurn:
+        self.calls += 1
+        if self.calls > 1:
+            raise AssertionError("a call past the hour's was made")
+        spend(self.reviews, 240)
+        return ModelTurn(None, (ToolCall("c1", "review_manifest", "{}"),))
+
+
+class Stalled:
+    """A reviewer that never answers, while the other sessions fill the hour: the
+    review's own time ends it."""
+
+    def __init__(self, reviews: ReviewStore) -> None:
+        self.reviews = reviews
+
+    async def complete(self, messages: Sequence[Any], tools: Sequence[Any]) -> ModelTurn:
+        spend(self.reviews, 240)
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+
+@pytest.mark.parametrize("case", [pytest.param(c, id=c.name) for c in RECHECKS])
+async def test_only_a_try_that_reached_a_verdict_uses_up_a_recheck(store, case: Recheck) -> None:
+    reviews, _, now = store
+    if "time" in case.tries:
+        reviews.defaults = ReviewConfig(time_seconds=0.05)
+    finding = queued_finding(reviews)
     for n, ended in enumerate(case.tries, 1):
-        now[0] += 200
+        now[0] += 3601  # each try starts with the hour's calls back
         review = reviews.dispatch("p", "s", "confirmation", **START)
         assert review is not None, f"try {n} did not start: the re-check left the queue"
-        if ended == "hour":
-            # Another session spent the hour meanwhile, and the try ran out of calls.
-            spend(reviews, 240)
-            reviews.finish(
-                "p",
-                "s",
-                review,
-                "owner",
-                "capped",
-                "The project's reviewer call cap was reached: 240 of 240 calls in the last "
-                "hour, after 1 call of this review. Recorded findings are retained.",
-                cap_reached=True,
-            )
-            now[0] += 3601
+        assert reviews.run("p", "s", review)["kind"] == "confirmation"
+        if ended in ("hour", "time"):
+            model = HourSpender(reviews) if ended == "hour" else Stalled(reviews)
+            await ReviewerRunner(reviews, "p", "s", review, "owner", model).run()
+            assert reviews.run("p", "s", review)["state"] == "capped"
         else:
             reviews.finish(
                 "p",
@@ -254,10 +378,10 @@ def test_only_a_try_that_reached_a_verdict_uses_up_a_recheck(store, case: Rechec
                 cap_reached=ended == "capped",
             )
     found = Findings(reviews).get("p", "s", finding)
-    queued = finding in {target for target, _ in reviews.confirmation_targets("p", "s")}
-    assert (queued, found["recheck"]["attempts"]) == (case.queued, case.counted)
-    # Every try is on the finding's card, whichever counts.
+    assert (queued(reviews, finding), found["recheck"]["attempts"]) == (case.queued, case.counted)
+    # Every try is on the finding's card, whichever counts, with the limit that ended it.
     assert found["latest_recheck"]["answer"] == "inconclusive"
+    assert found["latest_recheck"].get("limit") == case.limit
     tries = [e for e in found["history"] if e["answer"] == "inconclusive"]
     assert len(tries) == len(case.tries)
 
@@ -273,6 +397,8 @@ class Refused:
     name: str
     output: str
     error: str
+    secret: str | None = None
+    """The output's own text that neither may hold."""
 
 
 REFUSED: Final = (
@@ -282,10 +408,18 @@ REFUSED: Final = (
         '{"outcome":"capped","summary":"Out of calls.","cap_reached":true}',
         "outcome: Input should be 'passed', 'findings' or 'inconclusive'",
     ),
+    # A field the output names is the reviewer's own text: it is never quoted.
     Refused(
         "a_field_it_does_not_take",
         '{"outcome":"passed","summary":"Checked.","notes":"none"}',
-        "notes: Extra inputs are not permitted",
+        "another field: Extra inputs are not permitted",
+        "otes",
+    ),
+    Refused(
+        "a_field_named_with_hidden_text",
+        '{"outcome":"passed","summary":"Checked.","n\\u202eotes":"none"}',
+        "another field: Extra inputs are not permitted",
+        "otes",
     ),
     Refused(
         "a_summary_with_hidden_text",
@@ -298,7 +432,9 @@ REFUSED: Final = (
 @pytest.mark.parametrize("case", [pytest.param(c, id=c.name) for c in REFUSED])
 async def test_a_review_whose_final_output_is_refused_says_why(store, case: Refused) -> None:
     """A reviewer whose final output fails ``ReviewerFinish`` twice fails: the retry and
-    the failed review's summary name the error, field by field."""
+    the failed review's summary name the error, field by field, in the platform's words:
+    nothing of the output, a field's name included, and no character a reader may not
+    see."""
     reviews, _, _ = store
     claim(reviews)
     review = reviews.dispatch("p", "s", "checkpoint", **START)
@@ -309,8 +445,11 @@ async def test_a_review_whose_final_output_is_refused_says_why(store, case: Refu
     assert run["state"] == "failed"
     retry = model.requests[1][-1]
     assert retry["role"] == "user"
-    assert case.error in retry["content"], retry["content"]
-    assert case.error in run["summary"], run["summary"]
+    for text in (retry["content"], run["summary"]):
+        assert case.error in text, text
+        assert all(" " <= c <= "~" for c in text), text
+        if case.secret is not None:
+            assert case.secret not in text, text
     assert "The reviewer returned invalid final output after one retry" in run["summary"]
 
 
@@ -319,76 +458,145 @@ async def test_a_review_whose_final_output_is_refused_says_why(store, case: Refu
 
 FILE: Final = b"key,rank\n1,4410\n2,4410\n3,4409\n"
 """The file's bytes, which the artifact store did not keep."""
+PATH: Final = "results/ranks.csv"
+OUTPUT: Final = 400_000
+"""The toolbox's output bound in these cases: a read of 64 KiB is shown whole."""
 
 
 @dataclass(frozen=True)
 class Withheld:
     """The agent's ``read_file`` calls of the file, each its offset and length (``None``
-    to its end), and the text each showed when it is not the file's; whether the review
-    is given them, as the agent's report, and how coverage counts the file."""
+    to its end), and the bytes the worker showed when they are not the file's; the
+    session that read it, whether a notice rode on each result, and whether the review is
+    the run's final one; then whether the review is given the reads, as the agent's
+    report, and how coverage counts the file."""
 
     name: str
     reads: tuple[tuple[int, int | None], ...]
     given: bool
-    reading: str
+    data: bytes = FILE
     shown: bytes | None = None
+    session: str = "s"
+    notices: bool = False
+    final: bool = False
 
+
+KIB64: Final = b"0123456789abcde\n" * (TEXT_BYTES // 16)
+"""A file of exactly ``TEXT_BYTES``."""
 
 WITHHELD: Final = (
-    Withheld("no_reads", (), False, "by_reference"),
-    Withheld("one_whole_read", ((0, None),), True, "agent_read"),
-    Withheld("two_reads_that_cover_it", ((0, 12), (12, None)), True, "agent_read"),
-    Withheld("a_partial_read", ((0, 12),), False, "by_reference"),
+    Withheld("no_reads", (), False),
+    Withheld("one_whole_read", ((0, None),), True),
+    Withheld("two_reads_that_cover_it", ((0, 12), (12, None)), True),
+    Withheld("a_partial_read", ((0, 12),), False),
     Withheld(
         "a_read_showing_other_text",
         ((0, None),),
         False,
-        "by_reference",
         shown=b"key,rank\n1,4410\n2,4410\n3,4410\n",
     ),
+    Withheld("a_read_a_notice_rode_on", ((0, None),), True, notices=True),
+    Withheld("a_file_with_a_control_character", ((0, None),), False, data=b"rank\x07 4410\n"),
+    Withheld("a_read_in_another_session", ((0, None),), False, session="other"),
+    Withheld("a_file_of_64_kib", ((0, None),), True, data=KIB64),
+    Withheld("a_file_past_64_kib", ((0, None),), False, data=KIB64 + b"!"),
+    Withheld("in_the_final_review", ((0, None),), True, final=True),
 )
 
 
-def archive_read(
-    reviews: ReviewStore, path: str, data: bytes, offset: int, length: int | None, shown: bytes
+class Disk:
+    """The worker's ``read_file`` of one file: the range asked for, of ``shown``, with
+    the hash and size of ``data``, the file as the worker reports it."""
+
+    def __init__(self, data: bytes, shown: bytes) -> None:
+        self.data, self.shown = data, shown
+
+    async def read_file(self, request: ReadFileRequest) -> FileContent:
+        chunk = self.shown[request.offset : request.offset + request.length]
+        return FileContent(
+            path=request.path,
+            sha256=hashlib.sha256(self.data).hexdigest(),
+            size=len(self.data),
+            offset=request.offset,
+            content_b64=base64.b64encode(chunk).decode(),
+            eof=request.offset + len(chunk) >= len(self.data),
+        )
+
+
+async def agent_read(
+    reviews: ReviewStore,
+    context: ExecutionContext,
+    data: bytes,
+    reads: Sequence[tuple[int, int | None]],
+    *,
+    path: str = PATH,
+    shown: bytes | None = None,
+    notices: bool = False,
 ) -> None:
-    """One ``read_file`` call of the session's main run, its result and record as the
-    toolbox makes them (``Toolbox._read``), archived with the reads it made."""
-    end = len(data) if length is None else min(len(data), offset + length)
-    text = shown[offset:end].decode()
-    summary = {
-        "path": path,
-        "size": len(data),
-        "sha256": hashlib.sha256(data).hexdigest(),
-        "content": text,
-    }
-    if end < len(data):
-        summary["more"] = f"read again with offset {end} and length {len(data)}"
-    record = {
-        "read": {
-            "path": path,
-            "sha256": summary["sha256"],
-            "size": len(data),
-            "offset": offset,
-            "shown": end - offset,
-            "complete": offset == 0 and end == len(data),
-        }
-    }
-    arguments = json.dumps({"path": path, "offset": offset, "length": length or len(data)})
-    content = json.dumps(summary)
-    Archive(reviews.documents.control).append(
-        "p",
-        "s",
-        "author",
-        Entry(
-            role="tool",
-            kind="tool_result",
-            content=content,
-            source="read_file",
-            call_id=f"read-{offset}",
-        ),
-        reads=reads_of("read_file", arguments, record, content),
-    )
+    """The run's ``read_file`` calls of ``path``, made by the toolbox against the worker
+    and archived as the run's message log archives a tool result, with the reads the
+    read register keeps; with ``notices``, a job notice rides on each result."""
+    toolbox = Toolbox(cast(WorkerClient, Disk(data, shown or data)), context, output_chars=OUTPUT)
+    log = RunArchive(Archive(reviews.documents.control), context, run="author", parent=None)
+    for n, (offset, length) in enumerate(reads):
+        call = ToolCall(
+            f"read-{path}-{n}",
+            "read_file",
+            json.dumps({"path": path, "offset": offset, "length": length or len(data)}),
+        )
+        operation = f"op-{path}-{n}"
+        await log.start_tool(call, operation)
+        outcome = await toolbox.call(call, operation)
+        if notices:
+            notice = Notice("jobs", ("exe-1",), "job_notices", {"exe-1": "succeeded"})
+            attach_notices(
+                Transcript(context=agent.AgentContext(messages=[])), outcome, OUTPUT, [notice]
+            )
+            assert json.loads(outcome.text)["job_notices"]
+        message = {"role": "tool", "tool_call_id": call.id, "content": outcome.text}
+        await log.append(
+            message, Appended("tool_result", call=call, outcome=outcome, operation_id=operation)
+        )
+
+
+class Slicing:
+    """A reviewer that reads the manifest, then each item it lists once, in slices its
+    output bound allows, records a check and passes."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def complete(self, messages: Sequence[Any], tools: Sequence[Any]) -> ModelTurn:
+        self.calls += 1
+        results = [json.loads(m["content"]) for m in messages if m["role"] == "tool"]
+        listed = [
+            item["evidence"]
+            for result in results
+            if isinstance(result.get("evidence"), list)
+            for item in result["evidence"]
+        ]
+        if not listed:
+            return self.turn([("review_manifest", {})])
+        read = {r["evidence"] for r in results if isinstance(r.get("evidence"), str)}
+        unread = [e for e in listed if e not in read]
+        if unread:
+            return self.turn([("review_read", {"evidence": e, "count": 4000}) for e in unread])
+        if not any("checked" in r for r in results):
+            return self.turn([("review_checked", {"statement": "Consistent.", "evidence": listed})])
+        return ModelTurn(json.dumps({"outcome": "passed", "summary": "Checked."}))
+
+    def turn(self, calls: list[tuple[str, Any]]) -> ModelTurn:
+        return ModelTurn(
+            None,
+            tuple(
+                ToolCall(f"c{self.calls}-{n}", name, json.dumps(args))
+                for n, (name, args) in enumerate(calls)
+            ),
+        )
+
+
+def recorded(source: ArtifactPublicationSource) -> ArtifactPublicationSource:
+    return source.model_copy(update={"kind": "execution_record", "execution_id": "exe-1"})
 
 
 @pytest.mark.parametrize("case", [pytest.param(c, id=c.name) for c in WITHHELD])
@@ -396,78 +604,114 @@ async def test_a_file_recorded_by_its_hash_is_read_by_reference_or_through_the_a
     tmp_path: Path, case: Withheld
 ) -> None:
     """A file the store records by its hash says so plainly; the agent's own reads of it,
-    when together they show it whole and the text has its hash, are given as the agent's
-    report, and coverage counts the file read, through them or by reference, never as an
-    item with nothing to read."""
-    state = build(tmp_path)
-    reviews, inventory, source = state
-    recorded: ArtifactPublicationSource = source.model_copy(
-        update={"kind": "execution_record", "execution_id": "exe-1"}
-    )
+    when together they show every byte, the bytes have its hash and hold no control
+    character, are given as the agent's report, within 64 KiB a file; coverage counts the
+    file through them or by reference, never as an item with nothing to read, and the
+    final summary names it."""
+    reviews, inventory, source = build(tmp_path)
     try:
         inventory.record_metadata(
-            recorded,
-            "results/ranks.csv",
-            sha256=hashlib.sha256(FILE).hexdigest(),
-            size=len(FILE),
+            recorded(source),
+            PATH,
+            sha256=hashlib.sha256(case.data).hexdigest(),
+            size=len(case.data),
             media_type="text/csv",
             note="quota",
         )
-        for offset, length in case.reads:
-            archive_read(reviews, "results/ranks.csv", FILE, offset, length, case.shown or FILE)
+        context = source.context.model_copy(update={"session_id": case.session})
+        await agent_read(
+            reviews, context, case.data, case.reads, shown=case.shown, notices=case.notices
+        )
+        ingest_artifacts(reviews, "p", "s", drain=True)
+        start = Start(author_run="author", owner="owner", alias="scripted")
+        if case.final:
+            review = reviews.dispatch("p", "s", "terminal", final=True, answer="Done.", **start)
+        else:
+            review = reviews.dispatch("p", "s", "checkpoint", **start)
+        assert review is not None
+        listed = reviews.manifest("p", "s", review, limit=50)["evidence"]
+        (item,) = [i for i in listed if i["kind"] == "artifact"]
+        held = reviews.evidence("p", "s", review, item["evidence"])["payload"]
+        assert held["availability"] == "hash_only", held
+        why = "recorded by hash, bytes not kept: the project's retention budget was full"
+        assert held["reason"] == why
+        given = [i for i in listed if i["kind"] == "agent_read"]
+        assert bool(given) == case.given, listed
+        if case.given:
+            (read,) = given
+            assert read["locator"]["reported_by"] == "agent"
+            found = reviews.read_evidence("p", "s", review, read["evidence"], count=16000)
+            assert found["text"] == case.data.decode()[:16000]
+            assert "not read by the platform" in found["reported"]
+            assert "matches" in found["reported"]
+        await ReviewerRunner(reviews, "p", "s", review, "owner", Slicing()).run()
+        run = reviews.run("p", "s", review)
+        # Read by reference or through the agent, the item is not one with nothing to read.
+        assert run["state"] == "passed", run["summary"]
+        items = reviews.coverage("p", "s")["items"]
+        assert (items["read_by_reference"], items["agent_reads_given"]) == (
+            (0, 1) if case.given else (1, 0)
+        )
+        assert items["not_read"] == 0
+        summary = reviews.final_summary("p", "s", review)
+        assert summary["unread"] == []
+        assert summary["by_hash"] == [
+            {"path": f"sessions/s/{PATH}", "why": why, "agent_reads_given": case.given}
+        ]
+    finally:
+        reviews.documents.close()
+
+
+async def test_a_snapshot_is_given_at_most_a_mebibyte_of_the_agents_reads(tmp_path: Path) -> None:
+    """Seventeen files of 64 KiB, each read whole: the first sixteen fill the snapshot's
+    ``AGENT_READ_BYTES``, and the last is read by reference."""
+    reviews, inventory, source = build(tmp_path)
+    count = AGENT_READ_BYTES // TEXT_BYTES + 1
+    try:
+        for n in range(count):
+            data = KIB64[:-6] + f"{n:05d}\n".encode()
+            inventory.record_metadata(
+                recorded(source),
+                f"results/{n}.txt",
+                sha256=hashlib.sha256(data).hexdigest(),
+                size=len(data),
+                media_type="text/plain",
+                note="quota",
+            )
+            await agent_read(reviews, source.context, data, ((0, None),), path=f"results/{n}.txt")
         ingest_artifacts(reviews, "p", "s", drain=True)
         review = reviews.dispatch(
             "p", "s", "checkpoint", author_run="author", owner="owner", alias="scripted"
         )
         assert review is not None
         listed = reviews.manifest("p", "s", review, limit=50)["evidence"]
-        (item,) = [i for i in listed if i["kind"] == "artifact"]
-        held = reviews.evidence("p", "s", review, item["evidence"])["payload"]
-        assert held["availability"] == "hash_only", held
-        assert held["reason"] == (
-            "recorded by hash, bytes not kept: the project's retention budget was full"
-        )
-        given = [i for i in listed if i["kind"] == "agent_read"]
-        assert bool(given) == case.given, listed
-        if case.given:
-            (read,) = given
-            assert read["locator"]["reported_by"] == "agent"
-            found = reviews.read_evidence("p", "s", review, read["evidence"])
-            assert found["text"] == FILE.decode()
-            assert "not read by the platform" in found["reported"]
-            assert "matches" in found["reported"]
-        # The lab reviewer reads every item it is given, checks and passes.
-        await ReviewerRunner(reviews, "p", "s", review, "owner", LabReviewer()).run()
-        run = reviews.run("p", "s", review)
-        # Read by reference or through the agent, the item is not one with nothing to read.
-        assert run["state"] == "passed", run["summary"]
-        items = reviews.coverage("p", "s")["items"]
-        assert (items["read_by_reference"], items["read_through_agent"]) == (
-            (1, 0) if case.reading == "by_reference" else (0, 1)
-        )
-        assert items["not_read"] == 0
-        summary = reviews.final_summary("p", "s", review)
-        assert summary["unread"] == []
-        assert summary["items"]["read_through_agent"] == items["read_through_agent"]
+        assert sum(1 for i in listed if i["kind"] == "artifact") == count
+        assert sum(1 for i in listed if i["kind"] == "agent_read") == count - 1
     finally:
         reviews.documents.close()
 
 
-# --- The final review's rubric ---------------------------------------------------------
+# --- The final review on an answer short of its goal -----------------------------------
 
 
 def test_the_final_rubric_asks_an_answer_short_of_its_goal_for_its_account() -> None:
-    """An answer that finishes short of what was asked is held to its account: what was
-    tried, what stopped each attempt and who set that limit, another method and why it
-    does not fit, and whether the user was asked before a limit of theirs stopped it."""
+    """An answer that finishes short of what was asked is held to its account wherever
+    the run gave it, as ``plan_finish`` asks for it: what was tried, what stopped each
+    attempt and who set that limit, another method or that it was not attempted; a limit
+    of the user's needs the user's say only when the user could lift it, nothing the user
+    said settles it and the run could ask."""
     final = " ".join(RUBRIC[RUBRIC.index("A final review") :].split())
     for words in (
         "short of what was asked",
+        "remaining work",
         "what was tried",
         "the limit that stopped each attempt and who set it",
         "at least one other method",
-        "why it does not fit",
-        "the user was not asked",
+        "not attempted",
+        "agrees with what the run did",
+        "could lift",
+        "a stop, a pause or a fallback",
+        "ask_user",
     ):
         assert words in final, words
 
@@ -481,6 +725,65 @@ def test_the_rubric_says_how_to_read_a_file_recorded_by_its_hash() -> None:
         "not a mechanical check",
     ):
         assert words in rubric, words
+
+
+class Opening:
+    """A final reviewer that keeps the first message it is given, and passes."""
+
+    def __init__(self) -> None:
+        self.opening: Json | None = None
+
+    async def complete(self, messages: Sequence[Any], tools: Sequence[Any]) -> ModelTurn:
+        if self.opening is None:
+            self.opening = json.loads(messages[1]["content"])
+        return ModelTurn(json.dumps({"outcome": "inconclusive", "summary": "Not checked."}))
+
+
+@pytest.mark.parametrize("asks", [True, False])
+async def test_the_final_review_is_given_the_plans_remaining_work_and_whether_the_run_could_ask(
+    store, asks: bool
+) -> None:
+    """The plan item holds the goal's remaining work, where ``plan_finish`` keeps each
+    item's account, and the first message says whether the run was offered ``ask_user``."""
+    reviews, documents, _ = store
+    plans = SessionPlans(documents)
+    author = PlanAuthority(
+        scope=PlanScope(project_id="p", session_id="s"), role="main", run_id="author-1"
+    )
+    made = plans.publish(author, "publish", body(step("one")), "Initial plan")
+    plans.progress(author, "progress", made.ref, "one", 0, "skipped", "Blocked by memory.")
+    current = plans.current(author)
+    assert current is not None
+    account = "The degree-6 rank. Tried: dense rank, stopped by memory (set by the user)."
+    plans.set_status(
+        author,
+        "finish",
+        made.ref,
+        current.head.status_revision,
+        current.head.progress_cursor,
+        "completed",
+        "Finished short.",
+        outcome=GoalOutcome(
+            status="partially_achieved", summary="Part.", evidence=(), remaining_work=(account,)
+        ),
+    )
+    claim(reviews, "The task is complete; the degree-6 rank was not measured.")
+    reviewer = Opening()
+    reviews.defaults = ReviewConfig(final_review="after")
+    controller = ReviewController(
+        reviews, context_for(reviews), run_id="author-1", model=reviewer, alias="reviewer"
+    )
+    controller.asks = asks
+    summary = await controller.terminal(
+        [], "The task is complete; the degree-6 rank was not measured."
+    )
+    review = summary["final_review"]["review"]
+    listed = reviews.manifest("p", "s", review, limit=50)["evidence"]
+    (plan,) = [i for i in listed if i["kind"] == "plan"]
+    held = reviews.evidence("p", "s", review, plan["evidence"])["payload"]
+    assert held["remaining_work"] == [account]
+    assert reviewer.opening is not None
+    assert reviewer.opening["final"]["ask_user"] == ("offered" if asks else "not offered")
 
 
 def test_every_row_is_named_once() -> None:

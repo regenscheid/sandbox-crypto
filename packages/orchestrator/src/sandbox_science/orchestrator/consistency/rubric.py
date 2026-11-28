@@ -167,12 +167,17 @@ partly met or not met and the answer does not say so, or where the work was narr
 the answer does not say how, raise a finding of category completion, anchored to the
 answer and the request item; record what you found met with review_checked.
 When the answer finishes short of what was asked (a deliverable not met, a value not
-measured, a step blocked), it must say for each item left undone what was tried, the limit
-that stopped each attempt and who set it (the user, the platform, or the agent itself: a
-cap the agent chose stopped that attempt, not the method), and at least one other method
-with why it does not fit. An item left undone without that account is a warn finding of
-category completion. So is one stopped by a limit the user set when the user was not asked
-whether to go past it; anchor both to the answer and the request item.
+measured, a step blocked), each item left undone needs an account, in the plan item's
+remaining work, a report the answer names or the answer: what was tried, the limit that
+stopped each attempt and who set it (the user, the platform, or the agent itself: a cap the
+agent chose stopped that attempt, not the method), and at least one other method with why
+it does not fit; an item said plainly to be not attempted, and why, is accounted for. Check
+that the account is there and agrees with what the run did. An item without one, or whose
+account the record contradicts, is a warn finding of category completion. So is an item
+stopped by a limit the user set and could lift when the user was not asked whether to lift
+it and nothing the user said settles it, such as a stop, a pause or a fallback given
+beforehand; raise none of this kind when the first message's final.ask_user says the run
+could not ask. Anchor these to the answer and the request item.
 
 Finish with JSON {"outcome":"passed"|"findings"|"inconclusive","summary":"...",
 "cap_reached":false,"unreviewed":[]}. Say in the summary what you checked and found.

@@ -205,7 +205,7 @@ export interface FinalReviewSummary {
     reviewed: number;
     read_in_part?: number;
     not_read?: number;
-    read_through_agent?: number;
+    agent_reads_given?: number;
     read_by_reference?: number;
     unreviewed: number;
     not_recorded: number;
@@ -222,6 +222,8 @@ export interface FinalReviewSummary {
   unreviewed_reasons?: Record<string, number>;
   /** The items its coverage names unread, the first 16. */
   unread?: FinalReviewUnread[];
+  /** The files it held that were recorded by their hash, the first 16. */
+  by_hash?: FinalReviewByHash[];
   /** Each of its findings, with how it ended. */
   findings?: FinalReviewFinding[];
   /** Whether the one re-check after the answering turn ran, and how it ended. */
@@ -237,6 +239,14 @@ export interface FinalReviewUnread {
   /** An artifact's path in the project, when the item is an artifact. */
   path?: string | null;
   why: string;
+}
+
+/** A file a final review held that the store recorded by its hash, its bytes not kept:
+ * why, and whether the review was given the agent's own reads of it (CR-49). */
+export interface FinalReviewByHash {
+  path: string | null;
+  why: string;
+  agent_reads_given: boolean;
 }
 
 /** A final review's finding and how it ended (CR-48). */

@@ -396,7 +396,8 @@ def _read_whole(
     """The text the session's ``read_file`` calls showed of the file whose SHA-256 is
     ``sha256``, every byte from 0 to ``size`` put in its place, and each read it took (its
     archive message, run and path); None when they leave a byte out, or the bytes they
-    showed have another hash or are not UTF-8. A read whose bytes disagree with those an
+    showed have another hash, are not UTF-8 or hold a control character, as a file copied
+    for a review may not (``project_artifact``). A read whose bytes disagree with those an
     earlier one showed is not taken."""
     whole, seen = bytearray(size), bytearray(size)
     reads: list[Json] = []
@@ -423,9 +424,12 @@ def _read_whole(
     if 0 in seen or hashlib.sha256(whole).hexdigest() != sha256:
         return None
     try:
-        return whole.decode("utf-8"), reads
+        text = whole.decode("utf-8")
     except UnicodeDecodeError:
         return None
+    if any(ord(c) < 32 and c not in "\t\r\n" for c in text):
+        return None
+    return text, reads
 
 
 def _read_text(content: str | None) -> str | None:

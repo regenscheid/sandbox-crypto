@@ -340,11 +340,17 @@ export function finalReviewEnd(
     const what = unread.path ?? UNREAD_KINDS[unread.kind] ?? `an item (${unread.kind})`;
     lines.push(`Not read: ${what}${unread.why ? `, ${unread.why}` : ''}.`);
   }
+  for (const file of final.by_hash ?? []) {
+    const how = file.agent_reads_given
+      ? "given the agent's own reads of it, as it reported them"
+      : 'read by reference';
+    lines.push(`${file.path ?? 'A file'}: ${file.why || 'recorded by hash'}; ${how}.`);
+  }
   const items = final.items;
   if (items && items.total > 0) {
     const rest = [
       [items.read_in_part ?? 0, 'read in part'],
-      [items.read_through_agent ?? 0, "read through the agent's own reads, as it reported them"],
+      [items.agent_reads_given ?? 0, "given the agent's own reads, as it reported them"],
       [items.read_by_reference ?? 0, 'recorded by hash only, read by reference'],
       [items.not_read ?? 0, 'with nothing to read'],
       [items.unreviewed, 'not reviewed'],

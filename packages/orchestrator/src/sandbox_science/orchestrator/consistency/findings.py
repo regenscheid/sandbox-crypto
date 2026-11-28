@@ -1888,15 +1888,15 @@ class Findings:
         why: str,
         *,
         counted: bool = True,
-        stopped: bool = False,
+        limit: str | None = None,
     ) -> Json | None:
         """Record a re-check that could not decide (capped, failed, or no answer with a
-        valid anchor) as the finding's latest re-check, ``inconclusive`` and why; the
-        finding stays as it is, and its re-check is tried at the next dispatch (CR-42 as
-        amended): ``counted``, a try that reached a verdict, uses up one of its
-        ``RECHECK_ATTEMPTS`` in each session; ``stopped``, one a limit, a failure or a
-        restart ended, one of as many tries of that kind; one the project's hourly calls
-        capped is neither."""
+        valid anchor) as the finding's latest re-check, ``inconclusive`` and why, with the
+        ``limit`` that ended its review, if one did; the finding stays as it is, and its
+        re-check is tried at the next dispatch (CR-42 as amended): ``counted``, a try that
+        reached a verdict, uses up one of its ``RECHECK_ATTEMPTS`` in each session; any
+        other, which a limit, a failure or a restart ended (``stopped``), one of as many
+        tries of that kind."""
         recheck = cast(Json | None, found.get("recheck"))
         if recheck is None or found["status"] not in ("open", "stale"):
             return None
@@ -1915,7 +1915,8 @@ class Findings:
             },
             "at": self.store.clock(),
             "counted": counted,
-            "stopped": stopped,
+            "stopped": not counted,
+            **({"limit": limit} if limit is not None else {}),
         }
         attempts = int(recheck.get("attempts", 0)) + int(counted)
         return self.transition(

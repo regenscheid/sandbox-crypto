@@ -71,15 +71,25 @@ describe("how a run's review ended", () => {
     expect(lines.join(' ')).not.toMatch(/rev-|fnd-|ev-|artifact-|op-1/);
   });
 
-  it("counts files recorded by their hash, read through the agent's reads or by reference", () => {
-    const items = { total: 10, reviewed: 6, read_through_agent: 2, read_by_reference: 1 };
+  it("names files recorded by their hash, given the agent's reads or read by reference", () => {
+    const items = { total: 10, reviewed: 6, agent_reads_given: 2, read_by_reference: 1 };
+    const why = "recorded by hash, bytes not kept: the project's retention budget was full";
     const lines = finalReviewEnd({
-      final_review: { open: {}, items: { ...items, unreviewed: 1, not_recorded: 0 } },
+      final_review: {
+        open: {},
+        items: { ...items, unreviewed: 1, not_recorded: 0 },
+        by_hash: [
+          { path: 'sessions/s/ranks.csv', why, agent_reads_given: true },
+          { path: 'sessions/s/raw.h5', why, agent_reads_given: false },
+        ],
+      },
     });
-    expect(lines[0]).toBe(
-      "Reviewed whole: 6 of 10 items of the session's work; 2 read through the agent's own" +
-        ' reads, as it reported them, 1 recorded by hash only, read by reference, 1 not reviewed.',
-    );
+    expect(lines.slice(0, 3)).toEqual([
+      `sessions/s/ranks.csv: ${why}; given the agent's own reads of it, as it reported them.`,
+      `sessions/s/raw.h5: ${why}; read by reference.`,
+      "Reviewed whole: 6 of 10 items of the session's work; 2 given the agent's own reads, as" +
+        ' it reported them, 1 recorded by hash only, read by reference, 1 not reviewed.',
+    ]);
   });
 
   it('names a skipped backlog and an inconclusive final review in plain words', () => {

@@ -409,6 +409,10 @@ class ReviewController:
         """The viewer each review gets a fresh copy of, when the reviewer's model accepts
         images (docs/specs/figures.md, FG-39)."""
         self.connectors = frozenset(connectors)
+        self.asks = False
+        """Whether the reviewed run is offered ``ask_user``, which its final review is told:
+        a limit of the user's needs the user's say only from a run that could ask (CR-48 as
+        amended)."""
         self.last_counts: Json | None = None
         self.documents_complete = True
         self.artifacts_complete = True
@@ -928,7 +932,9 @@ class ReviewController:
         # One final review, with a budget of its own, instead of a walk through the
         # backlog window by window (CR-48): what it is not given is named unreviewed.
         self.final_answer = final_text or ""
-        review = await self._dispatch("terminal", label, final=True, answer=final_text)
+        review = await self._dispatch(
+            "terminal", {**label, "ask_user": self.asks}, final=True, answer=final_text
+        )
         if review is None:
             # Another live process owns this session's review: the work waits as one
             # pending review. This one-shot driver cannot take over or wait on an unowned
