@@ -331,7 +331,9 @@ async def _watch(
     """Supervise the parts, the connector sandboxes, and a unit that runs apart: it ends
     the run when it goes."""
     keeping = (
-        asyncio.ensure_future(owner.keep(supervisor.stop_requested)) if owner is not None else None
+        asyncio.ensure_future(_kept(owner, supervisor.stop_requested))
+        if owner is not None
+        else None
     )
     try:
         return await _supervised(config, layout, supervisor, replacing)
@@ -339,6 +341,24 @@ async def _watch(
         if keeping is not None:
             keeping.cancel()
             await asyncio.gather(keeping, return_exceptions=True)
+
+
+async def _kept(
+    owner: connectors.ConnectorOwner,
+    stopping: asyncio.Event,
+    say: Callable[[str], None] = lambda text: print(text, file=sys.stderr, flush=True),
+) -> None:
+    """The connector sandboxes' watch (``ConnectorOwner.keep``), whose end before ``up``
+    stops is said at once: their fences are polled, and they are recovered, no more."""
+    try:
+        await owner.keep(stopping)
+    except asyncio.CancelledError:
+        raise
+    except BaseException as exc:
+        say(f"error: the connector sandboxes are watched no more: {type(exc).__name__}: {exc}")
+        raise
+    if not stopping.is_set():
+        say("error: the connector sandboxes are watched no more")
 
 
 async def _supervised(
@@ -579,8 +599,12 @@ def _down_stopped(config: LauncherConfig, path: Path, layout: Layout, *, keep: b
     layout.record.unlink(missing_ok=True)
     if orchestrator.recorded(layout) is not None:
         asyncio.run(orchestrator.delete_recorded(config, layout))
-    for name in asyncio.run(connectors.delete_recorded(config, layout)):
+    deleted = asyncio.run(connectors.delete_recorded(config, layout))
+    for name in deleted.names:
         print(f"deleted the connector sandbox {name} an earlier launcher made")
+    for project, why in deleted.blocked.items():
+        # Kept, and said; the other projects' are deleted all the same (CS-25).
+        print(f"project {project}'s connector sandbox is kept: {why}", file=sys.stderr)
     made = mcp.recorded(layout)
     if made is not None and asyncio.run(mcp.delete_recorded(config, layout)):
         print(f"deleted the retired MCP proxy's sandbox {made[0]} an earlier launcher made")
@@ -682,6 +706,9 @@ def status(config: LauncherConfig) -> int:
                 f"  but project {project}'s connector sandbox {', '.join(names)} may be left: "
                 "sandbox-science down deletes it"
             )
+        for project, state in connectors.states(config, layout).items():
+            if state.startswith("blocked"):
+                print(f"  project {project}'s connector was {state}")
         if made is not None:
             print(
                 f"  but the retired MCP proxy's sandbox {made[0]} may be left: "
@@ -731,8 +758,8 @@ def status(config: LauncherConfig) -> int:
     agent = orchestrator.recorded(layout)
     if agent is not None:
         print(f"  the orchestrator's sandbox: {agent[0]}")
-    for project, names in connectors.recorded(layout).items():
-        print(f"  project {project}'s connector sandbox: {', '.join(names)}")
+    for project, state in connectors.states(config, layout).items():
+        print(f"  project {project}'s connector: {state}")
     api = sandboxes.WorkerApi(parts.worker_url(config), layout.token("launcher-worker"))
     try:
         listed = asyncio.run(api.sandboxes())

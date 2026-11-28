@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import http.client
 import itertools
 import json
 import subprocess
@@ -453,13 +454,19 @@ async def test_a_connector_whose_sandbox_keeps_failing_is_tried_ten_times_at_mos
             return None
         return None if found.pending else found
 
+    meanwhile: set[str] = set()
     async with keeping(site, owner):
         deadline = time.monotonic() + 120
         while (found := state()) is None or not found.blocked:
             assert time.monotonic() < deadline, f"recovery did not stop: {found}"
+            if found is not None and found.attempts:
+                said = connectors.states(site.config, site.layout)["crypto"]
+                meanwhile.add(said.split(",")[0])
             clock.advance(61)
             await asyncio.sleep(0.1)
         assert (found.attempts, found.blocked) == (10, True)
+        assert meanwhile, "status was never read during the recovery"
+        assert all(said.startswith("recovering") for said in meanwhile), meanwhile
         made = site.journal.read_text().count("openshell sandbox create ss-conn-")
         assert made == 2 + 10  # each project's first, then crypto's ten attempts
         alive = [name for name in site.sandboxes() if name.startswith("ss-conn-")]
@@ -468,6 +475,169 @@ async def test_a_connector_whose_sandbox_keeps_failing_is_tried_ten_times_at_mos
         assert lattice.running.process.returncode is None
         attempts = [line for line in site.said if "connector replacement attempt" in line]
         assert len(attempts) == 10
+        # Its recovery says it stopped, and why, and status shows it (review of C4, 6).
+        (closing,) = [line for line in site.said if "replacement stopped" in line]
+        assert "project crypto's connector" in closing
+        assert "after 10 attempts" in closing
+        shown = connectors.states(site.config, site.layout)
+        assert shown["crypto"].startswith("blocked after 10 attempts")
+        assert shown["lattice"] == f"running in {lattice.owned.name}"
+
+
+async def test_one_projects_unexpected_error_leaves_every_project_watched(sites: Sites) -> None:
+    """Review of C4, must-fix 1: crypto's fence read fails with what no handler names (an
+    HTTP body cut short). It is said, and both projects' polls go on."""
+    site = sites()
+    owner = site.owner(poll=0.05)
+    await owner.start()
+    calls: dict[str, int] = dict.fromkeys(PROJECTS, 0)
+    read = owner.read
+
+    async def cut_short(project: str, servers: Sequence[str]) -> RuntimeClassifications:
+        calls[project] += 1
+        if project == "crypto":
+            raise http.client.IncompleteRead(b"")
+        return await read(project, servers)
+
+    owner.read = cut_short
+    async with keeping(site, owner):
+        await eventually(lambda: calls["lattice"] >= 5, timeout=30)
+        await eventually(lambda: calls["crypto"] >= 3, timeout=30)
+    assert any("crypto" in line and "IncompleteRead" in line for line in site.said)
+
+
+async def test_one_projects_unexpected_recovery_error_leaves_every_project_watched(
+    sites: Sites,
+) -> None:
+    """Review of C4, must-fix 1, for the recovery: crypto's replacement fails with what no
+    handler names; the attempt counts, it is said, and lattice's poll goes on."""
+    site = sites()
+    clock = FakeClock()
+    owner = site.owner(clock=clock, poll=1)
+    await owner.start()
+    calls: dict[str, int] = dict.fromkeys(PROJECTS, 0)
+    read = owner.read
+
+    async def cut_short(project: str, servers: Sequence[str]) -> RuntimeClassifications:
+        calls[project] += 1
+        if project == "crypto":
+            raise http.client.IncompleteRead(b"")
+        return await read(project, servers)
+
+    owner.read = cut_short
+    del owner.held["crypto"]  # as if its sandbox were gone: its recovery replaces it
+    async with keeping(site, owner):
+        deadline = time.monotonic() + 60
+        while calls["lattice"] < 5:
+            assert time.monotonic() < deadline, f"lattice's poll stopped at {calls}"
+            clock.advance(61)
+            await asyncio.sleep(0.05)
+    assert any("replacement failed" in line and "IncompleteRead" in line for line in site.said)
+
+
+def test_a_worker_answer_cut_short_is_a_launcher_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review of C4, must-fix 1: an HTTP body cut short (``http.client.HTTPException``) is
+    the worker not answering, as a refused connection is."""
+    from sandbox_science.launcher.sandboxes import WorkerApi
+
+    token = tmp_path / "launcher-worker.token"
+    token.write_text("test-secret-launcher-worker-" + "0" * 16)
+    api = WorkerApi("http://127.0.0.1:1", token)
+
+    def cut_short(request: object, timeout: float) -> object:
+        raise http.client.IncompleteRead(b"")
+
+    monkeypatch.setattr(api._opener, "open", cut_short)
+    with pytest.raises(LauncherError, match="did not answer"):
+        api._call("GET", "/v1/runtime-classifications", 1)
+
+
+async def test_an_early_end_of_the_connectors_watch_is_said_at_once() -> None:
+    """Review of C4, must-fix 1: should the connectors' watch end while ``up`` runs, ``up``
+    says so at once, not only at its stop."""
+    from sandbox_science.launcher.cli import _kept
+
+    said: list[str] = []
+
+    class Failing:
+        async def keep(self, stopping: asyncio.Event) -> None:
+            raise RuntimeError("synthetic")
+
+    stopping = asyncio.Event()
+    with pytest.raises(RuntimeError):
+        await _kept(cast(connectors.ConnectorOwner, Failing()), stopping, said.append)
+    assert said == ["error: the connector sandboxes are watched no more: RuntimeError: synthetic"]
+
+
+async def test_a_policy_revision_fences_its_connector_even_when_no_successor_can_be_made(
+    sites: Sites,
+) -> None:
+    """Review of C4, must-fix 2 (CS-29): while the gateway refuses creates, a new policy
+    revision still fences crypto's connector, so nothing goes out under the superseded
+    revision, and the old one goes."""
+    site = sites()
+    owner = site.owner(poll=0.05, drain=0.3)
+    await owner.start()
+    first = owner.held["crypto"].owned
+    token = site.registered("crypto")["token_sha256"]
+    site.change(behaviour="create-fails")
+    async with keeping(site, owner):
+        site.worker.policies["crypto"] += b"# a revision granted later\n"
+        await eventually(
+            lambda: any("crypto's connector was not replaced" in line for line in site.said),
+            timeout=30,
+        )
+        assert site.registered("crypto")["token_sha256"] != token
+        await eventually(lambda: first.name not in site.sandboxes(), timeout=30)
+
+
+async def test_an_uncertain_record_blocks_its_own_project_alone(sites: Sites) -> None:
+    """Review of C4, should-fix 5 (CS-25): a record of crypto's whose sandbox cannot be
+    confirmed gone blocks crypto's connector, which ``up`` reports, and lattice's starts."""
+    site = sites()
+    records = site.layout.root / "connectors" / "crypto" / "records"
+    for directory in (records.parent.parent, records.parent, records):
+        directory.mkdir(mode=0o700, exist_ok=True)
+        directory.chmod(0o700)
+    record = records / "earlier.json"
+    record.write_text(json.dumps({"name": "ss-conn-0000000000", "id": "a" * 32}) + "\n")
+    record.chmod(0o600)
+    # The gateway shows a sandbox of that name with another identity.
+    site.change(sandboxes={"ss-conn-0000000000": {"id": "b" * 32, "phase": "Ready"}})
+    owner = site.owner()
+    await owner.start()
+    assert set(owner.held) == {"lattice"}
+    assert any("project crypto's connector is blocked" in line for line in site.said)
+    assert record.exists()  # the uncertain record is kept
+    shown = connectors.states(site.config, site.layout)
+    assert shown["crypto"].startswith("blocked")
+    assert "identity changed" in shown["crypto"]
+    await owner.stop()  # the stop reports it again, and stops lattice's
+    assert set(site.sandboxes()) == {"ss-conn-0000000000"}
+
+
+async def test_the_stop_leaves_no_connector_token(sites: Sites) -> None:
+    """Review of C4, a nit: the raw token goes with the connector."""
+    site = sites()
+    owner = site.owner()
+    await owner.start()
+    tokens = [site.layout.root / "connectors" / project / "connector.token" for project in PROJECTS]
+    assert all(path.exists() for path in tokens)
+    await owner.stop()
+    assert not any(path.exists() for path in tokens)
+
+
+def test_a_classification_that_becomes_readable_changes_the_fence() -> None:
+    """Review of C4, a nit: a server whose classification revision could not be read at the
+    last compile, readable now, is a classification change; one still unreadable is none."""
+    old = connectors.Fence("sha256:" + "1" * 64, {"papers": None})
+    assert old.change(connectors.Fence(old.policy, {"papers": None, SERVER: "a" * 64})) == (
+        "classification"
+    )
+    assert old.change(connectors.Fence(old.policy, {"papers": None, SERVER: None})) is None
+    assert old.change(connectors.Fence(old.policy, {})) is None
 
 
 @dataclass(frozen=True)
@@ -778,9 +948,21 @@ async def test_a_call_made_once_its_connector_is_fenced_goes_out_under_the_new_r
         async with keeping(site, owner):
             site.worker.policies["crypto"] = granted
             await eventually(lambda: site.registered("crypto")["token_sha256"] != token, timeout=60)
+            link = connected.hub._link
+            asked = asyncio.Event()
+
+            async def asking(project: str, deadline: float | None = None) -> Any:
+                if project == "crypto":
+                    asked.set()
+                return await link(project, deadline)
+
+            monkeypatch.setattr(connected.hub, "_link", asking)
             waiting = asyncio.ensure_future(connected.run("crypto", "cap-" + "2" * 48))
-            await asyncio.sleep(0.5)
-            assert not waiting.done()  # nothing goes to the fenced connector
+            await asyncio.wait_for(asked.wait(), 60)
+            # The call asked for crypto's connection, and there is none to take it: nothing
+            # goes to the fenced connector, and the call waits for the next.
+            assert connected.hub.current("crypto") is None
+            assert not waiting.done()
             assert connected.seen == []
             go.set()
             answer = await asyncio.wait_for(waiting, 60)

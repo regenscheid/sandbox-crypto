@@ -52,6 +52,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, Literal
 
+from pydantic import BaseModel
+
 from sandbox_science.contracts import SYSTEM_CLOCK, Clock
 from sandbox_science.contracts.classifications import RuntimeClassifications
 from sandbox_science.contracts.clock import wait_or_sleep
@@ -66,7 +68,7 @@ from sandbox_science.policy.openshell import (
 
 from . import direct_mcp, mcp, orchestrator, parts, runtime_owner, sandboxes
 from .config import LauncherConfig, LauncherError, error_text
-from .infrastructure import InfrastructureRecovery
+from .infrastructure import InfrastructureRecovery, RecoveryState
 from .runtime_binding import BindingApi, ConnectorBinding, WorkerBinding
 from .state import Layout, private_dir, write_private
 from .supervise import Part, Running, StopRequested, Supervisor
@@ -84,9 +86,11 @@ SETTINGS: Final = "connector.json"
 Reader = Callable[[str, Sequence[str]], Awaitable[RuntimeClassifications]]
 """Reads a project's fence inputs for the servers named (``WorkerApi.runtime_classifications``)."""
 Change = Literal["policy", "classification"]
-FAILURES: Final = (LauncherError, OSError, ValueError)
-"""What a connector's start, read or replacement may fail with: said, and never the end of
-the other projects' connectors or of ``up``, as ``InfrastructureRecovery`` takes them."""
+
+
+def _reason(exc: BaseException) -> str:
+    """A failure as a line says it: a launcher error's own words, else its type and text."""
+    return error_text(exc) if isinstance(exc, LauncherError) else f"{type(exc).__name__}: {exc}"
 
 
 def _say(text: str) -> None:
@@ -109,11 +113,15 @@ class Fence:
 
     def change(self, now: Fence) -> Change | None:
         """How ``now`` differs: a policy revision fences first, a classification revision
-        creates first (CS-29). A server the worker could not read now changes nothing."""
+        creates first (CS-29). A server the worker could not read now changes nothing; one
+        it could not read at the last compile, whose fence fell back on the checked-in file,
+        and whose revision it reads now, is a classification change."""
         if now.policy != self.policy:
             return "policy"
         moved = any(
-            self.classifications.get(server, revision) != revision
+            (self.classifications[server] != revision)
+            if server in self.classifications
+            else revision is not None
             for server, revision in now.classifications.items()
         )
         return "classification" if moved else None
@@ -212,40 +220,101 @@ def register(path: Path, token: str | None, servers: Sequence[str] = ()) -> None
     write_private(path, json.dumps({"token_sha256": digest, "servers": list(servers)}) + "\n")
 
 
+@dataclass
+class Deleted:
+    """What ``delete_recorded`` did: the sandboxes deleted, and the projects whose record of
+    a sandbox could not be confirmed gone, each with why, which stay blocked alone (CS-25)."""
+
+    names: list[str]
+    blocked: dict[str, str]
+
+
 async def delete_recorded(
     config: LauncherConfig, layout: Layout, api: BindingApi | None = None
-) -> list[str]:
+) -> Deleted:
     """Delete every connector sandbox the records name, of whichever project, each by its
-    identity, and unbind it: what an earlier launcher left, or this one's at its stop. The
-    names deleted; a record whose sandbox cannot be confirmed gone stays and raises."""
+    identity, and unbind it: what an earlier launcher left, or this one's at its stop. A
+    record whose sandbox cannot be confirmed gone stays, and blocks its project alone: the
+    other projects' are deleted all the same. Every project's registration and token go,
+    so control takes no connection on them until a new one is registered."""
     found = root(layout)
     if not found.is_dir():
-        return []
+        return Deleted([], {})
     cli = mcp.OpenShell(config)
     if api is None:
         api = sandboxes.WorkerApi(parts.worker_url(config), layout.token("launcher-worker"))
-    deleted: list[str] = []
+    deleted = Deleted([], {})
     for directory in sorted(path for path in found.iterdir() if path.is_dir()):
         project = directory.name
         records = directory / "records"
         for record in sorted(records.glob("*.json")) if records.is_dir() else ():
             store = runtime_owner.FileOwnership(record)
-            owned = store.read()
-            if owned is None:
+            try:
+                owned = store.read()
+                if owned is None:
+                    continue
+                gone = await runtime_owner.delete_recorded(
+                    store,
+                    cli,
+                    timeout=config.stop_timeout,
+                    binding=WorkerBinding(api, project),
+                    reconcile_absent=True,
+                    subject=f"project {project}'s connector",
+                )
+            except (LauncherError, OSError, ValueError) as exc:
+                deleted.blocked.setdefault(project, error_text(exc))
                 continue
-            gone = await runtime_owner.delete_recorded(
-                store,
-                cli,
-                timeout=config.stop_timeout,
-                binding=WorkerBinding(api, project),
-                reconcile_absent=True,
-                subject=f"project {project}'s connector",
-            )
             if gone:
-                deleted.append(owned.name)
-        with contextlib.suppress(FileNotFoundError):
-            (directory / "registration.json").unlink()
+                deleted.names.append(owned.name)
+        for name in ("registration.json", TOKEN):
+            with contextlib.suppress(FileNotFoundError):
+                (directory / name).unlink()
     return deleted
+
+
+def states(config: LauncherConfig, layout: Layout) -> dict[str, str]:
+    """Each connector project's connector as the state directory shows it, for ``status``:
+    blocked, and why; with no connector, its policy leaving every server out; recovering,
+    within its bound until it has run a minute, in the sandbox recorded if one is, and why;
+    running in its recorded sandbox; or not running."""
+    shown: dict[str, str] = {}
+    sandboxes_of = recorded(layout)
+    for project in config.connector_projects():
+        directory = root(layout) / project
+        journal = directory / "infrastructure-recovery.json"
+        found: RecoveryState | None = None
+        with contextlib.suppress(OSError, ValueError):
+            found = RecoveryState.model_validate_json(journal.read_bytes())
+        names = ", ".join(sandboxes_of.get(project, ()))
+        if found is not None and found.blocked:
+            after = f" after {found.attempts} attempts" if found.attempts else ""
+            shown[project] = f"blocked{after}: {found.error or 'see the launcher log'}"
+        elif _registered_none(directory / "registration.json"):
+            shown[project] = "no connector: its policy leaves every server out"
+        elif found is not None and found.attempts:
+            where = f" in {names}" if names else ""
+            why = f": {found.error}" if found.error else ""
+            shown[project] = f"recovering{where}, attempt {found.attempts}/10{why}"
+        elif names:
+            shown[project] = f"running in {names}"
+        else:
+            shown[project] = "not running"
+    return shown
+
+
+def _registered_none(path: Path) -> bool:
+    """Whether the registration says the project gets no server."""
+    with contextlib.suppress(OSError, ValueError):
+        found = ConnectorRegistrationFile.model_validate_json(path.read_bytes())
+        return found.token_sha256 is None and not found.servers
+    return False
+
+
+class ConnectorRegistrationFile(BaseModel):
+    """What ``status`` reads of a registration: whether it names a token and servers."""
+
+    token_sha256: str | None = None
+    servers: tuple[str, ...] = ()
 
 
 def recorded(layout: Layout) -> dict[str, list[str]]:
@@ -295,6 +364,9 @@ class ConnectorOwner:
         self.wanted: set[str] = set(self.projects)
         """The projects that should have a connector: all but those with no server."""
         self.busy: set[str] = set()
+        self.blocked: dict[str, str] = {}
+        """The projects whose record of a sandbox could not be confirmed gone, with why: no
+        connector is made for them, by this ``up`` (CS-25)."""
         self.locks = {project: asyncio.Lock() for project in self.projects}
         self.retiring: set[asyncio.Task[None]] = set()
 
@@ -308,22 +380,38 @@ class ConnectorOwner:
     async def start(self) -> None:
         """Delete what an earlier launcher left, then give each project its connector at
         once, the projects together. A connector that does not start is said, and its
-        recovery tries again (``keep``); it never stops ``up``."""
-        for name in await delete_recorded(self.config, self.layout, self.api):
+        recovery tries again (``keep``); it never stops ``up``. A project whose earlier
+        record cannot be confirmed gone is blocked alone, said, and shown by ``status``."""
+        deleted = await delete_recorded(self.config, self.layout, self.api)
+        for name in deleted.names:
             self.say(f"deleted the connector sandbox {name} an earlier launcher made")
         for project in self.projects:
             journal = self.directory(project) / "infrastructure-recovery.json"
             journal.unlink(missing_ok=True)  # each up starts the connectors' bound anew
+            if project in deleted.blocked:
+                why = deleted.blocked[project]
+                self.blocked[project] = why
+                write_private(
+                    journal, RecoveryState(blocked=True, error=why[:512]).model_dump_json()
+                )
+                self.say(
+                    f"project {project}'s connector is blocked: {why}; sandbox-science down "
+                    "deletes its sandbox once it can be confirmed"
+                )
         self.supervisor.on_stop("delete the connector sandboxes", self.stop)
-        await asyncio.gather(*(self._first(project) for project in self.projects))
+        await asyncio.gather(
+            *(self._first(project) for project in self.projects if project not in self.blocked)
+        )
 
     async def _first(self, project: str) -> None:
         async with self.locks[project]:
             self.busy.add(project)
             try:
                 await self._replace(project, "policy")
-            except FAILURES as exc:
-                self.say(f"project {project}'s connector did not start: {error_text(exc)}")
+            except StopRequested:
+                raise
+            except Exception as exc:  # said, and never the end of another's start or up's
+                self.say(f"project {project}'s connector did not start: {_reason(exc)}")
             finally:
                 self.busy.discard(project)
 
@@ -334,11 +422,14 @@ class ConnectorOwner:
             asyncio.ensure_future(work(project, stopping))
             for work in (self._fenced, self._recovered)
             for project in self.projects
+            if project not in self.blocked
         ]
         try:
-            await asyncio.gather(*tasks)
-        except StopRequested:
-            pass  # the stop of up, while a connector was starting: its sandbox is deleted
+            # Each task catches its own failures, each round, so that one project's never
+            # ends another's watch; one that ends anyway leaves the others running.
+            for ended in await asyncio.gather(*tasks, return_exceptions=True):
+                if isinstance(ended, BaseException) and not isinstance(ended, StopRequested):
+                    raise ended
         finally:
             for task in tasks:
                 task.cancel()
@@ -352,8 +443,8 @@ class ConnectorOwner:
                     return
                 try:
                     answer = await self.read(project, servers)
-                except FAILURES as exc:
-                    self.say(f"project {project}'s fence inputs were not read: {error_text(exc)}")
+                except Exception as exc:  # whatever it is: said, and the next poll reads again
+                    self.say(f"project {project}'s fence inputs were not read: {_reason(exc)}")
                     continue  # a read that fails changes nothing (CS-28)
                 now = inputs(answer)
                 if now is None:
@@ -376,8 +467,10 @@ class ConnectorOwner:
                 self.busy.add(project)
                 try:
                     await self._replace(project, change, answer)
-                except FAILURES as exc:
-                    self.say(f"project {project}'s connector was not replaced: {error_text(exc)}")
+                except StopRequested:
+                    raise
+                except Exception as exc:  # said, and the next poll tries again
+                    self.say(f"project {project}'s connector was not replaced: {_reason(exc)}")
                 finally:
                     self.busy.discard(project)
 
@@ -394,13 +487,19 @@ class ConnectorOwner:
             say=self.say,
         )
         while not stopping.is_set():
-            await recovery.wait()
-            if stopping.is_set():
-                return
-            async with self.locks[project]:
-                if self._alive(project):
-                    continue  # mended while it waited, by a replacement for new revisions
-                await recovery.replace()
+            try:
+                await recovery.wait()
+                if stopping.is_set():
+                    return
+                async with self.locks[project]:
+                    if self._alive(project):
+                        continue  # mended while it waited, by a replacement for new revisions
+                    await recovery.replace()
+            except StopRequested:
+                raise
+            except Exception as exc:  # its journal, say: said, and its watch goes on
+                self.say(f"project {project}'s connector recovery failed: {_reason(exc)}")
+                await wait_or_sleep(self.clock, stopping, self.poll)
 
     def _alive(self, project: str) -> bool:
         """Whether the project's connector runs (True) or has ended or is missing although it
@@ -434,11 +533,12 @@ class ConnectorOwner:
         self, project: str, change: Change, answer: RuntimeClassifications | None = None
     ) -> None:
         """A new connector for ``project``, and the old one, if any, retired after it. A
-        policy revision fences the old one first: the new sandbox is Ready, then the next
-        token is registered, and only then is the new one bound and run; a classification
-        revision makes, binds and installs the new one first, and switches the token as it
-        starts (CS-29). Should the new one fail after its token was registered, the old one
-        is retired all the same: control sends it nothing more."""
+        policy revision fences the old one first: the next token is registered before the
+        new sandbox is made, so control sends the old one nothing more whatever comes of
+        it, and the new one is bound and run once Ready; a classification revision makes,
+        binds and installs the new one first, and switches the token as it starts (CS-29).
+        Should the new one fail after its token was registered, the old one is retired all
+        the same."""
         if answer is None:
             answer = await self.read(project, sorted(self.config.connector_servers(project)))
         if (found := inputs(answer)) is not None:
@@ -466,6 +566,11 @@ class ConnectorOwner:
         record = private_dir(directory / "records") / f"{secrets.token_hex(6)}.json"
         fenced = False
         try:
+            if change == "policy":
+                # Fenced first, before anything is made: should no successor be made, the
+                # old connector takes no new relay under the superseded revision (CS-29).
+                self._next_token(project, compiled.egress)
+                fenced = True
             owned = await runtime_owner.create_owned(
                 runtime_owner.FileOwnership(record),
                 self.cli,
@@ -480,8 +585,6 @@ class ConnectorOwner:
             fresh = Held(compiled, owned, record)
             try:
                 if change == "policy":
-                    self._next_token(project, compiled.egress)
-                    fenced = True
                     await self._bind(project, owned, compiled)
                     await self._install(project, owned, compiled, token=True)
                 else:
@@ -621,7 +724,8 @@ class ConnectorOwner:
 
     async def stop(self) -> None:
         """At the stop of ``up``: each connector's process stopped, its sandbox deleted by
-        its identity and unbound, and its registration removed."""
+        its identity and unbound, and its registration and token removed. A record that
+        cannot be confirmed gone is kept, and said, without keeping another project's."""
         for task in list(self.retiring):
             task.cancel()
         await asyncio.gather(*self.retiring, return_exceptions=True)
@@ -629,5 +733,8 @@ class ConnectorOwner:
             if held.running is not None:
                 await self.supervisor.stop_running(held.running)
         self.held.clear()
-        for name in await delete_recorded(self.config, self.layout, self.api):
+        deleted = await delete_recorded(self.config, self.layout, self.api)
+        for name in deleted.names:
             self.say(f"deleted the connector sandbox {name}")
+        for project, why in deleted.blocked.items():
+            self.say(f"project {project}'s connector sandbox is kept: {why}")

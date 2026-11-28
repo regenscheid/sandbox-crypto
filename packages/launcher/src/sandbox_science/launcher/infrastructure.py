@@ -16,7 +16,7 @@ from sandbox_science.contracts.model import Contract
 from . import orchestrator
 from .config import LauncherConfig, LauncherError, error_text
 from .state import Layout, write_private
-from .supervise import Supervisor
+from .supervise import StopRequested, Supervisor
 
 
 class RecoveryState(Contract):
@@ -140,6 +140,7 @@ class InfrastructureRecovery:
         attempts = self.state.attempts + 1
         if attempts > 10:
             self.save(self.state.model_copy(update={"blocked": True}))
+            self.say(f"automatic {self.subject} replacement stopped after 10 attempts; {self.kept}")
             return
         delay = self.delays[min(attempts, len(self.delays)) - 1]
         self.save(
@@ -157,14 +158,25 @@ class InfrastructureRecovery:
         except (LauncherError, OSError, ValueError) as exc:
             error = error_text(exc)
             self.say(f"automatic {self.subject} replacement failed: " + error)
+        except StopRequested:
+            raise  # the stop of up, not a failure of the attempt
+        except Exception as exc:  # whatever else it raised, the attempt is counted, and said
+            error = f"{type(exc).__name__}: {exc}"[:512]
+            self.say(f"automatic {self.subject} replacement failed: " + error)
+        blocked = error is not None and attempts == 10
         self.save(
             RecoveryState(
                 attempts=attempts,
                 retry_after=self.clock.now().timestamp() + delay,
-                blocked=error is not None and attempts == 10,
-                error=error,
+                blocked=blocked,
+                error=error[:512] if error is not None else None,
             )
         )
+        if blocked:
+            self.say(
+                f"automatic {self.subject} replacement stopped after 10 attempts: {error}; "
+                f"{self.kept}"
+            )
 
 
 def launcher_recovery(

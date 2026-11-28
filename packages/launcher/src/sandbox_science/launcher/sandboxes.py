@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import http.client
 import json
 import ssl
 import urllib.error
@@ -116,6 +117,11 @@ class WorkerApi:
         except (OSError, ValueError) as error:
             reason = getattr(error, "reason", error)
             raise LauncherError(f"the worker did not answer {method} {path}: {reason}") from None
+        except http.client.HTTPException as error:
+            # An answer cut short, or none parsed (IncompleteRead, RemoteDisconnected...).
+            raise LauncherError(
+                f"the worker did not answer {method} {path}: {type(error).__name__}: {error}"
+            ) from None
 
     async def sandboxes(self) -> list[Sandbox]:
         listed = await asyncio.to_thread(self._call, "GET", "/v1/environments", LIST_TIMEOUT)

@@ -191,7 +191,7 @@ def test_up_gives_each_project_a_connector_sandbox_and_the_runtime_no_mcp_egress
     assert shown.returncode == 0, shown.stdout + shown.stderr
     for project, name in (("crypto", crypto_name), ("lattice", lattice_name)):
         assert f"  connector-{project}: process" in shown.stdout
-        assert f"  project {project}'s connector sandbox: {name}" in shown.stdout
+        assert f"  project {project}'s connector: running in {name}" in shown.stdout
     launcher.process.send_signal(signal.SIGINT)
     assert launcher.finish() == 0
     assert not any(name.startswith("ss-conn-") for name in sandboxes(tmp_path))
