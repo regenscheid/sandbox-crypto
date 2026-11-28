@@ -338,7 +338,8 @@ AGENT_READ: Final = (
     "Reported by the agent, not read by the platform: what the session's read_file calls "
     "showed of this file, put together from their tool records, which show every byte of "
     "it; the platform kept none of its bytes. Its SHA-256 matches the hash recorded for "
-    "the revision, which the sandbox reported and the platform cannot check."
+    "the revision, which the sandbox reported and the platform cannot check. It is the "
+    "agent's report, not a mechanical check of a computation."
 )
 """How an ``agent_read`` item says what it is."""
 

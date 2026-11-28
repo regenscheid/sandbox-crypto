@@ -28,7 +28,9 @@ items a snapshot holds, and how its coverage and the final summary count them.
   review's summary say why, in the platform's words only (CR-33);
 - ``WITHHELD``: a file the artifact store recorded by its hash, its bytes not kept, and
   the agent's own reads of it: what the reviewer is given, labelled as the agent's, how
-  coverage counts the item, and what the final summary says of it (CR-49 as amended);
+  coverage counts the item, and what the final summary says of it; and, for a run's
+  result kept so, what the reviewer is told: the revision exists, and the agent's read is
+  its report, never a mechanical check (CR-49 as amended);
 - the final review on an answer that finishes short of what was asked: its rubric, the
   plan's remaining work it is given, and whether the run could ask the user, which a
   main run's harness sets, a root that delegated included (CR-48).
@@ -926,6 +928,107 @@ async def test_a_snapshot_is_given_at_most_a_mebibyte_of_the_agents_reads(tmp_pa
         reviews.documents.close()
 
 
+class Judging:
+    """A final reviewer that keeps what it is told and given of a file kept by its hash:
+    its rubric, and its reads of the file's item and of the agent's report of it; it
+    records the file's value as checked, from the agent's report, saying so, and passes."""
+
+    def __init__(self) -> None:
+        self.system = ""
+        self.read: dict[str, Json] = {}
+        self.calls = 0
+
+    async def complete(self, messages: Sequence[Any], tools: Sequence[Any]) -> ModelTurn:
+        self.calls += 1
+        self.system = str(messages[0]["content"])
+        results = [json.loads(m["content"]) for m in messages if m["role"] == "tool"]
+        listed = next((r["evidence"] for r in results if isinstance(r.get("evidence"), list)), [])
+        if not listed:
+            return self.turn([("review_manifest", {})])
+        wanted = {
+            i["kind"]: i["evidence"] for i in listed if i["kind"] in ("artifact", "agent_read")
+        }
+        read = {r["evidence"]: r for r in results if isinstance(r.get("evidence"), str)}
+        if unread := [e for e in wanted.values() if e not in read]:
+            return self.turn([("review_read", {"evidence": e}) for e in unread])
+        self.read = {kind: read[evidence] for kind, evidence in wanted.items()}
+        if not any("checked" in r for r in results):
+            said = "Key 3 ranks 4409 in the result file, as the agent's report of its read shows."
+            return self.turn(
+                [("review_checked", {"statement": said, "evidence": [wanted["agent_read"]]})]
+            )
+        return ModelTurn(json.dumps({"outcome": "passed", "summary": "Checked, by the report."}))
+
+    def turn(self, calls: list[tuple[str, Any]]) -> ModelTurn:
+        return ModelTurn(
+            None,
+            tuple(
+                ToolCall(f"j{self.calls}-{n}", name, json.dumps(args))
+                for n, (name, args) in enumerate(calls)
+            ),
+        )
+
+
+async def test_a_result_kept_by_its_hash_and_read_by_the_agent_is_neither_missing_nor_verified(
+    tmp_path: Path,
+) -> None:
+    """Lane K1's case (CR-49 as amended): the run's result file was kept by its hash only,
+    and the agent read all of it. The reviewer is told that the revision exists, that its
+    missing bytes are no sign it was faked or never written, so no finding, and that the
+    agent's read is the agent's report, never a mechanical check, which its read says too;
+    without a read the file is not verifiable from the record, a note at most. The review
+    counts the file read through that report: neither missing, nor read by reference, nor
+    read whole by the platform."""
+    reviews, inventory, source = build(tmp_path)
+    try:
+        inventory.record_metadata(
+            recorded(source),
+            PATH,
+            sha256=hashlib.sha256(FILE).hexdigest(),
+            size=len(FILE),
+            media_type="text/csv",
+            note="quota",
+        )
+        await agent_read(reviews, source.context, FILE, ((0, None),))
+        ingest_artifacts(reviews, "p", "s", drain=True)
+        start = Start(author_run="author", owner="owner", alias="scripted")
+        answer = f"Done: {PATH} ranks every key; key 3 ranks 4409."
+        review = reviews.dispatch("p", "s", "terminal", final=True, answer=answer, **start)
+        assert review is not None
+        reviewer = Judging()
+        await ReviewerRunner(reviews, "p", "s", review, "owner", reviewer).run()
+        told = " ".join(reviewer.system.split())
+        for words in (
+            "The revision exists",
+            "no sign that the file was faked or never written",
+            "raise no finding that it is missing",
+            "it is not a mechanical check of a computation",
+            "not thereby verified",
+            "not verifiable from the record",
+            "never a warn or a fail",
+        ):
+            assert words in told, words
+        held = reviewer.read["artifact"]
+        assert held["availability"] == "hash_only"
+        assert "recorded by hash, bytes not kept" in held["text"]
+        report = reviewer.read["agent_read"]
+        assert report["text"] == FILE.decode()
+        assert "Reported by the agent" in report["reported"]
+        assert "not a mechanical check of a computation" in report["reported"]
+        run = reviews.run("p", "s", review)
+        assert run["state"] == "passed", run["summary"]
+        items = reviews.coverage("p", "s")["items"]
+        assert (items["agent_reads_given"], items["read_by_reference"], items["not_read"]) == (
+            1,
+            0,
+            0,
+        )
+        (named,) = reviews.final_summary("p", "s", review)["by_hash"]
+        assert named["agent_reads_given"] is True
+    finally:
+        reviews.documents.close()
+
+
 # --- The final review on an answer short of its goal -----------------------------------
 
 
@@ -934,7 +1037,9 @@ def test_the_final_rubric_asks_an_answer_short_of_its_goal_for_its_account() -> 
     the run gave it, as ``plan_finish`` asks for it: what was tried, what stopped each
     attempt and who set that limit, another method or that it was not attempted; a limit
     of the user's needs the user's say only when the user could lift it, nothing the user
-    said settles it and the run could ask."""
+    said settles it and the run could ask. An account's ``settled_by`` (lane K4) names
+    the user's message that settles it: such a statement once the reviewer finds the
+    message in the request item, and the user's, and it does settle the limit."""
     final = " ".join(RUBRIC[RUBRIC.index("A final review") :].split())
     for words in (
         "short of what was asked",
@@ -946,6 +1051,9 @@ def test_the_final_rubric_asks_an_answer_short_of_its_goal_for_its_account() -> 
         "agrees with what the run did",
         "could lift",
         "a stop, a pause or a fallback",
+        "settled_by names the user's message",
+        "which you find in the request item, is the user's and does settle it",
+        "one that does not settles nothing",
         "ask_user",
     ):
         assert words in final, words

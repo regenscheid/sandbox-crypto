@@ -27,7 +27,9 @@ setting (CR-48) changed them once more, by the configuration digest the run reco
 ``sandbox-consistency-13`` again, with the user's request pinned in every snapshot, and
 ``sandbox-consistency-14``, and ``sandbox-consistency-15``, with the user's answers to the
 agent's questions as the user's instructions, and ``sandbox-consistency-16``, with files
-recorded by their hash and an answer that finishes short of what was asked."""
+recorded by their hash and an answer that finishes short of what was asked, and
+``sandbox-consistency-17``, with a file kept by its hash no sign of a missing file and an
+account's ``settled_by``: each by the rubric version the run records, the snapshots alike."""
 
 from __future__ import annotations
 
@@ -57,9 +59,9 @@ from .test_consistency import store as store
 
 GOLDEN = {
     # Author and fallback windows now include recent prior evidence for boundary checks.
-    "author": "c00f675982e8854cdbb18f211d0cb4943919b3fab87b0f6a2aa0a7ebd8d3dd31",
-    "confirmation": "7d94aac236e594ecef0470f61805fe7f7925d5c31b86ff90c03e5b86847fa84c",
-    "fallback": "63d952dbfb7df7ca8cdc0d851b135f5ce47ca769c230046699b19fcb5c23f092",
+    "author": "715250e0bdf03064968bf50dc20fdf2feaca0b6c2c363234426839015f053717",
+    "confirmation": "a628c770c354f7023a7fa303e647185e432306492f3901c7b396ffd59cacc0de",
+    "fallback": "4994fc41e7800225a663ba502a80aa5a0753eee87a7c9593b0094fb286e83eeb",
 }
 
 
