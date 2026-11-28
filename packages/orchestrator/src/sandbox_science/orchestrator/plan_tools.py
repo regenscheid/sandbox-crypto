@@ -1530,15 +1530,15 @@ class PlanTools:
         """Each workspace path ``request`` gives as evidence, hashed as the session's
         workspace holds it now and recorded again where its latest recorded revision is
         not that file (``_hash``), so that a path is never pinned to a stale revision.
-        Nothing for a call that gives none, without a publisher, or for an exact retry,
-        whose receipt stands however its paths are now."""
+        Each recording is keyed by the loop's ``operation`` of the call, never by the
+        operation the call names, which a call refused before it was recorded may give
+        again. Nothing for a call that gives none, without a publisher, or for an exact
+        retry, whose receipt stands however its paths are now."""
         paths = _given_paths(request)
         if not paths or self.publisher is None or self.artifacts is None:
             return {}
-        operation = cast(str, getattr(request, "operation_id"))  # noqa: B009 - every change has one
-        if await threaded(
-            lambda: self._owned(lambda: self.plans.recorded(self.authority, operation))
-        ):
+        given = cast(str, getattr(request, "operation_id"))  # noqa: B009 - every change has one
+        if await threaded(lambda: self._owned(lambda: self.plans.recorded(self.authority, given))):
             return {}
         found: dict[str, Hashed] = {}
         for path in paths:

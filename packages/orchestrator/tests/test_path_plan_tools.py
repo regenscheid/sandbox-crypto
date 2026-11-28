@@ -78,6 +78,7 @@ PINS: Final[list[Row]] = [
     Row("a-path-whose-file-changed-is-recorded-again-and-pinned"),
     Row("a-path-whose-file-cannot-be-recorded-again-is-refused-with-why"),
     Row("a-path-is-recorded-again-under-its-own-call-when-call-ids-repeat"),
+    Row("a-path-is-recorded-again-under-its-own-call-when-an-operation-is-given-again"),
 ]
 
 FINAL: Final = "One of the two cells is measured; the other is not."
@@ -519,8 +520,59 @@ async def walk_pin(row: Row, harness: Harness) -> None:
             assert a["sha256"] == hashlib.sha256(CHANGED).hexdigest(), a
             assert b.get("sha256") == hashlib.sha256(TOO_LARGE[:64]).hexdigest(), pinned_b
             assert b.get("revision") == 3, b
+        case "a-path-is-recorded-again-under-its-own-call-when-an-operation-is-given-again":
+            # A call refused for one of its paths, then its operation given again: each
+            # call's recording is its own, never the refused call's.
+            first = behind(harness, CHANGED)
+            write_table = first.before
+            assert write_table is not None
+
+            async def both() -> None:
+                await write_table()
+                async with WorkerClient(harness.worker.url, TOKEN) as client:
+                    await client.write_file(
+                        WriteFileRequest(
+                            context=harness.context(),
+                            path=BIG,
+                            content_b64=base64.b64encode(TOO_LARGE).decode(),
+                        )
+                    )
+
+            first.before = both
+            first.calls_from = _with_paths(TABLE, BIG)
+            second = behind(harness, TOO_LARGE[:64])
+            record = await harness.run("root", [*made(), first, second, Reply(FINAL)])
+            refused, pinned = tool_results(record)[-2], tool_results(record)[-1]
+            assert "error" in refused, refused
+            (resolved,) = cast(list[Json], pinned.get("evidence_resolved") or [{}])
+            assert resolved.get("sha256") == hashlib.sha256(TOO_LARGE[:64]).hexdigest(), pinned
+            assert resolved.get("revision") == 3, resolved
         case _:
             raise AssertionError(row.name)
+
+
+BIG: Final = "results/big.bin"
+
+
+def _with_paths(*paths: str) -> Any:
+    """The write-up recorded completed with each of ``paths`` as evidence."""
+
+    def calls(messages: Sequence[Message]) -> Sequence[tuple[str, Json]]:
+        return [
+            call(
+                "plan_progress",
+                operation_id="evidence",
+                base=standing(messages)["ref"],
+                expected_status_revision=standing(messages)["status_revision"],
+                step_id="writeup",
+                expected_step_cursor=cursor(standing(messages), "writeup"),
+                status="completed",
+                note="The report cites the files.",
+                evidence=[{"path": path} for path in paths],
+            )
+        ]
+
+    return calls
 
 
 def _second_step(_: Any) -> Any:
