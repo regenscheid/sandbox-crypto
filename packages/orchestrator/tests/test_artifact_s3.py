@@ -510,6 +510,25 @@ def test_prefix_refuses_ignored_range_and_full_read_has_total_deadline(tmp_path,
     assert all(body.closed for body in remote.bodies)
 
 
+def test_an_upload_that_outlasts_its_deadline_stops(tmp_path, remote):
+    """An upload that keeps trickling, here one that takes past the backing's timeout
+    before its body is read, has an overall deadline as the read-back has: its body is
+    read no further, the upload stops, and no object is kept."""
+    import io
+
+    clock = FakeClock()
+    backing = artifact_s3.S3Backing(SETTINGS, clock=clock, timeout=1)
+    data = b"bytes uploaded too slowly"
+    remote.on_put = lambda: clock.advance(2)
+    with pytest.raises(TimeoutError, match="write exceeded its deadline"):
+        backing.retain(expected(data), io.BytesIO(data))
+    assert SETTINGS.key(expected(data).sha256) not in remote.objects
+    # Within a publication's own deadline, shorter than the backing's.
+    remote.on_put = lambda: clock.advance(0.5)
+    with pytest.raises(TimeoutError):
+        backing.retain(expected(data), io.BytesIO(data), within=0.25)
+
+
 def test_sdk_contract_uses_standard_chain_finite_timeouts_and_compatible_checksums(
     tmp_path, monkeypatch
 ):

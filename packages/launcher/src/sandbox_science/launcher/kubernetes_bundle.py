@@ -11,7 +11,7 @@ from typing import cast
 
 import yaml
 
-from sandbox_science.contracts.slots import HELD_SECONDS, SLOT_EVENT
+from sandbox_science.contracts.slots import HELD_SECONDS, LIVE_HELD_SECONDS, SLOT_EVENT
 
 from . import kubernetes_checkpoint, toml
 from .kubernetes_config import (
@@ -858,6 +858,7 @@ ALERTS: tuple[str, ...] = (
     "SandboxSciencePolicyHold",
     "SandboxScienceRuntimeBlocked",
     "SandboxScienceSlotHeld",
+    "SandboxScienceSlotHung",
 )
 """The rendered rules' names, in order (docs/KUBERNETES-BUNDLE.md, "Alert rules")."""
 RUNTIME_BLOCKED_HOLD = "10m"
@@ -1034,6 +1035,21 @@ def alert_rules(config: BundleConfig, alerts: Alerts) -> dict[str, object]:
             "but no slot, are counted there but not alerted on. List and release them with "
             "sandbox-science-artifacts transfers in the control container, or "
             "sandbox-science-worker captures with the pool stopped.",
+        ),
+        rule(
+            ALERTS[8],
+            f"(max by (service, kind) (max_over_time({control} {_event(SLOT_EVENT)}"
+            ' | json kind="kind", oldest_live_seconds="oldest_live_seconds"'
+            f' | unwrap oldest_live_seconds | __error__="" [{SLOT_WINDOW}]))'
+            f" > {LIVE_HELD_SECONDS})",
+            f"a {{{{ $labels.kind }}}} reservation of a live run has been held for over "
+            f"{LIVE_HELD_SECONDS // 3600} hours",
+            "A run whose lease still renews has held a transfer slot for longer than any "
+            "transfer's deadline, so its transfer is stuck: a write or fsync the kernel "
+            "never finishes, or a stuck run. The release command refuses while the run lives "
+            "and closing the run waits for the transfer. Restart the control service (the "
+            "app Pod); once the run's lease has lapsed, a minute later, list and release the "
+            "reservation with sandbox-science-artifacts transfers in the control container.",
         ),
     ]
     return {"groups": [{"name": f"sandbox-science-{config.name}", "rules": rules}]}

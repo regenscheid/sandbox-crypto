@@ -4,12 +4,14 @@
 
 Every ``interval`` the control service logs ``event: scarce_slot_held`` for each kind of
 reservation it holds any of, ``artifact_transfer`` and ``upload_transfer``: how many
-take a slot, how many of those are stale, how many are orphaned, and the oldest stale
-one's age and identity. A publication's reservation is stale once the run that held
-its session's lease is gone (``stale_transfer``), an upload's once it is held longer
-than ``HELD_SECONDS``, the upload request's bound. A stale one older than that is logged
-at warning, and the bundle's alert fires on it; the operator's
-``sandbox-science-artifacts transfers`` lists and releases them.
+take a slot, how many of those are stale, how many are orphaned, and the age and
+identity of the oldest stale one and of the oldest live one. A publication's reservation
+is stale once the run that held its session's lease is gone (``stale_transfer``), an
+upload's once it is held longer than ``HELD_SECONDS``, the upload request's bound. A
+stale one older than that is logged at warning, and the bundle's alert fires on it; so
+is a live one held past ``LIVE_HELD_SECONDS``, longer than any transfer's deadline, whose
+run may be hung. The operator's ``sandbox-science-artifacts transfers`` lists and
+releases them.
 """
 
 from __future__ import annotations
@@ -23,6 +25,7 @@ from sandbox_science.contracts import SYSTEM_CLOCK, Clock
 from sandbox_science.contracts.clock import wait_or_sleep
 from sandbox_science.contracts.slots import (
     HELD_SECONDS,
+    LIVE_HELD_SECONDS,
     REPORT_SECONDS,
     SLOT_EVENT,
     Held,
@@ -91,7 +94,10 @@ class SlotReport:
             _log.error("could not read the held transfer reservations: %s", error)
             return []
         for record in found:
-            stale = int(record["oldest_seconds"]) >= HELD_SECONDS
+            stale = (
+                int(record["oldest_seconds"]) >= HELD_SECONDS
+                or int(record["oldest_live_seconds"]) >= LIVE_HELD_SECONDS
+            )
             _log.log(
                 logging.WARNING if stale else logging.INFO,
                 "%s %s reservations held, the oldest (%s) for %s s",

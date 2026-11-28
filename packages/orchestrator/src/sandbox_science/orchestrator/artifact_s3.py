@@ -31,8 +31,16 @@ class Location(TypedDict):
     Key: str
 
 
+class Upload(Protocol):
+    """What an upload's body offers the SDK: reads, and rewinding for a retry."""
+
+    def read(self, amt: int = -1) -> bytes: ...
+    def seek(self, offset: int, whence: int = 0) -> int: ...
+    def tell(self) -> int: ...
+
+
 class Put(Location):
-    Body: BinaryIO
+    Body: Upload
     ContentLength: int
     IfNoneMatch: str
 
@@ -117,26 +125,35 @@ class S3Backing:
         finally:
             client.close()
 
-    def retain(self, blob: Blob, source: BinaryIO) -> None:
-        """Never replace an existing key; identical retries verify the existing bytes."""
+    def retain(self, blob: Blob, source: BinaryIO, *, within: float | None = None) -> None:
+        """Never replace an existing key; identical retries verify the existing bytes. The
+        upload and its read-back each end at ``timeout``, and both within ``within``
+        seconds when given: an upload that trickles stops, as its body is read no further
+        past its deadline."""
+        bound = self.timeout if within is None else min(self.timeout, within)
+        deadline = self.clock.monotonic() + bound
         with self._client() as (client, errors):
             source.seek(0)
             try:
                 client.put_object(
                     Bucket=self.settings.bucket,
                     Key=self.settings.key(blob.sha256),
-                    Body=source,
+                    Body=_Bounded(source, deadline, self.clock),
                     ContentLength=blob.size,
                     IfNoneMatch="*",
                 )
             except errors as error:
                 if not _precondition(error):
                     raise
-        self.copy(blob)
+        self.copy(blob, within=max(0.0, deadline - self.clock.monotonic()))
 
-    def copy(self, blob: Blob, target: BinaryIO | None = None) -> None:
-        """Verify a complete read, optionally spooling it to a caller-owned file."""
-        deadline = self.clock.monotonic() + self.timeout
+    def copy(
+        self, blob: Blob, target: BinaryIO | None = None, *, within: float | None = None
+    ) -> None:
+        """Verify a complete read, optionally spooling it to a caller-owned file, within
+        ``timeout``, and within ``within`` seconds when given."""
+        bound = self.timeout if within is None else min(self.timeout, within)
+        deadline = self.clock.monotonic() + bound
         with self._client() as (client, _):
             response = client.get_object(
                 Bucket=self.settings.bucket, Key=self.settings.key(blob.sha256)
@@ -194,3 +211,22 @@ class S3Backing:
                 if len(data) != amount:
                     raise ValueError("artifact object-store prefix length differs")
                 return data
+
+
+class _Bounded:
+    """An upload's body that is read no further once its deadline has passed, so that an
+    upload that trickles ends: its read raises, and the request with it."""
+
+    def __init__(self, source: BinaryIO, deadline: float, clock: Clock) -> None:
+        self.source, self.deadline, self.clock = source, deadline, clock
+
+    def read(self, amt: int = -1) -> bytes:
+        if self.clock.monotonic() >= self.deadline:
+            raise TimeoutError("artifact object-store write exceeded its deadline")
+        return self.source.read(amt)
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        return self.source.seek(offset, whence)
+
+    def tell(self) -> int:
+        return self.source.tell()

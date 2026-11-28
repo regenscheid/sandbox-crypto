@@ -148,6 +148,7 @@ def test_each_event_rule_selects_its_services_own_container() -> None:
         "SandboxScienceMcpCanaryFailing": "control",
         "SandboxSciencePolicyHold": "middleware",
         "SandboxScienceRuntimeBlocked": "runtime-manager",
+        "SandboxScienceSlotHung": "control",
     }
     containers = {
         container["name"]
@@ -181,6 +182,22 @@ def test_the_held_slot_rule_fires_on_a_reservation_older_than_the_bound() -> Non
     assert HELD_SECONDS == 600
     # The window outlasts the gap between a service's records.
     assert REPORT_SECONDS < 3 * 60
+
+
+def test_the_hung_slot_rule_fires_on_a_live_runs_reservation_past_its_bound() -> None:
+    """A reservation whose run still renews its lease is no stale one, however old: the
+    second rule reads the oldest live one's age, and fires once it outlasts any
+    transfer's deadline, so that a run hung on a write is not left unseen."""
+    from sandbox_science.contracts.slots import LIVE_HELD_SECONDS, SLOT_EVENT
+    from sandbox_science.orchestrator.artifact_publisher import TRANSFER_DEADLINE_SECONDS
+
+    rule = _rules(_alerts()[0])["SandboxScienceSlotHung"]
+    assert "for" not in rule
+    expr = rule["expr"]
+    assert expr.count(f'`"event":"{SLOT_EVENT}"`') == 1
+    assert f'| unwrap oldest_live_seconds | __error__="" [3m])) > {LIVE_HELD_SECONDS})' in expr
+    assert LIVE_HELD_SECONDS == 7200 > 2 * TRANSFER_DEADLINE_SECONDS
+    assert "Restart the control service" in rule["annotations"]["description"]
 
 
 def test_the_event_names_are_the_ones_the_services_log() -> None:

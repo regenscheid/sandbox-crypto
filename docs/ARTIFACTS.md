@@ -444,6 +444,22 @@ fires on it ([alert rules](KUBERNETES-BUNDLE.md#alert-rules)). Orphans hold byte
 slots: they are counted in the record and listed by the command below, and charged
 until a commit of their bytes or an operator releases them, but not alerted on.
 
+Every transfer has a deadline: a publication's holds its slot from its reservation to
+its commit for at most 30 minutes (`TRANSFER_DEADLINE_SECONDS`, the publisher's
+`transfer_deadline`), past which it fails, gives its reservation back (released, or
+orphaned once its bytes may be installed) and says that retrying may help. The worker's
+stream is stopped at it, and the S3 upload and read-back each end at the backing's
+timeout and within what is left of it, an upload that trickles included, as its body is
+read no further. A write or fsync the kernel never finishes cannot be stopped: its run
+renews its lease, so the reservation is never stale, the release command refuses, and
+closing the run waits for the transfer. The record therefore also names the oldest
+reservation whose run still lives (`oldest_live_seconds`, `oldest_live`), and the
+bundle's `SandboxScienceSlotHung` alert fires once one is held past two hours
+(`LIVE_HELD_SECONDS`), longer than any transfer's deadline. The operator's last resort
+is to restart the control service (on Kubernetes, the app Pod): its runs end, and once
+their leases have lapsed, a minute later, the reservation is stale and the command
+below releases it.
+
 The operator lists and releases the transfer reservations with the control store's own
 command (in the app Pod's control container on Kubernetes):
 

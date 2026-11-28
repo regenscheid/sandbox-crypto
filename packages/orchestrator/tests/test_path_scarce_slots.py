@@ -1055,6 +1055,30 @@ async def test_a_release_leaves_a_live_runs_keeping_of_the_same_bytes_alone(
     assert recording.head("table.txt").content_retained
 
 
+async def test_a_transfer_past_its_deadline_gives_its_slot_back_and_says_retrying_helps(
+    recording: Recording, worker: tuple[str, Channel]
+) -> None:
+    """A live run's transfer that never ends, here the worker's stream, held, would hold
+    its slot with no way out while the run lives. Past the publisher's deadline it fails:
+    its reservation is given back, and the publish's error says retrying may help."""
+    await recording.call("write_file", path="table.txt", content="4 4 4\n")
+    _, channel = worker
+    gate = asyncio.Event()
+    channel.holds["GET /v1/artifacts/"] = gate  # the stream does not end
+    publisher = recording.toolbox.artifacts
+    assert publisher is not None
+    publisher.transfer_deadline = 1.0
+    try:
+        published = await asyncio.wait_for(recording.call("publish", path="table.txt"), 10)
+    finally:
+        gate.set()
+    error = json.loads(published.text)["error"]
+    assert error["kind"] == "unavailable"
+    assert "did not finish within 1 s, its deadline" in error["message"]
+    assert error["message"].endswith("its slot is given back, and retrying may help")
+    assert _slots(recording.documents, "artifact_transfers") == []
+
+
 async def test_a_publish_waits_for_a_slot_transfers_in_progress_hold(
     recording: Recording,
 ) -> None:

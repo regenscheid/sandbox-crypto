@@ -14,7 +14,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
-from sandbox_science.contracts.slots import HELD_SECONDS, SLOT_EVENT
+from sandbox_science.contracts.slots import HELD_SECONDS, LIVE_HELD_SECONDS, SLOT_EVENT
 from sandbox_science.contracts.worker import PROTOCOL_HEADER, PROTOCOL_VERSION
 from sandbox_science.orchestrator.artifacts import ArtifactInventory
 from sandbox_science.orchestrator.confinement.server import ControlSettings, create_app
@@ -67,7 +67,13 @@ async def test_a_record_names_the_oldest_slot_whose_holder_is_gone_and_counts_or
         found = await report.run_once()
         live = {"held": 1, "stale": 0, "orphaned": 1, "oldest_seconds": 0, "oldest": ""}
         assert found == [
-            {"kind": "artifact_transfer", **live},
+            # The long transfer's run lives: it is the oldest live one, not a stale one.
+            {
+                "kind": "artifact_transfer",
+                **live,
+                "oldest_live_seconds": 2 * HELD_SECONDS,
+                "oldest_live": long,
+            },
             {
                 "kind": "upload_transfer",
                 "held": 1,
@@ -75,6 +81,8 @@ async def test_a_record_names_the_oldest_slot_whose_holder_is_gone_and_counts_or
                 "orphaned": 0,
                 "oldest_seconds": 0,
                 "oldest": "",
+                "oldest_live_seconds": 0,
+                "oldest_live": "upload-1",
             },
         ]
         # Its run is gone: the long transfer will not finish, and it is the oldest stale.
@@ -88,12 +96,46 @@ async def test_a_record_names_the_oldest_slot_whose_holder_is_gone_and_counts_or
             "orphaned": 1,
             "oldest_seconds": 2 * HELD_SECONDS,
             "oldest": long,
+            "oldest_live_seconds": 0,
+            "oldest_live": "",
         }
         levels = [(getattr(r, "kind"), r.levelno) for r in _events(caplog)]  # noqa: B009
         assert levels[-2:] == [
             ("artifact_transfer", logging.WARNING),
             ("upload_transfer", logging.INFO),
         ]
+    finally:
+        documents.close()
+
+
+async def test_a_live_runs_reservation_held_past_any_deadline_is_logged_at_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A run that renews its lease but whose transfer never ends, a write hung in the
+    kernel, holds a slot no release can free while it lives: past ``LIVE_HELD_SECONDS``,
+    longer than any transfer's deadline, the record names it and is logged at warning,
+    which the bundle's second slot alert reads."""
+    clock = FakeClock()
+    documents = prepared(tmp_path)
+    try:
+        report = SlotReport(ControlStore(documents.control.path, readonly=True), clock=clock)
+        with documents.control.write() as tx:
+            tx.sql.execute(
+                "INSERT INTO run_leases VALUES ('p1','s1','20261128T040000000000Z-run-r','h',?,?)",
+                (clock.now().isoformat(), clock.now().timestamp()),
+            )
+        hung = ArtifactInventory(documents, clock=clock).reserve_transfer(
+            "p1", 1, "a" * 64, actor="s1", operation="hung"
+        )
+        clock.advance(LIVE_HELD_SECONDS)
+        with documents.control.write() as tx:
+            tx.sql.execute("UPDATE run_leases SET renewed_at=?", (clock.now().timestamp(),))
+        caplog.set_level(logging.INFO, logger="sandbox_science.orchestrator.slot_report")
+        (record,) = await report.run_once()
+        assert (record["stale"], record["oldest_seconds"]) == (0, 0)
+        assert (record["oldest_live_seconds"], record["oldest_live"]) == (LIVE_HELD_SECONDS, hung)
+        (logged,) = _events(caplog)
+        assert logged.levelno == logging.WARNING
     finally:
         documents.close()
 

@@ -7,9 +7,12 @@ Each service that holds them logs ``event: scarce_slot_held`` every ``REPORT_SEC
 while it holds any, one record per kind: ``kind``, ``held`` (how many take a slot),
 ``stale`` (of them, those whose holder is gone or unknown, which will not free by
 themselves), ``orphaned`` (those whose owner gave them up after a failure: they hold
-bytes, not a slot), and ``oldest_seconds`` and ``oldest``, the age and identity of the
-oldest stale one (0 and empty when none is). The bundle's alert fires on a stale one
-older than ``HELD_SECONDS``; orphans are reported, not alerted on.
+bytes, not a slot), ``oldest_seconds`` and ``oldest``, the age and identity of the
+oldest stale one (0 and empty when none is), and ``oldest_live_seconds`` and
+``oldest_live``, those of the oldest one whose holder still lives. The bundle's alerts
+fire on a stale one older than ``HELD_SECONDS`` and on a live one older than
+``LIVE_HELD_SECONDS``, which its transfer's deadline should have ended; orphans are
+reported, not alerted on.
 """
 
 from __future__ import annotations
@@ -28,6 +31,11 @@ or a publication's made with no run holding its session's lease) may be held bef
 is taken as stale: longer than an upload request or a capture may take. A stale one's
 refusal says retrying will not help until it is released, and the alert fires on one
 held longer than this."""
+LIVE_HELD_SECONDS: Final = 7200
+"""How long a reservation whose holder still lives may be held before the alert says its
+run may be hung: longer than a transfer's deadline (30 minutes by default), so only a
+write the kernel never finishes, or a stuck run, holds one so long. The operator's way out
+is to restart control, after which the reservation is stale and can be released."""
 REPORT_SECONDS: Final = 60.0
 """Seconds between a service's records of the reservations it holds."""
 
@@ -66,7 +74,9 @@ def held_record(
 
     slots = [held for held in reservations if not held.orphaned]
     stale = [(age(held.made), held.identity) for held in slots if held.stale]
+    live = [(age(held.made), held.identity) for held in slots if not held.stale]
     oldest, identity = max(stale) if stale else (0.0, "")
+    oldest_live, live_identity = max(live) if live else (0.0, "")
     return {
         "kind": kind,
         "held": len(slots),
@@ -74,4 +84,6 @@ def held_record(
         "orphaned": len(reservations) - len(slots),
         "oldest_seconds": round(oldest),
         "oldest": identity,
+        "oldest_live_seconds": round(oldest_live),
+        "oldest_live": live_identity,
     }

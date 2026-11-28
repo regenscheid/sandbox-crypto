@@ -3,10 +3,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
 from typing import Any, Final, TypeVar
 
@@ -53,6 +54,17 @@ says to retry when they finish; recording does not wait, and keeps a file's byte
 (``FileRecorder``)."""
 TRANSFER_POLL_SECONDS: Final = 0.5
 """How often a publication waiting for a transfer slot tries again."""
+TRANSFER_DEADLINE_SECONDS: Final = 1800.0
+"""The longest one publication's transfer may hold its slot, from its reservation to its
+commit (``ArtifactPublisher.transfer_deadline``): past it the transfer fails, its
+reservation is given back, and the refusal says retrying may help. The worker's stream
+and the S3 upload and read-back are stopped at it; a write or fsync the kernel never
+finishes cannot be, and the alert on a reservation a live run holds that long
+(``LIVE_HELD_SECONDS``) is the operator's word to restart control."""
+
+
+class TransferDeadlineError(TimeoutError):
+    """A publication's transfer that did not finish within its deadline."""
 
 
 @dataclass(frozen=True)
@@ -89,12 +101,15 @@ class ArtifactPublisher:
         run_id: str,
         alias: str | None = None,
         clock: Clock = SYSTEM_CLOCK,
+        transfer_deadline: float = TRANSFER_DEADLINE_SECONDS,
     ) -> None:
         self.inventory, self.client, self.context = inventory, client, context
         self.run_id, self.alias = run_id, alias
         self.endpoint = client.base_url
         self.clock = clock
         self.transfer_wait, self.transfer_poll = TRANSFER_WAIT_SECONDS, TRANSFER_POLL_SECONDS
+        self.transfer_deadline = transfer_deadline
+        """How long one transfer may hold its slot (``TRANSFER_DEADLINE_SECONDS``)."""
         self._owner = OwnedExecutor(8, "artifact-inventory")
 
     async def drain_retention(self, *, limit: int = 8) -> RetentionDrain:
@@ -373,6 +388,7 @@ class ArtifactPublisher:
         transfer: str | None = None
         staged: BlobWriter | None = None
         committed = False
+        deadline: float | None = None
         try:
             self._binding()
             state = await self._sql(
@@ -421,6 +437,8 @@ class ArtifactPublisher:
                     "recorded by their hash"
                 )
             transfer = await self._reserve(snapshot, operation, wait)
+            # From its reservation the transfer holds a slot: it has a deadline.
+            deadline = self.clock.monotonic() + self.transfer_deadline
             staged = await self._sql(
                 lambda: self.inventory.blobs.writer(Blob(snapshot.sha256, snapshot.size))
             )
@@ -429,9 +447,13 @@ class ArtifactPublisher:
             async def write(chunk: bytes) -> None:
                 await self._sql(lambda: writer.write(chunk))
 
-            await self.client.stream_artifact_content(pinned_worker, write, max_bytes=bound)
+            await self._bounded(
+                self.client.stream_artifact_content(pinned_worker, write, max_bytes=bound),
+                deadline,
+            )
             self._binding()
-            blob = await self._sql(writer.commit)
+            within = max(0.0, deadline - self.clock.monotonic())
+            blob = await self._sql(lambda: writer.commit(within=within))
             reservation = transfer
             receipt = await self._sql(
                 lambda: self.inventory.finish(
@@ -464,6 +486,12 @@ class ArtifactPublisher:
                 error.kind if isinstance(error, WorkerAPIError) and not error.uncertain else None
             )
             refusal = error if isinstance(error, TransferRefusedError) else None
+            late = deadline is not None and self.clock.monotonic() >= deadline
+            if late:
+                message = (
+                    f"the transfer did not finish within {self.transfer_deadline:.0f} s, its "
+                    "deadline: its slot is given back, and retrying may help"
+                )
             receipt = ArtifactReceipt(state="held", operation_id=operation, message=message)
             try:
                 receipt = await self._sql(
@@ -492,7 +520,7 @@ class ArtifactPublisher:
                 receipt,
                 refused,
                 unkept=None if refusal is None else refusal.note,
-                retry=None if refusal is None else refusal.retry,
+                retry=True if late else None if refusal is None else refusal.retry,
             )
         finally:
             installed = staged.expected if staged is not None and staged.installed else None
@@ -500,6 +528,24 @@ class ArtifactPublisher:
                 await self._sql(staged.discard)
             if transfer is not None and not committed:
                 await self._release(transfer, installed)
+
+    async def _bounded(self, work: Coroutine[Any, Any, None], deadline: float) -> None:
+        """``work`` until ``deadline`` by this publisher's clock, then stopped: a worker
+        stream that trickles ends in ``TransferDeadlineError``."""
+        task = asyncio.ensure_future(work)
+        timer = asyncio.ensure_future(self.clock.sleep(max(0.0, deadline - self.clock.monotonic())))
+        try:
+            done, _ = await asyncio.wait({task, timer}, return_when=asyncio.FIRST_COMPLETED)
+        except BaseException:
+            task.cancel()
+            raise
+        finally:
+            timer.cancel()
+        if task not in done:
+            task.cancel()
+            await asyncio.wait({task})
+            raise TransferDeadlineError(f"the transfer passed its {self.transfer_deadline} s")
+        task.result()
 
     async def _reserve(self, snapshot: ArtifactSnapshot, operation: str, wait: float) -> str:
         """A transfer reservation for ``snapshot``'s bytes. A refusal that says retrying

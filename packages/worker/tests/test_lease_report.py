@@ -74,6 +74,8 @@ def test_the_report_names_the_oldest_lease_and_warns_past_the_bound(
             "orphaned": 0,  # a lease holds its slot until it goes
             "oldest_seconds": HELD_SECONDS,
             "oldest": first.publication_id,
+            "oldest_live_seconds": 0,  # none is live: both are stale
+            "oldest_live": "",
         }
         (record,) = [r for r in caplog.records if getattr(r, "event", None) == SLOT_EVENT]
         assert record.levelno == logging.WARNING
