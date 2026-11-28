@@ -58,7 +58,7 @@ from sandbox_science.orchestrator.model import Message, ModelTurn, ToolSpec
 from sandbox_science.orchestrator.notices import JOBS, JOBS_ATTACHED
 from sandbox_science.orchestrator.recording import FileRecorder, Written
 from sandbox_science.orchestrator.tools import Toolbox
-from sandbox_science.orchestrator.worker_client import WorkerAPIError, WorkerClient, dump
+from sandbox_science.orchestrator.worker_client import WorkerAPIError, dump
 from sandbox_science.testing import FakeClock, eventually
 
 from .loop_harness import Harness, Json, Reply, call, start_job
@@ -216,20 +216,20 @@ def status(job: str, number: int) -> ModelTurn:
     return ModelTurn(None, (ToolCall(f"call-{number}", "job_status", json.dumps({"job_id": job})),))
 
 
-async def run(
-    model: ScriptedModel, jobs: JobTools, *, hooks: Sequence[TurnHook] = (), **options: Any
-) -> Any:
-    """The run of ``model`` with ``jobs``, their notice hook and ``hooks`` after it."""
+def box(jobs: JobTools) -> tuple[Toolbox, JobNotices]:
+    """A run's toolbox with ``jobs``, and their notice hook."""
     toolbox = Toolbox(jobs.client, CONTEXT, features=("jobs",), jobs=jobs)
+    (notices,) = toolbox.turn_hooks()
+    assert isinstance(notices, JobNotices)
+    return toolbox, notices
+
+
+async def run(
+    model: ScriptedModel, toolbox: Toolbox, hooks: Sequence[TurnHook], **options: Any
+) -> Any:
+    """The run of ``model`` with ``toolbox`` and ``hooks``, in at most ``2 * SAFETY``."""
     return await asyncio.wait_for(
-        run_task(
-            model,
-            toolbox,
-            "watch",
-            run_id="run-1",
-            hooks=[*toolbox.turn_hooks(), *hooks],
-            **options,
-        ),
+        run_task(model, toolbox, "watch", run_id="run-1", hooks=list(hooks), **options),
         2 * SAFETY,
     )
 
@@ -255,8 +255,9 @@ async def test_a_tool_results_job_notices(case: Case, tmp_path: Path) -> None:
             return await super().complete(messages, tools)
 
     model = Model([*(status("exe-1", n) for n in range(case.calls)), ModelTurn("Done.")])
-    hooks = [Releasing(worker)] if case.release == "turn" else []
-    transcript = await run(model, jobs, hooks=hooks, max_turns=case.calls + 1)
+    toolbox, notices = box(jobs)
+    hooks = [notices, *([Releasing(worker)] if case.release == "turn" else [])]
+    transcript = await run(model, toolbox, hooks, max_turns=case.calls + 1)
     assert transcript.stopped == "answered", transcript.stopped
     # The row let the listing go: the run got there while it was held.
     assert not worker.timed_out
@@ -280,6 +281,7 @@ async def test_a_closing_makes_again_the_notices_whose_making_failed(
     goes on with them, then answers."""
     worker = HeldWorker(kind)
     jobs = tools(worker, tmp_path, SYSTEM_CLOCK, notice_wait=WAIT)
+    toolbox, notices = box(jobs)
 
     class Model(ScriptedModel):
         async def complete(
@@ -291,11 +293,11 @@ async def test_a_closing_makes_again_the_notices_whose_making_failed(
                 worker.armed = True
             if number == 2:
                 worker.released.set()
-                await eventually(lambda: jobs.making is not None and jobs.making.done())
+                await eventually(lambda: notices.making is not None and notices.making.done())
             return await super().complete(messages, tools)
 
     model = Model([status("exe-1", 0), ModelTurn("Done."), ModelTurn("Done.")])
-    transcript = await run(model, jobs, max_turns=4)
+    transcript = await run(model, toolbox, [notices], max_turns=4)
     assert worker.failed
     assert not worker.timed_out
     assert (transcript.stopped, transcript.failure) == ("answered", None)
@@ -345,8 +347,9 @@ async def test_a_job_wait_ends_for_the_notices_a_result_went_on_without(tmp_path
 
     wait = ModelTurn(None, (ToolCall("call-1", "wait_jobs", json.dumps({"job_ids": ["exe-2"]})),))
     model = Model([status("exe-2", 0), wait, ModelTurn("Done.")])
+    toolbox, notices = box(jobs)
     try:
-        transcript = await run(model, jobs, max_turns=4)
+        transcript = await run(model, toolbox, [notices], max_turns=4)
     finally:
         recorder.released.set()
         for task in ending:
@@ -377,7 +380,7 @@ async def test_the_next_tool_call_runs_once_the_ended_jobs_files_are_recorded(
         name = "letting"
 
         async def gate(self, effect: Effect) -> Refusal | None:
-            if jobs.making is not None:
+            if notices.making is not None:
                 recorder.released.set()
             return None
 
@@ -400,8 +403,7 @@ async def test_the_next_tool_call_runs_once_the_ended_jobs_files_are_recorded(
             return await super().complete(messages, tools)
 
     model = Model([status("exe-1", 0), status("exe-1", 1), ModelTurn("Done.")])
-    toolbox = Toolbox(cast(WorkerClient, worker), CONTEXT, features=("jobs",), jobs=jobs)
-    (notices,) = toolbox.turn_hooks()
+    toolbox, notices = box(jobs)
     gates = Gates()
     try:
         transcript = await asyncio.wait_for(
@@ -467,7 +469,7 @@ async def test_a_lost_attempts_notice_a_later_result_superseded_is_not_given(
         name = "letting"
 
         async def gate(self, effect: Effect) -> Refusal | None:
-            if jobs.making is not None:
+            if notices.making is not None:
                 worker.released.set()
             return None
 
@@ -481,8 +483,7 @@ async def test_a_lost_attempts_notice_a_later_result_superseded_is_not_given(
             return await super().complete(messages, tools)
 
     model = Model([status("exe-1", n) for n in range(3)] + [ModelTurn("Done.")])
-    toolbox = Toolbox(cast(WorkerClient, worker), CONTEXT, features=("jobs",), jobs=jobs)
-    (notices,) = toolbox.turn_hooks()
+    toolbox, notices = box(jobs)
     try:
         transcript = await asyncio.wait_for(
             run_task(
@@ -526,9 +527,10 @@ async def test_a_run_stopped_while_its_notices_are_made_leaves_them_for_the_next
 
     model = Model([status("exe-1", 0)])
     stop = asyncio.Event()
-    stopped = asyncio.create_task(run(model, jobs, stop=stop, max_turns=4))
+    toolbox, notices = box(jobs)
+    stopped = asyncio.create_task(run(model, toolbox, [notices], stop=stop, max_turns=4))
     await asyncio.wait_for(calling.wait(), 2 * SAFETY)
-    making = jobs.making
+    making = notices.making
     assert making is not None
     assert not making.done()  # the listing is still held
     stop.set()
@@ -537,7 +539,7 @@ async def test_a_run_stopped_while_its_notices_are_made_leaves_them_for_the_next
     assert transcript.stopped == "cancelled"
     assert making.cancelled()
     assert worker.stopped
-    assert jobs.making is None
+    assert notices.making is None
     assert "exe-1" not in transcript.delivered_ids("jobs")
     later = await tools(worker, tmp_path, SYSTEM_CLOCK).notices()
     assert [notice["job_id"] for notice in later] == ["exe-1"]
@@ -555,13 +557,14 @@ async def test_a_tool_results_wait_for_its_notices_is_the_job_tools_clocks(
     worker.armed = True
     clock = FakeClock(datetime.now(UTC))
     jobs = tools(worker, tmp_path, clock, notice_wait=WAIT)
-    attached = asyncio.create_task(JobNotices(jobs, max_chars=5_000)._attached())
+    hook = JobNotices(jobs, max_chars=5_000)
+    attached = asyncio.create_task(hook._attached())
     try:
         await eventually(lambda: clock.sleepers == 1, describe="the result's wait")
         assert not attached.done()
         clock.advance(WAIT)
         assert await asyncio.wait_for(attached, SAFETY) == []
-        making = jobs.making
+        making = hook.making
         assert making is not None
         assert not making.done()  # the listing is still held
         worker.released.set()
@@ -584,8 +587,8 @@ async def test_a_closing_gives_at_most_one_points_notices(tmp_path: Path) -> Non
     jobs = tools(worker, tmp_path, SYSTEM_CLOCK)
     hook = JobNotices(jobs, max_chars=5_000)
     # As a tool result that went on without them leaves them, made by the closing.
-    jobs.making = asyncio.create_task(jobs.notices(max_chars=5_000))
-    made = len(await jobs.making)
+    hook.making = asyncio.create_task(jobs.notices(max_chars=5_000))
+    made = len(await hook.making)
     points: list[list[dict[str, object]]] = []
     while found := await hook._all():
         points.append(found)

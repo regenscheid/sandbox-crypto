@@ -350,7 +350,7 @@ lost, the attempt that follows and the lost attempt's logs. After a tool call,
 the notices ride on its result; a long result keeps its head and tail. The result
 waits for them at most `NOTICE_WAIT_SECONDS` (5 s) of the job tools' clock: notices
 that take longer to make (the worker's job listing, then each ended job's status and its
-files' record) go on being made while the model answers (`JobTools.making`). The run's
+files' record) go on being made while the model answers (`JobNotices.making`). The run's
 next tool call runs once they are made (`JobNotices.gate`), so the ended jobs' files are
 recorded before it can read or publish them, and they ride on its result; a `wait_jobs`
 or `wait_delegations` it begins ends at once for them (`job_notice`), while a long shell

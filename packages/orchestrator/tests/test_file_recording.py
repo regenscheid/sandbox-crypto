@@ -418,7 +418,7 @@ async def test_a_stopped_runs_job_recording_finishes_and_frees_its_transfer(
 
     async def stopped() -> None:
         async with notices.lease():
-            jobs.making = asyncio.create_task(jobs.notices())  # as a tool result left it
+            notices.making = asyncio.create_task(jobs.notices())  # as a result left it
             await asyncio.Event().wait()
 
     run = asyncio.create_task(stopped())
@@ -428,7 +428,7 @@ async def test_a_stopped_runs_job_recording_finishes_and_frees_its_transfer(
         run.cancel()
         with pytest.raises(asyncio.CancelledError):
             await run
-        assert jobs.making is None
+        assert notices.making is None
     finally:
         release.set()
     await eventually(lambda: transfers(recording) == 0, timeout=30)

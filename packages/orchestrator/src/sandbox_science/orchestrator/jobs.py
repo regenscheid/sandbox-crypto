@@ -593,9 +593,9 @@ class JobTools:
         ``on_wait`` hears of each wait, as ``job_waits`` keeps it, and of its end."""
         self.clock = clock
         self.seen: set[str] = set()
-        self.making: asyncio.Task[list[dict[str, object]]] | None = None
-        """The notices a tool result stopped waiting for (``notice_wait``), still being
-        made, or made and not given yet: one making at a time (``JobNotices``)."""
+        self.notice_wake: Callable[[], Coroutine[Any, Any, str]] | None = None
+        """Ends a wait, with ``job_notice``, once the notices a tool result went on without
+        are made (``JobNotices.made``): the run's notice hook sets it."""
         self.shown_ended: set[str] = set()
         """The jobs a result of this run's showed ended: a notice made before that, of one
         of their lost attempts, says they were running, which no longer holds."""
@@ -927,7 +927,8 @@ class JobTools:
         wakes += [asyncio.create_task(_reason(wake(), None)) for wake in self.wakes]
         # So does a notice made after an earlier result went on without it, which rides
         # on this one.
-        wakes.append(asyncio.create_task(self.notices_made()))
+        if self.notice_wake is not None:
+            wakes.append(asyncio.create_task(self.notice_wake()))
         try:
             done, _ = await asyncio.wait((running, *wakes), return_when=asyncio.FIRST_COMPLETED)
             if running in done:
@@ -1020,25 +1021,6 @@ class JobTools:
             job: sum(key in self.seen or key not in pending for key in found)
             for job, found in keys.items()
         }
-
-    async def notices_made(self) -> str:
-        """``job_notice`` once notices a tool result stopped waiting for are made, which
-        then ride on the result of the wait they end (``wait``, ``with_notices``); never
-        while there are none to give."""
-        task = self.making
-        if task is not None:
-            await asyncio.wait({task})
-            if not task.cancelled() and task.exception() is None and self.current(task.result()):
-                return JOB_NOTICE
-        await asyncio.Event().wait()  # nothing to give: the wait ends for another reason
-        return JOB_NOTICE
-
-    def current(self, notices: list[dict[str, object]]) -> list[dict[str, object]]:
-        """``notices`` without the notice of a lost attempt of a job that a result of the
-        run's has shown ended since it was made: it says the job runs on, and the job's own
-        notice, to come, says how it ended, with its attempts."""
-        ended = self.shown_ended
-        return [n for n in notices if "lost_attempt" not in n or n.get("job_id") not in ended]
 
     def _shown(self, jobs: Sequence[dict[str, object]]) -> None:
         """Note the jobs a result shows ended (``shown_ended``)."""
@@ -1200,8 +1182,8 @@ class JobNotices(TurnHook):
     attach to a tool result waits for the next run.
 
     A tool result waits for its notices at most the jobs' ``notice_wait``: notices that
-    take longer to make go on being made while the model answers (``JobTools.making``,
-    one making at a time). The run's next tool call waits for them first (``gate``), so
+    take longer to make go on being made while the model answers (``making``, one
+    making at a time). The run's next tool call waits for them first (``gate``), so
     the ended jobs' files are recorded before it runs, and they ride on its result; a
     job wait it begins ends at once for them (``JobTools.wait``). A closing waits for them
     too, and makes them again if their making failed; the run's end waits for them as a
@@ -1217,6 +1199,10 @@ class JobNotices(TurnHook):
         self.jobs = jobs
         self.max_chars = max_chars
         """The bound for the notices that ride on one tool result."""
+        self.making: asyncio.Task[list[dict[str, object]]] | None = None
+        """The notices a tool result stopped waiting for (``notice_wait``), still being
+        made, or made and not given yet."""
+        jobs.notice_wake = self.made  # a job wait ends for them (``JobTools.wait``)
 
     @property
     def environment_id(self) -> str | None:  # pyright: ignore[reportIncompatibleVariableOverride]
@@ -1245,10 +1231,22 @@ class JobNotices(TurnHook):
         """A tool call runs once the notices an earlier result stopped waiting for are
         made: the ended jobs' files are recorded before it reads or publishes them, and
         the notices ride on its result."""
-        task = self.jobs.making
+        task = self.making
         if task is not None and not task.done():
             await asyncio.wait({task})
         return None
+
+    async def made(self) -> str:
+        """``job_notice`` once the notices a tool result stopped waiting for are made,
+        which then ride on the result of the wait they end (``JobTools.wait``,
+        ``with_notices``); never while there are none to give."""
+        task = self.making
+        if task is not None:
+            await asyncio.wait({task})
+            if not task.cancelled() and task.exception() is None and self._current(task.result()):
+                return JOB_NOTICE
+        await asyncio.Event().wait()  # nothing to give: the wait ends for another reason
+        return JOB_NOTICE
 
     async def closing(self, run: RunView, answer: str | None) -> Closing:
         # On the last turn a job notice waits for the next run; the answer stands.
@@ -1260,26 +1258,40 @@ class JobNotices(TurnHook):
     async def _attached(self) -> list[dict[str, object]]:
         """The notices a tool result carries, made within ``notice_wait`` of the jobs'
         clock; none once their making takes longer, which goes on for a later point."""
-        jobs = self.jobs
-        if jobs.making is None:
-            jobs.making = asyncio.create_task(jobs.notices(max_chars=self.max_chars))
-        if not await _within(jobs.making, jobs.clock, jobs.notice_wait):
+        if self.making is None:
+            self.making = asyncio.create_task(self.jobs.notices(max_chars=self.max_chars))
+        clock, seconds = self._waits()
+        if not await _within(self.making, clock, seconds):
             _log.warning(
-                "job notices took over %.0f s to make; they come at the next safe point",
-                jobs.notice_wait,
+                "job notices took over %.0f s to make; the next tool call waits for them",
+                seconds,
             )
             return []
         return self._taken()
 
+    def _waits(self) -> tuple[Clock, float]:
+        """The clock and the time a tool result waits for its notices by: the job tools'
+        (``notice_wait``), or the defaults for a direct caller's own controller."""
+        clock: Clock = getattr(self.jobs, "clock", SYSTEM_CLOCK)
+        return clock, float(getattr(self.jobs, "notice_wait", NOTICE_WAIT_SECONDS))
+
+    def _current(self, notices: list[dict[str, object]]) -> list[dict[str, object]]:
+        """``notices`` without the notice of a lost attempt of a job that a result of the
+        run's has shown ended since it was made (``JobTools.shown_ended``): it says the
+        job runs on, and the job's own notice, to come, says how it ended, with its
+        attempts."""
+        ended: set[str] = getattr(self.jobs, "shown_ended", set())
+        return [n for n in notices if "lost_attempt" not in n or n.get("job_id") not in ended]
+
     def _taken(self) -> list[dict[str, object]]:
         """The notices a tool result stopped waiting for, once made, for this point to
-        give, less those a later result superseded (``JobTools.current``); none before.
-        Taking them ends the making, whatever came of it: one that failed raises."""
-        task = self.jobs.making
+        give, less those a later result superseded (``_current``); none before. Taking
+        them ends the making, whatever came of it: one that failed raises."""
+        task = self.making
         if task is None or not task.done():
             return []
-        self.jobs.making = None
-        return self.jobs.current(task.result())
+        self.making = None
+        return self._current(task.result())
 
     def _late(self) -> list[dict[str, object]]:
         """At a turn, the notices a tool result stopped waiting for, if made by now. A
@@ -1300,7 +1312,7 @@ class JobNotices(TurnHook):
         a notice given until it is. Made notices past the bound are made again at a later
         point, as the rest are."""
         made: list[dict[str, object]] = []
-        if (task := self.jobs.making) is not None:
+        if (task := self.making) is not None:
             await asyncio.wait({task})
             try:
                 made = self._taken()
@@ -1312,7 +1324,9 @@ class JobNotices(TurnHook):
                 self.jobs.seen.difference_update(str(n["notice_id"]) for n in made[len(kept) :])
                 return kept
             kept.append(notice)
-        room = NOTICE_CHARS - (len(dump(kept)) if kept else 0)
+        if not kept:
+            return await self.jobs.notices()
+        room = NOTICE_CHARS - len(dump(kept))
         return [*kept, *await self.jobs.notices(max_chars=room)]
 
     async def _settled(self) -> None:
@@ -1322,14 +1336,14 @@ class JobNotices(TurnHook):
         they wait for the next run, as unattached notices do, which makes them again. A
         recording they were making is the artifact publisher's own work, which finishes
         and frees its transfer either way (``ArtifactPublisher.publish``)."""
-        task, self.jobs.making = self.jobs.making, None
+        task, self.making = self.making, None
         if task is None:
             return
         current = asyncio.current_task()
         try:
             if current is not None and current.cancelling():
                 task.cancel()
-            elif not await _within(task, self.jobs.clock, self.jobs.notice_wait):
+            elif not await _within(task, *self._waits()):
                 _log.warning("job notices still made at the run's end are left for the next run")
                 task.cancel()
             await asyncio.wait({task})
@@ -1349,11 +1363,15 @@ def with_notices(
     jobs: JobTools, wake: Callable[[], Awaitable[str | None]] | None
 ) -> Callable[[], Awaitable[str | None]]:
     """A wait's ``wake`` that also ends it, with ``job_notice``, once the notices a tool
-    result went on without are made (``JobTools.notices_made``): a ``wait_delegations``
+    result went on without are made (``JobTools.notice_wake``): a ``wait_delegations``
     ends for them as a ``wait_jobs`` does, and they ride on its result."""
 
     async def made() -> str | None:
-        return await jobs.notices_made()
+        found = jobs.notice_wake
+        if found is None:  # no notice hook: no notices to end the wait for
+            await asyncio.Event().wait()
+            return None
+        return await found()
 
     async def woken() -> str | None:
         waits = [asyncio.ensure_future(made())]
