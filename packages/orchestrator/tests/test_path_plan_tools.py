@@ -77,6 +77,7 @@ PINS: Final[list[Row]] = [
     Row("a-path-pins-the-revision-of-its-file-as-it-is"),
     Row("a-path-whose-file-changed-is-recorded-again-and-pinned"),
     Row("a-path-whose-file-cannot-be-recorded-again-is-refused-with-why"),
+    Row("a-path-is-recorded-again-under-its-own-call-when-call-ids-repeat"),
 ]
 
 FINAL: Final = "One of the two cells is measured; the other is not."
@@ -498,8 +499,50 @@ async def walk_pin(row: Row, harness: Harness) -> None:
             assert "is not its latest recorded revision (revision 1 has SHA-256" in message
             assert "recording it again was refused" in message, message
             assert "Nothing is pinned" in message, message
+        case "a-path-is-recorded-again-under-its-own-call-when-call-ids-repeat":
+            # A provider may number its calls again: each pin is recorded under the
+            # loop's own operation, never under the provider's call ID alone.
+            first, second = behind(harness, CHANGED), behind(harness, TOO_LARGE[:64])
+            for reply, write in ((first, first.before), (second, second.before)):
+
+                async def renumbered(write: Any = write) -> None:
+                    harness.gateway.numbered = 100
+                    assert write is not None
+                    await write()
+
+                reply.before = renumbered
+            second.calls_from = _second_step(second.calls_from)
+            record = await harness.run("root", [*made(), first, second, Reply(FINAL)])
+            pinned_a, pinned_b = (tool_results(record)[-2], tool_results(record)[-1])
+            (a,) = pinned_a["evidence_resolved"]
+            (b,) = cast(list[Json], pinned_b.get("evidence_resolved") or [{}])
+            assert a["sha256"] == hashlib.sha256(CHANGED).hexdigest(), a
+            assert b.get("sha256") == hashlib.sha256(TOO_LARGE[:64]).hexdigest(), pinned_b
+            assert b.get("revision") == 3, b
         case _:
             raise AssertionError(row.name)
+
+
+def _second_step(_: Any) -> Any:
+    """The cells step recorded completed with the table as evidence by its path, as
+    ``evidence_call`` records the write-up."""
+
+    def calls(messages: Sequence[Message]) -> Sequence[tuple[str, Json]]:
+        return [
+            call(
+                "plan_progress",
+                operation_id="evidence-2",
+                base=standing(messages)["ref"],
+                expected_status_revision=standing(messages)["status_revision"],
+                step_id=CELLS,
+                expected_step_cursor=cursor(standing(messages), CELLS),
+                status="completed",
+                note="The cells cite the table.",
+                evidence=[{"path": TABLE}],
+            )
+        ]
+
+    return calls
 
 
 @pytest.mark.parametrize("row", [pytest.param(r, id=r.name) for r in PINS])

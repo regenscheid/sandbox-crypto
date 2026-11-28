@@ -349,10 +349,12 @@ class Hashed:
     refused: str | None = None
 
 
-def _pin_operation(run: str, call: str, path: str) -> str:
-    """The operation that records a path's file again for a plan call, so that a retry of
-    the call is the same recording."""
-    return "pin-" + hashlib.sha256(f"{run}\0{call}\0{path}".encode()).hexdigest()[:40]
+def _pin_operation(run: str, operation: str, path: str) -> str:
+    """The operation that records a path's file again for a plan call, keyed by the
+    loop's operation of the call (its place in the run and the whole call), never by the
+    provider's call ID alone, which may repeat: a retry of the call is the same recording,
+    another call another."""
+    return "pin-" + hashlib.sha256(f"{run}\0{operation}\0{path}".encode()).hexdigest()[:40]
 
 
 def _resolves(request: PlanModel) -> bool:
@@ -977,7 +979,10 @@ class PlanTools:
         *,
         call_id: str,
         model: str | None,
+        operation: str | None = None,
     ) -> tuple[str, dict[str, Any]]:
+        """One plan call; ``operation`` is the loop's operation of the call, which keys
+        what the call records of the workspace (its call ID without it)."""
         request_type = REQUESTS[name]
         try:
             size = len(arguments.encode("utf-8", "strict"))
@@ -994,7 +999,9 @@ class PlanTools:
             raise DocumentError(INVALID_REQUEST, _invalid(name, error)) from None
         except (ValueError, RecursionError):
             raise DocumentError(INVALID_REQUEST, f"{name} arguments are not valid JSON") from None
-        hashed = await self._hashed(request, call_id=call_id, model=model)
+        hashed = await self._hashed(
+            request, call_id=call_id, model=model, operation=operation or call_id
+        )
 
         def perform() -> tuple[str, dict[str, Any]]:
             summary = self._refresh()
@@ -1518,7 +1525,7 @@ class PlanTools:
         return resolved
 
     async def _hashed(
-        self, request: PlanModel, *, call_id: str, model: str | None
+        self, request: PlanModel, *, call_id: str, model: str | None, operation: str
     ) -> dict[str, Hashed]:
         """Each workspace path ``request`` gives as evidence, hashed as the session's
         workspace holds it now and recorded again where its latest recorded revision is
@@ -1535,11 +1542,15 @@ class PlanTools:
             return {}
         found: dict[str, Hashed] = {}
         for path in paths:
-            if (hashed := await self._hash(path, call_id=call_id, model=model)) is not None:
+            if (
+                hashed := await self._hash(path, call_id=call_id, model=model, operation=operation)
+            ) is not None:
                 found[path] = hashed
         return found
 
-    async def _hash(self, path: str, *, call_id: str, model: str | None) -> Hashed | None:
+    async def _hash(
+        self, path: str, *, call_id: str, model: str | None, operation: str
+    ) -> Hashed | None:
         """``path``'s file as the session's workspace holds it now: its SHA-256, and, when
         its latest recorded revision of this session's is not that file with its bytes
         kept, the revision publishing it again records, or why that was refused. ``None``
@@ -1576,7 +1587,7 @@ class PlanTools:
                 return Hashed(content.sha256)
         outcome = await publisher.publish(
             PublishRequest(context=publisher.context, path=workspace),
-            _pin_operation(self.authority.run_id or "", call_id, path),
+            _pin_operation(self.authority.run_id or "", operation, path),
             tool_call=call_id,
             model=model,
         )
