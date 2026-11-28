@@ -788,6 +788,16 @@ export interface Delegation {
   review_reads: Record<string, JsonValue> | null;
 }
 
+/** A task a later main run of its session took over for follow-on work (PD-46): which result it was handed over after, the run that held it, the run that took it over, and when. */
+export interface DelegationHandover {
+  delegation_id: string;
+  number: number;
+  result: number;
+  from_parent: string;
+  to_parent: string;
+  handed_at: string;
+}
+
 /** One of a delegation's outcomes, as its run ended, numbered from 1 (PD-46). */
 export interface DelegationResult {
   delegation_id: string;
@@ -2772,6 +2782,7 @@ export interface RunTree {
   delegations: Delegation[];
   delegations_total: number;
   earlier: DelegationResult[];
+  handovers: DelegationHandover[];
 }
 
 /** One scope's recorded usage: the whole project, a session or a run. */

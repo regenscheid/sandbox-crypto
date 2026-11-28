@@ -195,10 +195,10 @@ def test_unseen_message_to_ended_child_returns_to_root(
 def test_a_message_to_an_accepted_task_names_its_results(
     tree: tuple[ControlStore, str, str],
 ) -> None:
-    """PD-46 as decided: a message to an accepted task from a run of another tree is
-    refused with its own reason, saying when it was accepted, that only its own tree gives
-    it follow-on work, and how to continue the work from this run: a new delegate whose
-    references name its result files and deliverables, by path and revision."""
+    """PD-46 as decided: a plain message to an accepted task from a run of another tree is
+    refused with its own reason, saying when it was accepted, and both ways to continue the
+    work from this run: take the task over (take_over), or a new delegate whose references
+    name its result files and deliverables, by path and revision."""
     control, child_id, _ = tree
     records = DelegationRecords(control)
     area = f"work/{child_id}"
@@ -226,7 +226,9 @@ def test_a_message_to_an_accepted_task_names_its_results(
         )
     text = refused.value.message
     assert f"{child_id} was accepted for its parent (parent_ended) at " in text
-    assert "only the run that delegated it, or a Resume of that run, reopens it" in text
+    # Both ways on: take the task over, or a new delegation (PD-46 as built 2026-11-28).
+    assert "a plain message reopens only a task of this run's own tree" in text
+    assert "send the message again with take_over: true" in text
     assert f'{{"file": "{area}/a.py"}} (artifact artifact-1 revision 3)' in text
     assert f'{{"file": "{area}/b.md"}}' in text
     assert refused.value.kind == "conflict"

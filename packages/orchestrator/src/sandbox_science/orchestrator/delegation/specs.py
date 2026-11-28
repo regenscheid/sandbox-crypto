@@ -13,9 +13,9 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from functools import partial
-from typing import Annotated, Any, Final, Literal
+from typing import Annotated, Any, Final, Literal, Self
 
-from pydantic import BeforeValidator, Field
+from pydantic import BeforeValidator, Field, model_validator
 
 from sandbox_science.contracts import ErrorKind, Identifier
 from sandbox_science.contracts.model import Contract
@@ -182,11 +182,24 @@ class Named(Contract):
     delegation_id: Identifier
 
 
-class StatusRequest(Named):
+class StatusRequest(Contract):
     """``delegation_status``: one delegation, and whether to list every file its calls
-    recorded beside its result files (``files``)."""
+    recorded beside its result files (``files``); or, with ``scope: session`` and no
+    delegation, the tasks earlier research trees of the session delegated, for a main run
+    to find one to take over (PD-46 as built 2026-11-28)."""
 
+    delegation_id: Identifier | None = None
+    scope: Literal["delegation", "session"] = "delegation"
     files: bool = False
+
+    @model_validator(mode="after")
+    def _named(self) -> Self:
+        if (self.scope == "delegation") != (self.delegation_id is not None):
+            raise ValueError(
+                "name a delegation_id, or give scope: session, without one, to list the "
+                "tasks earlier runs of this session delegated"
+            )
+        return self
 
 
 SPECS: Final = (
@@ -198,8 +211,10 @@ SPECS: Final = (
         "heavy in reading whose details you will not need afterwards; not volume: fewer "
         "children is usually right. To build on what a returned task did, message that child "
         "(message_child), before or after you accept it, rather than delegating a new task: "
-        "it reopens with its own history and files. Checks are the exception, each a new "
-        "delegation with a fresh context. Its brief is a check or "
+        "it reopens with its own history and files; for a task an earlier run of this "
+        "session delegated, find it with delegation_status scope session and take it over "
+        "(message_child take_over). Checks are the exception, each a new delegation with a "
+        "fresh context. Its brief is a check or "
         "a task. A check (check) independently checks one ledger entry at one revision, "
         "such as a proved result before you establish it: the platform writes its task, "
         "check whether the entry holds at that revision, and lists the entry's evidence as "
@@ -362,18 +377,27 @@ SPECS: Final = (
         "delegation_status",
         "Read a delegation of this session: a running one's limits, or an ended one's "
         "outcome, which lists its result files and deliverables and counts the other files "
-        "its calls recorded.",
+        "its calls recorded. With scope session and no delegation_id, list the tasks "
+        "earlier runs of this session delegated, the latest 20: each with its task, state, "
+        "latest result, result files and where it worked, and whether you can take it over "
+        "now with message_child take_over, or why not; for a follow-up the user sends "
+        "about work an earlier run did.",
         {
             "type": "object",
             "properties": {
                 "delegation_id": {"type": "string"},
+                "scope": {
+                    "type": "string",
+                    "enum": ["delegation", "session"],
+                    "description": "Optional: session lists the earlier runs' tasks instead "
+                    "of reading one delegation",
+                },
                 "files": {
                     "type": "boolean",
                     "description": "Optional: also list every file revision its calls "
                     "recorded, not only its result files",
                 },
             },
-            "required": ["delegation_id"],
             "additionalProperties": False,
         },
     ),

@@ -48,6 +48,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import logging
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
@@ -107,6 +108,7 @@ from .prompt import (
 )
 from .records import (
     Delegation,
+    DelegationHandover,
     DelegationRecords,
     DelegationReview,
     DelegationSettings,
@@ -114,6 +116,7 @@ from .records import (
     Ending,
     Reopened,
     ReopenPlan,
+    delegation_state,
     notice_key,
 )
 from .references import ReferenceInput, resolve
@@ -966,13 +969,41 @@ class Delegations(TurnHook):
                     await future
 
     async def _status(self, request: StatusRequest) -> tuple[str, dict[str, Any]]:
-        delegation_id = request.delegation_id
+        if request.scope == "session":
+            return await self._earlier_tasks()
+        delegation_id = cast(str, request.delegation_id)
         found = await self._read(delegation_id)
         left = await self._unreceived([found])
         shown = self._shown(found, 0, left.get(delegation_id, ()), files=request.files)
         if earlier := (await self._histories([found])).get(delegation_id):
             shown = {**shown, "earlier_results": earlier}
         return dump(shown), {"status": {"delegation_id": delegation_id}}
+
+    async def _earlier_tasks(self) -> tuple[str, dict[str, Any]]:
+        """The tasks earlier research trees of the session delegated, for a main run to
+        find one a follow-up is about (PD-46 as built 2026-11-28): each with its task, its
+        state, its latest result, its files and where it worked, and whether this run can
+        take it over now, or why not (``earlier_task``)."""
+        if self.depth > 0:
+            raise WorkerAPIError(
+                ErrorKind.INVALID_REQUEST,
+                "only a main run lists the tasks earlier runs of the session delegated; a "
+                "delegated run's tasks are its own",
+            )
+        context = self.context
+        listed, more = await threaded(
+            self.records.earlier_tasks, context.project_id, context.session_id
+        )
+        shown: dict[str, object] = {
+            "scope": "session",
+            "tasks": [earlier_task(delegation, why) for delegation, why in listed],
+        }
+        if more:
+            shown["more"] = more
+        if not listed:
+            shown["note"] = "no earlier run of this session delegated a task"
+        ids = [delegation.delegation_id for delegation, _ in listed]
+        return dump(shown), {"status": {"scope": "session", "tasks": ids}}
 
     async def _histories(self, found: Iterable[Delegation]) -> dict[str, list[str]]:
         """Each reopened task's earlier results, as its status and notices name them
@@ -987,7 +1018,13 @@ class Delegations(TurnHook):
                     context.session_id,
                     delegation.delegation_id,
                 )
-                histories[delegation.delegation_id] = history(delegation, reviews)
+                handovers = await threaded(
+                    self.records.handovers,
+                    context.project_id,
+                    context.session_id,
+                    delegation.delegation_id,
+                )
+                histories[delegation.delegation_id] = history(delegation, reviews, handovers)
         return histories
 
     async def _cancel_one(self, delegation_id: str) -> tuple[str, dict[str, Any]]:
@@ -1063,12 +1100,14 @@ class Delegations(TurnHook):
         except ControlError as error:
             raise WorkerAPIError(ErrorKind(error.kind), error.message) from None
 
-    async def plan_reopen(self, delegation_id: str) -> ReopenPlan:
+    async def plan_reopen(self, delegation_id: str, *, take_over: bool = False) -> ReopenPlan:
         """The run a message reopening a returned or accepted task would start (PD-46): a
         new run of the same delegation, admitted under the session's cap (PD-38); when the
         task awaits review or was accepted, the parent's plan fence's word on it, asked as
         for ``delegate``; and for an accepted task in an environment of its own, where its
-        next run works (``_environment_again``)."""
+        next run works (``_environment_again``). With ``take_over``, a task of an earlier
+        tree this main run would take over, which the message's own transaction checks
+        and hands over (``handover_refusal``, ``hand_over_in``)."""
         started = self.clock.now().astimezone(UTC)
         run = run_name(started, new_id("run"))
         context = self.context
@@ -1084,7 +1123,7 @@ class Delegations(TurnHook):
         refused = None if refusal is None else (refusal.kind, refusal.message)
         if refused is not None or found.review != "accepted" or found.environment_id is None:
             return ReopenPlan(run, self.limits.cap, self.work, fenced=True, refused=refused)
-        owned = await threaded(
+        owned = take_over or await threaded(
             self.records.owns,
             context.project_id,
             context.session_id,
@@ -1093,7 +1132,7 @@ class Delegations(TurnHook):
             self.work,
         )
         reopenable = await threaded(
-            self.records.reopenable,
+            functools.partial(self.records.reopenable, taking_over=take_over),
             context.project_id,
             context.session_id,
             delegation_id,
@@ -1308,6 +1347,8 @@ class Delegations(TurnHook):
         a returned task (``REOPENED_TASK``); for an accepted one, that it was accepted and
         reopened for follow-on work, and what its acceptance left of where it worked
         (PD-46, CE-4)."""
+        if reopened.handed_over is not None:
+            return await self._handed_over_opening(delegation, reopened)
         if not reopened.accepted:
             return REOPENED_TASK
         if reopened.fresh:
@@ -1324,6 +1365,30 @@ class Delegations(TurnHook):
         else:
             where = REOPENED_SHARED
         return f"{REOPENED_ACCEPTED} {where}"
+
+    async def _handed_over_opening(self, delegation: Delegation, reopened: Reopened) -> str:
+        """A task's first message when this run took it over from an earlier tree's run
+        (PD-46 as built 2026-11-28): that the run that delegated it has ended, that it now
+        reports to this run, whose message follows, and what survived of where it worked,
+        as for any reopening of an accepted task."""
+        earlier = run_id_of(reopened.handed_over or "") or reopened.handed_over
+        lead = (REOPENED_TAKEN_ACCEPTED if reopened.accepted else REOPENED_TAKEN_RETURNED).format(
+            earlier=earlier, parent=run_id_of(self.parent) or self.parent
+        )
+        if not reopened.accepted:
+            return f"{lead} {REOPENED_TAKEN_KEPT}"
+        if reopened.fresh:
+            context = self.context
+            area = await threaded(
+                self.records.write_area,
+                context.project_id,
+                context.session_id,
+                delegation.delegation_id,
+            )
+            return f"{lead} {REOPENED_FRESH.format(area=area)}"
+        return (
+            f"{lead} {REOPENED_KEPT if delegation.environment_id is not None else REOPENED_SHARED}"
+        )
 
     async def _regranted(
         self, delegation_id: str, track: tuple[PlanRef, str]
@@ -1920,11 +1985,17 @@ class Delegations(TurnHook):
         return fresh
 
 
-def history(delegation: Delegation, reviews: Sequence[DelegationReview]) -> list[str]:
+def history(
+    delegation: Delegation,
+    reviews: Sequence[DelegationReview],
+    handovers: Sequence[DelegationHandover] = (),
+) -> list[str]:
     """A task's earlier results, as its status and the notice of its outcome name them
     (PD-46): each by its number, accepted (by its parent or by the platform for it) or
-    cancelled before it was reopened, or reopened before its review."""
+    cancelled before it was reopened, or reopened before its review; and, after the
+    result it was handed over after, which run held it and which took it over."""
     closed = {review.number: review for review in reviews}
+    taken = {handover.result: handover for handover in handovers}
     latest = delegation.results if delegation.ended is not None else delegation.results + 1
     lines: list[str] = []
     for number in range(1, latest):
@@ -1940,11 +2011,75 @@ def history(delegation: Delegation, reviews: Sequence[DelegationReview]) -> list
                 else f"by the platform ({review.review_reason})"
             )
             lines.append(f"result {number}: accepted {by}, then reopened for follow-on work")
+        if (handover := taken.get(number)) is not None:
+            lines[-1] = (
+                f"{lines[-1].removesuffix(', then reopened for follow-on work')}; then taken "
+                f"over from run {run_id_of(handover.from_parent) or handover.from_parent} by "
+                f"run {run_id_of(handover.to_parent) or handover.to_parent} at "
+                f"{handover.handed_at.isoformat()}, and reopened for follow-on work"
+            )
     return lines[-EARLIER_SHOWN:]
 
 
 EARLIER_SHOWN: Final = 10
 """The earlier results of a reopened task its status and notices name, the latest."""
+
+
+EARLIER_TASK_CHARS: Final = 160
+"""The characters of an earlier task's first line its listing gives."""
+EARLIER_SUMMARY_CHARS: Final = 240
+"""The characters of an earlier task's latest summary its listing gives."""
+EARLIER_FILES: Final = 8
+"""The result files an earlier task's listing names."""
+
+
+def earlier_task(delegation: Delegation, refusal: str | None) -> dict[str, object]:
+    """A task of an earlier research tree as ``delegation_status`` scope session lists it
+    (PD-46 as built 2026-11-28): its ID and task, the first line of its brief; the run that
+    holds it; its state and latest result, with how it ended and its summary; its result
+    files; where it worked and what a take-over finds there; and whether this run can take
+    it over now, or ``refusal``, why not."""
+    task = str(delegation.brief.get("task") or "").strip()
+    first = task.splitlines()[0] if task else ""
+    shown: dict[str, object] = {
+        "delegation_id": delegation.delegation_id,
+        "task": first if len(first) <= EARLIER_TASK_CHARS else first[:EARLIER_TASK_CHARS] + "…",
+        "parent": run_id_of(delegation.parent) or delegation.parent,
+        "state": delegation_state(delegation),
+        "latest_result": delegation.results,
+    }
+    result = delegation.result or {}
+    ended: dict[str, object] = {"ended": delegation.ended, "stopped": delegation.stopped}
+    if isinstance(status := result.get("status"), str):
+        ended["status"] = status
+    if isinstance(summary := result.get("summary"), str):
+        ended["summary"] = (
+            summary
+            if len(summary) <= EARLIER_SUMMARY_CHARS
+            else summary[:EARLIER_SUMMARY_CHARS] + "…"
+        )
+    shown["outcome"] = ended
+    files = result.get("result_files")
+    named = (
+        [f for f in cast(list[object], files) if isinstance(f, str)]
+        if isinstance(files, list)
+        else []
+    )
+    shown["result_files"] = named[:EARLIER_FILES]
+    end = (delegation.environment or {}).get("end")
+    if delegation.environment_id is None:
+        shown["environment"] = "the session's: its files are in its write area where it left them"
+    elif delegation.review == "awaiting" or end in ("held", "kept"):
+        shown["environment"] = "its own, kept"
+    else:
+        shown["environment"] = (
+            "its own, released when it was accepted: a take-over makes a new one, seeded "
+            "with its write area as it is now"
+        )
+    shown["take_over"] = (
+        {"possible": True} if refusal is None else {"possible": False, "why": refusal}
+    )
+    return shown
 
 
 def _handback(found: Sequence[tuple[str, dict[str, object]]], key: str | None = None) -> Notice:
@@ -1999,6 +2134,26 @@ REOPENED_FRESH: Final = (
 )
 """What an accepted task's reopened run is told of where it works: the session's
 environment, its own kept, or a new one seeded with its write area (CE-4)."""
+REOPENED_TAKEN_ACCEPTED: Final = (
+    "Run {earlier}, which delegated this task, accepted the result you returned and has "
+    "ended. A later run of this session, {parent}, took the task over for follow-on work, "
+    "which follows as a message from it: you now report to {parent}, your messages to your "
+    "parent reach it, and your next result is its to review. Continue from your own "
+    "history above, and submit your whole result again with submit_result."
+)
+"""A task's first message when a later main run took it over after its parent accepted
+it (PD-46 as built 2026-11-28), before what its acceptance left of where it works."""
+REOPENED_TAKEN_RETURNED: Final = (
+    "Run {earlier}, which delegated this task, has ended with the result you returned "
+    "unreviewed. A later run of this session, {parent}, took the task over for follow-on "
+    "work, which follows as a message from it: you now report to {parent}, your messages to "
+    "your parent reach it, and your next result is its to review. Continue from your own "
+    "history above, and submit your whole result again with submit_result."
+)
+"""As ``REOPENED_TAKEN_ACCEPTED``, for a task taken over while its result awaited review."""
+REOPENED_TAKEN_KEPT: Final = (
+    "Where you worked was kept while your result awaited review; your kernels' state may be gone."
+)
 RESULT_BEFORE_FAILURE: Final = (
     "The child submitted this result, then its run failed: the result is the child's as it "
     "submitted it, with the platform's marks (set_by), and errors say how the run failed; "
