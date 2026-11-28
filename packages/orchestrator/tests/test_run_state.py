@@ -568,3 +568,75 @@ def test_a_delegation_moves_to_another_tree_only_by_its_hand_over(tmp_path: Path
         ):
             with pytest.raises(sqlite3.DatabaseError, match="kept as written"):
                 db.execute(statement)
+
+
+def test_a_take_over_waits_for_a_tasks_own_tasks_and_a_depth_that_delegates(
+    tmp_path: Path,
+) -> None:
+    """A task of an earlier tree whose own tasks are still open stays with that tree, its
+    refusal naming them; once they are closed it can be taken over, unless the project's
+    delegation depth is 0, where a main run takes no task over (PD-46 as built)."""
+    from sandbox_science.orchestrator.delegation.records import (
+        Delegation,
+        DelegationRecords,
+        Ending,
+        handover_refusal,
+    )
+
+    first, task_run, own_run, second = (
+        "20261128T100000000000Z-first",
+        "20261128T100001000000Z-task",
+        "20261128T100002000000Z-own",
+        "20261128T110000000000Z-second",
+    )
+    task, own = "dlg-" + "2" * 24, "dlg-" + "3" * 24
+    projects, _ = store(tmp_path)
+    try:
+        records = DelegationRecords(projects.control)
+        records.configure("p", depth=2)
+        for delegation_id, parent, run in ((task, first, task_run), (own, task_run, own_run)):
+            records.start(
+                "p",
+                "s",
+                Delegation(
+                    delegation_id=delegation_id,
+                    parent=parent,
+                    run=run,
+                    kind="task",
+                    brief={"task": "Tabulate."},
+                    started_at=datetime(2026, 11, 28, 10, tzinfo=UTC),
+                ),
+            )
+        done = Ending("returned", "answered", result={"status": "complete", "summary": "Done."})
+        records.end("p", "s", task, done)
+        records.accept("p", "s", task, by=first, reason="parent")
+        with projects.control.write() as tx:
+            db = tx.sql
+            db.execute("INSERT OR REPLACE INTO research_sessions VALUES ('p','s',?,2)", (second,))
+            for work, root, parent, role, state in (
+                (first, first, None, "main", "completed"),
+                (task_run, first, first, "delegated", "completed"),
+                (second, second, None, "main", "running"),
+            ):
+                db.execute(
+                    "INSERT INTO research_work VALUES ('p','s',?,?,?,?,?,NULL,?,NULL)",
+                    (work, root, parent, work, role, state),
+                )
+                db.execute(
+                    "INSERT INTO research_attempts VALUES ('p','s',?,?,NULL,1,NULL)", (work, work)
+                )
+        with projects.control.read() as tx:
+            refused = handover_refusal(tx.sql, "p", "s", task)
+        assert refused is not None
+        assert f"own tasks {own} are still open in its earlier tree" in refused[1], refused
+        records.end("p", "s", own, done)
+        records.accept("p", "s", own, by=task_run, reason="parent")
+        with projects.control.read() as tx:
+            assert handover_refusal(tx.sql, "p", "s", task) is None
+        records.configure("p", depth=0)
+        with projects.control.read() as tx:
+            refused = handover_refusal(tx.sql, "p", "s", task)
+        assert refused is not None
+        assert "delegation depth is 0" in refused[1], refused
+    finally:
+        projects.close()
