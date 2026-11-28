@@ -251,6 +251,10 @@ model is never called to poll. Completion, timeout, a watcher attention note,
 the loss of an attempt of a job it waits on (`reason: job_lost`, whether the job is being
 restarted or ended `lost`, the wait's other jobs ended or not; while others run, `next`
 says to wait again), or a message the user sends in the session's chat ends the wait.
+A loss before the wait began ends it at once too, unless the run was told of it already:
+by the attempt's notice, made in this run or acknowledged by a saved run's record, or one
+another live run is to give. The wait starts from the attempts the run was told of, not
+from those the worker lists, which would not change for a loss it already lists.
 The result's view of a job that ended is its whole record's, as `job_status` gives it,
 its written files among it. A worker that does not answer while the wait reads its jobs,
 as while its Pod restarts, is waited for, the jobs going on, for the outage window

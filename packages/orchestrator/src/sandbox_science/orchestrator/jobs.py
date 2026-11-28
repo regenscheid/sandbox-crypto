@@ -905,11 +905,7 @@ class JobTools:
             if error.kind is not ErrorKind.UNAVAILABLE:
                 raise
             before = None
-        lost = (
-            {status.execution.execution_id: _attempts(status) for status in before}
-            if before is not None
-            else None
-        )
+        lost = await self._told(before) if before is not None else None
         waiting: dict[str, object] = {
             "run_id": self.run_id,
             "state": "waiting",
@@ -990,6 +986,40 @@ class JobTools:
         if self.on_wait is not None:
             await self.on_wait(payload)
 
+    async def _told(self, statuses: Sequence[JobStatus]) -> dict[str, int]:
+        """How many of each job's losses, as ``_attempts`` counts them, the run was told of
+        by their notices (each lost attempt's, and a job that ended lost by its own): made
+        in this run, acknowledged by a saved run's record, or another live run's to give.
+        A loss before a wait began that the run was not told of ends the wait at once, as a
+        loss during it does: a wait for a change from a count that already holds the loss
+        would never end."""
+        keys = {
+            status.execution.execution_id: [
+                *(
+                    lost_notice_id(status.execution.execution_id, attempt.attempt)
+                    for attempt in (status.execution.job.attempts if status.execution.job else ())
+                ),
+                *(
+                    [status.execution.execution_id]
+                    if status.execution.state is ExecutionState.LOST
+                    else []
+                ),
+            ]
+            for status in statuses
+        }
+        flat = [key for found in keys.values() for key in found]
+        pending: set[str] = set()
+        if flat:
+            pending = set(
+                flat
+                if self.state is None
+                else await asyncio.to_thread(self.state.pending, self.context, self.run_id, flat)
+            )
+        return {
+            job: sum(key in self.seen or key not in pending for key in found)
+            for job, found in keys.items()
+        }
+
     async def _notices_made(self) -> str:
         """``job_notice`` once notices a tool result stopped waiting for are made, which
         then ride on the wait's result; never while there are none to give."""
@@ -1017,14 +1047,15 @@ class JobTools:
         self, request: WaitRequest, waiting: dict[str, object], lost: dict[str, int] | None
     ) -> dict[str, object]:
         """Wait for the jobs' end, as ``mode`` asks; the loss of any job's attempt, whether
-        it is restarted or ends lost, ends the wait with ``job_lost``; a worker that does
-        not answer is waited for (``_statuses``)."""
+        it is restarted or ends lost, ends the wait with ``job_lost``, at once for one the
+        run was not told of before the wait began (``lost``, from ``_told``); a worker
+        that does not answer is waited for (``_statuses``)."""
         while True:
             statuses = await self._statuses(request.job_ids)
             if lost is None:
                 # The worker did not answer as the wait began: its first answer is the
                 # wait's start, and an owner it does not confirm still ends the wait.
-                lost = {status.execution.execution_id: _attempts(status) for status in statuses}
+                lost = await self._told(statuses)
             ended = [status for status in statuses if status.execution.state in TERMINAL_STATES]
             done = (request.mode == "first" and ended) or len(ended) == len(statuses)
             losses = [s for s in statuses if _attempts(s) > lost[s.execution.execution_id]]

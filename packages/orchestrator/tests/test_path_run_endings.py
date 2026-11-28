@@ -1260,6 +1260,12 @@ def _job_of(messages: list[Json]) -> str:
     raise AssertionError("no job was started")
 
 
+LOSSES: Final = ("as_the_wait_begins", "before_the_wait")
+"""When the worker records the attempt's loss: while the model asks for the wait, so the
+wait may begin before or after it, or before the wait begins, so its start holds it."""
+
+
+@pytest.mark.parametrize("loss", LOSSES)
 @pytest.mark.parametrize("way", WAYS)
 async def test_a_run_woken_by_a_restart_notice_keeps_its_record(
     restart_harness: Harness,
@@ -1267,12 +1273,14 @@ async def test_a_run_woken_by_a_restart_notice_keeps_its_record(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     way: Way,
+    loss: str,
 ) -> None:
     """A run waits for its restartable job; the job's attempt is lost and the worker
     starts it again (job restarts). The wait wakes with the loss, whose notice rides on its
-    result; the run answers and ends. Its whole record is kept, naming the notice as
-    delivered (RS-13), which is then acknowledged, and its ``stopped`` event is the
-    record's: a hook's notice never costs the run its record (D-G1)."""
+    result, at once when the worker recorded the loss before the wait began; the run
+    answers and ends. Its whole record is kept, naming the notice as delivered (RS-13),
+    which is then acknowledged, and its ``stopped`` event is the record's: a hook's notice
+    never costs the run its record (D-G1)."""
     harness, (site, _) = restart_harness, restart_site
     workspace = site.root / "environments" / harness.context().environment_id
     started = workspace / "project" / "sessions" / SESSION / "started-1"
@@ -1281,6 +1289,17 @@ async def test_a_run_woken_by_a_restart_notice_keeps_its_record(
         await eventually(started.exists, timeout=20)
         site.stopped = True  # the next attempt waits: nothing starts the environment
         site.kill_daemon()
+        if loss == "before_the_wait":
+            job = _job_of(harness.gateway.main[-1])
+            async with WorkerClient(harness.worker.url, TOKEN) as client:
+
+                async def recorded() -> bool:
+                    status = await client.job_status(job, project_id=PROJECT)
+                    return status.execution.job is not None and bool(status.execution.job.attempts)
+
+                await eventually(
+                    recorded, timeout=20, interval=0.02, describe="the worker records the loss"
+                )
 
     script = [
         Reply(
