@@ -394,7 +394,9 @@ class AgentMessageStore:
                     fresh=reopen.fresh,
                 )
                 if handed is not None:
-                    reopened = dataclasses.replace(reopened, handed_over=handed.from_parent)
+                    reopened = dataclasses.replace(
+                        reopened, handed_over=handed.from_parent, handover=handed.number
+                    )
             message = self._insert(
                 db,
                 project,

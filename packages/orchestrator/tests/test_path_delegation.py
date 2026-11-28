@@ -2445,6 +2445,8 @@ HANDOVERS: Final[list[Walk]] = [
     Walk("a-task-a-task-delegated-is-not-taken-over"),
     Walk("a-delegated-run-takes-over-no-task"),
     Walk("each-tree-reviews-the-results-its-task-returned-to-it"),
+    Walk("a-task-the-platform-accepted-is-told-so-when-taken-over"),
+    Walk("a-second-take-over-names-the-run-that-held-the-task"),
 ]
 """A follow-up the user sends after an answer ended its tree: the session's next main run
 finds the task it is about (``delegation_status`` scope session) and takes it over
@@ -2551,6 +2553,33 @@ async def taken_over_flow(
         },
     )
     return task, first, later
+
+
+AGAIN: Final[Mapping[str, Sequence[Reply]]] = {
+    TASK_TEXT: [
+        Reply(calls=[call("read_file", path=TABLE)]),
+        Reply(calls=[call("submit_result", **SECOND)]),
+        Reply("Done again."),
+    ]
+}
+"""The task's replies once taken over: it reads its table where it left it and returns."""
+
+
+def follow_on(task: str) -> list[Reply]:
+    """A later run's follow-on work: it takes ``task`` over, waits for its next result
+    and accepts it."""
+    return [
+        taking_over(task),
+        Reply(calls=[call("wait_delegations", delegation_ids=[task])]),
+        Reply(calls=[call("accept_delegation", delegation_id=task)]),
+    ]
+
+
+def runs_of(harness: Harness, task: str) -> list[RunRecord]:
+    """The kept runs of ``task``, oldest first."""
+    return sorted(
+        (r for r in kept(harness).values() if r.delegation == task), key=lambda r: r.started_at
+    )
 
 
 def refused_take_over(verdicts: Verdicts, answer: Json, *expected: str) -> None:
@@ -2697,6 +2726,63 @@ async def walk_handover(row: Walk, harness: Harness, verdicts: Verdicts) -> None
                 [(r.number, r.review, r.review_reason) for r in reviews]
                 == [(1, "accepted", "parent"), (2, "accepted", "parent")],
                 reviews,
+            )
+        case "a-task-the-platform-accepted-is-told-so-when-taken-over":
+            # The first tree ends with the task's result unreviewed, which the platform
+            # accepts for it; taken over, the task is told who accepted it (the second
+            # re-check of K4).
+            configure(harness, depth=1)
+            _, first = await drive(
+                harness,
+                "root",
+                [Reply(calls=[call("delegate", task=TASK_TEXT)]), waiting(), Reply(FINAL)],
+                routed={
+                    TASK_TEXT: [
+                        Reply(calls=[call("write_file", path=TABLE, content="1 1 1 1\n")]),
+                        Reply(calls=[call("submit_result", **FIRST)]),
+                        Reply("Done."),
+                    ]
+                },
+            )
+            (task,) = started(first)
+            found = delegation(harness, task)
+            verdicts.check(
+                "accepted",
+                (found.review, found.review_reason) == ("accepted", "parent_ended"),
+                (found.review, found.review_reason),
+            )
+            _, later = await drive(harness, "later", [*follow_on(task), Reply(FINAL)], routed=AGAIN)
+            runs = runs_of(harness, task)
+            told = json.dumps(own(runs[1])) if len(runs) == 2 else ""
+            verdicts.check(
+                "told",
+                f"Run {first.run_id}, which delegated this task, has ended, and the platform "
+                "accepted the result you returned for it, as it ended without reviewing it" in told,
+                told[:2000],
+            )
+            verdicts.check(
+                "taken", handovers_of(harness, task) == [(name(first), name(later))], task
+            )
+        case "a-second-take-over-names-the-run-that-held-the-task":
+            # Taken over twice: the second time, the task is told of the run that had
+            # taken it over and held it, not as the one that delegated it.
+            task, first, second = await taken_over_flow(harness)
+            _, third = await drive(harness, "third", [*follow_on(task), Reply(FINAL)], routed=AGAIN)
+            runs = runs_of(harness, task)
+            told = json.dumps(own(runs[2])) if len(runs) == 3 else ""
+            verdicts.check(
+                "told",
+                f"Run {second.run_id}, which had taken over this task, has ended, and it "
+                "accepted the result you returned"
+                in told
+                and f"A later run of this session, {third.run_id}, took the task over" in told,
+                told[:2000],
+            )
+            verdicts.check(
+                "taken",
+                handovers_of(harness, task)
+                == [(name(first), name(second)), (name(second), name(third))],
+                handovers_of(harness, task),
             )
         case "the-new-parent-reviews-the-taken-over-tasks-next-result":
             task, _, later = await taken_over_flow(harness)

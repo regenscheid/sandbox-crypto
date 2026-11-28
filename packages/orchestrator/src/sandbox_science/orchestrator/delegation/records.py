@@ -383,6 +383,9 @@ class Reopened:
     handed_over: str | None = None
     """For a task a later main run took over (``hand_over_in``): the run that held it,
     by the name its record is kept under."""
+    handover: int | None = None
+    """For a task a later main run took over: which of its hand-overs this is, 1 for the
+    first, whose earlier parent delegated it; a later one's took it over before."""
 
 
 class DelegationHandover(Contract):

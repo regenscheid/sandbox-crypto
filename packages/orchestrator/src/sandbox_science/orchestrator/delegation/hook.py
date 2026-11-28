@@ -1372,9 +1372,28 @@ class Delegations(TurnHook):
         reports to this run, whose message follows, and what survived of where it worked,
         as for any reopening of an accepted task."""
         earlier = run_id_of(reopened.handed_over or "") or reopened.handed_over
-        lead = (REOPENED_TAKEN_ACCEPTED if reopened.accepted else REOPENED_TAKEN_RETURNED).format(
-            earlier=earlier, parent=run_id_of(self.parent) or self.parent
-        )
+        held = HELD[reopened.handover in (None, 1)]
+        parent = run_id_of(self.parent) or self.parent
+        if reopened.accepted:
+            context = self.context
+            reviews = await threaded(
+                self.records.reviews,
+                context.project_id,
+                context.session_id,
+                delegation.delegation_id,
+            )
+            # The acceptance of the result it was taken over after, by whom it was made.
+            reason = next(
+                (r.review_reason for r in reviews if r.number == reopened.number - 1), None
+            )
+            accepted = ACCEPTED_BY.get(
+                reason, "the platform accepted the result you returned for it"
+            )
+            lead = REOPENED_TAKEN_ACCEPTED.format(
+                earlier=earlier, held=held, accepted=accepted, parent=parent
+            )
+        else:
+            lead = REOPENED_TAKEN_RETURNED.format(earlier=earlier, held=held, parent=parent)
         if not reopened.accepted:
             return f"{lead} {REOPENED_TAKEN_KEPT}"
         if reopened.fresh:
@@ -2135,22 +2154,42 @@ REOPENED_FRESH: Final = (
 """What an accepted task's reopened run is told of where it works: the session's
 environment, its own kept, or a new one seeded with its write area (CE-4)."""
 REOPENED_TAKEN_ACCEPTED: Final = (
-    "Run {earlier}, which delegated this task, accepted the result you returned and has "
-    "ended. A later run of this session, {parent}, took the task over for follow-on work, "
-    "which follows as a message from it: you now report to {parent}, your messages to your "
-    "parent reach it, and your next result is its to review. Continue from your own "
-    "history above, and submit your whole result again with submit_result."
+    "Run {earlier}, which {held} this task, has ended, and {accepted}. A later run of this "
+    "session, {parent}, took the task over for follow-on work, which follows as a message "
+    "from it: you now report to {parent}, your messages to your parent reach it, and your "
+    "next result is its to review. Continue from your own history above, and submit your "
+    "whole result again with submit_result."
 )
-"""A task's first message when a later main run took it over after its parent accepted
-it (PD-46 as built 2026-11-28), before what its acceptance left of where it works."""
+"""A task's first message when a later main run took it over after its result was
+accepted for the run that held it, by that run or by the platform (PD-46 as built
+2026-11-28, worded by the second re-check of K4), before what its acceptance left of
+where it works."""
 REOPENED_TAKEN_RETURNED: Final = (
-    "Run {earlier}, which delegated this task, has ended with the result you returned "
+    "Run {earlier}, which {held} this task, has ended with the result you returned "
     "unreviewed. A later run of this session, {parent}, took the task over for follow-on "
     "work, which follows as a message from it: you now report to {parent}, your messages to "
     "your parent reach it, and your next result is its to review. Continue from your own "
     "history above, and submit your whole result again with submit_result."
 )
 """As ``REOPENED_TAKEN_ACCEPTED``, for a task taken over while its result awaited review."""
+HELD: Final = {True: "delegated", False: "had taken over"}
+"""What the run that held a task taken over did, by whether this is its first hand-over:
+the first's delegated it, a later one's had taken it over from a run before it."""
+ACCEPTED_BY: Final[dict[str | None, str]] = {
+    "parent": "it accepted the result you returned",
+    "parent_ended": (
+        "the platform accepted the result you returned for it, as it ended without reviewing it"
+    ),
+    "review_max": (
+        "the platform accepted the result you returned for it, once the result had waited "
+        "past the project's review time"
+    ),
+    "session_closed": (
+        "the platform accepted the result you returned for it, as the session closed"
+    ),
+}
+"""Who accepted a taken-over task's result for the run that held it, by the acceptance's
+reason: that run, or the platform for it."""
 REOPENED_TAKEN_KEPT: Final = (
     "Where you worked was kept while your result awaited review; your kernels' state may be gone."
 )
