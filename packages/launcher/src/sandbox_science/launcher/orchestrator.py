@@ -185,7 +185,9 @@ def checks(node: str, build: Path) -> dict[str, str]:
 def connector_access(config: LauncherConfig, layout: Layout) -> dict[str, Any] | None:
     """``control.json``'s ``connectors`` (CS-23): the deployment's servers and what the
     index says of them, control's connector listener, each connector project's
-    registration file, which the connector owner writes, and the canaries' interval."""
+    registration file, which the connector owner writes, and its own servers, which its
+    runs are offered while its connector is not registered (CS-34), and the canaries'
+    interval."""
     spec = config.mcp_direct
     if spec is None:
         return None
@@ -196,7 +198,12 @@ def connector_access(config: LauncherConfig, layout: Layout) -> dict[str, Any] |
         "index": spec.index,
         "projects": {
             project: {
-                "registration_file": str(layout.root / "connectors" / project / "registration.json")
+                "registration_file": str(
+                    layout.root / "connectors" / project / "registration.json"
+                ),
+                "servers": [
+                    name for name in spec.servers if name in config.connector_servers(project)
+                ],
             }
             for project in config.connector_projects()
         },

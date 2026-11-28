@@ -286,7 +286,7 @@ async def test_a_run_whose_connector_is_not_registered_waits_and_lists_it_once_b
     for it once, finds its servers ``connector_unavailable``, is not told the project has no
     connector tools, and lists them once its connector is back."""
     control.files["crypto"].unlink()
-    access = ConnectorAccess(control.host, control.hub, (SERVER,))
+    access = ConnectorAccess(control.host, control.hub, (SERVER,), configured={"crypto": (SERVER,)})
     assert access.withheld("crypto") is None
     offer = access.offer("crypto")
     assert offer is not None

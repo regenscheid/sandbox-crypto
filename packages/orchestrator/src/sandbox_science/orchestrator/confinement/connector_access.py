@@ -10,8 +10,9 @@ withdraw the one it waited on (CS-37). A project no server is named for, or whos
 policy leaves every server out (registered with none), gets no connector, and its runs
 are told so (``withheld``). A project whose registration is missing or cannot be read, as
 when its owner's first start of it failed before its token was registered, is one whose
-connector is down (CS-34): its runs are offered the deployment's servers, which wait for
-its connector, are ``connector_unavailable`` meanwhile, and are listed once it connects.
+connector is down (CS-34): its runs are offered its own servers, as the deployment's config
+names them for it (``configured``), which wait for its connector, are
+``connector_unavailable`` meanwhile, and are listed once it connects.
 """
 
 from __future__ import annotations
@@ -49,16 +50,19 @@ class ConnectorAccess:
     shown: tuple[str, ...] | None = None
     classes: Callable[[str], ToolClassSource] | None = None
     """Each project's source of its listed tools' classes (DA-7), on the trusted side."""
+    configured: Mapping[str, tuple[str, ...]] = field(kw_only=True)
+    """Each project's own servers, as the deployment's config names them for it before its
+    policy leaves any out: offered while its connector is not registered (CS-34)."""
 
     def served(self, project: str) -> tuple[str, ...] | None:
         """The servers a run of ``project`` is offered, or None when it gets none."""
         if project not in self.hub.projects:
             return None
         registration = self.hub.registration(project)
-        if registration is None:
-            # Its connector is down, not left out: the servers wait for it (CS-34).
-            return self.servers
-        return tuple(server for server in self.servers if server in registration.servers) or None
+        # Not registered: its connector is down, not left out, and its own servers wait for
+        # it (CS-34).
+        named = self.configured.get(project, ()) if registration is None else registration.servers
+        return tuple(server for server in self.servers if server in named) or None
 
     def offer(self, project: str) -> McpOffer | None:
         servers = self.served(project)
@@ -77,9 +81,13 @@ class ConnectorAccess:
     def withheld(self, project: str) -> dict[str, object] | None:
         if self.served(project) is not None:
             return None
-        return dict(NOT_CONFIGURED if project not in self.hub.projects else LEFT_OUT)
+        return dict(NOT_CONFIGURED if self._unnamed(project) else LEFT_OUT)
 
     def why(self, project: str) -> str:
-        if project not in self.hub.projects:
+        if self._unnamed(project):
             return f"no connector server is named for project {project}"
         return f"project {project}'s policy leaves every connector server out"
+
+    def _unnamed(self, project: str) -> bool:
+        """Whether the deployment names no server for ``project``'s connector."""
+        return project not in self.hub.projects or not self.configured.get(project)

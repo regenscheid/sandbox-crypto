@@ -140,6 +140,10 @@ class ConnectorProject(Contract):
 
     registration_file: Path
     """The owner's registration of the project's connector: its token and servers (CS-10)."""
+    servers: tuple[Identifier, ...] = Field(max_length=64)
+    """The servers the deployment's config names for the project, before its policy leaves
+    any out: what its runs are offered, waiting, while its connector is not registered
+    (CS-34)."""
 
 
 class ConnectorCanaries(Contract):
@@ -168,6 +172,17 @@ class ConnectorAccessSettings(Contract):
     def valid_listen(cls, value: str) -> str:
         bind_address(value)
         return value
+
+    @model_validator(mode="after")
+    def projects_name_deployment_servers(self) -> ConnectorAccessSettings:
+        for project, entry in self.projects.items():
+            unknown = sorted(set(entry.servers) - set(self.servers))
+            if unknown:
+                raise ValueError(
+                    f"project {project}'s connector names servers the deployment does not name: "
+                    + ", ".join(unknown)
+                )
+        return self
 
 
 class CheckRequest(Contract):
@@ -605,6 +620,9 @@ def create_app(settings: ControlSettings) -> web.Application:
                         lambda project: WorkerToolClasses(
                             worker, project, ControlGrants(documents, project)
                         ),
+                        configured={
+                            project: entry.servers for project, entry in connectors.projects.items()
+                        },
                     )
                 elif settings.direct is not None:
                     direct = settings.direct

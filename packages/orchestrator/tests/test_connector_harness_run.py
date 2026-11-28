@@ -182,7 +182,9 @@ async def test_a_runs_call_goes_to_its_projects_connector_through_the_harness(
             CallbackModel(host_channel, "main", role="main", profile=ModelProfile(alias="main")),
             "main",
         )
-        service.harness.mcp = ConnectorAccess(host, hub, (SERVER,))
+        service.harness.mcp = ConnectorAccess(
+            host, hub, (SERVER,), configured=dict.fromkeys(hub.projects, (SERVER,))
+        )
 
         async def supersede(seq: int, asked: PermissionSupersession) -> None:
             superseded.append((seq, asked))

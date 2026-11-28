@@ -376,7 +376,9 @@ async def test_a_project_without_a_connector_sandbox_is_told_why(
     root_script = [Reply(calls=[call("delegate", task="Search ePrint.")]), wait(), Reply("Done.")]
     delegating.gateway.routed = {"Search ePrint.": [*submitted(DONE, "Done.")]}
     async with serving(delegating, *root_script) as service:
-        service.harness.mcp = ConnectorAccess(cast(HostLoops, None), hub, (PORTAL, WEB))
+        service.harness.mcp = ConnectorAccess(
+            cast(HostLoops, None), hub, (PORTAL, WEB), configured={PROJECT: (PORTAL, WEB)}
+        )
         found = await ended(delegating, 2)
     await hub.close()
     (root,) = [record for record in found if record.parent is None]

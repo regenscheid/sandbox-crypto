@@ -169,11 +169,34 @@ def test_on_a_host_the_runtime_has_no_mcp_egress_and_control_has_the_connectors(
         "index": None,
         "projects": {
             "crypto": {
-                "registration_file": str(layout.root / "connectors/crypto/registration.json")
+                "registration_file": str(layout.root / "connectors/crypto/registration.json"),
+                "servers": [SERVER],
             }
         },
     }
     assert host["check_token_sha256_file"].endswith("workspace-check.sha256")
+
+
+def test_control_is_told_each_projects_own_servers(make_config: Any, tmp_path: Path) -> None:
+    """Re-check of C4, item 3: control.json names each connector project's own servers, as
+    the deployment's config names them for it (a server's ``projects``), which its runs are
+    offered, waiting, while its connector is not registered (CS-34): never one the config
+    keeps for another project."""
+    direct_files(tmp_path)
+    two = [
+        {"id": "crypto", "profile": "minimal", "sessions": ["main"]},
+        {"id": "lattice", "profile": "minimal", "sessions": ["main"]},
+    ]
+    servers = {**DIRECT["servers"], "papers": {"projects": ["lattice"]}}
+    spec = {**DIRECT, "projects": ["crypto", "lattice"], "servers": servers}
+    config = load_config(make_config({"mcp_direct": spec, "projects": two}))
+    directory, _ = orchestrator.prepare(config, parts.prepare(config))
+    host = json.loads((directory / "control.json").read_text())
+    projects = host["connectors"]["projects"]
+    assert {project: entry["servers"] for project, entry in projects.items()} == {
+        "crypto": [SERVER],
+        "lattice": [SERVER, "papers"],
+    }
 
 
 def test_without_the_direct_path_nothing_of_it_is_compiled(

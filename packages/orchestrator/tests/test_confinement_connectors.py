@@ -1207,13 +1207,22 @@ async def test_each_project_is_offered_the_servers_registered_for_its_connector(
     """CS-22: a project registered with servers is offered those, in the deployment's order;
     one registered with none, or named for none, gets no connector, and says why. One not
     registered yet, or whose registration cannot be read, is one whose connector is down
-    (CS-34): it is offered the deployment's servers, which wait for its connector, and is
-    never told it has no connector tools (review of C4, must-fix 3)."""
-    files = {project: tmp_path / f"{project}.json" for project in (*PROJECTS, "quantum")}
+    (CS-34): it is offered its own servers, as the deployment's config names them for it,
+    which wait for its connector, never one the config keeps for another project, and is
+    never told it has no connector tools (review of C4, must-fix 3, and its re-check)."""
+    files = {project: tmp_path / f"{project}.json" for project in (*PROJECTS, "quantum", "none")}
     register(files["crypto"], TOKENS["crypto"], (SERVER, "papers"))
     register(files["lattice"], None, ())
     hub = ConnectorHub(files, image_revision=REVISION)
-    access = ConnectorAccess(cast(HostLoops, None), hub, ("papers", SERVER, "patents"))
+    configured = {
+        "crypto": ("papers", SERVER),
+        "lattice": ("papers",),
+        "quantum": ("patents",),
+        "none": (),
+    }
+    access = ConnectorAccess(
+        cast(HostLoops, None), hub, ("papers", SERVER, "patents"), configured=configured
+    )
     assert access.served("crypto") == ("papers", SERVER)
     offer = access.offer("crypto")
     assert offer is not None
@@ -1221,16 +1230,18 @@ async def test_each_project_is_offered_the_servers_registered_for_its_connector(
     assert isinstance(offer.client, ConnectorMcpClient)
     assert offer.client.project == "crypto"
     assert access.withheld("crypto") is None
-    assert access.served("quantum") == ("papers", SERVER, "patents")
+    assert access.served("quantum") == ("patents",)
     assert access.withheld("quantum") is None
     files["crypto"].chmod(0o644)  # a registration control cannot take
-    assert access.served("crypto") == ("papers", SERVER, "patents")
+    assert access.served("crypto") == ("papers", SERVER)
     assert access.withheld("crypto") is None
     files["crypto"].chmod(0o600)
     assert (access.offer("lattice"), access.withheld("lattice")) == (None, LEFT_OUT)
+    assert (access.offer("none"), access.withheld("none")) == (None, NOT_CONFIGURED)
     assert (access.offer("other"), access.withheld("other")) == (None, NOT_CONFIGURED)
     assert "policy" in access.why("lattice")
     assert "no connector" in access.why("other")
+    assert "no connector" in access.why("none")
     await hub.close()
 
 
@@ -1259,10 +1270,20 @@ def connector_settings(tmp_path: Path, listen: str = "127.0.0.1:8203") -> dict[s
     for project in PROJECTS:
         path = tmp_path / f"{project}.connector.json"
         register(path, TOKENS[project])
-        projects[project] = ConnectorProject(registration_file=path)
+        projects[project] = ConnectorProject(registration_file=path, servers=(SERVER,))
     return {
         "connectors": ConnectorAccessSettings(listen=listen, servers=(SERVER,), projects=projects)
     }
+
+
+def elsewhere(tmp_path: Path) -> dict[str, Any]:
+    """Connector settings whose crypto names a server the deployment does not."""
+    found = connector_settings(tmp_path)["connectors"]
+    projects = dict(found.projects)
+    projects["crypto"] = ConnectorProject(
+        registration_file=projects["crypto"].registration_file, servers=(SERVER, "elsewhere")
+    )
+    return {"connectors": {**found.model_dump(), "projects": projects}}
 
 
 def test_control_takes_the_direct_path_or_connectors_never_both(tmp_path: Path) -> None:
@@ -1282,6 +1303,7 @@ def test_control_takes_the_direct_path_or_connectors_never_both(tmp_path: Path) 
         (connector_settings(tmp_path, "127.0.0.1:8202"), "port of its own"),
         (connector_settings(tmp_path, "127.0.0.1:8444"), "port of its own"),
         (connector_settings(tmp_path, "10.0.0.1:8445"), "requires TLS"),
+        (elsewhere(tmp_path), "the deployment does not name"),
     ):
         with pytest.raises(ValidationError, match=says):
             control_settings(tmp_path, **options)
