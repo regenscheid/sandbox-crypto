@@ -2169,6 +2169,7 @@ export interface PlanHead {
   progress_cursor: number;
   status: "draft" | "active" | "completed" | "abandoned";
   outcome: GoalOutcome | null;
+  unaccounted: string[];
 }
 
 export interface PlanOutput {

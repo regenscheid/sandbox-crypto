@@ -21,6 +21,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Final, cast
@@ -74,7 +75,14 @@ GIVING_UP: Final[list[Row]] = [
     Row("a-user-set-limit-with-no-question-asked-is-refused-with-the-instruction-to-ask"),
     Row("a-user-set-limit-the-user-was-asked-about-is-accepted"),
     Row("a-delegated-runs-blocked-step-is-refused-once-and-told-to-report-to-its-parent"),
+    Row("an-entry-may-name-several-steps"),
+    Row("an-abandon-without-an-account-is-refused-once-naming-what-it-leaves"),
+    Row("an-abandon-gives-an-outcome-short-of-achieved"),
+    Row("a-delegated-run-names-its-report-to-its-parent-for-a-users-limit"),
+    Row("a-delegated-runs-refusal-holds-for-its-reopened-run"),
 ]
+"""The review of K4 added the last five, and the plan's record of what a finish taken as
+given left unaccounted (``a-second-finish-is-taken-as-given``, and the delegated run's)."""
 PINS: Final[list[Row]] = [
     Row("a-path-pins-the-revision-of-its-file-as-it-is"),
     Row("a-path-whose-file-changed-is-recorded-again-and-pinned"),
@@ -236,6 +244,79 @@ def finishing(operation: str, remaining: Sequence[Json | str]) -> Reply:
     )
 
 
+def planned_both_left() -> list[Reply]:
+    """The run makes its plan and activates it, then records the cells blocked and the
+    write-up skipped, both given up for one reason."""
+    made_plan = planned()[:2]
+    return [
+        *made_plan,
+        Reply(
+            calls_from=lambda m: [
+                call(
+                    "plan_progress",
+                    operation_id="progress",
+                    base=standing(m)["ref"],
+                    expected_status_revision=standing(m)["status_revision"],
+                    steps=[
+                        {
+                            "step_id": CELLS,
+                            "expected_step_cursor": cursor(standing(m), CELLS),
+                            "status": "blocked",
+                            "note": "The degree-six rank was not measured.",
+                        },
+                        {
+                            "step_id": "writeup",
+                            "expected_step_cursor": cursor(standing(m), "writeup"),
+                            "status": "skipped",
+                            "note": "Nothing to write up without the rank.",
+                        },
+                    ],
+                )
+            ]
+        ),
+    ]
+
+
+def abandoning(operation: str, outcome: Json | None = None) -> Reply:
+    """The plan abandoned, with ``outcome`` or none."""
+    return Reply(
+        calls_from=lambda m: [
+            call(
+                "plan_finish",
+                operation_id=operation,
+                base=standing(m)["ref"],
+                expected_status_revision=standing(m)["status_revision"],
+                expected_progress_cursor=standing(m)["progress_cursor"],
+                status="abandoned",
+                reason="Stopped.",
+                **({"outcome": outcome} if outcome is not None else {}),
+            )
+        ]
+    )
+
+
+def plan_status(harness: Harness) -> str:
+    """The session's current plan's status."""
+    documents = harness.documents()
+    try:
+        current = SessionPlans(documents).current(USER_PLANS)
+    finally:
+        documents.close()
+    assert current is not None
+    return current.head.status
+
+
+def kept_unaccounted(harness: Harness) -> tuple[str, ...]:
+    """What the session's current plan's finish was taken without, as its record keeps it."""
+    documents = harness.documents()
+    try:
+        current = SessionPlans(documents).current(USER_PLANS)
+    finally:
+        documents.close()
+    assert current is not None
+    return current.head.unaccounted
+
+
 def kept_outcome(harness: Harness) -> Json | None:
     """The session's current plan's outcome, as its records keep it."""
     documents = harness.documents()
@@ -319,6 +400,71 @@ async def walk_giving_up(row: Row, harness: Harness) -> None:
             outcome = kept_outcome(harness)
             assert outcome is not None
             assert outcome["remaining_work"] == ["The other cell."], outcome
+            # The plan's record keeps what it was taken without (the review of K4).
+            kept_gaps = kept_unaccounted(harness)
+            assert any("step cells" in gap for gap in kept_gaps), kept_gaps
+        case "an-entry-may-name-several-steps":
+            # Both steps given up for one reason: one entry names them both.
+            entry = {
+                **{k: v for k, v in ENTRY.items() if k != "step_id"},
+                "step_ids": [CELLS, "writeup"],
+            }
+            record = await harness.run(
+                "root", [*planned_both_left(), finishing("finish", [entry]), Reply(FINAL)]
+            )
+            finished = tool_results(record)[-1]
+            assert "error" not in finished, finished
+            assert "remaining_work_incomplete" not in finished, finished
+            outcome = kept_outcome(harness)
+            assert outcome is not None
+            (text,) = outcome["remaining_work"]
+            assert "(steps cells, writeup)" in text, text
+        case "an-abandon-without-an-account-is-refused-once-naming-what-it-leaves":
+            record = await harness.run(
+                "root",
+                [*planned(), abandoning("abandon"), abandoning("abandon-again"), Reply(FINAL)],
+            )
+            refused, taken = tool_results(record)[-2:]
+            message = str(cast(Json, refused.get("error") or {}).get("message"))
+            assert message.startswith("remaining_work_incomplete:"), refused
+            assert "an abandoned plan gives up the work it leaves" in message, message
+            assert "step cells (blocked: Measure both cells)" in message, message
+            assert "error" not in taken, taken
+            assert cast(Json, taken.get("receipt") or {}).get("action") == "status", taken
+            assert plan_status(harness) == "abandoned"
+            assert any("an abandoned plan gives up" in gap for gap in kept_unaccounted(harness))
+        case "an-abandon-gives-an-outcome-short-of-achieved":
+            achieved = {
+                "status": "achieved",
+                "summary": "Done.",
+                "evidence": [],
+                "remaining_work": [],
+            }
+            short = {
+                "status": "partially_achieved",
+                "summary": "One cell is measured.",
+                "evidence": [],
+                "remaining_work": [ENTRY],
+            }
+            record = await harness.run(
+                "root",
+                [
+                    *planned(),
+                    abandoning("abandon", achieved),
+                    abandoning("abandon-again", short),
+                    Reply(FINAL),
+                ],
+            )
+            refused, taken = tool_results(record)[-2:]
+            message = str(cast(Json, refused.get("error") or {}).get("message"))
+            assert "an abandoned plan's outcome is short of achieved" in message, refused
+            assert "error" not in taken, taken
+            assert plan_status(harness) == "abandoned"
+            outcome = kept_outcome(harness)
+            assert outcome is not None
+            assert outcome["status"] == "partially_achieved", outcome
+            (text,) = outcome["remaining_work"]
+            assert text.startswith("The degree-six cell's rank (step cells)."), text
         case "a-user-set-limit-with-no-question-asked-is-refused-with-the-instruction-to-ask":
             entry = {**ENTRY, "tried": [USER_LIMIT]}
             record = await harness.run(
@@ -400,12 +546,137 @@ async def walk_delegated(harness: Harness) -> None:
     assert "Tried: tabulating a = 9..16 in the kernel, stopped by the hour the user " in (
         latest.note
     ), latest.note
+    # The record keeps what it was taken without (the review of K4).
+    assert "Taken as given without: " in latest.note, latest.note
+    assert "other_methods names none" in latest.note, latest.note
+
+
+TRACK_TRIED: Final[Json] = {
+    "method": "tabulating a = 9..16 in the kernel",
+    "limit": "the hour the user allowed",
+    "set_by": "user",
+}
+TRACK_OTHER: Final[Json] = {
+    "method": "tabulating a = 9..16 as a job",
+    "why_not": "not attempted: the same hour bounds it",
+}
+_MESSAGE = re.compile(r"agm-[0-9a-f]{24}")
+
+
+def reported_progress(messages: Sequence[Message]) -> list[tuple[str, Json]]:
+    """The track step recorded blocked by the user's limit, naming the message to its
+    parent that reported it, the latest message the run sent."""
+    sent = [m for message in messages if message["role"] == "tool"
+            for m in _MESSAGE.findall(str(message["content"]))]  # fmt: skip
+    return [
+        call(
+            "track_progress",
+            step_id="table",
+            status="blocked",
+            note="The table for a = 9..16 was not made.",
+            tried=[{**TRACK_TRIED, "reported": sent[-1]}],
+            other_methods=[TRACK_OTHER],
+        )
+    ]
+
+
+async def walk_reported(harness: Harness) -> None:
+    """A task on a track stopped by a limit the user set reports it to its parent with
+    message_parent, then records the step blocked naming that message in place of the
+    question a main run would have asked: taken the first time (the review of K4)."""
+    active_plan(harness)
+    root = await harness.run(
+        "root",
+        [
+            READ,
+            Reply(calls=[call("delegate", task="Tabulate a^16 mod 17.", track="tables")]),
+            wait(),
+            READ,
+            Reply(FINAL),
+        ],
+        delegated=[
+            Reply(
+                calls=[
+                    call(
+                        "message_parent",
+                        text="The hour you allowed stops a = 9..16; may I go past it?",
+                    )
+                ]
+            ),
+            Reply(calls_from=reported_progress),
+            Reply(calls=[call("submit_result", **DONE)]),
+            Reply("Done."),
+        ],
+    )
+    (child,) = children(harness, root)
+    recorded = tool_results(child)[1]
+    assert "error" not in recorded, recorded
+    assert "receipt" in recorded, recorded
+
+
+async def walk_reopened(harness: Harness) -> None:
+    """A task's blocked step is refused once for what it gave up; reopened, its next run,
+    an attempt of the same research work, records it the same way and is taken as given:
+    the refusal is kept with the plan and the work, not with one run (the review of K4)."""
+    active_plan(harness)
+    blocked = call(
+        "track_progress",
+        step_id="table",
+        status="blocked",
+        note="The table for a = 9..16 was not made.",
+        tried=[{**TRACK_TRIED, "set_by": "agent"}],
+    )
+    root = await harness.run(
+        "root",
+        [
+            READ,
+            Reply(calls=[call("delegate", task="Tabulate a^16 mod 17.", track="tables")]),
+            wait(),
+            Reply(
+                calls_from=lambda m: [
+                    call(
+                        "message_child",
+                        delegation_id=_DELEGATION.findall(str(m))[0],
+                        text="Please record the table step again.",
+                    )
+                ]
+            ),
+            Reply(
+                calls_from=lambda m: [
+                    call("wait_delegations", delegation_ids=_DELEGATION.findall(str(m))[:1])
+                ]
+            ),
+            READ,
+            Reply(FINAL),
+        ],
+        delegated=[
+            Reply(calls=[blocked]),
+            Reply(calls=[call("submit_result", **DONE)]),
+            Reply("Done."),
+            Reply(calls=[blocked]),
+            Reply(calls=[call("submit_result", **DONE)]),
+            Reply("Done again."),
+        ],
+    )
+    runs = sorted(children(harness, root), key=lambda r: r.started_at)
+    assert len(runs) == 2, runs
+    refused = tool_results(runs[0])[0]
+    assert str(cast(Json, refused.get("error") or {}).get("message")).startswith("left_undone:")
+    taken = tool_results(runs[1])[0]
+    assert "error" not in taken, taken
+
+
+_DELEGATION = re.compile(r"dlg-[0-9a-f]{24}")
 
 
 @pytest.mark.parametrize("row", [pytest.param(r, id=r.name) for r in GIVING_UP])
 async def test_giving_up_is_checked(row: Row, harness: Harness, delegating: Harness) -> None:
-    if row.name.startswith("a-delegated-runs"):
+    if row.name.startswith("a-delegated-runs-blocked"):
         await walk_delegated(delegating)
+    elif row.name.startswith("a-delegated-run-names-its-report"):
+        await walk_reported(delegating)
+    elif row.name.startswith("a-delegated-runs-refusal-holds"):
+        await walk_reopened(delegating)
     else:
         await walk_giving_up(row, harness)
 

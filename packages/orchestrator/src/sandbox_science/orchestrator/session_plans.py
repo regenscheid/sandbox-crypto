@@ -276,6 +276,23 @@ class PlanProgress(PlanModel):
     recorded_at: AwareDatetime
 
 
+MAX_UNACCOUNTED: Final = 24
+"""The gaps a finish taken as given keeps of its account (``giving_up``)."""
+
+
+def _finished_outcome(status: PlanStatus, outcome: GoalOutcome | None) -> None:
+    """A completed plan carries its goal outcome; an abandoned one may carry one, short of
+    achieved, for the work it leaves (PD-10); a plan not finished carries none."""
+    if status == "completed" and outcome is None:
+        raise ValueError("completed workflow needs its explicit goal outcome")
+    if status not in ("completed", "abandoned") and outcome is not None:
+        raise ValueError("only a completed or abandoned plan carries a goal outcome")
+    if status == "abandoned" and outcome is not None and outcome.status == "achieved":
+        raise ValueError(
+            "an abandoned plan's outcome is short of achieved: partially_achieved or not_achieved"
+        )
+
+
 class PlanStatusChange(PlanModel):
     scope: PlanScope
     ref: PlanRef
@@ -286,11 +303,13 @@ class PlanStatusChange(PlanModel):
     reason: Text
     author: PlanAuthority
     recorded_at: AwareDatetime
+    unaccounted: tuple[Text, ...] = Field(default=(), max_length=MAX_UNACCOUNTED)
+    """What a finish's account of the work it gave up lacked when it was taken as given
+    after one refusal (``giving_up``): the platform's words, never the author's."""
 
     @model_validator(mode="after")
     def _outcome(self) -> Self:
-        if (self.status == "completed") != (self.outcome is not None):
-            raise ValueError("only completed workflow status carries an explicit goal outcome")
+        _finished_outcome(self.status, self.outcome)
         return self
 
 
@@ -301,11 +320,12 @@ class PlanHead(PlanModel):
     progress_cursor: Counter
     status: PlanStatus
     outcome: GoalOutcome | None = None
+    unaccounted: tuple[Text, ...] = Field(default=(), max_length=MAX_UNACCOUNTED)
+    """What the finish that set ``status`` was taken without (``PlanStatusChange``)."""
 
     @model_validator(mode="after")
     def _outcome(self) -> Self:
-        if (self.status == "completed") != (self.outcome is not None):
-            raise ValueError("completed workflow needs its explicit goal outcome")
+        _finished_outcome(self.status, self.outcome)
         return self
 
 
@@ -918,6 +938,31 @@ class SessionPlans:
                 "verified; an author's evidence leaves it out",
             )
 
+    def refuse_once(self, scope: PlanScope, plan_id: str, work: str) -> bool:
+        """Mark that an account of work given up on ``plan_id`` was refused in ``work``, the
+        run's durable research work, which a Resume or a reopened task's next run
+        continues; whether this is the first refusal there, the only one there is
+        (``giving_up``): a later call of the work takes the account as given."""
+        scope = _checked(PlanScope, scope)
+        plan_id = _checked(PlanRef, PlanRef(plan_id=plan_id, version=1)).plan_id
+        if not 1 <= len(work.encode()) <= 256:
+            raise DocumentError(INVALID_REQUEST, "invalid research work name")
+        with self.documents.control.write() as tx:
+            return (
+                tx.sql.execute(
+                    "INSERT OR IGNORE INTO giving_up_refusals "
+                    "(project,session,plan_id,work,refused_at) VALUES (?,?,?,?,?)",
+                    (
+                        scope.project_id,
+                        scope.session_id,
+                        plan_id,
+                        work,
+                        datetime.now(UTC).isoformat(),
+                    ),
+                ).rowcount
+                == 1
+            )
+
     def recorded(self, authority: PlanAuthority, operation: str) -> bool:
         """Whether ``authority`` already made a change under ``operation``: a call with it
         again is that change's exact retry, or a conflict, whatever the plan is now."""
@@ -1515,9 +1560,12 @@ class SessionPlans:
         outcome: GoalOutcome | None = None,
         given: object = None,
         attributed: bool = False,
+        unaccounted: tuple[str, ...] = (),
     ) -> PlanReceipt:
         """Record workflow status; an active plan grants no execution. ``given`` and
-        ``attributed`` are as ``progress`` takes them, for an outcome's evidence."""
+        ``attributed`` are as ``progress`` takes them, for an outcome's evidence;
+        ``unaccounted`` is what a finish taken as given lacked (``giving_up``), the
+        platform's, kept with it but no part of the request a retry repeats."""
         authority = _checked(PlanAuthority, authority)
         self._main(authority)
         base = _checked(PlanRef, base)
@@ -1536,6 +1584,10 @@ class SessionPlans:
             reason=reason,
             author=authority,
             recorded_at=datetime.now(UTC),
+            unaccounted=tuple(
+                _kept_text(authority, gap, "the plan.unaccounted")
+                for gap in unaccounted[:MAX_UNACCOUNTED]
+            ),
         )
         change = _checked(PlanStatusChange, change)
         if change.outcome:
@@ -1574,6 +1626,7 @@ class SessionPlans:
                 progress_cursor=cursor,
                 status=status,
                 outcome=change.outcome,
+                unaccounted=change.unaccounted,
             )
             return self._finish(
                 db, authority, operation, "status", identifier, digest, head, revision

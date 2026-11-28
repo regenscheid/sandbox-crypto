@@ -1552,6 +1552,22 @@ async def test_a_plan_with_nothing_to_work_lets_the_answer_end_the_run(fixture, 
     else:
         ref, revision = await active(f)
         if finished == "abandoned":
+            # An abandon accounts for the work it leaves, as a finish short of achieved
+            # does (PD-10, the review of K4).
+            left = {
+                "item": "Step 0",
+                "step_id": "step-0",
+                "tried": [
+                    {
+                        "method": "none: it was not begun",
+                        "limit": "the plan was abandoned before the step began",
+                        "set_by": "agent",
+                    }
+                ],
+                "other_methods": [
+                    {"method": "step 0 as planned", "why_not": "not attempted: abandoned"}
+                ],
+            }
             await call(
                 f,
                 "plan_finish",
@@ -1561,6 +1577,12 @@ async def test_a_plan_with_nothing_to_work_lets_the_answer_end_the_run(fixture, 
                 expected_progress_cursor=0,
                 status="abandoned",
                 reason="The user changed course",
+                outcome={
+                    "status": "not_achieved",
+                    "summary": "The user changed course before the plan began.",
+                    "evidence": [],
+                    "remaining_work": [left],
+                },
             )
         else:
             done = "blocked" if finished == "blocked" else "completed"

@@ -395,6 +395,29 @@ class AgentMessageStore:
             )
             return Sent(message, reopened)
 
+    def reported(self, project: str, session: str, delegation: str, message_id: str) -> bool:
+        """Whether ``message_id`` is a message a run of ``delegation`` sent its parent
+        (``message_parent``): what a delegated run that gives work up names for a limit
+        the user set, which only its parent can ask the user about (``giving_up``)."""
+        with self.control.read() as tx:
+            db = tx.sql
+            row = db.execute(
+                "SELECT parent FROM delegations WHERE project_id=? AND session_id=? "
+                "AND delegation_id=?",
+                (project, session, delegation),
+            ).fetchone()
+            if row is None:
+                return False
+            _, recipient = self._ancestor(db, project, session, str(row[0]))
+            return (
+                db.execute(
+                    "SELECT 1 FROM agent_messages WHERE project_id=? AND session_id=? "
+                    "AND message_id=? AND sender_delegation=? AND recipient_delegation IS ?",
+                    (project, session, message_id, delegation, recipient),
+                ).fetchone()
+                is not None
+            )
+
     def send_parent(
         self,
         project: str,

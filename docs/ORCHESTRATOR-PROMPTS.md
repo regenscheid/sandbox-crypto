@@ -238,17 +238,22 @@ resolution, after the reread fence: an exact retry returns its first receipt and
 paths first resolved to, whatever the plan or the files are now, and hashes or records no
 file. A finish short of `achieved` gives each item left undone, every `blocked` or
 `skipped` step among them, its own `remaining_work` entry as an object: `item`,
-`step_id` for a plan step, `tried` (each `method`, the `limit` that stopped it and who set
+`step_id` for a plan step (or `step_ids`, for one account of several steps), `tried`
+(each `method`, the `limit` that stopped it and who set
 it, `set_by`: `user`, `platform` or `agent`, and for a limit the user set the
 `question_id` of the `ask_user` question about it, `asked`) and `other_methods` (each
 `method` with `why_not`, why it does not fit or that it was not attempted). Where the store
 would otherwise take the finish, a `blocked` or `skipped` step no entry names, an entry
 given as text or naming a step the plan does not have, an entry's missing part, and a
-limit the user set with no question of the session's named refuse it once a plan and run
-(`remaining_work_incomplete`, each gap by its place, with the instruction to ask the user
-first for the user's limit); the plan's next finish is taken as it is given, its result
-naming what is still missing. The outcome keeps each entry as one text: the item, each
-attempt with its limit and who set it, then the other methods. A progress call that
+limit the user set with no question of the session's named refuse it once a plan and
+research work, a Resume's attempts of the work included (`remaining_work_incomplete`, each
+gap by its place, with the instruction to ask the user first for the user's limit,
+`giving_up_refusals`); the plan's next finish is taken as it is given, its result naming
+what is still missing and the plan's record keeping it (`unaccounted`). An abandon
+(`status: abandoned`) gives up the work the plan leaves and takes the same account, in an
+outcome short of `achieved` with an entry for each step not completed; one with none is
+refused once the same way. The checks are of presence only. The outcome keeps each entry
+as one text: the item, each attempt with its limit and who set it, then the other methods. A progress call that
 records a step `blocked` or `skipped` says in its result what a finish will need
 (`left_undone`). A revision the run makes with `plan_revise` grants the track of each of
 the session's running tasks again at the new version where it leaves the track a step it

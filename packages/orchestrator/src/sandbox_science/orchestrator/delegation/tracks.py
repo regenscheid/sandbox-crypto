@@ -28,6 +28,7 @@ from pydantic import Field, ValidationError
 
 from sandbox_science.contracts import ErrorKind, ExecutionContext, Identifier
 from sandbox_science.contracts.model import Contract
+from sandbox_science.orchestrator.agent_messages import AgentMessageStore
 from sandbox_science.orchestrator.delegation.records import DelegationRecords
 from sandbox_science.orchestrator.documents.errors import (
     CONFLICT,
@@ -36,9 +37,10 @@ from sandbox_science.orchestrator.documents.errors import (
     DocumentError,
 )
 from sandbox_science.orchestrator.giving_up import (
+    MAX_GAPS,
     MAX_PARTS,
-    Attempt,
     OtherMethod,
+    ReportedAttempt,
     gaps,
     kept,
     named,
@@ -69,17 +71,19 @@ GIVEN_UP: Final = (
     "platform, or agent for a limit you set yourself) and other_methods (at least one, with "
     "why it does not fit or that it was not attempted). Missing: "
 )
-"""Why a blocked or skipped track step is refused, once a run, before the gaps it names."""
+"""Why a blocked or skipped track step is refused, once for the plan and the run's
+research work, before the gaps it names."""
+TAKEN_WITHOUT: Final = "Taken as given without: "
+"""What a track step's note keeps of the gaps it was taken without, after one refusal."""
 
 
 def _account_schema() -> dict[str, Any]:
     """The JSON schemas of ``track_progress``'s ``tried`` and ``other_methods``, as the
     account's models give them, each inlined."""
     found: dict[str, Any] = {}
-    for name, model in (("tried", Attempt), ("other_methods", OtherMethod)):
+    for name, model in (("tried", ReportedAttempt), ("other_methods", OtherMethod)):
+        # A delegated run cannot ask the user: it names the message to its parent instead.
         schema = {k: v for k, v in model.model_json_schema().items() if k != "title"}
-        # A delegated run cannot ask the user, so it names no question.
-        schema["properties"] = {k: v for k, v in schema["properties"].items() if k != "asked"}
         found[name] = {
             "type": "array",
             "maxItems": MAX_PARTS,
@@ -111,8 +115,8 @@ SPECS: Final = (
         "the limit that stopped it and who set it, and other_methods, at least one with "
         "why it does not fit or that it was not attempted; where a limit the user set "
         "stops it, report it to your parent with message_parent first, since only your "
-        "parent can ask the user. A record that lacks these is refused once, naming what "
-        "is missing.",
+        "parent can ask the user, and give that message's message_id as the attempt's "
+        "reported. A record that lacks these is refused once, naming what is missing.",
         {
             "type": "object",
             "properties": {
@@ -136,7 +140,7 @@ class Progress(Contract):
     step_id: Identifier
     status: Literal["in_progress", "completed", "blocked", "skipped"]
     note: str = Field(min_length=1, max_length=NOTE_CHARS)
-    tried: tuple[Attempt, ...] = Field(default=(), max_length=MAX_PARTS)
+    tried: tuple[ReportedAttempt, ...] = Field(default=(), max_length=MAX_PARTS)
     other_methods: tuple[OtherMethod, ...] = Field(default=(), max_length=MAX_PARTS)
 
 
@@ -426,9 +430,13 @@ class TrackTools:
             grant=grant.granted,
             track_id=grant.track,
         )
-        self.refused_giving_up = False
-        """Whether this run's record of a blocked or skipped step was refused once for
-        what it gave up: the next is taken as it is given (``giving_up``)."""
+        authority = context.authority
+        self.work = authority.work if authority is not None else f"run {run_id}"
+        """The run's durable research work, which a Resume or the task's reopened run
+        continues: a record of a blocked or skipped step refused once for what it gave up
+        is refused once for the plan and this work (``giving_up``)."""
+        self.messages = AgentMessageStore(projects.control)
+        self.context = context
 
     def call(
         self, name: str, args: dict[str, Any], *, operation: str, model: str | None
@@ -465,10 +473,11 @@ class TrackTools:
             )
         note = request.note
         if request.status in ("blocked", "skipped"):
-            missing = gaps(request.tried, request.other_methods, asked=None)
-            if missing and not self.refused_giving_up:
-                # Refused once a run, so that a record is never held for good.
-                self.refused_giving_up = True
+            missing = gaps(
+                request.tried, request.other_methods, asked=None, reported=self._reported
+            )
+            if missing and self.plans.refuse_once(self.authority.scope, granted.plan_id, self.work):
+                # Refused once a plan and work, so that a record is never held for good.
                 raise DocumentError(
                     INVALID_REQUEST,
                     f"{GIVEN_UP}{named(missing)}. Give them, then record the step again.",
@@ -483,6 +492,13 @@ class TrackTools:
                         f"the note with tried and other_methods is {len(note):,} characters "
                         f"as the plan keeps it, over {KEPT_NOTE:,}: shorten them",
                     )
+            if missing:
+                # Taken as given after one refusal: the note keeps what it lacked, in the
+                # room the agent's own words leave.
+                said = f"\n\n{TAKEN_WITHOUT}{'; '.join(missing[:MAX_GAPS])}."
+                room = KEPT_NOTE - len(note)
+                if room > len(TAKEN_WITHOUT) + 8:
+                    note += said if len(said) <= room else said[: room - 1] + "…"
         latest = next(s.latest for s in current.steps if s.step_id == request.step_id)
         authority = self.authority.model_copy(update={"grant": granted, "resolved_model": model})
         receipt = self.plans.progress(
@@ -497,6 +513,16 @@ class TrackTools:
         )
         value = receipt.model_dump(mode="json")
         return json.dumps({"receipt": value}, ensure_ascii=False), {"track_progress": value}
+
+    def _reported(self, message: str) -> bool:
+        """Whether ``message`` is one this task's runs sent its parent (``message_parent``):
+        what a record of a step a limit of the user's stopped names, as the parent alone
+        can ask the user."""
+        delegation = self.grant.delegation_id
+        if delegation is None:
+            return False
+        context = self.context
+        return self.messages.reported(context.project_id, context.session_id, delegation, message)
 
     def _granted(self) -> PlanRef:
         """The grant the track's progress is recorded under now; refused, with why, when

@@ -321,6 +321,19 @@ class Finish(Activate):
     status: Literal["completed", "abandoned"] = "completed"
     outcome: Outcome | None = None
 
+    @model_validator(mode="after")
+    def _abandoned(self) -> Self:
+        if (
+            self.status == "abandoned"
+            and self.outcome is not None
+            and self.outcome.status == "achieved"
+        ):
+            raise ValueError(
+                "an abandoned plan's outcome is short of achieved: give partially_achieved "
+                "or not_achieved, with the work it leaves as remaining_work"
+            )
+        return self
+
 
 def _paths(request: PlanModel) -> bool:
     """Whether ``request`` gives evidence by workspace path."""
@@ -401,12 +414,14 @@ DESCRIPTIONS = {
     "plan_finish": "Finish terminal steps with an explicit goal outcome, or abandon an open "
     "plan with a reason. Blocked/skipped do not mean the goal was achieved. An outcome short "
     "of achieved gives each item left undone, every blocked or skipped step among them, its "
-    "own remaining_work entry as an object: the item and its step_id; tried, each method "
-    "with the limit that stopped it and who set it (user, platform, or agent for a limit "
-    "you set yourself), and for a limit the user set the question_id of the ask_user "
-    "question that asked them whether they will lift it; and other_methods, at least one, "
-    "each with why it does not fit or that it was not attempted. A finish that lacks these "
-    "is refused once, naming what is missing for which item.",
+    "own remaining_work entry as an object: the item and its step_id, or step_ids for one "
+    "account of several steps; tried, each method with the limit that stopped it and who "
+    "set it (user, platform, or agent for a limit you set yourself), and for a limit the "
+    "user set the question_id of the ask_user question that asked them whether they will "
+    "lift it; and other_methods, at least one, each with why it does not fit or that it was "
+    "not attempted. Abandoning gives up the work the plan leaves: give the same account in "
+    "an outcome short of achieved, an entry for each step not completed. A finish that "
+    "lacks these is refused once, naming what is missing for which item.",
 }
 SPECS = tuple(
     ToolSpec(name, DESCRIPTIONS[name], model.model_json_schema())
@@ -592,9 +607,10 @@ class PlanTools:
         """The plan states this run went on past an answer at (``went_on``), in order."""
         self.offer: PlanSummary | None = None
         """The plan state ``going_on`` offered to go on at, until ``went_on`` commits it."""
-        self.refused_finishes: set[str] = set()
-        """The plans whose finish this run refused once for what it gave up: the next
-        finish of each is taken as it is given (``giving_up``)."""
+        authority = context.authority
+        self.work = authority.work if authority is not None else f"run {run_id}"
+        """The run's durable research work, which a Resume continues: a finish refused once
+        for what it gave up is refused once for its plan and this work (``giving_up``)."""
 
     def _owned(self, action: Callable[[], _T]) -> _T:
         if self.invalid:
@@ -1092,11 +1108,15 @@ class PlanTools:
                 ):
                     raise DocumentError(POLICY_DENIED, "only a draft plan can be activated")
                 outcome = None
-                if isinstance(request, Finish) and request.outcome is not None:
-                    claims, resolved = self._claims(
-                        request.outcome.evidence, "outcome.evidence", hashed, resolve=not retry
-                    )
-                    outcome = self._goal(request.outcome, claims)
+                if isinstance(request, Finish):
+                    if request.outcome is not None:
+                        claims, resolved = self._claims(
+                            request.outcome.evidence,
+                            "outcome.evidence",
+                            hashed,
+                            resolve=not retry,
+                        )
+                        outcome = self._goal(request.outcome, claims)
                     unaccounted = [] if retry else self._accounted(request)
                 receipt = self.plans.set_status(
                     authority,
@@ -1109,6 +1129,7 @@ class PlanTools:
                     outcome=outcome,
                     given=given,
                     attributed=True,
+                    unaccounted=tuple(_cut(gap, MAX_TEXT) for gap in unaccounted[:MAX_GAPS]),
                 )
             value = receipt.model_dump(mode="json")
             result: dict[str, object] = {
@@ -1248,7 +1269,14 @@ class PlanTools:
             if isinstance(entry, str):
                 remaining.append(entry)
                 continue
-            item = entry.item if entry.step_id is None else f"{entry.item} (step {entry.step_id})"
+            steps = entry.steps()
+            item = (
+                entry.item
+                if not steps
+                else f"{entry.item} (step {steps[0]})"
+                if len(steps) == 1
+                else f"{entry.item} (steps {', '.join(steps)})"
+            )
             text = kept(item, entry.tried, entry.other_methods)
             if len(text) > MAX_TEXT:
                 raise DocumentError(
@@ -1270,11 +1298,14 @@ class PlanTools:
 
     def _accounted(self, request: Finish) -> list[str]:
         """What a finish leaves unaccounted for (``_unaccounted``), refused the first time
-        for its plan, naming each gap, and taken as given after (``TAKEN_AS_GIVEN``)."""
+        for its plan and this run's research work, a Resume's attempts of it included,
+        naming each gap, and taken as given after (``TAKEN_AS_GIVEN``), the plan's record
+        keeping what it lacked."""
         unaccounted = self._unaccounted(request)
-        if unaccounted and request.base.plan_id not in self.refused_finishes:
-            # Refused once a plan, so that a finish is never held for good.
-            self.refused_finishes.add(request.base.plan_id)
+        if unaccounted and self.plans.refuse_once(
+            self.authority.scope, request.base.plan_id, self.work
+        ):
+            # Refused once a plan and work, so that a finish is never held for good.
             raise DocumentError(
                 INVALID_REQUEST,
                 f"{LEFT_UNDONE}{named(unaccounted)}. Give them, then call plan_finish again.",
@@ -1316,18 +1347,20 @@ class PlanTools:
                 request.status,
                 achieved=request.outcome is not None and request.outcome.status == "achieved",
             )
-            if request.outcome is not None:
-                self._accounted(request)
+            self._accounted(request)
         return False
 
     def _unaccounted(self, request: Finish) -> list[str]:
-        """What a finish short of achieved leaves unaccounted for (``giving_up``): each
-        blocked or skipped step that no entry names, each entry given as text or naming a
-        step the plan does not have, and each entry's gaps. Nothing for another finish,
-        nor for one the store refuses first, naming why: the plan is not at the version,
-        status revision and progress the finish names, or a step is open or changed."""
+        """What a finish short of achieved, or an abandon, leaves unaccounted for
+        (``giving_up``): each step it gives up that no entry names (a finish's blocked or
+        skipped steps; an abandon's every step not completed), an abandon with no outcome
+        to give its account in, each entry given as text or naming a step the plan does
+        not have, and each entry's gaps. Nothing for another finish, nor for one the store
+        refuses first, naming why: the plan is not at the version, status revision and
+        progress the finish names, or, to complete it, a step is open or changed."""
         outcome = request.outcome
-        if request.status != "completed" or outcome is None or outcome.status == "achieved":
+        completing = request.status == "completed"
+        if completing and (outcome is None or outcome.status == "achieved"):
             return []
         plan = self.plans.compact_current(self.authority)
         if plan is None or plan.head.status in ("completed", "abandoned"):
@@ -1342,35 +1375,57 @@ class PlanTools:
         left: dict[str, str] = {}
         for step in plan.steps:
             latest = step.latest
-            if latest is None or latest.status not in FINISHED or not step.matches_current_step:
+            finished = (
+                latest is not None and latest.status in FINISHED and step.matches_current_step
+            )
+            if completing and not finished:
                 return []
-            if latest.status != "completed":
-                left[step.step_id] = latest.status
+            if latest is None or latest.status != "completed" or not step.matches_current_step:
+                left[step.step_id] = latest.status if latest is not None else "pending"
         titles = {s.step_id: s.title for phase in plan.version.body.phases for s in phase.steps}
+        named_left = [
+            f"step {step_id} ({status}: {titles[step_id]})" for step_id, status in left.items()
+        ]
+        if outcome is None:
+            # An abandon with no outcome: its account has no place to be given.
+            return (
+                [
+                    "an abandoned plan gives up the work it leaves: give outcome, short of "
+                    "achieved (partially_achieved or not_achieved, its summary and evidence), "
+                    "with a remaining_work entry for each step not completed: "
+                    + "; ".join(named_left[:MAX_STEP_IDS])
+                    + (
+                        f"; and {len(named_left) - MAX_STEP_IDS} more"
+                        if len(named_left) > MAX_STEP_IDS
+                        else ""
+                    )
+                ]
+                if left
+                else []
+            )
         found: list[str] = []
         given: set[str] = set()
         for index, entry in enumerate(outcome.remaining_work):
             where = f"remaining_work[{index}]"
             if isinstance(entry, str):
                 found.append(
-                    f"{where} is text: give it as an object with item, step_id, tried and "
-                    "other_methods"
+                    f"{where} is text: give it as an object with item, step_id (or step_ids), "
+                    "tried and other_methods"
                 )
                 continue
-            if entry.step_id is not None:
-                given.add(entry.step_id)
-                if entry.step_id not in titles:
-                    found.append(
-                        f"{where} names step {entry.step_id}, which the plan does not have"
-                    )
-            label = entry.step_id or _cut(entry.item, MAX_LABEL)
+            steps = entry.steps()
+            for step_id in steps:
+                given.add(step_id)
+                if step_id not in titles:
+                    found.append(f"{where} names step {step_id}, which the plan does not have")
+            label = ", ".join(steps) if steps else _cut(entry.item, MAX_LABEL)
             found += [
                 f"{where} ({label}): {gap}"
                 for gap in gaps(entry.tried, entry.other_methods, asked=self._asked)
             ]
         missing = [
-            f"step {step_id} ({status}: {titles[step_id]}) has no remaining_work entry naming it"
-            for step_id, status in left.items()
+            f"{named} has no remaining_work entry naming it"
+            for step_id, named in zip(left, named_left, strict=True)
             if step_id not in given
         ]
         return missing + found
