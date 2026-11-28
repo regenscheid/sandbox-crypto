@@ -60,6 +60,12 @@ responses use strict typed JSON, bounded bodies and explicit error kinds. A
 handshake checks protocol, control schema, image revision and configured scope.
 Readiness fails closed on incompatible or unavailable dependencies.
 
+**Connector sandboxes (proposed 2026-11-28, not decided):** the [connector
+sandboxes](connector-sandboxes.md) design moves `mcp_request` and `list_mcp_tools` from the
+runtime to a connector sandbox of each project, and `confirm_request`, `publish_mcp_binary`
+and `report_mcp_listing` to that sandbox's channel, each naming a relay; the runtime then
+holds no MCP placeholder. Until it is built, the catalog below describes the behavior.
+
 The operation catalog is explicit:
 
 - Claim a queued root or an explicitly requested Resume; inspect scoped queue

@@ -12,6 +12,12 @@ not. It closes the runtime bootstrap gate of
 RC-F20) to the cluster. Requirements are numbered KRB-n. OpenShell facts come from
 the v0.1.5 source; file references are paths in that tree.
 
+**Connector sandboxes (proposed 2026-11-28, not decided):** the [connector
+sandboxes](connector-sandboxes.md) design gives the manager each project's connector
+sandbox too, created without an operator command, with its token from the manager listener
+(`POST /connectors/credentials`) and its connection to control's TCP 8445. It amends KRB-1,
+KRB-4, KRB-7 and the non-goals; until it is built, the items below describe the behavior.
+
 ## Context
 
 Every agent and model loop runs in one OpenShell sandbox from the `orchestrator`
