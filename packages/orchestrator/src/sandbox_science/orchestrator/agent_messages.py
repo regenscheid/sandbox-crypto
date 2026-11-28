@@ -313,8 +313,9 @@ class AgentMessageStore:
         child sees it at its next safe point. A returned task that awaits review, or one
         that was accepted, is reopened by it, in the same transaction, which an
         acceptance or another reopening cannot pass at the same time (PD-46): only with
-        ``reopen``, the run its parent would start. An accepted task of another run's tree
-        refuses it (``task_accepted``), naming how to continue its work; one closed
+        ``reopen``, the run its parent would start. An accepted task refuses a later main
+        run, of another tree (``task_accepted``), naming how to continue its work, and a
+        delegated run that is not its parent as any task not its child does; one closed
         otherwise (cancelled, failed or ended otherwise) keeps it for the root, as a
         delivery failure (PD-44)."""
         body = _body(body)
@@ -331,8 +332,13 @@ class AgentMessageStore:
             if parent != sender and not (
                 reviewing and _same_work(db, project, session, parent, work)
             ):
-                if review == "accepted" and (refusal := _accepted(db, project, session, target)):
-                    # Follow-on work goes through the tree that owns the task.
+                if (
+                    review == "accepted"
+                    and sender_delegation is None
+                    and (refusal := _accepted(db, project, session, target))
+                ):
+                    # A later main run: follow-on work goes through the tree that owns the
+                    # task, or a new delegation of its own.
                     raise ControlError(CONFLICT, refusal)
                 raise ControlError(CONFLICT, "only a direct child may receive a message")
             if references and _kind(db, project, session, target) != "task":
@@ -509,8 +515,8 @@ ACCEPTED_FILES: Final = 10
 
 
 def _accepted(db: sqlite3.Connection, project: str, session: str, delegation: str) -> str | None:
-    """Why a message from a run of another tree to ``delegation`` is refused, when its
-    task was accepted: when and by whom, that only its own tree gives it follow-on work,
+    """Why a message from a later main run, of another tree, to ``delegation`` is refused,
+    when its task was accepted: when and by whom, that only its own tree gives it follow-on work,
     and how to continue its work from this run, a new ``delegate`` whose references name
     its result files, as the hand-back left them in the session; ``None`` for a
     delegation not accepted."""

@@ -232,6 +232,38 @@ def test_a_message_to_an_accepted_task_names_its_results(
     assert refused.value.kind == "conflict"
 
 
+def test_a_sibling_delegated_run_is_told_only_a_direct_child_takes_its_message(
+    tree: tuple[ControlStore, str, str],
+) -> None:
+    """A delegated run messaging another task of its tree, accepted, is told what any
+    delegated run messaging a task that is not its child is: only a direct child may
+    receive a message. The advice to continue the work by a new ``delegate``, which a
+    later main run of the session needs, is a main run's (the review of K4)."""
+    control, child_id, _ = tree
+    records = DelegationRecords(control)
+    records.end(
+        PROJECT, SESSION, child_id, Ending(ended="returned", stopped="answered", result=DONE)
+    )
+    records.accept(PROJECT, SESSION, child_id, by="platform", reason="parent_ended")
+    sibling = new_id("dlg")
+    records.start(
+        PROJECT,
+        SESSION,
+        Delegation(
+            delegation_id=sibling,
+            parent="root",
+            run="sibling",
+            kind="task",
+            brief={"task": "Research another lemma."},
+            started_at=datetime.now(UTC),
+        ),
+    )
+    with pytest.raises(ControlError, match=r"^only a direct child may receive a message$"):
+        AgentMessageStore(control).send_child(
+            PROJECT, SESSION, "sibling", sibling, child_id, "Go on.", "op"
+        )
+
+
 async def test_status_distinguishes_root_fallback_from_child_delivery(
     tree: tuple[ControlStore, str, str],
 ) -> None:
