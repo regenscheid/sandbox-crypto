@@ -488,6 +488,17 @@ class Gateway:
     """Each ``/responses`` request's body, as it arrived."""
     enriching: list[int] = field(default_factory=list[int])
     """Which of the ``/responses`` requests (by index) were fold enrichments."""
+    gate_errors: list[str] = field(default_factory=list[str])
+    """Why a reply's gate (``Reply.before``) failed, such as a bounded wait that timed
+    out: the run then fails at that call, and ``Harness.run`` says why first."""
+
+    async def gated(self, before: Callable[[], Awaitable[object]]) -> None:
+        """A reply's gate, whose failure is kept to say why the run failed."""
+        try:
+            await before()
+        except Exception as error:
+            self.gate_errors.append(f"{type(error).__name__}: {error}")
+            raise
 
     async def respond(self, request: web.Request) -> web.Response:
         """The main alias's script, and delegated runs' (told apart by their instructions),
@@ -509,7 +520,7 @@ class Gateway:
         else:
             reply = self.script.pop(0) if self.script else Reply("(the script has ended)")
         if reply.before is not None:
-            await reply.before()
+            await self.gated(reply.before)
         turn = len(self.responses)
         output: list[Json] = [
             {"id": f"rs_litellm_{turn}", "type": "reasoning", "summary": [],
@@ -710,7 +721,7 @@ class Gateway:
             assert self.reviewer is not None, alias
             reply = self.reviewer(messages)
         if reply.before is not None:
-            await reply.before()
+            await self.gated(reply.before)
         if reply.status != 200:
             headers = {} if reply.retry_after is None else {"Retry-After": reply.retry_after}
             return web.Response(status=reply.status, text=reply.error, headers=headers)
@@ -918,7 +929,9 @@ class Harness:
         if reviewer:
             argv += ["--reviewer-model", "reviewer"]
         argv += list(options)
-        assert await asyncio.to_thread(cli.main, [*argv, task]) == status
+        ended = await asyncio.to_thread(cli.main, [*argv, task])
+        assert not self.gateway.gate_errors, f"a reply's gate failed: {self.gateway.gate_errors}"
+        assert ended == status
         assert not self.gateway.script, "the run ended before the script did"
         assert not self.gateway.delegated, "the delegated runs ended before their script did"
         assert not any(self.gateway.routed.values()), "a routed script was not used up"

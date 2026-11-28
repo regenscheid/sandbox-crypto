@@ -46,6 +46,7 @@ from .hooks import (
     ToolHandler,
     TurnHook,
     checked_ids,
+    committed,
     contribute,
     guarded,
     offered,
@@ -1311,6 +1312,7 @@ async def _result(
         else record
     )
     transcript.tool_records.append(retained)
+    committed(hooks, transcript, record)
     if operation is None:
         return
     archived_records = (

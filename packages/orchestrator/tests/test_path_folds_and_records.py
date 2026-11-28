@@ -49,6 +49,7 @@ import pytest
 from sandbox_science.contracts import ExecutionContext, ExecutionState
 from sandbox_science.orchestrator.accounting import account
 from sandbox_science.orchestrator.cli_tool_mix import measure
+from sandbox_science.orchestrator.confinement.wire import HOOK_ASKS
 from sandbox_science.orchestrator.context.folding import FoldLifecycle, FoldPoint
 from sandbox_science.orchestrator.context.history import Archive, body
 from sandbox_science.orchestrator.context.history.memory import RunMemory
@@ -56,7 +57,7 @@ from sandbox_science.orchestrator.context.history.reads import Register
 from sandbox_science.orchestrator.context.history.snapshot import INLINE_BYTES
 from sandbox_science.orchestrator.documents import USER
 from sandbox_science.orchestrator.hooks import Closing as HookClosing
-from sandbox_science.orchestrator.hooks import Notice, RunView, TurnHook
+from sandbox_science.orchestrator.hooks import Notice, RunView, TurnHook, overrides
 from sandbox_science.orchestrator.jobstate import JobState
 from sandbox_science.orchestrator.loop import run_task
 from sandbox_science.orchestrator.model import ModelTurn, ToolCall, ToolSpec
@@ -69,6 +70,7 @@ from sandbox_science.orchestrator.skills.store import SkillStore
 from sandbox_science.orchestrator.tool_entry import Request, ToolEntry, ToolOutcome
 from sandbox_science.orchestrator.tools import Toolbox
 from sandbox_science.orchestrator.worker_client import WorkerClient
+from sandbox_science.testing import eventually
 
 from .loop_harness import (
     AREA,
@@ -152,6 +154,11 @@ def plan_status(harness: Harness) -> str:
         close()
 
 
+GATE: Final = 60.0
+"""Seconds a gate waits for the state it waits for before the row fails, saying which: a
+bound for a broken row, never a time a passing row waits."""
+
+
 async def fold_kept(harness: Harness) -> None:
     """Return once the archive holds a fold record: a fold whose enrichment is done."""
 
@@ -163,8 +170,9 @@ async def fold_kept(harness: Harness) -> None:
             store.close()
         return any(row.entry.kind == "fold" for row in rows)
 
-    while not await asyncio.to_thread(kept):
-        await asyncio.sleep(0.02)
+    await eventually(
+        lambda: asyncio.to_thread(kept), timeout=GATE, describe="a fold record in the archive"
+    )
 
 
 # --- The table: when a fold that is due waits (CM-24) -----------------------------------
@@ -193,6 +201,9 @@ class Timing:
     enriched: bool = False
     """Whether the fold is one whose narrative the run's model writes while the run goes
     on, ready by the safe point, as the third test run's was; else skeleton-only."""
+    points: int = 1
+    """The safe points at which it waited (``summaries.folds.held``); its ``held`` event
+    is written once for them all."""
 
 
 async def plan_finished(harness: Harness, printed: int) -> Seen:
@@ -238,8 +249,11 @@ async def ready_when_the_plan_finished(harness: Harness) -> Seen:
 
     async def after_the_finish_is_asked() -> None:
         # The narrative is ready only once the call that finishes the plan is under way.
-        while len(harness.gateway.main) < 2:
-            await asyncio.sleep(0.02)
+        await eventually(
+            lambda: len(harness.gateway.main) >= 2,
+            timeout=GATE,
+            describe="the call that finishes the plan",
+        )
 
     narrative = json.dumps({"narrative": "Earlier work, as its outline shows.", "keys": []})
     harness.gateway.enrich = [Reply(narrative, before=after_the_finish_is_asked)]
@@ -315,6 +329,30 @@ def replan(harness: Harness) -> Callable[[list[Message]], list[tuple[str, Json]]
     return calls
 
 
+async def read_after_the_finish(harness: Harness) -> Seen:
+    """The plan finished with the results that take the view past the trigger, then the
+    finished plan read: reading it is no work, so the call after the read waits too; then
+    the final answer. The safe point is the final answer's."""
+    agent_plan(harness, active=True)
+    seed(harness, UNDER)
+
+    def finish(messages: list[Message]) -> Sequence[tuple[str, Json]]:
+        return [*printing(TO_TRIGGER), *plan_calls(harness, "finish")(messages)]
+
+    script = [
+        Reply(calls_from=plan_calls(harness, "progress")),
+        Reply(calls_from=finish),
+        Reply(calls=[call("plan_read")]),
+        Reply("Done: the step is complete."),
+    ]
+    record = await harness.run("run-1", script, options=ROOMY)
+    assert plan_status(harness) == "completed"
+    measured = estimates(record)
+    assert max(measured[:2]) < TRIGGER < measured[2] < measured[3] < WALL, measured
+    _, _, before, after = harness.gateway.main
+    return Seen(record, before, after, events(harness, record))
+
+
 async def started_again(harness: Harness) -> Seen:
     """The plan finished, then a new one made with the results that take the view past the
     trigger: the run works again, and the fold that is due goes on."""
@@ -360,6 +398,7 @@ async def finish_refused(harness: Harness) -> Seen:
 TIMINGS: Final[tuple[Timing, ...]] = (
     Timing("plan_finished", finished_under_the_wall, "finished"),
     Timing("plan_finished_ready", ready_when_the_plan_finished, "finished", enriched=True),
+    Timing("plan_read_after_the_finish", read_after_the_finish, "finished", points=2),
     Timing("answered_new_input", answered_with_new_input, "answered"),
     Timing("plan_finished_at_the_wall", finished_at_the_wall, None),
     Timing("plan_started_again", started_again, None),
@@ -390,7 +429,7 @@ async def test_a_fold_that_is_due_waits_while_the_run_closes(harness: Harness, r
     held = [e for e in seen.folds if e.get("state") == "held"]
     assert [e["reason"] for e in held] == [row.held], seen.folds
     assert held[0]["tokens"] > TRIGGER
-    assert summary["held"] == 1  # the one safe point at which the fold waited
+    assert summary["held"] == row.points  # the safe points at which the fold waited
     after = await harness.run("run-2", [Reply("Again.")], options=ROOMY)
     if row.enriched:
         # Ready, the fold was kept, and the next run starts from it, as carried.
@@ -403,6 +442,48 @@ async def test_a_fold_that_is_due_waits_while_the_run_closes(harness: Harness, r
         # Nothing is lost by waiting: the next run, which is not closing, folds at once.
         assert folds(after)["folds"]
         assert folded(harness.gateway.main[0])
+
+
+WORKED_ON: Final = 7
+"""Replies of two ``PRINT`` results each after the finish: from ``UNDER`` past the trigger
+by the second, and past the wall by the fifth."""
+
+
+@pytest.mark.parametrize("finished", [True, False], ids=["after_its_finish", "no_finish"])
+async def test_a_run_that_works_on_after_its_finish_folds_with_its_narrative(
+    harness: Harness, finished: bool
+) -> None:
+    """A run that works on after its finish, as one answering a review's findings or a
+    message does, or a child that submitted early, folds as a working run does: its
+    first call that does work ends the finish's wait, so the fold that is then due begins
+    with its narrative under the wall, rather than waiting at each safe point and folding
+    skeleton-only at the wall (the review of lane K5). The control has no finish."""
+    harness.gateway.per_token = 4.0
+    agent_plan(harness, active=True)
+    seed(harness, UNDER)
+    narrative = json.dumps({"narrative": "Earlier work, as its outline shows.", "keys": []})
+    harness.gateway.enrich = [Reply(narrative) for _ in range(4)]
+    steps = ("progress", "finish") if finished else ()
+    opening = [Reply(calls_from=plan_calls(harness, step)) for step in steps] or [
+        Reply(calls=[call("plan_read")]),
+        Reply(calls=[call("plan_read")]),
+    ]
+    work = [
+        # The narrative is kept before the view reaches the wall, once the fold began.
+        Reply(calls=printing(2), before=(lambda: fold_kept(harness)) if n == 3 else None)
+        for n in range(WORKED_ON)
+    ]
+    record = await harness.run("run-1", [*opening, *work, Reply("Done.")], options=ROOMY_ENRICHED)
+    assert (plan_status(harness) == "completed") is finished
+    measured = estimates(record)
+    assert measured[3] > TRIGGER, measured  # the fold is due from the fourth call
+    assert max(measured) < WALL, measured  # and applied, with its narrative, under the wall
+    found = events(harness, record)
+    assert not [e for e in found if e.get("state") == "held"], found
+    assert [e for e in found if e.get("state") == "started"], found
+    applied = cast(list[Json], folds(record)["folds"])
+    assert applied, found
+    assert all(f["state"] == "applied" for f in applied), applied  # each with its narrative
 
 
 # --- What the engine is told: why the run is closing, at each safe point ----------------
@@ -469,8 +550,9 @@ def turn(*names: str) -> ModelTurn:
 @dataclass(frozen=True)
 class Reasons:
     """A run's replies, and why the run is closing at each safe point after the first, as
-    CM-24 counts it: ``finished`` once a finishing call succeeded and until a plan starts
-    again, ``answered`` at the call after an answer, ``report`` in the report round."""
+    CM-24 counts it: ``finished`` once a finishing call succeeded and until a call after it
+    does work (any successful call but a read of the plan), ``answered`` at the call after
+    an answer, ``report`` in the report round."""
 
     name: str
     replies: tuple[ModelTurn, ...]
@@ -492,20 +574,31 @@ REASONS: Final[tuple[Reasons, ...]] = (
     Reasons(
         "submitted_then_working",
         (turn("submit_result"), turn("lookup"), ModelTurn("Done.")),
+        ("finished", None),
+    ),
+    Reasons(
+        "submitted_then_refused",
+        (turn("submit_result"), turn("lookup"), ModelTurn("Done.")),
         ("finished", "finished"),
+        refused=frozenset({"lookup"}),
+    ),
+    Reasons(
+        "submitted_then_working_at_once",
+        (turn("submit_result", "lookup"), ModelTurn("Done.")),
+        (None,),
     ),
     Reasons("answered", (ModelTurn("A1."), ModelTurn("A2.")), ("answered",), rounds=True),
     Reasons("report_round", (turn("lookup"), ModelTurn("So far.")), ("report",), max_turns=1),
 )
 """The plan's own tools come only with their hook, so the rows that finish a plan, have
-its finish refused or start one again walk the harness (``TIMINGS``)."""
+its finish refused, read it or start one again walk the harness (``TIMINGS``)."""
 
 
 @pytest.mark.parametrize("row", REASONS, ids=[row.name for row in REASONS])
 async def test_the_engine_is_told_why_the_run_is_closing(row: Reasons) -> None:
     """At each safe point the engine reads why the run is closing from the hook that sees
     the run's turns, through the real loop: a finished plan or a submitted result (until a
-    plan starts again), the call after an answer, the report round at a limit."""
+    call after it does work), the call after an answer, the report round at a limit."""
     engine = Recording()
     tools = Toolbox(cast(WorkerClient, object()), CONTEXT)
     for tool in ("lookup", "submit_result"):
@@ -522,6 +615,14 @@ async def test_the_engine_is_told_why_the_run_is_closing(row: Reasons) -> None:
     )
     assert transcript.failure is None
     assert engine.seen == [None, *row.told]
+
+
+def test_the_lifecycle_hook_asks_a_confined_run_nothing_per_tool_result() -> None:
+    """It reads the run's tool results as the host commits them (``tool_committed``), not
+    over a round trip of its own: a confined run asks it only when a reply returns, as it
+    did before the closing rule (the review of lane K5)."""
+    hook = FoldLifecycle(Recording())
+    assert [name for name in HOOK_ASKS if overrides(hook, name)] == ["model_returned"]
 
 
 # --- The table: what a fold leaves of the skills a run loaded (CM-29b) ------------------
