@@ -97,7 +97,9 @@ async def test_child_persistence_failure_keeps_its_submitted_result_marked_faile
     assert (outcome.ended, outcome.stopped) == ("failed", "persistence_error")
     assert outcome.result is not None
     assert outcome.result["obstacle"] == FAILURE_OBSTACLE.format(stop="persistence_error")
-    assert outcome.result["set_by"]["obstacle"] == "platform"
+    marks = outcome.result["set_by"]
+    assert isinstance(marks, dict), outcome.result
+    assert marks.get("obstacle") == "platform", marks
     assert outcome.result["verdict"] != "confirmed"
     assert outcome.report == CLOSED
     assert "could not be saved" in outcome.errors[0]

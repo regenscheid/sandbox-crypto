@@ -1639,9 +1639,9 @@ async def reopening_refused_at_its_message(
     sent again reopens it in a new one, never the ended one (the review of K4)."""
     from sandbox_science.orchestrator import agent_messages
     from sandbox_science.orchestrator.control import ControlError
+    from sandbox_science.orchestrator.delegation.records import reopen_in as original
 
     configure(harness, depth=1, child_environments="tasks")
-    original = agent_messages.reopen_in
     raced: list[bool] = []
 
     def racing(*args: Any, **kwargs: Any) -> Any:
