@@ -39,6 +39,7 @@ from typing import Any, Final, Literal, cast
 
 import pytest
 import pytest_asyncio
+from aiohttp import web
 from aiohttp.test_utils import TestServer
 from pydantic import JsonValue
 
@@ -1186,6 +1187,9 @@ class RestartSite:
     stopped: bool = True
     environment: str | None = None
     """The session's environment, whose executor the case's end releases."""
+    away: int = 0
+    """The reads of a job (``GET /v1/jobs/{id}``) the worker refuses as unavailable, as
+    while it restarts, before it answers them again."""
 
     def kill_daemon(self) -> None:
         """Lose the environment's daemon, this case's own child found by its command line
@@ -1222,9 +1226,23 @@ async def restart_site(tmp_path: Path) -> AsyncIterator[tuple[RestartSite, Worke
         ),
     )
     site = RestartSite(root, manager, stopped=False)
+
+    @web.middleware
+    async def restarting(
+        request: web.Request, handler: Callable[[web.Request], Awaitable[web.StreamResponse]]
+    ) -> web.StreamResponse:
+        if site.away and request.method == "GET" and request.path.startswith("/v1/jobs/"):
+            site.away -= 1
+            return web.json_response(
+                {"error": {"kind": "unavailable", "message": "the worker restarts"}}, status=503
+            )
+        return await handler(request)
+
+    app = create_app(manager, TOKEN)
+    app.middlewares.append(restarting)  # inside the worker's own token guard
     await manager.start()
     try:
-        async with TestServer(create_app(manager, TOKEN)) as server:
+        async with TestServer(app) as server:
             yield site, Worker(str(server.make_url("/")).rstrip("/"), Lineage())
     finally:
         site.stopped = False
@@ -1260,9 +1278,11 @@ def _job_of(messages: list[Json]) -> str:
     raise AssertionError("no job was started")
 
 
-LOSSES: Final = ("as_the_wait_begins", "before_the_wait")
+LOSSES: Final = ("as_the_wait_begins", "before_the_wait", "while_the_worker_is_away")
 """When the worker records the attempt's loss: while the model asks for the wait, so the
-wait may begin before or after it, or before the wait begins, so its start holds it."""
+wait may begin before or after it; before the wait begins, so its start holds it; or
+before a wait that begins while the worker does not answer, as while it restarts, so the
+worker's first answer holds it."""
 
 
 @pytest.mark.parametrize("loss", LOSSES)
@@ -1289,17 +1309,23 @@ async def test_a_run_woken_by_a_restart_notice_keeps_its_record(
         await eventually(started.exists, timeout=20)
         site.stopped = True  # the next attempt waits: nothing starts the environment
         site.kill_daemon()
-        if loss == "before_the_wait":
+        if loss != "as_the_wait_begins":
             job = _job_of(harness.gateway.main[-1])
             async with WorkerClient(harness.worker.url, TOKEN) as client:
 
                 async def recorded() -> bool:
-                    status = await client.job_status(job, project_id=PROJECT)
+                    try:
+                        status = await client.job_status(job, project_id=PROJECT)
+                    except WorkerAPIError:
+                        return False  # it may answer an error while it takes up the loss
                     return status.execution.job is not None and bool(status.execution.job.attempts)
 
                 await eventually(
                     recorded, timeout=20, interval=0.02, describe="the worker records the loss"
                 )
+        if loss == "while_the_worker_is_away":
+            # The wait's start and its first read find the worker away.
+            site.away = 2
 
     script = [
         Reply(
@@ -1344,6 +1370,8 @@ async def test_a_run_woken_by_a_restart_notice_keeps_its_record(
             "work": None
             if left.work is not None and left.work.state == "completed"
             else f"work: {left.work}",
+            # The worker was away for the wait's start and its first read.
+            "away": None if site.away == 0 else f"away: {site.away} refusals left",
         },
         {},
     )

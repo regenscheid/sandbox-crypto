@@ -31,6 +31,7 @@ from sandbox_science.orchestrator.jobs import (
     start_job_spec,
     summary,
 )
+from sandbox_science.orchestrator.worker_client import WorkerAPIError
 from sandbox_science.testing import FakeClock, eventually
 
 from .test_jobs import CONTEXT, POLL, FakeWorker, execution, tools
@@ -199,6 +200,56 @@ async def test_a_wait_begun_after_a_loss_the_run_was_not_told_of_ends_at_once(
         clock.advance(POLL)
         await eventually(lambda: clock.sleepers == 1 and clock.elapsed == POLL)
         assert not waiting.done()
+    finally:
+        waiting.cancel()
+        await asyncio.gather(waiting, return_exceptions=True)
+
+
+class AwayWorker(FakeWorker):
+    """The fake worker, which refuses to read a job while ``away``, as while it restarts."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.away = False
+        self.refused = 0
+
+    async def job_status(self, job: str, *, project_id: str) -> JobStatus:
+        if self.away:
+            self.refused += 1
+            raise WorkerAPIError(ErrorKind.UNAVAILABLE, "the worker restarts")
+        return await super().job_status(job, project_id=project_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("told", [False, True])
+async def test_a_wait_begun_while_the_worker_is_away_starts_from_its_first_answer(
+    tmp_path: Path, told: bool
+) -> None:
+    """The worker does not answer as the wait begins, as while it restarts, and the
+    attempt's loss is in its record when it answers: the wait starts from that answer as
+    from the losses the run was told of. One the run was not told of ends the wait at
+    once (``job_lost``); one it was told of, by the notice it made, does not wake it."""
+    worker = AwayWorker()
+    worker.records["exe-1"] = restarted()
+    clock = FakeClock(datetime.now(UTC))
+    jobs = tools(worker, tmp_path, clock)
+    if told:
+        assert [n["notice_id"] for n in await jobs.notices()] == ["exe-1.lost-1"]
+    worker.away = True
+    waiting = asyncio.create_task(jobs.wait({"job_ids": ["exe-1"]}, "op"))
+    try:
+        # Away for the wait's start and its first read, which waits a poll to read again.
+        await eventually(lambda: worker.refused == 2 and clock.sleepers == 1)
+        worker.away = False
+        clock.advance(POLL)
+        if told:
+            await eventually(lambda: clock.sleepers == 1 and clock.elapsed == POLL)
+            assert not waiting.done()
+        else:
+            text, _ = await asyncio.wait_for(waiting, 5)
+            value = json.loads(text)
+            assert (value["reason"], value["next"]) == ("job_lost", LOST_WAKE)
+            assert [job["state"] for job in value["jobs"]] == ["queued"]
     finally:
         waiting.cancel()
         await asyncio.gather(waiting, return_exceptions=True)
