@@ -14,7 +14,7 @@ import pytest
 from pydantic import JsonValue
 
 from sandbox_science.orchestrator.confinement.host import Prepared
-from sandbox_science.orchestrator.confinement.runtime_loop import RemoteHook
+from sandbox_science.orchestrator.confinement.runtime_loop import RemoteHook, state
 from sandbox_science.orchestrator.confinement.transport import (
     HEARTBEAT_SECONDS,
     PATIENCE_SECONDS,
@@ -22,7 +22,13 @@ from sandbox_science.orchestrator.confinement.transport import (
     Channel,
     TransportError,
 )
-from sandbox_science.orchestrator.confinement.wire import HookGiven, RunGiven, ToolboxGiven
+from sandbox_science.orchestrator.confinement.wire import (
+    FoldRequest,
+    HookGiven,
+    RunGiven,
+    ToolboxGiven,
+    payload,
+)
 from sandbox_science.orchestrator.context.agent import AgentContext
 from sandbox_science.orchestrator.context.history import Archive, RunArchive
 from sandbox_science.orchestrator.continuity.records import WorkRecords
@@ -122,8 +128,12 @@ async def test_a_parents_end_of_run_wait_outlasts_30_minutes(projects: ProjectSt
         return await attempt.call(kind, value)
 
     host, runtime, _ = linked(clock, handle)
+    run = transcript()
+    # The attempt's first request, as a runtime's: its state carries the system message.
+    initial = FoldRequest(attempt=ATTEMPT, state=state(run, system=True))
+    await attempt.call(Capability.LOG_INIT, payload(initial))
     proxy = RemoteHook(runtime, ATTEMPT, 0, HookGiven(name=hook.name))
-    finishing = asyncio.create_task(proxy.finishing(transcript(), "turn_limit"))
+    finishing = asyncio.create_task(proxy.finishing(run, "turn_limit"))
     try:
         await run_clock(clock, cast(asyncio.Task[object], finishing), HOURS)
         assert not finishing.done()  # still waiting, well past any 30-minute limit

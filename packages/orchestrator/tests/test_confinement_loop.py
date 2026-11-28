@@ -31,7 +31,7 @@ from sandbox_science.orchestrator.harness import Role
 from sandbox_science.orchestrator.hooks import RunView, TurnHook
 from sandbox_science.orchestrator.loop import MAX_TURNS, Transcript
 from sandbox_science.orchestrator.model import ChatModel, ModelGateway
-from sandbox_science.orchestrator.model_profiles import ModelProfile
+from sandbox_science.orchestrator.model_profiles import ApiKind, ModelProfile, requested
 from sandbox_science.orchestrator.notices import CONTINUE, ERROR_STREAK
 from sandbox_science.orchestrator.projects import ProjectStore, RunRecord
 from sandbox_science.orchestrator.tools import Toolbox
@@ -352,13 +352,15 @@ async def confined(
     to_runtime: Callable[[Capability, JsonValue, Relay], Awaitable[JsonValue]] | None = None,
     max_turns: int = MAX_TURNS,
     prepare: Callable[[Any], object] | None = None,
+    api: ApiKind = "chat",
 ) -> list[RunRecord]:
     """One root run of ``script`` whose loop runs in the runtime, the session's records
     after it; ``to_host`` and ``to_runtime``, given a request and the side's own handler,
     answer it as a compromised runtime would, or a fixture that watches; ``prepare``,
-    given the run service, sets up the session before the run, as an active plan."""
+    given the run service, sets up the session before the run, as an active plan; ``api``,
+    the adapter the main alias is called through (CM-41)."""
     async with serving(harness, *script, serve=False, max_turns=max_turns) as service:
-        gateway_models = ModelGateway(harness.gateway.url, API_KEY)
+        gateway_models = ModelGateway(harness.gateway.url, API_KEY, apis={"main": api})
 
         async def host_side(kind: Capability, value: JsonValue) -> JsonValue:
             return await host.capability(kind, value)
@@ -390,8 +392,11 @@ async def confined(
         host = HostLoops(host_channel, frozenset({PROJECT}))
         runtime = RuntimeLoops(vm_channel, gateway_models, tmp_path / "scratch")
         runtime.scratch.mkdir()
-        service.harness.main = Role(CallbackModel(host_channel, "main", role="main"), "main")
-        service.harness.gateway = CallbackGateway(host_channel)
+        profile = requested(alias="main", api=api)
+        service.harness.main = Role(
+            CallbackModel(host_channel, "main", role="main", profile=profile), "main"
+        )
+        service.harness.gateway = CallbackGateway(host_channel, apis={"main": api})
 
         async def runner(
             model: ChatModel, toolbox: Toolbox, task: str | None, **options: Any
@@ -561,8 +566,8 @@ async def test_the_host_counts_a_runtimes_model_calls_itself(
     async def past_its_limit(*args: Any, **options: Any) -> Transcript:
         return await ran(*args, **{**options, "max_turns": options["max_turns"] + 5})
 
-    def admitted(run: Transcript) -> Any:
-        return said(run).model_copy(update={"max_turns": 2})
+    def admitted(run: Transcript, **options: Any) -> Any:
+        return said(run, **options).model_copy(update={"max_turns": 2})
 
     async def no_limit(self: Any, run: RunView) -> None:
         return None  # nor does it ask the host's hooks whether to stop

@@ -63,9 +63,11 @@ from .wire import (
 )
 
 
-def state(run: Transcript) -> LoopState:
+def state(run: Transcript, *, system: bool = False) -> LoopState:
+    """The loop's state as the host is told it; with ``system``, as only the attempt's
+    first is (``log_init``), its system message, which the host keeps from then on."""
     return LoopState(
-        system=WireMessage.of(run.context.messages[0]),
+        system=WireMessage.of(run.context.messages[0]) if system else None,
         turns=run.turns,
         max_turns=run.max_turns,
         max_input_chars=run.context.max_input_chars,
@@ -314,7 +316,8 @@ class RemoteLog(MessageLog):
     async def started(self, run: Transcript) -> None:
         self.run = run
         await self.channel.request(
-            Capability.LOG_INIT, payload(FoldRequest(attempt=self.attempt, state=state(run)))
+            Capability.LOG_INIT,
+            payload(FoldRequest(attempt=self.attempt, state=state(run, system=True))),
         )
 
     async def start_tool(self, call: ToolCall, operation_id: str) -> None:
@@ -383,13 +386,16 @@ class RemoteFolds(Folds):
                 patience=PATIENCE,
             ),
         )
-        point.context.restore(
-            [message.message() for message in result.rebuilt]
-            if result.rebuilt is not None
-            else None,
-            base=result.base,
-            since=result.since,
-        )
+        if result.kept:
+            # The host's view is the one it sent last: what was made of it stays.
+            if point.context.rebuilt is None:
+                raise TransportError("conflict", "the host keeps a view the runtime never had")
+            view = point.context.rebuilt
+        elif result.rebuilt is not None:
+            view = [message.message() for message in result.rebuilt]
+        else:
+            view = None
+        point.context.restore(view, base=result.base, since=result.since)
         return result.proceed
 
     async def before_call(self, point: FoldPoint) -> bool:

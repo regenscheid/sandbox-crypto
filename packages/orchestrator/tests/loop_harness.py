@@ -488,12 +488,18 @@ class Gateway:
     """Each ``/responses`` request's body, as it arrived."""
     enriching: list[int] = field(default_factory=list[int])
     """Which of the ``/responses`` requests (by index) were fold enrichments."""
+    echoed: bool = False
+    """Whether each ``/responses`` answer is the whole response object OpenAI's API
+    returns, which repeats the request's instructions, tools and settings beside its
+    output, rather than only its output and usage: an answer the size a real one is."""
+    reasoning: int = 0
+    """The characters of each answer's synthetic encrypted reasoning beyond its label."""
 
     async def respond(self, request: web.Request) -> web.Response:
         """The main alias's script, and delegated runs' (told apart by their instructions),
         through OpenAI's Responses API, as LiteLLM serves it:
         each answer a reasoning item with synthetic encrypted content, then its text and
-        calls."""
+        calls; with ``echoed``, inside the whole response object."""
         assert request.headers.get("Authorization") == f"Bearer {API_KEY}"
         self.raw.append(await request.read())
         body = cast(Json, json.loads(self.raw[-1]))
@@ -513,7 +519,7 @@ class Gateway:
         turn = len(self.responses)
         output: list[Json] = [
             {"id": f"rs_litellm_{turn}", "type": "reasoning", "summary": [],
-             "encrypted_content": f"gAAAA-test-reasoning-{turn}"},
+             "encrypted_content": f"gAAAA-test-reasoning-{turn}" + "r" * self.reasoning},
         ]  # fmt: skip
         if reply.text is not None:
             output.append(
@@ -528,12 +534,27 @@ class Gateway:
                  "status": "completed", "call_id": f"call-{self.numbered}", "name": name,
                  "arguments": json.dumps(purposed(arguments))}
             )  # fmt: skip
-        text = json.dumps(
-            {"id": f"resp_litellm_{turn}", "object": "response", "status": "completed",
-             "model": "scripted-main", "output": output,
-             "usage": {"input_tokens": len(body["input"]) if self.per_token is None
-                       else int(len(json.dumps(body)) / self.per_token), "output_tokens": 1}}
-        )  # fmt: skip
+        response: Json = {
+            "id": f"resp_litellm_{turn}", "object": "response", "status": "completed",
+            "model": "scripted-main", "output": output,
+            "usage": {"input_tokens": len(body["input"]) if self.per_token is None
+                      else int(len(json.dumps(body)) / self.per_token), "output_tokens": 1},
+        }  # fmt: skip
+        if self.echoed:
+            response = {
+                "created_at": 1_764_300_000 + turn, "error": None, "incomplete_details": None,
+                "instructions": body.get("instructions"),
+                "max_output_tokens": body.get("max_output_tokens"),
+                "parallel_tool_calls": True, "previous_response_id": None,
+                "reasoning": {"effort": None, "summary": None, **body.get("reasoning", {})},
+                "store": body.get("store"), "temperature": 1.0,
+                "text": {"format": {"type": "text"}, "verbosity": "medium"},
+                "tool_choice": body.get("tool_choice", "auto"), "tools": body.get("tools", []),
+                "top_p": 1.0, "truncation": "disabled", "user": None, "metadata": {},
+                "prompt_cache_key": body.get("prompt_cache_key"),
+                **response,
+            }  # fmt: skip
+        text = json.dumps(response)
         self.responded.append(text)
         headers = {"x-litellm-version": self.version}
         if body.get("stream") is True:

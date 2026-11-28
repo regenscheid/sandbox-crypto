@@ -58,7 +58,7 @@ from sandbox_science.orchestrator.loop import (
     record_groups,
 )
 from sandbox_science.orchestrator.mcp_direct import HeldCall, RequestCheck, parameters_digest
-from sandbox_science.orchestrator.model import AssistantMessage, ChatModel, ToolCall
+from sandbox_science.orchestrator.model import AssistantMessage, ChatModel, Message, ToolCall
 from sandbox_science.orchestrator.model_profiles import PROFILES, ModelProfile, ModelRole, profiles
 from sandbox_science.orchestrator.notices import DELEGATIONS
 from sandbox_science.orchestrator.plan_tools import Plans
@@ -228,6 +228,8 @@ class Prepared:
         self.log, self.folds, self.on_tool = log, folds, on_tool
         self.leases: dict[int, AbstractAsyncContextManager[None]] = {}
         self.shadow: Transcript | None = None
+        self.rebuilt_sent: list[Message] | None = None
+        """The view a fold rebuilt that the host last sent the runtime, which keeps it."""
         self.max_turns = given.max_turns
         """The attempt's turn limit: the admitted one, until a hook's ``turn_limit`` sets
         it; the runtime's loop state must carry it."""
@@ -298,6 +300,10 @@ class Prepared:
             if not isinstance(self.log, RunArchive):
                 raise TransportError(
                     "internal", "confined attempts require canonical archive storage"
+                )
+            if state.system is None:
+                raise TransportError(
+                    "invalid_request", "the attempt's first loop state carries its system message"
                 )
             memory = RunMemory.archived(self.log)
             self.shadow = Transcript(
@@ -405,14 +411,20 @@ class Prepared:
                     if kind is Capability.FOLD_BEFORE
                     else self.folds.overflow(FoldPoint(run.context, run.turns))
                 )
+                rebuilt = run.context.rebuilt
+                # The runtime keeps the view the host sent it last: a fold that rebuilds
+                # the view sends it again, never a turn that leaves it as it is.
+                kept = rebuilt is not None and rebuilt is self.rebuilt_sent
+                self.rebuilt_sent = rebuilt
                 return payload(
                     FoldReply(
                         proceed=proceed,
-                        rebuilt=tuple(WireMessage.of(m) for m in run.context.rebuilt)
-                        if run.context.rebuilt is not None
+                        rebuilt=tuple(WireMessage.of(m) for m in rebuilt)
+                        if rebuilt is not None and not kept
                         else None,
                         base=run.context.base,
                         since=run.context.since,
+                        kept=kept,
                     )
                 )
             if kind is Capability.TOOL_DONE:
@@ -708,8 +720,11 @@ class Prepared:
         # a tool call's reply carries the tools it loaded.
         toolbox = toolbox_given(self.toolbox) if self.retooled else None
         self.retooled = False
+        # The runtime keeps an answer as its later requests send it, which leaves out what
+        # the gateway's answer repeats of the request (``replay``); the archive keeps it.
+        kept = message.replay() if isinstance(message, AssistantMessage) else message
         return payload(
-            AppendReply(message=WireMessage.of(message), retained=retained, toolbox=toolbox)
+            AppendReply(message=WireMessage.of(kept), retained=retained, toolbox=toolbox)
         )
 
     @asynccontextmanager

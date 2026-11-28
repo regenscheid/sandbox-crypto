@@ -328,6 +328,22 @@ tool call. The loop's state carries that answer (`carried`), which is the run's 
 if the run ends before another stands. The plan's state, and the record that its state
 had its continuation, stay in control. Older control/runtime peers are refused.
 
+Private control protocol 12 sends what a model call's preparation needs once per
+attempt, not once per call. The loop's state carries the system message only in the
+attempt's first state (`log_init`), from which the host keeps it. A fold's reply
+carries the view the fold rebuilt only when it differs from the one the host sent last
+(`FoldReply.kept`). A model intent's capture carries each part's text once: a later
+intent names a part that an earlier admitted intent of the attempt carried whole by
+its SHA-256 alone (`CapturedPart.sha256`), and the host stores the same part rows,
+pointing at the body it already holds ([context inspector](context-inspector.md)).
+The host returns an appended answer in the form the next requests send it
+(`AssistantMessage.replay`), without what the gateway's answer repeats of the
+request, such as the Responses API's instructions and tools; the archive keeps the
+answer whole. The runtime keeps its view as it is sent: each message of its scratch
+history is read once, with those added since, in reads of at most 64 messages, and
+replayed once, and the messages from the view's start on stay in memory with their
+capture parts, so a call prepares only what was added since the last.
+
 How long each request may wait:
 
 | Request | Direction | Limit |
