@@ -86,32 +86,61 @@ class Delegated:
     complete: bool = True
 
 
+def result_key(delegation: str, number: int) -> str:
+    """The key of a delegation's result in the feed, as its notices key it (PD-46): its ID
+    for its first, ``<id>.<n>`` for its nth, so that each result of a reopened task is fed
+    on its own."""
+    return delegation if number <= 1 else f"{delegation}.{number}"
+
+
+def _parsed(key: str) -> tuple[str, int]:
+    """A result key's delegation and result number (``result_key``)."""
+    found, _, number = key.partition(".")
+    return found, int(number) if number.isdigit() else 1
+
+
 def ended_delegations(
     store: ReviewStore, project: str, session: str, run_id: str
 ) -> list[tuple[str, str, str]]:
-    """The ended delegations below run ``run_id`` in the session, to ``MAX_DEPTH`` levels,
-    whose outcome the session's feed does not hold yet: each its ID, its run's record
-    name and the run's ID."""
+    """Each result of the delegations below run ``run_id`` in the session, to
+    ``MAX_DEPTH`` levels, whose outcome the session's feed does not hold yet: each its
+    result's key (``result_key``), its run's record name and the run's ID, a reopened
+    task's results each on their own (PD-46). A delegation is below the run when its
+    parent is the run or any run of a delegation below it."""
     with store.documents.control.read() as tx:
         rows = tx.sql.execute(
-            "SELECT delegation_id,parent,run,ended,EXISTS(SELECT 1 FROM review_feed f "
-            "WHERE f.project=d.project_id AND f.session=d.session_id "
-            "AND f.source_key='delegated:'||d.delegation_id AND f.kind='delegation') "
-            "FROM delegations d WHERE project_id=? "
+            "SELECT delegation_id,parent,run FROM delegations WHERE project_id=? "
             "AND session_id=? ORDER BY started_at,delegation_id LIMIT 1000",
             (project, session),
         ).fetchall()
+        ended = tx.sql.execute(
+            "SELECT r.delegation_id,r.number,r.run,EXISTS(SELECT 1 FROM review_feed f "
+            "WHERE f.project=r.project_id AND f.session=r.session_id AND f.kind='delegation' "
+            "AND f.source_key='delegated:'||(CASE WHEN r.number>1 THEN "
+            "r.delegation_id||'.'||r.number ELSE r.delegation_id END)) "
+            "FROM delegation_results r WHERE r.project_id=? AND r.session_id=? "
+            "ORDER BY r.delegation_id,r.number LIMIT 4000",
+            (project, session),
+        ).fetchall()
+    results: dict[str, list[tuple[int, str, bool]]] = {}
+    for delegation, number, run, held in ended:
+        results.setdefault(delegation, []).append((int(number), str(run), bool(held)))
     below: set[str] = set()
-    found: list[tuple[str, str, str]] = []
+    inside: list[str] = []
     for _ in range(MAX_DEPTH):
-        for delegation, parent, run, ended, held in rows:
-            if run in below:
+        for delegation, parent, run in rows:
+            if delegation in inside:
                 continue
             if run_id_of(parent) == run_id or parent in below:
+                inside.append(delegation)
                 below.add(run)
-                child = run_id_of(run)
-                if ended is not None and child and not held:
-                    found.append((delegation, run, child))
+                below.update(found for _, found, _ in results.get(delegation, []))
+    found: list[tuple[str, str, str]] = []
+    for delegation in inside:
+        for number, run, held in results.get(delegation, []):
+            child = run_id_of(run)
+            if child and not held:
+                found.append((result_key(delegation, number), run, child))
     return found
 
 
@@ -119,15 +148,17 @@ def delegated_work(
     store: ReviewStore,
     project: str,
     session: str,
-    delegation: str,
+    key: str,
     name: str,
     run_id: str,
     reviewed: str,
 ) -> list[Delegated] | None:
-    """What delegation ``delegation``'s run (record ``name``, ID ``run_id``) did, as
-    observations of the review of run ``reviewed``, in the order they are recorded: its
-    outcome, then its actions, its chosen executions with the saved outputs of those cut
-    short, and its result files; None while its run record is not kept yet."""
+    """What the run (record ``name``, ID ``run_id``) of the delegation's result ``key``
+    (``result_key``) did, as observations of the review of run ``reviewed``, in the
+    order they are recorded: that result's outcome, then the run's actions, its chosen
+    executions with the saved outputs of those cut short, and the result files it
+    pinned; None while its run record is not kept yet."""
+    delegation, result = _parsed(key)
     projects = ProjectStore(store.documents.path.parent)
     try:
         record = projects.run(project, session, name)
@@ -142,11 +173,14 @@ def delegated_work(
         tools = record.tools
     with store.documents.control.read() as tx:
         files = tx.sql.execute(
-            "SELECT files FROM delegations WHERE delegation_id=? AND project_id=?",
-            (delegation, project),
+            "SELECT files FROM delegation_results WHERE delegation_id=? AND project_id=? "
+            "AND number=?",
+            (delegation, project, result),
         ).fetchone()
-    located = {"run": run_id, "delegation": delegation, "for_run": reviewed}
-    outcome = delegation_outcome(store, project, delegation)
+    located: Json = {"run": run_id, "delegation": delegation, "for_run": reviewed}
+    if result > 1:
+        located["result"] = result  # a reopened task's later result (PD-46)
+    outcome = delegation_outcome(store, project, delegation, result)
     unavailable = sum(1 for call in tools if call and "_evidence_unavailable" in call)
     if outcome is not None and unavailable:
         outcome = {
@@ -161,7 +195,7 @@ def delegated_work(
         held = {"held": count, "left_out": left_out, "chosen": CHOSEN}
         found.append(
             Delegated(
-                f"delegated:{delegation}",
+                f"delegated:{key}",
                 "delegation",
                 {**located, "name": name},
                 {**outcome, "executions": held},
@@ -178,7 +212,7 @@ def delegated_work(
             actions += 1
             found.append(
                 Delegated(
-                    f"delegated:{delegation}:action:{number}",
+                    f"delegated:{key}:action:{number}",
                     "action",
                     {**located, **at},
                     action,
@@ -188,7 +222,7 @@ def delegated_work(
             identity = f"{execution['execution_id']}:{execution.get('state')}"
             found.append(
                 Delegated(
-                    f"delegated:{delegation}:execution:{identity}",
+                    f"delegated:{key}:execution:{identity}",
                     "execution",
                     {
                         "execution": execution["execution_id"],
@@ -204,13 +238,13 @@ def delegated_work(
                 output_of = {"execution": execution["execution_id"], "stream": stream}
                 found.append(
                     Delegated(
-                        f"delegated:{delegation}:output:{identity}:{stream}",
+                        f"delegated:{key}:output:{identity}:{stream}",
                         "artifact",
                         {**locator, "delegated": located, "output_of": output_of},
                         output,
                     )
                 )
-    found += _results(store, project, delegation, files[0] if files else None, located)
+    found += _results(store, project, key, files[0] if files else None, located)
     return found
 
 
@@ -381,10 +415,10 @@ def _saved_output(
 
 
 def _results(
-    store: ReviewStore, project: str, delegation: str, files: str | None, located: Json
+    store: ReviewStore, project: str, key: str, files: str | None, located: Json
 ) -> list[Delegated]:
-    """The result files a delegation's outcome pinned (``files``, as its record keeps
-    them), as many as ``MAX_RESULTS``, copied as a ledger entry's pins are."""
+    """The result files a delegation's result ``key`` pinned (``files``, as its record
+    keeps them), as many as ``MAX_RESULTS``, copied as a ledger entry's pins are."""
     recorded = cast(Json, json.loads(files)) if files else {}
     results = [
         cast(Json, item)
@@ -411,7 +445,7 @@ def _results(
             locator, payload = copied
             found.append(
                 Delegated(
-                    f"delegated:{delegation}:file:{artifact}:{revision}",
+                    f"delegated:{key}:file:{artifact}:{revision}",
                     "artifact",
                     {**locator, "delegated": located},
                     payload,

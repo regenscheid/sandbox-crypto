@@ -38,6 +38,7 @@ from sandbox_science.contracts import (
     Capabilities,
     ErrorKind,
     ExecutionContext,
+    ListFilesRequest,
     Location,
     ReadFileRequest,
     WriteFileRequest,
@@ -215,6 +216,33 @@ class ChildService:
         )
         self.made[made.environment_id] = settled
         return made
+
+    async def seed(self, environment_id: str, request: ChildEnvironmentRequest) -> None:
+        """Copy the session's files at the request's seeds to the same paths in the new
+        child environment, as the worker does while it makes it ready; a seed that names
+        nothing copies nothing (PD-46)."""
+        if self.manager is None or not request.seeds:
+            return
+        session = request.context
+        child = session.model_copy(update={"environment_id": environment_id})
+        pending = list(request.seeds)
+        while pending:
+            path = pending.pop()
+            parent, _, name = path.rpartition("/")
+            listed = await self.manager.list_files(
+                ListFilesRequest(context=session, path=parent or ".")
+            )
+            entry = next((e for e in listed.entries if e.name == name), None)
+            if entry is None:
+                continue
+            if entry.type == "directory":
+                inside = await self.manager.list_files(ListFilesRequest(context=session, path=path))
+                pending += [f"{path}/{e.name}" for e in inside.entries]
+                continue
+            read = await self.manager.read_file(ReadFileRequest(context=session, path=path))
+            await self.manager.write_file(
+                WriteFileRequest(context=child, path=path, content_b64=read.content_b64)
+            )
 
     async def hand_back(self, environment_id: str, request: HandBackRequest) -> ChildHandBack:
         self.hand_backs.append(request)
@@ -419,7 +447,9 @@ class ChildService:
             if path == "/v1/child-environments" and request.method == "POST":
                 body = ChildEnvironmentRequest.model_validate_json(await request.read())
                 self.fenced(body.context)
-                return _json(self.admit(body), 201)
+                made = self.admit(body)
+                await self.seed(made.environment_id, body)
+                return _json(made, 201)
             if path == "/v1/child-environments":
                 return _json(ChildEnvironmentList(environments=tuple(self.made.values())))
             environment_id = path.split("/")[3]

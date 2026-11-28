@@ -46,7 +46,12 @@ from sandbox_science.orchestrator.continuity.records import WorkRecords
 from sandbox_science.orchestrator.continuity.recovery import Recovery
 from sandbox_science.orchestrator.delegation.hook import ChildEnd, observed
 from sandbox_science.orchestrator.delegation.outcome import Outcome
-from sandbox_science.orchestrator.delegation.records import Delegation, DelegationRecords, Ending
+from sandbox_science.orchestrator.delegation.records import (
+    Delegation,
+    DelegationRecords,
+    Ending,
+    reopen_in,
+)
 from sandbox_science.orchestrator.digest import Digest, constraints_block
 from sandbox_science.orchestrator.documents import USER
 from sandbox_science.orchestrator.harness import Harness as RunHarness
@@ -114,7 +119,7 @@ AUDIT: Final[Mapping[str, str]] = {
     "queued, and nobody is told it will not be read",
     "DEL-V5": "the notice that counts as receipt carries no deviations, open questions or "
     "what a check did not examine",
-    "DEL-V6": "every end of a parent's run accepts its returned tasks, and no model is told",
+    "DEL-V6": "a parent's run that ends accepts its returned tasks, and no later model is told",
     "DEL-V7": "a Resume continues a child under a new delegation id its parent never sees",
     "DEL-V9": "a parent at a limit waits for its children with no wake",
     "DEL-V10": "a user constraint recorded after a child started does not reach it",
@@ -123,9 +128,11 @@ AUDIT: Final[Mapping[str, str]] = {
     "T2-N1": "accept_delegation of a returned check says it is returned and that only a "
     "returned task is accepted, not that it is a check (found by this test)",
 }
-DECISIONS: Final = frozenset({"DEL-V1", "DEL-V6"})
-"""Known violations whose correct behaviour is an owner decision (the audit's decisions 1
-and 2): their rows assert the auditor's recommendation."""
+DECISIONS: Final = frozenset({"DEL-V1"})
+"""Known violations whose correct behaviour is an owner decision (the audit's decision 1):
+their rows assert the auditor's recommendation. The owner's answer to decision 2 is that an
+accepted task can be reopened for follow-on work, so an acceptance at a run's end loses
+none (PD-46)."""
 
 
 class KnownViolationsError(Exception):
@@ -977,7 +984,6 @@ REFUSALS: Final[list[Refused]] = [
     Refused("status-unknown", "not_found", UNKNOWN_ID, NO_NEXT),
     Refused("cancel-unknown", "not_found", UNKNOWN_ID, NO_NEXT),
     Refused("accept-a-check", "conflict", "a check", {"cause": "T2-N1", "next_step": "DEL-V11"}),
-    Refused("message-an-accepted-task", "conflict", "task_accepted"),
 ]  # fmt: skip
 """Not written: R18 (an explicit Stop of the tree as the delegation is written: the Stop
 ends the parent's loop before its call runs) and R21 (an operation replayed with other
@@ -1094,15 +1100,6 @@ def refusal_case(
                 Reply(calls=[call("submit_result", **CHECK_RESULT)]),
                 Reply("Done."),
             ]
-        case "message-an-accepted-task":
-            routed[TASK_A] = [Reply(calls=[call("submit_result", **TASK_DONE)]), Reply("Done.")]
-            root = [
-                Reply(calls=[task]),
-                waiting(),
-                on_first("accept_delegation"),
-                on_first("message_child", text="One more thing."),
-                done,
-            ]
         case _:
             raise AssertionError(row.name)
     return root, routed, child, turns
@@ -1157,10 +1154,13 @@ class Walk:
 RETURNS: Final[list[Walk]] = [
     Walk("reopen-keeps-history-environment-and-numbers-results"),
     Walk("reopen-takes-the-current-plan-version"),
-    Walk("review-takes-in-each-result", {"review": "DEL-V2"}),
+    Walk("review-takes-in-each-result"),
     Walk("acceptance-records-what-was-read"),
-    Walk("platform-accepts-only-at-a-final-answer", {"review": "DEL-V6"}),
+    Walk("a-platform-acceptance-at-a-limit-leaves-the-task-reopenable"),
     Walk("next-run-is-told-of-platform-acceptance", {"told": "DEL-V6"}),
+    Walk("an-accepted-task-is-reopened-for-follow-on-work"),
+    Walk("an-accepted-task-in-its-own-environment-is-reopened-in-a-new-one"),
+    Walk("another-trees-accepted-task-takes-no-follow-on-work"),
 ]
 """Not walked here: a task past ``review_max`` (60 s at least, and a CLI run reads the
 system clock; ``test_parent_review`` walks it on the hook with a fake clock)."""
@@ -1190,7 +1190,9 @@ def returned_then_reopened() -> list[Reply]:
     ]
 
 
-async def walk_return(row: Walk, harness: Harness, verdicts: Verdicts) -> None:
+async def walk_return(
+    row: Walk, harness: Harness, verdicts: Verdicts, service: ChildService
+) -> None:
     match row.name:
         case "reopen-keeps-history-environment-and-numbers-results":
             _, root = await drive(
@@ -1360,9 +1362,10 @@ async def walk_return(row: Walk, harness: Harness, verdicts: Verdicts) -> None:
             read_first, unread = tool_results(root)[-2:]
             verdicts.check("reads", "unread" not in read_first, read_first)
             verdicts.check("reads", "accepted unread" in str(unread.get("unread")), unread)
-        case "platform-accepts-only-at-a-final-answer":
-            # The root's turns end while its returned task awaits review: a limit, not
-            # its final answer (the audit's decision 2: accept only at a final answer).
+        case "a-platform-acceptance-at-a-limit-leaves-the-task-reopenable":
+            # The root's turns end while its returned task awaits review: the platform
+            # accepts it for the root, and the task stays its tree's to reopen (the
+            # owner's answer to the audit's decision 2, PD-46).
             _, root = await drive(
                 harness,
                 "root",
@@ -1373,8 +1376,23 @@ async def walk_return(row: Walk, harness: Harness, verdicts: Verdicts) -> None:
             (delegation_id,) = started(root)
             found = delegation(harness, delegation_id)
             verdicts.check(
-                "review", found.review == "awaiting", (found.review, found.review_reason)
+                "review",
+                (found.review, found.review_reason) == ("accepted", "parent_ended"),
+                (found.review, found.review_reason),
             )
+            store = ProjectStore(harness.state)
+            try:
+                kept = DelegationRecords(store.control).reviews(PROJECT, SESSION, delegation_id)
+                with store.control.write() as tx:
+                    again = reopen_in(
+                        tx.sql, PROJECT, SESSION, delegation_id, "20261128T100000000000Z-r", cap=10
+                    )
+            finally:
+                store.close()
+            verdicts.check(
+                "review", [(r.number, r.review_reason) for r in kept] == [(1, "parent_ended")], kept
+            )
+            verdicts.check("reopen", (again.accepted, again.number) == (True, 2), again)
         case "next-run-is-told-of-platform-acceptance":
             _, root = await drive(
                 harness,
@@ -1388,14 +1406,142 @@ async def walk_return(row: Walk, harness: Harness, verdicts: Verdicts) -> None:
             # Its own messages, after the view of the session's earlier runs (CM-29).
             told = [m for m in own(later) if m["role"] == "user" and delegation_id in str(m)]
             verdicts.check("told", bool(told), json.dumps(own(later))[:1500])
+        case "an-accepted-task-is-reopened-for-follow-on-work":
+            await accepted_then_reopened(harness, verdicts)
+        case "an-accepted-task-in-its-own-environment-is-reopened-in-a-new-one":
+            await accepted_then_reopened(harness, verdicts, service)
+        case "another-trees-accepted-task-takes-no-follow-on-work":
+            _, root = await drive(
+                harness,
+                "root",
+                [
+                    Reply(calls=[call("delegate", task=TASK_TEXT)]),
+                    waiting(),
+                    on_first("accept_delegation"),
+                    Reply(FINAL),
+                ],
+                routed={TASK_TEXT: returned_then_reopened()[:3]},
+            )
+            (delegation_id,) = started(root)
+            # A later root is another tree: it continues the work by a new delegation.
+            message = call("message_child", delegation_id=delegation_id, text=FEEDBACK)
+            _, later = await drive(harness, "later", [Reply(calls=[message]), Reply("Noted.")])
+            refused = cast(Json, tool_results(later)[0].get("error") or {})
+            verdicts.check(
+                "refused",
+                str(refused.get("message")).startswith("task_accepted:")
+                and "call delegate with a new task" in str(refused.get("message")),
+                refused,
+            )
+            verdicts.check("refused", delegation(harness, delegation_id).results == 1)
         case _:
             raise AssertionError(row.name)
 
 
+REOPENED: Final = "accepted the result you returned, then reopened this task for follow-on"
+
+
+async def accepted_then_reopened(
+    harness: Harness, verdicts: Verdicts, service: ChildService | None = None
+) -> None:
+    """A task writes its table and returns; its parent reads the table and accepts it,
+    which hands the table back; then the parent's message reopens it for follow-on work,
+    and the task reads its table where it left it, returns again, and is accepted as the
+    parent's run ends. With ``service``, the task works in an environment of its own,
+    which its acceptance releases, and the reopening's new one is seeded with its write
+    area (PD-46, CE-4)."""
+    if service is not None:
+        configure(harness, depth=1, child_environments="tasks")
+    reread = Reply(calls_from=lambda m: [call("read_file", path=f"work/{first_id(m)}/table.txt")])
+    _, root = await drive(
+        harness,
+        "root",
+        [
+            Reply(calls=[call("delegate", task=TASK_TEXT)]),
+            waiting(),
+            reread,
+            on_first("accept_delegation"),
+            on_first("message_child", text=FEEDBACK),
+            waiting(),
+            Reply(FINAL),
+        ],
+        routed={
+            TASK_TEXT: [
+                Reply(calls=[call("write_file", path=TABLE, content="1 1 1 1 1 1 1 1\n")]),
+                Reply(calls=[call("submit_result", **FIRST)]),
+                Reply("Done."),
+                Reply(calls=[call("read_file", path=TABLE)]),
+                Reply(calls=[call("submit_result", **SECOND)]),
+                Reply("Done again."),
+            ]
+        },
+    )
+    (delegation_id,) = started(root)
+    found = delegation(harness, delegation_id)
+    sent = tool_results(root)[4]
+    verdicts.check("reopened", cast(Json, sent.get("reopened") or {}).get("result") == 2, sent)
+    store = ProjectStore(harness.state)
+    try:
+        records = DelegationRecords(store.control)
+        kept = records.results(PROJECT, SESSION, delegation_id)
+        reviews = records.reviews(PROJECT, SESSION, delegation_id)
+    finally:
+        store.close()
+    verdicts.check("results", [r.number for r in kept] == [1, 2], kept)
+    verdicts.check(
+        "results",
+        [(r.number, r.review, r.review_reason) for r in reviews]
+        == [(1, "accepted", "parent"), (2, "accepted", "parent_ended")],
+        reviews,
+    )
+    runs = sorted(
+        (r for r in children(harness, root) if r.delegation == delegation_id),
+        key=lambda r: r.started_at,
+    )
+    verdicts.check("reopened", len(runs) == 2, runs)
+    if len(runs) != 2:
+        return
+    told = json.dumps(own(runs[1]))
+    verdicts.check("told", REOPENED in told, told[:2000])
+    # Its table, handed back at acceptance, is where it left it.
+    read = tool_results(runs[1])[0]
+    verdicts.check("files", "1 1 1 1" in json.dumps(read), read)
+    # Its second result reaches its parent's review, as its first did.
+    items = fed(harness, root, delegation_id)
+    for run in runs:
+        verdicts.check(
+            "review", any(i.get("run") == run.run_id for i in items), (run.run_id, items)
+        )
+    if service is None:
+        verdicts.check("told", "Your kernels stopped when the task was accepted" in told, told)
+        return
+    # Its own environment went at acceptance: it works in a new one, seeded with its write
+    # area, and is told what did not survive.
+    seeded = [r for r in service.requests if r.seeds]
+    verdicts.check(
+        "environment",
+        [(r.delegation_id, r.seeds) for r in seeded]
+        == [(f"{delegation_id}.2", (f"work/{delegation_id}",))],
+        seeded,
+    )
+    verdicts.check(
+        "environment",
+        runs[0].context.environment_id != runs[1].context.environment_id
+        and found.environment_id == runs[1].context.environment_id,
+        (runs[0].context.environment_id, runs[1].context.environment_id, found.environment_id),
+    )
+    verdicts.check(
+        "told", "you work in a new one made from the session's" in told and "gone" in told, told
+    )
+    # Its second acceptance hands its files back from the new environment.
+    backs = [b for b in service.hand_backs if b.delegation_id == delegation_id]
+    verdicts.check("environment", len(backs) == 2, backs)
+
+
 @pytest.mark.parametrize("row", [pytest.param(r, id=r.name, marks=marks(r.known)) for r in RETURNS])
-async def test_the_return_path(row: Walk, delegating: Harness) -> None:
+async def test_the_return_path(row: Walk, delegating: Harness, service: ChildService) -> None:
     verdicts = Verdicts(row.known)
-    await walk_return(row, delegating, verdicts)
+    await walk_return(row, delegating, verdicts, service)
     verdicts.settle()
 
 

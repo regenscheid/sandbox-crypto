@@ -133,7 +133,18 @@ platform places a child by the project's settings. No change to checks' evidence
   every five minutes, so `child_idle_max` (off by default, then `child_orphan_idle`, 24
   hours) passes during a long run as `review_max` does. An environment whose task awaits
   its parent's review is never idle (PD-46); one whose task was accepted, or accepted for
-  the parent, is handed back and released at once. A session with no run keeps an idle
+  the parent, is handed back and released at once. *Amended 2026-11-28 (PD-46: an accepted task can be reopened; built
+  2026-11-28):* a message reopening an accepted task whose environment its acceptance
+  released admits a new child environment of the same profile, keyed at the worker by the
+  delegation and the result it works toward (`<delegation_id>.<n>`), since the worker
+  keeps one environment a key; the request's `seeds` (the task's write area) are copied
+  from the session's environment to the same paths in it as it is made ready, writable by
+  the child and counted in the staging bound with its inputs, so that the task finds the
+  files its acceptance handed back where it left them. The delegation then names that
+  environment, and its next acceptance hands back from it. One that is still ready is
+  worked in again; a refusal to admit a new one refuses the message. A new environment
+  holds only what was handed back: the old one's kernels, installed packages and other
+  files are gone, as the reopened run is told. A session with no run keeps an idle
   one until its next main run or its close.
 - CE-5. **Working memory, durable records.** Nothing on a child environment's disk
   survives its release. The durable records are the ones the platform already keeps,

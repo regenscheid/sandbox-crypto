@@ -27,6 +27,7 @@ from sandbox_science.orchestrator.context.history import body
 from sandbox_science.orchestrator.delegation.hook import outcome, summarized
 from sandbox_science.orchestrator.delegation.outcome import (
     CAME,
+    FAILURE_OBSTACLE,
     LIMIT_OBSTACLE,
     NO_SUBMISSION,
     NUDGES,
@@ -413,7 +414,11 @@ async def test_a_result_at_a_limit_is_partial_and_the_platforms_mark_says_so(
     assert (shown["status"], shown["verdict"]) == (kept_status, "inconclusive")
     assert ("child_verdict" in shown) == (verdict == "confirmed")
     assert result_of(check, "cancelled", False) is None
-    assert result_of(check, "turn_limit", True) is None
+    # A run that failed after it submitted keeps its result, marked as failed (PD-19).
+    failed = result_of(check, "turn_limit", True)
+    assert failed is not None
+    assert failed["obstacle"] == FAILURE_OBSTACLE.format(stop="turn_limit")
+    assert (failed["status"], failed["verdict"]) == (kept_status, "inconclusive")
 
 
 async def test_a_blocked_result_at_a_limit_keeps_its_own_obstacle() -> None:
@@ -578,7 +583,7 @@ def test_the_delegate_tool_says_when_to_delegate() -> None:
     assert "a finite piece of work of another kind than yours" in text
     assert "a phase heavy in reading whose details you will not need afterwards" in text
     assert "not volume: fewer children is usually right" in text
-    # A returned child takes follow-on work until it is accepted, which is final.
+    # A returned child takes follow-on work, and an accepted one too (PD-46).
     assert "message that child (message_child) while it awaits your review" in text
     assert "once it is accepted, delegate a new task whose references name its result" in text
     assert "rather than start a new one" not in text
@@ -656,10 +661,11 @@ def test_a_version_88_store_keeps_a_limit_reached_result_once_migrated(tmp_path:
         (kept,) = records.results(PROJECT, SESSION, ended.delegation_id)
         assert kept.result == result
         assert records.get(PROJECT, SESSION, _task(0).delegation_id).results == 1
+        # Version 95: a failed run's result is kept too (PD-19).
         failed = records.end(
             PROJECT, SESSION, _task(2).delegation_id, Ending("failed", "error", result=result)
         )
-        assert failed.result is None
+        assert failed.result == result
     finally:
         migrated.close()
 

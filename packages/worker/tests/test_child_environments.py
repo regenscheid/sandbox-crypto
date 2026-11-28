@@ -399,6 +399,31 @@ async def test_a_child_environment_is_made_from_the_session_environment(pool: Po
     assert (again.environment_id, created) == (made.environment_id, False)
 
 
+async def test_seeds_are_copied_to_their_own_paths(pool: Pool) -> None:
+    """A reopened task's write area, as its acceptance handed it back, is copied into its
+    new child environment at the same paths, where the child may change it, apart from its
+    inputs; a seed that names nothing copies nothing (PD-46)."""
+    pool.port.files[SESSION, "work/dlg-1/table.txt"] = b"1 1\n"
+    pool.port.files[SESSION, "work/dlg-1/out/x.csv"] = b"x\n"
+    made = await pool.ready("dlg-1.2", seeds=("work/dlg-1", "work/nothing-here"))
+    assert made.phase == "ready"
+    assert pool.port.files[made.environment_id, "work/dlg-1/table.txt"] == b"1 1\n"
+    assert pool.port.files[made.environment_id, "work/dlg-1/out/x.csv"] == b"x\n"
+    assert made.inputs == ()
+    assert made.inputs_missing == ()
+
+
+async def test_seeds_count_in_the_staging_bound(tmp_path: Path) -> None:
+    pool = Pool(tmp_path, child_profiles={"standard": child_profile(stage_max_bytes=100)})
+    try:
+        await pool.session()
+        pool.port.files[SESSION, "work/dlg-1/big.bin"] = b"b" * 101
+        with pytest.raises(WorkerError, match="inputs_too_large"):
+            await pool.children.admit(pool.request("dlg-1.2", seeds=("work/dlg-1",)))
+    finally:
+        await pool.close()
+
+
 def retained(path: str, data: bytes, revision: int = 1) -> RetainedInput:
     return RetainedInput(
         path=path,

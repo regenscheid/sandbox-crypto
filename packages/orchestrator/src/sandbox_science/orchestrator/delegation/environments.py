@@ -261,13 +261,17 @@ class ChildPlacement:
         references: Sequence[str] = (),
         artifacts: Sequence[tuple[str, int]] = (),
         retained: Sequence[RetainedInput] | None = None,
+        seeds: Sequence[str] = (),
     ) -> ChildEnvironment:
         """Admit the delegation's own environment, of ``profile`` or the project's
         (``project_profile``, or the pool's default); the worker's refusal as it gave it.
         Its inputs are the files the brief's ``inputs`` and file ``references`` name, from
         the session, or else from control's retained content, as are the ``artifacts``
         (a check's evidence) at their revisions (CE-7); ``retained`` names those instead
-        (a Resume's, as its earlier environment planned them)."""
+        (a Resume's, as its earlier environment planned them). ``seeds`` are session paths
+        copied to the same paths in it: a reopened task's write area, as its acceptance
+        handed it back (PD-46). ``delegation_id`` keys the environment at the worker,
+        which keeps one a key."""
         files = file_inputs([*inputs, *references], MAX_CHILD_INPUTS)
         if retained is None:
             retained = (
@@ -284,6 +288,7 @@ class ChildPlacement:
                 inputs=files,
                 retained=tuple(retained),
                 min_isolation_tier=self.min_isolation_tier,
+                seeds=tuple(dict.fromkeys(seeds)),
             )
         )
 

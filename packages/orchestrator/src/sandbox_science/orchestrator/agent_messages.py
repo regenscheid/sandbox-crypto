@@ -305,11 +305,12 @@ class AgentMessageStore:
     ) -> Sent:
         """A message to the direct child ``target``, with the sender's records it
         references, as ``resolve`` checked them; a check takes none (CM-37a). A running
-        child sees it at its next safe point. A returned task that awaits review is
-        reopened by it, in the same transaction, which an acceptance cannot pass at the
-        same time (PD-46): only with ``reopen``, the run its parent would start. One that
-        was accepted refuses it (``task_accepted``), naming how to continue its work; one
-        closed otherwise (cancelled, failed or ended otherwise) keeps it for the root, as a
+        child sees it at its next safe point. A returned task that awaits review, or one
+        that was accepted, is reopened by it, in the same transaction, which an
+        acceptance or another reopening cannot pass at the same time (PD-46): only with
+        ``reopen``, the run its parent would start. An accepted task of another run's tree
+        refuses it (``task_accepted``), naming how to continue its work; one closed
+        otherwise (cancelled, failed or ended otherwise) keeps it for the root, as a
         delivery failure (PD-44)."""
         body = _body(body)
         with self.control.write() as tx:
@@ -319,11 +320,15 @@ class AgentMessageStore:
             ):
                 return Sent(found)
             parent, _, ended = self._delegation(db, project, session, target)
-            reviewing = _review(db, project, session, target) == "awaiting"
+            review = _review(db, project, session, target)
+            reviewing = review in ("awaiting", "accepted")
             work = reopen.work if reopen is not None else None
             if parent != sender and not (
                 reviewing and _same_work(db, project, session, parent, work)
             ):
+                if review == "accepted" and (refusal := _accepted(db, project, session, target)):
+                    # Follow-on work goes through the tree that owns the task.
+                    raise ControlError(CONFLICT, refusal)
                 raise ControlError(CONFLICT, "only a direct child may receive a message")
             if references and _kind(db, project, session, target) != "task":
                 raise ControlError(
@@ -340,22 +345,32 @@ class AgentMessageStore:
                     raise ControlError(CONFLICT, "the sender is not this delegation's live run")
                 root, _ = self._ancestor(db, project, session, ancestor)
             self._live(db, project, session, root)
-            if ended is not None and (refusal := _accepted(db, project, session, target)):
-                # Acceptance released its environment and kernels: it takes no more work.
-                raise ControlError(CONFLICT, refusal)
             reopened = None
             if ended is not None and reviewing:
                 if reopen is None:
-                    raise ControlError(CONFLICT, "this run cannot reopen a returned task")
+                    raise ControlError(
+                        CONFLICT, "this run cannot reopen a returned or accepted task"
+                    )
                 if not reopen.fenced:
                     raise ControlError(
                         CONFLICT,
-                        "the task returned as the message was sent: send it again to reopen it",
+                        "the task returned or was accepted as the message was sent: send it "
+                        "again to reopen it",
                     )
                 if reopen.refused is not None:
-                    # A reopening starts a run as delegate does: the plan fence decides it.
+                    # A reopening starts a run as delegate does: the plan fence decides it,
+                    # and an accepted task's environment must be had again.
                     raise ControlError(reopen.refused[0], reopen.refused[1])
-                reopened = reopen_in(db, project, session, target, reopen.run, cap=reopen.cap)
+                reopened = reopen_in(
+                    db,
+                    project,
+                    session,
+                    target,
+                    reopen.run,
+                    cap=reopen.cap,
+                    environment=reopen.environment,
+                    fresh=reopen.fresh,
+                )
             message = self._insert(
                 db,
                 project,
@@ -489,10 +504,11 @@ ACCEPTED_FILES: Final = 10
 
 
 def _accepted(db: sqlite3.Connection, project: str, session: str, delegation: str) -> str | None:
-    """Why a message to ``delegation`` is refused, when its task was accepted: when and by
-    whom, that acceptance released what it worked in, and how to continue its work, a new
-    ``delegate`` whose references name its result files, as the hand-back left them in the
-    session; ``None`` for a delegation not accepted."""
+    """Why a message from a run of another tree to ``delegation`` is refused, when its
+    task was accepted: when and by whom, that only its own tree gives it follow-on work,
+    and how to continue its work from this run, a new ``delegate`` whose references name
+    its result files, as the hand-back left them in the session; ``None`` for a
+    delegation not accepted."""
     row = db.execute(
         "SELECT review, reviewed_at, reviewed_by, review_reason, files, result FROM delegations "
         "WHERE project_id=? AND session_id=? AND delegation_id=?",
@@ -500,7 +516,6 @@ def _accepted(db: sqlite3.Connection, project: str, session: str, delegation: st
     ).fetchone()
     if row is None or row[0] != "accepted":
         return None
-    by = "by you" if row[3] == "parent" else f"for you ({row[3]})"
     named: dict[str, str] = {}
     # Its result files as pinned (RA-38), then the paths its deliverables give (PD-45).
     for column, key in ((row[4], "results"), (row[5], "deliverables")):
@@ -528,10 +543,11 @@ def _accepted(db: sqlite3.Connection, project: str, session: str, delegation: st
         how = f"call delegate with a new task whose references name its result files: {shown}{more}"
     else:
         how = "call delegate with a new task that names what it should build on"
+    by = "by its parent" if row[3] == "parent" else f"for its parent ({row[3]})"
     return (
-        f"{ACCEPTED}: {delegation} was accepted {by} at {row[1]}, which closed it: its "
-        "environment and kernels are released, so it takes no follow-on work and nothing "
-        f"was sent. To continue its work, {how}."
+        f"{ACCEPTED}: {delegation} was accepted {by} at {row[1]}, in another run's tree: "
+        "only the run that delegated it, or a Resume of that run, reopens it with "
+        f"follow-on work, so nothing was sent. To continue its work from this run, {how}."
     )
 
 
@@ -587,7 +603,10 @@ CHILD_SPEC: Final = ToolSpec(
     "shown at a running child's next model-call safe point. To a returned task that awaits "
     "your review, it is feedback: the task reopens and continues from its own history, "
     "kernels and environment with your message, and returns its next result for your "
-    "review. Name the user message "
+    "review. To a task you accepted, it is follow-on work: the task reopens from its own "
+    "history and track, with the files acceptance handed back where it left them; its "
+    "kernels' state, and in an environment of its own the packages it installed and any "
+    "file not handed back, are gone, as its first message says. Name the user message "
     "or pinned record behind a changed instruction; the child has not seen your chat. "
     "To give a task context it lacks, reference your records (references) instead of "
     "retelling them. A queued receipt is not proof the child saw it; check "

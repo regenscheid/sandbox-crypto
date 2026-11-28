@@ -334,7 +334,8 @@ class DelegationResult(Contract):
 
 @dataclass(frozen=True)
 class ReopenPlan:
-    """The run a parent would start to reopen a returned task, and its bounds (PD-46)."""
+    """The run a parent would start to reopen a returned or accepted task, and its bounds
+    (PD-46)."""
 
     run: str
     """The new run's name, as its record will be kept."""
@@ -345,15 +346,22 @@ class ReopenPlan:
     attempt of it started is its child too."""
     fenced: bool = False
     """Whether the parent's plan fence was asked, as for ``delegate``, because the task
-    awaited review when the message was planned."""
+    awaited review or was accepted when the message was planned."""
     refused: tuple[str, str] | None = None
-    """The fence's refusal, its kind and its reason; a reopening it refuses is refused."""
+    """The fence's refusal, its kind and its reason, or why an accepted task cannot work
+    again; a reopening it names is refused."""
+    environment: str | None = None
+    """For an accepted task in an environment of its own: the one its next run works in,
+    its own when it is still ready, else a new one admitted for the reopening."""
+    fresh: bool = False
+    """Whether ``environment`` is a new one, seeded with the task's write area as its
+    acceptance handed it back."""
 
 
 @dataclass(frozen=True)
 class Reopened:
-    """A returned task a message reopened: its work's next attempt, ``run``, continues
-    ``previous`` in the session's ``epoch`` (PD-46)."""
+    """A returned or accepted task a message reopened: its work's next attempt, ``run``,
+    continues ``previous`` in the session's ``epoch`` (PD-46)."""
 
     delegation_id: str
     run: str
@@ -363,6 +371,24 @@ class Reopened:
     environment_id: str | None
     number: int
     """The number its next outcome will have."""
+    accepted: bool = False
+    """Whether it was reopened from an acceptance, for follow-on work."""
+    fresh: bool = False
+    """Whether ``environment_id`` is a new environment, its own released at acceptance."""
+
+
+class DelegationReview(Contract):
+    """How one of a task's results was closed (PD-46): accepted, by its parent or the
+    platform, or cancelled, with when, why, the parent's note and what it had read."""
+
+    delegation_id: Identifier
+    number: int = Field(ge=1)
+    review: Literal["accepted", "cancelled"]
+    reviewed_at: datetime
+    reviewed_by: str
+    review_reason: ReviewReason
+    review_note: str | None = None
+    review_reads: dict[str, JsonValue] | None = None
 
 
 @dataclass(frozen=True)
@@ -1283,6 +1309,30 @@ class DelegationRecords:
             ).fetchall()
         return [_result(row) for row in rows]
 
+    def reviews(self, project: str, session: str, delegation_id: str) -> list[DelegationReview]:
+        """How each of a task's results was closed, oldest first (PD-46): a result its
+        parent reopened before closing it has none."""
+        with self.control.read() as tx:
+            rows = tx.sql.execute(
+                "SELECT delegation_id, number, review, reviewed_at, reviewed_by, review_reason, "
+                "review_note, review_reads FROM delegation_reviews WHERE project_id = ? "
+                "AND session_id = ? AND delegation_id = ? ORDER BY number",
+                (project, session, delegation_id),
+            ).fetchall()
+        return [
+            DelegationReview(
+                delegation_id=str(row[0]),
+                number=int(row[1]),
+                review=row[2],
+                reviewed_at=datetime.fromisoformat(str(row[3])),
+                reviewed_by=str(row[4]),
+                review_reason=row[5],
+                review_note=row[6],
+                review_reads=_loaded(row[7]),
+            )
+            for row in rows
+        ]
+
     def results(self, project: str, session: str, delegation_id: str) -> list[DelegationResult]:
         """Every result of a delegation, oldest first (PD-46)."""
         with self.control.read() as tx:
@@ -1302,13 +1352,18 @@ def reopen_in(
     run: str,
     *,
     cap: int | None,
+    environment: str | None = None,
+    fresh: bool = False,
 ) -> Reopened:
-    """Reopen a returned task inside the caller's write transaction (PD-46): its row's
-    outcome cleared and ``run`` its latest, its durable work waiting for that attempt to
-    continue its last, as Resume prepares one (``WorkRecords.admit``). Refused unless it
-    awaits review, its work can continue in the session's current tree, the session runs
-    fewer than ``cap`` delegated runs (PD-38) and no other task runs on its track (PD-9).
-    The caller checks that its sender is the task's parent."""
+    """Reopen a returned or an accepted task inside the caller's write transaction
+    (PD-46): its row's outcome cleared, an accepted one's review with it, its acceptance
+    kept as its result's (``delegation_reviews``), and ``run`` its latest, its durable
+    work waiting for that attempt to continue its last, as Resume prepares one
+    (``WorkRecords.admit``); an accepted task in an environment of its own works in
+    ``environment``, a ``fresh`` one when acceptance released its own. Refused unless it
+    awaits review or was accepted, its work can continue in the session's current tree,
+    the session runs fewer than ``cap`` delegated runs (PD-38) and no other task runs on
+    its track (PD-9). The caller checks that its sender is the task's parent."""
     row = db.execute(
         "SELECT d.review, d.ended, d.kind, d.run, d.brief, d.environment_id, d.results, "  # noqa: S608
         "w.work, w.state, w.current, w.root, s.root, s.epoch "
@@ -1321,10 +1376,17 @@ def reopen_in(
         raise ControlError(NOT_FOUND, f"no delegation {delegation_id!r} in this session")
     review, ended, kind, previous, brief, environment_id, results = row[:7]
     work, state, current, root, session_root, epoch = row[7:]
-    if review != "awaiting":
+    if review not in ("awaiting", "accepted"):
         raise ControlError(
             CONFLICT,
             f"not_returned: delegation {delegation_id!r} is {_state(ended, review, kind)}",
+        )
+    accepted = review == "accepted"
+    if accepted and environment_id is not None and environment is None:
+        raise ControlError(
+            CONFLICT,
+            f"delegation {delegation_id!r} was accepted in an environment of its own, which "
+            "it needs again to work",
         )
     if work is None or state != "completed" or current != previous or root != session_root:
         raise ControlError(
@@ -1359,9 +1421,11 @@ def reopen_in(
         "UPDATE delegations SET run = ?, ended = NULL, stopped = NULL, report = NULL, "
         "ended_at = NULL, refused = NULL, result = NULL, errors = NULL, alias = NULL, "
         "models = NULL, read_entry = NULL, read_proofs = NULL, files = NULL, "
-        "environment = NULL, acknowledged = NULL, review = NULL WHERE project_id = ? "
-        "AND session_id = ? AND delegation_id = ? AND review = 'awaiting'",
-        (run, project, session, delegation_id),
+        "environment = NULL, acknowledged = NULL, review = NULL, reviewed_at = NULL, "
+        "reviewed_by = NULL, review_reason = NULL, review_note = NULL, review_reads = NULL, "
+        "environment_id = coalesce(?, environment_id) WHERE project_id = ? "
+        "AND session_id = ? AND delegation_id = ? AND review = ?",
+        (run, environment if accepted else None, project, session, delegation_id, review),
     )
     db.execute(
         "UPDATE research_work SET state = 'waiting', reason = NULL WHERE project = ? "
@@ -1369,7 +1433,15 @@ def reopen_in(
         (project, session, work, previous),
     )
     return Reopened(
-        delegation_id, run, str(previous), str(work), int(epoch), environment_id, int(results) + 1
+        delegation_id,
+        run,
+        str(previous),
+        str(work),
+        int(epoch),
+        environment if accepted and environment is not None else environment_id,
+        int(results) + 1,
+        accepted=accepted,
+        fresh=accepted and fresh,
     )
 
 

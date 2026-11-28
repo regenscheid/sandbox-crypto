@@ -391,15 +391,15 @@ SPECS: Final = (
     ),
     ToolSpec(
         "accept_delegation",
-        "Accept a returned task you delegated, once you have reviewed its outcome: it "
-        "closes, its own environment hands its files back to work/<delegation_id>/ and is "
-        "released, and its kernels stop. Acceptance is final: the task takes no follow-on "
-        "work, and message_child to it is refused. To have it continue instead, send it "
-        "feedback with message_child before you accept; later, delegate a new task that "
-        "references its result files. A task you leave unreviewed is accepted when your "
-        "run ends. Returns the acceptance and the hand-back, not the outcome again: each "
-        "result file and deliverable with whether you read it whole, at the revision its "
-        "result names, after it returned; those you did not are named as accepted unread.",
+        "Accept a returned task's result once you have reviewed its outcome: you take the "
+        "result, its own environment hands its files back to work/<delegation_id>/ and is "
+        "released, and its kernels stop. An accepted task can still be given follow-on "
+        "work with message_child, which reopens it from its own history with those files "
+        "where it left them, its kernels' state gone; its next result awaits your review "
+        "again. A task you leave unreviewed is accepted when your run ends. Returns the "
+        "acceptance and the hand-back, not the outcome again: each result file and "
+        "deliverable with whether you read it whole, at the revision its result names, "
+        "after it returned; those you did not are named as accepted unread.",
         {
             "type": "object",
             "properties": {

@@ -185,20 +185,19 @@ def test_unseen_message_to_ended_child_returns_to_root(
         mailbox.send_child(PROJECT, SESSION, "root", None, child_id, "Correct the proof.", "op-1")
         == kept
     )
-    # A later message to the accepted task is refused: acceptance is final (PD-46).
-    with pytest.raises(ControlError, match=r"^task_accepted: ") as refused:
+    # A later message to the accepted task reopens it for follow-on work (PD-46), which
+    # needs the run its parent would start: without one, nothing is sent.
+    with pytest.raises(ControlError, match="cannot reopen a returned or accepted task"):
         mailbox.send_child(PROJECT, SESSION, "root", None, child_id, "Another.", "op-2")
-    assert f"{child_id} was accepted by you at " in refused.value.message
-    assert "takes no follow-on work and nothing was sent" in refused.value.message
-    assert "call delegate with a new task" in refused.value.message
     assert mailbox.pending(PROJECT, SESSION, None) == []
 
 
 def test_a_message_to_an_accepted_task_names_its_results(
     tree: tuple[ControlStore, str, str],
 ) -> None:
-    """PD-46 as decided: a message to an accepted task is refused with its own reason,
-    saying when it was accepted and how to continue the work: a new delegate whose
+    """PD-46 as decided: a message to an accepted task from a run of another tree is
+    refused with its own reason, saying when it was accepted, that only its own tree gives
+    it follow-on work, and how to continue the work from this run: a new delegate whose
     references name its result files and deliverables, by path and revision."""
     control, child_id, _ = tree
     records = DelegationRecords(control)
@@ -223,10 +222,11 @@ def test_a_message_to_an_accepted_task_names_its_results(
     records.accept(PROJECT, SESSION, child_id, by="platform", reason="parent_ended")
     with pytest.raises(ControlError, match=r"^task_accepted: ") as refused:
         AgentMessageStore(control).send_child(
-            PROJECT, SESSION, "root", None, child_id, "Go on.", "op"
+            PROJECT, SESSION, "another-root", None, child_id, "Go on.", "op"
         )
     text = refused.value.message
-    assert f"{child_id} was accepted for you (parent_ended) at " in text
+    assert f"{child_id} was accepted for its parent (parent_ended) at " in text
+    assert "only the run that delegated it, or a Resume of that run, reopens it" in text
     assert f'{{"file": "{area}/a.py"}} (artifact artifact-1 revision 3)' in text
     assert f'{{"file": "{area}/b.md"}}' in text
     assert refused.value.kind == "conflict"

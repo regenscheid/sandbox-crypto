@@ -164,6 +164,11 @@ class ChildEnvironmentRequest(Contract):
     """Inputs from control's retained content (CE-7): each is copied unless the session's
     files already give its path, and a missing path it gives is no longer missing."""
     min_isolation_tier: IsolationTier | None = None
+    seeds: tuple[RelativePath, ...] = Field(default=(), max_length=MAX_CHILD_INPUTS)
+    """Session workspace paths, files or directories, copied to the same paths in the child
+    environment, where the child may change them: a reopened task's write area as its
+    acceptance handed it back (PD-46). They count in the staging bound with the inputs,
+    and one that names nothing copies nothing."""
 
 
 class RetainedFile(Contract):
