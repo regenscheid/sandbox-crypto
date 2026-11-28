@@ -33,7 +33,7 @@ from typing import Any, Final, Literal, cast
 import pytest
 from pydantic import TypeAdapter
 
-from sandbox_science.contracts import ExecutionContext, new_id
+from sandbox_science.contracts import ErrorKind, ExecutionContext, new_id
 from sandbox_science.orchestrator import cli
 from sandbox_science.orchestrator.consistency.delegated import observe_delegated
 from sandbox_science.orchestrator.consistency.store import ReviewStore
@@ -60,7 +60,7 @@ from sandbox_science.orchestrator.hooks import GAPS
 from sandbox_science.orchestrator.ledger import Ledger
 from sandbox_science.orchestrator.model import ModelTurn
 from sandbox_science.orchestrator.notices import DELEGATIONS, DELEGATIONS_ATTACHED
-from sandbox_science.orchestrator.projects import ProjectStore, RunRecord
+from sandbox_science.orchestrator.projects import ProjectError, ProjectStore, RunRecord
 from sandbox_science.orchestrator.runstate import RunState
 from sandbox_science.orchestrator.session_plans import PlanBody, SessionPlans
 from sandbox_science.orchestrator.worker_client import WorkerClient
@@ -398,6 +398,7 @@ How = Literal[
     "memory",
     "error",
     "error_after_submit",
+    "persistence",
     "cancel",
 ]
 ASPECTS: Final = ("delegation", "work", "parent", "shown", "review", "message", "files")
@@ -482,6 +483,11 @@ ENDS: Final[list[End]] = [
     End("task-error-after-submit", "task", "error_after_submit", "failed", "error", True,
         DONE_STATES, "answered", True, True, "shared",
         {"work": "DEL-V1", "parent": "DEL-V1", "shown": "DEL-V5", "message": "DEL-V4"}),
+    # Its record cannot be saved after a valid submission (the settlement's failure): the
+    # submission is kept, marked as a failed run's, never advertised as returned.
+    End("task-persistence-after-submit", "task", "persistence", "failed", "persistence_error",
+        True, DONE_STATES, "answered", True, True, "shared",
+        {"work": "DEL-V1", "parent": "DEL-V1", "shown": "DEL-V5", "message": "DEL-V4"}),
     # Cancelled by its parent (PD-39).
     End("task-cancel", "task", "cancel", "cancelled", "cancelled", False, STOPPED, "answered",
         True, True, None),
@@ -502,7 +508,7 @@ def child_script(row: End, harness: Harness, hold: asyncio.Event) -> list[Reply]
     kept = result if row.files else {k: v for k, v in result.items() if k != "result_files"}
     submit = Reply(calls=[call("submit_result", **kept)])
     match row.how:
-        case "submit":
+        case "submit" | "persistence":
             return [*write, submit, Reply("Done.")]
         case "turns":
             # Its ceiling's last call, then its report round, which runs no tool.
@@ -628,6 +634,16 @@ async def test_a_child_ends(
             return original(run)
 
         monkeypatch.setattr(AgentContext, "sent", property(guarded))
+    if row.how == "persistence":
+        save_run = ProjectStore.save_run
+
+        def unsaved(store: ProjectStore, record: RunRecord) -> object:
+            # The child's record cannot be saved: its settlement ends it failed.
+            if record.parent is not None:
+                raise ProjectError(ErrorKind.UNAVAILABLE, "fixture disk unavailable")
+            return save_run(store, record)
+
+        monkeypatch.setattr(ProjectStore, "save_run", unsaved)
     hold = asyncio.Event()
     script, began = root_script(row, harness, hold)
     _, root = await drive(harness, "root", script, delegated=child_script(row, harness, hold))

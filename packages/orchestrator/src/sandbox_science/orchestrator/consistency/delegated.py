@@ -73,6 +73,12 @@ CHOSEN: Final = (
     "for each number this outcome states and its brief does not, the latest whose output "
     "holds it, or nearly; then the latest"
 )
+UNSAVED: Final = (
+    "the delegated run's record could not be saved, so its actions and executions are not "
+    "here; its kept result and result files are"
+)
+"""An outcome's note when its run ended ``persistence_error`` with no record (PD-19): the
+record never comes, so the review takes what was kept."""
 
 
 @dataclass(frozen=True)
@@ -157,14 +163,16 @@ def delegated_work(
     (``result_key``) did, as observations of the review of run ``reviewed``, in the
     order they are recorded: that result's outcome, then the run's actions, its chosen
     executions with the saved outputs of those cut short, and the result files it
-    pinned; None while its run record is not kept yet."""
+    pinned; None while its run record is not kept yet. A run whose record could not be
+    saved (``persistence_error``) brings its outcome alone, incomplete, and its result
+    files, since its record never comes and its result is kept (PD-19)."""
     delegation, result = _parsed(key)
     projects = ProjectStore(store.documents.path.parent)
     try:
         record = projects.run(project, session, name)
     except Exception:
         projects.close()
-        return None
+        return _unsaved(store, project, key, name, run_id, reviewed)
     projects.close()
     tools: Sequence[Json | None]
     if record.stored_history is not None:
@@ -246,6 +254,37 @@ def delegated_work(
                 )
     found += _results(store, project, key, files[0] if files else None, located)
     return found
+
+
+def _unsaved(
+    store: ReviewStore, project: str, key: str, name: str, run_id: str, reviewed: str
+) -> list[Delegated] | None:
+    """The outcome alone, incomplete, and the result files of result ``key`` whose run
+    ended ``persistence_error`` with no record; None for any other, whose record is still
+    to come."""
+    delegation, result = _parsed(key)
+    outcome = delegation_outcome(store, project, delegation, result)
+    if outcome is None or outcome.get("stopped") != "persistence_error":
+        return None
+    with store.documents.control.read() as tx:
+        files = tx.sql.execute(
+            "SELECT files FROM delegation_results WHERE delegation_id=? AND project_id=? "
+            "AND number=?",
+            (delegation, project, result),
+        ).fetchone()
+    located: Json = {"run": run_id, "delegation": delegation, "for_run": reviewed}
+    if result > 1:
+        located["result"] = result
+    return [
+        Delegated(
+            f"delegated:{key}",
+            "delegation",
+            {**located, "name": name},
+            {**outcome, "run_record": UNSAVED},
+            complete=False,
+        ),
+        *_results(store, project, key, files[0] if files else None, located),
+    ]
 
 
 Chosen = tuple[Json, Json, bool, dict[str, tuple[Json, Json]]]

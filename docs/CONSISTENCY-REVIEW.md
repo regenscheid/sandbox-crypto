@@ -10,7 +10,10 @@ parent's window, once, its outcome as a `delegation` item, the delegated run's a
 read from its run record (as many as 200, each naming its delegation), its executions
 with their output from the same records (lab 42's B3), and the result files its outcome
 pinned (as many as 8, copied whole as ledger pins are, `delegated` in the locator);
-none makes a review due. Each execution is one item for each state its calls saw it
+none makes a review due. A delegated run whose record could not be saved ended
+`persistence_error` and keeps the result it submitted (PD-19 as amended 2026-11-28): its
+record never comes, so it brings its outcome alone, incomplete and saying why
+(`run_record`), and its result files. Each execution is one item for each state its calls saw it
 in, bounded as the run's own are, naming the run, the delegation and the run its work
 was brought for (`for_run`). A busy run has more than a review holds: as many as 100
 come in, within 2 MiB. First, for each number the outcome's result and report state

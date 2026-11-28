@@ -12,6 +12,7 @@ from sandbox_science.orchestrator.control import ControlError, ControlStore
 from sandbox_science.orchestrator.control.errors import CONFLICT
 from sandbox_science.orchestrator.control.migrations import Schema
 from sandbox_science.orchestrator.delegation.hook import ChildEnd, observed
+from sandbox_science.orchestrator.delegation.outcome import failed_after
 from sandbox_science.orchestrator.delegation.records import DelegationRecords, Ending
 from sandbox_science.orchestrator.delegation.work import record_work
 from sandbox_science.orchestrator.ledger import Ledger
@@ -141,11 +142,13 @@ class ChildSettlement:
         delegation, payload, saved_status = row
         end = _ADAPTER.validate_json(payload)
         if saved_status != 0:
+            # Persistence not confirmed: a result the child validly submitted is kept,
+            # marked as a failed run's, never advertised as returned (PD-19).
             end = replace(
                 end,
                 stopped="persistence_error",
                 failed=True,
-                result=None,
+                result=failed_after(end.result, "persistence_error"),
                 errors=(
                     *end.errors,
                     "the child's record or delivery acknowledgements could not be saved; "

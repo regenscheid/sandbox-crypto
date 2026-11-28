@@ -1838,6 +1838,23 @@ def _limited(
     return {**marks, **mark, "set_by": {**given, **set_by}}, []
 
 
+def failed_after(result: Mapping[str, JsonValue] | None, stop: str) -> dict[str, JsonValue] | None:
+    """A kept result as a run that then failed by ``stop`` keeps it (PD-19): the child's,
+    with the platform's marks of a failure over any it had (``_limited``); ``None`` for
+    none, or for the platform's result, since a run that failed submitted none."""
+    if result is None or by_platform(result):
+        return None
+    kept = dict(result)
+    obstacle = FAILURE_OBSTACLE.format(stop=stop)
+    marks, noted = _limited(kept, dict(kept), obstacle)
+    kept = {**kept, **marks}
+    if noted:
+        earlier = kept.get("platform_notes")
+        notes = list(cast(list[JsonValue], earlier)) if isinstance(earlier, list) else []
+        kept["platform_notes"] = [*notes, *(n for n in noted if n not in notes)]
+    return kept
+
+
 def by_platform(result: Mapping[str, JsonValue] | None) -> bool:
     """Whether a kept result is the platform's, written for a run that submitted none."""
     marked = result.get("set_by") if result is not None else None
