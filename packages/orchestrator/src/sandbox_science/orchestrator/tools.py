@@ -459,7 +459,9 @@ SPECS: Final = (
         f"path names one file, paths up to {MAX_PUBLISH_PATHS}. Each file is published on "
         "its own, so one that fails leaves the others published. The result lists the "
         "files in the order given, each with its artifact ID, revision and SHA-256, the "
-        "pin for ledger evidence, or with its error.",
+        "pin for ledger evidence, or with its error. When other transfers hold the "
+        "project's transfer slots, it waits for one for up to two minutes; an error that "
+        "says to retry when they finish can be retried.",
         {
             "type": "object",
             "properties": {
