@@ -9,8 +9,9 @@ otherwise its hash and size, with the reason; a deleted artifact gets a tombston
 call records at most 100 files and 2 GiB of bytes; what it leaves out, and why, is
 reported with the call, and the call's record names each file it wrote that was left
 out, with its reason.
-A file recorded by its hash and size because no transfer slot was free waits for its
-bytes: a later recording point of the run keeps them once one is (``FileRecorder``).
+A file recorded by its hash and size for want of a transfer slot or quota waits for its
+bytes: a later recording point of any run of the session keeps them once there is room
+(``FileRecorder``).
 A project that records results only records nothing here. The worker reported the
 files written while the call ran; that is what a revision says, never that the call
 wrote them (RA-34). Files the worker did not attribute to the call, and any file in
@@ -41,6 +42,7 @@ from sandbox_science.contracts.artifact_inventory import (
     NOT_KEPT,
     ArtifactPublicationSource,
     ArtifactReceipt,
+    ArtifactRevision,
     ArtifactRevisionRef,
     ContentNote,
     artifact_path,
@@ -67,11 +69,14 @@ MAX_LISTED: Final = 200
 """Recorded files a run keeps the list of (RA-36)."""
 MAX_REASON: Final = 600
 """Characters of the reason a call's record gives for one file it left out."""
-MAX_WAITING: Final = 20
-"""Files of a run that wait for their bytes to be kept, recorded by their hash and size
-while no transfer slot was free (``FileRecorder.waiting``)."""
+MAX_KEPT: Final = 20
+"""Files one recording point keeps the bytes of, which a call of the session recorded
+by their hash and size only, for want of a transfer slot or quota (``FileRecorder``)."""
+MAX_SCANNED: Final = 200
+"""Such files one recording point reads, to keep the bytes of those there is room for."""
 MAX_KEEP_TRIES: Final = 3
-"""Publications that try to keep one such file's bytes before the recorder gives up."""
+"""Publications that try to keep one such file's bytes in a run, after which the run
+leaves the file to a later one."""
 _TERMINAL: Final = {
     ExecutionState.SUCCEEDED: "succeeded",
     ExecutionState.FAILED: "failed",
@@ -227,24 +232,6 @@ class Recorded:
         return report
 
 
-@dataclass
-class _Waiting:
-    """A file recorded by its hash and size because no transfer was admitted then, whose
-    bytes a later recording point keeps, once a slot is free."""
-
-    path: str
-    artifact_id: str
-    revision: int
-    sha256: str
-    size: int
-    key: str
-    """The recording's key: the call's execution, or its operation."""
-    tool_call: str
-    model: str | None
-    attribution: dict[str, Any]
-    tries: int = 0
-
-
 class FileRecorder:
     """Records a run's calls' files through its artifact publisher (RA-27)."""
 
@@ -266,9 +253,11 @@ class FileRecorder:
         self.gaps: Counter[str] = Counter()
         """The calls' gaps, by reason: files left out, lists the worker cut short
         (``incomplete``) and recordings that stopped part way (``failed``)."""
-        self.waiting: dict[str, _Waiting] = {}
-        """Up to ``MAX_WAITING`` files, by path, recorded by their hash and size only while
-        no transfer slot was free, whose bytes a later recording point keeps."""
+        self._tries: Counter[tuple[str, int]] = Counter()
+        """The publications this run made to keep each waiting revision's bytes."""
+        self._after = 0
+        """The row after which the next recording point reads the waiting files, so that
+        each in turn is tried however many wait."""
         self.kept: list[dict[str, Any]] = []
         """Up to ``MAX_LISTED`` of the run's revisions that kept the bytes of a file
         recorded by its hash only, at any recording point (``keep_now``)."""
@@ -288,18 +277,11 @@ class FileRecorder:
         files recorded before a failure stay recorded and reported. ``operation`` keys a
         call without an execution, such as ``write_file`` (the harness's operation ID)."""
         recorded = Recorded(incomplete=written.incomplete, unattributed=written.unattributed)
-        touched = {*written.paths, *written.deleted}
-        # A file this call wrote or deleted has a later record than the one that waits,
-        # unless the call is a replay that records that revision again.
-        superseded = {path: self.waiting.pop(path) for path in touched if path in self.waiting}
-        waiting = list(self.waiting.values())
-        if not touched and not waiting:
-            return recorded
         try:
-            if touched:
+            if written.paths or written.deleted:
                 await self._record(written, recorded, tool_call, model, operation)
-                self._replayed(superseded, recorded)
-            await self._keep_later(waiting, recorded)
+            kept = sum(int(e["size"]) for e in recorded.files if e["content_retained"])
+            await self._keep_later(recorded.kept_later, MAX_BYTES - kept, wait=0.0)
         except Exception as error:  # recording never costs the call its result
             _log.exception("recording the files of call %s stopped", tool_call)
             recorded.failed = f"recording stopped part way ({type(error).__name__})"
@@ -316,18 +298,6 @@ class FileRecorder:
             )
         return recorded
 
-    def _replayed(self, superseded: dict[str, _Waiting], recorded: Recorded) -> None:
-        """A replayed call records the revision that waits again: it still waits."""
-        for entry in recorded.files:
-            found = superseded.get(str(entry["path"]))
-            if (
-                found is not None
-                and found.path not in self.waiting
-                and not entry["content_retained"]
-                and (entry["artifact_id"], entry["revision"]) == (found.artifact_id, found.revision)
-            ):
-                self.waiting[found.path] = found
-
     def _listed(self, entries: Sequence[dict[str, Any]]) -> None:
         """The run's list takes revisions it recorded (RA-36); ``kept`` those that kept
         the bytes of a file recorded by its hash only."""
@@ -337,154 +307,125 @@ class FileRecorder:
         self.kept.extend(later[: max(0, MAX_LISTED - len(self.kept))])
 
     async def keep_now(self) -> list[dict[str, Any]]:
-        """Keep the bytes of every file still waiting, each publication waiting up to the
-        publisher's ``transfer_wait`` in all for a slot that transfers in progress hold:
-        what a delegated run does before its result is checked, so that a result file a
-        busy slot left with only its hash pins its bytes. The entries of every revision
-        the run kept such bytes in (``kept``), at this point or an earlier one, a job's
-        recording in the background included."""
+        """Keep the bytes of the session's files that wait, each publication waiting for a
+        slot that transfers in progress hold, all of it within the publisher's
+        ``transfer_wait``, waiting for a keeping in the background included: what a
+        delegated run does before its result is checked, so that a result file a busy slot
+        left with only its hash pins its bytes. A file not kept by then stays hash-only.
+        The entries of every revision this run kept such bytes in (``kept``), at this
+        point or an earlier one, a job's recording in the background included."""
         kept: list[dict[str, Any]] = []
-        deadline = self.publisher.clock.monotonic() + self.publisher.transfer_wait
-        async with self._keeping:
-            budget = MAX_BYTES
-            for found in list(self.waiting.values()):
-                if self.waiting.get(found.path) is not found:
-                    continue
-                left = deadline - self.publisher.clock.monotonic()
-                done = await self._try_keep(found, budget, wait=max(0.0, left))
-                if isinstance(done, dict):
-                    budget -= int(done["size"])
-                    kept.append(done)
+        bound = self.publisher.transfer_wait
+        try:
+            async with asyncio.timeout(bound):
+                await self._keep_later(kept, MAX_BYTES, wait=bound)
+        except TimeoutError:
+            _log.warning("keeping the bytes of the files that wait stopped after %.0f s", bound)
         self._listed(kept)
         return list(self.kept)
 
-    async def _keep_later(self, waiting: Sequence[_Waiting], recorded: Recorded) -> None:
-        """At a recording point, keep the bytes of the files earlier calls, or a job's
-        recording in the background, recorded by their hash and size only for want of a
-        transfer slot, once ``room`` says one is free; a file that still finds none waits
-        for a later point. The bytes count against this call's ``MAX_BYTES``."""
-        if not waiting:
-            return
+    async def _keep_later(self, kept: list[dict[str, Any]], budget: int, *, wait: float) -> None:
+        """At a recording point, keep the bytes of the session's files that a call of any
+        of its runs, a job's recording in the background included, recorded by their hash
+        and size only for want of a transfer slot or quota, as many as ``MAX_KEPT``, while
+        there is room; those it cannot keep now wait for a later point, of this run or a
+        later one, a Resume included. ``kept`` takes each new revision's entry as it
+        commits; the bytes count against ``budget``. With ``wait``, a file the slots or
+        the quota do not admit now is tried anyway, its publication waiting for them."""
         async with self._keeping:
-            budget = MAX_BYTES - sum(
-                int(entry["size"]) for entry in recorded.files if entry["content_retained"]
-            )
-            for found in waiting:
-                if self.waiting.get(found.path) is not found or found.size > budget:
-                    continue  # recorded again since, kept by another point, or no budget
-                requires = "execution_id" in found.attribution
+            found = await self.publisher.waiting(after=self._after, limit=MAX_SCANNED)
+            if not found and self._after:
+                found = await self.publisher.waiting(limit=MAX_SCANNED)
+            self._after = found[-1][0] if len(found) == MAX_SCANNED else 0
+            tried = 0
+            for index, (_, revision) in enumerate(found):
+                if tried >= MAX_KEPT:
+                    self._after = found[index - 1][0]  # the rest are first at the next point
+                    break
+                reference = revision.reference
+                if (
+                    self._tries[(reference.artifact_id, reference.revision)] >= MAX_KEEP_TRIES
+                    or reference.size > budget
+                ):
+                    continue
+                requires = revision.publication.execution_id is not None
                 try:
-                    room = await self.publisher.room(found.size, requires_operation=requires)
+                    room = await self.publisher.room(reference.size, requires_operation=requires)
                 except (DocumentError, ValueError) as error:
-                    _log.warning("keeping the bytes of %s failed: %s", found.path, error)
+                    _log.warning("keeping the bytes of %s failed: %s", revision.path, error)
                     return
-                if room != "content":
-                    continue  # still no slot: a later point tries again
-                done = await self._try_keep(found, budget, wait=0.0)
-                if isinstance(done, dict):
-                    budget -= int(done["size"])
-                    recorded.kept_later.append(done)
+                if room == "full" or (room != "content" and wait <= 0):
+                    continue  # still no room: a later point tries again
+                tried += 1
+                done = await self._try_keep(revision, budget, wait=wait)
+                if done is not None:
+                    budget -= reference.size
+                    kept.append(done)
 
     async def _try_keep(
-        self, found: _Waiting, budget: int, *, wait: float
-    ) -> dict[str, Any] | bool:
-        """``_keep``, whose failure gives up on the file; the file no longer waits unless
-        it should (``True``)."""
+        self, revision: ArtifactRevision, budget: int, *, wait: float
+    ) -> dict[str, Any] | None:
+        """``_keep``, whose failure leaves the file to a later point."""
         try:
-            done = await self._keep(found, budget, wait=wait)
+            return await self._keep(revision, budget, wait=wait)
         except (WorkerAPIError, DocumentError, ValueError) as error:
-            _log.warning("keeping the bytes of %s failed: %s", found.path, error)
-            done = False
-        if done is not True:
-            self.waiting.pop(found.path, None)
-        return done
+            _log.warning("keeping the bytes of %s failed: %s", revision.path, error)
+            return None
 
-    async def _keep(self, found: _Waiting, budget: int, *, wait: float) -> dict[str, Any] | bool:
-        """Keep the bytes of a file recorded by its hash and size only, while it is its
-        path's head and the file still holds them: a new revision of the same bytes, with
-        them (bytes kept now are no reproduction of a revision that kept only a hash),
-        under an operation of its own and the call's attribution. Its entry, ``True`` to
-        wait for a later point, or ``False`` to give up. A publication refused again is
-        closed as a reproduction of the revision that kept the hash, so that it holds
-        nothing while the file waits."""
-        heads, _, _ = await self.publisher.find(path=found.path)
+    async def _keep(
+        self, revision: ArtifactRevision, budget: int, *, wait: float
+    ) -> dict[str, Any] | None:
+        """Keep the bytes of a file a call recorded by its hash and size only, while that
+        revision is its path's head and the file still holds them: a new revision of the
+        same bytes, with them (bytes kept now are no reproduction of a revision that kept
+        only a hash), under an operation of its own and the attribution of the call that
+        wrote the file. Its entry, or ``None`` when it is not kept now. A publication
+        refused again is closed as a reproduction of the revision that kept the hash, so
+        that it holds nothing while the file waits."""
+        reference = revision.reference
+        path = _workspace(revision.path, self.context.session_id)
+        heads, _, _ = await self.publisher.find(path=path)
         head = heads[0] if heads else None
-        if (
-            head is None
-            or head.deleted
-            or head.content_retained
-            or (head.reference.artifact_id, head.reference.revision)
-            != (found.artifact_id, found.revision)
-        ):
-            return False  # a later revision, or one with its bytes, is the head
-        if found.size > budget:
-            return True
+        if head is None or head.reference != reference or head.content_retained or head.deleted:
+            return None  # a later revision is the head
+        key = (reference.artifact_id, reference.revision)
+        self._tries[key] += 1
         content = await self.client.read_file(
-            ReadFileRequest(context=self.context, path=found.path, length=0)
+            ReadFileRequest(context=self.context, path=path, length=0)
         )
-        if (content.sha256, content.size) != (found.sha256, found.size):
-            return False  # the file no longer holds the bytes recorded by their hash
-        found.tries += 1
+        if (content.sha256, content.size) != (reference.sha256, reference.size):
+            return None  # the file no longer holds the bytes recorded by their hash
         operation = (
             "rec-"
             + hashlib.sha256(
-                f"{found.key}\0{found.path}\0kept\0{found.tries}".encode()
+                f"{reference.artifact_id}\0{reference.revision}\0kept\0"
+                f"{self.publisher.run_id}\0{self._tries[key]}".encode()
             ).hexdigest()[:40]
         )
+        like = revision.publication
         outcome = await self.publisher.publish(
-            PublishRequest(context=self.context, path=found.path),
+            PublishRequest(context=self.context, path=path),
             operation,
-            tool_call=found.tool_call,
-            model=found.model,
-            attribution=found.attribution,
+            tool_call=like.tool_call,
+            model=like.model,
             max_bytes=budget,
             wait=wait,
-            keeps=head.reference,
+            keeps=reference,
+            like=like,
         )
         receipt = outcome.receipt
         if receipt.state == "recorded" and receipt.revision is not None:
-            if receipt.worker_snapshot is not None:
-                _log.info("kept the bytes of %s, recorded by their hash only", found.path)
-                entry = _entry(found.path, receipt.revision, reproduced=receipt.reproduced)
-                return {**entry, "kept_for": found.revision}
-            return False
+            if receipt.worker_snapshot is None:
+                return None
+            _log.info("kept the bytes of %s, recorded by their hash only", path)
+            entry = _entry(path, receipt.revision, reproduced=receipt.reproduced)
+            return {**entry, "kept_for": reference.revision}
         if outcome.unkept is not None and outcome.worker is not None:
-            source = self.publisher.source(found.tool_call, found.model, **found.attribution)
             await self.publisher.finish_unretained(
-                source, operation, found.path, outcome.worker, outcome.unkept,
-                replaces=head.reference,
+                self.publisher.kept_source(like), operation, path, outcome.worker,
+                outcome.unkept, replaces=reference,
             )  # fmt: skip
-            transient = outcome.unkept == "admission" or bool(outcome.retry)
-            return transient and found.tries < MAX_KEEP_TRIES
-        return False
-
-    def _wait(
-        self,
-        entry: dict[str, Any],
-        key: str,
-        tool_call: str,
-        model: str | None,
-        attribution: dict[str, Any],
-    ) -> None:
-        """A file just recorded by its hash and size only, for want of a transfer slot,
-        waits for its bytes, while fewer than ``MAX_WAITING`` do."""
-        path = str(entry["path"])
-        if entry["content_retained"] or entry["deleted"]:
-            return
-        if path not in self.waiting and len(self.waiting) >= MAX_WAITING:
-            _log.warning("%s keeps only its hash: %d files wait already", path, MAX_WAITING)
-            return
-        self.waiting[path] = _Waiting(
-            path,
-            str(entry["artifact_id"]),
-            int(entry["revision"]),
-            str(entry["sha256"]),
-            int(entry["size"]),
-            key,
-            tool_call,
-            model,
-            dict(attribution),
-        )
+        return None
 
     async def _record(
         self,
@@ -618,8 +559,6 @@ class FileRecorder:
                 continue
             if entry["content_retained"]:
                 budget -= entry["size"]  # the bytes kept, which the transfer bounded
-            elif room == "admission":
-                self._wait(entry, key, tool_call, model, attribution)
             recorded.files.append(entry)
         for index, path in enumerate(gone):
             if attempts >= MAX_FILES:
@@ -703,32 +642,27 @@ class FileRecorder:
             replay = await self.publisher.prior_execution(operation, path, source)
             if replay is not None:
                 receipt = replay.receipt
-        refused = outcome.unkept
-        if receipt.state != "recorded" and refused is not None and outcome.worker:
+        if receipt.state != "recorded" and outcome.unkept is not None and outcome.worker:
             receipt = await self.publisher.finish_unretained(
-                source, operation, path, outcome.worker, refused
+                source, operation, path, outcome.worker, outcome.unkept
             )
             _log.warning(
                 "recorded %s without its bytes (%s): %s",
                 path,
-                NOT_KEPT[refused],
+                NOT_KEPT[outcome.unkept],
                 outcome.receipt.message,
             )
-        else:
-            refused = None
         if receipt.state != "recorded" or receipt.revision is None:
             _log.warning("recording %s was held: %s", path, receipt.message)
             return receipt.message or f"the publication was {receipt.state}"
-        entry = _entry(
+        # Kept by its hash for want of a slot or quota, the file waits for its bytes
+        # (``_keep_later``): the store holds its revision with the reason.
+        return _entry(
             path,
             receipt.revision,
             reproduced=receipt.reproduced,
             retained=receipt.worker_snapshot is not None,
         )
-        if refused == "admission" or (refused is not None and outcome.retry):
-            # Refused while transfers in progress held the slots or the quota: no answer.
-            self._wait(entry, key, tool_call, model, attribution)
-        return entry
 
     @staticmethod
     def _content_operation(key: str, path: str) -> str:
@@ -892,3 +826,9 @@ def _kept(rules: IgnoreRules, paths: Sequence[str]) -> tuple[list[str], list[str
         except ValueError:
             unusable.append(path)
     return kept, unusable
+
+
+def _workspace(logical: str, session: str) -> str:
+    """A recorded file's path as the session's tools name it: its artifact path without
+    the session's own area, ``shared/…`` as it is."""
+    return logical.removeprefix(f"sessions/{session}/")

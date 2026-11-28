@@ -142,6 +142,32 @@ class ArtifactPublisher:
             }
         )
 
+    def kept_source(self, like: ArtifactPublicationSource) -> ArtifactPublicationSource:
+        """The attribution of a publication that keeps the bytes of a file a call of this
+        session recorded by their hash only: that call's, in this run's context and with
+        its worker binding. Another session's is refused, as no argument selects an
+        author."""
+        if (like.context.project_id, like.context.session_id) != (
+            self.context.project_id,
+            self.context.session_id,
+        ):
+            raise ValueError("a kept file's publication is another session's")
+        return like.model_copy(
+            update={
+                "context": self.context,
+                "worker_endpoint_sha256": hashlib.sha256(self.endpoint.encode()).hexdigest(),
+            }
+        )
+
+    async def waiting(self, *, after: int = 0, limit: int) -> list[tuple[int, ArtifactRevision]]:
+        """The session's files whose latest revision kept only their hash and size for
+        want of a transfer slot or quota (``ArtifactInventory.waiting``)."""
+        return await self._sql(
+            lambda: self.inventory.waiting(
+                self.context.project_id, self.context.session_id, after=after, limit=limit
+            )
+        )
+
     async def room(self, size: int, *, requires_operation: bool = False) -> Room:
         """What the project's budget leaves for a revision of ``size`` bytes."""
         return await self._sql(
@@ -277,6 +303,7 @@ class ArtifactPublisher:
         max_bytes: int | None = None,
         wait: float = 0.0,
         keeps: ArtifactRevisionRef | None = None,
+        like: ArtifactPublicationSource | None = None,
     ) -> ArtifactPublicationOutcome:
         """Reserve, snapshot once, pin the known outcome, then verify/retain exact bytes,
         at most ``max_bytes`` of them (the inventory's limit when lower or not given).
@@ -286,7 +313,9 @@ class ArtifactPublisher:
         request waits ``transfer_wait``, recording none. With
         ``keeps``, a revision that kept only its file's hash and size, the publication
         keeps those bytes: the snapshot must have that hash and size, and the commit
-        follows that revision only while it is its path's head."""
+        follows that revision only while it is its path's head; ``like`` is the
+        publication of the call that recorded it, whose attribution it keeps
+        (``kept_source``)."""
         if request.context != self.context:
             raise ValueError("artifact publisher context differs")
         if not self._owner.admits:
@@ -298,7 +327,11 @@ class ArtifactPublisher:
                     message="artifact publisher is closing or at its admission limit",
                 ),
             )
-        source = self.source(tool_call, model, **(attribution or {}))
+        source = (
+            self.kept_source(like)
+            if like is not None
+            else self.source(tool_call, model, **(attribution or {}))
+        )
         limit = self.inventory.limits.artifact_bytes
         bound = limit if max_bytes is None else max(0, min(max_bytes, limit))
         return await self._owner.submit(

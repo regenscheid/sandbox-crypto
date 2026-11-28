@@ -66,7 +66,7 @@ from sandbox_science.orchestrator.held_transfers import release
 from sandbox_science.orchestrator.jobs import JobTools
 from sandbox_science.orchestrator.loop import Transcript
 from sandbox_science.orchestrator.projects import ProjectStore
-from sandbox_science.orchestrator.recording import FileRecorder
+from sandbox_science.orchestrator.recording import FileRecorder, Written
 from sandbox_science.orchestrator.tools import Toolbox, ToolOutcome
 from sandbox_science.orchestrator.upload_streams import acquire
 from sandbox_science.orchestrator.uploads import UserUploads
@@ -445,7 +445,8 @@ def test_a_quota_refusal_caused_by_transfers_in_progress_says_retrying_helps(
         with pytest.raises(TransferRefusedError) as refused:
             inventory.reserve_transfer("p1", 600, "b" * 64, actor="s1", operation="second")
         assert refused.value.retry is True
-        assert refused.value.message.endswith("in progress: retry when they finish")
+        # Their transfers may commit new bytes rather than free any: retrying may help.
+        assert refused.value.message.endswith("in progress: retrying may help once they finish")
         inventory.release_transfer("p1", first)
         assert inventory.reserve_transfer("p1", 600, "b" * 64, actor="s1", operation="second")
         # A quota full without them is no transient refusal.
@@ -836,6 +837,102 @@ async def test_a_recording_cancelled_mid_transfer_leaves_no_slot_held(
     assert publisher is not None
     await publisher.aclose()  # the run's close
     assert _slots(recording.documents, "artifact_transfers") == []
+
+
+async def test_a_later_run_keeps_the_bytes_a_busy_slot_left_with_their_hash(
+    recording: Recording, worker: tuple[str, Channel]
+) -> None:
+    """The files that wait are the store's, not a run's memory: a run that ends, or
+    crashes, before a slot frees leaves them to a later run of the session, a Resume
+    included, whose first recording point keeps their bytes under the attribution of the
+    call that wrote them."""
+    busy = _busy(recording)
+    await recording.call("write_file", path="table.txt", content="9 9\n")
+    first = recording.head("table.txt")
+    assert not first.content_retained
+    for identity in busy:
+        recording.inventory.release_transfer("p1", identity, installed=None)
+    url, _ = worker
+    async with WorkerClient(url, TOKEN) as client:
+        publisher = ArtifactPublisher(recording.inventory, client, CONTEXT, run_id="run2")
+        later = FileRecorder(publisher, ProjectFiles(recording.documents), role="main")
+        try:
+            done = await later.record(Written(), tool_call="call-later", model=None)
+        finally:
+            await publisher.aclose()
+    (kept,) = done.kept_later
+    head = recording.head("table.txt")
+    assert (kept["revision"], head.reference.revision, head.content_retained) == (2, 2, True)
+    assert (head.publication.run_id, head.publication.tool_call) == (
+        first.publication.run_id,
+        first.publication.tool_call,
+    )
+
+
+async def test_a_burst_of_files_a_busy_slot_left_with_their_hash_all_keep_their_bytes(
+    recording: Recording,
+) -> None:
+    """Twenty-five files written at once while the slots are busy are all recorded by
+    their hash. None stays so for good: a recording point keeps the bytes of twenty, the
+    next point those of the rest."""
+    busy = _busy(recording)
+    await recording.call("shell", script="for n in $(seq 1 25); do echo $n > f$n.txt; done")
+    assert not recording.head("f25.txt").content_retained
+    for identity in busy:
+        recording.inventory.release_transfer("p1", identity, installed=None)
+    points = [await recording.call("shell", script="true") for _ in range(2)]
+    kept = [len(point.record["recorded_files"]["kept_later_files"]) for point in points]
+    assert kept == [20, 5]
+    assert all(recording.head(f"f{n}.txt").content_retained for n in range(1, 26))
+
+
+async def test_a_file_the_quota_left_with_its_hash_while_transfers_ran_keeps_its_bytes(
+    recording: Recording,
+) -> None:
+    """Near the quota, transfers in progress charge what is left, so the room check says
+    only the file's hash and size fit (``quota``). The file waits as one a busy slot left
+    does: once the transfers end, a recording point keeps its bytes."""
+    recording.inventory.limits = ArtifactLimits(project_bytes=100)
+    running = recording.inventory.reserve_transfer(
+        "p1", 98, "d" * 64, actor="s9", operation="running"
+    )
+    await recording.call("write_file", path="table.txt", content="1 2 3\n")
+    first = recording.head("table.txt")
+    assert (first.content_retained, first.content_note) == (False, "quota")
+    recording.inventory.release_transfer("p1", running, installed=None)
+    later = await recording.call("shell", script="true")
+    (kept,) = later.record["recorded_files"]["kept_later_files"]
+    assert kept["path"] == "table.txt"
+    assert recording.head("table.txt").content_retained
+
+
+async def test_a_result_check_keeps_the_files_that_wait_within_its_bound(
+    recording: Recording, worker: tuple[str, Channel]
+) -> None:
+    """submit_result keeps the bytes of the files that wait within the publisher's
+    ``transfer_wait`` in all, a keeping in the background included: one that takes
+    longer stops there, and the result pins the file's revision that kept its hash."""
+    busy = _busy(recording)
+    written = await recording.call("write_file", path="table.txt", content="8 8 8\n")
+    for identity in busy:
+        recording.inventory.release_transfer("p1", identity, installed=None)
+    _, channel = worker
+    gate = asyncio.Event()
+    channel.holds["GET /v1/artifacts/"] = gate  # the keeping's transfer does not end
+    publisher = recording.toolbox.artifacts
+    assert publisher is not None
+    publisher.transfer_wait = 0.5
+    outcome = Outcome(task=True)
+    outcome.keeper = recording.recorder.keep_now
+    await outcome.observe_tool(Transcript(context=AgentContext(messages=[])), written.record)
+    try:
+        submitted = outcome.submit(json.dumps({**DONE, "result_files": ["table.txt"]}))
+        text, _ = await asyncio.wait_for(submitted, timeout=10)
+    finally:
+        gate.set()
+    assert "error" not in json.loads(text), text
+    (pinned,) = outcome.pinned
+    assert (pinned["revision"], pinned["content_retained"]) == (1, False)
 
 
 async def test_two_recording_points_at_once_keep_a_waiting_file_once(

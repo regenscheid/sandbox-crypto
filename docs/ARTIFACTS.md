@@ -425,8 +425,8 @@ the code gives it back on its own failures:
   made with no run holding the lease is stale once held past `HELD_SECONDS` (600 s). A
   quota refusal says retrying will not help until an operator frees space or raises
   the quota, unless the transfer would fit once the transfers in progress have
-  finished, when it says to retry then. `publish` then omits its usual "the call may be
-  made again".
+  finished, when it says retrying may help once they finish (they may commit new bytes
+  rather than free any). `publish` then omits its usual "the call may be made again".
 - `room()` counts the slots too, so recording records a file whose transfer no slot
   would admit by its hash and size (`content_note: admission`) rather than capture it
   in the worker for nothing.
@@ -528,27 +528,30 @@ before the result goes back to the model, it records the files the worker report
   store refused anyway, by the hash and size of its worker snapshot: the file stays in
   the record, which the result check, `view_image` and the review read.
   When the project's revision count is full, recording stops.
-- A file recorded by its hash and size because no slot would admit its transfer, or
-  whose transfer was refused while transfers in progress held the slots or the quota
-  (a refusal that says retrying helps), waits for its bytes, up to 20 files a run. At
-  each later recording point of the run (the next call that runs in the worker, one
-  that writes nothing included, or a job's files recorded in the background), once
-  `room()` says a slot is free, the recorder publishes it again, under an operation of
-  its own and the attribution of the call that wrote it, while that revision is still
-  its path's head and the file still holds those bytes (the snapshot must have the
-  recorded hash and size, and the commit refuses once another revision has followed
-  it): a new revision of the same bytes, with them, since bytes kept now are no
-  reproduction of a revision that kept only a hash. That point's record names it under
-  `kept_later_files`, with `kept_for` the revision that kept only the hash, and its
-  model result counts it (`kept_later`). A publication refused again is closed as a
-  reproduction of that revision, so that nothing is held while the file waits; after 3
-  such tries, or once a later call records the path, the file no longer waits. A
-  delegated run's `submit_result` first keeps the bytes of every file that waits, each
-  publication waiting for a slot as `publish` does, so that a result file pins its
-  bytes; its result check takes every revision the run kept such bytes in, at any
+- A file recorded by its hash and size for want of a transfer slot or quota (its
+  revision's note `admission` or `quota`, whether the room check or the transfer's
+  refusal said so) waits for its bytes. The files that wait are the store's: a session's
+  latest revisions with such a note, which `artifact_revisions_waiting` (control store
+  version 95) finds. At each later recording point of any run of the session (the next
+  call that runs in the worker, one that writes nothing included, a job's files recorded
+  in the background, a later run, a Resume or a run after a crash), the recorder reads
+  up to 200 of them in turn and, as `room()` says there is room, keeps the bytes of up
+  to 20: it publishes the file again, under an operation of its own and the attribution
+  of the call that wrote it, while that revision is still its path's head and the file
+  still holds those bytes (the snapshot must have the recorded hash and size, and the
+  commit refuses once another revision has followed it): a new revision of the same
+  bytes, with them, since bytes kept now are no reproduction of a revision that kept
+  only a hash. There is no cap on how many wait: a burst of files is kept twenty at a
+  point. That point's record names them under `kept_later_files`, with `kept_for` the
+  revision that kept only the hash, and its model result counts them (`kept_later`). A
+  publication refused again is closed as a reproduction of that revision, so that
+  nothing is held while the file waits; a run tries one file at most 3 times, then
+  leaves it to a later run. A delegated run's `submit_result` first keeps the bytes of
+  the files that wait, each publication waiting for a slot or quota as `publish` does,
+  all of it within two minutes (`TRANSFER_WAIT_SECONDS`), a keeping in the background it
+  waits for included; a file not kept by then stays hash-only, named with its hash in
+  the result. Its result check takes every revision the run kept such bytes in, at any
   point, a job's recording included, unless a later revision of the path came since.
-  A run that ends first leaves the revision that kept the hash as it is; a later
-  `publish` keeps the bytes.
 - A deleted file that is a live artifact gets a tombstone.
 - One call tries at most 100 files, tombstones and failures included, and keeps at most
   2 GiB of bytes: each transfer is bounded by what is left, so a file that grew after

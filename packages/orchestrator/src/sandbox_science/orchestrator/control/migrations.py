@@ -4107,6 +4107,17 @@ ON delegation_track_grants BEGIN SELECT RAISE(ABORT, 'a track grant is written o
         schema.execute(statement)
 
 
+WAITING_SESSION: Final = "json_extract(record,'$.publication.context.session_id')"
+"""The session that recorded an artifact revision, as ``artifact_revisions_waiting``
+indexes it."""
+WAITING_REVISION: Final = (
+    "json_extract(record,'$.content_retained')=0 AND json_extract(record,'$.deleted')=0 "
+    "AND json_extract(record,'$.content_note') IN ('admission','quota')"
+)
+"""A revision that kept only its file's hash and size for want of a transfer slot or
+quota, which ``artifact_revisions_waiting`` holds: a query must say it the same way."""
+
+
 def _held_reservations(schema: Schema) -> None:
     """Version 95: every transfer reservation says who holds it and since when, a
     publication's also the run that held its session's lease (``holder``), whose lease
@@ -4114,7 +4125,9 @@ def _held_reservations(schema: Schema) -> None:
     its commit (``orphaned``: its bytes stay charged, but it takes no slot); an
     operator's release of one is kept, with its reason, in ``transfer_releases``
     (docs/ARTIFACTS.md, "Held reservations"). A reservation made before keeps no owner
-    and the time of this upgrade."""
+    and the time of this upgrade. ``artifact_revisions_waiting`` finds a session's
+    revisions that kept only their hash and size for want of a transfer slot or quota,
+    whose bytes a later recording point keeps (``ArtifactInventory.waiting``)."""
     state = "state TEXT NOT NULL DEFAULT 'active' CHECK (state IN ('active', 'orphaned'))"
     for statement in (
         "ALTER TABLE artifact_transfers ADD COLUMN actor TEXT NOT NULL DEFAULT ''",
@@ -4143,6 +4156,8 @@ def _held_reservations(schema: Schema) -> None:
 BEGIN SELECT RAISE(ABORT, 'a transfer release is written once'); END""",
         """CREATE TRIGGER transfer_releases_no_delete BEFORE DELETE ON transfer_releases
 BEGIN SELECT RAISE(ABORT, 'a transfer release is written once'); END""",
+        f"""CREATE INDEX artifact_revisions_waiting ON artifact_revisions(
+    project, {WAITING_SESSION}) WHERE {WAITING_REVISION}""",
     ):
         schema.execute(statement)
     upgraded = datetime.now(UTC).isoformat()

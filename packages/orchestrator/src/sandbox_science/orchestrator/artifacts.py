@@ -45,6 +45,7 @@ from sandbox_science.contracts.slots import HELD_SECONDS, since
 from .artifact_blobs import INLINE_BYTES, ArtifactBlobs, Blob
 from .artifact_references import referenced
 from .artifact_retention import enqueue
+from .control.migrations import WAITING_REVISION, WAITING_SESSION
 from .documents.errors import CONFLICT, INTERNAL, INVALID_REQUEST, NOT_FOUND, DocumentError
 from .documents.store import DocumentStore
 from .runstate import LEASE_SECONDS
@@ -1078,6 +1079,27 @@ class ArtifactInventory:
         )
         return reference, reproduced
 
+    def waiting(
+        self, project: str, session: str, *, after: int = 0, limit: int
+    ) -> list[tuple[int, ArtifactRevision]]:
+        """Up to ``limit`` of the session's files whose latest revision kept only their
+        hash and size for want of a transfer slot or quota (``admission``, ``quota``),
+        after row ``after``, the earliest first, each with its row: those whose bytes a
+        later recording point of any run of the session keeps once there is room
+        (``FileRecorder``)."""
+        self._scope(project)
+        with self.documents.control.read() as tx:
+            rows = tx.sql.execute(
+                "SELECT r.rowid,r.record FROM artifact_revisions r JOIN artifact_objects o "  # noqa: S608 - fixed text
+                "ON o.id=r.artifact AND o.head=r.number "
+                f"WHERE r.project=? AND {WAITING_SESSION}=? AND {WAITING_REVISION} "
+                "AND r.rowid>? ORDER BY r.rowid LIMIT ?",
+                (project, session, after, limit),
+            ).fetchall()
+        return [
+            (int(rowid), ArtifactRevision.model_validate_json(record)) for rowid, record in rows
+        ]
+
     def _recording(self, source: ArtifactPublicationSource, path: str) -> str:
         artifact_path(path)
         if source.context.actor.casefold() == "user":
@@ -1631,9 +1653,11 @@ def stale_transfer(
 
 
 def _quota_advice(retry: bool) -> str:
-    """Whether retrying a transfer the retention quota refused can help."""
+    """Whether retrying a transfer the retention quota refused can help: once the
+    transfers in progress finish, it may, though they may commit new bytes rather than
+    free any."""
     if retry:
-        return "they are in progress: retry when they finish"
+        return "they are in progress: retrying may help once they finish"
     return "retrying will not help until an operator frees space or raises the quota"
 
 

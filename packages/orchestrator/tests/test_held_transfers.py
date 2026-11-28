@@ -433,11 +433,12 @@ def test_version_95_gives_earlier_reservations_a_time_and_no_owner(
     with closing(DocumentStore(path)) as documents:
         with documents.control.read() as tx:
             artifact = tx.sql.execute(
-                "SELECT actor,operation,created_at,state FROM artifact_transfers"
+                "SELECT actor,operation,created_at,state,holder FROM artifact_transfers"
             ).fetchone()
             upload = tx.sql.execute("SELECT created_at,state FROM user_upload_transfers").fetchone()
         assert artifact[:2] == ("", "")
         assert artifact[3] == "active"
+        assert artifact[4] == ""  # no run is recorded as holding it: it waits for none
         assert artifact[2]
         assert upload[1] == "active"
         assert upload[0] == artifact[2]
