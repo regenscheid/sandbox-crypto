@@ -1097,15 +1097,7 @@ class PlanTools:
                         request.outcome.evidence, "outcome.evidence", hashed, resolve=not retry
                     )
                     outcome = self._goal(request.outcome, claims)
-                    unaccounted = [] if retry else self._unaccounted(request)
-                    if unaccounted and request.base.plan_id not in self.refused_finishes:
-                        # Refused once a plan, so that a finish is never held for good.
-                        self.refused_finishes.add(request.base.plan_id)
-                        raise DocumentError(
-                            INVALID_REQUEST,
-                            f"{LEFT_UNDONE}{named(unaccounted)}. Give them, then call "
-                            "plan_finish again.",
-                        )
+                    unaccounted = [] if retry else self._accounted(request)
                 receipt = self.plans.set_status(
                     authority,
                     request.operation_id,
@@ -1273,6 +1265,58 @@ class PlanTools:
             )
         except ValidationError as error:
             raise DocumentError(INVALID_REQUEST, _invalid("plan_finish", error)) from None
+
+    def _accounted(self, request: Finish) -> list[str]:
+        """What a finish leaves unaccounted for (``_unaccounted``), refused the first time
+        for its plan, naming each gap, and taken as given after (``TAKEN_AS_GIVEN``)."""
+        unaccounted = self._unaccounted(request)
+        if unaccounted and request.base.plan_id not in self.refused_finishes:
+            # Refused once a plan, so that a finish is never held for good.
+            self.refused_finishes.add(request.base.plan_id)
+            raise DocumentError(
+                INVALID_REQUEST,
+                f"{LEFT_UNDONE}{named(unaccounted)}. Give them, then call plan_finish again.",
+            )
+        return unaccounted
+
+    def _admissible(self, request: PlanModel) -> bool:
+        """Whether ``request`` is an exact retry, whose receipt stands however its paths
+        are now; refused, before anything of the workspace is recorded for it
+        (``_hashed``), for what the call itself would be refused for by the plan as it
+        stands: the reread fence, a plan not active or not at the status revision, version
+        and cursors the change names, and a finish's account of the work it leaves
+        undone. A call refused here records nothing; one it takes may still be refused
+        for its evidence, or for a change to the plan before it is made. Call it owned."""
+        summary = self._refresh()
+        if self.requires_read or self.held:
+            raise DocumentError(CONFLICT, REREAD)
+        operation = cast(str, getattr(request, "operation_id"))  # noqa: B009 - every change has one
+        if self.plans.recorded(self.authority, operation):
+            return True
+        if isinstance(request, Progress):
+            if summary is None or summary.status != "active":
+                raise DocumentError(POLICY_DENIED, "progress requires an active current plan")
+            if request.expected_status_revision != summary.status_revision:
+                raise DocumentError(CONFLICT, "plan status changed; reread it")
+            self.plans.admits_progress(
+                self.authority,
+                request.base,
+                tuple((entry.step_id, entry.expected_step_cursor) for entry in request.entries()),
+                request.expected_status_revision,
+                named=request.steps is not None,
+            )
+        elif isinstance(request, Finish):
+            self.plans.admits_status(
+                self.authority,
+                request.base,
+                request.expected_status_revision,
+                request.expected_progress_cursor,
+                request.status,
+                achieved=request.outcome is not None and request.outcome.status == "achieved",
+            )
+            if request.outcome is not None:
+                self._accounted(request)
+        return False
 
     def _unaccounted(self, request: Finish) -> list[str]:
         """What a finish short of achieved leaves unaccounted for (``giving_up``): each
@@ -1529,16 +1573,15 @@ class PlanTools:
     ) -> dict[str, Hashed]:
         """Each workspace path ``request`` gives as evidence, hashed as the session's
         workspace holds it now and recorded again where its latest recorded revision is
-        not that file (``_hash``), so that a path is never pinned to a stale revision.
-        Each recording is keyed by the loop's ``operation`` of the call, never by the
-        operation the call names, which a call refused before it was recorded may give
-        again. Nothing for a call that gives none, without a publisher, or for an exact
-        retry, whose receipt stands however its paths are now."""
+        not that file (``_hash``), so that a path is never pinned to a stale revision,
+        each recording keyed by the loop's ``operation`` of the call. Nothing for a call
+        that gives none, without a publisher, or for an exact retry, whose receipt stands
+        however its paths are now; nothing recorded for a call the plan refuses as it
+        stands (``_admissible``), which is refused first."""
         paths = _given_paths(request)
         if not paths or self.publisher is None or self.artifacts is None:
             return {}
-        given = cast(str, getattr(request, "operation_id"))  # noqa: B009 - every change has one
-        if await threaded(lambda: self._owned(lambda: self.plans.recorded(self.authority, given))):
+        if await threaded(lambda: self._owned(lambda: self._admissible(request))):
             return {}
         found: dict[str, Hashed] = {}
         for path in paths:

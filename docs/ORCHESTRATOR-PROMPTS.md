@@ -209,7 +209,13 @@ recorded it (`written_by`: session, run, time, set by the platform only), and th
 says what each path resolved to (`evidence_resolved`). The tool hashes the file in the
 workspace; when its latest recorded revision is that file with its bytes kept, that
 revision is pinned, and otherwise the tool records the file again, as `publish` does,
-and pins the revision that makes (`recorded_again`). It never pins an older revision: a
+and pins the revision that makes (`recorded_again`). Each recording is the call's own,
+keyed by the loop's operation of the call, so that a retry of the call is the same
+recording and no other call's ever is, and is made only once the call passes what the
+plan checks as it stands: a call refused for the reread fence, a plan not active, a
+status revision, version or step cursor it no longer names, or a finish's account of the
+work it leaves undone records nothing (`SessionPlans.admits_progress`, `admits_status`).
+It never pins an older revision: a
 path the workspace holds no file at is refused with the advice to claim a revision by its
 artifact ID, and a file that changed since its latest revision and could not be recorded
 again is refused with the recording's reason and both hashes, nothing pinned. Only a

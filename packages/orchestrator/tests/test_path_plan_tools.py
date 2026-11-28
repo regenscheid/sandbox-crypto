@@ -79,6 +79,7 @@ PINS: Final[list[Row]] = [
     Row("a-path-whose-file-cannot-be-recorded-again-is-refused-with-why"),
     Row("a-path-is-recorded-again-under-its-own-call-when-call-ids-repeat"),
     Row("a-path-is-recorded-again-under-its-own-call-when-an-operation-is-given-again"),
+    Row("a-call-the-plan-refuses-records-no-revision-of-its-paths"),
 ]
 
 FINAL: Final = "One of the two cells is measured; the other is not."
@@ -547,6 +548,21 @@ async def walk_pin(row: Row, harness: Harness) -> None:
             (resolved,) = cast(list[Json], pinned.get("evidence_resolved") or [{}])
             assert resolved.get("sha256") == hashlib.sha256(TOO_LARGE[:64]).hexdigest(), pinned
             assert resolved.get("revision") == 3, resolved
+        case "a-call-the-plan-refuses-records-no-revision-of-its-paths":
+            # Refused for its stale status revision: what it gave of the workspace is not
+            # recorded, so the next call records the changed file itself.
+            stale = behind(harness, CHANGED)
+            stale.calls_from = _stale(stale.calls_from)
+            record = await harness.run(
+                "root", [*made(), stale, evidence_call("The report cites it."), Reply(FINAL)]
+            )
+            refused, pinned = tool_results(record)[-2], tool_results(record)[-1]
+            message = str(cast(Json, refused.get("error") or {}).get("message"))
+            assert message.startswith("plan status changed"), refused
+            (resolved,) = pinned["evidence_resolved"]
+            assert resolved["sha256"] == hashlib.sha256(CHANGED).hexdigest(), resolved
+            assert resolved["revision"] == 2, resolved
+            assert resolved.get("recorded_again") is True, resolved
         case _:
             raise AssertionError(row.name)
 
@@ -570,6 +586,24 @@ def _with_paths(*paths: str) -> Any:
                 note="The report cites the files.",
                 evidence=[{"path": path} for path in paths],
             )
+        ]
+
+    return calls
+
+
+def _stale(made: Any) -> Any:
+    """``made``'s calls with a status revision the plan is past."""
+
+    def calls(messages: Sequence[Message]) -> Sequence[tuple[str, Json]]:
+        return [
+            (
+                name,
+                {
+                    **arguments,
+                    "expected_status_revision": arguments["expected_status_revision"] + 1,
+                },
+            )
+            for name, arguments in made(messages)
         ]
 
     return calls

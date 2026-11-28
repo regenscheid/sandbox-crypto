@@ -1339,36 +1339,17 @@ class SessionPlans:
             identifier, digest, replay = self._begin(db, authority, operation, "progress", payload)
             if replay:
                 return replay
-            head = self._head(db, authority.scope, base)
-            self._open(head)
-            if (
-                expected_status_revision is not None
-                and head.status_revision != expected_status_revision
-            ):
-                raise DocumentError(
-                    CONFLICT, "plan status changed; reread before asserting progress"
-                )
-            steps = _steps(self._version(db, authority.scope, base).body)
-            for index, (request, expected_step_cursor) in enumerate(entries):
+            head, steps = self._admitted_progress(
+                db,
+                authority,
+                base,
+                tuple((request.step_id, cursor) for request, cursor in entries),
+                expected_status_revision,
+                named=named,
+            )
+            for index, (request, _) in enumerate(entries):
                 step_id = request.step_id
-                with _named_entry(index, step_id) if named else contextlib.nullcontext():
-                    if step_id not in steps:
-                        raise DocumentError(
-                            NOT_FOUND, "step is absent from this current plan version"
-                        )
-                    step, fingerprint = steps[step_id]
-                    if authority.role == "delegated" and (
-                        authority.grant != base or authority.track_id != step.track_id
-                    ):
-                        raise DocumentError(
-                            POLICY_DENIED,
-                            "delegated grant does not match this current step/track/version",
-                        )
-                    latest = self._latest(db, authority.scope, base, step_id)
-                    if (latest.sequence if latest else 0) != expected_step_cursor:
-                        raise DocumentError(
-                            CONFLICT, "step progress changed; reread before asserting progress"
-                        )
+                _, fingerprint = steps[step_id]
                 sequence = _increment(head.progress_cursor)
                 entry = request.model_copy(
                     update={"sequence": sequence, "step_sha256": fingerprint}
@@ -1388,6 +1369,137 @@ class SessionPlans:
                 digest,
                 head,
                 head.progress_cursor,
+            )
+
+    def _admitted_progress(
+        self,
+        db: sqlite3.Connection,
+        authority: PlanAuthority,
+        base: PlanRef,
+        entries: tuple[tuple[str, int], ...],
+        expected_status_revision: int | None,
+        *,
+        named: bool,
+    ) -> tuple[PlanHead, dict[str, tuple[PlanStep, str]]]:
+        """The checks progress on ``base`` meets before it is appended, each its step ID
+        and expected cursor: the plan current and open at ``base``, its status revision
+        as expected, and each step there, the grant's, at its cursor; the head and the
+        version's steps."""
+        head = self._head(db, authority.scope, base)
+        self._open(head)
+        if (
+            expected_status_revision is not None
+            and head.status_revision != expected_status_revision
+        ):
+            raise DocumentError(CONFLICT, "plan status changed; reread before asserting progress")
+        steps = _steps(self._version(db, authority.scope, base).body)
+        for index, (step_id, expected_step_cursor) in enumerate(entries):
+            with _named_entry(index, step_id) if named else contextlib.nullcontext():
+                if step_id not in steps:
+                    raise DocumentError(NOT_FOUND, "step is absent from this current plan version")
+                step, _ = steps[step_id]
+                if authority.role == "delegated" and (
+                    authority.grant != base or authority.track_id != step.track_id
+                ):
+                    raise DocumentError(
+                        POLICY_DENIED,
+                        "delegated grant does not match this current step/track/version",
+                    )
+                latest = self._latest(db, authority.scope, base, step_id)
+                if (latest.sequence if latest else 0) != expected_step_cursor:
+                    raise DocumentError(
+                        CONFLICT, "step progress changed; reread before asserting progress"
+                    )
+        return head, steps
+
+    def admits_progress(
+        self,
+        authority: PlanAuthority,
+        base: PlanRef,
+        entries: tuple[tuple[str, int], ...],
+        expected_status_revision: int,
+        *,
+        named: bool = False,
+    ) -> None:
+        """Refuse, in a read, progress on ``base`` that ``progress`` or ``progress_steps``
+        would refuse for the plan's state, each entry its step ID and expected cursor, so
+        that a caller makes nothing for a change that cannot be recorded; what it accepts
+        may still be refused if the plan changes before the change is made."""
+        authority = _checked(PlanAuthority, authority)
+        base = _checked(PlanRef, base)
+        with self.documents.control.read() as tx:
+            self._admitted_progress(
+                tx.sql, authority, base, entries, _counter(expected_status_revision), named=named
+            )
+
+    def _admitted_status(
+        self,
+        db: sqlite3.Connection,
+        authority: PlanAuthority,
+        base: PlanRef,
+        status_revision: int,
+        cursor: int,
+        status: PlanStatus,
+        *,
+        achieved: bool,
+    ) -> PlanHead:
+        """The checks a status change on ``base`` meets before it is appended: the plan
+        current and open at ``base`` with its status revision and progress cursor as
+        expected, and, to complete it, each step finished as its current version has it,
+        completed for a goal ``achieved``; the head."""
+        head = self._head(db, authority.scope, base)
+        self._open(head)
+        if (head.status_revision, head.progress_cursor) != (status_revision, cursor):
+            raise DocumentError(
+                CONFLICT, "plan status/progress changed; reread before changing status"
+            )
+        if status == "completed":
+            opened: list[str] = []
+            held: dict[str, list[str]] = {"open": [], "changed": [], "not_completed": []}
+            body = self._version(db, authority.scope, base).body
+            for step_id, (_, fingerprint) in _steps(body).items():
+                latest = self._latest(db, authority.scope, base, step_id)
+                if latest is None or latest.status not in FINISHED:
+                    held["open"].append(step_id)
+                elif latest.step_sha256 != fingerprint:
+                    held["changed"].append(step_id)
+                elif achieved and latest.status != "completed":
+                    held["not_completed"].append(step_id)
+                else:
+                    continue
+                opened.append(step_id)
+            if opened:
+                raise DocumentError(
+                    CONFLICT, _unfinished(held, base), details={"steps": opened, **held}
+                )
+        return head
+
+    def admits_status(
+        self,
+        authority: PlanAuthority,
+        base: PlanRef,
+        expected_status_revision: int,
+        expected_progress_cursor: int,
+        status: PlanStatus,
+        *,
+        achieved: bool = False,
+    ) -> None:
+        """Refuse, in a read, a status change on ``base`` that ``set_status`` would refuse
+        for the plan's state, ``achieved`` for an outcome that says the goal was, so that a
+        caller makes nothing for a change that cannot be recorded; what it accepts may
+        still be refused if the plan changes before the change is made."""
+        authority = _checked(PlanAuthority, authority)
+        self._main(authority)
+        base = _checked(PlanRef, base)
+        with self.documents.control.read() as tx:
+            self._admitted_status(
+                tx.sql,
+                authority,
+                base,
+                _counter(expected_status_revision),
+                _counter(expected_progress_cursor),
+                status,
+                achieved=achieved,
             )
 
     def set_status(
@@ -1443,32 +1555,15 @@ class SessionPlans:
             identifier, digest, replay = self._begin(db, authority, operation, "status", payload)
             if replay:
                 return replay
-            head = self._head(db, authority.scope, base)
-            self._open(head)
-            if (head.status_revision, head.progress_cursor) != (status_revision, cursor):
-                raise DocumentError(
-                    CONFLICT, "plan status/progress changed; reread before changing status"
-                )
-            if status == "completed":
-                opened: list[str] = []
-                held: dict[str, list[str]] = {"open": [], "changed": [], "not_completed": []}
-                body = self._version(db, authority.scope, base).body
-                achieved = change.outcome is not None and change.outcome.status == "achieved"
-                for step_id, (_, fingerprint) in _steps(body).items():
-                    latest = self._latest(db, authority.scope, base, step_id)
-                    if latest is None or latest.status not in FINISHED:
-                        held["open"].append(step_id)
-                    elif latest.step_sha256 != fingerprint:
-                        held["changed"].append(step_id)
-                    elif achieved and latest.status != "completed":
-                        held["not_completed"].append(step_id)
-                    else:
-                        continue
-                    opened.append(step_id)
-                if opened:
-                    raise DocumentError(
-                        CONFLICT, _unfinished(held, base), details={"steps": opened, **held}
-                    )
+            head = self._admitted_status(
+                db,
+                authority,
+                base,
+                status_revision,
+                cursor,
+                status,
+                achieved=change.outcome is not None and change.outcome.status == "achieved",
+            )
             revision = _increment(head.status_revision)
             change = change.model_copy(update={"revision": revision})
             self._append(db, authority.scope, "status", base.plan_id, revision, change)
