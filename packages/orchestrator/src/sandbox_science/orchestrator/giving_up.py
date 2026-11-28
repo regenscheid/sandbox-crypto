@@ -13,8 +13,10 @@ entry, one entry naming one step or several, and a delegated run's blocked or sk
 track step in its progress; each refuses a call that lacks it once for the plan and the
 run's research work (a Resume, or a reopened task's next run, is the same work), naming
 what is missing, and takes the next as it is given, keeping what it lacked in the plan's
-record. The checks are of presence only: a part given is taken as meant. The account is
-kept as text, the form the plan's records and their readers already hold.
+record. An abandon that replaces the plan may say instead that an entry's steps are
+carried into the plan that replaces it (``carried``), which needs no other account. The
+checks are of presence only: a part given is taken as meant. The account is kept as
+text, the form the plan's records and their readers already hold.
 """
 
 from __future__ import annotations
@@ -120,6 +122,12 @@ class GivenUp(PlanModel):
     )
     tried: tuple[Attempt, ...] = Field(default=(), max_length=MAX_PARTS)
     other_methods: tuple[OtherMethod, ...] = Field(default=(), max_length=MAX_PARTS)
+    carried: bool = Field(
+        default=False,
+        description="For an abandon that replaces the plan: true when the plan that "
+        "replaces it takes this work on, so that it is carried, not given up; such an entry "
+        "needs its item and steps only, no tried or other_methods",
+    )
 
     def steps(self) -> tuple[str, ...]:
         """The plan steps the entry names, ``step_id`` first, each once."""
@@ -222,11 +230,20 @@ def gaps(
     return found
 
 
-def kept(item: str, tried: Sequence[Tried], others: Sequence[OtherMethod]) -> str:
+CARRIED: Final = "Carried into the plan that replaces this one."
+"""What the plan's record says of an abandoned plan's entry its successor takes on."""
+
+
+def kept(
+    item: str, tried: Sequence[Tried], others: Sequence[OtherMethod], *, carried: bool = False
+) -> str:
     """An account as the plan's records keep it: one paragraph of text, the item first,
-    then each attempt with its limit and who set it, then the other methods; a part
-    that was not given is left out."""
+    then, for work an abandon carries into the plan that replaces it, that it is carried
+    (``CARRIED``), then each attempt with its limit and who set it, then the other
+    methods; a part that was not given is left out."""
     parts = [item.rstrip(". ") + "."]
+    if carried:
+        parts.append(CARRIED)
     if tried:
         said: list[str] = []
         for attempt in tried:

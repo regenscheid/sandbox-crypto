@@ -125,6 +125,9 @@ STEP_LEFT_UNDONE = (
 )
 """What a progress result adds when it records a step blocked or skipped."""
 OPEN: Final = frozenset({"pending", "in_progress"})
+BEGUN: Final = frozenset({"in_progress", "completed", "blocked", "skipped"})
+"""A step's statuses that say its work began: a plan with such a step has work under way,
+so that an abandon gives up each of its steps not completed (``giving_up``)."""
 APPROVALS_SEEN: Final = 200
 """The latest tool records of a run that ``approval_open`` looks through."""
 MAX_REQUEST_BYTES = 96 * 1024
@@ -420,9 +423,11 @@ DESCRIPTIONS = {
     "user set the question_id of the ask_user question that asked them whether they will "
     "lift it, or settled_by, the ID of the user's message that already settles it; and "
     "other_methods, at least one, each with why it does not fit or that it was not "
-    "attempted. Abandoning gives up the work the plan leaves: give the same account in "
-    "an outcome short of achieved, an entry for each step begun and not completed; a step "
-    "never begun needs none. A finish that "
+    "attempted. Abandoning gives up the work the plan leaves: once any step has begun, give "
+    "the same account in an outcome short of achieved, an entry for each step not "
+    "completed, begun or not; a plan none of whose steps has begun is abandoned with none. "
+    "To replace a plan, an entry naming the steps the plan that replaces it takes on, with "
+    "carried: true, needs no tried or other_methods. A finish that "
     "lacks these is refused once, naming what is missing for which item.",
 }
 SPECS = tuple(
@@ -1118,7 +1123,9 @@ class PlanTools:
                             hashed,
                             resolve=not retry,
                         )
-                        outcome = self._goal(request.outcome, claims)
+                        outcome = self._goal(
+                            request.outcome, claims, abandoned=request.status == "abandoned"
+                        )
                     unaccounted = [] if retry else self._accounted(request)
                 receipt = self.plans.set_status(
                     authority,
@@ -1263,9 +1270,12 @@ class PlanTools:
         return tuple(claims), resolved
 
     @staticmethod
-    def _goal(outcome: Outcome, claims: tuple[PlanEvidence, ...]) -> GoalOutcome:
+    def _goal(
+        outcome: Outcome, claims: tuple[PlanEvidence, ...], *, abandoned: bool = False
+    ) -> GoalOutcome:
         """The outcome as the store keeps it: each item of remaining work as text, an
-        account of what was given up in the words ``giving_up.kept`` gives it."""
+        account of what was given up in the words ``giving_up.kept`` gives it, an
+        abandon's work its successor takes on said to be carried."""
         remaining: list[str] = []
         for index, entry in enumerate(outcome.remaining_work):
             if isinstance(entry, str):
@@ -1279,7 +1289,7 @@ class PlanTools:
                 if len(steps) == 1
                 else f"{entry.item} (steps {', '.join(steps)})"
             )
-            text = kept(item, entry.tried, entry.other_methods)
+            text = kept(item, entry.tried, entry.other_methods, carried=entry.carried and abandoned)
             if len(text) > MAX_TEXT:
                 raise DocumentError(
                     INVALID_REQUEST,
@@ -1360,13 +1370,15 @@ class PlanTools:
     def _unaccounted(self, request: Finish) -> list[tuple[frozenset[str], str]]:
         """What a finish short of achieved, or an abandon, leaves unaccounted for
         (``giving_up``): each step it gives up that no entry names (a finish's blocked or
-        skipped steps; an abandon's every step begun and not completed, a step never begun
-        giving up no work, so that a plan replaced before it began is abandoned at once),
-        an abandon with no outcome to give its account in, each entry given as text or
-        naming a step the plan does not have, and each entry's gaps. Nothing for another
-        finish, nor for one the store refuses first, naming why: the plan is not at the
-        version, status revision and progress the finish names, or, to complete it, a step
-        is open or changed."""
+        skipped steps; once any step of the plan has begun, an abandon's every step not
+        completed, begun or not, while a plan none of whose steps has begun, a draft among
+        them, gives up no work and is abandoned at once), an abandon with no outcome to
+        give its account in, each entry given as text or naming a step the plan does not
+        have, a finish's entry that says it is carried, and each entry's gaps, an abandon's
+        carried entry needing no other account. Nothing for another finish, nor for one
+        the store refuses first, naming why: the plan is not at the version, status
+        revision and progress the finish names, or, to complete it, a step is open or
+        changed."""
         outcome = request.outcome
         completing = request.status == "completed"
         if completing and (outcome is None or outcome.status == "achieved"):
@@ -1381,6 +1393,11 @@ class PlanTools:
             request.expected_progress_cursor,
         ):
             return []
+        # Work is under way once any step has begun: an abandon then gives up each step
+        # not completed, a hard step never begun among them (the second re-check of K4).
+        under_way = any(
+            step.latest is not None and step.latest.status in BEGUN for step in plan.steps
+        )
         left: dict[str, str] = {}
         for step in plan.steps:
             latest = step.latest
@@ -1389,10 +1406,10 @@ class PlanTools:
             )
             if completing and not finished:
                 return []
-            if latest is None:
-                continue  # never begun: nothing of it is given up
-            if latest.status != "completed" or not step.matches_current_step:
-                left[step.step_id] = latest.status
+            done = latest is not None and latest.status == "completed"
+            if (done and step.matches_current_step) or not under_way:
+                continue
+            left[step.step_id] = latest.status if latest is not None else "pending"
         titles = {s.step_id: s.title for phase in plan.version.body.phases for s in phase.steps}
         named_left = {
             step_id: f"step {step_id} ({status}: {titles[step_id]})"
@@ -1405,7 +1422,8 @@ class PlanTools:
                     frozenset({f"step:{step_id}"}),
                     f"{named} needs a remaining_work entry, in an outcome short of achieved "
                     "(partially_achieved or not_achieved, with its summary and evidence): an "
-                    "abandoned plan gives up the work it leaves",
+                    "abandoned plan gives up the work it leaves, unless the plan that "
+                    "replaces it takes it on (an entry naming it with carried: true)",
                 )
                 for step_id, named in named_left.items()
             ]
@@ -1434,6 +1452,17 @@ class PlanTools:
                         (entries, f"{where} names step {step_id}, which the plan does not have")
                     )
             label = ", ".join(steps) if steps else _cut(entry.item, MAX_LABEL)
+            if entry.carried and not completing:
+                continue  # an abandon's successor takes it on: nothing of it is given up
+            if entry.carried:
+                found.append(
+                    (
+                        known or entries,
+                        f"{where} ({label}) is carried, which only an abandon that replaces "
+                        "the plan can say: a finish that completes it gives this work up, so "
+                        "give it its account instead",
+                    )
+                )
             found += [
                 (known or entries, f"{where} ({label}): {gap}")
                 for gap in gaps(

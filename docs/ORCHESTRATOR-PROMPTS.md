@@ -254,9 +254,11 @@ was refused for is taken as it is given, its result naming what is still missing
 plan's record keeping it (`unaccounted`), and a gap of a new step, a revision's, is
 refused once more, naming only it. An abandon
 (`status: abandoned`) gives up the work the plan leaves and takes the same account, in an
-outcome short of `achieved` with an entry for each step begun and not completed, a step
-never begun needing none; one with none is
-refused once the same way. The checks are of presence only. The outcome keeps each entry
+outcome short of `achieved` with an entry for each step not completed once any step of
+the plan has begun, a step never begun among them, while a plan none of whose steps has
+begun is abandoned with none; one with none is refused once the same way. To replace a
+plan, an abandon's entry naming the steps the plan that replaces it takes on, with
+`carried: true`, needs no other account. The checks are of presence only. The outcome keeps each entry
 as one text: the item, each attempt with its limit and who set it, then the other methods. A progress call that
 records a step `blocked` or `skipped` says in its result what a finish will need
 (`left_undone`). A revision the run makes with `plan_revise` grants the track of each of

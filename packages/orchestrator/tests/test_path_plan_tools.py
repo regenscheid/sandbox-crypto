@@ -81,15 +81,22 @@ GIVING_UP: Final[list[Row]] = [
     Row("a-delegated-run-names-its-report-to-its-parent-for-a-users-limit"),
     Row("a-delegated-runs-refusal-holds-for-its-reopened-run"),
     Row("a-draft-plan-abandoned-before-any-step-started-is-abandoned-at-once"),
-    Row("an-abandon-accounts-only-for-the-steps-that-were-started"),
+    Row("an-abandon-with-a-step-begun-accounts-for-every-step-not-completed"),
     Row("a-finish-is-refused-again-only-for-a-step-it-had-not-been-refused-for"),
     Row("a-user-set-limit-a-users-message-settles-is-accepted"),
     Row("a-delegated-runs-brief-settles-a-users-limit"),
+    Row("an-active-plan-whose-hard-step-never-began-is-not-abandoned-without-an-account"),
+    Row("an-active-plan-abandoned-before-any-step-began-is-abandoned-at-once"),
+    Row("an-abandon-that-carries-its-steps-into-the-next-plan-needs-no-other-account"),
+    Row("a-finish-that-completes-its-plan-carries-nothing"),
 ]
-"""The review of K4 added the five before the last two, and the plan's record of what a
-finish taken as given left unaccounted (``a-second-finish-is-taken-as-given``, and the
-delegated run's); its re-check the last two: a step never started gives up no work, so a
-plan replaced before it began is abandoned at once."""
+"""The review of K4 added the rows from ``a-delegated-runs-blocked-step`` on, with the
+plan's record of what a finish taken as given left unaccounted; its re-check those from
+``a-draft-plan-abandoned`` to ``a-delegated-runs-brief-settles``; its second re-check the
+last four, and narrowed the abandon's rule: once a step of the plan has begun, an abandon
+gives up each step not completed, a hard step never begun among them, while a plan none
+of whose steps has begun is abandoned at once; to replace a plan, an abandon's entry may
+say its steps are carried into the plan that replaces it."""
 PINS: Final[list[Row]] = [
     Row("a-path-pins-the-revision-of-its-file-as-it-is"),
     Row("a-path-whose-file-changed-is-recorded-again-and-pinned"),
@@ -282,6 +289,24 @@ def planned_both_left() -> list[Reply]:
             ]
         ),
     ]
+
+
+def recording(operation: str, step: str, status: str, note: str) -> Reply:
+    """One step of the active plan recorded ``status``, with ``note``."""
+    return Reply(
+        calls_from=lambda m: [
+            call(
+                "plan_progress",
+                operation_id=operation,
+                base=standing(m)["ref"],
+                expected_status_revision=standing(m)["status_revision"],
+                step_id=step,
+                expected_step_cursor=cursor(standing(m), step),
+                status=status,
+                note=note,
+            )
+        ]
+    )
 
 
 def abandoning(operation: str, outcome: Json | None = None) -> Reply:
@@ -493,22 +518,10 @@ async def walk_giving_up(row: Row, harness: Harness) -> None:
             assert "remaining_work_incomplete" not in taken, taken
             assert plan_status(harness) == "abandoned"
             assert kept_unaccounted(harness) == (), kept_unaccounted(harness)
-        case "an-abandon-accounts-only-for-the-steps-that-were-started":
-            # The cells were begun, the write-up never: only the cells are given up.
-            begun = Reply(
-                calls_from=lambda m: [
-                    call(
-                        "plan_progress",
-                        operation_id="begun",
-                        base=standing(m)["ref"],
-                        expected_status_revision=standing(m)["status_revision"],
-                        step_id=CELLS,
-                        expected_step_cursor=cursor(standing(m), CELLS),
-                        status="in_progress",
-                        note="Started on the degree-six cell.",
-                    )
-                ]
-            )
+        case "an-abandon-with-a-step-begun-accounts-for-every-step-not-completed":
+            # The cells were begun, the write-up never: with work under way, both are
+            # given up (the second re-check of K4).
+            begun = recording("begun", CELLS, "in_progress", "Started on the degree-six cell.")
             record = await harness.run(
                 "root", [*planned()[:2], begun, abandoning("abandon"), Reply(FINAL)]
             )
@@ -516,7 +529,75 @@ async def walk_giving_up(row: Row, harness: Harness) -> None:
             message = str(cast(Json, refused.get("error") or {}).get("message"))
             assert message.startswith("remaining_work_incomplete:"), refused
             assert "step cells (in_progress: Measure both cells)" in message, message
+            assert "step writeup (pending: Write up)" in message, message
+            assert plan_status(harness) == "active"
+        case "an-active-plan-whose-hard-step-never-began-is-not-abandoned-without-an-account":
+            # The write-up is done and the hard cells never began: the abandon gives the
+            # cells up, so it is refused for them (the second re-check of K4, reproduced).
+            written = recording("written", "writeup", "completed", "Written.")
+            record = await harness.run(
+                "root", [*planned()[:2], written, abandoning("abandon"), Reply(FINAL)]
+            )
+            refused = tool_results(record)[-1]
+            message = str(cast(Json, refused.get("error") or {}).get("message"))
+            assert message.startswith("remaining_work_incomplete:"), refused
+            assert "step cells (pending: Measure both cells) needs a remaining_work entry" in (
+                message
+            ), message
+            # The cheap way to replace the plan is named beside the account.
+            assert "carried: true" in message, message
             assert "writeup" not in message, message
+            assert plan_status(harness) == "active"
+        case "an-active-plan-abandoned-before-any-step-began-is-abandoned-at-once":
+            record = await harness.run(
+                "root", [*planned()[:2], abandoning("abandon"), Reply(FINAL)]
+            )
+            taken = tool_results(record)[-1]
+            assert "error" not in taken, taken
+            assert "remaining_work_incomplete" not in taken, taken
+            assert plan_status(harness) == "abandoned"
+            assert kept_unaccounted(harness) == (), kept_unaccounted(harness)
+        case "an-abandon-that-carries-its-steps-into-the-next-plan-needs-no-other-account":
+            # Replaced with work under way: the cells, begun, go to the plan that replaces
+            # this one, an entry that needs no other account; the write-up is done.
+            replaced = {
+                "status": "not_achieved",
+                "summary": "Replaced by a plan that measures the cells by block Wiedemann.",
+                "evidence": [],
+                "remaining_work": [
+                    {"item": "Both cells' ranks", "step_ids": [CELLS], "carried": True}
+                ],
+            }
+            record = await harness.run(
+                "root",
+                [
+                    *planned()[:2],
+                    recording("begun", CELLS, "in_progress", "Started on the degree-six cell."),
+                    recording("written", "writeup", "completed", "Written."),
+                    abandoning("abandon", replaced),
+                    Reply(FINAL),
+                ],
+            )
+            taken = tool_results(record)[-1]
+            assert "error" not in taken, taken
+            assert "remaining_work_incomplete" not in taken, taken
+            assert plan_status(harness) == "abandoned"
+            assert kept_unaccounted(harness) == (), kept_unaccounted(harness)
+            outcome = kept_outcome(harness)
+            assert outcome is not None
+            assert outcome["remaining_work"] == [
+                "Both cells' ranks (step cells). Carried into the plan that replaces this one."
+            ], outcome
+        case "a-finish-that-completes-its-plan-carries-nothing":
+            entry = {"item": "The degree-six cell's rank", "step_id": CELLS, "carried": True}
+            record = await harness.run(
+                "root", [*planned(), finishing("finish", [entry]), Reply(FINAL)]
+            )
+            refused = tool_results(record)[-1]
+            message = str(cast(Json, refused.get("error") or {}).get("message"))
+            assert message.startswith("remaining_work_incomplete:"), refused
+            assert "remaining_work[0] (cells) is carried, which only an abandon" in message, message
+            assert kept_outcome(harness) is None, "the finish was kept"
         case "a-finish-is-refused-again-only-for-a-step-it-had-not-been-refused-for":
             # Refused at the first version for the cells; a revision adds a step, recorded
             # blocked: the next finish is refused once more, for that step alone, and the
