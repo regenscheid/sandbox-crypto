@@ -449,12 +449,13 @@ class ConnectorOwner:
                 now = inputs(answer)
                 if now is None:
                     continue
+                if self.tried.get(project) == now:
+                    # Tried for these inputs already, whether it never started or its
+                    # successor could not be made: its recovery tries again within its bound
+                    # (CS-31), and the poll only once for each new set of inputs.
+                    continue
                 last = self.fences.get(project)
                 if last is None:
-                    # It never started: its recovery tries again within its bound (CS-31),
-                    # and the poll only once for each new set of inputs, which may mend it.
-                    if self.tried.get(project) == now:
-                        continue
                     change: Change | None = "policy"
                     self.say(f"project {project}'s revisions in force changed: its connector "
                              "is made again")  # fmt: skip
@@ -469,8 +470,15 @@ class ConnectorOwner:
                     await self._replace(project, change, answer)
                 except StopRequested:
                     raise
-                except Exception as exc:  # said, and the next poll tries again
-                    self.say(f"project {project}'s connector was not replaced: {_reason(exc)}")
+                except Exception as exc:  # said; the poll tries again for new inputs only
+                    after = (
+                        "its recovery makes it again, within its bound"
+                        if change == "policy"
+                        else "it keeps its connector until its revisions change again"
+                    )
+                    self.say(
+                        f"project {project}'s connector was not replaced: {_reason(exc)}; " + after
+                    )
                 finally:
                     self.busy.discard(project)
 

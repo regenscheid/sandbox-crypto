@@ -593,6 +593,57 @@ async def test_a_policy_revision_fences_its_connector_even_when_no_successor_can
         await eventually(lambda: first.name not in site.sandboxes(), timeout=30)
 
 
+async def test_a_replacement_that_keeps_failing_is_the_polls_once_then_the_recoverys(
+    sites: Sites,
+) -> None:
+    """Re-check of C4, item 2: crypto's connector runs, a new policy revision is granted,
+    and no successor can be made. The poll tries once for that set of revisions, the old
+    connector stays fenced and goes, and every further try is the recovery's, within its
+    bound: not one every poll for ever, each leaving an ownership record (and each, by
+    keeping the project busy, starting the recovery's bound anew)."""
+    site = sites()
+    clock = FakeClock()
+    owner = site.owner(clock=clock)
+    await owner.start()
+    first = owner.held["crypto"].owned
+    token = site.registered("crypto")["token_sha256"]
+    records = site.layout.root / "connectors" / "crypto" / "records"
+    journal = site.layout.root / "connectors" / "crypto" / "infrastructure-recovery.json"
+    site.change(behaviour="create-fails")
+
+    def blocked() -> bool:
+        try:
+            found = RecoveryState.model_validate_json(journal.read_bytes())
+        except (OSError, ValidationError):
+            return False
+        return found.blocked and not found.pending
+
+    def said(text: str) -> list[str]:
+        return [line for line in site.said if "crypto" in line and text in line]
+
+    async with keeping(site, owner):
+        site.worker.policies["crypto"] += b"# a revision granted later\n"
+        deadline = time.monotonic() + 120
+        while not blocked():
+            assert time.monotonic() < deadline, "\n".join(site.said[-12:])
+            clock.advance(61)
+            await asyncio.sleep(0.1)
+        for _ in range(5):  # polls of the same revisions
+            clock.advance(61)
+            await asyncio.sleep(0.1)
+        assert len(said("its connector is replaced")) == 1  # the poll's one try
+        assert len(said("connector replacement attempt")) == 10  # then the recovery's
+        assert len(said("replacement stopped after 10 attempts")) == 1
+        assert len(list(records.glob("*.json"))) <= 1 + 10
+        assert site.registered("crypto")["token_sha256"] != token  # fenced all along
+        assert first.name not in site.sandboxes()
+        lattice = owner.held["lattice"].running
+        assert lattice is not None
+        assert lattice.process.returncode is None
+    (tried,) = said("connector was not replaced")
+    assert "its recovery makes it again" in tried
+
+
 async def test_an_uncertain_record_blocks_its_own_project_alone(sites: Sites) -> None:
     """Review of C4, should-fix 5 (CS-25): a record of crypto's whose sandbox cannot be
     confirmed gone blocks crypto's connector, which ``up`` reports, and lattice's starts."""
