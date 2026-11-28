@@ -4269,6 +4269,76 @@ BEGIN SELECT RAISE(ABORT, 'a delegation''s outcome is written once'); END""",
         schema.execute(statement)
 
 
+_HANDED_OVER: Final = (
+    "coalesce((SELECT h.from_parent = OLD.parent AND h.to_parent = NEW.parent "
+    "FROM delegation_handovers AS h WHERE h.delegation_id = OLD.delegation_id "
+    "ORDER BY h.number DESC LIMIT 1), 0)"
+)
+"""A delegation's parent changed by its latest hand-over (PD-46 as built 2026-11-28): from
+the run that held it to the later main run that took it over."""
+_REROOTED: Final = (
+    "coalesce((SELECT h.work = NEW.work AND h.to_root = NEW.root AND h.to_work = NEW.parent "
+    "AND h.from_root = OLD.root FROM delegation_handovers AS h "
+    "WHERE h.project_id = NEW.project AND h.session_id = NEW.session AND h.work = NEW.work "
+    "ORDER BY h.number DESC LIMIT 1), 0)"
+)
+"""A task's research work moved under the tree that took it over, by its latest hand-over."""
+
+
+def _handovers(schema: Schema) -> None:
+    """Version 96: a later main run of a session can take over a task an earlier tree of
+    it delegated, accepted or returned, for follow-on work (plans-and-delegation spec,
+    PD-46 as built 2026-11-28). Each hand-over is kept as written
+    (``delegation_handovers``): the task, its number, the result it was handed over after,
+    the run that held it and its tree's root, the run that took it over and its root, and
+    the task's research work. A hand-over is the one change that moves a delegation to
+    another parent, or its research work to another tree: ``delegations_kept`` lets the
+    parent change only as the delegation's latest hand-over names it, and
+    ``research_work_rooted`` lets a work's root and parent change only as its latest
+    hand-over names them."""
+    (kept,) = schema.execute(
+        "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='delegations_kept'"
+    ).fetchone()
+    parent = "OR NEW.parent IS NOT OLD.parent"
+    if kept.count(parent) != 1:
+        raise ControlError(INTERNAL, "delegations_kept is not as version 95 made it")
+    for statement in (
+        """CREATE TABLE delegation_handovers (
+    delegation_id TEXT NOT NULL REFERENCES delegations (delegation_id),
+    number INTEGER NOT NULL CHECK (number >= 1),
+    project_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    result INTEGER NOT NULL CHECK (result >= 1),
+    from_parent TEXT NOT NULL CHECK (length(CAST(from_parent AS BLOB)) BETWEEN 1 AND 256),
+    from_root TEXT NOT NULL CHECK (length(CAST(from_root AS BLOB)) BETWEEN 1 AND 256),
+    to_parent TEXT NOT NULL CHECK (length(CAST(to_parent AS BLOB)) BETWEEN 1 AND 256),
+    to_root TEXT NOT NULL CHECK (length(CAST(to_root AS BLOB)) BETWEEN 1 AND 256),
+    work TEXT NOT NULL CHECK (length(CAST(work AS BLOB)) BETWEEN 1 AND 256),
+    to_work TEXT NOT NULL CHECK (length(CAST(to_work AS BLOB)) BETWEEN 1 AND 256),
+    handed_at TEXT NOT NULL CHECK (length(handed_at) BETWEEN 1 AND 64),
+    PRIMARY KEY (delegation_id, number),
+    CHECK (from_parent <> to_parent AND from_root <> to_root)
+) STRICT""",
+        "CREATE INDEX delegation_handovers_work ON delegation_handovers "
+        "(project_id, session_id, work)",
+        """CREATE TRIGGER delegation_handovers_kept BEFORE UPDATE ON delegation_handovers
+BEGIN SELECT RAISE(ABORT, 'a hand-over is kept as written'); END""",
+        """CREATE TRIGGER delegation_handovers_no_delete BEFORE DELETE ON delegation_handovers
+BEGIN SELECT RAISE(ABORT, 'a hand-over is kept as written'); END""",
+        "DROP TRIGGER delegations_kept",
+        kept.replace(
+            parent,
+            f"OR (NEW.parent IS NOT OLD.parent AND NOT (OLD.ended IS NOT NULL "
+            f"AND OLD.review IN ('accepted', 'awaiting') AND {_HANDED_OVER}))",
+            1,
+        ),
+        f"""CREATE TRIGGER research_work_rooted BEFORE UPDATE ON research_work
+WHEN (NEW.root IS NOT OLD.root OR NEW.parent IS NOT OLD.parent) AND NOT {_REROOTED}
+BEGIN SELECT RAISE(ABORT, 'a research work moves to another tree only by a hand-over'); END""",
+    ):
+        schema.execute(statement)
+
+
 MIGRATIONS: Final[tuple[Migration, ...]] = (
     _baseline,
     _projects,
@@ -4364,6 +4434,7 @@ MIGRATIONS: Final[tuple[Migration, ...]] = (
     _model_profile_events,
     _track_grants,
     _kept_results,
+    _handovers,
 )
 """``MIGRATIONS[0]`` creates the baseline in an empty database, and ``MIGRATIONS[i]``
 takes a database in version ``BASELINE + i - 1`` to ``BASELINE + i``."""

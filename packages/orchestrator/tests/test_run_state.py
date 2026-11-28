@@ -494,3 +494,77 @@ def test_a_track_grant_is_written_once(tmp_path: Path) -> None:
         ):
             with pytest.raises(sqlite3.DatabaseError, match="written once"):
                 db.execute(statement)
+
+
+def test_a_delegation_moves_to_another_tree_only_by_its_hand_over(tmp_path: Path) -> None:
+    """Version 96: a delegation's parent, and its research work's root and parent, change
+    only as the delegation's latest hand-over names them, which a later main run's
+    take-over writes in the same transaction (PD-46); a hand-over is kept as written."""
+    from sandbox_science.orchestrator.delegation.records import (
+        Delegation,
+        DelegationRecords,
+        Ending,
+    )
+
+    first, task, second = (
+        "20261128T100000000000Z-first",
+        "20261128T100001000000Z-task",
+        "20261128T110000000000Z-second",
+    )
+    path = store_path(tmp_path)
+    projects, _ = store(tmp_path)
+    delegation = "dlg-" + "1" * 24
+    try:
+        records = DelegationRecords(projects.control)
+        records.start(
+            "p",
+            "s",
+            Delegation(
+                delegation_id=delegation,
+                parent=first,
+                run=task,
+                kind="task",
+                brief={"task": "Tabulate."},
+                started_at=datetime(2026, 11, 28, 10, tzinfo=UTC),
+            ),
+        )
+        records.end(
+            "p",
+            "s",
+            delegation,
+            Ending("returned", "answered", result={"status": "complete", "summary": "Done."}),
+        )
+        records.accept("p", "s", delegation, by=first, reason="parent")
+    finally:
+        projects.close()
+    with sqlite3.connect(path) as db:
+        db.execute("PRAGMA foreign_keys=OFF")
+        db.execute("INSERT OR REPLACE INTO research_sessions VALUES ('p','s',?,2)", (second,))
+        db.execute(
+            "INSERT INTO research_work VALUES ('p','s',?,?,?,?,'delegated',NULL,'completed',NULL)",
+            (task, first, first, task),
+        )
+        moved = "UPDATE delegations SET parent=? WHERE delegation_id=?"
+        rerooted = "UPDATE research_work SET root=?, parent=? WHERE work=?"
+        with pytest.raises(sqlite3.DatabaseError, match="written once"):
+            db.execute(moved, (second, delegation))
+        with pytest.raises(sqlite3.DatabaseError, match="only by a hand-over"):
+            db.execute(rerooted, (second, second, task))
+        db.execute(
+            "INSERT INTO delegation_handovers VALUES (?,1,'p','s',1,?,?,?,?,?,?,?)",
+            (delegation, first, first, second, second, task, second, "2026-11-28T11:00:00+00:00"),
+        )
+        db.execute(moved, (second, delegation))
+        db.execute(rerooted, (second, second, task))
+        assert db.execute(
+            "SELECT parent FROM delegations WHERE delegation_id=?", (delegation,)
+        ).fetchone() == (second,)
+        # Not back again without a hand-over that says so.
+        with pytest.raises(sqlite3.DatabaseError, match="written once"):
+            db.execute(moved, (first, delegation))
+        for statement in (
+            "UPDATE delegation_handovers SET result=2",
+            "DELETE FROM delegation_handovers",
+        ):
+            with pytest.raises(sqlite3.DatabaseError, match="kept as written"):
+                db.execute(statement)
