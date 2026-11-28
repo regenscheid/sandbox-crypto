@@ -37,6 +37,7 @@ import json
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final, Literal, cast
 
@@ -51,14 +52,14 @@ from sandbox_science.contracts import (
 )
 from sandbox_science.orchestrator.context.history import body
 from sandbox_science.orchestrator.hooks import Effect, Refusal, RunView, TurnHook
-from sandbox_science.orchestrator.jobs import JOB_NOTICE, JobTools
+from sandbox_science.orchestrator.jobs import JOB_NOTICE, NOTICE_CHARS, JobNotices, JobTools
 from sandbox_science.orchestrator.loop import run_task
 from sandbox_science.orchestrator.model import Message, ModelTurn, ToolSpec
 from sandbox_science.orchestrator.notices import JOBS, JOBS_ATTACHED
 from sandbox_science.orchestrator.recording import FileRecorder, Written
 from sandbox_science.orchestrator.tools import Toolbox
-from sandbox_science.orchestrator.worker_client import WorkerAPIError, WorkerClient
-from sandbox_science.testing import eventually
+from sandbox_science.orchestrator.worker_client import WorkerAPIError, WorkerClient, dump
+from sandbox_science.testing import FakeClock, eventually
 
 from .loop_harness import Harness, Json, Reply, call, start_job
 from .loop_harness import gateway as gateway
@@ -66,6 +67,7 @@ from .loop_harness import harness as harness
 from .loop_harness import worker as worker
 from .scripted import ScriptedModel, ToolCall
 from .test_confinement_loop import confined
+from .test_job_restarts import restarted as restarted_job
 from .test_jobs import CONTEXT, FakeWorker, execution, tools
 
 WAIT: Final = 1.0
@@ -420,6 +422,86 @@ async def test_the_next_tool_call_runs_once_the_ended_jobs_files_are_recorded(
     assert [noticed(request, "exe-1") for request in model.requests] == [0, 0, 1]
 
 
+def job_notices(messages: Sequence[Message]) -> list[dict[str, Any]]:
+    """The job notices ``messages`` carry, on tool results or as notices, in order."""
+    found: list[dict[str, Any]] = []
+    for message in messages:
+        content = body(str(message.get("content") or ""))
+        if message.get("role") == "tool" and content.startswith("{"):
+            parsed = cast(dict[str, Any], json.loads(content))
+            found += cast(list[dict[str, Any]], parsed.get(JOBS_ATTACHED.text) or [])
+        elif message.get("role") == "user" and content.startswith(JOBS.text):
+            found += cast(list[dict[str, Any]], json.loads(content[len(JOBS.text) :]))
+    return found
+
+
+async def test_a_lost_attempts_notice_a_later_result_superseded_is_not_given(
+    tmp_path: Path,
+) -> None:
+    """A restarted job's lost attempt makes a notice, which says the job runs on; its
+    making outlasts the tool result that began it, and the job ends just after the
+    listing it was made from. The next tool call's result shows the job ended, so that
+    notice, older, is not given beside it; the job's own notice, on the result after,
+    says how it ended, with the lost attempt."""
+    restarted = restarted_job()
+    assert restarted.job is not None
+    finished = execution(state=ExecutionState.SUCCEEDED).model_copy(update={"job": restarted.job})
+
+    class EndingWorker(HeldWorker):
+        async def jobs(
+            self, context: ExecutionContext, *, limit: int = 100, after: str | None = None
+        ) -> JobListing:
+            held = self.armed
+            listing = await super().jobs(context, limit=limit, after=after)
+            if held:
+                self.records["exe-1"] = finished  # just after the listing
+            return listing
+
+    worker = EndingWorker()
+    jobs = tools(worker, tmp_path, SYSTEM_CLOCK, notice_wait=WAIT)
+
+    class Letting(TurnHook):
+        """Lets the held listing go as the next tool call is gated, before the job
+        notices' own gate waits for its notices."""
+
+        name = "letting"
+
+        async def gate(self, effect: Effect) -> Refusal | None:
+            if jobs.making is not None:
+                worker.released.set()
+            return None
+
+    class Model(ScriptedModel):
+        async def complete(
+            self, messages: Sequence[Message], tools: Sequence[ToolSpec]
+        ) -> ModelTurn:
+            if not self.requests:
+                worker.records["exe-1"] = restarted
+                worker.armed = True
+            return await super().complete(messages, tools)
+
+    model = Model([status("exe-1", n) for n in range(3)] + [ModelTurn("Done.")])
+    toolbox = Toolbox(cast(WorkerClient, worker), CONTEXT, features=("jobs",), jobs=jobs)
+    (notices,) = toolbox.turn_hooks()
+    try:
+        transcript = await asyncio.wait_for(
+            run_task(
+                model, toolbox, "watch", run_id="run-1", hooks=[Letting(), notices], max_turns=5
+            ),
+            2 * SAFETY,
+        )
+    finally:
+        worker.released.set()
+    assert transcript.stopped == "answered", transcript.stopped
+    assert result_of(model.requests[2], "call-1")["state"] == "succeeded"
+    # Each notice as (its job, whether it is a lost attempt's).
+    given = [[(n["job_id"], "lost_attempt" in n) for n in job_notices(r)] for r in model.requests]
+    assert given == [[], [], [], [("exe-1", False)]], given
+    assert set(transcript.delivered_ids("jobs")) == {"exe-1"}
+    (ended,) = job_notices(model.requests[3])
+    assert (ended["state"], [a["state"] for a in ended["attempts"]]) == ("succeeded", ["lost"])
+
+
 async def test_a_run_stopped_while_its_notices_are_made_leaves_them_for_the_next(
     tmp_path: Path,
 ) -> None:
@@ -459,6 +541,60 @@ async def test_a_run_stopped_while_its_notices_are_made_leaves_them_for_the_next
     assert "exe-1" not in transcript.delivered_ids("jobs")
     later = await tools(worker, tmp_path, SYSTEM_CLOCK).notices()
     assert [notice["job_id"] for notice in later] == ["exe-1"]
+
+
+async def test_a_tool_results_wait_for_its_notices_is_the_job_tools_clocks(
+    tmp_path: Path,
+) -> None:
+    """The bound of a tool result's wait for its notices is time of the job tools' clock
+    (``notice_wait``): the result goes on without them once that clock has moved that
+    far, while their making goes on (the listing still held), and their making then
+    ends with them."""
+    worker = HeldWorker()
+    worker.records["exe-1"] = execution(state=ExecutionState.SUCCEEDED)
+    worker.armed = True
+    clock = FakeClock(datetime.now(UTC))
+    jobs = tools(worker, tmp_path, clock, notice_wait=WAIT)
+    attached = asyncio.create_task(JobNotices(jobs, max_chars=5_000)._attached())
+    try:
+        await eventually(lambda: clock.sleepers == 1, describe="the result's wait")
+        assert not attached.done()
+        clock.advance(WAIT)
+        assert await asyncio.wait_for(attached, SAFETY) == []
+        making = jobs.making
+        assert making is not None
+        assert not making.done()  # the listing is still held
+        worker.released.set()
+        assert [n["job_id"] for n in await making] == ["exe-1"]
+    finally:
+        worker.released.set()
+        attached.cancel()
+        await asyncio.gather(attached, return_exceptions=True)
+
+
+async def test_a_closing_gives_at_most_one_points_notices(tmp_path: Path) -> None:
+    """Notices a tool result went on without and those made at the closing are, together,
+    at most the 10,000 characters one point gives (``NOTICE_CHARS``); the rest come at
+    later points, each once."""
+    worker = FakeWorker()
+    worker.output = "x" * 5_000
+    worker.records = {
+        f"exe-{n:02d}": execution(f"exe-{n:02d}", ExecutionState.SUCCEEDED) for n in range(40)
+    }
+    jobs = tools(worker, tmp_path, SYSTEM_CLOCK)
+    hook = JobNotices(jobs, max_chars=5_000)
+    # As a tool result that went on without them leaves them, made by the closing.
+    jobs.making = asyncio.create_task(jobs.notices(max_chars=5_000))
+    made = len(await jobs.making)
+    points: list[list[dict[str, object]]] = []
+    while found := await hook._all():
+        points.append(found)
+    assert len(points[0]) > made  # the closing made more than the result had
+    assert all(len(dump(found)) <= NOTICE_CHARS for found in points), [
+        len(dump(found)) for found in points
+    ]
+    given = [str(n["job_id"]) for found in points for n in found]
+    assert sorted(given) == sorted(worker.records)  # each once
 
 
 _JOB: Final = re.compile(r'"job_id":\s*"(exe-[0-9a-f]+)"')
