@@ -1117,10 +1117,11 @@ class Delegations(TurnHook):
         ready; else a new one of the same profile, admitted now for the reopening's run
         ``run`` and seeded with the task's write area as the session holds it now, its
         hand-back folder left out, so that the task finds its files where they are; or why
-        it can have none, which refuses the reopening. The worker keeps one environment a
-        key, whatever its phase, so each reopening's attempt has its own key, its run's:
-        an environment ended for an attempt that did not happen (``unused``) never stands
-        in the way of the next."""
+        it can have none, which refuses the reopening. A new one is waited for until the
+        worker makes it ready: one that never is refuses the reopening, saying so, and the
+        task stays accepted. The worker keeps one environment a key, whatever its phase, so
+        each reopening's attempt has its own key, its run's: an environment ended for an
+        attempt that did not happen (``unused``) never stands in the way of the next."""
         placement, environment_id = self.placement, found.environment_id
         if placement is None or environment_id is None:
             return None, False, (UNAVAILABLE, "this run has no environments of their own")
@@ -1154,15 +1155,25 @@ class Delegations(TurnHook):
                     f"refused a new one: {error.message}",
                 ),
             )
-        if made.phase not in LIVE_PHASES:
+        # The reopening waits for its environment: one that never becomes ready fails the
+        # reopening, not the task, which stays accepted with its results (the re-check of
+        # K4); the worker, or the wait past its ready_by, has ended it.
+        ready = await placement.ready(made.environment_id) if made.phase in LIVE_PHASES else made
+        if ready.phase != "ready":
+            if ready.phase in LIVE_PHASES:
+                await self.unused(
+                    ReopenPlan(run, self.limits.cap, environment=made.environment_id, fresh=True)
+                )
             return (
                 None,
                 False,
                 (
                     UNAVAILABLE,
-                    "its environment was released when it was accepted, and the worker ended "
-                    f"the new one made for its reopening ({made.message or made.phase}); the "
-                    "task stays accepted with its results: send the message again to try again",
+                    "its environment was released when it was accepted, and the new one made "
+                    "for its reopening did not become ready "
+                    f"({ready.message or ready.failure or ready.phase}), so it was released; "
+                    "the task stays accepted with its results: send the message again to try "
+                    "again",
                 ),
             )
         return made.environment_id, True, None
