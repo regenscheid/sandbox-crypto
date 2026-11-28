@@ -43,8 +43,9 @@ import grpc
 from sandbox_science.contracts.logs import configure_logging
 from sandbox_science.event_store import EventStore, EventStoreError, Record, StoreReader
 from sandbox_science.policy import HardFloor, PolicyLoadError, load_ceiling
-from sandbox_science.policy.approvals import ALL_SCOPES
+from sandbox_science.policy.approvals import ALL_SCOPES, KINDS
 from sandbox_science.policy.approvals import commands as approval_commands
+from sandbox_science.policy.approvals.commands import Check
 from sandbox_science.policy.detection import ACCEPTED_RECORD, RECORD_KINDS
 from sandbox_science.policy.loader import read_limited
 
@@ -164,11 +165,15 @@ def _read_records(path: Path, after: int) -> list[Record]:
 
 
 def _answer(path: Path, command: str, seq: int, scope: str | None, hours: float | None) -> int:
-    """Append an approval or a denial of permission request ``seq``."""
+    """Append an approval or a denial of permission request ``seq``, only while it has not
+    ended: the check and the record are one store transaction, since the worker's answers,
+    refusals and supersessions take a lock of its own that this process does not."""
 
-    def append(kind: str, payload: dict[str, object]) -> int:
+    def append(kind: str, payload: dict[str, object], after: int, check: Check) -> int:
         with EventStore(path) as events:
-            return events.append(kind, OPERATOR, payload).seq
+            return events.append_checked(
+                kind, OPERATOR, payload, after=after, kinds=KINDS, check=check
+            ).seq
 
     return approval_commands.answer(
         _read_records(path, 0),

@@ -25,6 +25,7 @@ from sandbox_science.policy.approvals import (
     Approvals,
     RequestKey,
     body_digest,
+    prepare_answer,
     request_lines,
     withdrawal_payload,
 )
@@ -693,6 +694,57 @@ def test_a_request_ends_one_way_whichever_of_an_answer_and_a_refusal_comes_first
             if record.kind != "escalation"
         ]
     assert answers == [("approval" if answered_first else "denial", seq), ("denial", other)]
+
+
+@pytest.mark.parametrize("ending", ["answer", "refusal", "supersession"])
+def test_an_answer_the_command_line_stores_while_the_worker_decides_refuses_the_workers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ending: str
+) -> None:
+    """A request ends one way only whoever writes its ending: the worker's check that a
+    request has not ended and its record are one store transaction, not only one lock of
+    its own, which the middleware's command line, another process, does not take. An
+    operator's answer stored after the worker read the store refuses the worker's answer,
+    refusal or supersession, and the request keeps the operator's."""
+    events = tmp_path / "events.db"
+    with EventStore(events, timeout=5, clock=lambda: NOW) as sink:
+        seq = held_call(sink)
+        later = revised_call(sink, "sha256:" + "e" * 64)
+        permissions = Permissions(events)
+        replaced = "withdrawal_payload" if ending == "supersession" else "prepare_answer"
+        original = getattr(permissions_module, replaced)
+        operator: list[int] = []
+
+        def operator_answers_first(*args: Any, **options: Any) -> Any:
+            if not operator:  # after the worker read the store, before it appends
+                approvals = Approvals()
+                with StoreReader(events) as reader:
+                    approvals.load(list(reader.records(kinds=KINDS)))
+                kind, payload = prepare_answer(
+                    approvals, seq, approve=True, scope=None, hours=None, now=NOW
+                )
+                operator.append(sink.append(kind, "operator", payload).seq)
+            return original(*args, **options)
+
+        endings: dict[str, Callable[[], object]] = {
+            "answer": lambda: permissions.answer_request(
+                seq, approve=False, scope="call", hours=None, now=NOW
+            ),
+            "refusal": lambda: permissions.refuse(seq, NOW),
+            "supersession": lambda: permissions.supersede(seq, later, NOW),
+        }
+        monkeypatch.setattr(permissions_module, replaced, operator_answers_first)
+        try:
+            with pytest.raises(ValueError, match=r"approved already|answered or withdrawn"):
+                endings[ending]()
+        finally:
+            permissions.close()
+    with StoreReader(events) as reader:
+        ends = [
+            (record.seq, record.source)
+            for record in reader.records(kinds=KINDS)
+            if record.kind != "escalation"
+        ]
+    assert ends == [(operator[0], "operator")]
 
 
 async def test_the_harness_refuses_a_held_call_for_its_projects_until_it_is_answered(

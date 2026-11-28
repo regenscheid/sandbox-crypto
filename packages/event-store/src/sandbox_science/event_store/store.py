@@ -18,6 +18,11 @@ under way wait for it to finish, and the next of them commits them all in one
 transaction. A sync to disk takes milliseconds, so this keeps concurrent
 appends from queueing behind one sync each. Every append still returns only
 once its own record is committed.
+
+Checked appends: ``append_checked`` appends a record only if a check accepts the
+records of some kinds stored since the writer last read, read in the write
+transaction that appends it, so that a decision made on what was read stands or
+is refused before any other writer can store anything (a compare-and-append).
 """
 
 from __future__ import annotations
@@ -140,6 +145,68 @@ class EventStore:
             check_name(kind, "kind"), check_name(source, "source"), canonical_payload(payload)
         )
 
+    def append_checked(
+        self,
+        kind: str,
+        source: str,
+        payload: Mapping[str, object],
+        *,
+        after: int,
+        kinds: Collection[str],
+        check: Callable[[list[Record]], None],
+    ) -> Record:
+        """Append a record only if ``check`` accepts the records of ``kinds`` stored after
+        sequence number ``after``, which it is given in sequence order: a decision made on
+        the records read up to ``after`` is made again on those that any writer, in this
+        process or another, stored since. The check runs in the write transaction that
+        appends the record, under SQLite's write lock, so nothing is stored between the
+        two. ``check`` refuses by raising: its exception propagates as it is, and nothing
+        is stored.
+
+        Raises RecordError for invalid values or at a malformed record among those read,
+        and EventStoreError if the record could not be stored. It takes a transaction of
+        its own rather than joining a group commit.
+        """
+        if isinstance(kinds, str):
+            raise TypeError("kinds is a collection of kinds, not one kind")
+        text = canonical_payload(payload)
+        kind = check_name(kind, "kind")
+        source = check_name(source, "source")
+        wanted = tuple(kinds)
+        deadline = time.monotonic() + self._timeout
+        query = _SELECT + f" WHERE seq > ? AND kind IN ({','.join('?' * len(wanted))}) ORDER BY seq"
+        with self._locked() as db:
+            try:
+                wait = deadline - time.monotonic()
+                db.execute(f"PRAGMA busy_timeout = {max(1, int(wait * 1000))}")
+                db.execute("BEGIN IMMEDIATE")
+                rows = db.execute(query, (after, *wanted)).fetchall() if wanted else []
+                later = [record_from_row(row) for row in rows]
+            except BaseException as exc:
+                self._abandon(db)
+                raise self._failed(exc) from exc
+            try:
+                check(later)
+            except BaseException:
+                self._abandon(db)
+                raise
+            try:
+                record = self._next(
+                    _head(db.execute(_HEAD).fetchone(), self._path), kind, source, text
+                )
+                db.execute(_INSERT, astuple(record))
+                db.execute("COMMIT")
+            except BaseException as exc:
+                self._abandon(db)
+                raise self._failed(exc) from exc
+        return record
+
+    def _failed(self, exc: BaseException) -> BaseException:
+        """What a failed append raises for ``exc``: an EventStoreError, or ``exc`` itself."""
+        if isinstance(exc, EventStoreError) or not isinstance(exc, Exception):
+            return exc
+        return EventStoreError(f"cannot append to the event store {self._path}: {exc}")
+
     async def append_async(self, kind: str, source: str, payload: Mapping[str, object]) -> Record:
         """``append`` for asyncio code: the write runs in a thread, not on the event loop.
 
@@ -241,31 +308,28 @@ class EventStore:
             head = _head(db.execute(_HEAD).fetchone(), self._path)
             records: list[Record] = []
             for append in batch:
-                if head.seq >= MAX_SEQ:
-                    raise EventStoreError(f"the event store {self._path} is full")
-                seq = head.seq + 1
-                # Taken under the write lock, so times follow the sequence
-                # unless the system clock is set back.
-                moment = format_time(self._clock())
-                hash_ = record_hash(
-                    prev_hash=head.hash,
-                    seq=seq,
-                    time=moment,
-                    kind=append.kind,
-                    source=append.source,
-                    payload=append.payload,
-                )
-                record = Record(
-                    seq, moment, append.kind, append.source, append.payload, head.hash, hash_
-                )
+                record = self._next(head, append.kind, append.source, append.payload)
                 db.execute(_INSERT, astuple(record))
                 records.append(record)
-                head = Checkpoint(seq, hash_)
+                head = Checkpoint(record.seq, record.hash)
             db.execute("COMMIT")
         except BaseException:
             self._abandon(db)
             raise
         return records
+
+    def _next(self, head: Checkpoint, kind: str, source: str, payload: str) -> Record:
+        """The record that follows ``head``; call in the write transaction."""
+        if head.seq >= MAX_SEQ:
+            raise EventStoreError(f"the event store {self._path} is full")
+        seq = head.seq + 1
+        # Taken under the write lock, so times follow the sequence
+        # unless the system clock is set back.
+        moment = format_time(self._clock())
+        hash_ = record_hash(
+            prev_hash=head.hash, seq=seq, time=moment, kind=kind, source=source, payload=payload
+        )
+        return Record(seq, moment, kind, source, payload, head.hash, hash_)
 
     def _connection(self) -> sqlite3.Connection:
         """The open connection; call with the lock held."""

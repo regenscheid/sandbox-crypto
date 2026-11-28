@@ -18,6 +18,7 @@ from sandbox_science.event_store import (
     Checkpoint,
     EventStore,
     EventStoreError,
+    Record,
     RecordError,
     StoreReader,
     canonical_payload,
@@ -348,6 +349,46 @@ def test_an_append_that_timed_out_is_not_stored_later(path: Path) -> None:
         assert store.append("alert", SOURCE, {"n": 3}).seq == 2
     with StoreReader(path) as reader:
         assert [record.data()["n"] for record in reader.records()] == [1, 3]
+
+
+def test_a_checked_append_decides_again_on_what_other_writers_stored_since(path: Path) -> None:
+    """A decision made on the records read up to some point is made again, in the write
+    transaction that appends its record, on the records of the kinds it rests on that
+    another writer stored since (here another connection, as another process has): it
+    stands or is refused there, and no writer stores anything between the two."""
+    decided = ("approval", "denial")
+    with EventStore(path) as store, EventStore(path, timeout=0.2) as other:
+        store.append("escalation", SOURCE, {"n": 1})
+        seen = store.head().seq
+        other.append("approval", SOURCE, {"request_seq": 1})
+        other.append("alert", SOURCE, {"n": 2})  # a kind the decision does not rest on
+        given: list[list[tuple[int, str]]] = []
+
+        def refuse(later: list[Record]) -> None:
+            given.append([(record.seq, record.kind) for record in later])
+            raise ValueError("test: request 1 was approved already")
+
+        with pytest.raises(ValueError, match="approved already"):
+            store.append_checked(
+                "denial", SOURCE, {"request_seq": 1}, after=seen, kinds=decided, check=refuse
+            )
+        assert given == [[(2, "approval")]]
+        assert store.head().seq == 3  # nothing stored
+
+        def accept(later: list[Record]) -> None:
+            given.append([(record.seq, record.kind) for record in later])
+            # It runs under the store's write lock: no other writer appends meanwhile.
+            with pytest.raises(EventStoreError, match="locked"):
+                other.append("approval", SOURCE, {"request_seq": 9})
+
+        record = store.append_checked(
+            "denial", SOURCE, {"request_seq": 5}, after=3, kinds=decided, check=accept
+        )
+        assert (record.seq, given[-1]) == (4, [])
+        assert other.append("alert", SOURCE, {"n": 3}).seq == 5
+    assert verify_store(path).ok
+    with StoreReader(path) as reader:
+        assert [r.data().get("request_seq") for r in reader.records()] == [None, 1, None, 5, None]
 
 
 def test_records_after_a_sequence_number(path: Path) -> None:
