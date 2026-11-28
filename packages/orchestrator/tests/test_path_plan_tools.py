@@ -28,6 +28,8 @@ from typing import Any, Final, cast
 import pytest
 
 from sandbox_science.contracts import WriteFileRequest
+from sandbox_science.contracts.artifact_inventory import ArtifactPublicationSource
+from sandbox_science.orchestrator.artifacts import ArtifactInventory
 from sandbox_science.orchestrator.context.history import body
 from sandbox_science.orchestrator.projects import ProjectStore, RunRecord
 from sandbox_science.orchestrator.questions import Answer, Questions
@@ -80,6 +82,7 @@ PINS: Final[list[Row]] = [
     Row("a-path-is-recorded-again-under-its-own-call-when-call-ids-repeat"),
     Row("a-path-is-recorded-again-under-its-own-call-when-an-operation-is-given-again"),
     Row("a-call-the-plan-refuses-records-no-revision-of-its-paths"),
+    Row("a-path-whose-latest-revision-keeps-only-its-hash-is-pinned-as-the-workspace-holds-it"),
 ]
 
 FINAL: Final = "One of the two cells is measured; the other is not."
@@ -501,6 +504,10 @@ async def walk_pin(row: Row, harness: Harness) -> None:
             assert "is not its latest recorded revision (revision 1 has SHA-256" in message
             assert "recording it again was refused" in message, message
             assert "Nothing is pinned" in message, message
+            # The recording's own reason says whether retrying helps; the refusal adds no
+            # advice of its own to give the path again (K1's slots, the review of K4).
+            assert "give the path again" not in message, message
+            assert "artifact's kind, reference_id, revision and sha256" in message, message
         case "a-path-is-recorded-again-under-its-own-call-when-call-ids-repeat":
             # A provider may number its calls again: each pin is recorded under the
             # loop's own operation, never under the provider's call ID alone.
@@ -563,6 +570,43 @@ async def walk_pin(row: Row, harness: Harness) -> None:
             assert resolved["sha256"] == hashlib.sha256(CHANGED).hexdigest(), resolved
             assert resolved["revision"] == 2, resolved
             assert resolved.get("recorded_again") is True, resolved
+        case "a-path-whose-latest-revision-keeps-only-its-hash-is-pinned-as-the-workspace-holds-it":
+            # The file is too large to keep, so recording kept its hash and size only; the
+            # workspace holds it as recorded, so that revision is pinned as it is, saying
+            # its bytes were not kept, and nothing is recorded again (K1, RA-31).
+            hashed_only = behind(harness, TOO_LARGE)
+            write_big = hashed_only.before
+            assert write_big is not None
+
+            async def recorded_by_hash() -> None:
+                await write_big()
+                documents = harness.documents()
+                try:
+                    ArtifactInventory(documents).record_metadata(
+                        ArtifactPublicationSource(
+                            context=harness.context(),
+                            run_id="root",
+                            tool_call="call-write-big",
+                            worker_endpoint_sha256="0" * 64,
+                        ),
+                        TABLE,
+                        sha256=hashlib.sha256(TOO_LARGE).hexdigest(),
+                        size=len(TOO_LARGE),
+                        media_type="text/csv",
+                        note="too_large",
+                    )
+                finally:
+                    documents.close()
+
+            hashed_only.before = recorded_by_hash
+            record = await harness.run("root", [*made(), hashed_only, Reply(FINAL)])
+            pinned = tool_results(record)[-1]
+            (resolved,) = cast(list[Json], pinned.get("evidence_resolved") or [{}])
+            assert resolved.get("sha256") == hashlib.sha256(TOO_LARGE).hexdigest(), pinned
+            assert resolved.get("revision") == 2, resolved
+            assert resolved.get("bytes_kept") is False, resolved
+            assert "not kept" in str(resolved.get("note")), resolved
+            assert "recorded_again" not in resolved, resolved
         case _:
             raise AssertionError(row.name)
 

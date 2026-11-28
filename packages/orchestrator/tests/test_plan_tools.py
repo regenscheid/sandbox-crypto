@@ -2145,8 +2145,10 @@ async def test_evidence_by_path_pins_only_this_sessions_kept_revisions(fixture):
         return refused.value
 
     kept = await progress({"path": "results/meta.csv"}, "meta")
-    assert "keeps no bytes" in kept.message
-    assert "publish" in kept.message
+    # Its hash and size only, which nothing here can confirm: claimed by its ID, never
+    # advised to publish again, which would keep no more of it.
+    assert "keeps its hash and size only" in kept.message
+    assert "reference_id" in kept.message
     other = await progress({"path": "sessions/other/notes.csv"}, "other")
     assert "another session's area" in other.message
     shared = await progress({"path": "shared/common.csv"}, "shared")

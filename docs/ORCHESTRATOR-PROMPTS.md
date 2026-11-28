@@ -218,10 +218,15 @@ work it leaves undone records nothing (`SessionPlans.admits_progress`, `admits_s
 It never pins an older revision: a
 path the workspace holds no file at is refused with the advice to claim a revision by its
 artifact ID, and a file that changed since its latest revision and could not be recorded
-again is refused with the recording's reason and both hashes, nothing pinned. Only a
-revision this session recorded, whose bytes are kept, is pinned by path, and a file in
-another session's area, or a shared file another session last recorded, is refused with
-the advice to claim it by its artifact ID; without a worker (a run with no publisher) a
+again is refused with the recording's reason and both hashes, nothing pinned: the reason
+says whether trying again can help (a transfer slot held, the retention quota, the file's
+size), and the refusal adds no advice to retry of its own. Only a revision this session
+recorded is pinned by path. One that keeps the file's hash and size only (a file too large
+to keep, or whose bytes the quota or the transfer slots did not admit, RA-31) is pinned as
+it is when the workspace's hash of the file is that revision's, never recorded again, and
+the result says its bytes were not kept and why (`bytes_kept: false`, `note`); without a
+workspace to confirm it, it is refused. A file in another session's area, or a shared file
+another session last recorded, is refused with the advice to claim it by its artifact ID; without a worker (a run with no publisher) a
 path is pinned to its latest recorded revision as the inventory alone knows it. A
 finish's outcome takes evidence the same way. An artifact claim
 given by ID is checked against the inventory: the revision must exist with that SHA-256

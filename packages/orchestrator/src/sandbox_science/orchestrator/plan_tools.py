@@ -1234,7 +1234,9 @@ class PlanTools:
                 claim = self._pinned(item.path, where, found)
                 claims.append(claim)
                 again = {"recorded_again": True} if found is not None and found.recorded else {}
-                resolved.append({"path": item.path, **_resolved(claim), **again})
+                resolved.append(
+                    {"path": item.path, **_resolved(claim), **again, **self._unkept(item.path)}
+                )
         return tuple(claims), resolved
 
     @staticmethod
@@ -1626,7 +1628,9 @@ class PlanTools:
         if latest is not None and not latest.deleted:
             if latest.publication.context.session_id != session:
                 return Hashed(content.sha256)
-            if latest.content_retained and latest.reference.sha256 == content.sha256:
+            if latest.reference.sha256 == content.sha256:
+                # The file as recorded, its bytes kept or its hash and size only (RA-31):
+                # recording it again would keep no more of it.
                 return Hashed(content.sha256)
         outcome = await publisher.publish(
             PublishRequest(context=publisher.context, path=workspace),
@@ -1641,12 +1645,31 @@ class PlanTools:
             )
         return Hashed(receipt.revision.sha256, recorded=receipt.revision.revision)
 
+    def _unkept(self, path: str) -> dict[str, object]:
+        """For a path pinned to a revision that keeps its hash and size only, that its
+        bytes were not kept and why (RA-31): the pin names the file the workspace holds by
+        its SHA-256, which the platform cannot read back."""
+        if self.artifacts is None:
+            return {}
+        project, session = self.context.project_id, self.context.session_id
+        found, _ = self.artifacts.recent(project, at_path=scoped_path(path, session))
+        latest = found[0] if found else None
+        if latest is None or latest.deleted or latest.content_retained:
+            return {}
+        return {
+            "bytes_kept": False,
+            "note": f"its bytes were not kept ({latest.content_note}): the pin names the file "
+            "as the workspace holds it by its SHA-256 and size, and its content cannot be "
+            "read back from the inventory",
+        }
+
     def _pinned(self, path: str, where: str, hashed: Hashed | None = None) -> PlanEvidence:
         """The evidence claim for the file at ``path``: its artifact at the revision the
         platform recorded of the file as the workspace holds it at the call (``hashed``,
         recorded again by ``_hash`` when its latest revision was not that file), or,
         without a publisher, at its latest recorded revision, with who recorded it. Only a
-        revision this session recorded, whose bytes are kept, is pinned by path; another
+        revision this session recorded is pinned by path, and one that keeps its hash and
+        size only (RA-31) only as the workspace's hash of the file confirms it; another
         session's file is claimed by its artifact ID. A file the workspace no longer holds,
         or one that changed since its latest revision and could not be recorded again, is
         refused with why: never a stale revision."""
@@ -1678,13 +1701,15 @@ class PlanTools:
                 if latest is not None and not latest.deleted
                 else "it has no recorded revision of the file"
             )
+            # The recording's reason says whether trying again can help (a slot held, the
+            # quota, the file's size): this refusal adds no advice to retry of its own.
             raise DocumentError(
                 CONFLICT,
                 f"{where}: {path} as the workspace holds it now (SHA-256 {hashed.sha256}) is "
                 f"not its latest recorded revision ({state}), and recording it again was "
-                f"refused: {hashed.refused}. Nothing is pinned: give the path again once the "
-                f"file can be recorded (publish with its path), or {by_id} at an earlier "
-                "revision",
+                f"refused: {hashed.refused.rstrip('. ')}. Nothing is pinned: {by_id} at an "
+                "earlier revision, or say in your note that the file as it is now is not "
+                "recorded",
             )
         if latest is None or latest.deleted:
             state = "was deleted" if latest is not None else "has no recorded revision"
@@ -1693,11 +1718,16 @@ class PlanTools:
                 f"{where}: {path} {state}, so there is nothing to pin; publish the file "
                 "(publish with its path) and give the path again",
             )
-        if not latest.content_retained:
+        if not latest.content_retained and (
+            hashed is None or latest.reference.sha256 != hashed.sha256
+        ):
+            # Without the workspace's hash of the file, nothing confirms the hash the
+            # sandbox reported (RA-31).
             raise DocumentError(
                 CONFLICT,
-                f"{where}: {path}'s latest revision keeps no bytes, so its hash cannot be "
-                "checked; publish the file (publish with its path) and give the path again",
+                f"{where}: {path}'s latest revision {latest.reference.revision} keeps its hash "
+                f"and size only (its bytes were not kept: {latest.content_note}), and this "
+                f"run cannot read the workspace to confirm it: {by_id}",
             )
         source = latest.publication
         if source.context.session_id != session:
