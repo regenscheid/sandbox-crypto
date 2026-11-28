@@ -127,6 +127,7 @@ pytestmark = pytest.mark.slow
 DELEGATION = "dlg-" + "c" * 24
 LIMITS = ChildLimits(cpu_millicores=2000, memory_mib=4096, scratch_disk_mib=20480)
 """What the fake worker's child environments may use (CE-3)."""
+UNREACHABLE = "cannot reach the worker: synthetic"
 
 
 # The fake worker side.
@@ -165,6 +166,11 @@ class ChildService:
     gone: set[str] = field(default_factory=set[str])
     """Child environments whose sandbox was deleted: the worker's reads of them answer
     that there is no such environment, as it does once it gave one up."""
+    pending: bool = False
+    """Whether a new child environment stays ``creating``, as one still being placed."""
+    unreachable: bool = False
+    """Whether the worker's reads of a child environment fail as an unreachable worker's
+    do; its other routes still answer."""
 
     def delete(self, environment_id: str) -> None:
         """The child environment's sandbox is deleted under its run."""
@@ -204,7 +210,9 @@ class ChildService:
             limits=LIMITS,
         )
         settled = (
-            made.model_copy(update={"phase": "ready", "ready_at": now, "isolation_tier": 3})
+            made
+            if self.pending
+            else made.model_copy(update={"phase": "ready", "ready_at": now, "isolation_tier": 3})
             if self.ready
             else made.model_copy(
                 update={
@@ -388,6 +396,8 @@ class ChildService:
     async def child_environment(
         self, environment_id: str, context: ExecutionContext
     ) -> ChildEnvironment:
+        if self.unreachable:
+            raise WorkerAPIError(ErrorKind.UNAVAILABLE, UNREACHABLE)
         if environment_id not in self.made:
             raise WorkerAPIError(ErrorKind.NOT_FOUND, f"no child environment {environment_id!r}")
         return self.made[environment_id]
@@ -469,6 +479,8 @@ class ChildService:
                 body = ChildEnvironmentEnd.model_validate_json(await request.read())
                 self.fenced(body.context)
                 return _json(self.end(environment_id, body))
+            if self.unreachable:
+                raise WorkerAPIError(ErrorKind.UNAVAILABLE, UNREACHABLE)
             return _json(self.made[environment_id])
         except (WorkerAPIError, WorkerError) as error:
             self.refusals.append(error.message)
@@ -1881,3 +1893,86 @@ async def test_a_child_in_its_own_environment_has_the_same_write_area(
     # The parent reads it by the path the child named.
     read = json.loads(results(root)[-1])
     assert (read["path"], read["content"]) == (f"{area}/notes.md", "all ones\n")
+
+
+# A reopening's new environment, waited for before the reopening commits (PD-46).
+
+
+async def _never_run(child: Child, stop: asyncio.Event) -> ChildEnd:
+    raise AssertionError("nothing runs: only the reopening's environment is made")
+
+
+async def _released_task(service: ChildService, place: ChildPlacement, parent: str) -> Delegation:
+    """An accepted task whose own environment its acceptance released: its record as a
+    reopening reads it."""
+    first = await place.admit(DELEGATION, [])
+    service.end(
+        first.environment_id,
+        ChildEnvironmentEnd(context=SESSION_CONTEXT, reason="delegation_ended"),
+    )
+    return Delegation(
+        delegation_id=DELEGATION,
+        parent=parent,
+        run="20261015T120001000000Z-task",
+        kind="task",
+        brief={"task": "Tabulate a^16 mod 17."},
+        started_at=datetime.now(UTC),
+        environment_id=first.environment_id,
+    )
+
+
+async def test_a_reopenings_wait_ends_its_environment_when_the_run_stops(
+    tmp_path: Path, service: ChildService
+) -> None:
+    """The parent's run is stopped while its reopening of an accepted task waits for the
+    new environment: the environment is ended before the stop goes on, not left up until
+    the worker's sweep (the second re-check of K4)."""
+    made, _, projects, documents = _delegations(tmp_path, _never_run)
+    try:
+        made.placement = ChildPlacement(service, SESSION_CONTEXT, poll_seconds=0.01)
+        accepted = await _released_task(service, made.placement, made.parent)
+        service.pending = True  # placed, never made ready
+        waiting = asyncio.create_task(
+            made._environment_again(accepted, "20261015T120002000000Z-again")
+        )
+        for _ in range(500):
+            if len(service.made) == 2:
+                break
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.05)  # polled while it is still creating
+        assert not waiting.done()
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+        (new,) = [e for e in service.made.values() if e.environment_id != accepted.environment_id]
+        assert (service.ended[-1], service.reasons[-1]) == (new.environment_id, "abandoned")
+    finally:
+        documents.close()
+        projects.close()
+
+
+async def test_a_reopenings_wait_the_worker_fails_refuses_it_in_plain_words(
+    tmp_path: Path, service: ChildService
+) -> None:
+    """The worker fails while the reopening waits for the new environment: the reopening
+    is refused, saying so and that the message can be sent again, and the environment is
+    ended, not left up until the worker's sweep (the second re-check of K4)."""
+    made, _, projects, documents = _delegations(tmp_path, _never_run)
+    try:
+        made.placement = ChildPlacement(service, SESSION_CONTEXT, poll_seconds=0.01)
+        accepted = await _released_task(service, made.placement, made.parent)
+        service.pending, service.unreachable = True, True
+        environment, fresh, refused = await made._environment_again(
+            accepted, "20261015T120002000000Z-again"
+        )
+        assert (environment, fresh) == (None, False)
+        assert refused is not None
+        assert refused[0] == "unavailable"
+        assert "the worker failed while the new one made for its reopening" in refused[1]
+        assert UNREACHABLE in refused[1]
+        assert "send the message again" in refused[1]
+        (new,) = [e for e in service.made.values() if e.environment_id != accepted.environment_id]
+        assert (service.ended[-1], service.reasons[-1]) == (new.environment_id, "abandoned")
+    finally:
+        documents.close()
+        projects.close()

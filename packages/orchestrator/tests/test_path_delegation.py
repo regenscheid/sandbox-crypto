@@ -1182,6 +1182,7 @@ RETURNS: Final[list[Walk]] = [
     Walk("a-reopening-its-message-refuses-makes-no-environment-and-uses-up-nothing"),
     Walk("a-reopening-whose-new-environment-is-never-ready-leaves-the-task-accepted"),
     Walk("a-reopening-whose-new-environment-cannot-run-the-projects-work-leaves-it-accepted"),
+    Walk("a-reopening-whose-wait-the-worker-fails-leaves-the-task-accepted"),
 ]
 """Not walked here: a task past ``review_max`` (60 s at least, and a CLI run reads the
 system clock; ``test_parent_review`` walks it on the hook with a fake clock)."""
@@ -1584,6 +1585,8 @@ async def test_the_return_path(
         await reopening_never_ready(delegating, verdicts, service)
     elif row.name.startswith("a-reopening-whose-new-environment-cannot-run"):
         await reopening_below_tier(delegating, verdicts, service, monkeypatch)
+    elif row.name.startswith("a-reopening-whose-wait-the-worker-fails"):
+        await reopening_wait_fails(delegating, verdicts, service)
     else:
         await walk_return(row, delegating, verdicts, service)
     verdicts.settle()
@@ -1800,6 +1803,68 @@ async def reopening_below_tier(
         "refused",
         "cannot run the project's work" in message
         and "isolation_insufficient" in message
+        and "send the message again" in message,
+        answers[3:4],
+    )
+    seeded = [r for r in service.requests if r.seeds]
+    made = {c.delegation_id: c for c in service.made.values()}
+    tried = made.get(seeded[0].delegation_id) if seeded else None
+    ends = dict(zip(service.ended, service.reasons, strict=True))
+    verdicts.check(
+        "released",
+        tried is not None and ends.get(tried.environment_id) == "abandoned",
+        (tried, ends),
+    )
+    sent = cast(Json, answers[4].get("reopened") or {}) if len(answers) > 4 else {}
+    verdicts.check("again", sent.get("result") == 2, answers[4:5])
+    found = delegation(harness, task)
+    verdicts.check(
+        "accepted",
+        (found.results, found.ended, found.review) == (2, "returned", "accepted"),
+        (found.results, found.ended, found.review),
+    )
+
+
+async def reopening_wait_fails(harness: Harness, verdicts: Verdicts, service: ChildService) -> None:
+    """A task in an environment of its own returns and its parent accepts it, which
+    releases the environment; while its reopening waits for the new one, the worker fails
+    its reads, so the reopening is refused in plain words, not with the worker's error,
+    the new environment ended, and the task stays accepted with its result; the message
+    sent again, once the worker answers, reopens it (the second re-check of K4)."""
+    configure(harness, depth=1, child_environments="tasks")
+
+    async def away() -> None:
+        service.unreachable = True
+
+    async def back() -> None:
+        service.unreachable = False
+
+    first_try = on_first("message_child", text=FEEDBACK)
+    first_try.before = away
+    second_try = on_first("message_child", text=FEEDBACK)
+    second_try.before = back
+    _, root = await drive(
+        harness,
+        "root",
+        [
+            Reply(calls=[call("delegate", task=TASK_TEXT)]),
+            waiting(),
+            on_first("accept_delegation"),
+            first_try,
+            second_try,
+            waiting(),
+            Reply(FINAL),
+        ],
+        routed={TASK_TEXT: TABLE_THEN_AGAIN},
+    )
+    (task,) = started(root)
+    answers = tool_results(root)
+    error = cast(Json, answers[3].get("error") or {})
+    message = str(error.get("message"))
+    verdicts.check(
+        "refused",
+        error.get("kind") == "unavailable"
+        and "the worker failed while the new one made for its reopening" in message
         and "send the message again" in message,
         answers[3:4],
     )

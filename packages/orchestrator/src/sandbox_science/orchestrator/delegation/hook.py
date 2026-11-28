@@ -67,7 +67,7 @@ from sandbox_science.contracts import (
     write_area,
 )
 from sandbox_science.contracts.child_environments import ChildLimits, RetainedFile
-from sandbox_science.orchestrator.aio import held, threaded
+from sandbox_science.orchestrator.aio import held, owned, threaded
 from sandbox_science.orchestrator.context.history.collections import Collection, Members
 from sandbox_science.orchestrator.continuity.blueprints import Blueprint
 from sandbox_science.orchestrator.control import ControlError
@@ -1126,10 +1126,12 @@ class Delegations(TurnHook):
         it can have none, which refuses the reopening. A new one is waited for until the
         worker makes it ready, and its isolation tier in effect is then checked as a run's
         start checks it (``tier_refusal``, CE-10): one that never is ready, or cannot run
-        the project's work, refuses the reopening, saying so, is released, and the task
-        stays accepted. The worker keeps one environment a key, whatever its phase, so
-        each reopening's attempt has its own key, its run's: an environment ended for an
-        attempt that did not happen (``unused``) never stands in the way of the next."""
+        the project's work, or whose wait the worker fails, refuses the reopening, saying
+        so, is released, and the task stays accepted; when the parent's run stops during
+        the wait, it is released before the stop goes on. The worker keeps one environment
+        a key, whatever its phase, so each reopening's attempt has its own key, its run's:
+        an environment ended for an attempt that did not happen (``unused``) never stands
+        in the way of the next."""
         placement, environment_id = self.placement, found.environment_id
         if placement is None or environment_id is None:
             return None, False, (UNAVAILABLE, "this run has no environments of their own")
@@ -1166,20 +1168,40 @@ class Delegations(TurnHook):
         # The reopening waits for its environment: one that never becomes ready fails the
         # reopening, not the task, which stays accepted with its results (the re-check of
         # K4); the worker, or the wait past its ready_by, has ended it.
-        ready = await placement.ready(made.environment_id) if made.phase in LIVE_PHASES else made
-        # A ready one on a node without the runtime the project needs is not ready for it:
-        # the run's start would refuse it and end the task failed, which no message could
-        # reopen again (the second re-check of K4).
-        below = (
-            await self.tier_refusal(made.environment_id)
-            if ready.phase == "ready" and self.tier_refusal is not None
-            else None
-        )
+        new = ReopenPlan(run, self.limits.cap, environment=made.environment_id, fresh=True)
+        try:
+            ready = (
+                await placement.ready(made.environment_id) if made.phase in LIVE_PHASES else made
+            )
+            # A ready one on a node without the runtime the project needs is not ready for
+            # it: the run's start would refuse it and end the task failed, which no message
+            # could reopen again (the second re-check of K4).
+            below = (
+                await self.tier_refusal(made.environment_id)
+                if ready.phase == "ready" and self.tier_refusal is not None
+                else None
+            )
+        except asyncio.CancelledError:
+            # The parent's run stopped while the reopening waited: what was made for it is
+            # ended first, not left up until the worker's sweep (the second re-check of K4).
+            await owned(self.unused(new))
+            raise
+        except WorkerAPIError as error:
+            await self.unused(new)
+            return (
+                None,
+                False,
+                (
+                    UNAVAILABLE,
+                    "its environment was released when it was accepted, and the worker failed "
+                    f"while the new one made for its reopening was made ready ({error.message}), "
+                    "so it was released; the task stays accepted with its results: send the "
+                    "message again to try again",
+                ),
+            )
         if ready.phase != "ready" or below is not None:
             if ready.phase in LIVE_PHASES:
-                await self.unused(
-                    ReopenPlan(run, self.limits.cap, environment=made.environment_id, fresh=True)
-                )
+                await self.unused(new)
             why = (
                 f"cannot run the project's work ({below})"
                 if below is not None
