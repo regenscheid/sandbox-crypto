@@ -2742,3 +2742,46 @@ async def test_changes_too_many_for_one_read_are_shown_in_parts_before_the_plan_
     assert sorted(seen) == sorted(f"step-{i}" for i in range(60))
     assert len(seen) == len(set(seen))
     await f.adapter.check_dispatch("effect")
+
+
+def test_a_users_chat_message_settles_a_limit_only_as_a_run_received_it(fixture) -> None:
+    """``settled_by`` by a chat message's ID names one the user wrote that a run of the
+    session received: delivered, never refused or held, and held by the run's archive as
+    the user's own words by the ledger's one rule, not merely by an author that is not the
+    platform's (the second re-check of K4)."""
+    from sandbox_science.orchestrator.notices import SUPERVISOR
+    from sandbox_science.orchestrator.runstate import RunState
+
+    f = fixture
+    run = "20261128T120000000000Z-run-settled"
+    state = RunState(f.projects.control)
+    for chat in ("m-user", "m-refused", "m-held", "m-unread"):
+        state.post("p", "s", chat, "Stop at the 16 GiB ceiling; do not go past it.", author="u")
+    state.post("p", "s", "m-platform", "Continue the research.", author=SUPERVISOR)
+    state.refuse("p", "s", ["m-refused"], "the session's budget is spent")
+    state.hold("p", "s", ["m-held"])
+    state.deliver("p", "s", ["m-user", "m-platform", "m-unread"], run)
+    # The run's archive holds two of those it received as its user messages.
+    with f.projects.control.write() as tx:
+        for position, chat in enumerate(("m-user", "m-platform"), start=1):
+            tx.sql.execute(
+                "INSERT INTO archive_messages (project, message_id, session, position, run, "
+                "created, role, kind, content, refs) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (
+                    "p",
+                    f"msg-{position:016x}",
+                    "s",
+                    position,
+                    run,
+                    "2026-11-28T12:00:00+00:00",
+                    "user",
+                    "user",
+                    "Stop at the 16 GiB ceiling; do not go past it.",
+                    json.dumps([chat]),
+                ),
+            )
+    settled = f.adapter._settled
+    assert settled("m-user")
+    assert settled("msg-0000000000000001")
+    for not_the_users in ("m-refused", "m-held", "m-unread", "m-platform", "m-unknown"):
+        assert not settled(not_the_users), not_the_users

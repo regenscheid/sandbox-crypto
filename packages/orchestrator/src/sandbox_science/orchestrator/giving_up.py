@@ -220,7 +220,7 @@ def gaps(
         named = (
             f" ({question} is not a question of this session)"
             if question
-            else f" ({said} is not a message the user wrote in this session)"
+            else f" ({said} is not a message of the user's that a run of this session received)"
             if said
             else ""
         )

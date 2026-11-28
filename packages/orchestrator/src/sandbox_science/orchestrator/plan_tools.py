@@ -1487,36 +1487,38 @@ class PlanTools:
     def _settled(self, message: str) -> bool:
         """Whether ``message`` is one of the session's messages in the user's own words, by
         the ledger's one rule of them (``written_by``): an archive ID (``msg-…``) of the
-        user's chat message or task, or a chat message's ID the user wrote."""
+        user's chat message or task; or a chat message's ID, of one delivered to a run of
+        the session, never one refused or held, that the run's archive holds as the user's
+        own words, a chat message or a task made of it, so that the user is known by the
+        record of what they said, not by its author's not being the platform's (the second
+        re-check of K4)."""
         # The ledger's provenance reads the archive, whose history imports this module.
         from .ledger.provenance import written_by
-        from .notices import PLATFORM_AUTHORS
 
         scope = self.authority.scope
+        project, session = scope.project_id, scope.session_id
         with self.plans.documents.control.read() as tx:
             db = tx.sql
             row = db.execute(
                 "SELECT session FROM archive_messages WHERE project=? AND message_id=?",
-                (scope.project_id, message),
+                (project, message),
             ).fetchone()
             if row is not None:
-                return (
-                    row[0] == scope.session_id
-                    and written_by(db, scope.project_id, message) == "user"
-                )
-            return (
-                db.execute(
-                    "SELECT 1 FROM session_messages WHERE project_id=? AND session_id=? "
-                    "AND message_id=? AND author NOT IN (SELECT value FROM json_each(?))",
-                    (
-                        scope.project_id,
-                        scope.session_id,
-                        message,
-                        json.dumps(sorted(PLATFORM_AUTHORS)),
-                    ),
-                ).fetchone()
-                is not None
-            )
+                return row[0] == session and written_by(db, project, message) == "user"
+            delivered = db.execute(
+                "SELECT 1 FROM session_messages WHERE project_id=? AND session_id=? "
+                "AND message_id=? AND state='delivered'",
+                (project, session, message),
+            ).fetchone()
+            if delivered is None:
+                return False
+            received = db.execute(
+                "SELECT a.message_id FROM archive_messages a, json_each(a.refs) r "
+                "WHERE a.project=? AND a.session=? AND a.kind IN ('user','task') "
+                "AND r.value=? ORDER BY a.position LIMIT 8",
+                (project, session, message),
+            ).fetchall()
+            return any(written_by(db, project, str(found)) == "user" for (found,) in received)
 
     def _asked(self, question: str) -> bool:
         """Whether ``question`` is one of the session's questions to the user, open or
