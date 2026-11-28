@@ -23,6 +23,7 @@ for S3 backing.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import errno
 import hashlib
@@ -32,7 +33,7 @@ import tempfile
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Final, Literal
+from typing import Any, Final, Literal, cast
 
 import pytest
 import pytest_asyncio
@@ -42,6 +43,7 @@ from aiohttp.test_utils import TestServer
 from sandbox_science.contracts import ErrorKind, PublishRequest, WriteFileRequest
 from sandbox_science.contracts.artifact_inventory import ArtifactRevision
 from sandbox_science.contracts.slots import HELD_SECONDS
+from sandbox_science.contracts.worker import TERMINAL_STATES
 from sandbox_science.orchestrator import artifact_s3
 from sandbox_science.orchestrator.artifact_config import install as configure
 from sandbox_science.orchestrator.artifact_publisher import (
@@ -60,6 +62,7 @@ from sandbox_science.orchestrator.delegation.outcome import Outcome
 from sandbox_science.orchestrator.documents import DocumentError, DocumentStore
 from sandbox_science.orchestrator.file_settings import ProjectFiles
 from sandbox_science.orchestrator.held_transfers import release
+from sandbox_science.orchestrator.jobs import JobTools
 from sandbox_science.orchestrator.loop import Transcript
 from sandbox_science.orchestrator.recording import FileRecorder
 from sandbox_science.orchestrator.tools import Toolbox, ToolOutcome
@@ -67,7 +70,7 @@ from sandbox_science.orchestrator.upload_streams import acquire
 from sandbox_science.orchestrator.uploads import UserUploads
 from sandbox_science.orchestrator.view_image import ImageViewer
 from sandbox_science.orchestrator.worker_client import WorkerClient
-from sandbox_science.testing import FakeClock
+from sandbox_science.testing import FakeClock, eventually
 from sandbox_science.worker.app import create_app
 from sandbox_science.worker.artifacts import Blobs
 from sandbox_science.worker.backends import LocalBackend
@@ -667,6 +670,185 @@ async def test_a_transfer_refused_after_its_room_was_checked_is_recorded_without
     replayed = await recording.toolbox.call(call, "op1", model="gateway-model")
     (entry,) = replayed.record["recorded_files"]["files"]
     assert (entry["revision"], entry["content_retained"]) == (head.reference.revision, False)
+    # The refusal said retrying helps: once the slots free, the next point keeps the bytes.
+    _sql(recording.documents, "DELETE FROM artifact_transfers WHERE operation GLOB 'other-*'")
+    later = await recording.call("shell", script="true")
+    (kept,) = later.record["recorded_files"]["kept_later_files"]
+    assert (kept["path"], kept["kept_for"]) == ("table.txt", head.reference.revision)
+    assert recording.head("table.txt").content_retained
+
+
+def _busy(recording: Recording) -> list[str]:
+    """Two transfers in progress hold the project's two slots: made just now, with no run
+    holding the session's lease, so that a refusal says retrying helps. Their identities."""
+    return [
+        recording.inventory.reserve_transfer("p1", 10, "a" * 64, actor="s9", operation=f"busy-{n}")
+        for n in (1, 2)
+    ]
+
+
+async def _free_once_tried(recording: Recording, identity: str) -> None:
+    """Free the slot ``identity`` holds once a publication is pinned, so has met the
+    slots full: its reservation is tried right after its pin."""
+
+    def pinned() -> bool:
+        with recording.documents.control.read() as tx:
+            found = tx.sql.execute("SELECT 1 FROM artifact_operations WHERE state='transfer'")
+            return found.fetchone() is not None
+
+    await eventually(pinned, timeout=30)
+    await asyncio.sleep(0.2)
+    recording.inventory.release_transfer("p1", identity, installed=None)
+
+
+async def test_a_file_a_busy_slot_left_with_its_hash_keeps_its_bytes_at_the_next_point(
+    recording: Recording,
+) -> None:
+    """Transfers in progress hold both slots, so a file a call writes is recorded by its
+    hash and size: no final answer. While the slots stay busy the file waits; at the run's
+    next recording point after one frees, a call that writes nothing included, the
+    recorder keeps its bytes, a new revision of the same bytes, attributed to the call
+    that wrote it, which that point's record names as kept later and the result check
+    pins."""
+    busy = _busy(recording)
+    written = await recording.call("write_file", path="table.txt", content="5 5 5\n")
+    first = recording.head("table.txt")
+    assert (first.content_retained, first.content_note) == (False, "admission")
+    waited = await recording.call("shell", script="true")
+    assert "recorded_files" not in waited.record  # still no slot: it waits
+    recording.inventory.release_transfer("p1", busy[0], installed=None)
+    later = await recording.call("shell", script="true")
+    (kept,) = later.record["recorded_files"]["kept_later_files"]
+    head = recording.head("table.txt")
+    assert head.content_retained
+    assert head.reference.revision == first.reference.revision + 1
+    assert head.reference.sha256 == first.reference.sha256
+    assert recording.inventory.content("p1", head.reference) == b"5 5 5\n"
+    assert (kept["revision"], kept["kept_for"]) == (head.reference.revision, 1)
+    assert head.publication.tool_call == first.publication.tool_call
+    outcome = Outcome(task=True)
+    for record in (written.record, later.record):
+        await outcome.observe_tool(Transcript(context=AgentContext(messages=[])), record)
+    answer = json.loads(
+        (await outcome.submit(json.dumps({**DONE, "result_files": ["table.txt"]})))[0]
+    )
+    assert "error" not in answer, answer
+    (pinned,) = outcome.pinned
+    assert (pinned["revision"], pinned["content_retained"]) == (head.reference.revision, True)
+    again = await recording.call("shell", script="true")
+    assert "recorded_files" not in again.record  # kept once
+
+
+async def test_a_jobs_file_its_background_recording_left_with_its_hash_keeps_its_bytes(
+    recording: Recording,
+) -> None:
+    """An ended job's files are recorded in the background (lane K7) and can meet slots
+    other transfers hold. A file that recording kept by its hash waits as a call's does:
+    the run's next recording point keeps its bytes, attributed to the job."""
+    client = recording.toolbox.client
+    jobs = JobTools(client, CONTEXT, run_id="run1")
+    jobs.recorder = recording.recorder
+    await jobs.start({"script": "echo 42 > n.txt", "purpose": "write n",
+                      "expected_progress": "none"}, "op-job")  # fmt: skip
+    (job,) = (await client.jobs(CONTEXT, limit=10)).jobs
+
+    async def ended() -> bool:
+        execution = await client.get(job.execution_id, project_id="p1")
+        return execution.state in TERMINAL_STATES
+
+    await eventually(ended, timeout=30)
+    busy = _busy(recording)
+    (notice,) = await jobs.notices()
+    assert cast(dict[str, Any], notice["recorded_files"])["without_content"] == 1
+    recording.inventory.release_transfer("p1", busy[0], installed=None)
+    later = await recording.call("shell", script="true")
+    (kept,) = later.record["recorded_files"]["kept_later_files"]
+    assert kept["path"] == "n.txt"
+    head = recording.head("n.txt")
+    assert head.content_retained
+    assert head.publication.execution_id == job.execution_id
+    assert recording.inventory.content("p1", head.reference) == b"42\n"
+
+
+async def test_a_publish_waits_for_a_slot_transfers_in_progress_hold(
+    recording: Recording,
+) -> None:
+    """The agent's publish meets both slots held by transfers in progress, as a job's
+    files recorded in the background may hold them: it waits for one, and keeps the
+    file's bytes, instead of answering with a refusal. Past its wait, the refusal says
+    to retry once they finish, never that retrying will not help."""
+    await recording.call("write_file", path="table.txt", content="6 6\n")
+    busy = _busy(recording)
+    publisher = recording.toolbox.artifacts
+    assert publisher is not None
+    publisher.transfer_poll = 0.05
+    freeing = asyncio.create_task(_free_once_tried(recording, busy[0]))
+    published = await recording.call("publish", path="table.txt")
+    await freeing
+    assert "error" not in json.loads(published.text), published.text
+    busy.append(
+        recording.inventory.reserve_transfer("p1", 1, "b" * 64, actor="s9", operation="busy-3")
+    )
+    publisher.transfer_wait = 0.2
+    refused = await recording.call("publish", path="table.txt")
+    error = json.loads(refused.text)["error"]
+    assert error["kind"] == "unavailable"
+    assert error["message"].endswith("they are in progress: retry when they finish")
+
+
+async def test_a_result_file_a_busy_slot_left_with_its_hash_is_pinned_with_its_bytes(
+    recording: Recording,
+) -> None:
+    """A delegated run's result file recorded by its hash while transfers in progress
+    held the slots: submit_result first keeps the bytes of the files that wait, waiting
+    for a slot, so that the result pins the revision with them."""
+    busy = _busy(recording)
+    written = await recording.call("write_file", path="table.txt", content="7 7\n")
+    assert not recording.head("table.txt").content_retained
+    publisher = recording.toolbox.artifacts
+    assert publisher is not None
+    publisher.transfer_poll = 0.05
+    outcome = Outcome(task=True)
+    outcome.keeper = recording.recorder.keep_now
+    await outcome.observe_tool(Transcript(context=AgentContext(messages=[])), written.record)
+    freeing = asyncio.create_task(_free_once_tried(recording, busy[0]))
+    text, _ = await outcome.submit(json.dumps({**DONE, "result_files": ["table.txt"]}))
+    await freeing
+    assert "error" not in json.loads(text), text
+    head = recording.head("table.txt")
+    assert head.content_retained
+    (pinned,) = outcome.pinned
+    assert (pinned["revision"], pinned["content_retained"]) == (head.reference.revision, True)
+
+
+async def test_a_kept_revision_heard_of_late_never_puts_older_bytes_back() -> None:
+    """The result check hears of a kept revision at submit_result, after the run's later
+    calls: it follows only the revision whose bytes it kept (``kept_for``), so a later
+    revision of the path stays the one pinned, and one the check never saw, such as a
+    job's file, is taken."""
+
+    def entry(path: str, revision: int, kept: bool) -> dict[str, Any]:
+        return {"path": path, "artifact_id": f"artifact-{path[0]}", "revision": revision,
+                "sha256": "a" * 64, "size": 4, "content_retained": kept, "deleted": False,
+                "reproduced": False}  # fmt: skip
+
+    outcome = Outcome(task=True)
+    transcript = Transcript(context=AgentContext(messages=[]))
+    for files in ([entry("table.txt", 1, False)], [entry("table.txt", 3, True)]):
+        await outcome.observe_tool(transcript, {"recorded_files": {"files": files}})
+    late = [
+        {**entry("table.txt", 2, True), "kept_for": 1},
+        {**entry("n.txt", 2, True), "kept_for": 1},
+    ]
+
+    async def keeper() -> list[dict[str, Any]]:
+        return late
+
+    outcome.keeper = keeper
+    text, _ = await outcome.submit(json.dumps({**DONE, "result_files": ["table.txt", "n.txt"]}))
+    assert "error" not in json.loads(text), text
+    pinned = {str(found["path"]): found["revision"] for found in outcome.pinned}
+    assert pinned == {"table.txt": 3, "n.txt": 2}
 
 
 async def test_a_file_written_but_not_recorded_is_named_so_by_the_result_check(

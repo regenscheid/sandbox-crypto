@@ -8,11 +8,18 @@ import logging
 import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, TypeVar
+from typing import Any, Final, TypeVar
 
 from pydantic import ValidationError
 
-from sandbox_science.contracts import ArtifactRef, ErrorKind, ExecutionContext, PublishRequest
+from sandbox_science.contracts import (
+    SYSTEM_CLOCK,
+    ArtifactRef,
+    Clock,
+    ErrorKind,
+    ExecutionContext,
+    PublishRequest,
+)
 from sandbox_science.contracts.artifact_inventory import (
     ArtifactPublicationSource,
     ArtifactReceipt,
@@ -38,6 +45,14 @@ from .worker_client import WorkerAPIError, WorkerClient
 
 _T = TypeVar("_T")
 _log = logging.getLogger(__name__)
+
+TRANSFER_WAIT_SECONDS: Final = 120.0
+"""The longest a publication made on request (``publish``, a delegated run's result files)
+waits for a transfer slot or quota that transfers in progress hold, before its refusal
+says to retry when they finish; recording does not wait, and keeps a file's bytes later
+(``FileRecorder``)."""
+TRANSFER_POLL_SECONDS: Final = 0.5
+"""How often a publication waiting for a transfer slot tries again."""
 
 
 @dataclass(frozen=True)
@@ -73,10 +88,13 @@ class ArtifactPublisher:
         *,
         run_id: str,
         alias: str | None = None,
+        clock: Clock = SYSTEM_CLOCK,
     ) -> None:
         self.inventory, self.client, self.context = inventory, client, context
         self.run_id, self.alias = run_id, alias
         self.endpoint = client.base_url
+        self.clock = clock
+        self.transfer_wait, self.transfer_poll = TRANSFER_WAIT_SECONDS, TRANSFER_POLL_SECONDS
         self._owner = OwnedExecutor(8, "artifact-inventory")
 
     async def drain_retention(self, *, limit: int = 8) -> RetentionDrain:
@@ -177,11 +195,14 @@ class ArtifactPublisher:
         worker: ArtifactRef,
         note: ContentNote,
         media_type: str | None = None,
+        *,
+        replaces: ArtifactRevisionRef | None = None,
     ) -> ArtifactReceipt:
-        """Record a pinned transfer the store refused by its snapshot's hash and size."""
+        """Record a pinned transfer the store refused by its snapshot's hash and size;
+        with ``replaces``, only while that revision is still its path's head."""
         return await self._sql(
             lambda: self.inventory.finish_unretained(
-                source, operation, path, media_type, worker, note
+                source, operation, path, media_type, worker, note, replaces=replaces
             )
         )
 
@@ -254,9 +275,18 @@ class ArtifactPublisher:
         model: str | None = None,
         attribution: dict[str, Any] | None = None,
         max_bytes: int | None = None,
+        wait: float = 0.0,
+        keeps: ArtifactRevisionRef | None = None,
     ) -> ArtifactPublicationOutcome:
         """Reserve, snapshot once, pin the known outcome, then verify/retain exact bytes,
-        at most ``max_bytes`` of them (the inventory's limit when lower or not given)."""
+        at most ``max_bytes`` of them (the inventory's limit when lower or not given).
+
+        A transfer the slots or the quota refuse while transfers in progress hold them
+        waits for them, up to ``wait`` seconds (``_reserve``): a publication made on
+        request waits ``transfer_wait``, recording none. With
+        ``keeps``, a revision that kept only its file's hash and size, the publication
+        keeps those bytes: the snapshot must have that hash and size, and the commit
+        follows that revision only while it is its path's head."""
         if request.context != self.context:
             raise ValueError("artifact publisher context differs")
         if not self._owner.admits:
@@ -271,7 +301,9 @@ class ArtifactPublisher:
         source = self.source(tool_call, model, **(attribution or {}))
         limit = self.inventory.limits.artifact_bytes
         bound = limit if max_bytes is None else max(0, min(max_bytes, limit))
-        return await self._owner.submit(self._publish(request, operation, source, bound))
+        return await self._owner.submit(
+            self._publish(request, operation, source, bound, wait=wait, keeps=keeps)
+        )
 
     def _binding(self) -> None:
         if self.client.base_url != self.endpoint:
@@ -283,8 +315,11 @@ class ArtifactPublisher:
         operation: str,
         source: ArtifactPublicationSource,
         bound: int,
+        *,
+        wait: float = 0.0,
+        keeps: ArtifactRevisionRef | None = None,
     ) -> ArtifactPublicationOutcome:
-        outcome = await self._capture(request, operation, source, bound)
+        outcome = await self._capture(request, operation, source, bound, wait=wait, keeps=keeps)
         # The successful scientific receipt is final before best-effort delivery.
         # No ACK exception can enter the capture's held-outcome handler below.
         if outcome.receipt.state == "recorded":
@@ -292,7 +327,14 @@ class ArtifactPublisher:
         return outcome
 
     async def _capture(
-        self, request: PublishRequest, operation: str, source: ArtifactPublicationSource, bound: int
+        self,
+        request: PublishRequest,
+        operation: str,
+        source: ArtifactPublicationSource,
+        bound: int,
+        *,
+        wait: float = 0.0,
+        keeps: ArtifactRevisionRef | None = None,
     ) -> ArtifactPublicationOutcome:
         worker: ArtifactRef | None = None
         transfer: str | None = None
@@ -340,15 +382,12 @@ class ArtifactPublisher:
             self._binding()
             if snapshot.size > bound:
                 raise ValueError("artifact exceeds retained byte allowance")
-            transfer = await self._sql(
-                lambda: self.inventory.reserve_transfer(
-                    self.context.project_id,
-                    snapshot.size,
-                    snapshot.sha256,
-                    actor=self.context.session_id,
-                    operation=operation,
+            if keeps is not None and (snapshot.sha256, snapshot.size) != (keeps.sha256, keeps.size):
+                raise ValueError(
+                    f"{request.path} no longer holds the bytes revision {keeps.revision} "
+                    "recorded by their hash"
                 )
-            )
+            transfer = await self._reserve(snapshot, operation, wait)
             staged = await self._sql(
                 lambda: self.inventory.blobs.writer(Blob(snapshot.sha256, snapshot.size))
             )
@@ -371,6 +410,7 @@ class ArtifactPublisher:
                     b"",
                     blob=blob,
                     transfer=reservation,
+                    replaces=keeps,
                 )
             )
             committed = True
@@ -427,6 +467,29 @@ class ArtifactPublisher:
                 await self._sql(staged.discard)
             if transfer is not None and not committed:
                 await self._release(transfer, installed)
+
+    async def _reserve(self, snapshot: ArtifactSnapshot, operation: str, wait: float) -> str:
+        """A transfer reservation for ``snapshot``'s bytes. A refusal that says retrying
+        helps, since transfers in progress hold the slots or the quota, is tried again
+        every ``transfer_poll`` seconds for up to ``wait``, while the publisher admits
+        work; the last refusal is raised."""
+        deadline = self.clock.monotonic() + max(0.0, wait)
+        while True:
+            try:
+                return await self._sql(
+                    lambda: self.inventory.reserve_transfer(
+                        self.context.project_id,
+                        snapshot.size,
+                        snapshot.sha256,
+                        actor=self.context.session_id,
+                        operation=operation,
+                    )
+                )
+            except TransferRefusedError as refusal:
+                left = deadline - self.clock.monotonic()
+                if not refusal.retry or left <= 0 or not self._owner.admits:
+                    raise
+            await self.clock.sleep(min(self.transfer_poll, left))
 
     async def _release(self, transfer: str, installed: Blob | None) -> None:
         """Give back a reservation after a failure before its commit: released, or, when

@@ -779,8 +779,10 @@ class ArtifactInventory:
         *,
         blob: Blob | None = None,
         transfer: str | None = None,
+        replaces: ArtifactRevisionRef | None = None,
     ) -> ArtifactReceipt:
-        """Commit bytes, immutable revision, head, event and operation receipt atomically."""
+        """Commit bytes, immutable revision, head, event and operation receipt atomically;
+        with ``replaces``, only while that revision is still its path's head."""
         snapshot = self._snapshot(source, path, media_type, worker)
         if blob is not None:
             if data or (blob.sha256, blob.size) != (snapshot.sha256, snapshot.size):
@@ -806,6 +808,7 @@ class ArtifactInventory:
                 data,
                 blob=blob,
                 transfer=transfer,
+                replaces=replaces,
             )
 
     def _snapshot(
@@ -840,6 +843,7 @@ class ArtifactInventory:
         *,
         blob: Blob | None = None,
         transfer: str | None = None,
+        replaces: ArtifactRevisionRef | None = None,
     ) -> ArtifactReceipt:
         """``finish`` inside the caller's open write, its bytes or ``blob`` verified first.
 
@@ -869,6 +873,7 @@ class ArtifactInventory:
             raise DocumentError(
                 CONFLICT, "artifact transfer no longer matches its pinned worker outcome"
             )
+        _still_head(db, project, logical_path, replaces)
         self._budget(db, project)
         appended = self._append(
             db,
@@ -919,11 +924,14 @@ class ArtifactInventory:
         media_type: str | None,
         worker: ArtifactRef,
         note: ContentNote,
+        *,
+        replaces: ArtifactRevisionRef | None = None,
     ) -> ArtifactReceipt:
         """Commit a pinned transfer whose bytes the store could not keep (``note``) as a
         revision with the hash and size its worker snapshot gave, and its receipt, so that
         the file exists in the record (RA-31, RA-32): what recording does when no transfer
-        is admitted. Its hash is the sandbox's, which the control store did not check."""
+        is admitted. Its hash is the sandbox's, which the control store did not check.
+        With ``replaces``, only while that revision is still its path's head."""
         _, digest = self.publication_request(source, path, media_type)
         snapshot = self._snapshot(source, path, media_type, worker)
         project, session = source.context.project_id, source.context.session_id
@@ -942,6 +950,7 @@ class ArtifactInventory:
                 raise DocumentError(
                     CONFLICT, "artifact transfer no longer matches its pinned worker outcome"
                 )
+            _still_head(db, project, logical_path, replaces)
             self._budget(db, project)
             appended = self._append(
                 db,
@@ -1567,6 +1576,23 @@ def _not_kept(revision: ArtifactRevision) -> str:
     """Why a revision's bytes were not kept, in words."""
     note = revision.content_note
     return NOT_KEPT.get(note, "the store did not keep them") if note else "they were not kept"
+
+
+def _still_head(
+    db: sqlite3.Connection, project: str, logical_path: str, replaces: ArtifactRevisionRef | None
+) -> None:
+    """Refuse a commit meant to follow ``replaces`` once another revision has followed it
+    at its path: a recorder keeping the bytes of a file it recorded by their hash only
+    must not put older bytes back at the head."""
+    if replaces is None:
+        return
+    head = db.execute(
+        "SELECT id,head FROM artifact_objects WHERE project=? AND path=?", (project, logical_path)
+    ).fetchone()
+    if head is None or tuple(head) != (replaces.artifact_id, replaces.revision):
+        raise DocumentError(
+            CONFLICT, f"revision {replaces.revision} of {logical_path} is no longer its head"
+        )
 
 
 def live_holder(

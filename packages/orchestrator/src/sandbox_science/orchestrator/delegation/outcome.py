@@ -968,6 +968,11 @@ class Outcome(TurnHook):
         """The entries the run's ledger changes created or revised, by ID and handle."""
         self.work: set[str] = set()
         """The work records the run's ledger changes appended, by ID."""
+        self.keeper: Callable[[], Awaitable[list[dict[str, Any]]]] | None = None
+        """Keeps, before a result is checked, the bytes of the run's files recorded by
+        their hash and size only for want of a transfer slot, and gives the entries of
+        every revision the run kept such bytes in (``FileRecorder.keep_now``), so that a
+        result file a busy slot left with only its hash pins its bytes."""
 
     def carry(
         self, files: Sequence[Mapping[str, JsonValue] | None], made: Sequence[str] = ()
@@ -1115,6 +1120,14 @@ class Outcome(TurnHook):
                     self.recorded[path] = found
                     self.unrecorded.pop(path, None)
                     self._revision(path, found)
+        kept = (
+            cast(dict[str, object], report).get("kept_later_files")
+            if isinstance(report, dict)
+            else None
+        )
+        for entry in cast(list[object], kept) if isinstance(kept, list) else []:
+            if isinstance(entry, dict):
+                self._kept(cast(dict[str, JsonValue], entry))
         left = (
             cast(dict[str, object], report).get("unrecorded") if isinstance(report, dict) else None
         )
@@ -1145,6 +1158,23 @@ class Outcome(TurnHook):
                         "deleted": False,
                     }
                     self._revision(path, self.recorded[path])
+
+    def _kept(self, found: dict[str, JsonValue]) -> None:
+        """A revision that kept the bytes of a file recorded by its hash only, which
+        follows that revision (``kept_for``): it becomes the path's latest unless a later
+        revision already is, so that no kept entry, given late, puts older bytes back."""
+        path = found.get("path")
+        if not isinstance(path, str):
+            return
+        current = self.recorded.get(path)
+        if current is not None and (
+            current.get("artifact_id") != found.get("artifact_id")
+            or current.get("revision") != found.get("kept_for")
+        ):
+            return
+        self.recorded[path] = found
+        self.unrecorded.pop(path, None)
+        self._revision(path, found)
 
     def _revision(self, path: str, found: Mapping[str, object]) -> None:
         revision = found.get("revision")
@@ -1489,6 +1519,11 @@ class Outcome(TurnHook):
         refused with each of its problems and the brief's form, and replaces nothing, but
         one that checks but for deliverables it leaves out stands while none checks."""
         self.submissions += 1
+        if self.keeper is not None:
+            # Earlier files' bytes a busy slot left unkept are kept first, to be pinned;
+            # those kept at any point of the run, a job's recording included, come too.
+            for found in await self.keeper():
+                self._kept(cast(dict[str, JsonValue], found))
         reading = await self._reading(arguments)
         if reading.valid:
             self._stand(reading, SUBMIT)

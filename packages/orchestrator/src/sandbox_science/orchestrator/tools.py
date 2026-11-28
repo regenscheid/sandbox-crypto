@@ -1152,6 +1152,9 @@ class Toolbox:
                     kept: dict[str, Any] = {**report, "files": recorded.files[:100]}
                     if recorded.unrecorded:
                         kept["unrecorded"] = recorded.listed()  # the files left out, by path
+                    if recorded.kept_later:
+                        # Earlier calls' files whose bytes this point kept (``FileRecorder``).
+                        kept["kept_later_files"] = recorded.kept_later
                     outcome.record["recorded_files"] = kept
                     if not entry.whole:
                         outcome.text = with_recorded(outcome.text, report)
@@ -1870,9 +1873,11 @@ class Toolbox:
             raise WorkerAPIError(
                 ErrorKind.INVALID_REQUEST, "give path for one file or paths for several"
             )
+        # One wait for a busy transfer slot bounds the call, however many paths it names.
+        began = None if self.artifacts is None else self.artifacts.clock.monotonic()
         if "path" in args:
             request = self._publish_request(args.get("path"), args)
-            shown, record = await self._publish_one(request, call.operation, call)
+            shown, record = await self._publish_one(request, call.operation, call, began)
             if "error" in shown:
                 record["error"] = shown["error"]["kind"]
                 return ToolOutcome(dump({"error": shown["error"]}), record)
@@ -1894,7 +1899,9 @@ class Toolbox:
             record: dict[str, Any] = {}
             try:
                 request = self._publish_request(path, args)
-                shown, record = await self._publish_one(request, _part(call.operation, index), call)
+                shown, record = await self._publish_one(
+                    request, _part(call.operation, index), call, began
+                )
             except ValidationError as exc:
                 shown = {"path": str(path), "error": _invalid(exc)}
             except WorkerAPIError as exc:
@@ -1917,11 +1924,13 @@ class Toolbox:
         )
 
     async def _publish_one(
-        self, request: PublishRequest, operation: str, call: Request
+        self, request: PublishRequest, operation: str, call: Request, began: float | None
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """What the model reads of one file's publication, compact (``artifact``, the
         inventory's ``artifact-…`` ID; ``revision``; ``sha256``; ``path``; ``size``) or its
-        error, and what the record keeps of it: the worker's snapshot and the receipt."""
+        error, and what the record keeps of it: the worker's snapshot and the receipt.
+        It waits for a busy transfer slot for what is left of the publisher's
+        ``transfer_wait`` since the call ``began``."""
         if self.artifacts is None:
             try:
                 artifact = await self.client.publish(request)
@@ -1937,8 +1946,15 @@ class Toolbox:
                 "size": artifact.size,
             }
             return shown, {"artifact": artifact.model_dump(mode="json")}
+        # Asked for, it waits for a transfer slot that transfers in progress hold, such as
+        # the background recording of an ended job's files.
+        spent = 0.0 if began is None else self.artifacts.clock.monotonic() - began
         result = await self.artifacts.publish(
-            request, operation, tool_call=call.call.id, model=call.model
+            request,
+            operation,
+            tool_call=call.call.id,
+            model=call.model,
+            wait=max(0.0, self.artifacts.transfer_wait - spent),
         )
         worker = result.worker.model_dump(mode="json") if result.worker is not None else None
         receipt = result.receipt
