@@ -186,5 +186,7 @@ def test_a_config_without_the_agent_runtime_is_refused(tmp_path: Path) -> None:
     )
     text = config_text('[mcp_proxy]\nservers = ["papers"]\n')
     text = text.replace('[orchestrator]\nimage = "o:t"\nrevision = "' + "a" * 40 + '"\n', "")
-    with pytest.raises(LauncherError, match="mcp_direct's client runs in the agent runtime"):
+    with pytest.raises(
+        LauncherError, match=r"mcp_direct's connector sandboxes are the confined runtime's"
+    ):
         migrate(text, tmp_path)

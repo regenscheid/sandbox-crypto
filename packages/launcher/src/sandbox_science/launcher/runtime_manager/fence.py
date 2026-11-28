@@ -3,7 +3,8 @@
 
 At each creation of the runtime's sandbox, bootstrap and replacement alike, the manager
 compiles the direct path's egress from the site's project policy, pool ceiling and
-targets (``direct_mcp.compile_direct``, as ``sandbox-science up`` does on a host) with the
+targets (``direct_mcp.compile_direct``, as ``sandbox-science up`` did on a host before it
+gave each project a connector sandbox) with the
 project's classification revisions in force, which it reads through the worker
 (``GET /v1/runtime-classifications``, the one read its ``binding_only`` client has): the
 accepted revision where one is bound, else the checked-in file. A revision accepted while

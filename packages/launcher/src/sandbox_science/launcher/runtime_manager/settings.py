@@ -85,7 +85,7 @@ class WorkerLink(Contract):
 class ManagerMcp(Contract):
     """The direct MCP path's part of the runtime's sandbox (D98): the site's project
     policy, pool ceiling and targets, from which the manager compiles the egress at each
-    creation of the sandbox (``direct_mcp.compile_direct``, as ``up`` does) with the
+    creation of the sandbox (``direct_mcp.compile_direct``) with the
     project's classification revisions in force, read through the worker; the servers the
     runtime's client reaches, with their credential headers; and the providers attached to
     the sandbox."""

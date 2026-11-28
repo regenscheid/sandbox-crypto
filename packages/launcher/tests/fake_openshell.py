@@ -30,18 +30,26 @@ SIGTERM (noting so), so only SIGKILL ends it. ``gateway-refuses`` fails every
 ``sandbox`` and ``provider`` command as a CLI whose gateway refuses connections does;
 ``create-silent`` fails ``sandbox create`` without a word on stderr; and
 ``create-rolls-back`` makes the sandbox Provisioning with a ``message``, answers one
-``sandbox get`` with it and then forgets it, as a gateway that rolled it back. ``sandbox create``
-keeps its ``--driver-config-json``, its ``--label`` pairs, and its ``--provider`` names and
-policy (refusing a provider the state lacks); with the state's ``record`` naming a file, it notes
-that file's content as it was when create ran. ``sandbox upload`` copies each file to
-``uploads/<sandbox>/`` beside the state file.
+``sandbox get`` with it and then forgets it, as a gateway that rolled it back.
+``sandbox create`` keeps its ``--driver-config-json``, its ``--label`` pairs, and its
+``--provider`` names, and with any of them its policy (refusing a provider the state
+lacks); with the state's ``record`` naming a file, it notes that file's content as it was
+when create ran. ``sandbox upload`` copies each file to ``uploads/<sandbox>/`` beside the
+state file.
 
 The runtime's exec writes ``runtime-<pid>.live`` (its sandbox's name) beside the state
 file while it runs, and ends when its sandbox is deleted or on SIGTERM, as the gateway
-ends an exec whose stream closes. With the state's ``runtime`` naming a Python, it runs
-the real runtime instead, from the uploaded settings with ``/sandbox/runtime`` mapped to
-the upload directory: in place of this process, or with ``exec-orphans`` in a session of
-its own that outlives this process, as an abrupt gateway loss can leave it (KRB-11).
+ends an exec whose stream closes. A connector's exec (docs/specs/connector-sandboxes.md)
+does the same with ``connector-<pid>.live``: it notes the SHA-256 of the token uploaded to
+its sandbox, says ``connector ready``, and with ``connector-exits-once`` ends a moment
+later the first time in each sandbox, as one does when control drops its connection.
+With the state's ``connector`` naming a Python, a proxy and each provider's placeholders,
+it runs the real connector instead, from the uploaded settings, with the placeholders of
+its sandbox's providers alone in its environment. With the state's ``runtime`` naming a
+Python, the runtime's exec runs the real runtime instead, from the uploaded settings with
+``/sandbox/runtime`` mapped to the upload directory: in place of this process, or with
+``exec-orphans`` in a session of its own that outlives this process, as an abrupt gateway
+loss can leave it (KRB-11).
 ``sandbox delete`` kills the sandbox's live runtimes.
 
 The registration helper refuses to run with ``FAKE_*`` set, so the wrappers that run
@@ -50,6 +58,7 @@ this stand-in set what it needs themselves (``fake_openshell`` in conftest).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import resource
@@ -69,6 +78,7 @@ args = sys.argv[1:]
 state_file = Path(os.environ["FAKE_OPENSHELL"])
 behaviour = json.loads(os.environ.get("FAKE_PARTS", "{}")).get("openshell", "")
 RUNTIME = "sandbox_science.orchestrator.confinement.runtime"
+CONNECTOR = "sandbox_science.orchestrator.confinement.connector"
 FORGED_NOTE = json.dumps(
     {
         "service": "runtime-manager",
@@ -141,9 +151,11 @@ def alive(pid: int) -> bool:
 
 
 def live(name: str | None = None) -> list[tuple[Path, int]]:
-    """The live runtime markers, of one sandbox or of all."""
+    """The live runtime and connector markers, of one sandbox or of all."""
     found = []
-    for marker in state_file.parent.glob("runtime-*.live"):
+    folder = state_file.parent
+    markers = [*folder.glob("runtime-*.live"), *folder.glob("connector-*.live")]
+    for marker in markers:
         pid = int(marker.name.split("-")[1].split(".")[0])
         try:
             owner = marker.read_text()
@@ -203,6 +215,74 @@ def runtime(name: str) -> None:
             marker.unlink(missing_ok=True)
             note(f"exec {name} exits")
             sys.exit(1)
+
+
+def connector(name: str) -> None:
+    """A connector's exec: it says it is ready with the token its sandbox holds, and runs
+    until its sandbox goes or it is stopped; or the real connector (``real_connector``)."""
+    sandbox = load()["sandboxes"].get(name)
+    if sandbox is None:
+        print('Error: status: NotFound, self: "sandbox not found"', file=sys.stderr)
+        sys.exit(1)
+    if "exec-fails" in behaviours():
+        print("error: exec failed", file=sys.stderr)
+        sys.exit(1)
+    if (found := load().get("connector")) is not None:
+        real_connector(name, sandbox, found)
+    token = uploads(name) / "connector.token"
+    digest = hashlib.sha256(token.read_bytes().strip()).hexdigest() if token.exists() else "none"
+    marker = state_file.parent / f"connector-{os.getpid()}.live"
+
+    def stopped(*_: object) -> None:
+        marker.unlink(missing_ok=True)
+        sys.exit(0)
+
+    signal.signal(signal.SIGTERM, stopped)
+    marker.write_text(name)
+    note(f"connector {name} token {digest[:16]}")
+    print("connector ready", flush=True)
+    once = state_file.parent / f"connector-exited-{name}"
+    exits = "connector-exits-once" in behaviours() and not once.exists()
+    started = time.monotonic()
+    while True:
+        time.sleep(0.05)
+        if name not in load()["sandboxes"]:
+            marker.unlink(missing_ok=True)
+            sys.exit(1)
+        if exits and time.monotonic() - started > 0.3:
+            once.touch()
+            marker.unlink(missing_ok=True)
+            note(f"connector {name} exits")
+            sys.exit(1)
+
+
+def real_connector(name: str, sandbox: dict[str, Any], found: dict[str, Any]) -> None:
+    """The real connector in place of this process, from the settings uploaded to its
+    sandbox: ``/sandbox/connector`` mapped to the upload directory, control's listener
+    reached on this host, each server behind the test's proxy for this sandbox
+    (``proxy``), and in its environment the placeholders of the providers attached to its
+    sandbox (``placeholders``), and of no other."""
+    directory = uploads(name)
+    settings = json.loads((directory / "connector.json").read_text())
+    settings["control_url"] = settings["control_url"].replace(
+        "//host.openshell.internal:", "//127.0.0.1:"
+    )
+    settings["token_file"] = str(directory / Path(settings["token_file"]).name)
+    for server, entry in settings["servers"].items():
+        entry["url"] = f"{found['proxy']}/{name}/{server}"
+    settings["image_record"] = str(state_file.parent / "image.json")
+    local = directory / "local-connector.json"
+    local.write_text(json.dumps(settings))
+    placeholders: dict[str, dict[str, str]] = found["placeholders"]
+    variables = {variable for held in placeholders.values() for variable in held}
+    held: dict[str, str] = {}
+    for provider in sandbox.get("providers", []):
+        held |= placeholders.get(provider, {})
+    env = {key: value for key, value in os.environ.items() if key not in variables} | held
+    note(f"connector {name} placeholders {json.dumps(held, sort_keys=True)}")
+    (state_file.parent / f"connector-{os.getpid()}.live").write_text(name)
+    python = found["python"]
+    os.execve(python, [python, "-m", CONNECTOR, "--settings", str(local)], env)  # noqa: S606
 
 
 def real(name: str, python: str) -> None:
@@ -380,6 +460,7 @@ match args:
             made["policy"] = Path(policy).read_text()
         if labels:
             made["labels"] = labels
+            made["policy"] = Path(policy).read_text()
         if attached:
             missing = [provider for provider in attached if provider not in state["providers"]]
             if missing:
@@ -398,6 +479,8 @@ match args:
         note(f"exec {name} {' '.join(command)}")
         if RUNTIME in command:
             runtime(name)
+        if CONNECTOR in command:
+            connector(name)
         if command[:2] == ["chmod", "600"]:
             for remote in command[2:]:
                 copied = uploads(name) / Path(remote).name

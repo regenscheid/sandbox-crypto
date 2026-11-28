@@ -1,0 +1,799 @@
+# SPDX-License-Identifier: MIT
+"""The connector owner in this process (docs/specs/connector-sandboxes.md, CS-6, CS-10,
+CS-28 to CS-31; fixtures F9 and F10), with the OpenShell CLI's stand-in
+(fake_openshell.py), a worker that answers each project's fence inputs as the test says,
+and the launcher's supervisor:
+
+- a new policy revision fences the project's connector first, its next token registered
+  before its successor is bound, and a classification revision binds and installs the
+  successor first; the old one goes after its drain, and the other project's is untouched;
+- a fence read that fails changes nothing, and a connector whose sandbox keeps failing is
+  tried ten times at most;
+- with the real connector process, run from the settings the owner installed, behind a
+  fake proxy for each sandbox in front of the real policy middleware, over control's real
+  hub: a run's call leaves its own project's connector sandbox and is decided and recorded
+  as that project's, under its revision, with its own sandbox's placeholders alone; and a
+  call made once the connector is fenced waits for its successor and goes out under the
+  new revision.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import itertools
+import json
+import subprocess
+import sys
+import time
+from collections.abc import AsyncIterator, Callable, Sequence
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from functools import partial
+from pathlib import Path
+from typing import Any, cast
+from urllib.parse import urlsplit
+
+import pytest
+import pytest_asyncio
+import yaml
+from aiohttp import web
+from aiohttp.test_utils import TestServer
+from pydantic import ValidationError
+
+from sandbox_science.contracts.classifications import RuntimeClassifications
+from sandbox_science.event_store import EventStore, StoreReader
+from sandbox_science.launcher import connectors, orchestrator, parts
+from sandbox_science.launcher.config import LauncherConfig, LauncherError, load_config
+from sandbox_science.launcher.infrastructure import RecoveryState
+from sandbox_science.launcher.state import Layout
+from sandbox_science.launcher.supervise import Supervisor
+from sandbox_science.orchestrator.confinement.connector_hub import ConnectorHub
+from sandbox_science.orchestrator.confinement.listings import WorkerListings
+from sandbox_science.orchestrator.confinement.wire import (
+    ListingReportReply,
+    ListingReportRequest,
+    McpAnswer,
+)
+from sandbox_science.orchestrator.continuity.records import Ownership
+from sandbox_science.orchestrator.mcp_direct import HeldCall
+from sandbox_science.policy import HardFloor, PoolCeiling
+from sandbox_science.policy_middleware.cli import _read_records
+from sandbox_science.policy_middleware.evaluator import HttpRequestFacts, PolicyMiddleware
+from sandbox_science.policy_middleware.events import StoreSink
+from sandbox_science.policy_middleware.mcp import ToolListings
+from sandbox_science.policy_middleware.store import PolicyStore
+from sandbox_science.testing import FakeClock, eventually
+
+from .conftest import free_port
+from .test_direct_mcp import DIRECT, LATTICE, READ_TOOL, SERVER, URL, direct_files
+
+pytestmark = pytest.mark.slow
+
+PROJECTS = ("crypto", "lattice")
+REVISION = "a" * 40
+"""The orchestrator image's revision, as the configuration names it."""
+RUN = "20261128T120000000000Z-main"
+OWN = "lattice-access"
+"""A provider of the second project's own, which its policy binds for the server."""
+CREDENTIAL = "CF-Access-Client-Id"
+PLACEHOLDERS = {
+    SERVER: {"CF_ACCESS_CLIENT_ID": "openshell:resolve:env:v1:CF_ACCESS_CLIENT_ID"},
+    OWN: {"CF_ACCESS_CLIENT_ID": "openshell:resolve:env:v1:lattice-access:CF_ACCESS_CLIENT_ID"},
+}
+"""Each provider's placeholder: one string of its own, the same in every sandbox it is
+attached to (CS-6). OpenShell's own format is not modelled."""
+SECRETS = {SERVER: "test-secret-shared-client-id", OWN: "test-secret-lattice-client-id"}
+"""What each provider's placeholder resolves to toward the endpoint bound to it."""
+WITHHELD = frozenset({"authorization", "host", "content-length", "transfer-encoding", "connection"})
+TOOLS = (READ_TOOL, "firecrawl-mcp_firecrawl_monitor_create", "portal_toggle_servers")
+
+
+def digest(data: bytes) -> str:
+    return "sha256:" + hashlib.sha256(data).hexdigest()
+
+
+def classification(tools: dict[str, str]) -> str:
+    entries = "".join(
+        f'  {name}:\n    class: {effect}\n    reason: "Reviewed."\n'
+        for name, effect in tools.items()
+    )
+    return (
+        "apiVersion: sandbox-science/v0alpha1\nkind: ToolClassification\n"
+        f"server: {SERVER}\ntools:\n{entries}"
+    )
+
+
+def bound_to(provider: str) -> str:
+    """The second project's policy: the first's server, its credential bound to
+    ``provider``."""
+    return f"""apiVersion: sandbox-science/v0alpha1
+kind: ProjectPolicy
+metadata: {{name: lattice}}
+mcp:
+  servers:
+    {SERVER}:
+      url: {URL}
+      revision: "2025-11-25"
+      auth:
+        mode: headers
+        headers:
+          {CREDENTIAL}: "${{provider:{provider}.CF_ACCESS_CLIENT_ID}}"
+      classification: {SERVER}
+      tools:
+        allow: [portal_list_servers]
+        deny: ["portal_*"]
+"""
+
+
+@dataclass
+class Worker:
+    """The worker as the owner reads and binds through it: each project's policy revision
+    and its servers' classification revisions in force, the owner's registrations and
+    binds in order, and, with ``store``, each binding in the store the middleware reads."""
+
+    policies: dict[str, bytes]
+    store: PolicyStore | None = None
+    classifications: dict[str, dict[str, str]] = field(default_factory=dict[str, dict[str, str]])
+    events: list[tuple[str, str, str]] = field(default_factory=list[tuple[str, str, str]])
+    unbound: list[str] = field(default_factory=list[str])
+
+    async def read(self, project: str, servers: Sequence[str]) -> RuntimeClassifications:
+        found = self.classifications.get(project, {})
+        return RuntimeClassifications.model_validate(
+            {
+                "project_id": project,
+                "servers": [
+                    {"server": server}
+                    | (
+                        {
+                            "revision": hashlib.sha256(found[server].encode()).hexdigest(),
+                            "classification": found[server],
+                        }
+                        if server in found
+                        else {}
+                    )
+                    for server in servers
+                ],
+                "policy": {
+                    "revision": digest(self.policies[project]),
+                    "policy": self.policies[project].decode(),
+                },
+            }
+        )
+
+    async def bind_runtime(self, project: str, sandbox_id: str) -> str:
+        raise AssertionError("the owner binds connectors only")
+
+    async def bind_connector(self, project: str, sandbox_id: str, policy: str) -> str:
+        if policy != digest(self.policies[project]):
+            raise LauncherError("the worker refused POST /v1/runtime-sandboxes: conflict")
+        if self.store is not None:
+            self.store.bind(sandbox_id, policy, project=project)
+        self.events.append(("bind", project, policy))
+        return policy
+
+    async def unbind_runtime(self, sandbox_id: str) -> bool:
+        self.unbound.append(sandbox_id)
+        if self.store is not None:
+            self.store.unbind(sandbox_id)
+        return True
+
+
+@dataclass
+class Site:
+    config: LauncherConfig
+    layout: Layout
+    worker: Worker
+    supervisor: Supervisor
+    stop: asyncio.Event
+    state: Path
+    journal: Path
+    cli: Path
+    said: list[str] = field(default_factory=list[str])
+
+    def sandboxes(self) -> dict[str, dict[str, Any]]:
+        return json.loads(self.state.read_text())["sandboxes"]
+
+    def change(self, **values: Any) -> None:
+        """Change the OpenShell stand-in's state (its ``behaviour``, its ``connector``)."""
+        found = json.loads(self.state.read_text())
+        temporary = self.state.with_name(".openshell.json.test")
+        temporary.write_text(json.dumps(found | values))
+        temporary.replace(self.state)
+
+    def owner(self, **options: Any) -> connectors.ConnectorOwner:
+        return connectors.ConnectorOwner(
+            self.config,
+            self.layout,
+            self.supervisor,
+            read=self.worker.read,
+            api=self.worker,
+            say=self.said.append,
+            **options,
+        )
+
+    def registered(self, project: str) -> dict[str, Any]:
+        return json.loads(
+            (self.layout.root / "connectors" / project / "registration.json").read_text()
+        )
+
+
+Sites = Callable[..., Site]
+
+
+@pytest_asyncio.fixture
+async def sites(
+    make_config: Any, fake_openshell: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> AsyncIterator[Sites]:
+    """A deployment of two projects, each with a connector, as the options say: the second
+    project's policy, the providers, the servers and control's connector listener."""
+    made: list[Site] = []
+
+    def build(
+        *,
+        lattice: str = LATTICE,
+        providers: Sequence[str] = (SERVER,),
+        servers: dict[str, Any] | None = None,
+        listen: int | None = None,
+        store: PolicyStore | None = None,
+    ) -> Site:
+        files = direct_files(tmp_path)
+        state = tmp_path / "openshell.json"
+        state.write_text(json.dumps({"providers": list(providers), "sandboxes": {}}))
+        (tmp_path / "journal").touch()
+        listener = {"connector_listen": f"127.0.0.1:{listen}"} if listen is not None else {}
+        config = load_config(
+            make_config(
+                {
+                    "openshell": {"cli": str(fake_openshell)},
+                    "start_timeout": 60,
+                    "stop_timeout": 5,
+                    "orchestrator": listener,
+                    "projects": [
+                        {"id": project, "profile": "minimal", "sessions": ["main"]}
+                        for project in PROJECTS
+                    ],
+                    "mcp_direct": {
+                        **DIRECT,
+                        "projects": list(PROJECTS),
+                        "servers": servers or {**DIRECT["servers"], "papers": {}},
+                        "providers": list(providers),
+                    },
+                }
+            )
+        )
+        layout = parts.prepare(config)
+        policies = {"crypto": (files / "policy.yaml").read_bytes(), "lattice": lattice.encode()}
+        worker = Worker(policies, store)
+        real = connectors.register
+
+        def register(path: Path, token: str | None, servers: Sequence[str] = ()) -> None:
+            worker.events.append(("register", path.parent.name, token or ""))
+            real(path, token, servers)
+
+        monkeypatch.setattr(connectors, "register", register)
+        stop = asyncio.Event()
+        supervisor = Supervisor(layout, stop, stop_timeout=5)
+        site = Site(config, layout, worker, supervisor, stop, state, tmp_path / "journal",
+                    fake_openshell)  # fmt: skip
+        made.append(site)
+        return site
+
+    try:
+        yield build
+    finally:
+        for site in made:
+            site.stop.set()
+            await site.supervisor.stop()
+
+
+@asynccontextmanager
+async def keeping(site: Site, owner: connectors.ConnectorOwner) -> AsyncIterator[None]:
+    """The owner's poll and recovery while the block runs."""
+    task = asyncio.ensure_future(owner.keep(site.stop))
+    try:
+        yield
+    finally:
+        site.stop.set()
+        await asyncio.wait_for(task, 30)
+
+
+async def test_a_policy_revision_fences_first_and_a_classification_creates_first(
+    sites: Sites,
+) -> None:
+    """F10: within the poll of a new policy revision of crypto, crypto's next token is
+    registered before its successor is bound to the new revision; a classification
+    revision binds and installs the successor before its token is switched. Each old one
+    goes after its drain; lattice's connector is untouched."""
+    site = sites()
+    owner = site.owner(poll=0.05, drain=0.3)
+    await owner.start()
+    first = owner.held["crypto"].owned.name
+    lattice = owner.held["lattice"].owned
+    token = site.registered("lattice")["token"]
+    site.worker.events.clear()
+    async with keeping(site, owner):
+
+        def replaced(name: str) -> bool:
+            held = owner.held.get("crypto")
+            return held is not None and held.owned.name != name and name not in site.sandboxes()
+
+        site.worker.policies["crypto"] += b"# a revision granted later\n"
+        await eventually(lambda: replaced(first), timeout=60)
+        crypto = [kind for kind, project, _ in site.worker.events if project == "crypto"]
+        assert crypto == ["register", "bind"]  # fenced first
+        assert site.worker.events[-1][2] == digest(site.worker.policies["crypto"])
+        second = owner.held["crypto"].owned.name
+        site.worker.events.clear()
+        site.worker.classifications["crypto"] = {SERVER: classification({READ_TOOL: "read"})}
+        await eventually(lambda: replaced(second), timeout=60)
+        crypto = [kind for kind, project, _ in site.worker.events if project == "crypto"]
+        assert crypto == ["bind", "register"]  # made first
+        assert any("classification revision" in line for line in site.said)
+        # The other project's connector: the same sandbox and token, never bound again.
+        assert owner.held["lattice"].owned == lattice
+        assert not any(project == "lattice" for _, project, _ in site.worker.events)
+        assert lattice.name in site.sandboxes()
+        assert site.registered("lattice")["token"] == token
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        LauncherError("the worker did not answer GET /v1/runtime-classifications"),
+        OSError("connection reset by peer"),
+    ],
+    ids=["refused", "os-error"],
+)
+async def test_a_read_that_fails_changes_nothing(sites: Sites, error: Exception) -> None:
+    """CS-28: a fence read the worker does not answer leaves each connector as it is, and
+    each project's poll goes on."""
+    site = sites()
+    owner = site.owner(poll=0.05)
+    await owner.start()
+    held = {project: owner.held[project].owned for project in PROJECTS}
+    calls: dict[str, int] = dict.fromkeys(PROJECTS, 0)
+
+    async def failing(project: str, servers: Sequence[str]) -> RuntimeClassifications:
+        calls[project] += 1
+        raise error
+
+    owner.read = failing
+    async with keeping(site, owner):
+        await eventually(lambda: min(calls.values()) >= 3, timeout=30)
+        assert {project: owner.held[project].owned for project in PROJECTS} == held
+    assert any("fence inputs were not read" in line for line in site.said)
+
+
+async def test_a_connector_being_replaced_or_given_none_is_not_the_recoverys(
+    sites: Sites,
+) -> None:
+    """Its recovery acts on a connector that should run and does not, and on nothing else:
+    one the owner is replacing, or a project whose policy gives it none, counts as running,
+    so that no attempt of the bound is spent on it."""
+    owner = sites().owner()
+    assert owner._alive("crypto") is False  # wanted, and never started
+    owner.busy.add("crypto")
+    assert owner._alive("crypto") is True
+    owner.wanted.discard("lattice")
+    assert owner._alive("lattice") is True
+
+
+async def test_a_connector_that_never_started_is_made_again_within_the_bound(
+    sites: Sites,
+) -> None:
+    """CS-31 and CS-28: each connector's process fails at its start. Its recovery makes it
+    again ten times at most; the poll, which reads the same inputs, adds no attempt, and
+    makes one more for a new revision, which may mend it."""
+    site = sites()
+    site.change(behaviour="exec-fails")
+    clock = FakeClock()
+    owner = site.owner(clock=clock)
+    await owner.start()
+    assert owner.held == {}
+
+    def made() -> int:
+        return site.journal.read_text().count("openshell sandbox create ss-conn-")
+
+    def blocked(project: str) -> bool:
+        journal = site.layout.root / "connectors" / project / "infrastructure-recovery.json"
+        try:
+            found = RecoveryState.model_validate_json(journal.read_bytes())
+        except (OSError, ValidationError):
+            return False
+        return found.blocked and not found.pending
+
+    async def advance(until: Callable[[], bool]) -> None:
+        deadline = time.monotonic() + 120
+        while not until():
+            assert time.monotonic() < deadline, f"{made()} made; {site.said[-3:]}"
+            clock.advance(61)
+            await asyncio.sleep(0.1)
+
+    async with keeping(site, owner):
+        await advance(lambda: all(blocked(project) for project in PROJECTS))
+        assert made() == 2 + 2 * 10  # each project's start, then ten attempts each
+        for _ in range(5):  # polls of the same inputs
+            clock.advance(61)
+            await asyncio.sleep(0.1)
+        assert made() == 22
+        site.worker.policies["crypto"] += b"# a revision granted later\n"
+        await advance(lambda: made() == 23)
+        for _ in range(5):
+            clock.advance(61)
+            await asyncio.sleep(0.1)
+        assert made() == 23
+    made_again = [line for line in site.said if "its connector is made again" in line]
+    assert made_again == [
+        "project crypto's revisions in force changed: its connector is made again"
+    ]
+
+
+async def test_a_connector_whose_sandbox_keeps_failing_is_tried_ten_times_at_most(
+    sites: Sites,
+) -> None:
+    """CS-31: crypto's sandbox goes, and each new one's process fails: ten attempts,
+    whatever ``recover_infrastructure`` says, each one's sandbox deleted as it fails, and
+    then none; lattice's connector runs throughout."""
+    site = sites()
+    clock = FakeClock()
+    owner = site.owner(clock=clock)
+    await owner.start()
+    lattice = owner.held["lattice"]
+    gone = owner.held["crypto"].owned.name
+    site.change(behaviour="exec-fails")
+    await asyncio.to_thread(subprocess.run, [str(site.cli), "sandbox", "delete", gone], check=True)
+    journal = site.layout.root / "connectors" / "crypto" / "infrastructure-recovery.json"
+
+    def state() -> RecoveryState | None:
+        try:
+            found = RecoveryState.model_validate_json(journal.read_bytes())
+        except (OSError, ValidationError):
+            return None
+        return None if found.pending else found
+
+    async with keeping(site, owner):
+        deadline = time.monotonic() + 120
+        while (found := state()) is None or not found.blocked:
+            assert time.monotonic() < deadline, f"recovery did not stop: {found}"
+            clock.advance(61)
+            await asyncio.sleep(0.1)
+        assert (found.attempts, found.blocked) == (10, True)
+        made = site.journal.read_text().count("openshell sandbox create ss-conn-")
+        assert made == 2 + 10  # each project's first, then crypto's ten attempts
+        alive = [name for name in site.sandboxes() if name.startswith("ss-conn-")]
+        assert alive == [lattice.owned.name]
+        assert lattice.running is not None
+        assert lattice.running.process.returncode is None
+        attempts = [line for line in site.said if "connector replacement attempt" in line]
+        assert len(attempts) == 10
+
+
+@dataclass(frozen=True)
+class Seen:
+    """One request a connector sandbox's proxy took: the sandbox, the method and tool, the
+    credential header as the connector sent it, and what the server received for it."""
+
+    sandbox: str
+    method: str
+    tool: str | None
+    placeholder: str | None
+    sent: str | None
+    """The secret the placeholder resolved to, or none when the proxy refused it."""
+
+
+@dataclass
+class Checks:
+    """The worker's word as control's hub asks it: no call here is held, and each
+    listing report is taken."""
+
+    reports: list[tuple[str, str]] = field(default_factory=list[tuple[str, str]])
+
+    async def __call__(self, request: int, reason: str, call: HeldCall) -> bool:
+        return False
+
+    async def report(
+        self, value: ListingReportRequest, project: str, session: str | None, run: str | None
+    ) -> ListingReportReply:
+        self.reports.append((value.server, project))
+        return ListingReportReply(drifted=False)
+
+
+@dataclass
+class Connectors:
+    """Control's hub, each connector sandbox's proxy, and the records of the middleware."""
+
+    hub: ConnectorHub
+    events: EventStore
+    seen: list[Seen]
+
+    def records(self, kind: str) -> list[dict[str, Any]]:
+        with StoreReader(self.events.path) as reader:
+            return [record.data() for record in reader.records() if record.kind == kind]
+
+    async def run(self, project: str, attempt: str) -> McpAnswer:
+        """A scripted run of ``project``: it lists the server's tools and calls one."""
+        owner = Ownership(project=project, session="main", work=RUN, run=RUN, epoch=1)
+        asked = partial(
+            self.hub.request, project, attempt, owner, lambda: None, server=SERVER,
+            session="main", run=RUN,
+        )  # fmt: skip
+        listed = await asked(method="tools/list", params={}, call=None)
+        assert listed.failure is None, listed.failure
+        params = {"name": READ_TOOL, "arguments": {"query": "lattice reduction"}}
+        return await asked(method="tools/call", params=params, call="call-1")
+
+
+def upstream(message: dict[str, Any]) -> tuple[int, dict[str, str], bytes]:
+    """The MCP server behind every proxy: JSON for the handshake, event streams for the
+    rest."""
+    if "id" not in message:
+        return 202, {}, b""
+    if message.get("method") == "initialize":
+        result = {"protocolVersion": "2025-11-25", "capabilities": {}, "serverInfo": {"name": "f"}}
+        answer = {"jsonrpc": "2.0", "id": message["id"], "result": result}
+        headers = {"Content-Type": "application/json", "Mcp-Session-Id": "upstream-1"}
+        return 200, headers, json.dumps(answer).encode()
+    if message.get("method") == "tools/list":
+        tools = [{"name": name, "inputSchema": {"type": "object"}} for name in TOOLS]
+        result: dict[str, Any] = {"tools": tools}
+    else:
+        result = {"content": [{"type": "text", "text": f"{message['params']['name']} ran"}]}
+    final = {"jsonrpc": "2.0", "id": message["id"], "result": result}
+    stream = b"event: message\ndata: " + json.dumps(final).encode() + b"\n\n"
+    return 200, {"Content-Type": "text/event-stream"}, stream
+
+
+def proxies(site: Site, middleware: PolicyMiddleware, seen: list[Seen]) -> web.Application:
+    """Each connector sandbox's OpenShell proxy, at ``/<sandbox>/<server>``: the native
+    rules its recorded policy compiled, the placeholders of the providers attached to it
+    resolved toward the endpoint bound to them alone, then the middleware with the
+    sandbox's compiled config and the binding the owner made."""
+    numbers = itertools.count(1)
+
+    async def handle(request: web.Request) -> web.StreamResponse:
+        name, server = request.match_info["sandbox"], request.match_info["server"]
+        sandbox = site.sandboxes().get(name)
+        if sandbox is None:
+            return web.json_response({"error": "sandbox_not_found"}, status=404)
+        compiled = yaml.safe_load(sandbox["policy"])
+        entry = compiled["network_policies"].get(f"mcp-{server}")
+        if entry is None:
+            return web.json_response({"error": "policy_denied", "layer": "l4"}, status=403)
+        (endpoint,) = entry["endpoints"]
+        body = await request.read()
+        message = json.loads(body)
+        method = str(message.get("method"))
+        tool = (message.get("params") or {}).get("name") if method == "tools/call" else None
+        admitted = {
+            name
+            for rule in endpoint["rules"]
+            if rule["allow"]["method"] == "tools/call"
+            for name in rule["allow"]["tool"]["any"]
+        }
+        if tool is not None and tool not in admitted:
+            return web.json_response({"error": "policy_denied", "layer": "l7"}, status=403)
+        placeholder = request.headers.get(CREDENTIAL)
+        sent = None
+        if placeholder is not None:
+            provider = str((endpoint.get("credential_binding") or {}).get("provider"))
+            attached = provider in sandbox.get("providers", [])
+            if not attached or placeholder not in PLACEHOLDERS[provider].values():
+                seen.append(Seen(name, method, tool, placeholder, None))
+                denial = {"error": "credential_endpoint_mismatch"}
+                return web.json_response(denial, status=403)
+            sent = SECRETS[provider]
+        settings = json.loads((site.state.parent / "uploads" / name / "connector.json").read_text())
+        address = urlsplit(settings["servers"][server]["url"])
+        (middleware_entry,) = compiled["network_middlewares"].values()
+        facts = HttpRequestFacts(
+            sandbox_id=sandbox["id"],
+            request_id=f"req-{next(numbers)}",
+            scheme="https",
+            host=address.hostname or "",
+            port=443,
+            method=request.method,
+            path=address.path,
+            query=request.query_string,
+            headers=tuple(
+                (key.lower(), value)
+                for key, value in request.headers.items()
+                if key.lower() not in WITHHELD
+            ),
+            body=body,
+            config=middleware_entry["config"],
+        )
+        verdict = middleware.evaluate_http(facts)
+        if not verdict.allowed:
+            denial = {"error": "middleware_denied", "reason_code": verdict.reason_code}
+            return web.json_response(denial, status=403)
+        seen.append(Seen(name, method, tool, placeholder, sent))
+        status, headers, answer = upstream(message)
+        check = middleware.check_listing(
+            facts.request_id,
+            facts.sandbox_id,
+            stream=headers.get("Content-Type") == "text/event-stream",
+        )
+        if check is not None and status == 200:
+            check.feed(answer)
+            outcome = check.finish()
+            assert outcome.body is not None
+            answer = outcome.body
+        return web.Response(status=status, body=answer, headers=headers)
+
+    app = web.Application()
+    app.router.add_post("/{sandbox}/{server}", handle)
+    return app
+
+
+@asynccontextmanager
+async def real_connectors(
+    site: Site, store: PolicyStore, tmp_path: Path
+) -> AsyncIterator[Connectors]:
+    """Control's connector listener with the real hub, reading the registrations the owner
+    writes, and the proxies; the OpenShell stand-in runs the real connector."""
+    with EventStore(tmp_path / "middleware" / "events.db", timeout=0.5) as events:
+        middleware = PolicyMiddleware(
+            store,
+            ceiling=PoolCeiling.unrestricted(),
+            floor=HardFloor(),
+            events=StoreSink(events),
+            requests=partial(_read_records, events.path),
+            listings=ToolListings(),
+        )
+        seen: list[Seen] = []
+        checks = Checks()
+        hub = ConnectorHub(
+            {project: site.layout.root / "connectors" / project / "registration.json"
+             for project in PROJECTS},
+            image_revision=REVISION,
+            requests=checks,
+            listings=cast(WorkerListings, checks),
+        )  # fmt: skip
+        listener = web.Application()
+        listener.router.add_get("/connector", hub.accept)
+        listen = int(orchestrator.configured(site.config).connector_listen.rpartition(":")[2])
+        (tmp_path / "image.json").write_text(
+            json.dumps({"profile": "orchestrator", "revision": REVISION})
+        )
+        async with (
+            TestServer(listener, host="127.0.0.1", port=listen),
+            TestServer(proxies(site, middleware, seen), host="127.0.0.1") as proxy,
+        ):
+            site.change(
+                connector={
+                    "python": sys.executable,
+                    "proxy": f"http://127.0.0.1:{proxy.port}",
+                    "placeholders": PLACEHOLDERS,
+                }
+            )
+            try:
+                yield Connectors(hub, events, seen)
+            finally:
+                site.stop.set()
+                await hub.close()
+                await site.supervisor.stop()
+
+
+def placeholders(site: Site, name: str) -> dict[str, str]:
+    """The placeholders sandbox ``name``'s connector last ran with, as the stand-in noted."""
+    prefix = f"openshell connector {name} placeholders "
+    lines = [line for line in site.journal.read_text().splitlines() if line.startswith(prefix)]
+    return json.loads(lines[-1].removeprefix(prefix))
+
+
+@pytest.mark.parametrize("provider", [SERVER, OWN], ids=["shared-provider", "own-provider"])
+async def test_a_runs_call_leaves_its_own_projects_connector_sandbox(
+    sites: Sites, tmp_path: Path, provider: str
+) -> None:
+    """F9: a scripted run of crypto lists and calls a tool. Each request leaves crypto's
+    connector sandbox, and the middleware decides and records it as crypto's, from
+    crypto's sandbox, under crypto's revision; lattice's proxy and the middleware's records
+    see nothing of it. Each sandbox attaches only the providers its endpoints bind: with
+    one shared provider both connectors hold one placeholder, so no string tells them
+    apart; with a provider of lattice's own, its placeholder is in no request of crypto's
+    and its secret never reaches the server for crypto."""
+    store = PolicyStore(tmp_path / "middleware" / "state")
+    lattice = bound_to(provider)
+    site = sites(
+        lattice=lattice,
+        providers=sorted({SERVER, provider}),
+        servers=dict(DIRECT["servers"]),
+        listen=free_port({18100, 18200, 18201}),
+        store=store,
+    )
+    crypto_policy = store.add_policy((tmp_path / "site" / "policy.yaml").read_bytes())
+    store.add_policy(lattice.encode())
+    owner = site.owner()
+    async with real_connectors(site, store, tmp_path) as connected:
+        await owner.start()
+        assert all(connected.hub.available(project) for project in PROJECTS), site.said
+        crypto, lattice_name = owner.held["crypto"].owned, owner.held["lattice"].owned.name
+        made = site.sandboxes()
+        assert made[crypto.name]["providers"] == [SERVER]
+        assert made[lattice_name]["providers"] == [provider]
+        answer = await asyncio.wait_for(connected.run("crypto", "cap-" + "1" * 48), 60)
+        assert answer.failure is None, answer.failure
+        assert answer.result is not None
+        records = connected.records("mcp-call")
+        assert {record.get("method") for record in records} >= {"tools/list", "tools/call"}
+        assert {
+            (record["project"], record["sandbox_id"], record["policy"]["digest"])
+            for record in records
+        } == {("crypto", crypto.id, crypto_policy.digest)}
+        (call,) = [record for record in records if record.get("method") == "tools/call"]
+        assert (call["outcome"], call["run"]) == ("admitted", RUN)
+        assert {seen.sandbox for seen in connected.seen} == {crypto.name}
+        shared = PLACEHOLDERS[SERVER]["CF_ACCESS_CLIENT_ID"]
+        assert {seen.placeholder for seen in connected.seen} == {shared}
+        assert {seen.sent for seen in connected.seen} == {SECRETS[SERVER]}
+        if provider == SERVER:
+            # One placeholder in both: what keeps them apart is the binding (CS-6).
+            assert placeholders(site, crypto.name) == placeholders(site, lattice_name)
+        else:
+            own = PLACEHOLDERS[OWN]["CF_ACCESS_CLIENT_ID"]
+            assert placeholders(site, lattice_name) == {"CF_ACCESS_CLIENT_ID": own}
+            assert own not in {seen.placeholder for seen in connected.seen}
+            assert SECRETS[OWN] not in {seen.sent for seen in connected.seen}
+
+
+async def test_a_call_made_once_its_connector_is_fenced_goes_out_under_the_new_revision(
+    sites: Sites, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F10 with the real connector: crypto's connector is bound to R1, and R2 is granted.
+    Within the poll crypto's next token is registered, so control sends the connector of R1
+    nothing more; a call made then waits for the connector of R2, and goes out from its
+    sandbox, decided under R2. The connector of R1 then ends and its sandbox goes;
+    lattice's connector is untouched."""
+    store = PolicyStore(tmp_path / "middleware" / "state")
+    lattice = bound_to(SERVER)
+    site = sites(
+        lattice=lattice,
+        servers=dict(DIRECT["servers"]),
+        listen=free_port({18100, 18200, 18201}),
+        store=store,
+    )
+    store.add_policy((tmp_path / "site" / "policy.yaml").read_bytes())
+    store.add_policy(lattice.encode())
+    owner = site.owner(poll=0.05, drain=30)
+    async with real_connectors(site, store, tmp_path) as connected:
+        await owner.start()
+        assert all(connected.hub.available(project) for project in PROJECTS), site.said
+        first = owner.held["crypto"].owned
+        other = owner.held["lattice"].owned
+        token = site.registered("crypto")["token"]
+        other_token = site.registered("lattice")["token"]
+        go = asyncio.Event()
+        run = owner._run  # held back until the test has made its call
+
+        async def held_back(project: str, held: connectors.Held) -> None:
+            if project == "crypto" and held.owned.name != first.name:
+                await go.wait()
+            await run(project, held)
+
+        monkeypatch.setattr(owner, "_run", held_back)
+        granted = (tmp_path / "site" / "policy.yaml").read_bytes() + b"# granted later\n"
+        second = store.add_policy(granted)
+        async with keeping(site, owner):
+            site.worker.policies["crypto"] = granted
+            await eventually(lambda: site.registered("crypto")["token"] != token, timeout=60)
+            waiting = asyncio.ensure_future(connected.run("crypto", "cap-" + "2" * 48))
+            await asyncio.sleep(0.5)
+            assert not waiting.done()  # nothing goes to the fenced connector
+            assert connected.seen == []
+            go.set()
+            answer = await asyncio.wait_for(waiting, 60)
+            assert answer.failure is None, answer.failure
+            now = owner.held["crypto"].owned
+            assert now.name != first.name
+            assert {
+                (record["project"], record["sandbox_id"], record["policy"]["digest"])
+                for record in connected.records("mcp-call")
+            } == {("crypto", now.id, second.digest)}
+            # Deleted, then unbound.
+            await eventually(lambda: first.id in site.worker.unbound, timeout=60)
+            assert first.name not in site.sandboxes()
+            assert owner.held["lattice"].owned == other
+            assert site.registered("lattice")["token"] == other_token
+            assert connected.hub.available("lattice")

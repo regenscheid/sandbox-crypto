@@ -65,9 +65,13 @@ class InfrastructureRecovery:
         delays: tuple[float, ...] = (2, 4, 8, 16, 32, 60),
         retryable: bool = False,
         say: Callable[[str], None] = _print,
+        subject: str = "agent",
+        kept: str = "research VM retained",
     ) -> None:
         self.path, self.enabled, self.alive = path, enabled, alive
         self.say = say
+        self.subject, self.kept = subject, kept
+        """What is replaced, and what its replacement leaves alone, as its lines say."""
         self.retryable = retryable
         self.replacement, self.stopping = replace, stopping
         self.clock, self.poll, self.steady, self.delays = clock, poll, steady, delays
@@ -146,13 +150,13 @@ class InfrastructureRecovery:
                 retry_after=self.clock.now().timestamp() + delay,
             )
         )
-        self.say(f"automatic agent replacement attempt {attempts}/10; research VM retained")
+        self.say(f"automatic {self.subject} replacement attempt {attempts}/10; {self.kept}")
         error: str | None = None
         try:
             await self.replacement()
         except (LauncherError, OSError, ValueError) as exc:
             error = error_text(exc)
-            self.say("automatic agent replacement failed: " + error)
+            self.say(f"automatic {self.subject} replacement failed: " + error)
         self.save(
             RecoveryState(
                 attempts=attempts,

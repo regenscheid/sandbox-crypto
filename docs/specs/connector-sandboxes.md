@@ -2,11 +2,12 @@
 # Connector sandboxes: connectors for every project
 
 Status: Proposed design (2026-11-28, lane M1, phase 1), amended after an independent
-review the same day; not decided. Lanes C1 to C3 are built (phase 2, part 1), with no
-production caller until C4: C1, the fence inputs per project; C2, control's connector
-listener, its hub and the connector process; C3, the canaries, checks and status per
-project, the run's wait, the relisting, superseded requests and re-issued reads. The lab of
-OpenShell behaviours C4 relies on (CS-36) has run. It proposes an amendment to D98
+review the same day; not decided. Lanes C1 to C4 are built (phase 2): C1, the fence
+inputs per project; C2, control's connector listener, its hub and the connector process;
+C3, the canaries, checks and status per project, the run's wait, the relisting, superseded
+requests and re-issued reads; C4, after the lab of OpenShell behaviours it relies on
+(CS-36), the host launcher's connector sandboxes, which give C1 to C3 their production
+caller on a host, where the runtime's sandbox has no MCP egress. Kubernetes is lane C5. It proposes an amendment to D98
 ([decisions](../DECISIONS.md)) and the amendments to other specs [listed
 below](#amendments-to-other-specs). Requirements are numbered CS-n. A reference such as
 `orchestrator/harness.py:2279` names a file under `packages/<member>/src/sandbox_science/`
@@ -652,7 +653,25 @@ supersession of CS-37 a connector sandbox's only. The canaries' `ConnectorSource
 for a slot of a connection superseded meanwhile goes to the project's next connector, and
 one whose frame the closing socket refused was not sent (`connector_unavailable`).
 
-C1 to C3 have no production caller until C4 (working rule 1): they wait in stacked branches
+C4 (`launcher/connectors.py`) runs each connector as an exec session the supervisor holds
+(`connector-<project>`, not required, never restarted by the supervisor: its recovery is
+the owner's), with `python -m sandbox_science.orchestrator.confinement.connector`, and its
+settings and token under `/sandbox/connector`. A connector's recovery journal is its
+project's (`connectors/<project>/infrastructure-recovery.json`), and each `up` starts its
+ten-attempt bound anew. A replaced connector is stopped at most `RELAY_SECONDS` and a
+minute after its successor runs. A fence read that fails is said and changes nothing; a
+connector that never started is made again by its recovery, and by the poll only once for
+each new set of fence inputs, so that the poll never exceeds the recovery's bound; a
+policy binding a provider `[mcp_direct] providers` does not name is said, and the provider
+is not attached. On a host a provider is updated only when the gateway lacks it or by `up
+--refresh-provider`, before any connector sandbox is made, so every connector starts with
+the new value and none needs attaching again. The runtime's sandbox is no longer bound, and
+its unbind at deletion takes the worker's 404 as done. The workspace shows the first
+connector project's services, and its check names that project, until C6. F9 and F10 run
+the real connector process through the OpenShell CLI's stand-in, each with the placeholders
+of its own sandbox's providers, behind a fake proxy in front of the real middleware.
+
+C1 to C3 had no production caller until C4 (working rule 1): they wait in stacked branches
 and merge with it. C4 follows the lab of CS-36, which has run; C5 follows C4; C6 follows C5; C7 follows C4
 and C5; C8's babbage part follows C4, and its cluster part C5.
 

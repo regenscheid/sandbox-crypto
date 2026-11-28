@@ -49,6 +49,7 @@ from pathlib import Path
 from sandbox_science.contracts.clock import wait_or_sleep
 
 from . import (
+    connectors,
     instance,
     mcp,
     migrate_mcp,
@@ -283,12 +284,24 @@ async def _up(
         env=environment(),
     )
     status = 0
+    owner = (
+        connectors.ConnectorOwner(config, layout, supervisor)
+        if config.mcp_direct is not None
+        else None
+    )
     try:
         await _start(
-            config, layout, supervisor, outcome, hurry, refresh=refresh, update=update_skills
+            config,
+            layout,
+            supervisor,
+            outcome,
+            hurry,
+            refresh=refresh,
+            update=update_skills,
+            owner=owner,
         )
         _announce(config, path, layout)
-        reason = await _watch(config, layout, supervisor, replacing)
+        reason = await _watch(config, layout, supervisor, replacing, owner)
         if reason is not None:
             print(f"error: {reason}", file=sys.stderr, flush=True)
             status = 1
@@ -309,9 +322,28 @@ async def _up(
 
 
 async def _watch(
+    config: LauncherConfig,
+    layout: Layout,
+    supervisor: Supervisor,
+    replacing: asyncio.Event,
+    owner: connectors.ConnectorOwner | None = None,
+) -> str | None:
+    """Supervise the parts, the connector sandboxes, and a unit that runs apart: it ends
+    the run when it goes."""
+    keeping = (
+        asyncio.ensure_future(owner.keep(supervisor.stop_requested)) if owner is not None else None
+    )
+    try:
+        return await _supervised(config, layout, supervisor, replacing)
+    finally:
+        if keeping is not None:
+            keeping.cancel()
+            await asyncio.gather(keeping, return_exceptions=True)
+
+
+async def _supervised(
     config: LauncherConfig, layout: Layout, supervisor: Supervisor, replacing: asyncio.Event
 ) -> str | None:
-    """Supervise the parts, and a unit that runs apart: it ends the run when it goes."""
     watching = asyncio.ensure_future(replacement.watch(config, layout, supervisor, replacing))
     if config.worker.unit is None:
         return await watching
@@ -367,10 +399,14 @@ async def _start(
     *,
     refresh: bool = False,
     update: bool = False,
+    owner: connectors.ConnectorOwner | None = None,
 ) -> None:
     timeout = config.start_timeout
+    if (notice := config.connector_notice()) is not None:
+        print(notice, flush=True)
     if mcp.provided(config) is not None:
-        # The agent runtime's providers (D98).
+        # The connector sandboxes' providers: updated only when the gateway lacks the
+        # provider or --refresh-provider asks, before any connector is made (CS-31).
         await mcp.register_provider(config, layout, supervisor, refresh=refresh)
         await mcp.check_providers(config)
     elif refresh:
@@ -406,7 +442,7 @@ async def _start(
     made = mcp.recorded(layout)
     if made is not None and await mcp.delete_recorded(config, layout):
         print(f"deleted the retired MCP proxy's sandbox {made[0]} an earlier launcher made")
-    await orchestrator.start(config, layout, supervisor)
+    await orchestrator.start(config, layout, supervisor, owner)
     print(f"starting the workspace on {config.workspace.listen}", flush=True)
     layout.login.unlink(missing_ok=True)
     workspace = Part(
@@ -543,6 +579,8 @@ def _down_stopped(config: LauncherConfig, path: Path, layout: Layout, *, keep: b
     layout.record.unlink(missing_ok=True)
     if orchestrator.recorded(layout) is not None:
         asyncio.run(orchestrator.delete_recorded(config, layout))
+    for name in asyncio.run(connectors.delete_recorded(config, layout)):
+        print(f"deleted the connector sandbox {name} an earlier launcher made")
     made = mcp.recorded(layout)
     if made is not None and asyncio.run(mcp.delete_recorded(config, layout)):
         print(f"deleted the retired MCP proxy's sandbox {made[0]} an earlier launcher made")
@@ -633,9 +671,15 @@ def status(config: LauncherConfig) -> int:
         left = instance.left_behind(found)
         made = mcp.recorded(layout)
         agent = orchestrator.recorded(layout)
+        connected = connectors.recorded(layout)
         if agent is not None:
             print(
                 f"  but the orchestrator sandbox {agent[0]} may be left: "
+                "sandbox-science down deletes it"
+            )
+        for project, names in connected.items():
+            print(
+                f"  but project {project}'s connector sandbox {', '.join(names)} may be left: "
                 "sandbox-science down deletes it"
             )
         if made is not None:
@@ -651,9 +695,8 @@ def status(config: LauncherConfig) -> int:
         shown, research = sandboxes.lines(config, layout, None)
         for line in shown:
             print(line)
-        return (
-            DEGRADED if left or made is not None or agent is not None or research else NOT_RUNNING
-        )
+        leftovers = left or made is not None or agent is not None or connected
+        return DEGRADED if leftovers or research else NOT_RUNNING
     if found is None:
         print(f"Sandbox Science is starting, from {layout.root}")
         return 0
@@ -688,6 +731,8 @@ def status(config: LauncherConfig) -> int:
     agent = orchestrator.recorded(layout)
     if agent is not None:
         print(f"  the orchestrator's sandbox: {agent[0]}")
+    for project, names in connectors.recorded(layout).items():
+        print(f"  project {project}'s connector sandbox: {', '.join(names)}")
     api = sandboxes.WorkerApi(parts.worker_url(config), layout.token("launcher-worker"))
     try:
         listed = asyncio.run(api.sandboxes())

@@ -538,6 +538,12 @@ class OpenShellConfig(BaseModel):
         }
 
 
+MAX_CONNECTORS = 32
+"""The most projects one deployment gives connector sandboxes (CS-1)."""
+DEFAULT_CONNECTORS = 8
+"""How many projects get connector sandboxes at most, unless ``max_connectors`` says."""
+
+
 RETIRED_PROXY = (
     "[mcp_proxy] is retired: the MCP proxy retired on 2026-10-26 (D98), and the agent "
     "runtime's own client reaches the servers, configured by [mcp_direct]. Run "
@@ -548,7 +554,8 @@ RETIRED_PROXY = (
 
 
 class McpDirectServer(_Strict):
-    """A server the agent runtime's MCP client reaches (D98)."""
+    """A server the projects' connector sandboxes reach (D98,
+    docs/specs/connector-sandboxes.md)."""
 
     url: str | None = Field(default=None, pattern=r"^https?://[\x21-\x7e]{1,2040}$")
     """Its URL: by default the project policy's, which it must equal when given."""
@@ -556,26 +563,35 @@ class McpDirectServer(_Strict):
         Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,128}$")],
         Annotated[str, StringConstraints(pattern=r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")],
     ] = Field(default_factory=dict[str, str], max_length=16)
-    """Each credential header, and the environment variable in the runtime's sandbox that
+    """Each credential header, and the environment variable in a connector sandbox that
     holds its OpenShell placeholder: the provider's, never a value."""
+    projects: tuple[Identifier, ...] | None = Field(default=None, min_length=1)
+    """The connector projects this server is for, a narrowing of ``[mcp_direct] projects``;
+    by default every one."""
 
 
 class McpDirectConfig(_Strict):
-    """The deployment's MCP configuration (D98, docs/MCP-CONNECTORS.md, "The direct path"):
-    the agent's connector calls made by the agent runtime's own client, in its sandbox,
-    through OpenShell's native ``protocol: mcp`` rules and the policy middleware. ``up``
-    compiles the runtime sandbox's egress to these servers from the project policy
-    (``compile_agent_mcp``), attaches ``providers`` to the sandbox and binds it to the
-    project's policy revision. Needs ``[orchestrator]``.
+    """The deployment's MCP configuration (D98, docs/MCP-CONNECTORS.md): the agent's
+    connector calls, each made by its project's connector sandbox
+    (docs/specs/connector-sandboxes.md), through OpenShell's native ``protocol: mcp`` rules
+    and the policy middleware. For each project ``projects`` names, ``up`` compiles a
+    connector sandbox's egress to these servers from the project's policy revision in force
+    (``compile_connector_egress``), attaches the ``providers`` its endpoints bind, and binds
+    it to that revision. Needs ``[orchestrator]``.
     """
 
     servers: dict[Identifier, McpDirectServer] = Field(min_length=1, max_length=64)
-    """The policy's MCP servers whose tools the agent gets."""
+    """The MCP servers whose tools the agents get, each project's under its own policy."""
+    projects: tuple[Identifier, ...] | None = Field(default=None, min_length=1)
+    """The projects that get connector sandboxes, each a project of ``[[projects]]``."""
     project: Identifier | None = None
-    """The project whose policy the policy middleware applies; by default the only one."""
+    """The one project of an older configuration, read as ``projects = [project]``."""
+    max_connectors: int = Field(default=DEFAULT_CONNECTORS, ge=1, le=MAX_CONNECTORS)
+    """At most this many projects get connector sandboxes (CS-1)."""
     providers: tuple[Identifier, ...] = Field(default=(), max_length=16)
-    """The OpenShell providers with the servers' credentials, attached to the runtime's
-    sandbox: its processes hold their placeholders, never the values."""
+    """The OpenShell providers with the servers' credentials, each attached to the connector
+    sandboxes whose endpoints bind it: their processes hold its placeholders, never the
+    values."""
     about: dict[
         IndexKey, Annotated[str, StringConstraints(max_length=200), AfterValidator(_said)]
     ] = Field(default_factory=dict[str, str])
@@ -596,6 +612,18 @@ class McpDirectConfig(_Strict):
 
     @model_validator(mode="after")
     def _registered(self) -> Self:
+        if self.project is not None and self.projects is not None:
+            raise ValueError("mcp_direct names its projects in projects: leave project out")
+        if self.projects is not None and len(set(self.projects)) != len(self.projects):
+            raise ValueError("mcp_direct.projects lists a project once")
+        for name, server in self.servers.items():
+            if server.projects is not None and self.projects is not None:
+                outside = sorted(set(server.projects) - set(self.projects))
+                if outside:
+                    raise ValueError(
+                        f"mcp_direct.servers.{name}.projects names projects mcp_direct.projects "
+                        f"does not: {', '.join(outside)}"
+                    )
         for key in (*self.about, *(self.index or ())):
             if key.partition("/")[0] not in self.servers:
                 raise ValueError(
@@ -622,6 +650,9 @@ class OrchestratorConfig(_Strict):
     image: str = Field(min_length=1, max_length=512)
     revision: str = Field(pattern=r"^[0-9a-f]{40}$")
     control_listen: Listen = "127.0.0.1:8202"
+    connector_listen: Listen = "127.0.0.1:8203"
+    """Control's connector listener, which only connector sandboxes' policies admit
+    (docs/specs/connector-sandboxes.md, CS-9); with ``[mcp_direct]`` only."""
     python: str = "/opt/sandbox-science/bin/python"
     recover_infrastructure: bool = False
     """Restart owned services/agent VM and admit interrupted tree recovery."""
@@ -629,9 +660,9 @@ class OrchestratorConfig(_Strict):
 
 class CanariesConfig(_Strict):
     """Scheduled MCP canaries (D103, docs/MCP-CONNECTORS.md, "Canaries"): every ``interval``
-    seconds, one bounded ``tools/list`` per server, never a tool call. Off by default; on,
-    it needs ``[mcp_direct]``: the control service asks the agent runtime to list each of
-    its servers through the runtime's own client (``list_mcp_tools``)."""
+    seconds, one bounded ``tools/list`` per server of each connector project, never a tool
+    call. Off by default; on, it needs ``[mcp_direct]``: the control service asks each
+    project's connector to list the servers it serves (``list_mcp_tools``)."""
 
     enabled: bool = False
     interval: float = Field(default=900.0, ge=60, le=86400)
@@ -678,16 +709,38 @@ class LauncherConfig(_Strict):
             )
         if self.canaries.enabled and self.mcp_direct is None:
             raise ValueError(
-                "canaries list the servers through the agent runtime's own client: configure "
-                "[mcp_direct], or leave canaries.enabled off"
+                "canaries list the servers through each project's connector sandbox: "
+                "configure [mcp_direct], or leave canaries.enabled off"
             )
         if self.mcp_direct is not None:
+            direct = self.mcp_direct
             if self.orchestrator is None:
-                raise ValueError("mcp_direct's client runs in the agent runtime: [orchestrator]")
-            if self.mcp_direct.project is None and len(ids) != 1:
-                raise ValueError("mcp_direct.project names the project whose policy applies")
-            if (self.mcp_direct.project or ids[0]) not in ids:
-                raise ValueError(f"mcp_direct.project {self.mcp_direct.project!r} is not a project")
+                raise ValueError(
+                    "mcp_direct's connector sandboxes are the confined runtime's: [orchestrator]"
+                )
+            if direct.projects is None and direct.project is None and len(ids) != 1:
+                raise ValueError(
+                    "mcp_direct.projects names the projects that get connector sandboxes, "
+                    "each under its own policy: with several projects, nothing is chosen"
+                )
+            named = self.connector_projects()
+            outside = [project for project in named if project not in ids]
+            if outside:
+                raise ValueError(
+                    f"mcp_direct.projects names {', '.join(outside)}, not a project of [[projects]]"
+                )
+            if len(named) > direct.max_connectors:
+                raise ValueError(
+                    f"mcp_direct names {len(named)} projects for connector sandboxes, more than "
+                    f"max_connectors ({direct.max_connectors})"
+                )
+            for name, server in direct.servers.items():
+                stray = sorted(set(server.projects or ()) - set(named))
+                if stray:
+                    raise ValueError(
+                        f"mcp_direct.servers.{name}.projects names {', '.join(stray)}, which "
+                        "get no connector sandbox"
+                    )
         profiles = self.openshell.environments.profiles
         for project in self.projects:
             if project.profile not in profiles:
@@ -715,14 +768,48 @@ class LauncherConfig(_Strict):
         }
         if self.orchestrator is not None:
             addresses["control capability service"] = self.orchestrator.control_listen
+            if self.mcp_direct is not None:
+                addresses["control's connector listener"] = self.orchestrator.connector_listen
         return addresses
 
+    def connector_projects(self) -> tuple[str, ...]:
+        """The projects that get connector sandboxes (CS-21): ``[mcp_direct] projects``, the
+        one ``project`` of an older configuration, or the only project; none without
+        ``[mcp_direct]``."""
+        direct = self.mcp_direct
+        if direct is None:
+            return ()
+        if direct.projects is not None:
+            return direct.projects
+        return (direct.project if direct.project is not None else self.projects[0].id,)
+
+    def connector_notice(self) -> str | None:
+        """What ``up`` says of an older ``[mcp_direct] project``, which it reads as
+        ``projects``, so that nothing widens without the configuration naming it."""
+        direct = self.mcp_direct
+        if direct is None or direct.project is None:
+            return None
+        return (
+            f"mcp_direct.project is read as projects = [{direct.project!r}]: write projects, "
+            "the projects that get connector sandboxes"
+        )
+
+    def connector_servers(self, project: str) -> dict[str, McpDirectServer]:
+        """The ``[mcp_direct.servers]`` named for ``project``'s connector, before its policy
+        leaves any out (CS-22)."""
+        if self.mcp_direct is None or project not in self.connector_projects():
+            return {}
+        return {
+            name: server
+            for name, server in self.mcp_direct.servers.items()
+            if server.projects is None or project in server.projects
+        }
+
     def mcp_project(self) -> str:
-        """The project whose runs get the MCP servers' tools, by default the only one; the
-        runtime's sandbox is bound to its policy revision."""
-        if self.mcp_direct is not None and self.mcp_direct.project is not None:
-            return self.mcp_direct.project
-        return self.projects[0].id
+        """The project the workspace's MCP services view shows, the first connector project,
+        until it shows each project's (lane C6); by default the only project."""
+        named = self.connector_projects()
+        return named[0] if named else self.projects[0].id
 
     @staticmethod
     def _distinct(addresses: dict[str, str]) -> None:

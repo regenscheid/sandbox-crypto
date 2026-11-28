@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 """The launcher without the MCP proxy (D98: it retired on 2026-10-26): ``up`` makes no proxy
-sandbox, forward or caller, registers the agent runtime's provider, and deletes a proxy
+sandbox, forward or caller, registers the connector sandboxes' provider, and deletes a proxy
 sandbox an earlier launcher recorded and left; and the OpenShell CLI's answers.
 
 The OpenShell CLI is a stand-in (fake_openshell.py) whose sandboxes are a JSON file.
@@ -74,10 +74,14 @@ def test_up_starts_no_mcp_proxy(mcp: dict[str, Any]) -> None:
     launcher.expect("Stop:")
     steps = journal(mcp["journal"])
     (runtime,) = [name for name in sandboxes(mcp["state"]) if name.startswith("ss-orch-")]
+    (connector,) = [name for name in sandboxes(mcp["state"]) if name.startswith("ss-conn-")]
     assert not [step for step in steps if "mcp-proxy" in step or "forward" in step]
+    # The project's connector sandbox holds the provider, and is made before the runtime's,
+    # which holds none (docs/specs/connector-sandboxes.md, CS-6, CS-8).
     assert [step for step in steps if step.startswith("openshell sandbox create")] == [
-        f"openshell sandbox create {runtime} sandbox-science/orchestrator:test "
-        "provider crypto-research-mcp sleep infinity"
+        f"openshell sandbox create {connector} sandbox-science/orchestrator:test "
+        "provider crypto-research-mcp sleep infinity",
+        f"openshell sandbox create {runtime} sandbox-science/orchestrator:test sleep infinity",
     ]
     layout = Layout(load_config(launcher.config).state_dir)
     assert not (layout.mcp / "upload").exists()
@@ -85,7 +89,8 @@ def test_up_starts_no_mcp_proxy(mcp: dict[str, Any]) -> None:
     assert not layout.token("mcp-workspace").exists()
     host = json.loads((layout.root / "orchestrator" / "control.json").read_text())
     assert "proxy" not in host
-    assert host["direct"]["servers"] == ["crypto-research-mcp"]
+    assert "direct" not in host
+    assert host["connectors"]["servers"] == ["crypto-research-mcp"]
     assert "MCP proxy" not in launcher.command("status").stdout
     launcher.process.send_signal(signal.SIGINT)
     assert launcher.finish() == 0

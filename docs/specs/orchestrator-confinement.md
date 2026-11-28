@@ -64,7 +64,9 @@ Readiness fails closed on incompatible or unavailable dependencies.
 sandboxes](connector-sandboxes.md) design moves `mcp_request` and `list_mcp_tools` from the
 runtime to a connector sandbox of each project, and `confirm_request`, `publish_mcp_binary`
 and `report_mcp_listing` to that sandbox's channel, each naming a relay; the runtime then
-holds no MCP placeholder. Until it is built, the catalog below describes the behavior.
+holds no MCP placeholder. It is built on a host (the launcher, lane C4); until the Kubernetes
+runtime manager owns connector sandboxes (lane C5), the catalog below describes a
+Kubernetes deployment's behavior.
 
 The operation catalog is explicit:
 
@@ -163,9 +165,14 @@ it makes for the host, the reviewer's, the watcher's and the folds'.
 
 The launcher starts the worker and control service first. It compiles the sandbox
 policy with only worker, scoped state-service and model gateway egress, the gateway's
-limited to the routes the runtime calls ([policy](../POLICY.md)), and, with
-`[mcp_direct]`, the direct path's `protocol: mcp` endpoints and the policy middleware for
-their hosts (D98), with their provider attached; the MCP proxy, an alternative before,
+limited to the routes the runtime calls ([policy](../POLICY.md)). With `[mcp_direct]` it
+gives each project of `[mcp_direct] projects` a connector sandbox of its own, once
+control runs and before the runtime's, with that project's `protocol: mcp` endpoints, the
+policy middleware for their hosts and the providers they bind (D98, [connector
+sandboxes](connector-sandboxes.md), lane C4); the runtime's sandbox gets no MCP endpoint,
+middleware, provider, project label or binding, and no route to control's connector
+listener. The Kubernetes runtime manager still gives the runtime's sandbox the direct
+path's endpoints and provider until lane C5. The MCP proxy, an alternative before,
 retired on 2026-10-26.
 It records a fresh sandbox name before create and its first observed immutable ID
 before phase validation. An uncertain create retains its record; observed absence

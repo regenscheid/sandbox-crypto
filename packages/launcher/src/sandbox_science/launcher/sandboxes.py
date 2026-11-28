@@ -64,6 +64,10 @@ class Sandbox:
     """As the worker or OpenShell last said: running, suspended, being created or gone."""
 
 
+class WorkerNotFoundError(LauncherError):
+    """The worker answered 404: it has no such object for this client."""
+
+
 class WorkerApi:
     """The worker's environment routes, with the launcher's own client token."""
 
@@ -107,7 +111,8 @@ class WorkerApi:
                 said = json.loads(error.read())["error"]["message"]
             except (ValueError, KeyError, TypeError):
                 said = f"status {error.code}"
-            raise LauncherError(f"the worker refused {method} {path}: {said}") from None
+            refusal = WorkerNotFoundError if error.code == 404 else LauncherError
+            raise refusal(f"the worker refused {method} {path}: {said}") from None
         except (OSError, ValueError) as error:
             reason = getattr(error, "reason", error)
             raise LauncherError(f"the worker did not answer {method} {path}: {reason}") from None
@@ -121,6 +126,26 @@ class WorkerApi:
         path = f"/v1/environments/{environment}/suspend"
         result = await asyncio.to_thread(self._call, "POST", path, SUSPEND_TIMEOUT)
         return result["suspended"] is True, _sandbox(cast(dict[str, Any], result["environment"]))
+
+    async def bind_connector(self, project: str, sandbox_id: str, policy: str) -> str:
+        """Bind a project's connector sandbox to ``policy``, the revision its fence was
+        compiled from, which the worker refuses (``conflict``) when it is no longer the
+        project's revision in force (docs/specs/connector-sandboxes.md, CS-5)."""
+        bound = await asyncio.to_thread(
+            self._call,
+            "POST",
+            "/v1/runtime-sandboxes",
+            BIND_TIMEOUT,
+            {
+                "project_id": project,
+                "sandbox_id": sandbox_id,
+                "kind": "connector",
+                "policy": policy,
+            },
+        )
+        if bound.get("policy") != policy:
+            raise LauncherError(f"the worker bound {sandbox_id} to another revision than {policy}")
+        return policy
 
     async def bind_runtime(self, project: str, sandbox_id: str) -> str:
         """Bind the agent runtime's sandbox to the project's policy revision; the revision."""

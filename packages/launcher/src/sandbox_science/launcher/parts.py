@@ -16,7 +16,9 @@ The run service and the workspace share the control store and need no token betw
 them; the browser logs in to the workspace with the address the workspace makes at
 each start. With ``[mcp_direct]`` the workspace asks the control service to check a
 server's availability with a token of its own, ``workspace-control``, whose digest the
-control service holds (orchestrator.py).
+control service holds (orchestrator.py), through the connector of the project its MCP
+services view shows: the first connector project, until it shows each project's (lane C6
+of docs/specs/connector-sandboxes.md).
 """
 
 from __future__ import annotations
@@ -399,11 +401,12 @@ def workspace_argv(config: LauncherConfig, layout: Layout) -> list[str]:
     services: list[str] = []
     direct = config.mcp_direct
     if direct is not None and config.orchestrator is not None:
-        services = ["--mcp-project", config.mcp_project()]
-        for server in direct.servers:
+        shown = config.mcp_project()
+        services = ["--mcp-project", shown]
+        for server in config.connector_servers(shown):
             services += ["--mcp-service", f"{server}={direct.about.get(server, '')}"]
-        # The user's "Check availability": a listing by the runtime's client, asked of the
-        # control service with the workspace's own token (D98).
+        # The user's "Check availability": a listing by the project's connector, asked of
+        # the control service with the workspace's own token.
         services += [
             "--mcp-check", f"http://{config.orchestrator.control_listen}",
             "--mcp-check-token-file", str(layout.token(CHECK_CALLER)),

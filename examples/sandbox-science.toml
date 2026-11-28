@@ -51,6 +51,9 @@ api_key_file = "~/.config/sandbox-science/secrets/litellm-harness.key"
 image = "sandbox-science/orchestrator:replace-with-built-tag"
 revision = "0000000000000000000000000000000000000000"
 control_listen = "127.0.0.1:8202"
+# With [mcp_direct]: control's connector listener, which only the connector sandboxes'
+# policies admit. Give each instance on one host its own.
+# connector_listen = "127.0.0.1:8203"
 
 [run_service]
 # Context tokens before the provider's input limit caps them; default 600,000.
@@ -132,10 +135,15 @@ ceiling = "~/.local/state/openshell-lab/middleware/pool-ceiling.yaml"
 minimal = "sandbox-science/minimal:02f85b3"
 crypto-base = "sandbox-science/crypto-base:02f85b3"
 
-# The MCP servers the agent's connectors reach (D98, docs/MCP-CONNECTORS.md#the-direct-path):
-# the agent runtime's own client makes the connector calls from its sandbox, through
-# OpenShell's native rules and the policy middleware (whose settings need
-# mcp_listings = true); it needs [orchestrator]. The MCP proxy and its [mcp_proxy] retired
+# The MCP servers the agent's connectors reach (D98, docs/MCP-CONNECTORS.md#as-built-on-a-host):
+# each project projects names gets a connector sandbox of its own, which makes its calls
+# under its own policy, through OpenShell's native rules and the policy middleware (whose
+# settings need mcp_listings = true); the agent runtime's sandbox makes none. It needs
+# [orchestrator]. projects names those projects, at most max_connectors (8 by default); a
+# config naming neither it nor the older project keeps its one project, and an older
+# project is read as projects = [project]. A server's projects narrows it to some of
+# them, and a server a project's policy does not declare is left out for that project
+# alone, with a warning. The MCP proxy and its [mcp_proxy] retired
 # on 2026-10-26: sandbox-science migrate-mcp-config rewrites an older config's. With
 # provider_env_file, up registers the provider from the owner's file when the gateway has
 # none, as on each new lab gateway: babbage's default for now (the owner, 2026-10-15). The
@@ -147,10 +155,11 @@ crypto-base = "sandbox-science/crypto-base:02f85b3"
 # tools the main agent gets (lab 39, B5): the servers behind the portal it lists tool by
 # tool, the others by their count, found with a query; and what each server is for, which
 # it marks as the operator's. A key is SERVER/BEHIND: the portal, and the server behind it.
-# [canaries] lists each server on a schedule through the runtime's client, never calling a
-# tool, for the workspace's MCP services view and the alerts
+# [canaries] lists each server on a schedule through each project's connector, never
+# calling a tool, for the workspace's MCP services view and the alerts
 # (docs/MCP-CONNECTORS.md#canaries).
 # [mcp_direct]
+# projects = ["crypto"]
 # providers = ["crypto-research-mcp"]
 # provider_env_file = "/path/to/the/owners/cloudflare.env"
 # provider_profile = "openshell/profiles/cloudflare-access.yaml"

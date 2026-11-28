@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: MIT
-"""The agent runtime sandbox's direct MCP egress (D98), compiled from the project policy.
+"""The MCP egress of the sandbox that makes a project's connector calls (D98), compiled from
+the project policy: each project's connector sandbox on a host (``compile_connector_egress``,
+below), and the agent runtime's own on the Kubernetes bundle's direct path.
 
-With ``[mcp_direct]`` (or the Kubernetes bundle's ``[mcp_direct]``) the agent's connector
-calls leave from the runtime's own sandbox, through OpenShell's proxy (D98; the MCP proxy
-retired on 2026-10-26, docs/MCP-CONNECTORS.md). Beside its platform services
-(``compile_orchestrator``), the sandbox then gets (``compile_agent_mcp``):
+With the Kubernetes bundle's ``[mcp_direct]`` the agent's connector calls leave from the
+runtime's own sandbox, through OpenShell's proxy (D98; the MCP proxy retired on 2026-10-26,
+docs/MCP-CONNECTORS.md). Beside its platform services (``compile_orchestrator``), the
+sandbox then gets (``compile_agent_mcp``):
 
 - one inspected ``protocol: mcp`` endpoint per configured server, whose native rules allow
   and deny tools by name, bound to its provider's credentials, and admitting only the
@@ -24,11 +26,12 @@ sandbox is made. Only the configured servers' endpoints are kept.
 
 The fence admits tools by the classification in force for the project when it is
 compiled: the project's accepted revision of a server's classification where the policy
-store binds one, else the catalog's. The host launcher compiles it on ``up`` and on every
-replacement of the runtime, reading the policy store (``PolicyStore.fence_classifications``);
-the Kubernetes runtime manager at every creation of the runtime's sandbox, reading the
-revisions through the worker (``runtime_manager.fence``). A revision accepted while a
-runtime runs therefore reaches its fence at the next replacement. Until
+store binds one, else the catalog's. The Kubernetes runtime manager compiles it at every
+creation of the runtime's sandbox, reading the revisions through the worker
+(``runtime_manager.fence``), so a revision accepted while a runtime runs reaches its fence
+at the next replacement; the host launcher compiles each connector sandbox's at its
+creation from the fence inputs the worker answers, and replaces the sandbox within its
+poll when they change (``launcher.connectors``). Until
 a fence is compiled again the policy middleware, which reads the binding at every call, is
 the authority: a narrowing applies to the next call whatever the fence admits, and a
 widening is refused at the stale fence (stricter).

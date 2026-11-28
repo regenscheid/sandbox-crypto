@@ -786,6 +786,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.mcp_check,
                 args.mcp_check_token_file.read_text().strip(),
                 ca_file=args.mcp_check_ca_file,
+                project=args.mcp_project,
             )
         except (OSError, UnicodeError, ValueError):  # ssl.SSLError is an OSError
             parser.error("cannot configure the MCP availability check")

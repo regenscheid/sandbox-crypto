@@ -2246,8 +2246,8 @@ def _credential_binding(
         Finding(
             Severity.INFO,
             f"{subject}.auth",
-            f"provider {provider} must be attached to the agent runtime's sandbox and be "
-            "endpointless",
+            f"provider {provider} must be attached to the sandbox that makes the server's "
+            "calls and be endpointless",
         )
     )
     return CredentialBinding(provider=provider)

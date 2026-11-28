@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
-"""Ownership of the agent runtime's OpenShell sandbox, for whichever process holds it.
+"""Ownership of the agent runtime's OpenShell sandbox, and of each project's connector
+sandbox (docs/specs/connector-sandboxes.md, CS-1), for whichever process holds it.
 
 The owner records the sandbox's random name before it creates it, and the immutable ID
 the gateway gives it before it waits for Ready, so a crash at any point leaves a record
@@ -10,7 +11,9 @@ confirm) keeps the record and refuses, since only the CLI's ``SandboxMissingErro
 proves absence. A record that never got an ID (a create the gateway refused, or one
 whose outcome was never seen) is cleared on that proof too where the owner asks for it
 (``reconcile_absent``), since no sandbox of its name then exists to delete. On the host,
-``orchestrator`` uses this with ``sandbox.json`` in the launcher's state directory.
+``orchestrator`` uses this with ``sandbox.json`` in the launcher's state directory, and
+``connectors`` with one under ``connectors/<project>/`` for each connector sandbox, named
+``ss-conn-`` rather than ``ss-orch-``, whose files go to ``CONNECTOR_REMOTE``.
 """
 
 from __future__ import annotations
@@ -34,6 +37,11 @@ from .state import private_dir, write_private
 REMOTE = "/sandbox/runtime"
 """Where the runtime's settings and credentials go in its sandbox."""
 RUNTIME = "sandbox_science.orchestrator.confinement.runtime"
+CONNECTOR_REMOTE = "/sandbox/connector"
+"""Where a connector's settings and token go in its sandbox (CS-7)."""
+CONNECTOR = "sandbox_science.orchestrator.confinement.connector"
+ORCHESTRATOR_PREFIX = "ss-orch-"
+CONNECTOR_PREFIX = "ss-conn-"
 PROJECT_LABEL = "sandbox-science.io/project"
 """The label naming the project the runtime's sandbox is for, which the worker reads
 through the gateway before a project-scoped client binds the sandbox."""
@@ -146,6 +154,7 @@ async def delete_recorded(
     poll: float = 0.5,
     binding: Binding | None = None,
     reconcile_absent: bool = False,
+    subject: str = "orchestrator",
 ) -> bool:
     """Retain uncertain ownership; only confirmed original-identity deletion permits replacement.
 
@@ -159,7 +168,7 @@ async def delete_recorded(
     predeceases what the gateway did.
     """
     task = asyncio.create_task(
-        _delete_recorded(store, cli, timeout, clock, poll, binding, reconcile_absent)
+        _delete_recorded(store, cli, timeout, clock, poll, binding, reconcile_absent, subject)
     )
     cancelled = False
     while True:
@@ -184,6 +193,7 @@ async def _delete_recorded(
     poll: float,
     binding: Binding | None,
     reconcile_absent: bool,
+    subject: str,
 ) -> bool:
     prior = store.read()
     if prior is None:
@@ -198,6 +208,7 @@ async def _delete_recorded(
             name,
             f"the gateway gave no definite answer: {exc}; check that "
             f"`openshell sandbox get {name}` answers, then start again",
+            subject,
         ) from exc
     if identity is None:
         if document is None:
@@ -206,6 +217,7 @@ async def _delete_recorded(
                     name,
                     "the gateway reports no sandbox of that name; confirm that none was "
                     "made before clearing the record",
+                    subject,
                 )
             store.remove()
             return True
@@ -214,23 +226,22 @@ async def _delete_recorded(
             raise _unknown(
                 name,
                 f"the gateway reports it without an ID; check `openshell sandbox get {name}`",
+                subject,
             )
         identity = observed
         store.write(Owned(name, identity))
     if document is not None:
         if document.get("id") != identity:
-            raise LauncherError("orchestrator identity changed; replacement deletion refused")
+            raise LauncherError(f"{subject} identity changed; replacement deletion refused")
         await cli.run("sandbox", "delete", name)
     deadline = clock.monotonic() + timeout
     while (document := await cli.sandbox(name)) is not None:
         if document.get("id") != identity:
             raise LauncherError(
-                "orchestrator identity changed during deletion; ownership record retained"
+                f"{subject} identity changed during deletion; ownership record retained"
             )
         if clock.monotonic() >= deadline:
-            raise LauncherError(
-                "orchestrator deletion was not confirmed; ownership record retained"
-            )
+            raise LauncherError(f"{subject} deletion was not confirmed; ownership record retained")
         await clock.sleep(poll)
     if binding is not None:
         await binding.unbind(identity)
@@ -238,10 +249,10 @@ async def _delete_recorded(
     return True
 
 
-def _unknown(name: str, said: str) -> LauncherError:
+def _unknown(name: str, said: str, subject: str = "orchestrator") -> LauncherError:
     """The refusal for a record that never got an ID, with what to check."""
     return LauncherError(
-        f"orchestrator creation outcome is unknown; original name {name} retained for "
+        f"{subject} creation outcome is unknown; original name {name} retained for "
         f"reconciliation: {said}"
     )
 
@@ -259,23 +270,25 @@ async def create_owned(
     binding: Binding | None = None,
     providers: Sequence[str] = (),
     project: str | None = None,
+    prefix: str = ORCHESTRATOR_PREFIX,
+    subject: str = "orchestrator",
 ) -> Owned:
-    """Create a fresh ``ss-orch-<10 hex>`` sandbox running ``sleep infinity``, and wait
+    """Create a fresh ``<prefix><10 hex>`` sandbox running ``sleep infinity``, and wait
     until it is Ready; ``driver_config`` is OpenShell's ``--driver-config-json``, and
-    ``providers`` the OpenShell providers attached to it (the direct MCP path's, D98),
-    whose placeholders alone its processes see, and ``project`` the project it is labelled
-    for (``PROJECT_LABEL``). Once it is Ready, ``binding`` binds its ID to the project's
-    policy revision.
+    ``providers`` the OpenShell providers attached to it (a connector sandbox's, or the
+    direct MCP path's, D98), whose placeholders alone its processes see, and ``project``
+    the project it is labelled for (``PROJECT_LABEL``). Once it is Ready, ``binding`` binds
+    its ID to the project's policy revision.
 
     Every failure leaves the record for ``delete_recorded`` to reconcile. A sandbox the
     gateway reports absent after the create returned raises ``CreateRolledBackError``.
     """
     problem = project_id_label_problem(project) if project is not None else None
     if problem is not None:
-        raise LauncherError(f"{problem}; this project cannot use the direct MCP path")
-    name = "ss-orch-" + secrets.token_hex(5)
+        raise LauncherError(f"{problem}; this project cannot have MCP connectors")
+    name = prefix + secrets.token_hex(5)
     if await cli.sandbox(name) is not None:
-        raise LauncherError("orchestrator random sandbox name is already in use")
+        raise LauncherError(f"{subject} random sandbox name is already in use")
     store.write(Owned(name, None))
     placement = ("--driver-config-json", driver_config) if driver_config is not None else ()
     attached = [option for provider in providers for option in ("--provider", provider)]
@@ -297,7 +310,7 @@ async def create_owned(
         if isinstance(identity, str) and identity:
             previous = store.read()
             if previous is not None and previous.id not in (None, identity):
-                raise LauncherError("orchestrator identity changed during startup")
+                raise LauncherError(f"{subject} identity changed during startup")
             if previous is None or previous.id is None:
                 store.write(Owned(name, identity))
         phase = found.get("phase")
@@ -306,7 +319,7 @@ async def create_owned(
                 await binding.bind(identity)
             return Owned(name, identity)
         if phase in DEAD_PHASES or clock.monotonic() >= deadline:
-            raise LauncherError("orchestrator sandbox did not become ready; ownership retained")
+            raise LauncherError(f"{subject} sandbox did not become ready; ownership retained")
         await clock.sleep(poll)
 
 
@@ -320,20 +333,28 @@ async def install(
     files: Iterable[tuple[Path, str]],
     *,
     private: Sequence[str] = (),
+    remote: str = REMOTE,
 ) -> None:
-    """Upload each local file to ``REMOTE`` under its name, then make ``private`` mode 600."""
-    await cli.run(*_shell(name), "mkdir", "-p", REMOTE)
-    for source, remote in files:
+    """Upload each local file to ``remote`` under its name, then make ``private`` mode 600."""
+    await cli.run(*_shell(name), "mkdir", "-p", remote)
+    for source, there in files:
         await cli.run(
-            "sandbox", "upload", "--no-git-ignore", name, str(source), REMOTE + "/" + remote
+            "sandbox", "upload", "--no-git-ignore", name, str(source), remote + "/" + there
         )
     if private:
-        await cli.run(*_shell(name), "chmod", "600", *(REMOTE + "/" + file for file in private))
+        await cli.run(*_shell(name), "chmod", "600", *(remote + "/" + file for file in private))
 
 
 def exec_argv(cli: str, name: str, python: str) -> list[str]:
     """The command that runs the confined runtime in the sandbox, held as an exec session."""
     return [cli, *_shell(name), python, "-m", RUNTIME, "--settings", REMOTE + "/runtime.json"]
+
+
+def connector_argv(cli: str, name: str, python: str) -> list[str]:
+    """The command that runs a project's connector in its sandbox, held as an exec session
+    (CS-2); it ends when its control connection does (CS-35)."""
+    settings = CONNECTOR_REMOTE + "/connector.json"
+    return [cli, *_shell(name), python, "-m", CONNECTOR, "--settings", settings]
 
 
 def agent_settings(

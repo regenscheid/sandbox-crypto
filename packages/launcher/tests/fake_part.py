@@ -28,7 +28,13 @@ stopped again.
 It answers ``POST /v1/runtime-sandboxes`` and ``DELETE /v1/runtime-sandboxes/{id}`` for an
 operator client's projects, and writes ``bind PROJECT ID`` and ``unbind ID`` lines to
 ``FAKE_JOURNAL`` with ``.bindings`` added (apart from the journal, whose order other
-tests check).
+tests check); a connector's bind (``kind: connector``) is ``bind PROJECT ID REVISION``, and
+a conflict unless its revision is the project's in force. ``GET /v1/runtime-classifications``
+answers a project's fence inputs (docs/specs/connector-sandboxes.md, CS-28): its policy
+revision in force, the file ``policy add`` granted unless ``FAKE_JOURNAL.policies`` (JSON,
+project to file) names another, and each server's classification revision from
+``FAKE_JOURNAL.classifications`` (JSON, project to server to ``{"revision",
+"classification"}``), none by default.
 
 The run service and the workspace note ``LEAK_CHECK`` and ``PASSED_ON`` when they see
 them.
@@ -48,6 +54,7 @@ import sys
 import threading
 import time
 import tomllib
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, TextIO
@@ -94,6 +101,28 @@ def openshell_state() -> dict[str, Any]:
     return json.loads(path.read_text())
 
 
+def fence_inputs(project: str, servers: list[str]) -> dict[str, Any]:
+    """A project's fence inputs as the worker answers them (``RuntimeClassifications``)."""
+    journal = os.environ["FAKE_JOURNAL"]
+    policies = Path(journal + ".policies")
+    named = json.loads(policies.read_text()) if policies.exists() else {}
+    granted = Path(journal + ".granted")
+    path = named.get(project) or (granted.read_text().strip() if granted.exists() else None)
+    if path is None:
+        return {"project_id": project, "servers": [], "policy": {}}
+    data = Path(path).read_bytes()
+    revisions = Path(journal + ".classifications")
+    classified = json.loads(revisions.read_text()).get(project, {}) if revisions.exists() else {}
+    return {
+        "project_id": project,
+        "servers": [{"server": server, **classified.get(server, {})} for server in servers],
+        "policy": {
+            "revision": "sha256:" + hashlib.sha256(data).hexdigest(),
+            "policy": data.decode(),
+        },
+    }
+
+
 def worker_api(settings: dict[str, Any]) -> type[BaseHTTPRequestHandler]:
     clients = {client["token_sha256"]: client for client in settings.get("clients", [])}
     lock = threading.Lock()
@@ -125,6 +154,12 @@ def worker_api(settings: dict[str, Any]) -> type[BaseHTTPRequestHandler]:
             client = self.client()
             if client is None:
                 return self.refuse(401, "unauthorized")
+            if self.path.startswith("/v1/runtime-classifications?"):
+                query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                project = query["project"][0]
+                if project not in client["projects"]:
+                    return self.refuse(403, "policy_denied")
+                return self.answer(200, fence_inputs(project, query.get("server", [])))
             if self.path != "/v1/environments":
                 return self.refuse(404, "not_found")
             with lock:
@@ -156,13 +191,20 @@ def worker_api(settings: dict[str, Any]) -> type[BaseHTTPRequestHandler]:
                 body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
                 if not client.get("operator") or body["project_id"] not in client["projects"]:
                     return self.refuse(403, "policy_denied")
-                self.bindings(f"bind {body['project_id']} {body['sandbox_id']}")
+                policy = "sha256:" + "d" * 64
+                if body.get("kind") == "connector":
+                    policy = str(fence_inputs(body["project_id"], [])["policy"]["revision"])
+                    if body.get("policy") != policy:
+                        return self.refuse(409, "conflict")
+                    self.bindings(f"bind {body['project_id']} {body['sandbox_id']} {policy}")
+                else:
+                    self.bindings(f"bind {body['project_id']} {body['sandbox_id']}")
                 return self.answer(
                     200,
                     {
                         "sandbox_id": body["sandbox_id"],
                         "project_id": body["project_id"],
-                        "policy": "sha256:" + "d" * 64,
+                        "policy": policy,
                     },
                 )
             match = re.fullmatch(r"/v1/environments/([^/]+)/suspend", self.path)
@@ -263,6 +305,7 @@ match (name, args[:2]):
     case ("sandbox-science-worker", ["policy", "add"]):
         projects = [args[i + 1] for i, arg in enumerate(args) if arg == "--project"]
         note(f"policy add {' '.join(projects)}")
+        Path(os.environ["FAKE_JOURNAL"] + ".granted").write_text(args[-1] + "\n")
         if behaviour == "grant-fails":
             print("error: the policy store is not there", flush=True)
             sys.exit(2)
