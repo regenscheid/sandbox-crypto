@@ -488,12 +488,13 @@ operation is still a pinned transfer of the reservation's bytes, the installed b
 verifies, with S3 backing its remote copy is uploaded and read back first, as for any
 publication, and the quota admits the revision); its worker acknowledgement is then
 pending, for the next run or `acknowledge`. Otherwise it deletes only the reservation,
-never the bytes, and marks failed (`released by an operator: <reason>`) its own
-publication and the others still pinned to its bytes whose session no run holds a live
-lease of, so that a retry of one starts fresh. A live run's publication of the same
-bytes, waiting for a slot or under way, and the recorder's keeping of a file's bytes
-too, goes on: releasing the cluster's stuck rows while a new run publishes the same file
-fails only the stuck ones' publications. An upload's reservation is deleted only. Each
+never the bytes, and marks failed (`released by an operator: <reason>`) the
+publications still pinned to its bytes whose session no run holds a live lease of, so
+that a retry of one starts fresh. A live run's publication of the same bytes, waiting
+for a slot or under way, the recorder's keeping of a file's bytes, and the
+reservation's own publication, which its live run may be resuming, go on: releasing the
+cluster's stuck rows while a new run publishes the same file fails only the stuck ones'
+publications. An upload's reservation is deleted only. Each
 release is kept in `transfer_releases`, written once, with its reason (at most 400
 bytes) and the operations it completed or failed, each with its session.
 

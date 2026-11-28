@@ -360,6 +360,25 @@ def test_a_publication_that_cannot_complete_now_is_released_instead(
     assert held(inventory, clock=clock) == []
 
 
+def test_a_release_leaves_a_live_runs_own_publication_of_an_orphan_alone(
+    inventory: ArtifactInventory, clock: FakeClock
+) -> None:
+    """An orphan's own publication may be resumed by its session's live run: an operator
+    who releases the orphan while completing that publication fails (the revision count
+    is full) leaves it to the run, as any live run's publication of the same bytes."""
+    install(inventory, b"another file", "other")
+    identity, _ = _orphaned(inventory, b"bytes over the revision count", "orphan")
+    _lease(inventory, clock, LATER)  # the session's live run
+    inventory.limits = ArtifactLimits(project_revisions=1)
+    done = release(inventory, identity, reason="the count is full", apply=True, clock=clock)
+    assert (done.action, done.applied, done.failed) == ("release", True, ())
+    with inventory.documents.control.read() as tx:
+        (state,) = tx.sql.execute(
+            "SELECT state FROM artifact_operations WHERE operation='orphan'"
+        ).fetchone()
+    assert state == "transfer"  # still the run's to resume
+
+
 def test_an_uploads_reservation_is_released_once_no_request_owns_it(
     inventory: ArtifactInventory, clock: FakeClock
 ) -> None:

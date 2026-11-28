@@ -189,7 +189,7 @@ def _pinned(
 ) -> tuple[dict[str, str | bool | None], ...]:
     """The project's publications still pinned to these bytes, each with its latest
     hold observation and whether a run of its session holds a live lease (``live``):
-    a release marks failed those whose session has none, and its own."""
+    a release marks failed those whose session has none."""
     rows = db.execute(
         "SELECT o.actor,o.operation,json_extract(o.receipt,'$.message'),EXISTS(SELECT 1 "
         "FROM run_leases l WHERE l.project_id=o.project AND l.session_id=o.actor "
@@ -361,18 +361,16 @@ def _complete(
 def _release_artifact(
     db: sqlite3.Connection, transfer: HeldTransfer, reason: str
 ) -> list[dict[str, str]]:
-    """Delete only the reservation, and mark failed its own publication and the others
-    pinned to its bytes whose session no run holds a live lease of: each by its session
-    and operation. A live run's publication of the same bytes, waiting for a slot or in
-    progress, as the recorder's keeping of a file's bytes is, goes on."""
+    """Delete only the reservation, and mark failed the publications pinned to its bytes
+    whose session no run holds a live lease of: each by its session and operation. A
+    live run's publication of the same bytes, waiting for a slot or in progress, as the
+    recorder's keeping of a file's bytes is, goes on, the reservation's own too: its run
+    may be resuming it."""
     db.execute("DELETE FROM artifact_transfers WHERE identity=?", (transfer.identity,))
-    own = (transfer.owner.get("actor"), transfer.owner.get("operation"))
     failed: list[dict[str, str]] = []
     for pinned in transfer.operations:
         actor, operation = pinned["actor"], pinned["operation"]
-        if not isinstance(actor, str) or not isinstance(operation, str):
-            continue
-        if pinned["live"] and (actor, operation) != own:
+        if not isinstance(actor, str) or not isinstance(operation, str) or pinned["live"]:
             continue
         receipt = ArtifactReceipt(
             state="failed", operation_id=operation, message=(RELEASED + reason)[:512]
