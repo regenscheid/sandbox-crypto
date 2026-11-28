@@ -4,7 +4,8 @@
 ```
 sandbox-science-policy-middleware serve --settings middleware.toml
 sandbox-science-policy-middleware store --state-dir DIR --policy policy.yaml
-sandbox-science-policy-middleware bind --state-dir DIR --sandbox ID --policy policy.yaml
+sandbox-science-policy-middleware bind --state-dir DIR --sandbox ID --policy policy.yaml \
+    [--project ID]
 sandbox-science-policy-middleware unbind --state-dir DIR --sandbox ID
 sandbox-science-policy-middleware pending --settings middleware.toml [--request SEQ]
 sandbox-science-policy-middleware approve --settings middleware.toml --request SEQ \
@@ -20,7 +21,8 @@ stopped, as the workspace's card does.
 
 The gateway asks the middleware to validate a compiled sandbox policy before it
 creates the sandbox, so store the project policy first; bind the sandbox once
-OpenShell has assigned its id.
+OpenShell has assigned its id. A sandbox compiled for MCP calls (``compile_agent_mcp``)
+is bound with ``--project``, its compiled config's project, or its requests are refused.
 """
 
 from __future__ import annotations
@@ -82,6 +84,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     bind.add_argument("--state-dir", type=Path, required=True)
     bind.add_argument("--sandbox", required=True)
     bind.add_argument("--policy", type=Path, required=True)
+    bind.add_argument(
+        "--project", help="the project of a sandbox that calls MCP servers, as its config names"
+    )
     unbind = commands.add_parser("unbind", help="remove a sandbox's binding")
     unbind.add_argument("--state-dir", type=Path, required=True)
     unbind.add_argument("--sandbox", required=True)
@@ -123,7 +128,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             case "bind":
                 store = PolicyStore(args.state_dir)
                 loaded = store.add_policy(read_limited(args.policy))
-                store.bind(args.sandbox, loaded.digest)
+                store.bind(args.sandbox, loaded.digest, project=args.project)
                 print(f"bound {args.sandbox} to {loaded.policy.metadata.name} {loaded.digest}")
                 return 0
             case "unbind":

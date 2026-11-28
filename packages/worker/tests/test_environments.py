@@ -2542,6 +2542,8 @@ async def test_a_binding_only_client_reads_its_projects_classifications_in_force
                     "error": None,
                 },
             ],
+            # No revision is granted to p1 yet: there is none in force.
+            "policy": {"revision": None, "policy": None, "error_kind": None, "error": None},
         }
         # An unreadable binding is reported with why, never as none.
         current = setup.environments.settings.policy_store / "classifications/p1/papers"
@@ -2564,6 +2566,110 @@ async def test_a_binding_only_client_reads_its_projects_classifications_in_force
             refused = await api.refused("GET", "/v1/runtime-classifications" + bad, BINDER_TOKEN)
             assert refused == (400, "invalid_request")
         assert (await api.refused("GET", path, A_TOKEN))[0] == 403
+    finally:
+        await manager.close()
+        manager.store.close()
+
+
+async def test_the_fence_inputs_name_the_projects_policy_revision_with_its_file(
+    setup: Setup, aiohttp_client: ClientFactory, tmp_path: Path
+) -> None:
+    """Connector sandboxes, CS-28: a connector's owner compiles its fence from the
+    project's policy revision in force, as the worker binds a sandbox to it, with the file
+    exactly as stored; a client for projects p1 and p2 reads theirs, never p3's."""
+    manager = idle_manager(tmp_path / "worker-api")
+    await manager.start()
+    binder = ClientSettings(
+        name="manager", token_sha256=token_digest(BINDER_TOKEN), projects=("p1", "p2"),
+        binding_only=True,
+    )  # fmt: skip
+    client = await aiohttp_client(
+        create_app(manager, TOKEN, setup.environments, (*CLIENTS, binder))
+    )
+    api = Api(client, setup)
+    path = "/v1/runtime-classifications?project=p1&server=papers"
+    try:
+        setup.environments.records.grant("p1", setup.policy)
+        status, reply = await api.call("GET", path, BINDER_TOKEN)
+        assert status == 200
+        assert reply["policy"] == {
+            "revision": setup.policy,
+            "policy": EXAMPLE.read_text(),
+            "error_kind": None,
+            "error": None,
+        }
+        # The store's binding of the project wins over the latest grant, as in a bind.
+        newer = setup.add(variant(setup.tmp, "no-providers.yaml", providers=False))
+        projects = PolicyStore(setup.environments.settings.policy_store, "projects")
+        projects.bind("p1", newer)
+        status, reply = await api.call("GET", path, BINDER_TOKEN)
+        assert reply["policy"]["revision"] == newer
+        # A file that is not its revision is the revision's error, without paths.
+        store_root = setup.environments.settings.policy_store
+        (store_root / "policies" / f"{newer.removeprefix('sha256:')}.yaml").write_text("x: 1\n")
+        status, reply = await api.call("GET", path, BINDER_TOKEN)
+        assert (reply["policy"]["revision"], reply["policy"]["error_kind"]) == (None, "revision")
+        assert "/" not in reply["policy"]["error"].replace("sha256:", "")
+        # A project binding that cannot be read is the binding's error.
+        (store_root / "projects" / "p1.json").write_text("not json")
+        status, reply = await api.call("GET", path, BINDER_TOKEN)
+        assert reply["policy"]["error_kind"] == "binding"
+        # p2 is the client's too; p3 is not.
+        status, reply = await api.call(
+            "GET", "/v1/runtime-classifications?project=p2&server=papers", BINDER_TOKEN
+        )
+        assert (status, reply["policy"]["revision"]) == (200, None)
+        refused = await api.refused(
+            "GET", "/v1/runtime-classifications?project=p3&server=papers", BINDER_TOKEN
+        )
+        assert refused == (403, "policy_denied")
+    finally:
+        await manager.close()
+        manager.store.close()
+
+
+async def test_a_connectors_bind_names_the_revision_its_fence_was_compiled_from(
+    setup: Setup, aiohttp_client: ClientFactory, tmp_path: Path
+) -> None:
+    """Connector sandboxes, CS-5: a connector is bound only to the revision its fence was
+    compiled from, while that is the project's revision in force; a runtime's bind names
+    none, and a connector's bind must name one."""
+    manager = idle_manager(tmp_path / "worker-api")
+    await manager.start()
+    binder = ClientSettings(
+        name="manager", token_sha256=token_digest(BINDER_TOKEN), projects=("p1",),
+        binding_only=True,
+    )  # fmt: skip
+    client = await aiohttp_client(
+        create_app(manager, TOKEN, setup.environments, (*CLIENTS, binder))
+    )
+    api = Api(client, setup)
+    store = setup.environments.store
+    try:
+        setup.environments.records.grant("p1", setup.policy)
+        runtime_sandbox(setup, "sbx-connector", "p1")
+        bind = {"project_id": "p1", "sandbox_id": "sbx-connector", "kind": "connector"}
+        refused = await api.refused("POST", "/v1/runtime-sandboxes", BINDER_TOKEN, bind)
+        assert refused == (400, "invalid_request")
+        runtime_with_revision = {"project_id": "p1", "sandbox_id": "sbx-connector",
+                                 "policy": setup.policy}  # fmt: skip
+        refused = await api.refused(
+            "POST", "/v1/runtime-sandboxes", BINDER_TOKEN, runtime_with_revision
+        )
+        assert refused == (400, "invalid_request")
+        # A fence compiled from a revision no longer in force is not bound.
+        newer = setup.add(variant(setup.tmp, "no-providers.yaml", providers=False))
+        setup.environments.records.grant("p1", newer)
+        stale = {**bind, "policy": setup.policy}
+        status, reply = await api.call("POST", "/v1/runtime-sandboxes", BINDER_TOKEN, stale)
+        assert (status, reply["error"]["kind"]) == (409, "conflict")
+        assert newer in reply["error"]["message"]
+        assert store.binding("sbx-connector") is None
+        status, reply = await api.call(
+            "POST", "/v1/runtime-sandboxes", BINDER_TOKEN, {**bind, "policy": newer}
+        )
+        assert (status, reply["policy"]) == (200, newer)
+        assert store.binding_entry("sbx-connector") == (newer, "p1")
     finally:
         await manager.close()
         manager.store.close()

@@ -106,7 +106,7 @@ which records `mcp-tools-accepted` for every project, or until a new pin is in f
 
 ## MCP calls sent straight to a server (D98 prototype)
 
-A sandbox compiled with `compile_agent_mcp` reaches the declared MCP servers itself, and its middleware config adds `{"mcp": {"project": ..., "caller": ...}}` ([prototype](specs/mcp-middleware-prototype.md); the agent runtime's sandbox with `[mcp_direct]`, the only MCP path since the MCP proxy retired on 2026-10-26). For it, every request must be one POST, without a query, of one strict JSON-RPC request or notification to a declared server's endpoint over HTTPS (`destination_forbidden`, `request_unclassifiable` otherwise), naming its session once in `Sandbox-Science-Session` and its run at most once in `Sandbox-Science-Run` (`attribution_missing`). They are attribution: recorded, never part of a request's key. Its parameters are those MCP defines, within `mcp.limits.max_argument_bytes` (`arguments_too_large`) and without placeholders (`credential_in_body`); `initialize` declares no client capabilities. The library's tool rules decide it, with the orchestrator as origin; an escalation is a permission request with the MCP proxy's `mcp` key, and a refusal that concerns one names it in its reason code (`approval_required_r12`), the only text OpenShell passes to the sandbox. Every message gets an `mcp-call` record with the project, caller, sandbox, session, run, server, method, tool, decision and sizes, and its arguments, redacted and bounded ([MCP traffic inspection](#mcp-traffic-inspection)).
+A sandbox compiled with `compile_agent_mcp` reaches the declared MCP servers itself, and its middleware config adds `{"mcp": {"project": ..., "caller": ...}}`, which must name the project its binding records (`{"policy": …, "project": …}`, as the worker binds an agent runtime's or a connector's sandbox): a sandbox bound for no project, or for another, is refused as `config_invalid` before anything else is read ([connector sandboxes](specs/connector-sandboxes.md), CS-5) ([prototype](specs/mcp-middleware-prototype.md); the agent runtime's sandbox with `[mcp_direct]`, the only MCP path since the MCP proxy retired on 2026-10-26). For it, every request must be one POST, without a query, of one strict JSON-RPC request or notification to a declared server's endpoint over HTTPS (`destination_forbidden`, `request_unclassifiable` otherwise), naming its session once in `Sandbox-Science-Session` and its run at most once in `Sandbox-Science-Run` (`attribution_missing`). They are attribution: recorded, never part of a request's key. Its parameters are those MCP defines, within `mcp.limits.max_argument_bytes` (`arguments_too_large`) and without placeholders (`credential_in_body`); `initialize` declares no client capabilities. The library's tool rules decide it, with the orchestrator as origin; an escalation is a permission request with the MCP proxy's `mcp` key, and a refusal that concerns one names it in its reason code (`approval_required_r12`), the only text OpenShell passes to the sandbox. Every message gets an `mcp-call` record with the project, caller, sandbox, session, run, server, method, tool, decision and sizes, and its arguments, redacted and bounded ([MCP traffic inspection](#mcp-traffic-inspection)).
 
 An escalation's record also carries, for its card, who asked (`caller_kind: agent`) and the call's significant arguments (`summary`), from the server's classification (`policy.mcp_answers.tool_summary`, as the retired MCP proxy recorded them).
 
@@ -192,8 +192,10 @@ The worker service writes, and the middleware reads, a state directory ([worker]
 
 ```bash
 uv run sandbox-science-policy-middleware store --state-dir STATE --policy policy.yaml
-uv run sandbox-science-policy-middleware bind --state-dir STATE --sandbox SANDBOX_ID --policy policy.yaml
+uv run sandbox-science-policy-middleware bind --state-dir STATE --sandbox SANDBOX_ID --policy policy.yaml [--project PROJECT]
 ```
+
+`--project` records the project of a sandbox compiled for MCP calls, which its config names.
 
 ## Authentication
 

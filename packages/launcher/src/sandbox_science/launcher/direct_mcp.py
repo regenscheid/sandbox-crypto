@@ -34,18 +34,23 @@ the authority: a narrowing applies to the next call whatever the fence admits, a
 widening is refused at the stale fence (stricter).
 A binding or revision that cannot be read leaves the server's fence on the catalog's, with
 a warning; the middleware refuses that server's calls until it can be read.
+
+A project's connector sandbox (docs/specs/connector-sandboxes.md) gets the same egress for
+its project (``compile_connector_egress``), from the project's policy revision in force,
+except that a server the project cannot have is left out for that project, with a warning,
+instead of refusing the start: each project's policy decides which servers it gets.
 """
 
 from __future__ import annotations
 
 import hashlib
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
 from sandbox_science.contracts.classifications import RuntimeClassifications
-from sandbox_science.policy import load_ceiling, load_policy
+from sandbox_science.policy import LoadedPolicy, PoolCeiling, load_ceiling, load_policy
 from sandbox_science.policy.classification import ServerClassification, revision_classification
 from sandbox_science.policy.errors import PolicyLoadError
 from sandbox_science.policy.model import McpServer
@@ -81,6 +86,9 @@ class DirectEgress:
     revisions: dict[str, str] = field(default_factory=dict[str, str])
     """The project's accepted classification revision (hex) the fence admits each
     server's tools by; a server not named here is admitted by the catalog's."""
+    providers: tuple[str, ...] = ()
+    """The providers its endpoints bind credentials to: the only ones a connector sandbox
+    attaches (docs/specs/connector-sandboxes.md, CS-6)."""
 
     def runtime(self) -> dict[str, Any]:
         """``runtime.json``'s ``mcp``: the project and each server's URL, credential
@@ -138,20 +146,87 @@ def compile_direct(
     names a classification for the server, else by the catalog's."""
     try:
         loaded = load_policy(policy)
-        pool = load_ceiling(ceiling)
-        middleware = load_targets(targets).sandbox.middleware
     except (OSError, PolicyLoadError) as exc:
         raise LauncherError(f"the direct MCP path cannot read its policy files: {exc}") from None
-    declared = loaded.policy.mcp.servers
+    pool, middleware = _platform(ceiling, targets)
+    return _egress(loaded, pool, middleware, project, servers, python, classifications)
+
+
+def compile_connector_egress(
+    *,
+    policy: LoadedPolicy,
+    ceiling: Path,
+    targets: Path,
+    project: str,
+    servers: Mapping[str, McpDirectServer],
+    python: str,
+    classifications: FenceClassifications | None = None,
+) -> DirectEgress:
+    """Compile a project's connector sandbox's MCP egress (docs/specs/connector-sandboxes.md,
+    CS-4, CS-22): as the runtime's, from ``policy``, the project's revision in force, but a
+    server the project's policy does not declare, names at another URL, the floor or the
+    pool ceiling rules out, or whose compiled native rules admit no tool name is left out
+    for this project alone, with a warning, rather than refusing. The egress may then serve
+    no server at all, and its project gets no connector sandbox. A policy whose servers do
+    not compile together (two on one endpoint, say) still raises LauncherError."""
+    pool, middleware = _platform(ceiling, targets)
+    declared = policy.policy.mcp.servers
+    findings: list[Finding] = []
+    kept: dict[str, McpDirectServer] = {}
     for name, server in servers.items():
         if name not in declared:
-            raise LauncherError(
-                f"mcp_direct.servers.{name} is not one of the project policy's MCP servers"
-            )
-        if server.url is not None and server.url != declared[name].url:
-            raise LauncherError(
-                f"mcp_direct.servers.{name}.url differs from the project policy's URL for it"
-            )
+            findings.append(_left_out(project, name, "its policy does not declare the server"))
+        elif server.url is not None and server.url != declared[name].url:
+            findings.append(_left_out(project, name, "its policy names the server at another URL"))
+        else:
+            kept[name] = server
+    egress = _egress(
+        policy, pool, middleware, project, kept, python, classifications, leave_out=True
+    )
+    return replace(egress, findings=(*findings, *egress.findings))
+
+
+def _platform(ceiling: Path, targets: Path) -> tuple[PoolCeiling, str]:
+    """The pool ceiling and the policy middleware's registration name."""
+    try:
+        return load_ceiling(ceiling), load_targets(targets).sandbox.middleware
+    except (OSError, PolicyLoadError) as exc:
+        raise LauncherError(f"the direct MCP path cannot read its policy files: {exc}") from None
+
+
+def _left_out(project: str, server: str, why: str) -> Finding:
+    return Finding(
+        Severity.WARNING,
+        f"mcp.servers.{server}",
+        f"left out of project {project}'s connectors: {why}",
+    )
+
+
+def _egress(
+    loaded: LoadedPolicy,
+    pool: PoolCeiling,
+    middleware: str,
+    project: str,
+    servers: Mapping[str, McpDirectServer],
+    python: str,
+    classifications: FenceClassifications | None,
+    *,
+    leave_out: bool = False,
+) -> DirectEgress:
+    """The egress to ``servers`` for ``project`` under ``loaded``; with ``leave_out`` a server
+    that does not compile, or whose rules admit no tool, is left out with a finding
+    instead of refusing the whole."""
+    declared = loaded.policy.mcp.servers
+    if not leave_out:
+        for name, server in servers.items():
+            if name not in declared:
+                raise LauncherError(
+                    f"mcp_direct.servers.{name} is not one of the project policy's MCP servers"
+                )
+            if server.url is not None and server.url != declared[name].url:
+                raise LauncherError(
+                    f"mcp_direct.servers.{name}.url differs from the project policy's URL for it"
+                )
     target = AgentMcpTarget(
         middleware=middleware, project=project, caller=CALLER, binaries=(python + "*",)
     )
@@ -159,10 +234,11 @@ def compile_direct(
 
     def build(
         chosen: Mapping[str, ServerClassification],
-    ) -> tuple[Compiled, dict[str, NetworkPolicy], dict[str, dict[str, Any]]]:
+    ) -> tuple[Compiled, dict[str, NetworkPolicy], dict[str, dict[str, Any]], list[Finding]]:
         compiled = compile_agent_mcp(loaded, target, ceiling=pool, classifications=chosen)
         network: dict[str, NetworkPolicy] = {}
         runtime: dict[str, dict[str, Any]] = {}
+        left: list[Finding] = []
         for name, server in servers.items():
             entry = compiled.policy.network_policies.get(f"mcp-{name}")
             if entry is None:
@@ -170,18 +246,25 @@ def compile_direct(
                     (f.message for f in compiled.findings if f.subject == f"mcp.servers.{name}"),
                     "not compiled",
                 )
-                raise LauncherError(f"mcp_direct.servers.{name}: {why}")
-            network[f"mcp-{name}"] = entry
+                if not leave_out:
+                    raise LauncherError(f"mcp_direct.servers.{name}: {why}")
+                left.append(_left_out(project, name, why))
+                continue
             (endpoint,) = entry.endpoints
+            admitted = tool_admission(endpoint)
+            if leave_out and not admitted.allow:
+                left.append(_left_out(project, name, "its policy admits none of its tools"))
+                continue
+            network[f"mcp-{name}"] = entry
             runtime[name] = {
                 "url": declared[name].url,
                 "credentials": dict(server.credentials),
-                "tools": tool_admission(endpoint).model_dump(mode="json"),
+                "tools": admitted.model_dump(mode="json"),
             }
-        return compiled, network, runtime
+        return compiled, network, runtime, left
 
     try:
-        compiled, network, runtime = build(revisions)
+        compiled, network, runtime, left = build(revisions)
     except ValueError as exc:  # CompileError, or a fence pydantic refuses
         if not revisions:
             raise LauncherError(f"the direct MCP path does not compile: {exc}") from None
@@ -191,21 +274,34 @@ def compile_direct(
         revisions = {name: rev for name, rev in revisions.items() if name not in failing}
         notes.extend(_uncompiled(name, why) for name, why in sorted(failing.items()))
         try:
-            compiled, network, runtime = build(revisions)
+            compiled, network, runtime, left = build(revisions)
         except ValueError as again:
             raise LauncherError(f"the direct MCP path does not compile: {again}") from None
     hosts = sorted({e.host for entry in network.values() for e in entry.endpoints if e.host})
-    middlewares = {
-        key: value.model_copy(update={"endpoints": MiddlewareSelector(include=tuple(hosts))})
-        for key, value in (compiled.policy.network_middlewares or {}).items()
-    }
+    middlewares = (
+        {
+            key: value.model_copy(update={"endpoints": MiddlewareSelector(include=tuple(hosts))})
+            for key, value in (compiled.policy.network_middlewares or {}).items()
+        }
+        if hosts
+        else {}
+    )
     fragment = OpenShellPolicy(network_policies=network, network_middlewares=middlewares or None)
+    providers = sorted(
+        {
+            endpoint.credential_binding.provider
+            for entry in network.values()
+            for endpoint in entry.endpoints
+            if endpoint.credential_binding is not None
+        }
+    )
     return DirectEgress(
         project,
         fragment,
         runtime,
-        (*compiled.findings, *notes),
+        (*compiled.findings, *notes, *left),
         {name: found.revision for name, found in revisions.items() if found.revision},
+        tuple(providers),
     )
 
 

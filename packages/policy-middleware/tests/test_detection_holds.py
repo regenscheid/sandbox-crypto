@@ -318,7 +318,7 @@ def mcp(store: PolicyStore, events: EventStore, clock: Clock, example: LoadedPol
     source = source.replace("  servers:\n", MCP_POLICY_LINES, 1)
     source += "detection:\n  same_url: 3\n"
     policy = store.add_policy(source.encode())
-    store.bind("sbx-agent", policy.digest)
+    store.bind("sbx-agent", policy.digest, project="crypto")
     middleware = build(store, events, clock, listings=ToolListings())
     config = {
         "policy": {"name": policy.policy.metadata.name, "digest": policy.digest},

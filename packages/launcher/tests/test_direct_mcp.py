@@ -360,3 +360,114 @@ def test_up_refuses_a_missing_provider_of_the_direct_path(
     assert launcher.finish() == 1
     assert f"the OpenShell provider {SERVER} does not exist" in launcher.output
     assert site["journal"].read_text() == ""
+
+
+LATTICE = """apiVersion: sandbox-science/v0alpha1
+kind: ProjectPolicy
+metadata: {name: lattice}
+mcp:
+  servers:
+    papers:
+      url: https://papers.example.invalid/mcp
+      revision: "2025-11-25"
+      auth: {mode: none}
+      tools: {allow: ["papers_*"]}
+    closed:
+      url: https://closed.example.invalid/mcp
+      revision: "2025-11-25"
+      auth: {mode: none}
+      tools: {deny: ["**"]}
+"""
+"""A second project's policy: one server of its own, one whose rules admit no tool, and
+none of the first project's."""
+
+
+def connector_egress(
+    site: Path,
+    project: str,
+    policy: str | None = None,
+    servers: dict[str, McpDirectServer] | None = None,
+) -> direct_mcp.DirectEgress:
+    from sandbox_science.policy import parse_policy
+
+    text = policy if policy is not None else (ROOT / "examples/policy.yaml").read_text()
+    return direct_mcp.compile_connector_egress(
+        policy=parse_policy(text),
+        ceiling=site / "pool-ceiling.yaml",
+        targets=site / "targets.yaml",
+        project=project,
+        servers=servers or {SERVER: McpDirectServer.model_validate(DIRECT["servers"][SERVER])},
+        python="/opt/sandbox-science/bin/python",
+    )
+
+
+def test_each_projects_connector_egress_is_compiled_from_its_own_policy(tmp_path: Path) -> None:
+    """Connector sandboxes, CS-4 and CS-22: one project's egress carries its servers, its
+    revision and its project in the middleware's config, and the providers its endpoints
+    bind; a server another project's policy lacks is left out of that project's alone."""
+    from sandbox_science.policy import parse_policy
+
+    site = direct_files(tmp_path)
+    servers = {
+        SERVER: McpDirectServer.model_validate(DIRECT["servers"][SERVER]),
+        "papers": McpDirectServer(),
+        "closed": McpDirectServer(),
+    }
+    crypto = connector_egress(site, "crypto", servers={SERVER: servers[SERVER]})
+    lattice = connector_egress(site, "lattice", LATTICE, servers)
+    assert (sorted(crypto.servers), crypto.providers) == ([SERVER], (SERVER,))
+    assert (sorted(lattice.servers), lattice.providers) == (["papers"], ())
+    for egress, project, policy in (
+        (crypto, "crypto", parse_policy((ROOT / "examples/policy.yaml").read_text())),
+        (lattice, "lattice", parse_policy(LATTICE)),
+    ):
+        middlewares = egress.fragment.network_middlewares
+        assert middlewares is not None
+        (entry,) = middlewares.values()
+        assert entry.config == {
+            "policy": {"name": policy.policy.metadata.name, "digest": policy.digest},
+            "mcp": {"project": project, "caller": "agent-runtime"},
+        }
+    assert lattice.fragment.network_middlewares is not None
+    (entry,) = lattice.fragment.network_middlewares.values()
+    assert entry.endpoints.include == ("papers.example.invalid",)
+    assert list(lattice.fragment.network_policies) == ["mcp-papers"]
+    warned = {f.subject: f.message for f in lattice.findings if f.severity.value == "warning"}
+    assert "its policy does not declare the server" in warned[f"mcp.servers.{SERVER}"]
+    assert "its policy admits none of its tools" in warned["mcp.servers.closed"]
+    assert "left out of project lattice's connectors" in warned["mcp.servers.closed"]
+
+
+def test_a_connector_leaves_out_what_its_project_cannot_have_instead_of_refusing(
+    tmp_path: Path,
+) -> None:
+    """Where the runtime's compile refuses the start, a connector's leaves the server out
+    for its project, and with none left it serves nothing: its project gets no connector."""
+    site = direct_files(tmp_path)
+    elsewhere = McpDirectServer.model_validate(
+        {**DIRECT["servers"][SERVER], "url": "https://other.example.invalid/mcp"}
+    )
+    moved = connector_egress(site, "crypto", servers={SERVER: elsewhere})
+    assert moved.servers == {}
+    assert moved.fragment.network_policies == {}
+    assert moved.fragment.network_middlewares is None
+    assert any("at another URL" in f.message for f in moved.findings)
+    (site / "pool-ceiling.yaml").write_text(
+        "apiVersion: sandbox-science/v0alpha1\nkind: PoolCeiling\nmcp_servers: [other-server]\n"
+    )
+    ruled_out = connector_egress(site, "crypto")
+    assert (ruled_out.servers, ruled_out.providers) == ({}, ())
+    assert any(
+        f.subject == f"mcp.servers.{SERVER}" and "left out of project crypto's" in f.message
+        for f in ruled_out.findings
+    )
+    # The runtime's own compile still refuses what a connector leaves out.
+    with pytest.raises(LauncherError, match="not compiled"):
+        direct_mcp.compile_direct(
+            policy=site / "policy.yaml",
+            ceiling=site / "pool-ceiling.yaml",
+            targets=site / "targets.yaml",
+            project="crypto",
+            servers={SERVER: McpDirectServer.model_validate(DIRECT["servers"][SERVER])},
+            python="/opt/sandbox-science/bin/python",
+        )

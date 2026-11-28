@@ -626,6 +626,22 @@ class OrchestratorTarget(StrictModel):
         return self
 
 
+class ConnectorTarget(StrictModel):
+    """Settings for a project's connector sandbox (docs/specs/connector-sandboxes.md, CS-4):
+    the one platform service it may reach, control's connector listener. Its MCP egress is
+    compiled for its project apart (``compile_agent_mcp``) and merged in.
+
+    ``binaries`` names the interpreter that runs the connector's MCP client, so that nothing
+    else in that sandbox reaches control.
+    """
+
+    control: ServiceEndpoint
+    """Control's connector listener, never its runtime listener, the worker or a gateway."""
+    binaries: tuple[BinaryPattern, ...] = Field(min_length=1)
+    filesystem: SandboxFilesystem = SandboxFilesystem()
+    """Paths its image provides outside the workdir, such as its interpreter's prefix."""
+
+
 class OpenShellTargets(StrictModel):
     """A targets file: where platform services run for one deployment."""
 
@@ -1540,6 +1556,31 @@ def compile_orchestrator(target: OrchestratorTarget) -> OpenShellPolicy:
         filesystem_policy=_service_filesystem(target.filesystem),
         landlock=HARD_LANDLOCK,
         network_policies=network_policies,
+    )
+
+
+def compile_connector(target: ConnectorTarget) -> OpenShellPolicy:
+    """Compile a connector sandbox's platform policy: control's connector listener and
+    nothing else, no worker API, model gateway or package cache. Its channel is a
+    WebSocket, so OpenShell relays it (``protocol: tcp``), as the runtime's state service;
+    with ``relay_tls`` the connector completes TLS itself. The project's MCP endpoints and
+    the policy middleware (``compile_agent_mcp``) are merged in beside it."""
+    service = target.control
+    endpoint = (
+        Endpoint(host=service.host, ports=(service.port,), protocol="tcp", tls="skip")
+        if service.relay_tls
+        else Endpoint(host=service.host, ports=(service.port,), protocol="tcp")
+    )
+    return OpenShellPolicy(
+        filesystem_policy=_service_filesystem(target.filesystem),
+        landlock=HARD_LANDLOCK,
+        network_policies={
+            "sandbox-science-connector-control": NetworkPolicy(
+                name="Sandbox Science connector listener",
+                endpoints=(endpoint,),
+                binaries=tuple(Binary(path=path) for path in target.binaries),
+            )
+        },
     )
 
 

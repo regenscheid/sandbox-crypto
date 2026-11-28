@@ -597,7 +597,7 @@ def test_a_projects_policy_overrides_a_pattern_by_name(
         "patterns": [{"name": "ignore-instructions", "regex": "(?i)ignore", "action": "block"}],
     }
     revised = store.add_policy(yaml.safe_dump(document).encode())
-    store.bind(SANDBOX, revised.digest)
+    store.bind(SANDBOX, revised.digest, project="crypto")
     middleware = build(store, events, patterns=())
     with_channel = stack.enter_context(serve(middleware))
     assert middleware.evaluate_http(facts(tool_call(), "call-p", policy=revised)).allowed
@@ -930,7 +930,7 @@ def test_one_sandbox_takes_at_most_its_share_and_alert_only_servers_pass_unread(
     events: EventStore,
     patterns: tuple[InspectionPattern, ...],
 ) -> None:
-    store.bind("sbx-0002", example.digest)
+    store.bind("sbx-0002", example.digest, project="crypto")
     middleware = build(store, events, patterns=patterns)
     service = MiddlewareService(
         middleware, UnverifiedCallers(), max_payload_bytes=4 * 1024 * 1024, response_streams=4

@@ -30,6 +30,19 @@ def test_bind_stores_the_policy_and_binds_the_sandbox(
     assert "was not bound" in capsys.readouterr().out
 
 
+def test_bind_records_the_project_of_a_sandbox_that_calls_mcp_servers(tmp_path: Path) -> None:
+    """A sandbox compiled for MCP calls is decided only when its binding names its config's
+    project (connector sandboxes, CS-5): ``--project`` records it; without it, none."""
+    state = tmp_path / "state"
+    arguments = ["bind", "--state-dir", str(state), "--policy", str(POLICY)]
+    assert main([*arguments, "--sandbox", "sbx-mcp", "--project", "crypto"]) == 0
+    assert main([*arguments, "--sandbox", "sbx-code"]) == 0
+    store = PolicyStore(state)
+    digest = store.binding("sbx-mcp")
+    assert store.binding_entry("sbx-mcp") == (digest, "crypto")
+    assert store.binding_entry("sbx-code") == (digest, None)
+
+
 def test_store_keeps_a_policy_without_binding_a_sandbox(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

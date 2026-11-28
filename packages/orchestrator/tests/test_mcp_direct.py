@@ -174,7 +174,7 @@ async def fake_openshell(
     rules, then the real policy middleware over ``events``, bound to the example policy."""
     store = PolicyStore(tmp_path / "state")
     loaded: LoadedPolicy = store.add_policy((ROOT / "examples" / "policy.yaml").read_bytes())
-    store.bind("sbx-agent", loaded.digest)
+    store.bind("sbx-agent", loaded.digest, project="crypto")
     middleware = PolicyMiddleware(
         store,
         ceiling=PoolCeiling.unrestricted(),

@@ -148,7 +148,7 @@ async def serve_gate(tmp_path: Path, events: EventStore) -> AsyncIterator[Gated]
     fake = FakeServer()
     store = PolicyStore(tmp_path / "state")
     loaded = store.add_policy(POLICY.format(host=SERVER_HOST, port=PORT).encode())
-    store.bind(SANDBOX, loaded.digest)
+    store.bind(SANDBOX, loaded.digest, project=PROJECT)
     middleware = PolicyMiddleware(
         store,
         ceiling=PoolCeiling.unrestricted(),

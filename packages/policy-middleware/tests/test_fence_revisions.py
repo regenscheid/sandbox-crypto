@@ -91,7 +91,7 @@ def call(middleware: PolicyMiddleware, loaded: LoadedPolicy, tool: str, request_
 def setup(store: PolicyStore, sink: EventSink) -> tuple[LoadedPolicy, PolicyMiddleware]:
     source = Path(__file__).resolve().parents[3] / "examples" / "policy.yaml"
     loaded = store.add_policy(source.read_bytes())
-    store.bind("sbx-agent", loaded.digest)
+    store.bind("sbx-agent", loaded.digest, project=PROJECT)
     middleware = PolicyMiddleware(
         store, ceiling=OPEN, floor=HardFloor(), events=sink, listings=ToolListings()
     )

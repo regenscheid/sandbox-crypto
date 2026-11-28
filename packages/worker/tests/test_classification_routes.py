@@ -10,7 +10,7 @@ import json
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from typing import Any, cast
 
 import pytest
@@ -459,14 +459,14 @@ def test_the_projects_policy_is_the_one_bound_to_it(tmp_path: Path) -> None:
     store = PolicyStore(root)
     bound = store.add_policy(EXAMPLE.read_bytes())
     granted = store.add_policy(EXAMPLE.read_bytes() + b"# another revision\n")
-    environments = cast(
-        Environments,
-        SimpleNamespace(
-            settings=SimpleNamespace(policy_store=root),
-            store=store,
-            records=SimpleNamespace(latest_grant=lambda _project: granted.digest),
-        ),
+    found = SimpleNamespace(
+        settings=SimpleNamespace(policy_store=root),
+        store=store,
+        records=SimpleNamespace(latest_grant=lambda _project: granted.digest),
     )
+    # The revision in force, as the worker binds the project's sandboxes to it.
+    found.project_revision = MethodType(Environments.project_revision, found)
+    environments = cast(Environments, found)
     unbound = project_policy(environments, "p1")
     assert unbound is not None
     assert unbound.digest == granted.digest  # no binding: the last grant

@@ -130,6 +130,7 @@ from .classifications import (
     ClassificationDesk,
     ClassificationReviewError,
     runtime_classifications,
+    runtime_policy,
 )
 from .documents_catalog import DocumentsCatalog
 from .environments import Environments
@@ -878,18 +879,24 @@ def _runtime_sandbox(request: web.Request) -> Environments:
 
 
 async def bind_runtime_sandbox(request: web.Request) -> web.Response:
-    """Bind the agent runtime's sandbox to its project's policy revision in the policy
-    store, so that the policy middleware decides its MCP requests."""
+    """Bind the agent runtime's sandbox, or a project's connector sandbox, to its project's
+    policy revision in the policy store, so that the policy middleware decides its MCP
+    requests; a connector's only to the revision its fence was compiled from."""
     body = RuntimeSandboxRequest.model_validate_json(await _body(request))
     environments = _runtime_sandbox(request)
     _allowed(request, body.project_id)
     projects = _client(request).projects
     if projects is not None:
-        # A project-scoped client binds only its own project's runtime sandbox, as the
-        # gateway shows it (its project label); the pool's own token binds any.
+        # A project-scoped client binds only its own project's runtime or connector
+        # sandbox, as the gateway shows it (its project label); the pool's own token binds
+        # any.
         await environments.runtime_sandbox_of(body.project_id, body.sandbox_id)
     revision = await asyncio.to_thread(
-        environments.bind_runtime, body.project_id, body.sandbox_id, _client(request).projects
+        environments.bind_runtime,
+        body.project_id,
+        body.sandbox_id,
+        _client(request).projects,
+        body.policy,
     )
     return _json(
         RuntimeSandboxBinding(
@@ -909,8 +916,9 @@ async def unbind_runtime_sandbox(request: web.Request) -> web.Response:
 
 async def runtime_classifications_in_force(request: web.Request) -> web.Response:
     """The project's classification revisions in force for the servers named, each file as
-    stored: what the Kubernetes runtime manager compiles the agent runtime's fence with at
-    each creation of its sandbox. Read-only and for the client's own project; it shows no
+    stored, and its policy revision in force with its file: what a sandbox's owner compiles
+    a fence with at each creation of the sandbox (the Kubernetes runtime manager's agent
+    runtime, a connector sandbox). Read-only and for the client's own project; it shows no
     draft, acceptance record or drift (the operator's ``/v1/classifications`` do)."""
     environments = _runtime_sandbox(request)
     if set(request.query) - {"project", "server"} or len(request.query.getall("project", [])) != 1:
@@ -926,7 +934,8 @@ async def runtime_classifications_in_force(request: web.Request) -> web.Response
             raise WorkerError(ErrorKind.INVALID_REQUEST, "invalid server name")
     _allowed(request, project)
     found = await asyncio.to_thread(runtime_classifications, environments.store, project, servers)
-    return _json(found)
+    policy = await asyncio.to_thread(runtime_policy, environments, project)
+    return _json(found.model_copy(update={"policy": policy}))
 
 
 def restore_guard(environments: Environments) -> Callable[[str], Awaitable[None]]:

@@ -68,6 +68,7 @@ from sandbox_science.contracts.classifications import (
     ReportedListing,
     RuntimeClassification,
     RuntimeClassifications,
+    RuntimePolicy,
     ToolAsk,
     ToolClass,
     ToolClasses,
@@ -803,13 +804,34 @@ def runtime_classifications(
     return RuntimeClassifications(project_id=project, servers=found)
 
 
+def runtime_policy(environments: Environments, project: str) -> RuntimePolicy:
+    """The project's policy revision in force with its file exactly as stored, as
+    ``Environments.bind_runtime`` binds a sandbox to it, for compiling a connector
+    sandbox's fence (``GET /v1/runtime-classifications``). A binding or file that cannot be
+    read is reported with why, never as none. Blocking."""
+    try:
+        revision = environments.project_revision(project)
+    except StoreError as exc:
+        _log.warning("the policy binding of %s cannot be read: %s", project, exc)
+        return RuntimePolicy(error_kind="binding", error="the project's binding cannot be read")
+    if revision is None:
+        return RuntimePolicy()
+    try:
+        text = environments.store.policy_bytes(revision).decode()
+    except (StoreError, UnicodeDecodeError) as exc:
+        _log.warning("policy revision %s of %s cannot be read: %s", revision, project, exc)
+        return RuntimePolicy(
+            error_kind="revision", error=f"the revision in force {revision} cannot be read"
+        )
+    return RuntimePolicy(revision=revision, policy=text)
+
+
 def project_policy(environments: Environments, project: str) -> LoadedPolicy | None:
     """The project's policy as the policy store binds it to the project
     (``projects/<project>.json``, the MCP proxy's binding), else the revision granted to it
     last (``policy add --project``): what its classifications and widenings are read under."""
     try:
-        revision = PolicyStore(environments.settings.policy_store, "projects").binding(project)
-        revision = revision or environments.records.latest_grant(project)
+        revision = environments.project_revision(project)
         return environments.store.policy(revision) if revision is not None else None
     except StoreError as exc:
         raise PermissionStoreError(str(exc)) from exc
