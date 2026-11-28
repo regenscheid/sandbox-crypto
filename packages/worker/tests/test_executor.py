@@ -941,6 +941,40 @@ async def test_a_commands_output_is_read_whole_while_its_live_output_waits(
 
 
 @pytest.mark.asyncio
+async def test_closing_live_output_keeps_its_callers_cancellation_as_it_was() -> None:
+    """A call already cancelled, as at shutdown, stops its live output and still finishes
+    what follows; a cancel while it waits for its live output to be sent goes on."""
+    entered = asyncio.Event()
+
+    async def stalled(execution: str, name: str, text: str) -> None:
+        entered.set()
+        await asyncio.Event().wait()  # a worker that never takes it
+
+    finished: list[str] = []
+
+    async def call(live: executor.LiveOutput, *, at_shutdown: bool) -> None:
+        try:
+            if not at_shutdown:
+                await live.close()  # waits for the stalled send
+            await asyncio.Event().wait()
+        finally:
+            await live.close(send=False)
+            finished.append("finally")
+
+    for at_shutdown in (True, False):
+        live = executor.LiveOutput("exe-live", stalled)
+        live.put("stdout", "some output\n")
+        await asyncio.wait_for(entered.wait(), 5)
+        entered.clear()
+        task = asyncio.create_task(call(live, at_shutdown=at_shutdown))
+        await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert finished == ["finally", "finally"]
+
+
+@pytest.mark.asyncio
 async def test_live_output_that_cannot_be_sent_costs_the_command_nothing(tmp_path: Path) -> None:
     """Live output is a view: when it cannot be sent, the command runs to its end and its
     result keeps its output."""

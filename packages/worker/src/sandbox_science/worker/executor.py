@@ -315,6 +315,8 @@ class LiveOutput:
         if self._closed:
             return
         self._closed = True
+        caller = asyncio.current_task()
+        asked = caller.cancelling() if caller is not None else 0
         if send:
             self._waiting.put_nowait(None)
         else:
@@ -322,8 +324,9 @@ class LiveOutput:
         try:
             await self._task
         except asyncio.CancelledError:
-            task = asyncio.current_task()
-            if task is not None and task.cancelling():
+            # Only a cancel of the caller since it began closing goes on: a caller already
+            # cancelled, as at shutdown, still finishes what follows.
+            if caller is not None and caller.cancelling() > asked:
                 raise
         except Exception as exc:  # the end still goes, and its result keeps the output
             print(f"executor: live output of {self._execution} not sent: {exc}", file=sys.stderr)
