@@ -266,6 +266,18 @@ def _workspace_prefixes(db: sqlite3.Connection) -> None:
     )
 
 
+def _capture_lease_times(db: sqlite3.Connection) -> None:
+    """Version 15: when each capture lease was reserved, which ``captures`` shows and by
+    which the worker's reports of the leases it holds say how long the oldest is held;
+    a lease from before has the time of this upgrade."""
+    db.execute(
+        "ALTER TABLE artifact_capture_leases ADD COLUMN reserved_at TEXT NOT NULL DEFAULT ''"
+    )
+    db.execute(
+        "UPDATE artifact_capture_leases SET reserved_at = ?", (datetime.now(UTC).isoformat(),)
+    )
+
+
 MIGRATIONS: list[Migration] = [
     _admission_checks,
     _nul_checks_and_clears,
@@ -280,6 +292,7 @@ MIGRATIONS: list[Migration] = [
     _listing_reports,
     _job_attempts,
     _job_acceptance,
+    _capture_lease_times,
 ]
 """Steps after the baseline: the one at index ``i`` takes a store to ``BASELINE + i + 1``."""
 

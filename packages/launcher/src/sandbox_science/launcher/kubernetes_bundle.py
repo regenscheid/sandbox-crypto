@@ -11,6 +11,8 @@ from typing import cast
 
 import yaml
 
+from sandbox_science.contracts.slots import HELD_SECONDS, SLOT_EVENT
+
 from . import kubernetes_checkpoint, toml
 from .kubernetes_config import (
     CHECK_TOKEN,
@@ -855,11 +857,15 @@ ALERTS: tuple[str, ...] = (
     "SandboxScienceMcpCanaryFailing",
     "SandboxSciencePolicyHold",
     "SandboxScienceRuntimeBlocked",
+    "SandboxScienceSlotHeld",
 )
 """The rendered rules' names, in order (docs/KUBERNETES-BUNDLE.md, "Alert rules")."""
 RUNTIME_BLOCKED_HOLD = "10m"
 """How long the runtime manager must have noted ``blocked`` (no agent runtime, and no
 automatic action to bring one up) before ``SandboxScienceRuntimeBlocked`` fires."""
+SLOT_WINDOW = "3m"
+"""The window of ``SandboxScienceSlotHeld``: longer than the services' minute between
+records of the reservations they hold (``contracts.slots.REPORT_SECONDS``)."""
 NETWORK_DROPS_NOTE = """
 # Network-policy drops: not rendered. The services' logs do not carry them: Kubernetes
 # NetworkPolicy drops are the CNI's to report, and OpenShell's sandbox network denials
@@ -1008,6 +1014,24 @@ def alert_rules(config: BundleConfig, alerts: Alerts) -> dict[str, object]:
             "(request replace or bootstrap). Its status.json note says why.",
             severity="critical",
             hold=RUNTIME_BLOCKED_HOLD,
+        ),
+        rule(
+            ALERTS[7],
+            " or ".join(
+                f"(max by (service, kind) (max_over_time({streams} {_event(SLOT_EVENT)}"
+                ' | json kind="kind", oldest_seconds="oldest_seconds"'
+                f' | unwrap oldest_seconds | __error__="" [{SLOT_WINDOW}])) > {HELD_SECONDS})'
+                for streams in (control, worker)
+            ),
+            f"a {{{{ $labels.kind }}}} reservation has been held for over {HELD_SECONDS // 60}"
+            " minutes",
+            "A service holds a reservation of a scarce slot (an artifact or upload transfer "
+            "in control, a capture lease in the worker) longer than any transfer or capture "
+            "may take: its owner is gone or stuck, and the project's transfers or "
+            "captures may be refused until it is released. Each service logs event: "
+            "scarce_slot_held every minute while it holds any, with the oldest's age. List "
+            "and release them with sandbox-science-artifacts transfers in the control "
+            "container, or sandbox-science-worker captures with the pool stopped.",
         ),
     ]
     return {"groups": [{"name": f"sandbox-science-{config.name}", "rules": rules}]}

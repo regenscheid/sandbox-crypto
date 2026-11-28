@@ -48,6 +48,7 @@ from sandbox_science.orchestrator.service import RunService
 from sandbox_science.orchestrator.skills.derive import ANSWER_TOKENS
 from sandbox_science.orchestrator.skills.embeddings import SkillVectors
 from sandbox_science.orchestrator.skills.store import SkillStore
+from sandbox_science.orchestrator.slot_report import SlotReport
 from sandbox_science.orchestrator.worker_client import WorkerClient
 
 from .canaries import RuntimeSource
@@ -629,6 +630,7 @@ def create_app(settings: ControlSettings) -> web.Application:
     app.router.add_post("/mcp-check", mcp_check)
     if settings.canaries is not None:
         _canaries(app, settings, settings.canaries, lifecycle, runtime_seen)
+    _slot_reports(app, settings)
     app.on_shutdown.append(lifecycle.shutdown)
 
     async def record_scope(app: web.Application) -> None:
@@ -688,6 +690,29 @@ def _canaries(
         nonlocal task
         await asyncio.to_thread(control.initialize)
         task = asyncio.create_task(run())
+
+    async def halt(app: web.Application) -> None:
+        stop.set()
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        control.close()
+
+    app.on_startup.append(start)
+    app.on_shutdown.append(halt)
+
+
+def _slot_reports(app: web.Application, settings: ControlSettings) -> None:
+    """Report the transfer reservations the control store holds, for the operator's
+    alert (``SlotReport``), from start until shutdown."""
+    stop = asyncio.Event()
+    task: asyncio.Task[None] | None = None
+    control = ControlStore(control_path(settings.state_dir), readonly=True)
+
+    async def start(app: web.Application) -> None:
+        nonlocal task
+        task = asyncio.create_task(SlotReport(control).run(stop))
 
     async def halt(app: web.Application) -> None:
         stop.set()

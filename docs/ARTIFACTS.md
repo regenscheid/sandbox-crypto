@@ -169,8 +169,14 @@ guest-clean but never releases it before host completion. Corrupt state fails cl
 One worker owns a state directory, under an exclusive lock (decision 9), so an
 `active` row left by a stopped worker has no host work left: at startup one never
 dispatched goes, and a dispatched one becomes `held` until its executor confirms the
-cleanup. There is no lease expiry or new-incarnation reset; with the worker stopped,
-`sandbox-science-worker captures --clear` forgets a lease on the operator's word.
+cleanup. A running worker settles the same way an `active` row of its own whose
+publication has ended but whose completion the store failed to record, when a
+publication finds admission full. Each lease records when it was reserved
+(`reserved_at`, worker store version 15). There is no lease expiry or new-incarnation
+reset; with the worker stopped, `sandbox-science-worker captures` lists the leases with
+how long each has held admission, and `--clear` forgets one on the operator's word. The
+worker reports the leases it holds for the operator's alert
+([held reservations](#held-reservations)).
 Unknown legacy/local-backend bindings cannot borrow a managed VM's deletion proof.
 
 The bounded client publication request has a 300-second deadline; the server's
@@ -406,6 +412,14 @@ the code gives it back on its own failures:
 - `room()` counts the slots too, so recording records a file whose transfer no slot
   would admit by its hash and size (`content_note: admission`) rather than capture it
   in the worker for nothing.
+
+The control service logs `event: scarce_slot_held` every minute while its store holds
+any reservation, one record per kind (`artifact_transfer`, `upload_transfer`), with
+how many, how many are orphaned, and the oldest's age and identity; the worker logs the
+same for its capture leases (`capture_lease`, its `held` ones counted as orphaned). A
+reservation held past `HELD_SECONDS` is logged at warning, and the bundle's
+`SandboxScienceSlotHeld` alert fires on it
+([alert rules](KUBERNETES-BUNDLE.md#alert-rules)).
 
 The operator lists and releases the transfer reservations with the control store's own
 command (in the app Pod's control container on Kubernetes):

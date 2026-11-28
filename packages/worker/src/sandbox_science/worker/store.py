@@ -10,7 +10,7 @@ import logging
 import re
 import sqlite3
 import time
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Collection, Generator, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -51,7 +51,8 @@ _EVENT = TypeAdapter[Event](Event)
 
 @dataclass(frozen=True, slots=True)
 class CaptureLease:
-    """Durable capture admission; a held lease never expires on a clock or reconnect."""
+    """Durable capture admission; a held lease never expires on a clock or reconnect.
+    ``reserved_at`` says since when it holds admission, for the operator to see."""
 
     publication_id: str
     environment_id: str
@@ -61,6 +62,7 @@ class CaptureLease:
     guest_clean: int = 0
     sandbox: str = ""
     sandbox_id: str = ""
+    reserved_at: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -174,14 +176,18 @@ class Store:
         lease's values when it is written."""
         rows = self._db.execute(
             "SELECT publication_id, environment_id, incarnation, capture_id, phase,"
-            " guest_clean, sandbox, sandbox_id FROM artifact_capture_leases LIMIT 5"
+            " guest_clean, sandbox, sandbox_id, reserved_at FROM artifact_capture_leases"
+            " LIMIT 5"
         ).fetchall()
         if len(rows) > 4:
             raise ValueError("capture admission state exceeds its bound; cleanup is unknown")
         return tuple(CaptureLease(*row) for row in rows)
 
-    def reserve_capture(self, publication_id: str, environment_id: str) -> CaptureLease:
-        """Atomically count durable admission across connections, before any dispatch await."""
+    def reserve_capture(
+        self, publication_id: str, environment_id: str, reserved_at: str = ""
+    ) -> CaptureLease:
+        """Atomically count durable admission across connections, before any dispatch await;
+        ``reserved_at`` is when, for the operator to see how long it is held."""
         if (
             re.fullmatch(r"pub-[0-9a-f]{24}", publication_id) is None
             or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", environment_id) is None
@@ -194,10 +200,10 @@ class Store:
                 or sum(item.environment_id == environment_id for item in leases) >= 2
             ):
                 raise ValueError("capture admission limit reached; prior cleanup may be unknown")
-            lease = CaptureLease(publication_id, environment_id)
+            lease = CaptureLease(publication_id, environment_id, reserved_at=reserved_at)
             self._db.execute(
-                "INSERT INTO artifact_capture_leases VALUES (?,?,?,?,?,?,?,?)",
-                (publication_id, environment_id, "", "", "active", 0, "", ""),
+                "INSERT INTO artifact_capture_leases VALUES (?,?,?,?,?,?,?,?,?)",
+                (publication_id, environment_id, "", "", "active", 0, "", "", reserved_at),
             )
             return lease
 
@@ -246,6 +252,7 @@ class Store:
             capture_id,
             sandbox=(binding or ("", ""))[0],
             sandbox_id=(binding or ("", ""))[1],
+            reserved_at=lease.reserved_at,
         )
 
     def capture_binding(self, environment_id: str, incarnation: str) -> tuple[str, str] | None:
@@ -306,18 +313,26 @@ class Store:
             )
             return False
 
-    def orphaned_captures(self) -> int:
-        """Settle the leases a stopped worker left, at startup, under the state directory's
-        lock (state_lock.py): no host work of theirs can still run. One never dispatched,
-        active or held, or whose sandbox is proven gone, goes; one dispatched is ``held``
-        until its executor confirms the cleanup. Returns how many there were."""
+    def orphaned_captures(self, owned: Collection[str] = ()) -> int:
+        """Settle the leases no publication owns: at startup, those a stopped worker left,
+        under the state directory's lock (state_lock.py), and later those of this worker's
+        publications whose completion could not be recorded; ``owned`` are the
+        publications still running, whose leases stay. No host work of the others can
+        still run. One never dispatched, active or held, or whose sandbox is proven gone,
+        goes; one dispatched is ``held`` until its executor confirms the cleanup. Returns
+        how many there were."""
+        keep = sorted(owned)
+        unowned = f" AND publication_id NOT IN ({','.join('?' * len(keep))})" if keep else ""
         with self._transaction():
             settled = self._db.execute(
-                "DELETE FROM artifact_capture_leases"
-                " WHERE capture_id='' OR (phase='active' AND guest_clean=1)"
+                "DELETE FROM artifact_capture_leases"  # noqa: S608 - placeholders only
+                f" WHERE (capture_id='' OR (phase='active' AND guest_clean=1)){unowned}",
+                keep,
             ).rowcount
             settled += self._db.execute(
-                "UPDATE artifact_capture_leases SET phase='held' WHERE phase='active'"
+                "UPDATE artifact_capture_leases SET phase='held'"  # noqa: S608 - placeholders only
+                f" WHERE phase='active'{unowned}",
+                keep,
             ).rowcount
         return settled
 

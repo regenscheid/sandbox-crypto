@@ -22,14 +22,20 @@ from .test_kubernetes_bundle import configured, values
 
 # A shape check of the rendered LogQL, not a parser: each rule is one ``sum by (...)`` of a
 # ``count_over_time`` over a stream selector, line filters, ``| json`` with named fields and
-# label filters, compared with a number, or two of those joined by ``unless``. It catches a
-# broken selector, a stray quote or bracket, or a stage out of place.
+# label filters, compared with a number, or two of those joined by ``unless``; or one
+# ``max by (...)`` of a ``max_over_time`` of a field unwrapped, without errors, compared
+# with a number, or two of those joined by ``or``. It catches a broken selector, a stray
+# quote or bracket, or a stage out of place.
 _MATCHER = r'[a-z_]+(?:=|!=|=~|!~)"[^"\\]*"'
 _SELECTOR = rf"\{{{_MATCHER}(?:, {_MATCHER})*\}}"
 _STAGE = rf'(?:\|= `[^`]+`|\| json [a-z_]+="[a-z_]+"(?:, [a-z_]+="[a-z_]+")*|\| {_MATCHER})'
 _RANGE = rf"count_over_time\({_SELECTOR}(?: {_STAGE})* ?\[\d+[mh]\]\)"
 _SUM = rf"sum by \([a-z_]+(?:, [a-z_]+)*\) \({_RANGE}\) > \d+"
-_RULE = re.compile(rf"{_SUM}|\({_SUM}\) unless \({_SUM}\)")
+_UNWRAPPED = (
+    rf'max_over_time\({_SELECTOR}(?: {_STAGE})* \| unwrap [a-z_]+ \| __error__="" \[\d+[mh]\]\)'
+)
+_MAX = rf"\(max by \([a-z_]+(?:, [a-z_]+)*\) \({_UNWRAPPED}\) > \d+\)"
+_RULE = re.compile(rf"{_SUM}|\({_SUM}\) unless \({_SUM}\)|{_MAX}(?: or {_MAX})*")
 
 
 def logql_shape(expr: str) -> bool:
@@ -155,7 +161,26 @@ def test_each_event_rule_selects_its_services_own_container() -> None:
         # Every stream selector of the rule, both sides of an ``unless`` included.
         assert expr.count("{namespace=") == expr.count(selector) > 0, name
         assert service in containers
-    assert set(owners) | {"SandboxScienceServiceErrors"} == set(rules)
+    assert set(owners) | {"SandboxScienceServiceErrors", "SandboxScienceSlotHeld"} == set(rules)
+    # The held-slot rule reads two services' records, each from its own container.
+    held = rules["SandboxScienceSlotHeld"]["expr"]
+    for service in ("control", "worker"):
+        assert f'container="{service}", service="{service}"}}' in held
+    assert held.count("{namespace=") == 2
+
+
+def test_the_held_slot_rule_fires_on_a_reservation_older_than_the_bound() -> None:
+    from sandbox_science.contracts.slots import HELD_SECONDS, REPORT_SECONDS, SLOT_EVENT
+
+    rule = _rules(_alerts()[0])["SandboxScienceSlotHeld"]
+    assert "for" not in rule  # the age is the record's, so the rule needs no hold
+    expr = rule["expr"]
+    assert expr.count(f'`"event":"{SLOT_EVENT}"`') == 2
+    assert expr.count(f'| unwrap oldest_seconds | __error__="" [3m])) > {HELD_SECONDS})') == 2
+    assert "max by (service, kind)" in expr
+    assert HELD_SECONDS == 600
+    # The window outlasts the gap between a service's records.
+    assert REPORT_SECONDS < 3 * 60
 
 
 def test_the_event_names_are_the_ones_the_services_log() -> None:
