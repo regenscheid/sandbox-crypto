@@ -73,6 +73,9 @@ MAX_REASON: Final = 600
 MAX_KEPT: Final = 20
 """Files one recording point keeps the bytes of, which a call of the session recorded
 by their hash and size only, for want of a transfer slot or quota (``FileRecorder``)."""
+MAX_KEPT_BYTES: Final = 256 * 1024**2
+"""Bytes of such files one recording point keeps, before its call's result goes back to
+the model; one file over it is kept alone, so that a large file is not starved."""
 MAX_SCANNED: Final = 200
 """Such files one recording point reads, to keep the bytes of those there is room for."""
 MAX_KEEP_TRIES: Final = 3
@@ -282,7 +285,9 @@ class FileRecorder:
             if written.paths or written.deleted:
                 await self._record(written, recorded, tool_call, model, operation)
             kept = sum(int(e["size"]) for e in recorded.files if e["content_retained"])
-            await self._keep_later(recorded.kept_later, MAX_BYTES - kept, wait=0.0)
+            await self._keep_later(
+                recorded.kept_later, MAX_BYTES - kept, wait=0.0, point_bytes=MAX_KEPT_BYTES
+            )
         except Exception as error:  # recording never costs the call its result
             _log.exception("recording the files of call %s stopped", tool_call)
             recorded.failed = f"recording stopped part way ({type(error).__name__})"
@@ -325,13 +330,21 @@ class FileRecorder:
         self._listed(kept)
         return list(self.kept)
 
-    async def _keep_later(self, kept: list[dict[str, Any]], budget: int, *, wait: float) -> None:
+    async def _keep_later(
+        self,
+        kept: list[dict[str, Any]],
+        budget: int,
+        *,
+        wait: float,
+        point_bytes: int | None = None,
+    ) -> None:
         """At a recording point, keep the bytes of the session's files that a call of any
         of its runs, a job's recording in the background included, recorded by their hash
         and size only for want of a transfer slot or quota, as many as ``MAX_KEPT``, while
         there is room; those it cannot keep now wait for a later point, of this run or a
         later one, a Resume included. ``kept`` takes each new revision's entry as it
-        commits; the bytes count against ``budget``. With ``wait``, a file the slots or
+        commits; the bytes count against ``budget``, and a recording point keeps at most
+        ``point_bytes`` of them, one larger file alone. With ``wait``, a file the slots or
         the quota do not admit now is tried anyway, its publication waiting for them."""
         async with self._keeping:
             found = await self.publisher.waiting(after=self._after, limit=MAX_SCANNED)
@@ -344,9 +357,15 @@ class FileRecorder:
                     self._after = found[index - 1][0]  # the rest are first at the next point
                     break
                 reference = revision.reference
+                done_bytes = sum(int(entry["size"]) for entry in kept)
                 if (
                     self._tries[(reference.artifact_id, reference.revision)] >= MAX_KEEP_TRIES
                     or reference.size > budget
+                    or (
+                        point_bytes is not None
+                        and done_bytes > 0
+                        and done_bytes + reference.size > point_bytes
+                    )
                     # Only a run in the environment the file was written in can reach it.
                     or revision.publication.context.environment_id != self.context.environment_id
                 ):

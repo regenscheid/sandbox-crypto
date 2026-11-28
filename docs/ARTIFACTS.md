@@ -555,7 +555,8 @@ before the result goes back to the model, it records the files the worker report
   call that runs in the worker, one that writes nothing included, a job's files recorded
   in the background, a later run, a Resume or a run after a crash), the recorder reads
   up to 200 of them in turn and, as `room()` says there is room, keeps the bytes of up
-  to 20: it publishes the file again, under an operation of its own and the attribution
+  to 20, and of at most 256 MiB (`MAX_KEPT_BYTES`; one larger file alone), before its
+  call's result goes back to the model: it publishes the file again, under an operation of its own and the attribution
   of the call that wrote it, while that revision is still its path's head and the file
   still holds those bytes (the snapshot must have the recorded hash and size, and the
   commit refuses once another revision has followed it): a new revision of the same

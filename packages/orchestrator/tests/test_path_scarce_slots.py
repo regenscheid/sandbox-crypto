@@ -46,6 +46,7 @@ from sandbox_science.contracts.artifact_inventory import ArtifactRevision
 from sandbox_science.contracts.slots import HELD_SECONDS
 from sandbox_science.contracts.worker import TERMINAL_STATES
 from sandbox_science.orchestrator import artifact_s3
+from sandbox_science.orchestrator import recording as recording_module
 from sandbox_science.orchestrator.artifact_config import install as configure
 from sandbox_science.orchestrator.artifact_publisher import (
     ArtifactPublicationOutcome,
@@ -1101,6 +1102,24 @@ async def test_a_result_check_leaves_a_file_a_full_quota_cannot_keep(
     assert operations() == before  # nothing captured
     (waiting,) = recording.inventory.waiting("p1", "s1", limit=10)
     assert waiting[1].reference == first.reference  # it waits for room
+
+
+async def test_a_recording_point_keeps_a_bounded_number_of_bytes(
+    recording: Recording, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A recording point keeps the waiting files' bytes before its call's result goes
+    back to the model: it keeps at most ``MAX_KEPT_BYTES`` of them (here 10), one file
+    over it included so that a large one is not starved; the rest waits for the next
+    point."""
+    monkeypatch.setattr(recording_module, "MAX_KEPT_BYTES", 10, raising=False)
+    busy = _busy(recording)
+    await recording.call("shell", script="for n in 1 2 3; do echo $n$n$n$n$n > f$n.txt; done")
+    for identity in busy:
+        recording.inventory.release_transfer("p1", identity, installed=None)
+    points = [await recording.call("shell", script="true") for _ in range(3)]
+    kept = [len(point.record["recorded_files"]["kept_later_files"]) for point in points]
+    assert kept == [1, 1, 1]  # 6 bytes each: a second would pass 10
+    assert all(recording.head(f"f{n}.txt").content_retained for n in (1, 2, 3))
 
 
 async def test_two_recording_points_at_once_keep_a_waiting_file_once(
