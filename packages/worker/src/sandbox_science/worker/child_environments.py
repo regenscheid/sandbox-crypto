@@ -14,8 +14,8 @@ profiles, the project's policy and its counts, and refuses it before anything is
 3. replays the session's recorded package changes at their recorded versions and checks
    the result against the session's lockfile, as a job sandbox does;
 4. copies the request's inputs to ``inputs/`` (CE-7), and its seeds to their own paths (a
-   reopened task's write area as its acceptance handed it back, PD-46), within the
-   profile's staging bound;
+   reopened task's write area as the session holds it now, its hand-back folder left out,
+   PD-46), within the profile's staging bound;
 
 all within the profile's ``schedule_timeout``, past which it fails
 ``environment_unavailable`` and is released (CE-4). Ready, the delegated run works in it
@@ -433,10 +433,18 @@ class ChildEnvironments:
         """The input files, those from control's retained content that the session's do
         not give, the paths that name nothing, and the seed files, which a seed that names
         nothing gives none of; refuses inputs and seeds over the profile's staging bound,
-        naming the file that crosses it (CE-7)."""
+        naming the file that crosses it (CE-7). A seed, a reopened task's write area as the
+        session holds it now, leaves out its hand-back folder (``.handback/``: each
+        returned result's copies and the manifest), which is the platform's, not the
+        task's work (PD-46)."""
         seeded: list[tuple[str, int]] = []
         for path in dict.fromkeys(seeds):
-            seeded += await self._files_of(context, path) or []
+            reserved = f"{path.rstrip('/')}/{HAND_BACK_RESERVED}/"
+            seeded += [
+                (found, size)
+                for found, size in await self._files_of(context, path) or []
+                if not found.startswith(reserved)
+            ]
             if len(seeded) > MAX_MANIFEST_FILES:
                 raise WorkerError(
                     ErrorKind.INVALID_REQUEST,

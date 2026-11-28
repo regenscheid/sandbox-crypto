@@ -1118,8 +1118,9 @@ class Delegations(TurnHook):
         """Where an accepted task's next run works, its own environment released at its
         acceptance or not (PD-46, CE-4): that environment, while the worker still has it
         ready; else a new one of the same profile, admitted now and seeded with the task's
-        write area as its acceptance handed it back, so that the task finds its files where
-        it left them; or why it can have none, which refuses the reopening. The worker
+        write area as the session holds it now, its hand-back folder left out, so that the
+        task finds its files where they are; or why it can have none, which refuses the
+        reopening. The worker
         keeps one environment a key, whatever its phase: a key whose environment ended,
         made for a reopening that did not happen (``unused``), is passed over for the
         next, up to ``REOPEN_KEYS``."""
@@ -1929,9 +1930,10 @@ REOPENED_KEPT: Final = (
 )
 REOPENED_FRESH: Final = (
     "Your environment was released when the task was accepted, so you work in a new one "
-    "made from the session's: the files handed back at acceptance are in your write area, "
-    "{area}/, as you left them, while your kernels' state, the packages you installed and "
-    "any file that was not handed back are gone."
+    "made from the session's: it holds the files of your write area as they are now, "
+    "{area}/, the files handed back at acceptance and any change made to them since, while "
+    "your kernels' state, the packages you installed and any file that was not handed back "
+    "are gone."
 )
 """What an accepted task's reopened run is told of where it works: the session's
 environment, its own kept, or a new one seeded with its write area (CE-4)."""

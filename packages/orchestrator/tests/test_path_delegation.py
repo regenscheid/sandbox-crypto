@@ -1556,7 +1556,11 @@ async def accepted_then_reopened(
         (runs[0].context.environment_id, runs[1].context.environment_id, found.environment_id),
     )
     verdicts.check(
-        "told", "you work in a new one made from the session's" in told and "gone" in told, told
+        "told",
+        "you work in a new one made from the session's" in told
+        and "the files of your write area as they are now" in told
+        and "gone" in told,
+        told,
     )
     # Its second acceptance hands its files back from the new environment.
     backs = [b for b in service.hand_backs if b.delegation_id == delegation_id]

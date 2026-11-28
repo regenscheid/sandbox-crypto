@@ -269,8 +269,9 @@ class ChildPlacement:
         the session, or else from control's retained content, as are the ``artifacts``
         (a check's evidence) at their revisions (CE-7); ``retained`` names those instead
         (a Resume's, as its earlier environment planned them). ``seeds`` are session paths
-        copied to the same paths in it: a reopened task's write area, as its acceptance
-        handed it back (PD-46). ``delegation_id`` keys the environment at the worker,
+        copied to the same paths in it: a reopened task's write area, as the session
+        holds it now, its hand-back folder left out (PD-46). ``delegation_id`` keys the
+        environment at the worker,
         which keeps one a key."""
         files = file_inputs([*inputs, *references], MAX_CHILD_INPUTS)
         if retained is None:

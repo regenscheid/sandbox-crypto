@@ -400,15 +400,21 @@ async def test_a_child_environment_is_made_from_the_session_environment(pool: Po
 
 
 async def test_seeds_are_copied_to_their_own_paths(pool: Pool) -> None:
-    """A reopened task's write area, as its acceptance handed it back, is copied into its
-    new child environment at the same paths, where the child may change it, apart from its
-    inputs; a seed that names nothing copies nothing (PD-46)."""
+    """A reopened task's write area, as the session holds it now, is copied into its new
+    child environment at the same paths, where the child may change it, apart from its
+    inputs; a seed that names nothing copies nothing (PD-46). The platform's hand-back
+    folder in it (``.handback/``: the copies of each returned result and the manifest)
+    is not the task's work and is not copied (the review of K4)."""
     pool.port.files[SESSION, "work/dlg-1/table.txt"] = b"1 1\n"
     pool.port.files[SESSION, "work/dlg-1/out/x.csv"] = b"x\n"
+    pool.port.files[SESSION, "work/dlg-1/.handback/returned/1/table.txt"] = b"1\n"
+    pool.port.files[SESSION, "work/dlg-1/.handback/manifest.json"] = b"{}"
     made = await pool.ready("dlg-1.2", seeds=("work/dlg-1", "work/nothing-here"))
     assert made.phase == "ready"
     assert pool.port.files[made.environment_id, "work/dlg-1/table.txt"] == b"1 1\n"
     assert pool.port.files[made.environment_id, "work/dlg-1/out/x.csv"] == b"x\n"
+    copied = [path for (where, path) in pool.port.files if where == made.environment_id]
+    assert not [path for path in copied if "/.handback/" in path], copied
     assert made.inputs == ()
     assert made.inputs_missing == ()
 

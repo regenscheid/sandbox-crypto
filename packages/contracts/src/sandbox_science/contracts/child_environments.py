@@ -166,9 +166,10 @@ class ChildEnvironmentRequest(Contract):
     min_isolation_tier: IsolationTier | None = None
     seeds: tuple[RelativePath, ...] = Field(default=(), max_length=MAX_CHILD_INPUTS)
     """Session workspace paths, files or directories, copied to the same paths in the child
-    environment, where the child may change them: a reopened task's write area as its
-    acceptance handed it back (PD-46). They count in the staging bound with the inputs,
-    and one that names nothing copies nothing."""
+    environment, where the child may change them: a reopened task's write area as the
+    session holds it now (PD-46), whose hand-back folder (``.handback/``) the worker leaves
+    out. They count in the staging bound with the inputs, and one that names nothing
+    copies nothing."""
 
 
 class RetainedFile(Contract):
