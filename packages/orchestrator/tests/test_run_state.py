@@ -438,6 +438,47 @@ def test_a_store_from_before_model_profile_events_keeps_its_events_and_takes_the
             db.execute("UPDATE run_events SET at='x'")
 
 
+def test_a_track_grant_is_written_only_for_a_newer_version(tmp_path: Path) -> None:
+    """A task's track is granted again only at a newer version of its plan: a writer that
+    read the plan before a later revision, a running task's fence or its parent's
+    revision, never writes the older grant over the newer (the review of K4)."""
+    from sandbox_science.orchestrator.delegation.records import Delegation, DelegationRecords
+
+    projects, _ = store(tmp_path)
+    try:
+        records = DelegationRecords(projects.control)
+        records.start(
+            "p",
+            "s",
+            Delegation.model_validate(
+                {
+                    "delegation_id": "dlg-" + "0" * 24,
+                    "parent": "20261128T100000000000Z-root",
+                    "run": "20261128T100001000000Z-child",
+                    "kind": "task",
+                    "brief": {
+                        "task": "Tabulate.",
+                        "track": {"plan": {"plan_id": "plan-1", "version": 1}, "track_id": "t"},
+                    },
+                    "started_at": "2026-11-28T10:00:01+00:00",
+                }
+            ),
+        )
+        delegation = "dlg-" + "0" * 24
+        records.grant_track("p", "s", delegation, ("plan-1", 3), "t")
+        records.grant_track("p", "s", delegation, ("plan-1", 2), "t")  # read before v3
+        assert records.track_grant("p", "s", delegation) == ("plan-1", 3, "t")
+        records.grant_track("p", "s", delegation, ("plan-1", 3), "t")  # the same again
+        assert records.track_grant("p", "s", delegation) == ("plan-1", 3, "t")
+        with projects.control.read() as tx:
+            (count,) = tx.sql.execute("SELECT count(*) FROM delegation_track_grants").fetchone()
+        assert count == 1
+        records.grant_track("p", "s", delegation, ("plan-1", 4), "t")
+        assert records.track_grant("p", "s", delegation) == ("plan-1", 4, "t")
+    finally:
+        projects.close()
+
+
 def test_a_track_grant_is_written_once(tmp_path: Path) -> None:
     """Version 94: a task's track grants are kept, the latest the one its runs take."""
     path = store_path(tmp_path)

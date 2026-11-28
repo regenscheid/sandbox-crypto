@@ -1137,26 +1137,30 @@ class DelegationRecords:
         self, project: str, session: str, delegation_id: str, plan: tuple[str, int], track: str
     ) -> None:
         """Record that ``delegation_id``'s track is granted again at ``plan`` (its ID and
-        version), which every later run of the task works under (PD-9); nothing when its
-        latest grant is that already, as a running task's fence and tools both find it."""
+        version), which every later run of the task works under (PD-9); nothing unless it
+        is newer than its latest grant, of the plan its brief granted: a writer that read
+        the plan before a later revision, a running task's fence or its parent's revision,
+        never writes an older grant over a newer one, nor the same one twice."""
         with self.control.write() as tx:
             db = tx.sql
-            if (
-                db.execute(
-                    "SELECT 1 FROM delegations WHERE delegation_id=? AND project_id=? "
-                    "AND session_id=?",
-                    (delegation_id, project, session),
-                ).fetchone()
-                is None
-            ):
+            row = db.execute(
+                "SELECT json_extract(brief,'$.track.plan.plan_id'), "
+                "json_extract(brief,'$.track.plan.version') FROM delegations "
+                "WHERE delegation_id=? AND project_id=? AND session_id=?",
+                (delegation_id, project, session),
+            ).fetchone()
+            if row is None:
                 raise ControlError(NOT_FOUND, f"no delegation {delegation_id!r} in this session")
             latest = db.execute(
                 "SELECT plan_id,version,track_id FROM delegation_track_grants "
                 "WHERE delegation_id=? ORDER BY number DESC LIMIT 1",
                 (delegation_id,),
             ).fetchone()
-            if latest is not None and tuple(latest) == (plan[0], plan[1], track):
-                return
+            granted = (latest[0], int(latest[1])) if latest is not None else row
+            if granted[0] is not None and (
+                granted[0] != plan[0] or (granted[1] is not None and int(granted[1]) >= plan[1])
+            ):
+                return  # another plan's, or not newer: the latest grant stands
             (number,) = db.execute(
                 "SELECT coalesce(max(number),0)+1 FROM delegation_track_grants "
                 "WHERE delegation_id=?",
