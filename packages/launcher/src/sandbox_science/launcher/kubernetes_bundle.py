@@ -25,6 +25,7 @@ from .kubernetes_config import (
     Maintenance,
     Peer,
     Placement,
+    RuntimeVolumes,
     Secret,
     Service,
     projected_files,
@@ -62,6 +63,18 @@ UNIT_VOLUME = "unit-config"
 POOL_SERVICES = ("worker", "middleware", "cache")
 OPENSHELL_CLI = "/usr/local/bin/openshell"
 """The OpenShell CLI in the ``trusted-app`` image (images/Containerfile)."""
+RBAC = "rbac.authorization.k8s.io"
+ADMISSION = "admissionregistration.k8s.io"
+SERVICE_ACCOUNT = "/var/run/secrets/kubernetes.io/serviceaccount"
+"""Where the runtime manager finds its service account's token and the cluster's CA, with
+``runtime_manager.volumes`` (``runtime_manager.settings.SERVICE_ACCOUNT``)."""
+API_VOLUME = "kubernetes-api"
+TOKEN_SECONDS = 3600
+"""How long the manager's projected token lasts; the kubelet renews it before then."""
+VOLUMES = "runtime-volumes"
+"""The suffix of the RBAC objects and the admission policy of the runtime's volumes."""
+RUNTIME_CLAIM = r"^workspace-.+--ss-orch-[0-9a-f]{10}$"
+"""The workspace claim OpenShell makes for a runtime sandbox (``runtime_manager.volumes``)."""
 PROVIDER_KEYS = ("CF_ACCESS_CLIENT_ID", "CF_ACCESS_CLIENT_SECRET")
 """The provider Secret's keys the registering init container gets (``access_provider.KEYS``)."""
 REGISTER_PROVIDER = "register-mcp-provider"
@@ -99,6 +112,8 @@ def _object(
         "NetworkPolicy": "networking.k8s.io/v1",
         "Certificate": "cert-manager.io/v1",
         "IngressRoute": "traefik.io/v1alpha1",
+        "Role": f"{RBAC}/v1",
+        "RoleBinding": f"{RBAC}/v1",
     }.get(kind, "v1")
     return {
         "apiVersion": api,
@@ -264,6 +279,12 @@ def _policies(config: BundleConfig) -> list[dict[str, object]]:
                 "to": [{"podSelector": {"matchLabels": _labels(config, "pool")}}],
                 "ports": _ports(8100),
             }
+        )
+    if config.runtime_manager.volumes is not None:
+        # The Kubernetes API, for the runtime's workspace volumes.
+        manager_egress.extend(
+            {"to": [_peer(flow.peer)], "ports": _ports(*flow.ports)}
+            for flow in config.runtime_manager.volumes.kubernetes_api
         )
     policies.append(
         _object(
@@ -690,6 +711,8 @@ def _container(
     ]
     if name == "control":
         mounts.append({"name": "runtime-credentials", "mountPath": RUNTIME_CREDENTIALS})
+    if name == MANAGER and config.runtime_manager.volumes is not None:
+        mounts.append({"name": API_VOLUME, "mountPath": SERVICE_ACCOUNT, "readOnly": True})
     if name == "workspace" and _login_volume(config):
         mounts.append({"name": "workspace-login", "mountPath": WORKSPACE_LOGIN})
     if name in POOL_SERVICES:
@@ -810,6 +833,11 @@ def _deployment(config: BundleConfig, component: str) -> dict[str, object]:
                 },
             }
         )
+    account: dict[str, object] = {}
+    if component == MANAGER and config.runtime_manager.volumes is not None:
+        # No token is mounted by default; the manager's container alone gets this one.
+        account = {"serviceAccountName": f"{config.name}-{MANAGER}"}
+        volumes.append(_api_volume())
     return _object(
         config,
         "Deployment",
@@ -821,6 +849,7 @@ def _deployment(config: BundleConfig, component: str) -> dict[str, object]:
             "template": {
                 "metadata": {"labels": {**_identity(config), **_labels(config, component)}},
                 "spec": {
+                    **account,
                     "automountServiceAccountToken": False,
                     "enableServiceLinks": False,
                     "imagePullSecrets": _pull(config),
@@ -841,6 +870,155 @@ def _deployment(config: BundleConfig, component: str) -> dict[str, object]:
             },
         },
     )
+
+
+# The runtime's workspace volumes: an opt-in ``[runtime_manager.volumes]``, the manager's one
+# Kubernetes authority (docs/KUBERNETES-BUNDLE.md, "The runtime's workspace volumes").
+
+
+def _api_volume() -> dict[str, object]:
+    """The manager's service account token and the cluster's CA, projected: the token is
+    renewed by the kubelet, so it is mounted, never copied."""
+    return {
+        "name": API_VOLUME,
+        "projected": {
+            "defaultMode": 288,  # 0440: read by the Pod's fsGroup, the manager's
+            "sources": [
+                {"serviceAccountToken": {"path": "token", "expirationSeconds": TOKEN_SECONDS}},
+                {
+                    "configMap": {
+                        "name": "kube-root-ca.crt",
+                        "items": [{"key": "ca.crt", "path": "ca.crt"}],
+                    }
+                },
+            ],
+        },
+    }
+
+
+def _cluster_object(config: BundleConfig, kind: str, **fields: object) -> dict[str, object]:
+    """A cluster-wide object of this instance, named by its namespace too, as two instances
+    of one name in two namespaces would otherwise share it."""
+    return {
+        "apiVersion": f"{RBAC if kind.startswith('Cluster') else ADMISSION}/v1",
+        "kind": kind,
+        "metadata": {
+            "name": f"{config.namespace}-{config.name}-{VOLUMES}",
+            "labels": {**_identity(config), **_labels(config)},
+        },
+        **fields,
+    }
+
+
+def _volume_access(
+    config: BundleConfig, volumes: RuntimeVolumes, sandboxes: str
+) -> list[dict[str, object]]:
+    """The runtime manager's service account and what it may do: read the sandbox
+    namespace's claims, Pods, Jobs and Sandboxes, the cluster's PVs, nodes and
+    RuntimeClasses and Longhorn's nodes and settings, and patch PVs, which the admission
+    policy narrows to setting a Released runtime workspace volume's reclaim policy to Delete
+    (``runtime_manager.volumes``)."""
+    account = f"{config.name}-{MANAGER}"
+    subjects = [{"kind": "ServiceAccount", "name": account, "namespace": config.namespace}]
+    read = ["get", "list"]
+    namespaced = [
+        (
+            sandboxes,
+            [
+                {"apiGroups": [""], "resources": ["persistentvolumeclaims", "pods"], "verbs": read},
+                {"apiGroups": ["batch"], "resources": ["jobs"], "verbs": read},
+                {"apiGroups": ["agents.x-k8s.io"], "resources": ["sandboxes"], "verbs": read},
+            ],
+        )
+    ]
+    if volumes.longhorn_namespace is not None:
+        rule = {"apiGroups": ["longhorn.io"], "resources": ["nodes", "settings"], "verbs": read}
+        namespaced.append((volumes.longhorn_namespace, [rule]))
+    items = [_object(config, "ServiceAccount", MANAGER, automountServiceAccountToken=False)]
+    role = {"apiGroup": RBAC, "kind": "Role", "name": f"{config.name}-{VOLUMES}"}
+    for namespace, rules in namespaced:
+        items.append(_object(config, "Role", VOLUMES, namespace=namespace, rules=rules))
+        items.append(
+            _object(
+                config, "RoleBinding", VOLUMES, namespace=namespace, subjects=subjects, roleRef=role
+            )
+        )
+    cluster_role = _cluster_object(
+        config,
+        "ClusterRole",
+        rules=[
+            {"apiGroups": [""], "resources": ["persistentvolumes"], "verbs": [*read, "patch"]},
+            {"apiGroups": [""], "resources": ["nodes"], "verbs": read},
+            {"apiGroups": ["node.k8s.io"], "resources": ["runtimeclasses"], "verbs": ["get"]},
+        ],
+    )
+    name = cast("dict[str, object]", cluster_role["metadata"])["name"]
+    granted = {"apiGroup": RBAC, "kind": "ClusterRole", "name": name}
+    items += [
+        cluster_role,
+        _cluster_object(config, "ClusterRoleBinding", subjects=subjects, roleRef=granted),
+        *_volume_admission(config, sandboxes),
+    ]
+    return items
+
+
+def _volume_admission(config: BundleConfig, sandboxes: str) -> list[dict[str, object]]:
+    """The admission policy on the manager's one write: its update of a PV is admitted only
+    when the PV was Released with a runtime workspace claim of the sandbox namespace, keeps
+    that claim and its capacity, and has its reclaim policy set to Delete. RBAC cannot
+    narrow a patch of PVs to these; a mistaken or compromised manager otherwise could set
+    any volume's to Delete, research volumes included. A field the expression reads that is
+    missing is an error, which ``Fail`` turns into a refusal."""
+    account = f"system:serviceaccount:{config.namespace}:{config.name}-{MANAGER}"
+    released = " && ".join(
+        (
+            'oldObject.status.phase == "Released"',
+            "has(oldObject.spec.claimRef)",
+            "has(object.spec.claimRef)",
+            f'oldObject.spec.claimRef.namespace == "{sandboxes}"',
+            f'oldObject.spec.claimRef.name.matches("{RUNTIME_CLAIM}")',
+            "object.spec.claimRef == oldObject.spec.claimRef",
+            "object.spec.capacity == oldObject.spec.capacity",
+            'object.spec.persistentVolumeReclaimPolicy == "Delete"',
+        )
+    )
+    policy = _cluster_object(
+        config,
+        "ValidatingAdmissionPolicy",
+        spec={
+            "failurePolicy": "Fail",
+            "matchConstraints": {
+                "resourceRules": [
+                    {
+                        "apiGroups": [""],
+                        "apiVersions": ["v1"],
+                        "operations": ["UPDATE"],
+                        "resources": ["persistentvolumes"],
+                    }
+                ]
+            },
+            "matchConditions": [
+                {
+                    "name": "runtime-manager",
+                    "expression": f'request.userInfo.username == "{account}"',
+                }
+            ],
+            "validations": [
+                {
+                    "expression": released,
+                    "message": "the runtime manager may only set a Released runtime workspace "
+                    "volume's reclaim policy to Delete",
+                }
+            ],
+        },
+    )
+    name = cast("dict[str, object]", policy["metadata"])["name"]
+    binding = _cluster_object(
+        config,
+        "ValidatingAdmissionPolicyBinding",
+        spec={"policyName": name, "validationActions": ["Deny"]},
+    )
+    return [policy, binding]
 
 
 # Alert rules (D103): an opt-in ``[alerts]`` section, one ConfigMap for Loki's ruler.
@@ -1042,11 +1220,18 @@ def notices(config: BundleConfig) -> tuple[str, ...]:
 
 def render(config: BundleConfig) -> dict[str, object]:
     """Return deterministic API objects, without reading credentials or contacting a cluster."""
+    volumes = config.runtime_manager.volumes
     items = [
         *_policies(config),
         _pvc(config, "app", config.app),
         _pvc(config, "pool", config.pool),
         _pvc(config, MANAGER, config.runtime_manager),
+        # Before the manager's Deployment, which names its service account.
+        *(
+            _volume_access(config, volumes, config.sandboxes.namespace)
+            if volumes is not None and config.sandboxes is not None
+            else ()
+        ),
         _object(config, "ConfigMap", "pool-unit", data={"unit.toml": _unit_config(config)}),
         _deployment(config, "app"),
         _deployment(config, "pool"),

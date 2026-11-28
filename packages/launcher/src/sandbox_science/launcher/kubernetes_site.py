@@ -70,7 +70,12 @@ from .kubernetes_config import (
 from .kubernetes_site_config import Identity, Site
 from .orchestrator import checks, control_models, run_settings, runtime_target
 from .parts import worker_client
-from .runtime_manager.settings import ManagerMcp, RuntimeManagerSettings, WorkerLink
+from .runtime_manager.settings import (
+    ManagerMcp,
+    ManagerVolumes,
+    RuntimeManagerSettings,
+    WorkerLink,
+)
 
 WORKER_PORT = 8100
 MIDDLEWARE_PORT = 50051
@@ -479,9 +484,22 @@ def manager_settings(site: Site, bundle: BundleConfig) -> RuntimeManagerSettings
         if direct is not None
         else None
     )
+    # The runtime's workspace volumes, through the service account the bundle mounts.
+    care, sandboxes = bundle.runtime_manager.volumes, bundle.sandboxes
+    volumes = (
+        ManagerVolumes(
+            namespace=sandboxes.namespace,
+            keep=care.keep,
+            size=care.size,
+            longhorn_namespace=care.longhorn_namespace,
+        )
+        if care is not None and sandboxes is not None
+        else None
+    )
     return RuntimeManagerSettings(
         worker=link,
         mcp=mcp,
+        volumes=volumes,
         control_url=f"{control}:{CONTROL_PORT}",
         manager_url=f"{control}:{MANAGER_PORT}",
         control_ca_file=Path(PRIVATE, "control-ca.crt"),
