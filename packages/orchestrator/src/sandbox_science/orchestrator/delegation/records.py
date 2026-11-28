@@ -14,7 +14,8 @@ process: it ends ``interrupted`` (PD-40).
 
 A task that returns stays open for its parent's review (PD-46): its ``review`` is
 ``awaiting`` until its parent accepts it or cancels it, or the platform accepts it for
-the parent, which closes it for good. A message to it reopens it: the same delegation runs
+the parent, which closes that result. A message to it, returned or accepted, reopens it
+for follow-on work: the same delegation runs
 again in a new run, and its row's outcome is cleared until that run ends. Each outcome is
 kept, numbered, in ``delegation_results``; ``results`` counts them, and the row's outcome is
 the latest. The latest outcome's notice is keyed by ``notice_key``, so that an outcome a

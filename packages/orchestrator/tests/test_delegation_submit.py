@@ -583,9 +583,11 @@ def test_the_delegate_tool_says_when_to_delegate() -> None:
     assert "a finite piece of work of another kind than yours" in text
     assert "a phase heavy in reading whose details you will not need afterwards" in text
     assert "not volume: fewer children is usually right" in text
-    # A returned child takes follow-on work, and an accepted one too (PD-46).
-    assert "message that child (message_child) while it awaits your review" in text
-    assert "once it is accepted, delegate a new task whose references name its result" in text
+    # A returned child takes follow-on work, before or after its acceptance (PD-46): no
+    # word says that acceptance ends it.
+    assert "message that child (message_child), before or after you accept it," in text
+    assert "rather than delegating a new task" in text
+    assert "once it is accepted, delegate a new task" not in text
     assert "rather than start a new one" not in text
     assert "Checks are the exception" in text
     assert "environment.limits" in text
