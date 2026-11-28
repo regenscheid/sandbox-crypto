@@ -14,9 +14,11 @@ the v0.1.5 source; file references are paths in that tree.
 
 **Connector sandboxes (proposed 2026-11-28, not decided):** the [connector
 sandboxes](connector-sandboxes.md) design gives the manager each project's connector
-sandbox too, created without an operator command, with its token from the manager listener
-(`POST /connectors/credentials`) and its connection to control's TCP 8445. It amends KRB-1,
-KRB-4, KRB-7 and the non-goals; until it is built, the items below describe the behavior.
+sandbox too, created without an operator command while the runtime's record exists, with
+its token from the manager listener (`POST /connectors/credentials`, which never answers
+409) and its connection to control's TCP 8445. It amends KRB-1, KRB-3, KRB-4, KRB-7,
+KRB-12, KRB-15, KRB-17 and the non-goals; until it is built, the items below describe the
+behavior.
 
 ## Context
 
