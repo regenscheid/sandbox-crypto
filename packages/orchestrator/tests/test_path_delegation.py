@@ -2447,6 +2447,7 @@ HANDOVERS: Final[list[Walk]] = [
     Walk("each-tree-reviews-the-results-its-task-returned-to-it"),
     Walk("a-task-the-platform-accepted-is-told-so-when-taken-over"),
     Walk("a-second-take-over-names-the-run-that-held-the-task"),
+    Walk("a-plain-message-to-an-earlier-trees-returned-task-names-the-take-over"),
 ]
 """A follow-up the user sends after an answer ended its tree: the session's next main run
 finds the task it is about (``delegation_status`` scope session) and takes it over
@@ -3073,9 +3074,77 @@ async def test_a_task_is_taken_over(
     verdicts = Verdicts(row.known)
     if row.name.startswith("each-tree-reviews-the-results"):
         await review_intake_by_tree(delegating, verdicts, monkeypatch)
+    elif row.name in AWAITING:
+        await walk_awaiting(row, delegating, verdicts, monkeypatch)
     else:
         await walk_handover(row, delegating, verdicts)
     verdicts.settle()
+
+
+AWAITING: Final = frozenset(
+    {"a-plain-message-to-an-earlier-trees-returned-task-names-the-take-over"}
+)
+"""The rows whose earlier tree ends with its task's result unreviewed (``awaiting_earlier``)."""
+
+
+async def awaiting_earlier(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> tuple[str, RunRecord]:
+    """The first tree: its root delegates a task, which writes its table and returns, and
+    gives its answer with the result unreviewed; the platform's acceptance of it, at that
+    run's end and at the next run's start, fails (as a hand-back the worker refuses would
+    make it), so the task still awaits review. The task and the root's record."""
+    from sandbox_science.orchestrator.delegation import hook as delegation_hook
+
+    async def failed(_: object) -> None:
+        return None
+
+    monkeypatch.setattr(delegation_hook.Delegations, "_accept_left", failed)
+    monkeypatch.setattr(delegation_hook.Delegations, "_review_due", failed)
+    configure(harness, depth=1)
+    _, root = await drive(
+        harness,
+        "root",
+        [Reply(calls=[call("delegate", task=TASK_TEXT)]), waiting(), Reply(FINAL)],
+        routed={
+            TASK_TEXT: [
+                Reply(calls=[call("write_file", path=TABLE, content="1 1 1 1 1 1 1 1\n")]),
+                Reply(calls=[call("submit_result", **FIRST)]),
+                Reply("Done."),
+            ]
+        },
+    )
+    (task,) = started(root)
+    return task, root
+
+
+async def walk_awaiting(
+    row: Walk, harness: Harness, verdicts: Verdicts, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task, first = await awaiting_earlier(harness, monkeypatch)
+    found = delegation(harness, task)
+    verdicts.check("awaiting", found.review == "awaiting", found.review)
+    match row.name:
+        case "a-plain-message-to-an-earlier-trees-returned-task-names-the-take-over":
+            _, later = await drive(
+                harness,
+                "later",
+                [
+                    Reply(calls=[call("message_child", delegation_id=task, text=FOLLOW_UP)]),
+                    Reply(FINAL),
+                ],
+            )
+            message = str(cast(Json, tool_results(later)[0].get("error") or {}).get("message"))
+            verdicts.check(
+                "refused",
+                message.startswith("only a direct child may receive a message")
+                and "send the message again with take_over: true" in message
+                and "references name its result files" in message,
+                message,
+            )
+            nothing_taken(verdicts, harness, task, name(first), 1)
+        case _:
+            raise AssertionError(row.name)
 
 
 async def review_intake_by_tree(

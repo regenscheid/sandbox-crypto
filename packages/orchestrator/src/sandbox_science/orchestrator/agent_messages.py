@@ -490,6 +490,13 @@ class AgentMessageStore:
             ):
                 # A later main run: follow-on work by a take-over, or a new delegation.
                 raise ControlError(CONFLICT, refusal)
+            elif (
+                review == "awaiting"
+                and sender_delegation is None
+                and handover_refusal(db, project, session, target) is None
+            ):
+                # An earlier tree's returned task this main run could take over.
+                raise ControlError(CONFLICT, _awaiting(db, project, session, target))
             else:
                 raise ControlError(CONFLICT, "only a direct child may receive a message")
         if references and _kind(db, project, session, target) != "task":
@@ -667,6 +674,21 @@ def _accepted(db: sqlite3.Connection, project: str, session: str, delegation: st
         "a plain message reopens only a task of this run's own tree, so nothing was sent. "
         "To continue its work from this run, send the message again with take_over: true, "
         "which makes the task this run's own and reopens it with your message, or "
+        f"{named_results(db, project, session, delegation)}."
+    )
+
+
+def _awaiting(db: sqlite3.Connection, project: str, session: str, delegation: str) -> str:
+    """Why a plain message from a later main run, of another tree, to ``delegation`` is
+    refused, when its task returned to an earlier tree and awaits review there, and this
+    run could take it over: that only a direct child takes a message, and both ways to
+    continue its work from this run, the take-over (``take_over``) or a new ``delegate``
+    whose references name its result files (the second re-check of K4)."""
+    return (
+        f"only a direct child may receive a message: {delegation} is a task an earlier run "
+        "of this session delegated, which returned and awaits review there, so nothing was "
+        "sent. To continue its work from this run, send the message again with take_over: "
+        "true, which makes the task this run's own and reopens it with your message, or "
         f"{named_results(db, project, session, delegation)}."
     )
 
