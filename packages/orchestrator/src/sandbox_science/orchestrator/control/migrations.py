@@ -4122,16 +4122,21 @@ a new child environment, the one acceptance released gone."""
 def _kept_results(schema: Schema) -> None:
     """Version 95: a result a delegated run submitted is kept whatever ended the run after
     it, a failure among them (plans-and-delegation spec, PD-19): the outcome's triggers and
-    ``delegation_results`` take a result with any ending. A task's acceptance is its
+    ``delegation_results`` take a result with any ending but a cancel or an interruption,
+    which keep none. A task's acceptance is its
     result's (PD-46): each acceptance or cancel of a returned task is kept in
     ``delegation_reviews`` under that result's number, with what the parent had read, as
     it is written, whoever writes it, and those written before are kept as their latest
     result's. An accepted task is reopened by a message as an awaiting one is: a new run,
     its row's outcome and review cleared, and the child environment its acceptance
     released, if it had one, replaced by a new one. ``delegation_results`` is made again
-    with its wider CHECK, its rows, indexes and triggers as they were."""
+    with its wider CHECK, its rows, indexes and triggers as they were. The step copies
+    ``delegation_results`` whole, as version 93 copies ``run_events``: the store needs that
+    much free disk, and the first start of this version takes longer on a store with many
+    results."""
     outcome = (
         "(NEW.result IS NULL OR (NEW.ended IS NOT NULL "
+        "AND NEW.ended NOT IN ('cancelled', 'interrupted') "
         "AND json_valid(NEW.result) AND json_type(NEW.result) = 'object' "
         "AND length(CAST(NEW.result AS BLOB)) <= 32768)) "
         "AND (NEW.errors IS NULL OR (json_valid(NEW.errors) AND json_type(NEW.errors) = "
@@ -4159,7 +4164,12 @@ def _kept_results(schema: Schema) -> None:
     rebuild(
         schema,
         "delegation_results",
-        create.replace(old, "result TEXT CHECK (result IS NULL OR (json_valid(result)", 1),
+        create.replace(
+            old,
+            "result TEXT CHECK (result IS NULL OR (ended NOT IN ('cancelled', 'interrupted') "
+            "AND json_valid(result)",
+            1,
+        ),
     )
     kept = f"""CREATE TRIGGER delegations_kept BEFORE UPDATE ON delegations
 WHEN NEW.delegation_id IS NOT OLD.delegation_id OR NEW.project_id IS NOT OLD.project_id

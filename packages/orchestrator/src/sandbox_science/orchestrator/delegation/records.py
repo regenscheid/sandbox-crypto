@@ -63,8 +63,11 @@ PD-43)."""
 REPORT_CHARS: Final = 16_000
 """The longest report a delegation keeps whole; the child's record keeps all of it."""
 RESULT_BYTES: Final = 32768
-"""The most a delegation's result takes, as UTF-8 JSON; it keeps one with any ending
-(PD-19), as its run's end left it."""
+"""The most a delegation's result takes, as UTF-8 JSON; it keeps one with any ending but
+``UNKEPT_ENDINGS`` (PD-19), as its run's end left it."""
+UNKEPT_ENDINGS: Final = ("cancelled", "interrupted")
+"""The endings whose delegation keeps no result, however its outcome is written: a run
+its parent or the platform stopped (PD-19, PD-39); the store's checks hold to it too."""
 ERROR_BYTES: Final = 2000
 PAGE: Final = 50
 FILES_BYTES: Final = 131072
@@ -628,14 +631,17 @@ class DelegationRecords:
         run never writes over its next (PD-46).
 
         Every value is bounded here to the table's checks, so that the write cannot be
-        refused and the outcome lost: a result, with any ending (PD-19), only within its
-        bound; the errors and the models,
+        refused and the outcome lost: a result, with any ending but a cancel or an
+        interruption (PD-19), only within its bound; the errors and the models,
         each clipped, the oldest left out until they fit; the alias and the fence's
         refusal, clipped. A task that returned awaits its parent's review; the outcome is
         kept as the delegation's next result."""
         result = _json(ending.result) if ending.result is not None else None
         errors = list(ending.errors)
-        if result is not None and len(result.encode()) > RESULT_BYTES:
+        if result is not None and ending.ended in UNKEPT_ENDINGS:
+            errors.append(f"the result was not kept: a run {ending.ended} keeps none")
+            result = None
+        elif result is not None and len(result.encode()) > RESULT_BYTES:
             errors.append("the result was not kept: it was too long")
             result = None
         with self.control.write() as tx:
