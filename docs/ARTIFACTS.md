@@ -401,7 +401,11 @@ the code gives it back on its own failures:
   bytes an orphan of the project already charges releases its reservation, and a
   transfer of those bytes is not refused for the orphan's charge, since its commit,
   whose revision references the blob, releases the project's orphaned reservations of
-  them. A crash, or a store that fails at that moment, leaves the reservation `active`.
+  them. A run that is stopped while a transfer is under way, a job's files recorded in
+  the background included, cancels the call or recording that waits on it, not the
+  transfer: the publisher owns it, the run's close waits for it, and its reservation is
+  given back as after any failure. A crash, or a store that fails at that moment, leaves
+  the reservation `active`.
 - An upload's reservation records its time the same way. A failure once its bytes are
   pinned releases it when a committed upload or revision references them, and orphans
   it otherwise; a retry of the same upload ID takes it over again, taking a slot, and

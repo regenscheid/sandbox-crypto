@@ -166,10 +166,12 @@ UPLOAD: Final = (
 @dataclass
 class Channel:
     """Faults armed on the worker's HTTP channel: requests whose ``METHOD path`` starts
-    with a key fail with that status, as many times as its count says."""
+    with a key fail with that status, as many times as its count says; those that start
+    with a key of ``holds`` wait for its event first, as a slow transfer does."""
 
     failing: dict[str, tuple[int, int]] = field(default_factory=dict[str, tuple[int, int]])
     met: list[str] = field(default_factory=list[str])
+    holds: dict[str, asyncio.Event] = field(default_factory=dict[str, asyncio.Event])
 
     def arm(self, route: str, status: int, times: int = 1_000) -> None:
         self.failing[route] = (status, times)
@@ -199,6 +201,9 @@ async def worker(tmp_path: Path) -> AsyncIterator[tuple[str, Channel]]:
         request: web.Request, handler: Callable[[web.Request], Awaitable[web.StreamResponse]]
     ) -> web.StreamResponse:
         line = f"{request.method} {request.path}"
+        for route, gate in list(channel.holds.items()):
+            if line.startswith(route):
+                await gate.wait()
         for route, (status, times) in list(channel.failing.items()):
             if line.startswith(route) and times > 0:
                 channel.failing[route] = (status, times - 1)
@@ -739,16 +744,13 @@ async def test_a_file_a_busy_slot_left_with_its_hash_keeps_its_bytes_at_the_next
     assert "recorded_files" not in again.record  # kept once
 
 
-async def test_a_jobs_file_its_background_recording_left_with_its_hash_keeps_its_bytes(
-    recording: Recording,
-) -> None:
-    """An ended job's files are recorded in the background (lane K7) and can meet slots
-    other transfers hold. A file that recording kept by its hash waits as a call's does:
-    the run's next recording point keeps its bytes, attributed to the job."""
+async def _ended_job(recording: Recording, script: str) -> tuple[JobTools, str]:
+    """A job of the run, started with ``script`` and ended, whose notice has not been
+    made: the job tools, with the run's recorder, and its execution."""
     client = recording.toolbox.client
     jobs = JobTools(client, CONTEXT, run_id="run1")
     jobs.recorder = recording.recorder
-    await jobs.start({"script": "echo 42 > n.txt", "purpose": "write n",
+    await jobs.start({"script": script, "purpose": "write n",
                       "expected_progress": "none"}, "op-job")  # fmt: skip
     (job,) = (await client.jobs(CONTEXT, limit=10)).jobs
 
@@ -757,17 +759,79 @@ async def test_a_jobs_file_its_background_recording_left_with_its_hash_keeps_its
         return execution.state in TERMINAL_STATES
 
     await eventually(ended, timeout=30)
-    busy = _busy(recording)
+    return jobs, job.execution_id
+
+
+@pytest.mark.parametrize("busy_at", ["room", "reservation"])
+async def test_a_jobs_file_its_background_recording_left_with_its_hash_keeps_its_bytes(
+    recording: Recording, busy_at: str
+) -> None:
+    """An ended job's files are recorded in the background (lane K7) and can meet slots
+    other transfers hold, at the room check or, taken meanwhile, at the reservation,
+    whose refusal says retrying helps. The file is not left out: it is recorded by its
+    hash and waits as a call's does, and the run's next recording point keeps its bytes,
+    attributed to the job."""
+    jobs, execution = await _ended_job(recording, "echo 42 > n.txt")
+    if busy_at == "room":
+        busy = _busy(recording)
+    else:
+        now = recording.clock.now().isoformat()
+        rows = ",".join(
+            f"('busy-{n}','p1',10,'{'b' * 64}','s9','busy-{n}','{now}','active')" for n in (1, 2)
+        )
+        _sql(
+            recording.documents,
+            "CREATE TRIGGER take_slots AFTER UPDATE ON artifact_operations "
+            "WHEN NEW.state='transfer' AND OLD.state='intent' BEGIN INSERT OR IGNORE INTO "
+            "artifact_transfers(identity,project,bytes,sha256,actor,operation,created_at,state) "
+            f"VALUES {rows}; END",
+        )
+        busy = ["busy-1", "busy-2"]
     (notice,) = await jobs.notices()
     assert cast(dict[str, Any], notice["recorded_files"])["without_content"] == 1
+    assert "left_out" not in cast(dict[str, Any], notice["recorded_files"])
+    if busy_at == "reservation":
+        _sql(recording.documents, "DROP TRIGGER take_slots")
     recording.inventory.release_transfer("p1", busy[0], installed=None)
     later = await recording.call("shell", script="true")
     (kept,) = later.record["recorded_files"]["kept_later_files"]
     assert kept["path"] == "n.txt"
     head = recording.head("n.txt")
     assert head.content_retained
-    assert head.publication.execution_id == job.execution_id
+    assert head.publication.execution_id == execution
     assert recording.inventory.content("p1", head.reference) == b"42\n"
+
+
+async def test_a_recording_cancelled_mid_transfer_leaves_no_slot_held(
+    recording: Recording, worker: tuple[str, Channel]
+) -> None:
+    """A run that is stopped cancels the background recording of an ended job's files at
+    its lease exit (lane K7), here while a file's transfer is under way. The cancel
+    detaches the recording, not the publisher's owned transfer, which the run's close
+    waits for: once the transfer ends, failing here, its reservation is released, as
+    nothing was installed, so no slot stays held."""
+    _, channel = worker
+    jobs, _ = await _ended_job(recording, "echo 42 > n.txt")
+    gate = asyncio.Event()
+    channel.holds["GET /v1/artifacts/"] = gate  # the transfer of the file's bytes waits
+    making = asyncio.create_task(jobs.notices())
+
+    def reserved() -> bool:
+        return [state for _, state in _slots(recording.documents, "artifact_transfers")] == [
+            "active"
+        ]
+
+    await eventually(reserved, timeout=30)
+    making.cancel()
+    await asyncio.wait({making})
+    assert making.cancelled()
+    assert reserved()  # its owned transfer goes on
+    channel.arm("GET /v1/artifacts/", 503)
+    gate.set()
+    publisher = recording.toolbox.artifacts
+    assert publisher is not None
+    await publisher.aclose()  # the run's close
+    assert _slots(recording.documents, "artifact_transfers") == []
 
 
 async def test_two_recording_points_at_once_keep_a_waiting_file_once(
