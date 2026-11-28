@@ -935,10 +935,10 @@ class ArtifactInventory:
         deleted: bool = False,
     ) -> tuple[ArtifactRevisionRef, bool] | None:
         """Append a revision and its event, or only a reproduction event when the head
-        holds the same content: the same hash, size and media type, so that a receipt
-        and its worker snapshot always agree (a publication naming another media type
-        for the same bytes is a new revision). A deletion of a missing or deleted
-        artifact appends nothing (``None``)."""
+        holds the same content: the same hash and size and, for kept bytes, the same
+        media type, so that a receipt and its worker snapshot always agree (a publication
+        naming another media type for the same bytes is a new revision). A deletion of a
+        missing or deleted artifact appends nothing (``None``)."""
         project = source.context.project_id
         row = db.execute(
             "SELECT id,head FROM artifact_objects WHERE project=? AND path=?",
@@ -956,7 +956,9 @@ class ArtifactInventory:
             and not previous.deleted
             and (previous.content_retained or snapshot is None)
             and (previous.reference.sha256, previous.reference.size) == (sha256, size)
-            and previous.reference.media_type == media_type
+            # Kept bytes reproduce only under the same media type, which their worker
+            # acknowledgement repeats; a hash-only observation's type is a guess.
+            and (snapshot is None or previous.reference.media_type == media_type)
         )
         now = datetime.now(UTC)
         if reproduced:

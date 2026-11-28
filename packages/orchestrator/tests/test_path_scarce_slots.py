@@ -640,3 +640,25 @@ async def test_a_capture_an_operator_released_is_written_but_not_recorded_on_rep
     again = await recording.recorder.record(written.written, tool_call="call1", model=None)
     assert again.files == []
     assert again.unrecorded == {"table.txt": "released by an operator: its commit keeps failing"}
+
+
+async def test_a_hash_only_record_of_kept_bytes_under_another_media_type_reproduces_them(
+    recording: Recording,
+) -> None:
+    """The media-type rule is for kept bytes, whose acknowledgement repeats the snapshot's
+    type: the same bytes recorded by their hash under another type (the recorder guesses
+    in control, the worker with its own tables, an agent can name one) are a reproduction,
+    so the head keeps its bytes."""
+    content = "{\\rtf1 the same bytes}\n"
+    await recording.call("write_file", path="notes.rtf", content=content)
+    published = await recording.call("publish", path="notes.rtf", media_type="text/plain")
+    assert "error" not in json.loads(published.text), published.text
+    kept = recording.head("notes.rtf")
+    assert (kept.reference.media_type, kept.content_retained) == ("text/plain", True)
+    recording.inventory.limits = ArtifactLimits(artifact_bytes=4)  # recorded by hash only
+    again = await recording.call("write_file", path="notes.rtf", content=content)
+    (entry,) = again.record["recorded_files"]["files"]
+    assert entry["reproduced"] is True
+    head = recording.head("notes.rtf")
+    assert head.reference == kept.reference
+    assert head.content_retained

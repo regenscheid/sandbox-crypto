@@ -460,8 +460,9 @@ RA-34):
   transfer slots were held) (`record_metadata`, `finish_unretained`). Its hash came from
   the file read in the sandbox (`hash_source: sandbox`), which the platform cannot check,
   unlike a captured revision's (`capture`). Its content read refuses, saying the bytes
-  were not kept and why; the same hash, size and media type as the head adds only a
-  reproduction, but bytes kept later after a hash-only head are a new revision;
+  were not kept and why; the same hash and size as the head adds only a reproduction,
+  whatever media type the observation guessed, but bytes kept later after a hash-only
+  head are a new revision;
 - a tombstone for a deleted file (`record_deletion`): a revision with `deleted: true`,
   no bytes, and an `artifact.deleted` event, checked against the budget like any
   revision; nothing when the path has no live artifact. Earlier revisions stay readable, and content written again later is a new
