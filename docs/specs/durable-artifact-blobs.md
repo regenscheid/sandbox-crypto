@@ -24,7 +24,10 @@ A failure the code raises itself before the metadata commit releases its staging
 reservation when no blob was installed or a committed revision already references the
 blob; otherwise the reservation is `orphaned`, its bytes still charged but taking no
 transfer slot. A crash before the commit can leave unreferenced blobs, temporary files
-and active reservations. There is no automatic garbage collection. Neither
+and active reservations. There is no automatic garbage collection. The operator's
+`sandbox-science-artifacts transfers` releases a reservation only once its project has
+no live run or recent transfer, completing its publication when it still can; it never
+removes content ([held reservations](../ARTIFACTS.md#held-reservations)). Neither
 ordinary container teardown nor quota exhaustion removes retained artifacts.
 Backups include the database and its adjacent blob directory.
 

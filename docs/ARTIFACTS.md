@@ -407,6 +407,32 @@ the code gives it back on its own failures:
   would admit by its hash and size (`content_note: admission`) rather than capture it
   in the worker for nothing.
 
+The operator lists and releases the transfer reservations with the control store's own
+command (in the app Pod's control container on Kubernetes):
+
+```bash
+sandbox-science-artifacts transfers --database /srv/research/control.sqlite3 --list
+sandbox-science-artifacts transfers --database /srv/research/control.sqlite3 \
+  --release transfer-... --apply --reason "left by a crash of the control service"
+```
+
+`--list` prints one JSON line per reservation: kind, identity, project, bytes, hash,
+owner, state, when it was made and its age, whether a committed revision or upload
+references its blob, and the publications still pinned to its bytes with their latest
+hold observation. `--release` without `--apply` says what a release would do and
+changes nothing. With `--apply` and a `--reason`, it works in one write and refuses,
+exiting 1, while the project may still be using the reservation: a run of the project
+holds a live lease, an active reservation this version made in the project is held
+less than `HELD_SECONDS`, or, for an upload, a request owns its upload ID. It completes
+the publication the reservation was made for when it still can (that operation is still
+a pinned transfer of the reservation's bytes, the installed blob verifies, and the
+quota admits the revision); its worker acknowledgement is then pending, for the next
+run or `acknowledge`. Otherwise it deletes only the reservation, never the bytes, and
+marks the publications still pinned to its bytes failed (`released by an operator:
+<reason>`), so that a retry of one starts fresh. An upload's reservation is deleted
+only. Each release is kept in `transfer_releases`, written once, with its reason and
+the operations it completed or failed.
+
 ## Revisions without bytes, tombstones and recorded files
 
 Besides published revisions, the inventory records (research artifacts, RA-31 to

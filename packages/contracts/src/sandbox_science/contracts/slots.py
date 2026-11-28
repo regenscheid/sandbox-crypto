@@ -6,7 +6,9 @@ reservations")."""
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from typing import Final
+from typing import Final, Literal
+
+SlotKind = Literal["artifact_transfer", "upload_transfer", "capture_lease"]
 
 HELD_SECONDS: Final = 600
 """A reservation held longer than this outlives any transfer or capture deadline: its
