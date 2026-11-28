@@ -1048,8 +1048,12 @@ def alert_rules(config: BundleConfig, alerts: Alerts) -> dict[str, object]:
             "transfer's deadline, so its transfer is stuck: a write or fsync the kernel "
             "never finishes, or a stuck run. The release command refuses while the run lives "
             "and closing the run waits for the transfer. Restart the control service (the "
-            "app Pod); once the run's lease has lapsed, a minute later, list and release the "
-            "reservation with sandbox-science-artifacts transfers in the control container.",
+            "app Pod) only as a last resort, as it stops every run of every project in the "
+            "deployment; once the run's lease has lapsed, a minute later, list and release the "
+            "reservation with sandbox-science-artifacts transfers in the control container. A "
+            "write stuck in the kernel can keep the Pod from terminating: then the storage "
+            "under the app volume must recover, or its node be drained or rebooted; do not "
+            "force-delete the Pod.",
         ),
     ]
     return {"groups": [{"name": f"sandbox-science-{config.name}", "rules": rules}]}

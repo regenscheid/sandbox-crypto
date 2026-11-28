@@ -197,7 +197,12 @@ def test_the_hung_slot_rule_fires_on_a_live_runs_reservation_past_its_bound() ->
     assert expr.count(f'`"event":"{SLOT_EVENT}"`') == 1
     assert f'| unwrap oldest_live_seconds | __error__="" [3m])) > {LIVE_HELD_SECONDS})' in expr
     assert LIVE_HELD_SECONDS == 7200 > 2 * TRANSFER_DEADLINE_SECONDS
-    assert "Restart the control service" in rule["annotations"]["description"]
+    description = rule["annotations"]["description"]
+    assert "Restart the control service" in description
+    # The restart is a last resort, and its cost and its own failure are said.
+    assert "last resort" in description
+    assert "every run of every project" in description
+    assert "can keep the Pod from terminating" in description
 
 
 def test_the_event_names_are_the_ones_the_services_log() -> None:

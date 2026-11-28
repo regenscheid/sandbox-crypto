@@ -1550,11 +1550,13 @@ kubectl -n research exec deploy/<name>-app -c control -- sandbox-science-artifac
 
 The release refuses while the reservation's transfer may still be in progress, its run still holding its session's lease; it completes the reservation's publication when it still can, and otherwise deletes only the reservation and marks failed the publications pinned to its bytes whose session has no live run, leaving a live run's publication of the same bytes, its own included, to go on ([held reservations](ARTIFACTS.md#held-reservations)). A capture lease is the worker's: `sandbox-science-worker captures` lists the leases with how long each has held admission, and `--clear` forgets one, with the pool stopped, since it takes the worker's state lock; the bundle renders no Job for it, unlike the [offline worker commands](#offline-worker-commands).
 
-**When `SandboxScienceSlotHung` fires**, the reservation it names (`oldest_live`) belongs to a run that still renews its lease, so the release refuses it. Restart the app Pod, then, once the run's lease has lapsed (a minute), list and release the reservation as above:
+**When `SandboxScienceSlotHung` fires**, the reservation it names (`oldest_live`) belongs to a run that still renews its lease, so the release refuses it, and closing that run waits for its transfer. Restarting the app Pod is the last resort: it stops every run of every project in the deployment at once, not only the stuck one. First list the reservations, as above, and check that the one named is still held and its age still growing. Then restart:
 
 ```sh
 kubectl -n research rollout restart deploy/<name>-app
 ```
+
+Once the old Pod is gone and the run's lease has lapsed, a minute later, list and release the reservation as above. The case the alert names, a write or fsync stuck in the kernel, can keep the old Pod from terminating: a process in uninterruptible sleep outlives even the kill that follows the Pod's 120 s grace period, so the Pod stays `Terminating`, and as the app Deployment recreates its Pod only once the old one is gone (its volume is ReadWriteOnce), the app stays down meanwhile. Then the storage under the app volume must recover: look at the node (its kernel log, the volume's mount, the storage behind the PersistentVolumeClaim); if it does not, cordon and drain the node, or reboot it. Do not force-delete the Pod: `kubectl delete pod --force` removes only its record, while its process may still hold the volume.
 
 **Network-policy drops are not alerted on.** The services' logs do not carry them: a Kubernetes NetworkPolicy drop is the CNI's to report, and OpenShell's sandbox network denials reach Loki only as OCSF events through the sample's optional OCSF pipeline, whose `class_uid` and `action` values have not been seen on a cluster. The rule file ends with that rule commented out, for once they have. None of the rules has run in a Loki ruler yet.
 

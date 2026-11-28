@@ -458,9 +458,11 @@ closing the run waits for the transfer. The record therefore also names the olde
 reservation whose run still lives (`oldest_live_seconds`, `oldest_live`), and the
 bundle's `SandboxScienceSlotHung` alert fires once one is held past two hours
 (`LIVE_HELD_SECONDS`), longer than any transfer's deadline. The operator's last resort
-is to restart the control service (on Kubernetes, the app Pod): its runs end, and once
-their leases have lapsed, a minute later, the reservation is stale and the command
-below releases it.
+is to restart the control service (on Kubernetes, the app Pod), which stops every run of
+every project it serves: once their leases have lapsed, a minute later, the reservation
+is stale and the command below releases it. A write stuck in the kernel can keep the
+process, and the Pod, from ending; then its storage must recover, or its node be
+drained or rebooted ([the runbook](KUBERNETES-BUNDLE.md#alert-rules)).
 
 The operator lists and releases the transfer reservations with the control store's own
 command (in the app Pod's control container on Kubernetes):
