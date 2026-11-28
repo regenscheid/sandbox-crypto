@@ -1033,6 +1033,11 @@ class Outcome(TurnHook):
         read = record.get("read")
         if self.target is None or "error" in record or not isinstance(read, dict):
             return
+        if isinstance(record.get("cut"), dict):
+            # Cut to its head and tail before the model saw it, by the toolbox or by the
+            # notices riding on it: nothing of the read counts, as the register counts
+            # none of it (docs/specs/context-management.md, CM-12).
+            return
         shown = cast(dict[str, object], read)
         revision = shown.get("revision")
         if record.get("ledger") == "ledger_read" and isinstance(revision, int):

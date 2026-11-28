@@ -507,6 +507,10 @@ def _replaced(n: int, record: dict[str, Any]) -> list[dict[str, Any]]:
     return [*WHOLE[:n], record, *WHOLE[n + 1 :]]
 
 
+CUT: dict[str, Any] = {"length": 30_000, "shown": [[0, 4_000], [26_000, 30_000]]}
+"""A record's ``cut``: the model saw the head and tail of the 30,000 characters."""
+
+
 @pytest.mark.parametrize(
     ("records", "read", "proofs"),
     [
@@ -535,6 +539,13 @@ def _replaced(n: int, record: dict[str, Any]) -> list[dict[str, Any]]:
             False,
         ),
         (_replaced(4, {**WHOLE[4], "error": {"kind": "internal"}}), True, False),
+        # A result cut to its head and tail before the model saw it, by the toolbox or by
+        # the notices riding on it (``cut``, CM-12): the entry, the lemma, the document's
+        # block and the file.
+        (_replaced(0, {**WHOLE[0], "cut": CUT}), False, False),
+        (_replaced(2, {**WHOLE[2], "cut": CUT}), True, False),
+        (_replaced(3, {**WHOLE[3], "cut": CUT}), True, False),
+        (_replaced(4, {**WHOLE[4], "cut": CUT}), True, False),
     ],
 )
 async def test_a_read_in_part_covers_nothing(
