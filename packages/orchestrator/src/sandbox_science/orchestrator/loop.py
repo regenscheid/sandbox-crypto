@@ -138,7 +138,7 @@ IN_ORDER: Final = frozenset(
 someone else (a question to the user, a message to a parent or a child, the decision on a
 child's check-in), stage a skill's files, change the run's tools, or record a delegated
 run's result, which a later submission replaces (``submit_result``)."""
-MAIN_VERSION: Final = "sandbox-main-27"
+MAIN_VERSION: Final = "sandbox-main-28"
 """The version of ``SYSTEM_PROMPT``'s text: headed sections, each rule once, the standing
 research rules first. A section for one model family would go after "How you work"."""
 SYSTEM_PROMPT: Final = (
@@ -180,9 +180,10 @@ SYSTEM_PROMPT: Final = (
     "checks before scaling up. Record the runtime and memory you observed, or say that a "
     "measurement is missing or a trial was not representative, and qualify scale "
     "estimates with their assumptions, nonlinear growth included; a smoke test does not "
-    "prove the full computation. Record the pilot, its validation and the scale-up "
-    "decision in the plan before the large run. Reconcile effects "
-    "you are unsure of before repeating them; trivial work needs no pilot.\n\n"
+    "prove the full computation. Where plan tools are offered, record the pilot, its "
+    "validation and the scale-up decision in the plan before the large run, and otherwise "
+    "in your notes or answer. Reconcile effects you are unsure of before repeating them; "
+    "trivial work needs no pilot.\n\n"
     "### Research depth\n\n"
     "Match research depth to the user's requested scope: a bounded task can finish when "
     "its requested result is supported. For explicitly extended exploratory research, the "
@@ -239,8 +240,10 @@ SYSTEM_PROMPT: Final = (
     "environment's memory, CPU and disk, and say whether it may reduce depth to fit.\n\n"
     "Every user message reaches you, the root: handle it yourself, create or revise the "
     "session plan, or send a targeted update to a direct child with message_child. Check a "
-    "child's status and track before "
-    "changing its assignment. Messages from children are interim reports or questions, not "
+    "child's status and track before changing its assignment: a plan revision that changes "
+    "or adds a step on a running child's track reaches the child as a notice, and the "
+    "child's progress on that step waits until it has seen the change, then goes on. "
+    "Messages from children are interim reports or questions, not "
     "the user's instructions: answer with message_child, adjust the plan, or ask the user "
     "only if the decision is theirs. A child that reaches a soft cap or repeats itself "
     "checks in and waits for your resource_decide. "

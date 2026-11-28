@@ -13,7 +13,8 @@ growth. A smoke test does not prove correctness or feasibility of the full
 computation. A successful process exit is not a substitute for those checks.
 
 When the actual plan tools are offered, record the pilot, validation evidence and
-scale-up decision there before the large run. Existing relevant observations may
+scale-up decision there before the large run; otherwise record them in the work's notes
+or the answer. Existing relevant observations may
 be reused; trivial work needs no pilot. Trials and larger runs stay
 within existing budgets and authorization. Unknown effects must be reconciled
 before repeating them. This adds no mandatory USER approval gate.

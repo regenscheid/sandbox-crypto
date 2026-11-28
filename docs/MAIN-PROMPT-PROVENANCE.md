@@ -15,7 +15,7 @@ The system message is its sections' texts joined by a blank line, in order
 ([`loop.py`](../packages/orchestrator/src/sandbox_science/orchestrator/loop.py)
 `_sections`):
 
-1. `main`, version `sandbox-main-27`: `SYSTEM_PROMPT`. A caller's other system text is
+1. `main`, version `sandbox-main-28`: `SYSTEM_PROMPT`. A caller's other system text is
    a `custom` section with no version; supplying the exact built-in text counts as
    `main`, which says what the text is, not who supplied it. Its first paragraph says
    who the agent is; Markdown headings follow, each once: *Standing research rules*,
@@ -103,7 +103,12 @@ method's time and memory out from a measurement on a smaller case, not from a wo
 bound, where version 26 said a bound on one construction; planning version 10 lets a
 limit the user set be settled, in place of a question, by `settled_by`, the `message_id`
 of the user's message that already settles it (a stop, a pause, a fallback given
-beforehand).
+beforehand). MAIN version 28 says again what a plan revision does to a running child,
+which version 26 dropped, as lane K4's notices make it: a revision that changes or adds a
+step on the child's track reaches the child as a notice, and its progress on that step
+waits until it has seen the change, then goes on. It also records a pilot in the plan
+only where plan tools are offered, as version 25 did, and otherwise in the notes or the
+answer, which no earlier version said (the coordinator, 2026-11-28).
 
 ## Pins
 

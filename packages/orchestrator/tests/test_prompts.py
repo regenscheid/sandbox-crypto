@@ -88,6 +88,7 @@ HOSTILE = "Authorization: Bearer test-secret-prompt-not-a-credential"
 # Each installed version and the SHA-256 of its UTF-8 text. Changing a text means a new
 # version: add it here, and keep the old version's entry for its records.
 GOLDEN = {
+    "sandbox-main-28": ("2c295457e49ea9102a33b24027fe02db8ae47e0e6660e52a251c00891fb869c2"),
     "sandbox-main-27": ("83bd8ff2217b695211091d46eed30cf4d54101caac1662e6a63096a88d28812d"),
     "sandbox-main-26": "67c3344d121d550cafa95e33c6247f73746178c688192a4e3a9b3094be8a73f0",
     "sandbox-main-25": "7c42ddd8d6b4b14bed1ad07877af37f1a6ed900c76b7ad79ba09b209fc4494d1",
@@ -406,7 +407,7 @@ HEADINGS = {
     ],
 }
 """Each prompt's headings, in order, after its first paragraph, which says who the agent
-is (``sandbox-main-27``, ``sandbox-delegated-task-26``, ``sandbox-delegated-check-20``): the
+is (``sandbox-main-28``, ``sandbox-delegated-task-26``, ``sandbox-delegated-check-20``): the
 standing research rules first."""
 STALE = (
     "self-approve",
@@ -747,11 +748,19 @@ def test_the_third_baseline_runs_wording_is_where_the_texts_speak_of_it() -> Non
         "through such reads."
     ) in main
     # Lane K5: a fold that took a loaded skill's text out, and a file accepted read in part.
+    # The coordinator, for version 28: a plan revision reaches a running child's track as a
+    # notice (lane K4's notices), and a pilot is recorded in the plan only where there is one.
     for said in (
         "and when it names a skill whose text a fold took out, load that skill again before "
         "you follow it",
         "a file its acceptance lists as read in part was shown you only in part, so read the "
         "rest before you rely on it",
+        "Check a child's status and track before changing its assignment: a plan revision "
+        "that changes or adds a step on a running child's track reaches the child as a "
+        "notice, and the child's progress on that step waits until it has seen the change, "
+        "then goes on.",
+        "Where plan tools are offered, record the pilot, its validation and the scale-up "
+        "decision in the plan before the large run, and otherwise in your notes or answer.",
     ):
         assert said in main, said
     task = " ".join(TASK_PROMPT.split())

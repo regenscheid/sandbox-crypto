@@ -227,7 +227,7 @@ def test_the_skills_answer_the_second_baseline_runs_sources_and_measurements() -
         "keeps the old hash on the results it reuses, or runs them again",
         "Run independent cells (parameter sets, seeds, rows of a table) side by side",
         "within the limit the user stated, or the sandbox's where they stated none",
-        "rather than estimate the failure from a bound on one construction",
+        "rather than estimate it from a worst-case bound",
         "report a cell you did not try as not attempted, which is different from attempted "
         "and failed",
         "test it on each instance you measure and record the test beside the result",
@@ -292,7 +292,7 @@ def test_the_skills_point_to_the_standing_rules_and_say_them_nowhere_else() -> N
         assert said in computation, said
     for gone in (
         *("modular", "one or two", "report rather than keep trying", "not yet out of"),
-        *("byte per entry", "fewer rows", "lower degree"),
+        *("byte per entry", "fewer rows", "lower degree", "one construction"),
     ):
         assert gone not in computation, gone
     for rule in ("A cross-check rebuilds every number", "the value the source predicts"):
