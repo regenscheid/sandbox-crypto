@@ -1411,6 +1411,9 @@ async def walk_return(
         case "an-accepted-task-in-its-own-environment-is-reopened-in-a-new-one":
             await accepted_then_reopened(harness, verdicts, service)
         case "another-trees-accepted-task-takes-no-follow-on-work":
+            # In an environment of its own, which its acceptance releases: the refused
+            # message makes none for it.
+            configure(harness, depth=1, child_environments="tasks")
             _, root = await drive(
                 harness,
                 "root",
@@ -1434,6 +1437,8 @@ async def walk_return(
                 refused,
             )
             verdicts.check("refused", delegation(harness, delegation_id).results == 1)
+            made = [r for r in service.requests if r.seeds]
+            verdicts.check("refused", not made, made)
         case _:
             raise AssertionError(row.name)
 

@@ -545,9 +545,9 @@ def _accepted(db: sqlite3.Connection, project: str, session: str, delegation: st
         how = "call delegate with a new task that names what it should build on"
     by = "by its parent" if row[3] == "parent" else f"for its parent ({row[3]})"
     return (
-        f"{ACCEPTED}: {delegation} was accepted {by} at {row[1]}, in another run's tree: "
-        "only the run that delegated it, or a Resume of that run, reopens it with "
-        f"follow-on work, so nothing was sent. To continue its work from this run, {how}."
+        f"{ACCEPTED}: {delegation} was accepted {by} at {row[1]}: only the run that "
+        "delegated it, or a Resume of that run, reopens it with follow-on work, so nothing "
+        f"was sent. To continue its work from this run, {how}."
     )
 
 

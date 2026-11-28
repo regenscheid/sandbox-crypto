@@ -1076,6 +1076,19 @@ class Delegations(TurnHook):
         refused = None if refusal is None else (refusal.kind, refusal.message)
         if refused is not None or found.review != "accepted" or found.environment_id is None:
             return ReopenPlan(run, self.limits.cap, self.work, fenced=True, refused=refused)
+        owned = await threaded(
+            self.records.owns,
+            context.project_id,
+            context.session_id,
+            delegation_id,
+            self.parent,
+            self.work,
+        )
+        running = await threaded(self.records.running, context.project_id, context.session_id)
+        if not owned or len(running) >= self.limits.cap:
+            # The message's own transaction refuses it, for another tree or the cap: no
+            # environment is made for a reopening that cannot happen.
+            return ReopenPlan(run, self.limits.cap, self.work, fenced=True)
         environment, fresh, refused = await self._environment_again(found)
         return ReopenPlan(
             run,

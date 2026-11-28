@@ -5,8 +5,9 @@ CE-11): one row a child environment, its recorded steps and its hand-back's mani
 A row is written when the child environment is admitted, before its environment record
 and its sandbox exist, so that a crash leaves nothing the worker cannot account for:
 the environment's record (``environments.EnvironmentRecords``) owns the sandbox, and
-only that record's sandbox is ever deleted. A delegation has one child environment: a
-second admission for it finds the first row (``UNIQUE``).
+only that record's sandbox is ever deleted. A key has one child environment: a second
+admission for it finds the first row (``UNIQUE``); the key is the request's delegation, a
+reopened task's new environment its own (``<delegation>.<n>``).
 
 Steps are recorded once, and the first record holds: what preparation found, the
 hand-back's request, when its copying began, each file it copied or left out, and a

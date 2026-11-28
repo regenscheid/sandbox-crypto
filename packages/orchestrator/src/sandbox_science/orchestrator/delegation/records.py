@@ -874,6 +874,22 @@ class DelegationRecords:
             ).fetchall()
         return [_delegation(row) for row in rows]
 
+    def owns(
+        self, project: str, session: str, delegation_id: str, caller: str, work: str | None
+    ) -> bool:
+        """Whether ``caller`` is ``delegation_id``'s parent run, or, with its ``work``, a
+        later attempt of the parent's durable work, as a Resume's continuation is: a run
+        that may close or reopen the task (PD-46)."""
+        with self.control.read() as tx:
+            row = tx.sql.execute(
+                "SELECT parent FROM delegations WHERE project_id = ? AND session_id = ? "
+                "AND delegation_id = ?",
+                (project, session, delegation_id),
+            ).fetchone()
+            return row is not None and _parent_of(
+                tx.sql, project, session, str(row[0]), caller, work
+            )
+
     def running(self, project: str, session: str) -> list[str]:
         """The runs of the session's delegations still running, by their records' names:
         one tree's, the session's lease's (PD-38)."""
@@ -1382,12 +1398,6 @@ def reopen_in(
             f"not_returned: delegation {delegation_id!r} is {_state(ended, review, kind)}",
         )
     accepted = review == "accepted"
-    if accepted and environment_id is not None and environment is None:
-        raise ControlError(
-            CONFLICT,
-            f"delegation {delegation_id!r} was accepted in an environment of its own, which "
-            "it needs again to work",
-        )
     if work is None or state != "completed" or current != previous or root != session_root:
         raise ControlError(
             CONFLICT,
@@ -1416,6 +1426,12 @@ def reopen_in(
             CONFLICT,
             f"track_busy: delegation {busy[0]} works on track {track!r}; a track has one "
             "running task at most",
+        )
+    if accepted and environment_id is not None and environment is None:
+        raise ControlError(
+            CONFLICT,
+            f"delegation {delegation_id!r} was accepted in an environment of its own, which "
+            "it needs again to work: send the message again",
         )
     db.execute(
         "UPDATE delegations SET run = ?, ended = NULL, stopped = NULL, report = NULL, "
