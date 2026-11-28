@@ -420,7 +420,8 @@ DESCRIPTIONS = {
     "user set the question_id of the ask_user question that asked them whether they will "
     "lift it; and other_methods, at least one, each with why it does not fit or that it was "
     "not attempted. Abandoning gives up the work the plan leaves: give the same account in "
-    "an outcome short of achieved, an entry for each step not completed. A finish that "
+    "an outcome short of achieved, an entry for each step begun and not completed; a step "
+    "never begun needs none. A finish that "
     "lacks these is refused once, naming what is missing for which item.",
 }
 SPECS = tuple(
@@ -1353,11 +1354,13 @@ class PlanTools:
     def _unaccounted(self, request: Finish) -> list[str]:
         """What a finish short of achieved, or an abandon, leaves unaccounted for
         (``giving_up``): each step it gives up that no entry names (a finish's blocked or
-        skipped steps; an abandon's every step not completed), an abandon with no outcome
-        to give its account in, each entry given as text or naming a step the plan does
-        not have, and each entry's gaps. Nothing for another finish, nor for one the store
-        refuses first, naming why: the plan is not at the version, status revision and
-        progress the finish names, or, to complete it, a step is open or changed."""
+        skipped steps; an abandon's every step begun and not completed, a step never begun
+        giving up no work, so that a plan replaced before it began is abandoned at once),
+        an abandon with no outcome to give its account in, each entry given as text or
+        naming a step the plan does not have, and each entry's gaps. Nothing for another
+        finish, nor for one the store refuses first, naming why: the plan is not at the
+        version, status revision and progress the finish names, or, to complete it, a step
+        is open or changed."""
         outcome = request.outcome
         completing = request.status == "completed"
         if completing and (outcome is None or outcome.status == "achieved"):
@@ -1380,8 +1383,10 @@ class PlanTools:
             )
             if completing and not finished:
                 return []
-            if latest is None or latest.status != "completed" or not step.matches_current_step:
-                left[step.step_id] = latest.status if latest is not None else "pending"
+            if latest is None:
+                continue  # never begun: nothing of it is given up
+            if latest.status != "completed" or not step.matches_current_step:
+                left[step.step_id] = latest.status
         titles = {s.step_id: s.title for phase in plan.version.body.phases for s in phase.steps}
         named_left = [
             f"step {step_id} ({status}: {titles[step_id]})" for step_id, status in left.items()

@@ -80,9 +80,13 @@ GIVING_UP: Final[list[Row]] = [
     Row("an-abandon-gives-an-outcome-short-of-achieved"),
     Row("a-delegated-run-names-its-report-to-its-parent-for-a-users-limit"),
     Row("a-delegated-runs-refusal-holds-for-its-reopened-run"),
+    Row("a-draft-plan-abandoned-before-any-step-started-is-abandoned-at-once"),
+    Row("an-abandon-accounts-only-for-the-steps-that-were-started"),
 ]
-"""The review of K4 added the last five, and the plan's record of what a finish taken as
-given left unaccounted (``a-second-finish-is-taken-as-given``, and the delegated run's)."""
+"""The review of K4 added the five before the last two, and the plan's record of what a
+finish taken as given left unaccounted (``a-second-finish-is-taken-as-given``, and the
+delegated run's); its re-check the last two: a step never started gives up no work, so a
+plan replaced before it began is abandoned at once."""
 PINS: Final[list[Row]] = [
     Row("a-path-pins-the-revision-of-its-file-as-it-is"),
     Row("a-path-whose-file-changed-is-recorded-again-and-pinned"),
@@ -465,6 +469,51 @@ async def walk_giving_up(row: Row, harness: Harness) -> None:
             assert outcome["status"] == "partially_achieved", outcome
             (text,) = outcome["remaining_work"]
             assert text.startswith("The degree-six cell's rank (step cells)."), text
+        case "a-draft-plan-abandoned-before-any-step-started-is-abandoned-at-once":
+            # A plan replaced before any of its steps began: nothing is given up.
+            record = await harness.run(
+                "root",
+                [
+                    Reply(
+                        calls=[
+                            call(
+                                "plan_create", operation_id="create", body=PLAN_BODY, reason="Plan."
+                            )
+                        ]
+                    ),
+                    abandoning("abandon"),
+                    Reply(FINAL),
+                ],
+            )
+            taken = tool_results(record)[-1]
+            assert "error" not in taken, taken
+            assert "remaining_work_incomplete" not in taken, taken
+            assert plan_status(harness) == "abandoned"
+            assert kept_unaccounted(harness) == (), kept_unaccounted(harness)
+        case "an-abandon-accounts-only-for-the-steps-that-were-started":
+            # The cells were begun, the write-up never: only the cells are given up.
+            begun = Reply(
+                calls_from=lambda m: [
+                    call(
+                        "plan_progress",
+                        operation_id="begun",
+                        base=standing(m)["ref"],
+                        expected_status_revision=standing(m)["status_revision"],
+                        step_id=CELLS,
+                        expected_step_cursor=cursor(standing(m), CELLS),
+                        status="in_progress",
+                        note="Started on the degree-six cell.",
+                    )
+                ]
+            )
+            record = await harness.run(
+                "root", [*planned()[:2], begun, abandoning("abandon"), Reply(FINAL)]
+            )
+            refused = tool_results(record)[-1]
+            message = str(cast(Json, refused.get("error") or {}).get("message"))
+            assert message.startswith("remaining_work_incomplete:"), refused
+            assert "step cells (in_progress: Measure both cells)" in message, message
+            assert "writeup" not in message, message
         case "a-user-set-limit-with-no-question-asked-is-refused-with-the-instruction-to-ask":
             entry = {**ENTRY, "tried": [USER_LIMIT]}
             record = await harness.run(

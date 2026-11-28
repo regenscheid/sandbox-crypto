@@ -251,7 +251,8 @@ gap by its place, with the instruction to ask the user first for the user's limi
 `giving_up_refusals`); the plan's next finish is taken as it is given, its result naming
 what is still missing and the plan's record keeping it (`unaccounted`). An abandon
 (`status: abandoned`) gives up the work the plan leaves and takes the same account, in an
-outcome short of `achieved` with an entry for each step not completed; one with none is
+outcome short of `achieved` with an entry for each step begun and not completed, a step
+never begun needing none; one with none is
 refused once the same way. The checks are of presence only. The outcome keeps each entry
 as one text: the item, each attempt with its limit and who set it, then the other methods. A progress call that
 records a step `blocked` or `skipped` says in its result what a finish will need
