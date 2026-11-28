@@ -1820,3 +1820,20 @@ def _manager(pool: Pool) -> ExecutionManager:
         max_artifact_size=1 << 20,
         state_dir=pool.tmp / "worker",
     )
+
+
+async def test_a_seeds_hand_back_folder_counts_in_no_bound(
+    pool: Pool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The hand-back folder a seed leaves out counts in none of its bounds either: a
+    write area with more hand-back copies than a seed may hold, and few files of its own,
+    is seeded (the re-check of K4)."""
+    from sandbox_science.worker import child_environments
+
+    monkeypatch.setattr(child_environments, "MAX_MANIFEST_FILES", 3)
+    pool.port.files[SESSION, "work/dlg-1/table.txt"] = b"1 1\n"
+    for n in range(6):
+        pool.port.files[SESSION, f"work/dlg-1/.handback/returned/{n}/table.txt"] = b"1\n"
+    made = await pool.ready("dlg-1.2", seeds=("work/dlg-1",))
+    assert made.phase == "ready"
+    assert pool.port.files[made.environment_id, "work/dlg-1/table.txt"] == b"1 1\n"

@@ -439,12 +439,9 @@ class ChildEnvironments:
         task's work (PD-46)."""
         seeded: list[tuple[str, int]] = []
         for path in dict.fromkeys(seeds):
-            reserved = f"{path.rstrip('/')}/{HAND_BACK_RESERVED}/"
-            seeded += [
-                (found, size)
-                for found, size in await self._files_of(context, path) or []
-                if not found.startswith(reserved)
-            ]
+            # The hand-back folder is never walked, so it counts in no bound either.
+            reserved = f"{path.rstrip('/')}/{HAND_BACK_RESERVED}"
+            seeded += await self._files_of(context, path, skip=reserved) or []
             if len(seeded) > MAX_MANIFEST_FILES:
                 raise WorkerError(
                     ErrorKind.INVALID_REQUEST,
@@ -500,9 +497,12 @@ class ChildEnvironments:
             retained=tuple(kept.values()),
         )
 
-    async def _files_of(self, context: ExecutionContext, path: str) -> list[tuple[str, int]] | None:
-        """The regular files at ``path`` with their sizes, following no symlink; None when
-        it names nothing (a brief's input may be text)."""
+    async def _files_of(
+        self, context: ExecutionContext, path: str, *, skip: str | None = None
+    ) -> list[tuple[str, int]] | None:
+        """The regular files at ``path`` with their sizes, following no symlink, the
+        directory ``skip`` neither walked nor counted; None when it names nothing (a
+        brief's input may be text)."""
         port = self._port()
         parent, name = posixpath.split(path)
         try:
@@ -535,7 +535,7 @@ class ChildEnvironments:
                 child = f"{directory}/{item.name}"
                 if item.type == "file":
                     found.append((child, item.size))
-                elif item.type == "directory":
+                elif item.type == "directory" and child != skip:
                     pending.append(child)
                 if len(found) > MAX_MANIFEST_FILES:
                     raise WorkerError(
