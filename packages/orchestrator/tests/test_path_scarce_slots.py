@@ -53,6 +53,7 @@ from sandbox_science.orchestrator.context.agent import AgentContext
 from sandbox_science.orchestrator.delegation.outcome import Outcome
 from sandbox_science.orchestrator.documents import DocumentError, DocumentStore
 from sandbox_science.orchestrator.file_settings import ProjectFiles
+from sandbox_science.orchestrator.held_transfers import release
 from sandbox_science.orchestrator.loop import Transcript
 from sandbox_science.orchestrator.recording import FileRecorder
 from sandbox_science.orchestrator.tools import Toolbox, ToolOutcome
@@ -463,6 +464,7 @@ def test_a_failed_upload_leaves_no_slot_held(tmp_path: Path, remote: FakeS3, cas
 @dataclass
 class Recording:
     toolbox: Toolbox
+    recorder: FileRecorder
     documents: DocumentStore
     inventory: ArtifactInventory
     clock: FakeClock
@@ -490,7 +492,7 @@ async def recording(worker: tuple[str, Channel], tmp_path: Path) -> AsyncIterato
         recorder = FileRecorder(publisher, ProjectFiles(documents), role="delegated")
         toolbox = Toolbox(client, CONTEXT, artifacts=publisher, recorder=recorder)
         try:
-            yield Recording(toolbox, documents, inventory, clock)
+            yield Recording(toolbox, recorder, documents, inventory, clock)
         finally:
             await publisher.aclose()
     documents.close()
@@ -592,3 +594,29 @@ async def test_a_file_written_but_not_recorded_is_named_so_by_the_result_check(
     assert problem["at"] == "result_files"
     assert problem["problem"].startswith(f"table.txt was written but not recorded: {reason}")
     assert "wrote or published no file" not in problem["problem"]
+
+
+async def test_a_capture_an_operator_released_is_written_but_not_recorded_on_replay(
+    recording: Recording,
+) -> None:
+    """A call's capture failed after its blob was installed, and an operator released
+    its reservation, marking the capture failed: recording the same execution again
+    leaves the file out with the operator's reason, never silently."""
+    _trigger(recording.documents, "BEFORE INSERT ON artifact_retention_outbox")
+    written = await recording.call("shell", script="echo results > table.txt")
+    assert written.record["recorded_files"]["left_out"] == {"could not be recorded": 1}
+    ((identity, state),) = _slots(recording.documents, "artifact_transfers")
+    assert state == "orphaned"
+    # The fault still refuses the commit, so the release cannot complete the capture.
+    done = release(
+        recording.inventory,
+        identity,
+        reason="its commit keeps failing",
+        apply=True,
+        clock=recording.clock,
+    )
+    assert (done.action, done.applied, len(done.failed)) == ("release", True, 1)
+    assert written.written is not None
+    again = await recording.recorder.record(written.written, tool_call="call1", model=None)
+    assert again.files == []
+    assert again.unrecorded == {"table.txt": "released by an operator: its commit keeps failing"}

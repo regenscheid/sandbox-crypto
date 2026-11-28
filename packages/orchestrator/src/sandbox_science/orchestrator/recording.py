@@ -46,7 +46,7 @@ from sandbox_science.contracts.context import other_sessions_upload
 
 from . import jsontext
 from .artifact_publisher import ArtifactPublisher
-from .artifacts import ExecutionReplay
+from .artifacts import RELEASED, ExecutionReplay
 from .documents.errors import DocumentError
 from .file_settings import IgnoreRules, ProjectFiles
 from .hooks import TurnHook
@@ -343,7 +343,9 @@ class FileRecorder:
                     if entry["content_retained"]:
                         budget = max(0, budget - entry["size"])
                     recorded.files.append(entry)
-                elif receipt.state != "failed":
+                elif receipt.state != "failed" or receipt.message.startswith(RELEASED):
+                    # A failed receipt is a deletion's no-op, unless an operator released
+                    # the transfer the capture held: then the file was written, not recorded.
                     recorded.leave([path], receipt.message or "execution capture unavailable")
                 continue
             size = sizes.get(path)
