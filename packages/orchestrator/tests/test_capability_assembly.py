@@ -113,9 +113,9 @@ def test_offered_schemas_effects_and_entry_flags(role: str) -> None:
         sort_keys=True,
     )
     expected = {
-        "main": "68c63739651b9c147f0df778c9ef6b546710ba7650bbdda98c403570d11b42fa",
-        "task": "3c7e8f2c1150e69c7ae8c4a03d659fcda24c6650d7f1fddfd04e3505f929a915",
-        "check": "c87b0b7e595addf2d3debebcbd1dbcbb750b7805f0c4eabecad9b8eadfdc66c9",
+        "main": "13fafeb696a7495cd2193d2ff1f1f4d6dbbc4c8ccaa040669b3e178b7a1d4fb8",
+        "task": "c41cd2be2fb0548432f2269eb56bce0d7493cb525d1c889ef29bf4379f8b9a0d",
+        "check": "6ce6294ea9ce55416535ed20a5d4388a42946f692563008ec13c93ee294c05ef",
     }
     assert hashlib.sha256(encoded.encode()).hexdigest() == expected[role]
     # Each as the model is offered it, with the required purpose_note (Purpose 1).

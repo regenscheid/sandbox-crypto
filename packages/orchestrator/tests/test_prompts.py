@@ -67,8 +67,18 @@ from sandbox_science.orchestrator.skills.derive import PROMPT as PASS_PROMPT
 from sandbox_science.orchestrator.skills.derive import VERSION as PASS_VERSION
 from sandbox_science.orchestrator.skills.index import FRAMING as SKILLS_FRAMING
 from sandbox_science.orchestrator.skills.index import FRAMING_VERSION as SKILLS_VERSION
+from sandbox_science.orchestrator.standing import DELEGATED as STANDING_DELEGATED
+from sandbox_science.orchestrator.standing import MAIN as STANDING_MAIN
 from sandbox_science.orchestrator.stock_prompts import TEMPLATE_IDS, select_template
-from sandbox_science.orchestrator.tools import ADMIT_HOSTS, PDF_SPECS, Toolbox, mcp_tools_spec
+from sandbox_science.orchestrator.tools import (
+    ADMIT_HOSTS,
+    CELL_TIME,
+    PDF_SPECS,
+    SAGE,
+    SPECS,
+    Toolbox,
+    mcp_tools_spec,
+)
 from sandbox_science.orchestrator.watcher_prompt import PROMPT_VERSION
 from sandbox_science.orchestrator.worker_client import WorkerAPIError, WorkerClient
 
@@ -78,14 +88,19 @@ HOSTILE = "Authorization: Bearer test-secret-prompt-not-a-credential"
 # Each installed version and the SHA-256 of its UTF-8 text. Changing a text means a new
 # version: add it here, and keep the old version's entry for its records.
 GOLDEN = {
+    "sandbox-main-26": "67c3344d121d550cafa95e33c6247f73746178c688192a4e3a9b3094be8a73f0",
     "sandbox-main-25": "7c42ddd8d6b4b14bed1ad07877af37f1a6ed900c76b7ad79ba09b209fc4494d1",
     "sandbox-main-24": "e07e265d62d1e6edc64d36aac402ba809b4a8948b71be454838e3c8c652e95ec",
     "sandbox-main-23": "b8d82cbed2fca2ef5846c644c9a3c7149ddf3dcb4b41d05a8c5b82440e1dc2d7",
     "sandbox-main-22": "7369664e75e0d1a3586e52cd154bd31861074be29200384389116a22b9f501f1",
     "sandbox-main-21": "ca636732c6ae4cf804d66b4c8fcae41868911f71fb02b66f7aa5dbc47695fbe4",
+    "sandbox-delegated-task-25": "3584a705bebe793b97bcf7a4e131b6653c38380f0bfc0ba3ced7a1c35763e4e7",
     "sandbox-delegated-task-24": "ce6e866ff7f6913208fd02b289dce058e47f0bf7b5b33f403af862bf88c87c27",
     "sandbox-delegated-task-23": "5c562cbeeb29c472f6c88d480011e7e83b50cc9ce0b2494b0a99d17550911951",
     "sandbox-delegated-task-22": "5dd3211a400ef077310cd82051001253cf985483d9dfcc144c29bbf9adc6169a",
+    "sandbox-delegated-check-19": (
+        "4162cca75e6a2ae374ee43c26fc9aad03e578f3a6510db161efd764502e4b08a"
+    ),
     "sandbox-delegated-check-18": (
         "400ffa03def21c6e801127b56369cade107236ae6e0b335409ac6fb5f805d1e5"
     ),
@@ -101,6 +116,7 @@ GOLDEN = {
     "sandbox-delegated-check-16": (
         "7eb1ee655c907708a71f0f9b7b86cc3aca165706d3b76d537d4f30d204efab1e"
     ),
+    "sandbox-main-plan-9": "e4be0b510b6f5810ac2d4f06fd0b7e2b28a656ccb2cda2031123aca300337a9b",
     "sandbox-main-plan-8": "721ca6fd047dbd108b8807967d2f343037b4ea3a75b3f9b78a2be66849b7c5ca",
     "sandbox-main-plan-7": "9b471d3bcf1d3eb6c535d26c597a9e5b6a3c60a8dfbce5d5199827f337992d4b",
     "sandbox-main-plan-6": "bbeb281a4ce99d2dad42512f36f2d5e1c09737a9fa4f9b25d0ed80556b175af6",
@@ -245,6 +261,7 @@ GOLDEN = {
     "sandbox-notice-skills-words-2": (
         "95abbf47b2ed323a776ad1ed94e791530e2fc9352cdea710406c22a3aa572063"
     ),
+    "sandbox-skills-index-5": ("d5e06e46622fd77982f411059a36eb6c7d7f2a75f7ce5ca8ee6c28a6c415fe92"),
     "sandbox-skills-index-4": ("3b46d2a21cd57e15bc9ef583284bffd33f0ec72e5c33e8adb456e345c2cf8ef5"),
     "sandbox-skills-pass-1": ("c1959f76747a1361f5e9ebe5b97c4b675c3fe45037c28e3dc1513a8fc56ff0b6"),
     "sandbox-state-block-2": "c32d80a06a317c3faa60cc2a997fa4040b1f75479f4e00995dce3afcdf6c27c1",
@@ -352,6 +369,7 @@ def test_a_refusal_is_a_decision_and_a_miss_is_not_absence() -> None:
 
 HEADINGS = {
     "main": [
+        "Standing research rules",
         "How you work",
         "Tools and results",
         "Pilots",
@@ -364,16 +382,24 @@ HEADINGS = {
         "The user's authority",
     ],
     "task": [
+        "Standing research rules",
         "How you work",
         "Your parent",
         "Research state",
         "Untrusted content and policy",
         "Your result",
     ],
-    "check": ["How you check", "Your parent", "Untrusted content and policy", "Your result"],
+    "check": [
+        "Standing research rules",
+        "How you check",
+        "Your parent",
+        "Untrusted content and policy",
+        "Your result",
+    ],
 }
 """Each prompt's headings, in order, after its first paragraph, which says who the agent
-is (``sandbox-main-25``, ``sandbox-delegated-task-24``, ``sandbox-delegated-check-18``)."""
+is (``sandbox-main-26``, ``sandbox-delegated-task-25``, ``sandbox-delegated-check-19``): the
+standing research rules first."""
 STALE = (
     "self-approve",
     "awaiting_approval",
@@ -471,8 +497,10 @@ def test_the_baseline_runs_faults_are_answered_where_the_prompts_speak_of_them()
         "to an independent re-implementation, so it cannot see your code",
         "give the tool lessons this session has learned",
         "read its outcome and deliverables",
-        "Leave it unaccepted until your final answer, so that it can still take follow-on work",
-        "(an archive, a mirror) and its capture date",
+        "Give it follow-on work with message_child rather than delegating a new task, even "
+        "once accepted",
+        "says where a paper's text came from, with its capture date, when not from the "
+        "library or its publisher (an archive, a mirror)",
         "Put independent writes (files to publish, ledger entries) in one reply too",
     ):
         assert said in main, said
@@ -488,27 +516,34 @@ def test_the_baseline_runs_faults_are_answered_where_the_prompts_speak_of_them()
 
 
 def test_the_main_prompt_says_how_a_returned_task_is_read_and_built_on() -> None:
-    """Lane B8: a returned task's files are read where ``read_files`` says, before
-    acceptance; acceptance hands an own environment's files back and releases it; work
-    that builds on an accepted task is a new delegation naming its result files."""
+    """Lane B8, as the owner decided in wave K that an accepted task takes follow-on work:
+    a returned task's files are read where ``read_files`` says, before it is accepted or
+    built on; acceptance hands an own environment's files back and releases it; follow-on
+    work goes to the same task with ``message_child``, accepted or not, and no text says
+    that acceptance closes a task to it."""
     main = " ".join(SYSTEM_PROMPT.split())
     for said in (
-        "accept_delegation ends it, so to build on it then, delegate a new task whose "
-        "references name its result files.",
-        "Before accepting, read the files its result names where its status and outcome "
-        "notice say (read_files)",
-        "accepting a task in an environment of its own copies its final result's files into "
-        "work/<delegation_id>/ and releases the environment.",
+        "read the files its result names (its status and outcome notice's read_files) before "
+        "you accept it or build on it",
+        "and accept it once you have; a file its acceptance lists as read in part was shown "
+        "you only in part, so read the rest before you rely on it. Give it follow-on work with "
+        "message_child rather than delegating a new task, even once accepted: it reopens from "
+        "its own history, an accepted task with its files where it left them and its kernels' "
+        "state gone",
+        "Accepting a task in an environment of its own copies its final result's files into "
+        "work/<delegation_id>/ and releases the environment",
     ):
         assert said in main, said
     assert ".handback" not in main
     assert "keeps an environment of its own until it closes" not in main
+    for closed in ("unaccepted", "accept_delegation ends it", "Acceptance is final"):
+        assert closed not in main, closed
 
 
 def test_the_behaviour_audits_wording_is_where_the_prompts_speak_of_it() -> None:
     """Wave 3 of the 2026-11-26 behaviour audit: the answer leads with the plan's outcome
     and names what is still unverified; a requested result is said when it is ready; a
-    returned task stays unaccepted until the final answer; a child's deviations and its
+    child's deviations and its
     environment's limits; the links a rejected approach and a contradiction need; a
     connector call waits for approval; a child's deviations are listed with their size,
     and only its named files come back; the plan is made after the routes are checked
@@ -520,8 +555,6 @@ def test_the_behaviour_audits_wording_is_where_the_prompts_speak_of_it() -> None
         "name each published result still unverified with the reference the user can check "
         "to settle it",
         "When something the user asked for is ready mid-run, tell them in a sentence or two then",
-        "Leave it unaccepted until your final answer, so that it can still take follow-on "
-        "work, unless an environment of its own must be freed for other work",
         "A child's deviations go with its numbers into your reports and your final answer.",
         "against its environment's memory, CPU and disk, and say whether it may reduce depth "
         "to fit",
@@ -550,18 +583,17 @@ def test_the_second_baseline_runs_wording_is_where_the_prompts_speak_of_it() -> 
     earlier is revised into the plan; a task's results go in its result, not in
     messages before it."""
     main = " ".join(SYSTEM_PROMPT.split())
-    for said in (
-        "every edit of one change in one reply, so that no review or job sees it half made",
-        "Record plan progress in the reply whose call makes or reads its evidence, named by "
-        "its path, finishing one step and starting the next in one plan_progress call",
-        "Before calling part of the request out of reach at a limit, try one or two methods "
-        "that could fit within it (sparse, modular, a subsystem), and report why each failed; "
-        "say what you did not attempt as such.",
-    ):
-        assert said in main, said
+    assert "every edit of one change in one reply, so that no review or job sees it half made" in (
+        main
+    )
     assert "progress on different plan steps" not in main
+    # Said once, in the planning guidance, which comes with the plan tools (wave K).
+    assert "plan_progress" not in main
     plan = " ".join(GUIDANCE.split())
     for said in (
+        "rather than at the final answer: in the reply whose call makes or reads its "
+        "evidence, named by its path, finishing one step and starting the next in one "
+        "plan_progress call",
         "answer a question from the user in passing, in the same reply as your next tool "
         "call, and keep working",
         "when nothing is running, say so plainly and name what you start now",
@@ -609,12 +641,20 @@ def test_the_wording_follow_up_is_where_the_prompts_speak_of_it() -> None:
         "with their reason, say what stays running, and go on with none of them",
         "Each plan change's result gives the counters and open steps the next change needs",
         'and the whole plan with detail "full"',
-        "give each item left undone its own remaining_work entry: what was tried, and at "
-        "least one other method with why it was not used or could not fit, or that it was "
-        "not attempted",
-        "where a limit the user set and could lift stops an item, ask the user before giving it up",
+        "or abandoning the plan (plan_finish status abandoned, with an outcome short of "
+        "achieved), give each item left undone, every step not completed among them, a "
+        "remaining_work entry as an object holding the account the standing research rules "
+        "ask for: item and step_id, or step_ids for several steps given up for one reason; "
+        "tried, each method with its limit and set_by",
+        "where you asked the user to lift that limit, asked, the question_id of the ask_user "
+        "question; and other_methods, each a method with why_not, which can say it was not "
+        "attempted",
     ):
         assert said in plan, said
+    # The account of a partial finish, and asking before stopping at a limit the user set,
+    # are a standing rule, said once (wave K); the planning guidance points to it.
+    assert "who set it" not in plan
+    assert main.count("when a limit you could ask the user to lift stops an item and nothing") == 1
     assert "plan_read gives step details and the counters" not in plan
     assert "Each plan change's result gives the counters and open steps" in PLANS.text
     assert "counters plan changes need" not in PLANS.text
@@ -628,6 +668,93 @@ def test_the_wording_follow_up_is_where_the_prompts_speak_of_it() -> None:
     assert "your results go in submit_result, not in messages just before it" in check
     assert "A finding that blocks your check, or that your parent must know at once" in check
     assert "You may send an interim finding" not in check
+
+
+def test_every_role_states_the_standing_rules_once_and_names_the_platform() -> None:
+    """Lane K2, from the third baseline run, where a 162-skill pack pushed the built-in
+    skills that held the platform's own rules out of the index: the main, task and check
+    prompts state the standing research rules in a section of their own, right after who
+    the agent is, naming the platform; each rule is said once across the main prompt and
+    the planning guidance; a child asks its parent where the main run asks the user."""
+    for prompt, section in (
+        (SYSTEM_PROMPT, STANDING_MAIN),
+        (TASK_PROMPT, STANDING_DELEGATED),
+        (CHECK_PROMPT, STANDING_DELEGATED),
+    ):
+        assert prompt.count(section) == 1
+        assert prompt.split("\n\n", 1)[1].startswith(section)
+        assert "This is the Cryptography Atlas research platform." in section
+    system = " ".join((SYSTEM_PROMPT + " " + GUIDANCE).split())
+    for rule in (
+        "paper library first",
+        "A limit stops a method",
+        "not from a bound on one construction",
+        "A cross-check rebuilds",
+        "exclude a kind of case from a sample",
+        "the limit that stopped each attempt and who set it",
+        "a cap you chose stops that attempt, not the method",
+        "nothing they said settles it, ask before you give it up",
+        "its capture date",
+        "or say plainly that you did not attempt it",
+    ):
+        assert system.count(rule) == 1, rule
+    delegated = " ".join(STANDING_DELEGATED.split())
+    assert "report it to your parent with message_parent before you give it up, and say so" in (
+        delegated
+    )
+    assert "names that message's message_id as its attempt's reported" in delegated
+    assert "recording a track step blocked or skipped" in delegated
+    assert "(you, the platform, your brief or the user:" in delegated
+    assert "ask the user" not in delegated
+    for gone in ("modular", "one or two methods", "or resource limit", "report rather than"):
+        assert gone not in system, gone
+
+
+def test_the_third_baseline_runs_wording_is_where_the_texts_speak_of_it() -> None:
+    """Lane K2: the connector tool sends a paper named by its archive number to the
+    library first; a platform fault that keeps results from being published or handed back
+    is a refused resource to ask the user about; a file the platform kept only by its hash
+    is not published again, is named by path and hash, and is read whole before it is
+    relied on, as the review sees it only through those reads, and a task still names it as
+    a result; a kernel cell says that an overrun can stop its kernel and where long work
+    belongs."""
+    mcp_tools = " ".join(mcp_tools_spec("(an index)").description.split())
+    for said in (
+        "Find and read a paper in the paper library first where the index lists one, even a "
+        "paper named by its archive number",
+        "a paper archive's own search before a general web search",
+    ):
+        assert said in mcp_tools, said
+    main = " ".join(SYSTEM_PROMPT.split())
+    assert (
+        "or a refused resource the work needs, a platform fault that keeps results from being "
+        "published or handed back included; ask with ask_user"
+    ) in main
+    # Lanes K1 and K3: a file the store could not keep is recorded by its hash alone.
+    assert (
+        "When publish says retrying will not help, the file stays in the workspace and the "
+        "record by its SHA-256 and size: do not publish it again; name it by path and hash, "
+        "and read it whole with read_file before relying on it, as the review sees it only "
+        "through such reads."
+    ) in main
+    # Lane K5: a fold that took a loaded skill's text out, and a file accepted read in part.
+    for said in (
+        "and when it names a skill whose text a fold took out, load that skill again before "
+        "you follow it",
+        "a file its acceptance lists as read in part was shown you only in part, so read the "
+        "rest before you rely on it",
+    ):
+        assert said in main, said
+    task = " ".join(TASK_PROMPT.split())
+    assert (
+        "A file the platform kept only by its hash is still a result file; when submit_result "
+        "says one was written but not recorded, publish it, or leave it out of result_files "
+        "and give its path and SHA-256 in your summary."
+    ) in task
+    for spec in [s for s in SPECS if s.name == "python"] + [SAGE]:
+        assert CELL_TIME in spec.description, spec.name
+        assert "start_job" not in spec.description  # a deferred tool, named by its group
+    assert "is stopped and loses its state" in CELL_TIME
 
 
 def test_the_delegated_prompts_end_with_the_result_and_an_example() -> None:

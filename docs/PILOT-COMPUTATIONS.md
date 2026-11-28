@@ -14,15 +14,23 @@ computation. A successful process exit is not a substitute for those checks.
 
 When the actual plan tools are offered, record the pilot, validation evidence and
 scale-up decision there before the large run. Existing relevant observations may
-be reused; trivial work needs no ceremonial pilot. Trials and larger runs stay
+be reused; trivial work needs no pilot. Trials and larger runs stay
 within existing budgets and authorization. Unknown effects must be reconciled
 before repeating them. This adds no mandatory USER approval gate.
+
+The base's standing research rules carry the same measurement to the point where a
+limit would stop the work: a limit stops a method, not the question, so before part of
+the request is called out of reach the method's time and memory are measured on a
+smaller case, not taken from a bound on one construction, and a method that fits is
+tried; a cap the agent chose stops that attempt, not the method, and a limit the user could
+lift is asked about before the work is given up, unless something the user said settles it
+([MAIN provenance](MAIN-PROMPT-PROVENANCE.md)).
 
 ## Where it lives
 
 The guidance is short original text in `SYSTEM_PROMPT` in
 [loop.py](../packages/orchestrator/src/sandbox_science/orchestrator/loop.py), part
-of MAIN base content version `sandbox-main-10` (`MAIN_VERSION`). There is no measurement or cost-estimation tool, enforced
+of the MAIN base (`MAIN_VERSION`), whose standing rules are `standing.py`'s. There is no measurement or cost-estimation tool, enforced
 computation classifier, trial executor, additional model call, controller decision
 or permission for pilots. Nothing mechanically certifies representativeness,
 correctness or a scaling estimate; actual results and missing capabilities still
