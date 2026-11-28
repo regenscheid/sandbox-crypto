@@ -98,8 +98,9 @@ several steps given up for one reason,
 `why_not`, which can say it was not attempted). MAIN version 27 and the delegated prompts'
 next versions (`sandbox-delegated-task-26`, `sandbox-delegated-check-20`) word the rules'
 methods generally (a different algorithm or representation, a smaller instance that
-settles the same question, reusing work already done, out-of-core storage) and measure
-against a worst-case bound rather than any one construction; planning version 10 lets a
+settles the same question, reusing work already done, out-of-core storage) and work a
+method's time and memory out from a measurement on a smaller case, not from a worst-case
+bound, where version 26 said a bound on one construction; planning version 10 lets a
 limit the user set be settled, in place of a question, by `settled_by`, the `message_id`
 of the user's message that already settles it (a stop, a pause, a fallback given
 beforehand).
