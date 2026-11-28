@@ -111,8 +111,11 @@ def ended_delegations(
     """Each result of the delegations below run ``run_id`` in the session, to
     ``MAX_DEPTH`` levels, whose outcome the session's feed does not hold yet: each its
     result's key (``result_key``), its run's record name and the run's ID, a reopened
-    task's results each on their own (PD-46). A delegation is below the run when its
-    parent is the run or any run of a delegation below it."""
+    task's results each on their own (PD-46). A result is below the run when the parent
+    it was returned to is the run or any run of a delegation below it: for a task a later
+    main run took over, the run that held it when it returned each result up to the
+    hand-over's, and only the later ones to its parent now (PD-46 as built, the second
+    re-check of K4), so that each tree's review takes in its own task's work."""
     with store.documents.control.read() as tx:
         rows = tx.sql.execute(
             "SELECT delegation_id,parent,run FROM delegations WHERE project_id=? "
@@ -128,24 +131,56 @@ def ended_delegations(
             "ORDER BY r.delegation_id,r.number LIMIT 4000",
             (project, session),
         ).fetchall()
+        handed = tx.sql.execute(
+            "SELECT delegation_id,result,from_parent FROM delegation_handovers "
+            "WHERE project_id=? AND session_id=? ORDER BY delegation_id,number LIMIT 4000",
+            (project, session),
+        ).fetchall()
     results: dict[str, list[tuple[int, str, bool]]] = {}
     for delegation, number, run, held in ended:
         results.setdefault(delegation, []).append((int(number), str(run), bool(held)))
+    earlier: dict[str, list[tuple[int, str]]] = {}
+    for delegation, upto, holder in handed:
+        earlier.setdefault(str(delegation), []).append((int(upto), str(holder)))
+
+    def returned_to(delegation: str, parent: str, number: int) -> str:
+        """The run result ``number`` of ``delegation`` was returned to: the parent of its
+        time, the first hand-over's earlier parent at or past the result, else today's."""
+        for upto, holder in earlier.get(delegation, []):
+            if number <= upto:
+                return holder
+        return parent
+
     below: set[str] = set()
     inside: list[str] = []
+    taken: set[tuple[str, int]] = set()
+    current: set[str] = set()
+
+    def mine(holder: str) -> bool:
+        return run_id_of(holder) == run_id or holder in below
+
     for _ in range(MAX_DEPTH):
         for delegation, parent, run in rows:
-            if delegation in inside:
-                continue
-            if run_id_of(parent) == run_id or parent in below:
-                inside.append(delegation)
+            if delegation not in current and mine(parent):
+                # Its run now, whose own delegations are below it too.
+                current.add(delegation)
                 below.add(run)
-                below.update(found for _, found, _ in results.get(delegation, []))
+                if delegation not in inside:
+                    inside.append(delegation)
+            for number, made, _ in results.get(delegation, []):
+                if (delegation, number) in taken or not mine(
+                    returned_to(delegation, parent, number)
+                ):
+                    continue
+                taken.add((delegation, number))
+                below.add(made)
+                if delegation not in inside:
+                    inside.append(delegation)
     found: list[tuple[str, str, str]] = []
     for delegation in inside:
         for number, run, held in results.get(delegation, []):
             child = run_id_of(run)
-            if child and not held:
+            if child and not held and (delegation, number) in taken:
                 found.append((result_key(delegation, number), run, child))
     return found
 

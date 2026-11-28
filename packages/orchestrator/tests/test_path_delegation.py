@@ -2444,6 +2444,7 @@ HANDOVERS: Final[list[Walk]] = [
     Walk("a-task-of-a-tree-that-can-still-be-resumed-is-not-taken-over"),
     Walk("a-task-a-task-delegated-is-not-taken-over"),
     Walk("a-delegated-run-takes-over-no-task"),
+    Walk("each-tree-reviews-the-results-its-task-returned-to-it"),
 ]
 """A follow-up the user sends after an answer ended its tree: the session's next main run
 finds the task it is about (``delegation_status`` scope session) and takes it over
@@ -2980,7 +2981,62 @@ def ledger_claim(harness: Harness) -> None:
 @pytest.mark.parametrize(
     "row", [pytest.param(r, id=r.name, marks=marks(r.known)) for r in HANDOVERS]
 )
-async def test_a_task_is_taken_over(row: Walk, delegating: Harness) -> None:
+async def test_a_task_is_taken_over(
+    row: Walk, delegating: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
     verdicts = Verdicts(row.known)
-    await walk_handover(row, delegating, verdicts)
+    if row.name.startswith("each-tree-reviews-the-results"):
+        await review_intake_by_tree(delegating, verdicts, monkeypatch)
+    else:
+        await walk_handover(row, delegating, verdicts)
     verdicts.settle()
+
+
+async def review_intake_by_tree(
+    harness: Harness, verdicts: Verdicts, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The first tree accepts the task in its last reply and ends before its review takes
+    in the result (its review's intake of delegated work held off); the later run takes
+    the task over and its next result returns. The later run's review takes in only the
+    result returned to it, and the first's, when it runs, the one returned to that run
+    (the second re-check of K4)."""
+    from sandbox_science.orchestrator.consistency import controller
+
+    def held_off(*_: object) -> int:
+        return 0
+
+    monkeypatch.setattr(controller, "observe_delegated", held_off)
+    task, first = await accepted_earlier(harness)
+    monkeypatch.undo()
+    _, later = await drive(
+        harness,
+        "later",
+        [
+            taking_over(task),
+            Reply(calls=[call("wait_delegations", delegation_ids=[task])]),
+            Reply(calls=[call("accept_delegation", delegation_id=task)]),
+            Reply(FINAL),
+        ],
+        routed={
+            TASK_TEXT: [
+                Reply(calls=[call("read_file", path=TABLE)]),
+                Reply(calls=[call("submit_result", **SECOND)]),
+                Reply("Done again."),
+            ]
+        },
+    )
+    runs = sorted(
+        (r for r in kept(harness).values() if r.delegation == task), key=lambda r: r.started_at
+    )
+    theirs = [i for i in fed(harness, later, task) if i.get("for_run") == later.run_id]
+    verdicts.check(
+        "review",
+        len(runs) == 2 and bool(theirs) and all(i.get("run") == runs[1].run_id for i in theirs),
+        theirs,
+    )
+    mine = [i for i in fed(harness, first, task) if i.get("for_run") == first.run_id]
+    verdicts.check(
+        "review",
+        len(runs) == 2 and bool(mine) and all(i.get("run") == runs[0].run_id for i in mine),
+        mine,
+    )
