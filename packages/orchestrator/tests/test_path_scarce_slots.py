@@ -770,6 +770,28 @@ async def test_a_jobs_file_its_background_recording_left_with_its_hash_keeps_its
     assert recording.inventory.content("p1", head.reference) == b"42\n"
 
 
+async def test_two_recording_points_at_once_keep_a_waiting_file_once(
+    recording: Recording,
+) -> None:
+    """A job's files recorded in the background (lane K7) and a call's own recording can
+    be two recording points at once: a file that waits is kept by one of them, once."""
+    busy = _busy(recording)
+    await recording.call("write_file", path="table.txt", content="8 8\n")
+    assert not recording.head("table.txt").content_retained
+    recording.inventory.release_transfer("p1", busy[0], installed=None)
+    both = await asyncio.gather(*(recording.call("shell", script="true") for _ in range(2)))
+    kept = [
+        entry
+        for outcome in both
+        for entry in cast(dict[str, Any], outcome.record.get("recorded_files") or {}).get(
+            "kept_later_files", []
+        )
+    ]
+    assert [entry["path"] for entry in kept] == ["table.txt"]
+    head = recording.head("table.txt")
+    assert (head.reference.revision, head.content_retained) == (2, True)
+
+
 async def test_a_publish_waits_for_a_slot_transfers_in_progress_hold(
     recording: Recording,
 ) -> None:
