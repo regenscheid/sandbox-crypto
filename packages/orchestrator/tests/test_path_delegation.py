@@ -409,8 +409,7 @@ class End:
     stopped: str
     kept: bool
     """Whether a result is kept: a result the child validly submitted is never discarded,
-    whatever ended its run after it (PD-19 keeps one at a limit and none for a failure;
-    these rows hold a failure after a valid submission to the stronger rule)."""
+    whatever ended its run after it, a limit or a failure (PD-19)."""
     work: frozenset[str]
     """The child's research-work states that leave its root free to finish."""
     parent: str
@@ -460,16 +459,13 @@ ENDS: Final[list[End]] = [
     # The gateway's budget, which is the project's cost limit (RS-6a): a limit after a
     # valid submission. The root meets it too, so its own end is the budget's.
     End("task-budget", "task", "budget", "limit_reached", "gateway_budget", True, DONE_STATES,
-        "gateway_budget", False, False, None,
-        {"delegation": "DEL-V3", "work": "DEL-V1", "shown": "DEL-V3"}),
+        "gateway_budget", False, False, None, {"work": "DEL-V1", "shown": "DEL-V5"}),
     End("check-budget", "check", "budget", "limit_reached", "gateway_budget", True,
-        DONE_STATES, "gateway_budget", False, False, None,
-        {"delegation": "DEL-V3", "work": "DEL-V1", "shown": "DEL-V3"}),
+        DONE_STATES, "gateway_budget", False, False, None, {"work": "DEL-V1", "shown": "DEL-V5"}),
     # The working-memory limit after a valid submission.
     End("task-memory", "task", "memory", "limit_reached", "memory_limit", True, DONE_STATES,
         "answered", True, True, "shared",
-        {"delegation": "DEL-V3", "work": "DEL-V1", "parent": "DEL-V1", "shown": "DEL-V3",
-         "message": "DEL-V4"}),
+        {"work": "DEL-V1", "parent": "DEL-V1", "shown": "DEL-V5", "message": "DEL-V4"}),
     # A model error before anything was submitted: failed, nothing to keep.
     End("task-error", "task", "error", "failed", "error", False, DONE_STATES, "answered", True,
         True, None, {"work": "DEL-V1", "parent": "DEL-V1", "message": "DEL-V4"}),
@@ -478,8 +474,7 @@ ENDS: Final[list[End]] = [
     # A model error after a valid submission: the submission is kept.
     End("task-error-after-submit", "task", "error_after_submit", "failed", "error", True,
         DONE_STATES, "answered", True, True, "shared",
-        {"delegation": "DEL-V3", "work": "DEL-V1", "parent": "DEL-V1", "shown": "DEL-V3",
-         "message": "DEL-V4"}),
+        {"work": "DEL-V1", "parent": "DEL-V1", "shown": "DEL-V5", "message": "DEL-V4"}),
     # Cancelled by its parent (PD-39).
     End("task-cancel", "task", "cancel", "cancelled", "cancelled", False, STOPPED, "answered",
         True, True, None),
@@ -796,10 +791,10 @@ STOPS: Final[list[Stop]] = [
     Stop("resource_storage", "limit_reached", True),
     Stop("resource_retention", "limit_reached", True),
     Stop("environment_time", "limit_reached", True),
-    Stop("gateway_budget", "limit_reached", True, {"ended": "DEL-V3", "kept": "DEL-V3"}),
-    Stop("memory_limit", "limit_reached", True, {"ended": "DEL-V3", "kept": "DEL-V3"}),
-    Stop("model_refused", "failed", True, {"kept": "DEL-V3"}),
-    Stop("error", "failed", True, {"kept": "DEL-V3"}),
+    Stop("gateway_budget", "limit_reached", True),
+    Stop("memory_limit", "limit_reached", True),
+    Stop("model_refused", "failed", True),
+    Stop("error", "failed", True),
     Stop("cancelled", "cancelled", False),
     Stop("interrupted", "interrupted", False),
 ]
@@ -1674,4 +1669,146 @@ async def test_an_instruction_reaches_a_child(row: Walk, delegating: Harness) ->
     mark = PLAN_MARK if "plan" in row.name else CONSTRAINT
     verdicts = Verdicts(row.known)
     verdicts.check("reached", mark in later, later[-1500:])
+    verdicts.settle()
+
+
+# --- 6. A running task's track across a revision of the plan -----------------------------
+
+TRACK_REVISIONS: Final[list[Walk]] = [
+    Walk("a-parents-revision-keeps-the-running-tasks-track"),
+    Walk("a-users-revision-keeps-the-running-tasks-track"),
+    Walk("a-revision-that-takes-the-tracks-steps-fences-the-running-task"),
+]
+"""A revision of the plan while a task on one of its tracks runs (PD-9): a revision that
+leaves the track a step it had grants it again at the new version, so the task's next
+``track_progress`` is taken and the task is told; only one that takes the track's steps
+fences its progress."""
+ON_TRACK: Final = "Tabulate a^16 mod 17."
+REVISED: Final = "The user moved the write-up forward."
+
+
+def plan_ref(messages: Sequence[Message]) -> Json:
+    """The plan's reference, as the latest plan read or change of the run gave it."""
+    for message in reversed(messages):
+        if message["role"] != "tool":
+            continue
+        value = json.loads(body(str(message["content"])))
+        if isinstance(value, dict) and "tool_result" in value:
+            value = json.loads(cast(Json, value)["tool_result"])
+        found = cast(Json, value).get("plan") if isinstance(value, dict) else None
+        if isinstance(found, dict) and isinstance(cast(Json, found).get("ref"), dict):
+            return cast(Json, cast(Json, found)["ref"])
+    raise AssertionError("no plan was read")
+
+
+def track_notice(messages: Sequence[Message]) -> Json | None:
+    """The track notice a delegated run's model call was given, if any (``notices.TRACK``,
+    looked up by name, so that a build without it walks the row to its first aspect)."""
+    from sandbox_science.orchestrator import notices as framings
+
+    framing = getattr(framings, "TRACK", None)
+    if framing is None:
+        return None
+    for message in messages:
+        text = body(str(message.get("content", "")))
+        if message["role"] == "user" and text.startswith(framing.text):
+            return cast(Json, json.loads(text[len(framing.text) :]))
+    return None
+
+
+async def walk_track_revision(row: Walk, harness: Harness, verdicts: Verdicts) -> None:
+    ref = active_plan(harness)
+    body_after = json.loads(json.dumps(TRACKED))
+    if "takes" in row.name:
+        del body_after["phases"][0]["steps"][0]["track_id"]
+    by_parent = "parent" in row.name
+
+    async def revised() -> None:
+        if not by_parent:
+            documents = harness.documents()
+            try:
+                SessionPlans(documents).revise(
+                    USER_PLANS,
+                    "user-revise",
+                    ref,
+                    PlanBody.model_validate_json(json.dumps(body_after)),
+                    REVISED,
+                )
+            finally:
+                documents.close()
+
+        def at_two() -> bool:
+            documents = harness.documents()
+            try:
+                current = SessionPlans(documents).summary(USER_PLANS)
+            finally:
+                documents.close()
+            return current is not None and current.head.version == 2
+
+        await eventually(at_two, timeout=30)
+
+    revise = Reply(
+        calls_from=lambda m: [
+            call(
+                "plan_revise",
+                operation_id="revise",
+                base=plan_ref(m),
+                body=body_after,
+                reason=REVISED,
+            )
+        ]
+    )
+    root = [READ, Reply(calls=[call("delegate", task=ON_TRACK, track="tables")])]
+    root += [revise] if by_parent else []
+    root += [waiting(), READ, Reply(FINAL)]
+    progress = call("track_progress", step_id="table", status="completed", note="Tabulated.")
+    _, record = await drive(
+        harness,
+        "root",
+        root,
+        routed={
+            ON_TRACK: [
+                Reply(calls=[progress], before=revised),
+                Reply(calls=[call("submit_result", **TASK_DONE)]),
+                Reply("Done."),
+            ]
+        },
+    )
+    runs = children(harness, record)
+    verdicts.check("child", len(runs) == 1, runs)
+    if len(runs) != 1:
+        return
+    progressed = tool_results(runs[0])[0]
+    told = track_notice(harness.gateway.children[1]) if len(harness.gateway.children) > 1 else None
+    if "takes" in row.name:
+        gone = "version 2 of the session's plan has none of your track's steps any more"
+        message = str(cast(Json, progressed.get("error") or {}).get("message"))
+        verdicts.check("progress", message.startswith(f"plan_changed: {gone}"), progressed)
+        verdicts.check(
+            "told", told is not None and gone in str(told.get("progress")), told or "no notice"
+        )
+        return
+    receipt = cast(Json, progressed.get("receipt") or {})
+    verdicts.check("progress", cast(Json, receipt.get("ref") or {}).get("version") == 2, progressed)
+    verdicts.check(
+        "told",
+        told is not None and told.get("granted_again_at_version") == 2,
+        told or "no notice",
+    )
+    if by_parent:
+        revision = tool_results(record)[2]
+        tracks = cast(list[Json], revision.get("running_tracks") or [])
+        verdicts.check(
+            "parent",
+            [(t.get("track"), t.get("granted_at_version")) for t in tracks] == [("tables", 2)],
+            revision,
+        )
+
+
+@pytest.mark.parametrize(
+    "row", [pytest.param(r, id=r.name, marks=marks(r.known)) for r in TRACK_REVISIONS]
+)
+async def test_a_running_tasks_track_across_a_revision(row: Walk, delegating: Harness) -> None:
+    verdicts = Verdicts(row.known)
+    await walk_track_revision(row, delegating, verdicts)
     verdicts.settle()

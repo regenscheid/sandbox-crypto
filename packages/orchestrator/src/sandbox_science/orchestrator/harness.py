@@ -91,7 +91,7 @@ from .delegation.narrowing import Narrowing, of_brief
 from .delegation.outcome import Asked, Outcome, Target, asked_of, result_of
 from .delegation.records import DelegationRecords
 from .delegation.requests import ChildApproval, ChildRequests
-from .delegation.tracks import TrackTools, grant, regrant, stated_outputs
+from .delegation.tracks import TrackGrant, TrackTools, grant, regrant, stated_outputs
 from .documents import DocumentError, DocumentStore, DocumentTool
 from .documents.tool import REQUESTS_TASK, WorkRequests
 from .environment_claim import UNREACHABLE, ClaimLostError, environment_claim
@@ -1584,15 +1584,14 @@ class Harness:
         ``outcome`` is the one its ``submit_result`` records into (``_outcome``)."""
         request = admitted.request
         if request.parent is not None and self.stores is not None:
-            track = await threaded(_granted_track, self.stores.projects.control, admitted)
+            grant = await threaded(_running_grant, self.stores, admitted)
             fence = await threaded(
                 ChildFence,
                 SessionPlans(self.stores.documents),
                 self.stores.projects,
                 admitted.context,
                 run_id=admitted.run_id,
-                granted=track[0] if track is not None else None,
-                track=track[1] if track is not None else None,
+                grant=grant,
                 # It reads each connector tool's class as the host takes it at each call
                 # (D99, DA-7).
                 connectors=connectors.classed if connectors is not None else None,
@@ -2111,25 +2110,30 @@ class Harness:
     def child_outcome(self, finished: Finished, saved_status: int) -> ChildEnd:
         """Typed durable handback shared by first and continued child attempts."""
         transcript = finished.transcript
+        found = next((hook for hook in finished.hooks if isinstance(hook, Outcome)), None)
         if saved_status == 1 and transcript.failure is None:
             # Saving or acknowledging failed after the child computed its answer.
-            # Preserve its report, but never advertise an unsettled result as returned.
+            # Preserve its report and a result it submitted, marked as a failed run's,
+            # but never advertise an unsettled result as returned.
+            kept = result_of(found, "persistence_error", True) if found is not None else None
             return ChildEnd(
                 "persistence_error",
                 True,
                 transcript.final_text,
+                result=kept,
                 errors=("the child's record or delivery acknowledgements could not be saved",),
                 alias=finished.alias or self.delegated.alias,
+                files=_recorded(finished.hooks, found.pinned if found is not None and kept else []),
             )
         fence = next((hook for hook in finished.hooks if isinstance(hook, ChildFence)), None)
-        found = next((hook for hook in finished.hooks if isinstance(hook, Outcome)), None)
         failed = transcript.failure is not None
         errors = tuple(found.errors) if found is not None else ()
         if transcript.failure is not None:
             # The exception may contain gateway data or credentials. Hand the parent
             # the trusted failure phase, not an exception string or a false result.
             errors = (*errors, f"the child's {transcript.failure} phase failed")
-        # A result stands for a run that ended with its answer or at a limit (PD-19).
+        # A result stands for a run that ended with its answer, at a limit, or by a failure
+        # after it submitted one, which no longer discards it (PD-19).
         result = result_of(found, transcript.stopped, failed) if found is not None else None
         return ChildEnd(
             transcript.stopped,
@@ -2442,6 +2446,9 @@ class Harness:
                 alias=alias,
                 clock=self.clock,
                 artifacts=inventory,
+                # A path given as evidence is hashed as the workspace holds it, and its
+                # file recorded again when its latest revision is not that file.
+                publisher=artifacts,
             )
             bundles.append(caps.plans(plans))
         # A main run asks the user and waits in the call; a delegated run that needs
@@ -2462,7 +2469,7 @@ class Harness:
         # executor.
         # A task on a track records its progress on that track's steps only (PD-9).
         tracks = None
-        if (track := await threaded(_granted_track, stores.projects.control, admitted)) is not None:
+        if (grant := await threaded(_running_grant, stores, admitted)) is not None:
             tracks = await threaded(
                 TrackTools,
                 SessionPlans(stores.documents),
@@ -2470,8 +2477,7 @@ class Harness:
                 context,
                 run_id=run_id,
                 alias=alias,
-                granted=track[0],
-                track=track[1],
+                grant=grant,
             )
             bundles.append(caps.tracks(tracks))
         kernel_run = (
@@ -2696,6 +2702,23 @@ def _granted_track(control: ControlStore, admitted: Admitted) -> tuple[PlanRef, 
     if stored is None or stored[2] != request.track[1]:
         return request.track
     return PlanRef(plan_id=stored[0], version=stored[1]), stored[2]
+
+
+def _running_grant(stores: Stores, admitted: Admitted) -> TrackGrant | None:
+    """A task's grant on its track, as the plan now stands for it (``TrackGrant``), from
+    the grant it starts under (``_granted_track``); ``None`` for a run on no track. Call
+    it in a thread."""
+    track = _granted_track(stores.projects.control, admitted)
+    if track is None:
+        return None
+    return TrackGrant(
+        SessionPlans(stores.documents),
+        DelegationRecords(stores.projects.control),
+        admitted.context,
+        delegation_id=admitted.request.delegation,
+        granted=track[0],
+        track=track[1],
+    )
 
 
 def _cached_as(request: RunRequest) -> str | None:

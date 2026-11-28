@@ -63,8 +63,8 @@ PD-43)."""
 REPORT_CHARS: Final = 16_000
 """The longest report a delegation keeps whole; the child's record keeps all of it."""
 RESULT_BYTES: Final = 32768
-RESULT_ENDINGS: Final = ("returned", "limit_reached")
-"""The endings whose delegation keeps a result (PD-17, PD-19)."""
+"""The most a delegation's result takes, as UTF-8 JSON; it keeps one with any ending
+(PD-19), as its run's end left it."""
 ERROR_BYTES: Final = 2000
 PAGE: Final = 50
 FILES_BYTES: Final = 131072
@@ -268,8 +268,9 @@ class Delegation(Contract):
     acknowledged: str | None = None
     """The run whose saved record says a model call of it saw the outcome."""
     result: dict[str, JsonValue] | None = None
-    """The child's result, as its output schema validated it or the platform wrote it;
-    ``None`` for a delegation that did not return or reach a limit."""
+    """The child's result, as its output schema validated it or the platform wrote it,
+    marked by the platform when its run reached a limit or failed after it submitted it;
+    ``None`` for a delegation cancelled or interrupted, or one that failed without one."""
     errors: tuple[str, ...] = ()
     """Why the child's submissions and answers did not validate, in order."""
     alias: str | None = None
@@ -601,17 +602,15 @@ class DelegationRecords:
         run never writes over its next (PD-46).
 
         Every value is bounded here to the table's checks, so that the write cannot be
-        refused and the outcome lost: a result only for a delegation that returned or
-        reached a limit (PD-19), and only within its bound; the errors and the models,
+        refused and the outcome lost: a result, with any ending (PD-19), only within its
+        bound; the errors and the models,
         each clipped, the oldest left out until they fit; the alias and the fence's
         refusal, clipped. A task that returned awaits its parent's review; the outcome is
         kept as the delegation's next result."""
         result = _json(ending.result) if ending.result is not None else None
         errors = list(ending.errors)
-        if result is not None and (
-            ending.ended not in RESULT_ENDINGS or len(result.encode()) > RESULT_BYTES
-        ):
-            errors.append("the result was not kept: it ended otherwise, or was too long")
+        if result is not None and len(result.encode()) > RESULT_BYTES:
+            errors.append("the result was not kept: it was too long")
             result = None
         with self.control.write() as tx:
             changed = tx.sql.execute(
@@ -1077,7 +1076,8 @@ class DelegationRecords:
         self, project: str, session: str, delegation_id: str, plan: tuple[str, int], track: str
     ) -> None:
         """Record that ``delegation_id``'s track is granted again at ``plan`` (its ID and
-        version), which every later run of the task works under (PD-9)."""
+        version), which every later run of the task works under (PD-9); nothing when its
+        latest grant is that already, as a running task's fence and tools both find it."""
         with self.control.write() as tx:
             db = tx.sql
             if (
@@ -1089,6 +1089,13 @@ class DelegationRecords:
                 is None
             ):
                 raise ControlError(NOT_FOUND, f"no delegation {delegation_id!r} in this session")
+            latest = db.execute(
+                "SELECT plan_id,version,track_id FROM delegation_track_grants "
+                "WHERE delegation_id=? ORDER BY number DESC LIMIT 1",
+                (delegation_id,),
+            ).fetchone()
+            if latest is not None and tuple(latest) == (plan[0], plan[1], track):
+                return
             (number,) = db.execute(
                 "SELECT coalesce(max(number),0)+1 FROM delegation_track_grants "
                 "WHERE delegation_id=?",
@@ -1098,6 +1105,25 @@ class DelegationRecords:
                 "INSERT INTO delegation_track_grants VALUES (?,?,?,?,?,?)",
                 (delegation_id, number, plan[0], plan[1], track, self._now()),
             )
+
+    def running_tracks(self, project: str, session: str) -> list[tuple[str, str, int, str]]:
+        """The session's running tasks on a track: each delegation with the plan (its ID
+        and version) and track its brief granted, oldest first."""
+        with self.control.read() as tx:
+            rows = tx.sql.execute(
+                "SELECT delegation_id, json_extract(brief,'$.track.plan.plan_id'), "
+                "json_extract(brief,'$.track.plan.version'), "
+                "json_extract(brief,'$.track.track_id') FROM delegations "
+                "WHERE project_id=? AND session_id=? AND ended IS NULL "
+                "AND json_extract(brief,'$.track.track_id') IS NOT NULL "
+                "ORDER BY started_at, delegation_id",
+                (project, session),
+            ).fetchall()
+        return [
+            (str(found), str(plan), int(version), str(track))
+            for found, plan, version, track in rows
+            if plan is not None and isinstance(version, int)
+        ]
 
     def track_grant(
         self, project: str, session: str, delegation_id: str

@@ -265,6 +265,7 @@ GOLDEN = {
     "sandbox-notice-agent-instruction-1": (
         "f681017a667f58e3b5f071871ac562dd87ec9836e2834ee7f073cb7d101e2780"
     ),
+    "sandbox-notice-track-1": ("7b165b1c8f356c4a2adec021818b4f89336458ca296b5cb85a9d12a01dbfa457"),
     "sandbox-kernel-lines-1": "99de31152145fd974d443f21919e252f90f922b3c961e183522d98c46c79c246",
     "sandbox-fold-region-3": "b844c1fa240b73328d646cb1304caff16d5114ebee7b6c4a0ddf75a886e6cf00",
     "sandbox-fold-enrich-3": "c76e9d3e1abb63bb694323af221cfd8fd772b36d096b72368356f01cf40156aa",

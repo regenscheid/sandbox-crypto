@@ -4,13 +4,17 @@
 A task that names a track of the session's active plan works under a grant: that plan
 version and that track. Its run reads the track's steps with ``track_read`` and records
 progress on them with ``track_progress``, and on no other step; the plan store holds the
-grant (``PlanAuthority``). A plan revised while the run works refuses its progress, as
-the fence says (``ChildFence``): the parent delegates the track again (the coordinator,
-2026-10-15). A returned task its parent reopens is granted its track again at the plan's
-current version (``regrant``), when the plan is active and still holds a step the track
-had, by step ID; otherwise the reopened run is told why its track takes no progress.
-The tool reads each step's cursor and the plan's status revision as it records: only
-this delegation records on its track while it runs.
+grant (``PlanAuthority``). A plan revised while the run works, or before its parent
+reopens it, grants the track again at the plan's current version (``TrackGrant``) when
+the plan is active and still holds a step the track had, by step ID, and the grant is
+written back (``delegation_track_grants``) so that the task's later runs keep it; a
+running task is told so in a notice, with its track's steps as they now are
+(``ChildFence``), a reopened one in its first message (``regrant``). When the plan is
+finished, replaced or no longer holds any of the track's steps, the track takes no
+progress, and the run is told why. The tool reads each step's cursor and the plan's
+status revision as it records: only this delegation records on its track while it runs.
+A step recorded blocked or skipped is work given up, which the record accounts for as a
+plan's finish does (``giving_up``), the run telling its parent of a limit the user set.
 """
 
 from __future__ import annotations
@@ -23,11 +27,20 @@ from pydantic import Field, ValidationError
 
 from sandbox_science.contracts import ErrorKind, ExecutionContext, Identifier
 from sandbox_science.contracts.model import Contract
+from sandbox_science.orchestrator.delegation.records import DelegationRecords
 from sandbox_science.orchestrator.documents.errors import (
     CONFLICT,
     INVALID_REQUEST,
     NOT_FOUND,
     DocumentError,
+)
+from sandbox_science.orchestrator.giving_up import (
+    MAX_PARTS,
+    Attempt,
+    OtherMethod,
+    gaps,
+    kept,
+    named,
 )
 from sandbox_science.orchestrator.hooks import Effect
 from sandbox_science.orchestrator.model import ToolSpec
@@ -44,6 +57,43 @@ from sandbox_science.orchestrator.worker_client import WorkerAPIError
 
 Json = dict[str, Any]
 
+NOTE_CHARS: Final = 4000
+"""The characters of a track progress note as the run gives it."""
+KEPT_NOTE: Final = 4096
+"""The characters of a progress note as the plan keeps it, the account of what was given
+up among them (``session_plans.Text``)."""
+GIVEN_UP: Final = (
+    "left_undone: a step recorded blocked or skipped gives up work on your track, so the "
+    "record gives tried (each method tried, the limit that stopped it and who set it: user, "
+    "platform, or agent for a limit you set yourself) and other_methods (at least one, with "
+    "why it does not fit or that it was not attempted). Missing: "
+)
+"""Why a blocked or skipped track step is refused, once a run, before the gaps it names."""
+
+
+def _account_schema() -> dict[str, Any]:
+    """The JSON schemas of ``track_progress``'s ``tried`` and ``other_methods``, as the
+    account's models give them, each inlined."""
+    found: dict[str, Any] = {}
+    for name, model in (("tried", Attempt), ("other_methods", OtherMethod)):
+        schema = {k: v for k, v in model.model_json_schema().items() if k != "title"}
+        # A delegated run cannot ask the user, so it names no question.
+        schema["properties"] = {k: v for k, v in schema["properties"].items() if k != "asked"}
+        found[name] = {
+            "type": "array",
+            "maxItems": MAX_PARTS,
+            "items": schema,
+            "description": "For a step recorded blocked or skipped: "
+            + (
+                "each method tried, with the limit that stopped it and who set it"
+                if name == "tried"
+                else "at least one other method, with why it does not fit or that it was "
+                "not attempted"
+            ),
+        }
+    return found
+
+
 SPECS: Final = (
     ToolSpec(
         "track_read",
@@ -54,8 +104,14 @@ SPECS: Final = (
     ToolSpec(
         "track_progress",
         "Record your progress on one step of your track: its status and a note of what "
-        "you did and found. Only your track's steps, and only while the plan is the "
-        "version you started under.",
+        "you did and found. Only your track's steps; a revision of the plan that keeps "
+        "a step of your track grants it again at the new version, and a notice says so. "
+        "A step recorded blocked or skipped gives work up: give tried, each method with "
+        "the limit that stopped it and who set it, and other_methods, at least one with "
+        "why it does not fit or that it was not attempted; where a limit the user set "
+        "stops it, report it to your parent with message_parent first, since only your "
+        "parent can ask the user. A record that lacks these is refused once, naming what "
+        "is missing.",
         {
             "type": "object",
             "properties": {
@@ -64,7 +120,8 @@ SPECS: Final = (
                     "type": "string",
                     "enum": ["in_progress", "completed", "blocked", "skipped"],
                 },
-                "note": {"type": "string", "maxLength": 4000},
+                "note": {"type": "string", "maxLength": NOTE_CHARS},
+                **_account_schema(),
             },
             "required": ["step_id", "status", "note"],
             "additionalProperties": False,
@@ -77,7 +134,9 @@ EFFECTS: Final[dict[str, Effect]] = {"track_read": "read", "track_progress": "pl
 class Progress(Contract):
     step_id: Identifier
     status: Literal["in_progress", "completed", "blocked", "skipped"]
-    note: str = Field(min_length=1, max_length=4000)
+    note: str = Field(min_length=1, max_length=NOTE_CHARS)
+    tried: tuple[Attempt, ...] = Field(default=(), max_length=MAX_PARTS)
+    other_methods: tuple[OtherMethod, ...] = Field(default=(), max_length=MAX_PARTS)
 
 
 def steps_of(body: PlanBody, track: str) -> list[Json]:
@@ -157,6 +216,34 @@ class Regranted:
     steps: tuple[str, ...]
 
 
+def track_lines(
+    plans: SessionPlans,
+    reader: PlanAuthority,
+    before: PlanRef,
+    after: PlanRef,
+    track: str,
+    *,
+    since: str = "your last run",
+) -> tuple[str, ...]:
+    """``track``'s steps at ``after``, each marked when it changed since ``before`` or is
+    new to the track. Call it in a thread."""
+    old = plans.version(reader, before).body
+    new = plans.version(reader, after).body
+    earlier = {s["step_id"] for s in steps_of(old, track)}
+    changed = set(step_changes(old, new).changed)
+    lines: list[str] = []
+    for step in steps_of(new, track):
+        mark = (
+            " (new to your track)"
+            if step["step_id"] not in earlier
+            else f" (changed since {since})"
+            if step["step_id"] in changed
+            else ""
+        )
+        lines.append(f"{step['step_id']}: {step['title']}{mark}")
+    return tuple(lines)
+
+
 def regrant(
     plans: SessionPlans, context: ExecutionContext, granted: PlanRef, track: str
 ) -> Regranted | str:
@@ -167,21 +254,91 @@ def regrant(
     found = track_standing(plans, reader, granted, track)
     if isinstance(found, str):
         return found
-    before = plans.version(reader, granted).body
-    after = plans.version(reader, found).body
-    earlier = {s["step_id"] for s in steps_of(before, track)}
-    changed = set(step_changes(before, after).changed)
-    lines: list[str] = []
-    for step in steps_of(after, track):
-        mark = (
-            " (new to your track)"
-            if step["step_id"] not in earlier
-            else " (changed since your last run)"
-            if step["step_id"] in changed
-            else ""
+    return Regranted(found, track_lines(plans, reader, granted, found, track))
+
+
+class TrackGrant:
+    """A running task's grant on its track as the session's plan now stands (PD-9): the
+    latest written back (``delegation_track_grants``), or else the one it started with;
+    granted again at the plan's current version, and written back, when a revision since
+    leaves the track a step it had, by step ID, as a reopened task's is (``regrant``);
+    otherwise why the track takes no progress any more. The run's track tools and its
+    fence read the same grant. Call it in a thread."""
+
+    def __init__(
+        self,
+        plans: SessionPlans,
+        records: DelegationRecords,
+        context: ExecutionContext,
+        *,
+        delegation_id: str | None,
+        granted: PlanRef,
+        track: str,
+    ) -> None:
+        """``granted`` is the grant the run started under; ``delegation_id`` names the
+        delegation whose grants are written back, ``None`` for a run that keeps none."""
+        self.plans, self.records, self.context = plans, records, context
+        self.delegation_id, self.granted, self.track = delegation_id, granted, track
+        self.reader = _reader(context, "track-grant")
+
+    def latest(self) -> PlanRef:
+        """The latest grant written back of the delegation's track, or the one the run
+        started with."""
+        if self.delegation_id is None:
+            return self.granted
+        context = self.context
+        stored = self.records.track_grant(
+            context.project_id, context.session_id, self.delegation_id
         )
-        lines.append(f"{step['step_id']}: {step['title']}{mark}")
-    return Regranted(found, tuple(lines))
+        if stored is None or stored[2] != self.track:
+            return self.granted
+        return PlanRef(plan_id=stored[0], version=stored[1])
+
+    def standing(self) -> PlanRef | str:
+        """The grant progress on the track is recorded under now, granted again at the
+        plan's current version and written back when the track still stands; or why the
+        track takes no progress any more (``track_standing``)."""
+        latest = self.latest()
+        found = track_standing(self.plans, self.reader, latest, self.track)
+        if isinstance(found, PlanRef) and found != latest and self.delegation_id is not None:
+            context = self.context
+            self.records.grant_track(
+                context.project_id,
+                context.session_id,
+                self.delegation_id,
+                (found.plan_id, found.version),
+                self.track,
+            )
+        return found
+
+
+def regrant_running(
+    plans: SessionPlans, records: DelegationRecords, context: ExecutionContext
+) -> list[Json]:
+    """Grant the track of each of the session's running tasks again at the plan's current
+    version where a revision left it a step it had (``TrackGrant``), as the revision is
+    made; for each, its delegation, track, and the version it is granted at or why its
+    track takes no progress. Call it in a thread."""
+    found: list[Json] = []
+    for delegation_id, plan_id, version, track in records.running_tracks(
+        context.project_id, context.session_id
+    ):
+        grant = TrackGrant(
+            plans,
+            records,
+            context,
+            delegation_id=delegation_id,
+            granted=PlanRef(plan_id=plan_id, version=version),
+            track=track,
+        )
+        standing = grant.standing()
+        shown: Json = {"delegation_id": delegation_id, "track": track}
+        if isinstance(standing, str):
+            shown["no_progress"] = standing.replace("your track's", "the track's")
+        else:
+            shown["granted_at_version"] = standing.version
+        found.append(shown)
+    return found
 
 
 def stated_outputs(plans: SessionPlans, context: ExecutionContext) -> tuple[str, ...]:
@@ -196,7 +353,8 @@ def stated_outputs(plans: SessionPlans, context: ExecutionContext) -> tuple[str,
 
 
 class TrackTools:
-    """``track_read`` and ``track_progress`` for a task's run, under its grant."""
+    """``track_read`` and ``track_progress`` for a task's run, under its grant as the plan
+    now stands (``TrackGrant``)."""
 
     specs = SPECS
 
@@ -208,8 +366,7 @@ class TrackTools:
         *,
         run_id: str,
         alias: str,
-        granted: PlanRef,
-        track: str,
+        grant: TrackGrant,
     ) -> None:
         """Pins the session's opening, as the main run's plan tools do; call it in a
         thread."""
@@ -218,15 +375,18 @@ class TrackTools:
         if opening is None:
             raise DocumentError(CONFLICT, "a track needs an open recorded session")
         self.plans = plans.pinned(opening)
+        self.grant, self.track = grant, grant.track
         self.authority = PlanAuthority(
             scope=PlanScope(project_id=context.project_id, session_id=context.session_id),
             role="delegated",
             run_id=run_id,
             alias=alias,
-            grant=granted,
-            track_id=track,
+            grant=grant.granted,
+            track_id=grant.track,
         )
-        self.granted, self.track = granted, track
+        self.refused_giving_up = False
+        """Whether this run's record of a blocked or skipped step was refused once for
+        what it gave up: the next is taken as it is given (``giving_up``)."""
 
     def call(
         self, name: str, args: dict[str, Any], *, operation: str, model: str | None
@@ -243,50 +403,69 @@ class TrackTools:
             first = error.errors()[0]
             where = ".".join(str(part) for part in first["loc"])
             raise DocumentError(INVALID_REQUEST, f"{where}: {first['msg']}") from None
+        granted = self._granted()
         current = self.plans.compact_current(self.authority)
         summary = self.plans.summary(self.authority)
-        if current is None or summary is None or current.head.ref != self.granted:
+        if current is None or summary is None or current.head.ref != granted:
             raise DocumentError(
-                CONFLICT,
-                "plan_changed: the session's plan was revised since this run started"
-                f"{self._why()}; your progress on its track is refused",
+                CONFLICT, "plan_changed: the session's plan changed as you recorded; record again"
             )
-        if request.step_id not in {
-            s["step_id"] for s in steps_of(current.version.body, self.track)
-        }:
+        titles = {s["step_id"]: s["title"] for s in steps_of(current.version.body, self.track)}
+        if request.step_id not in titles:
             raise DocumentError(NOT_FOUND, f"your track has no step {request.step_id!r}")
+        note = request.note
+        if request.status in ("blocked", "skipped"):
+            missing = gaps(request.tried, request.other_methods, asked=None)
+            if missing and not self.refused_giving_up:
+                # Refused once a run, so that a record is never held for good.
+                self.refused_giving_up = True
+                raise DocumentError(
+                    INVALID_REQUEST,
+                    f"{GIVEN_UP}{named(missing)}. Give them, then record the step again.",
+                )
+            if request.tried or request.other_methods:
+                note = f"{note}\n\n" + kept(
+                    titles[request.step_id], request.tried, request.other_methods
+                )
+                if len(note) > KEPT_NOTE:
+                    raise DocumentError(
+                        INVALID_REQUEST,
+                        f"the note with tried and other_methods is {len(note):,} characters "
+                        f"as the plan keeps it, over {KEPT_NOTE:,}: shorten them",
+                    )
         latest = next(s.latest for s in current.steps if s.step_id == request.step_id)
-        authority = self.authority.model_copy(update={"resolved_model": model})
+        authority = self.authority.model_copy(update={"grant": granted, "resolved_model": model})
         receipt = self.plans.progress(
             authority,
             operation,
-            self.granted,
+            granted,
             request.step_id,
             latest.sequence if latest is not None else 0,
             request.status,
-            request.note,
+            note,
             expected_status_revision=summary.status_revision,
         )
         value = receipt.model_dump(mode="json")
         return json.dumps({"receipt": value}, ensure_ascii=False), {"track_progress": value}
 
-    def _why(self) -> str:
-        """What became of the track, for a refusal: why it takes no progress now, or that
-        the track still stands in a later version, which a new grant would need."""
-        found = track_standing(self.plans, self.authority, self.granted, self.track)
+    def _granted(self) -> PlanRef:
+        """The grant the track's progress is recorded under now; refused, with why, when
+        the track takes no progress any more."""
+        found = self.grant.standing()
         if isinstance(found, str):
-            return f" and {found}"
-        return (
-            f" (it is now version {found.version}, which still has your track; tell your "
-            "parent, which can delegate the track again)"
-        )
-
-    def _read(self) -> Json:
-        current = self.plans.compact_current(self.authority)
-        if current is None or current.head.ref != self.granted:
             raise DocumentError(
                 CONFLICT,
-                f"plan_changed: the session's plan was revised since this run started{self._why()}",
+                f"plan_changed: {found}, so your track takes no progress any more; say so in "
+                "your result",
+            )
+        return found
+
+    def _read(self) -> Json:
+        granted = self._granted()
+        current = self.plans.compact_current(self.authority)
+        if current is None or current.head.ref != granted:
+            raise DocumentError(
+                CONFLICT, "plan_changed: the session's plan changed as you read it; read again"
             )
         status = {
             s.step_id: (s.latest.status if s.latest is not None else "pending")
@@ -297,7 +476,7 @@ class TrackTools:
             for step in steps_of(current.version.body, self.track)
         ]
         return {
-            "plan": self.granted.model_dump(mode="json"),
+            "plan": granted.model_dump(mode="json"),
             "track": self.track,
             "steps": steps,
         }

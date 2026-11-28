@@ -8,9 +8,12 @@ the run started, or once the session was closed or opened again. Calls whose eff
 in the session (computation, session files, installs through the package cache;
 ``effects.SESSION_TOOLS``) go on under a draft or an edited plan, which the workspace
 shows instead; they are refused only once the session was closed or opened again. A
-task's progress on its track is refused once the plan is no longer the version it
-started under (PD-9). The first refusal is kept, and the delegation's outcome reports it,
-so the parent learns why the run stopped.
+task's progress on its track is recorded under the grant its track holds now (PD-9): a
+revision that leaves its track a step it had grants it again at the new version
+(``TrackGrant``), and the fence tells the run so before its next model call, with its
+track's steps as they now are; only a track the plan no longer holds refuses progress,
+and the run is told why. The first refusal is kept, and the delegation's outcome reports
+it, so the parent learns why the run stopped.
 
 Connector tools are judged by the class the host gives each listed tool from the
 project's classification in force (D96, D99; delegated agents spec DA-7), asked again before
@@ -25,15 +28,16 @@ since nobody would see it.
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Final, Protocol
 
 from sandbox_science.contracts import ExecutionContext
 from sandbox_science.orchestrator.aio import threaded
 from sandbox_science.orchestrator.delegation.effects import reach
-from sandbox_science.orchestrator.delegation.tracks import track_standing
+from sandbox_science.orchestrator.delegation.tracks import TrackGrant, track_lines
 from sandbox_science.orchestrator.documents.errors import CONFLICT, POLICY_DENIED
-from sandbox_science.orchestrator.hooks import Effect, Refusal, TurnHook
+from sandbox_science.orchestrator.hooks import Effect, Notice, Point, Refusal, RunView, TurnHook
+from sandbox_science.orchestrator.notices import TRACK
 from sandbox_science.orchestrator.projects import ProjectStore, SessionSnapshot
 from sandbox_science.orchestrator.session_plans import (
     PlanAuthority,
@@ -44,6 +48,8 @@ from sandbox_science.orchestrator.session_plans import (
 
 PAGES: Final = 8
 """Pages of plan events a check reads, 16 each; past them the fence holds."""
+MAX_REASON: Final = 300
+"""The characters of a revision's reason a track notice shows."""
 
 
 class ListedTool(Protocol):
@@ -73,13 +79,12 @@ class ChildFence(TurnHook):
         context: ExecutionContext,
         *,
         run_id: str,
-        granted: PlanRef | None = None,
-        track: str | None = None,
+        grant: TrackGrant | None = None,
         connectors: ConnectorLookup | None = None,
     ) -> None:
         """Reads the session and its plan as the run starts; call it in a thread.
-        ``granted`` is a task's plan version on its ``track``, which its progress needs,
-        and ``connectors`` finds the run's connector tools by name."""
+        ``grant`` is a task's grant on its track, which its progress needs, and
+        ``connectors`` finds the run's connector tools by name."""
         self.plans, self.projects, self.context = plans, projects, context
         scope = PlanScope(project_id=context.project_id, session_id=context.session_id)
         # It only reads: agent attribution without a grant is the main role's.
@@ -92,7 +97,12 @@ class ChildFence(TurnHook):
         """The plan events read so far, none of them the user's."""
         self.refused: str | None = None
         """Why the fence first refused a call, if it did."""
-        self.granted, self.track = granted, track
+        self.grant = grant
+        self.told: PlanRef | str | None = grant.granted if grant is not None else None
+        """The grant the run was last told of, the one it started under at first, or why
+        its track takes no progress."""
+        self.shown: PlanRef | None = self.told if isinstance(self.told, PlanRef) else None
+        """The last grant the run was told of, which the next one's changes are since."""
         self.connectors = connectors
 
     async def gate(self, effect: Effect) -> Refusal | None:
@@ -103,7 +113,7 @@ class ChildFence(TurnHook):
         if effect in ("read", "cancel", "proposal"):
             return None
         if effect == "plan":
-            if self.granted is None:
+            if self.grant is None:
                 return None
             refusal = await threaded(self._progress)
         elif (listed := await self._connector(tool)) is not None:
@@ -126,27 +136,57 @@ class ChildFence(TurnHook):
         return None if self.refused is None else {"refused": self.refused}
 
     def _progress(self) -> Refusal | None:
-        """A task's progress on its track needs the plan version it started under."""
-        summary = self.plans.summary(self.authority)
-        if summary is None or summary.head != self.granted:
-            found = (
-                track_standing(self.plans, self.authority, self.granted, self.track)
-                if self.granted is not None and self.track is not None
-                else None
-            )
-            if isinstance(found, str):
-                return Refusal(
-                    CONFLICT,
-                    f"plan_changed: {found}, so your track takes no progress any more; "
-                    "say so in your result",
-                )
+        """A task's progress on its track needs a grant that stands (``TrackGrant``):
+        refused only once the plan no longer holds the track."""
+        if self.grant is None:
+            return None
+        found = self.grant.standing()
+        if isinstance(found, str):
             return Refusal(
                 CONFLICT,
-                "plan_changed: the session's plan was revised since this run started; "
-                "its progress on the track is refused, and the parent can delegate the track "
-                "again",
+                f"plan_changed: {found}, so your track takes no progress any more; say so "
+                "in your result",
             )
         return None
+
+    async def notices(self, point: Point, run: RunView) -> Sequence[Notice]:
+        """Before a task's next model call, once a revision of the plan changed its grant:
+        its track granted again at the plan's current version, with its steps as they now
+        are, or why the track takes no progress any more (PD-9)."""
+        if point != "turn" or self.grant is None:
+            return ()
+        told = await threaded(self._track_notice)
+        return () if told is None else (Notice(self.name, (), TRACK.text, told),)
+
+    def _track_notice(self) -> dict[str, object] | None:
+        grant = self.grant
+        if grant is None:
+            return None
+        found = grant.standing()
+        if found == self.told:
+            return None
+        self.told = found
+        if isinstance(found, str):
+            return {
+                "track": grant.track,
+                "progress": f"none: {found}",
+                "next": "Record no progress on your track, and say so in your result.",
+            }
+        since = self.shown if self.shown is not None else grant.granted
+        self.shown = found
+        version = grant.plans.version(grant.reader, found)
+        reason = " ".join(version.reason.split())
+        return {
+            "track": grant.track,
+            "granted_again_at_version": found.version,
+            "revised_because": reason[:MAX_REASON],
+            "steps": list(
+                track_lines(
+                    grant.plans, grant.reader, since, found, grant.track, since="your last grant"
+                )
+            ),
+            "next": "Read them with track_read before you record progress on them.",
+        }
 
     def _held(self) -> Refusal | None:
         """The session is still the one the run started in: closed or opened again, it

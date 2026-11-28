@@ -16,11 +16,21 @@ from typing import Annotated, Any, Final, Literal, Self, TypeVar, cast
 
 from pydantic import Field, ValidationError, model_validator
 
-from sandbox_science.contracts import SYSTEM_CLOCK, Clock, ExecutionContext, Identifier
+from sandbox_science.contracts import (
+    SYSTEM_CLOCK,
+    Clock,
+    ExecutionContext,
+    Identifier,
+    PublishRequest,
+    ReadFileRequest,
+)
 
 from .aio import threaded
+from .artifact_publisher import ArtifactPublisher
 from .artifacts import ArtifactInventory, scoped_path
 from .continuity.auto_continuation import claim_in_run, continued
+from .control import ControlError
+from .control.errors import UNAVAILABLE as UNREACHABLE
 from .documents.errors import (
     CONFLICT,
     INVALID_REQUEST,
@@ -28,6 +38,7 @@ from .documents.errors import (
     POLICY_DENIED,
     DocumentError,
 )
+from .giving_up import MAX_GAPS, GivenUp, gaps, kept, named
 from .hooks import Closing, Effect, Notice, Point, Refusal, RunView, TurnHook
 from .model import ToolSpec
 from .notices import PLANS, PLANS_HELD, PLANS_WENT_ON
@@ -58,6 +69,7 @@ from .session_plans import (
     Text,
     step_changes,
 )
+from .worker_client import WorkerAPIError
 
 PLAN_UNREAD = "plan_unread"
 """How a run stops whose answer the plan held for a turn the conversation had no room
@@ -92,6 +104,26 @@ REOPENED = (
     "match and each is open again: record each again before plan_finish. When revising, "
     "leave finished steps as they are and add new steps or change open ones."
 )
+LEFT_UNDONE = (
+    "remaining_work_incomplete: an outcome short of achieved gives each item left undone, "
+    "every blocked or skipped step among them, its own remaining_work entry: the item and "
+    "its step_id, tried (each method tried, the limit that stopped it and who set it: user, "
+    "platform or agent) and other_methods (at least one, with why it does not fit or that "
+    "it was not attempted). Missing: "
+)
+"""Why a finish short of achieved is refused, once a plan, before the gaps it names
+(``giving_up``)."""
+TAKEN_AS_GIVEN = (
+    "The plan was finished as given after one refusal for what it gave up: its remaining "
+    "work still lacks these parts."
+)
+STEP_LEFT_UNDONE = (
+    "A step recorded blocked or skipped is work left undone: a finish short of achieved "
+    "gives it a remaining_work entry with what was tried, each attempt's limit and who set "
+    "it, and another method; where a limit the user set stops it, ask the user before you "
+    "give it up."
+)
+"""What a progress result adds when it records a step blocked or skipped."""
 OPEN: Final = frozenset({"pending", "in_progress"})
 APPROVALS_SEEN: Final = 200
 """The latest tool records of a run that ``approval_open`` looks through."""
@@ -125,6 +157,10 @@ PLAN_FIELDS: Final = ("goal", "feasibility", "outputs", "tracks")
 """The plan's own fields a revision by another actor shows in full when it changes them."""
 MAX_OPEN_STEPS: Final = 16
 """The open steps, with their cursors, a plan change's result lists; it counts the rest."""
+MAX_TEXT: Final = 4096
+"""The characters of one plan text, as ``session_plans.Text`` bounds it."""
+MAX_LABEL: Final = 40
+"""The characters of an item a refusal names it by, when it is no plan step."""
 COMPACT = (
     "Each step's status and the step_cursor its next plan_progress names. detail full adds "
     "the plan's whole body and each step's latest record; the progress view pages notes "
@@ -272,12 +308,13 @@ class Progress(PlanModel):
 
 class Outcome(PlanModel):
     """A goal outcome as the agent gives it: its evidence claims, or workspace paths
-    pinned as progress evidence's are (``GoalOutcome`` once resolved)."""
+    pinned as progress evidence's are, and its remaining work, each item as text or as
+    its account of what was given up (``GoalOutcome`` once resolved, each item as text)."""
 
     status: Literal["achieved", "partially_achieved", "not_achieved"]
     summary: Text
     evidence: Evidence = Field(max_length=8)
-    remaining_work: tuple[Text, ...] = Field(max_length=16)
+    remaining_work: tuple[Text | GivenUp, ...] = Field(max_length=16)
 
 
 class Finish(Activate):
@@ -287,13 +324,35 @@ class Finish(Activate):
 
 def _paths(request: PlanModel) -> bool:
     """Whether ``request`` gives evidence by workspace path."""
+    return bool(_given_paths(request))
+
+
+def _given_paths(request: PlanModel) -> list[str]:
+    """The workspace paths ``request`` gives as evidence, in order, each once."""
     if isinstance(request, Progress):
         given = [item for step in request.entries() for item in step.evidence]
     elif isinstance(request, Finish) and request.outcome is not None:
         given = list(request.outcome.evidence)
     else:
-        return False
-    return any(isinstance(item, PathEvidence) for item in given)
+        return []
+    return list(dict.fromkeys(item.path for item in given if isinstance(item, PathEvidence)))
+
+
+@dataclass(frozen=True)
+class Hashed:
+    """A path's file as the session's workspace held it at the call: its SHA-256, or
+    ``None`` when it held none there; and, when its latest recorded revision was not that
+    file, the revision that recording it again made, or why recording it was refused."""
+
+    sha256: str | None
+    recorded: int | None = None
+    refused: str | None = None
+
+
+def _pin_operation(run: str, call: str, path: str) -> str:
+    """The operation that records a path's file again for a plan call, so that a retry of
+    the call is the same recording."""
+    return "pin-" + hashlib.sha256(f"{run}\0{call}\0{path}".encode()).hexdigest()[:40]
 
 
 def _resolves(request: PlanModel) -> bool:
@@ -332,11 +391,20 @@ DESCRIPTIONS = {
     "plan_progress": "Record progress on the active plan's steps with exact step/status CAS, in "
     "the same reply as the call that produced the result: one step, or a steps list applied "
     "in order as one change (finish one step and start the next together; a refused entry "
-    "refuses all). Evidence is an artifact claim or a workspace path, pinned to the file's "
-    "recorded revision. The result gives the next counters and open steps' cursors. "
-    "Completed is an assertion, not scientific verification.",
+    "refuses all). Evidence is an artifact claim or a workspace path, pinned to the revision "
+    "recorded of the file as the workspace holds it now: a file changed since its latest "
+    "revision is recorded again first, and refused, with why, when it cannot be. The result "
+    "gives the next counters and open steps' cursors. Completed is an assertion, not "
+    "scientific verification.",
     "plan_finish": "Finish terminal steps with an explicit goal outcome, or abandon an open "
-    "plan with a reason. Blocked/skipped do not mean the goal was achieved.",
+    "plan with a reason. Blocked/skipped do not mean the goal was achieved. An outcome short "
+    "of achieved gives each item left undone, every blocked or skipped step among them, its "
+    "own remaining_work entry as an object: the item and its step_id; tried, each method "
+    "with the limit that stopped it and who set it (user, platform, or agent for a limit "
+    "you set yourself), and for a limit the user set the question_id of the ask_user "
+    "question that asked them whether they will lift it; and other_methods, at least one, "
+    "each with why it does not fit or that it was not attempted. A finish that lacks these "
+    "is refused once, naming what is missing for which item.",
 }
 SPECS = tuple(
     ToolSpec(name, DESCRIPTIONS[name], model.model_json_schema())
@@ -464,11 +532,15 @@ class PlanTools:
         alias: str,
         clock: Clock = SYSTEM_CLOCK,
         artifacts: ArtifactInventory | None = None,
+        publisher: ArtifactPublisher | None = None,
     ) -> None:
         """``artifacts`` resolves evidence given by a workspace path; without it, evidence
-        is given by artifact ID only."""
+        is given by artifact ID only. ``publisher`` hashes a path's file as the session's
+        workspace holds it at the call, and records it again where its latest recorded
+        revision is not that file (``_hash``); without it, a path is pinned to its latest
+        recorded revision as the inventory alone knows it."""
         self.projects, self.context, self.clock = projects, context, clock
-        self.artifacts = artifacts
+        self.artifacts, self.publisher = artifacts, publisher
         # The fence binds this run's own session record. Other sessions and the
         # project's policy revision may change: the worker enforces the current policy.
         self.registry_context = ExecutionContext(
@@ -518,6 +590,9 @@ class PlanTools:
         """The plan states this run went on past an answer at (``went_on``), in order."""
         self.offer: PlanSummary | None = None
         """The plan state ``going_on`` offered to go on at, until ``went_on`` commits it."""
+        self.refused_finishes: set[str] = set()
+        """The plans whose finish this run refused once for what it gave up: the next
+        finish of each is taken as it is given (``giving_up``)."""
 
     def _owned(self, action: Callable[[], _T]) -> _T:
         if self.invalid:
@@ -919,10 +994,12 @@ class PlanTools:
             raise DocumentError(INVALID_REQUEST, _invalid(name, error)) from None
         except (ValueError, RecursionError):
             raise DocumentError(INVALID_REQUEST, f"{name} arguments are not valid JSON") from None
+        hashed = await self._hashed(request, call_id=call_id, model=model)
 
         def perform() -> tuple[str, dict[str, Any]]:
             summary = self._refresh()
             resolved: list[dict[str, object]] = []
+            unaccounted: list[str] = []
             if isinstance(request, Read):
                 self.read_remaining = 0
                 result, pin = self._read(request)
@@ -965,7 +1042,7 @@ class PlanTools:
                     summary is None or request.expected_status_revision != summary.status_revision
                 ):
                     raise DocumentError(CONFLICT, "plan status changed; reread it")
-                entries, resolved = self._assertions(request, resolve=not retry)
+                entries, resolved = self._assertions(request, hashed, resolve=not retry)
                 if request.steps is None:
                     entry = entries[0]
                     receipt = self.plans.progress(
@@ -1010,9 +1087,18 @@ class PlanTools:
                 outcome = None
                 if isinstance(request, Finish) and request.outcome is not None:
                     claims, resolved = self._claims(
-                        request.outcome.evidence, "outcome.evidence", resolve=not retry
+                        request.outcome.evidence, "outcome.evidence", hashed, resolve=not retry
                     )
                     outcome = self._goal(request.outcome, claims)
+                    unaccounted = [] if retry else self._unaccounted(request)
+                    if unaccounted and request.base.plan_id not in self.refused_finishes:
+                        # Refused once a plan, so that a finish is never held for good.
+                        self.refused_finishes.add(request.base.plan_id)
+                        raise DocumentError(
+                            INVALID_REQUEST,
+                            f"{LEFT_UNDONE}{named(unaccounted)}. Give them, then call "
+                            "plan_finish again.",
+                        )
                 receipt = self.plans.set_status(
                     authority,
                     request.operation_id,
@@ -1041,6 +1127,17 @@ class PlanTools:
                 if reopened:
                     result["finished_steps_changed"] = reopened
                     result["note"] = REOPENED
+                if not result["historical_receipt"] and (tracks := self._regranted()):
+                    result["running_tracks"] = tracks
+            if isinstance(request, Progress) and any(
+                entry.status in ("blocked", "skipped") for entry in request.entries()
+            ):
+                result["left_undone"] = STEP_LEFT_UNDONE
+            if unaccounted:
+                result["remaining_work_incomplete"] = {
+                    "missing": unaccounted[:MAX_GAPS],
+                    "note": TAKEN_AS_GIVEN,
+                }
             if (standing := self._standing()) is not None:
                 result["plan"] = standing
             return _json(result), {
@@ -1050,6 +1147,19 @@ class PlanTools:
             }
 
         return await threaded(lambda: self._owned(perform))
+
+    def _regranted(self) -> list[dict[str, Any]]:
+        """The session's running tasks on a track, each granted its track again at the
+        version this revision made where the revision left the track a step it had (PD-9),
+        or named with why its track takes no progress; its fence tells it so before its
+        next model call."""
+        # The delegation records import the context's history, which imports this module.
+        from .delegation.records import DelegationRecords
+        from .delegation.tracks import regrant_running
+
+        return regrant_running(
+            self.plans, DelegationRecords(self.plans.documents.control), self.context
+        )
 
     def _standing(self) -> dict[str, object] | None:
         """The current plan as the next plan call needs it: its version, status and
@@ -1076,7 +1186,7 @@ class PlanTools:
         return standing
 
     def _assertions(
-        self, request: Progress, *, resolve: bool = True
+        self, request: Progress, hashed: Mapping[str, Hashed], *, resolve: bool = True
     ) -> tuple[tuple[StepAssertion, ...], list[dict[str, object]]]:
         """The call's step assertions, with their evidence resolved (``_claims``), and what
         each path resolved to; for a retry, which the store answers with its receipt
@@ -1086,7 +1196,7 @@ class PlanTools:
         several = request.steps is not None
         for index, step in enumerate(request.entries()):
             prefix = f"steps[{index}].evidence" if several else "evidence"
-            claims, found = self._claims(step.evidence, prefix, resolve=resolve)
+            claims, found = self._claims(step.evidence, prefix, hashed, resolve=resolve)
             resolved.extend(found)
             entries.append(
                 StepAssertion(
@@ -1096,7 +1206,12 @@ class PlanTools:
         return tuple(entries), resolved
 
     def _claims(
-        self, evidence: Evidence, prefix: str, *, resolve: bool = True
+        self,
+        evidence: Evidence,
+        prefix: str,
+        hashed: Mapping[str, Hashed],
+        *,
+        resolve: bool = True,
     ) -> tuple[tuple[PlanEvidence, ...], list[dict[str, object]]]:
         """Evidence as the store keeps it: a path pinned to this session's kept revision
         (``_pinned``), an artifact claim checked against the inventory (``_verified``),
@@ -1116,22 +1231,106 @@ class PlanTools:
                     )
                 claims.append(self._verified(item, where) if resolve else item)
             elif resolve:
-                claim = self._pinned(item.path, where)
+                found = hashed.get(item.path)
+                claim = self._pinned(item.path, where, found)
                 claims.append(claim)
-                resolved.append({"path": item.path, **_resolved(claim)})
+                again = {"recorded_again": True} if found is not None and found.recorded else {}
+                resolved.append({"path": item.path, **_resolved(claim), **again})
         return tuple(claims), resolved
 
     @staticmethod
     def _goal(outcome: Outcome, claims: tuple[PlanEvidence, ...]) -> GoalOutcome:
+        """The outcome as the store keeps it: each item of remaining work as text, an
+        account of what was given up in the words ``giving_up.kept`` gives it."""
+        remaining: list[str] = []
+        for index, entry in enumerate(outcome.remaining_work):
+            if isinstance(entry, str):
+                remaining.append(entry)
+                continue
+            item = entry.item if entry.step_id is None else f"{entry.item} (step {entry.step_id})"
+            text = kept(item, entry.tried, entry.other_methods)
+            if len(text) > MAX_TEXT:
+                raise DocumentError(
+                    INVALID_REQUEST,
+                    f"invalid plan_finish request: outcome.remaining_work[{index}] is "
+                    f"{len(text):,} characters as the plan keeps it, over {MAX_TEXT:,}: "
+                    "shorten its parts",
+                )
+            remaining.append(text)
         try:
             return GoalOutcome(
                 status=outcome.status,
                 summary=outcome.summary,
                 evidence=claims,
-                remaining_work=outcome.remaining_work,
+                remaining_work=tuple(remaining),
             )
         except ValidationError as error:
             raise DocumentError(INVALID_REQUEST, _invalid("plan_finish", error)) from None
+
+    def _unaccounted(self, request: Finish) -> list[str]:
+        """What a finish short of achieved leaves unaccounted for (``giving_up``): each
+        blocked or skipped step that no entry names, each entry given as text or naming a
+        step the plan does not have, and each entry's gaps. Nothing for another finish,
+        nor for one the store refuses first, naming why: the plan is not at the version,
+        status revision and progress the finish names, or a step is open or changed."""
+        outcome = request.outcome
+        if request.status != "completed" or outcome is None or outcome.status == "achieved":
+            return []
+        plan = self.plans.compact_current(self.authority)
+        if plan is None or plan.head.status in ("completed", "abandoned"):
+            return []
+        head = plan.head
+        if (head.ref, head.status_revision, head.progress_cursor) != (
+            request.base,
+            request.expected_status_revision,
+            request.expected_progress_cursor,
+        ):
+            return []
+        left: dict[str, str] = {}
+        for step in plan.steps:
+            latest = step.latest
+            if latest is None or latest.status not in FINISHED or not step.matches_current_step:
+                return []
+            if latest.status != "completed":
+                left[step.step_id] = latest.status
+        titles = {s.step_id: s.title for phase in plan.version.body.phases for s in phase.steps}
+        found: list[str] = []
+        given: set[str] = set()
+        for index, entry in enumerate(outcome.remaining_work):
+            where = f"remaining_work[{index}]"
+            if isinstance(entry, str):
+                found.append(
+                    f"{where} is text: give it as an object with item, step_id, tried and "
+                    "other_methods"
+                )
+                continue
+            if entry.step_id is not None:
+                given.add(entry.step_id)
+                if entry.step_id not in titles:
+                    found.append(
+                        f"{where} names step {entry.step_id}, which the plan does not have"
+                    )
+            label = entry.step_id or _cut(entry.item, MAX_LABEL)
+            found += [
+                f"{where} ({label}): {gap}"
+                for gap in gaps(entry.tried, entry.other_methods, asked=self._asked)
+            ]
+        missing = [
+            f"step {step_id} ({status}: {titles[step_id]}) has no remaining_work entry naming it"
+            for step_id, status in left.items()
+            if step_id not in given
+        ]
+        return missing + found
+
+    def _asked(self, question: str) -> bool:
+        """Whether ``question`` is one of the session's questions to the user, open or
+        closed."""
+        scope = self.authority.scope
+        try:
+            Questions(self.plans.documents).get(scope.project_id, scope.session_id, question)
+        except ControlError:
+            return False
+        return True
 
     def _verified(self, claim: PlanEvidence, where: str) -> PlanEvidence:
         """An artifact claim as the inventory holds it: the revision exists, its SHA-256
@@ -1318,11 +1517,85 @@ class PlanTools:
                     resolved.append({"path": item.path, **_resolved(claim)})
         return resolved
 
-    def _pinned(self, path: str, where: str) -> PlanEvidence:
-        """The evidence claim for the file at ``path``: its artifact at the latest
-        revision the platform recorded, published or from the file tools, with who
-        recorded it. Only a revision this session recorded, whose bytes are kept, is
-        pinned by path; another session's file is claimed by its artifact ID."""
+    async def _hashed(
+        self, request: PlanModel, *, call_id: str, model: str | None
+    ) -> dict[str, Hashed]:
+        """Each workspace path ``request`` gives as evidence, hashed as the session's
+        workspace holds it now and recorded again where its latest recorded revision is
+        not that file (``_hash``), so that a path is never pinned to a stale revision.
+        Nothing for a call that gives none, without a publisher, or for an exact retry,
+        whose receipt stands however its paths are now."""
+        paths = _given_paths(request)
+        if not paths or self.publisher is None or self.artifacts is None:
+            return {}
+        operation = cast(str, getattr(request, "operation_id"))  # noqa: B009 - every change has one
+        if await threaded(
+            lambda: self._owned(lambda: self.plans.recorded(self.authority, operation))
+        ):
+            return {}
+        found: dict[str, Hashed] = {}
+        for path in paths:
+            if (hashed := await self._hash(path, call_id=call_id, model=model)) is not None:
+                found[path] = hashed
+        return found
+
+    async def _hash(self, path: str, *, call_id: str, model: str | None) -> Hashed | None:
+        """``path``'s file as the session's workspace holds it now: its SHA-256, and, when
+        its latest recorded revision of this session's is not that file with its bytes
+        kept, the revision publishing it again records, or why that was refused. ``None``
+        for a path ``_pinned`` refuses for its own reason (invalid, or another session's
+        area), and a file another session recorded last stays its to claim by ID."""
+        publisher, inventory = self.publisher, self.artifacts
+        if publisher is None or inventory is None:
+            return None
+        project, session = self.context.project_id, self.context.session_id
+        try:
+            scoped = scoped_path(path, session)
+        except DocumentError:
+            return None
+        own = f"sessions/{session}/"
+        if scoped.startswith("sessions/") and not scoped.startswith(own):
+            return None
+        workspace = scoped.removeprefix(own)
+        try:
+            content = await publisher.client.read_file(
+                ReadFileRequest(context=publisher.context, path=workspace, length=0)
+            )
+        except WorkerAPIError as error:
+            if error.uncertain:
+                raise DocumentError(
+                    UNREACHABLE, f"{path}: the workspace could not be read; try again"
+                ) from None
+            return Hashed(None)
+        found, _ = await threaded(lambda: inventory.recent(project, at_path=scoped))
+        latest = found[0] if found else None
+        if latest is not None and not latest.deleted:
+            if latest.publication.context.session_id != session:
+                return Hashed(content.sha256)
+            if latest.content_retained and latest.reference.sha256 == content.sha256:
+                return Hashed(content.sha256)
+        outcome = await publisher.publish(
+            PublishRequest(context=publisher.context, path=workspace),
+            _pin_operation(self.authority.run_id or "", call_id, path),
+            tool_call=call_id,
+            model=model,
+        )
+        receipt = outcome.receipt
+        if receipt.state != "recorded" or receipt.revision is None:
+            return Hashed(
+                content.sha256, refused=receipt.message or f"the recording was {receipt.state}"
+            )
+        return Hashed(receipt.revision.sha256, recorded=receipt.revision.revision)
+
+    def _pinned(self, path: str, where: str, hashed: Hashed | None = None) -> PlanEvidence:
+        """The evidence claim for the file at ``path``: its artifact at the revision the
+        platform recorded of the file as the workspace holds it at the call (``hashed``,
+        recorded again by ``_hash`` when its latest revision was not that file), or,
+        without a publisher, at its latest recorded revision, with who recorded it. Only a
+        revision this session recorded, whose bytes are kept, is pinned by path; another
+        session's file is claimed by its artifact ID. A file the workspace no longer holds,
+        or one that changed since its latest revision and could not be recorded again, is
+        refused with why: never a stale revision."""
         if self.artifacts is None:
             raise DocumentError(
                 INVALID_REQUEST,
@@ -1339,6 +1612,26 @@ class PlanTools:
         except DocumentError as error:
             raise DocumentError(error.kind, f"{where}: {path}: {error.message}") from None
         latest = found[0] if found else None
+        if hashed is not None and hashed.sha256 is None:
+            raise DocumentError(
+                NOT_FOUND,
+                f"{where}: {path} is not a file in the session's workspace now, so no revision "
+                f"of it is pinned by its path: {by_id}",
+            )
+        if hashed is not None and hashed.refused is not None:
+            state = (
+                f"revision {latest.reference.revision} has SHA-256 {latest.reference.sha256}"
+                if latest is not None and not latest.deleted
+                else "it has no recorded revision of the file"
+            )
+            raise DocumentError(
+                CONFLICT,
+                f"{where}: {path} as the workspace holds it now (SHA-256 {hashed.sha256}) is "
+                f"not its latest recorded revision ({state}), and recording it again was "
+                f"refused: {hashed.refused}. Nothing is pinned: give the path again once the "
+                f"file can be recorded (publish with its path), or {by_id} at an earlier "
+                "revision",
+            )
         if latest is None or latest.deleted:
             state = "was deleted" if latest is not None else "has no recorded revision"
             raise DocumentError(
@@ -1359,6 +1652,13 @@ class PlanTools:
                 f"{where}: {path}'s latest revision {latest.reference.revision} was recorded "
                 f"by session {source.context.session_id}'s run {source.run_id} at "
                 f"{latest.created_at.isoformat()}, not by this session: {by_id}",
+            )
+        if hashed is not None and latest.reference.sha256 != hashed.sha256:
+            raise DocumentError(
+                CONFLICT,
+                f"{where}: {path} changed as it was pinned: its latest recorded revision "
+                f"{latest.reference.revision} has SHA-256 {latest.reference.sha256}, the "
+                f"file {hashed.sha256}; give the path again",
             )
         return PlanEvidence(
             project_id=project,

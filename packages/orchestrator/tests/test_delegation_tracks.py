@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from sandbox_science.orchestrator.context.history import body
 from sandbox_science.orchestrator.documents import USER
 from sandbox_science.orchestrator.ledger import Ledger
 from sandbox_science.orchestrator.ledger.models import WorkRecord
@@ -158,39 +159,76 @@ async def test_a_track_has_one_running_task(delegating: Harness) -> None:
     assert len(started(root)) == 1
 
 
-async def test_a_revised_plan_refuses_the_tasks_progress(delegating: Harness) -> None:
-    """The coordinator's decision: the grant is the plan version the task started under;
-    the outcome says the plan changed, so the parent delegates the track again."""
+async def test_a_revision_while_the_task_runs_keeps_its_track(delegating: Harness) -> None:
+    """PD-9: the user revises the plan while the task works, leaving its track's step; the
+    task's progress is recorded at the new version, its grant is written back, and its
+    next model call is told that its track was granted again."""
+    from sandbox_science.orchestrator.delegation.records import DelegationRecords
+    from sandbox_science.orchestrator.notices import TRACK
+    from sandbox_science.orchestrator.projects import ProjectStore
+
     ref = active_plan(delegating)
-
-    async def revise() -> None:
-        documents = delegating.documents()
-        try:
-            SessionPlans(documents).revise(
-                USER_PLANS, "p3", ref, PlanBody.model_validate(TRACKED), "Edited."
-            )
-        finally:
-            documents.close()
-
     root = await delegating.run(
         "root",
         [READ, Reply(calls=[on_track()]), wait(), READ, Reply("Done.")],
         delegated=[
             Reply(
                 calls=[call("track_progress", step_id="table", status="completed", note="x")],
-                before=revise,
+                before=_revising(delegating, ref, TRACKED),
+            ),
+            *submitted(DONE, "Done."),
+        ],
+    )
+    (child,) = children(delegating, root)
+    progressed, _ = results(child)
+    revised = {**ref.model_dump(mode="json"), "version": 2}
+    assert json.loads(progressed)["receipt"]["ref"] == revised
+    (delegation_id,) = started(root)
+    assert delegation(delegating, delegation_id).refused is None
+    store = ProjectStore(delegating.state)
+    try:
+        found = DelegationRecords(store.control).track_grant(PROJECT, "s", delegation_id)
+    finally:
+        store.close()
+    assert found == (ref.plan_id, 2, "tables")
+    (notice,) = [
+        json.loads(text[len(TRACK.text) :])
+        for m in delegating.gateway.children[1]
+        if m["role"] == "user" and (text := body(str(m["content"]))).startswith(TRACK.text)
+    ]
+    assert (notice["track"], notice["granted_again_at_version"]) == ("tables", 2)
+    assert notice["steps"] == ["table: Tabulate"]
+
+
+async def test_a_revision_that_takes_the_tracks_steps_refuses_the_tasks_progress(
+    delegating: Harness,
+) -> None:
+    """A revision that takes the track's only step off it: the task's progress is refused
+    with why, the outcome reports the refusal, and the task is told its track takes no
+    progress."""
+    ref = active_plan(delegating)
+    untracked = json.loads(json.dumps(TRACKED))
+    del untracked["phases"][0]["steps"][0]["track_id"]
+    root = await delegating.run(
+        "root",
+        [READ, Reply(calls=[on_track()]), wait(), READ, Reply("Done.")],
+        delegated=[
+            Reply(
+                calls=[call("track_progress", step_id="table", status="completed", note="x")],
+                before=_revising(delegating, ref, untracked),
             ),
             *submitted({**DONE, "status": "blocked", "obstacle": "The plan changed."}, "Done."),
         ],
     )
     (child,) = children(delegating, root)
     refused, _ = results(child)
-    assert json.loads(refused)["error"]["message"].startswith("plan_changed")
+    gone = "version 2 of the session's plan has none of your track's steps any more"
+    assert json.loads(refused)["error"]["message"].startswith(f"plan_changed: {gone}")
     (delegation_id,) = started(root)
     outcome = delegation(delegating, delegation_id)
     assert outcome.refused is not None
-    assert "plan_changed" in outcome.refused
-    assert "delegate the track again" in outcome.refused
+    assert gone in outcome.refused
+    assert "takes no progress any more" in json.dumps(delegating.gateway.children[1])
 
 
 async def test_a_track_must_be_of_the_active_plan(delegating: Harness) -> None:

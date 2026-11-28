@@ -4106,6 +4106,138 @@ ON delegation_track_grants BEGIN SELECT RAISE(ABORT, 'a track grant is written o
         schema.execute(statement)
 
 
+_REOPEN_ACCEPTED: Final = (
+    "coalesce(OLD.review = 'accepted' AND NEW.review IS NULL AND NEW.ended IS NULL "
+    "AND NEW.run IS NOT OLD.run AND NEW.results = OLD.results AND NEW.acknowledged IS NULL "
+    "AND NEW.environment IS NULL AND NEW.reviewed_at IS NULL AND NEW.reviewed_by IS NULL "
+    "AND NEW.review_reason IS NULL AND NEW.review_note IS NULL AND NEW.review_reads IS NULL "
+    "AND EXISTS (SELECT 1 FROM delegation_reviews AS r WHERE r.delegation_id = OLD.delegation_id "
+    "AND r.number = OLD.results AND r.review = 'accepted'), 0)"
+)
+"""A message reopening an accepted task for follow-on work (PD-46): a new run, its outcome
+and review cleared, its acceptance kept as its latest result's review; its run may work in
+a new child environment, the one acceptance released gone."""
+
+
+def _kept_results(schema: Schema) -> None:
+    """Version 95: a result a delegated run submitted is kept whatever ended the run after
+    it, a failure among them (plans-and-delegation spec, PD-19): the outcome's triggers and
+    ``delegation_results`` take a result with any ending. A task's acceptance is its
+    result's (PD-46): each acceptance or cancel of a returned task is kept in
+    ``delegation_reviews`` under that result's number, with what the parent had read, as
+    it is written, whoever writes it, and those written before are kept as their latest
+    result's. An accepted task is reopened by a message as an awaiting one is: a new run,
+    its row's outcome and review cleared, and the child environment its acceptance
+    released, if it had one, replaced by a new one. ``delegation_results`` is made again
+    with its wider CHECK, its rows, indexes and triggers as they were."""
+    outcome = (
+        "(NEW.result IS NULL OR (NEW.ended IS NOT NULL "
+        "AND json_valid(NEW.result) AND json_type(NEW.result) = 'object' "
+        "AND length(CAST(NEW.result AS BLOB)) <= 32768)) "
+        "AND (NEW.errors IS NULL OR (json_valid(NEW.errors) AND json_type(NEW.errors) = "
+        "'array' AND length(CAST(NEW.errors AS BLOB)) <= 16384)) "
+        "AND (NEW.alias IS NULL OR length(CAST(NEW.alias AS BLOB)) BETWEEN 1 AND 256) "
+        "AND (NEW.models IS NULL OR (json_valid(NEW.models) AND json_type(NEW.models) = "
+        "'array' AND length(CAST(NEW.models AS BLOB)) <= 4096)) "
+        "AND (NEW.read_entry IS NULL OR NEW.read_entry IN (0, 1)) "
+        "AND (NEW.ended IS NOT NULL OR (NEW.result IS NULL AND NEW.errors IS NULL "
+        "AND NEW.alias IS NULL AND NEW.models IS NULL AND NEW.read_entry IS NULL))"
+    )
+    (create,) = schema.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='delegation_results'"
+    ).fetchone()
+    # Version 89's rebuild renamed the table into place, which quotes its name.
+    create = create.replace(
+        'CREATE TABLE "delegation_results" (', "CREATE TABLE delegation_results (", 1
+    )
+    old = (
+        "result TEXT CHECK (result IS NULL OR (ended IN ('returned', 'limit_reached') "
+        "AND json_valid(result)"
+    )
+    if create.count(old) != 1:
+        raise ControlError(INTERNAL, "delegation_results is not as version 89 made it")
+    rebuild(
+        schema,
+        "delegation_results",
+        create.replace(old, "result TEXT CHECK (result IS NULL OR (json_valid(result)", 1),
+    )
+    kept = f"""CREATE TRIGGER delegations_kept BEFORE UPDATE ON delegations
+WHEN NEW.delegation_id IS NOT OLD.delegation_id OR NEW.project_id IS NOT OLD.project_id
+OR NEW.session_id IS NOT OLD.session_id OR NEW.parent IS NOT OLD.parent
+OR NEW.kind IS NOT OLD.kind OR NEW.brief IS NOT OLD.brief
+OR NEW.started_at IS NOT OLD.started_at
+OR (OLD.environment_id IS NOT NULL AND NEW.environment_id IS NOT OLD.environment_id
+    AND NOT {_REOPEN_ACCEPTED})
+OR (OLD.ended IS NOT NULL AND NEW.environment_id IS NOT OLD.environment_id
+    AND NOT {_REOPEN_ACCEPTED})
+OR (NEW.run IS NOT OLD.run AND NOT {_REOPEN} AND NOT {_REOPEN_ACCEPTED})
+OR (NEW.results IS NOT OLD.results AND NOT (OLD.ended IS NULL AND NEW.ended IS NOT NULL))
+OR (OLD.ended IS NULL AND NEW.ended IS NOT NULL AND NEW.results IS NOT OLD.results + 1)
+OR (OLD.ended IS NOT NULL AND NOT {_REOPEN} AND NOT {_REOPEN_ACCEPTED}
+    AND ({_OUTCOME_CHANGED}))
+OR (OLD.ended IS NOT NULL AND NOT {_REOPEN} AND NOT {_REOPEN_ACCEPTED} AND NOT {_CLOSING}
+    AND NOT {_CLOSED_ENVIRONMENT} AND NEW.environment IS NOT OLD.environment)
+OR (OLD.acknowledged IS NOT NULL AND NOT {_REOPEN} AND NOT {_REOPEN_ACCEPTED}
+    AND NEW.acknowledged IS NOT OLD.acknowledged)
+OR (OLD.review IS NULL AND NEW.review IS NOT NULL
+    AND NOT (OLD.ended IS NULL AND NEW.review = 'awaiting'))
+OR (OLD.review = 'awaiting' AND NEW.review IS NOT 'awaiting' AND NOT {_REOPEN} AND NOT {_CLOSE})
+OR (OLD.review IN ('accepted', 'cancelled') AND NEW.review IS NOT OLD.review
+    AND NOT {_REOPEN_ACCEPTED})
+OR (NOT {_CLOSE} AND NOT {_REOPEN_ACCEPTED} AND (NEW.reviewed_at IS NOT OLD.reviewed_at
+    OR NEW.reviewed_by IS NOT OLD.reviewed_by OR NEW.review_reason IS NOT OLD.review_reason
+    OR NEW.review_note IS NOT OLD.review_note))
+BEGIN SELECT RAISE(ABORT, 'a delegation''s outcome is written once'); END"""
+    for statement in (
+        "DROP TRIGGER delegations_outcome_insert",
+        "DROP TRIGGER delegations_outcome_update",
+        f"""CREATE TRIGGER delegations_outcome_insert BEFORE INSERT ON delegations
+WHEN NOT ({outcome}) BEGIN SELECT RAISE(ABORT, 'CHECK constraint failed: delegations'); END""",
+        f"""CREATE TRIGGER delegations_outcome_update BEFORE UPDATE ON delegations
+WHEN NOT ({outcome}) BEGIN SELECT RAISE(ABORT, 'CHECK constraint failed: delegations'); END""",
+        """CREATE TABLE delegation_reviews (
+    delegation_id TEXT NOT NULL,
+    number INTEGER NOT NULL CHECK (number >= 1),
+    project_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    review TEXT NOT NULL CHECK (review IN ('accepted', 'cancelled')),
+    reviewed_at TEXT NOT NULL CHECK (length(reviewed_at) BETWEEN 1 AND 64),
+    reviewed_by TEXT NOT NULL CHECK (length(CAST(reviewed_by AS BLOB)) BETWEEN 1 AND 256),
+    review_reason TEXT NOT NULL CHECK (review_reason IN
+        ('parent', 'parent_ended', 'session_closed', 'review_max')),
+    review_note TEXT CHECK (review_note IS NULL
+        OR length(CAST(review_note AS BLOB)) BETWEEN 1 AND 2048),
+    review_reads TEXT CHECK (review_reads IS NULL OR (json_valid(review_reads)
+        AND json_type(review_reads) = 'object' AND length(CAST(review_reads AS BLOB)) <= 65536)),
+    PRIMARY KEY (delegation_id, number),
+    FOREIGN KEY (delegation_id, number) REFERENCES delegation_results (delegation_id, number)
+) STRICT""",
+        """CREATE TRIGGER delegation_reviews_kept BEFORE UPDATE ON delegation_reviews
+BEGIN SELECT RAISE(ABORT, 'a delegation''s reviews are kept as written'); END""",
+        """CREATE TRIGGER delegation_reviews_no_delete BEFORE DELETE ON delegation_reviews
+BEGIN SELECT RAISE(ABORT, 'a delegation''s reviews are kept as written'); END""",
+        # Each close written so far is its latest result's.
+        "INSERT INTO delegation_reviews SELECT delegation_id, results, project_id, session_id, "
+        "review, reviewed_at, reviewed_by, review_reason, review_note, review_reads "
+        "FROM delegations WHERE review IN ('accepted', 'cancelled') AND results >= 1",
+        # Every close is kept as its result's review as it is written, whoever writes it.
+        """CREATE TRIGGER delegations_reviewed AFTER UPDATE OF review ON delegations
+WHEN OLD.review = 'awaiting' AND NEW.review IN ('accepted', 'cancelled')
+BEGIN INSERT INTO delegation_reviews VALUES (NEW.delegation_id, NEW.results, NEW.project_id,
+    NEW.session_id, NEW.review, NEW.reviewed_at, NEW.reviewed_by, NEW.review_reason,
+    NEW.review_note, NEW.review_reads); END""",
+        "DROP TRIGGER delegations_kept",
+        kept,
+        "DROP TRIGGER delegations_review_reads",
+        f"""CREATE TRIGGER delegations_review_reads BEFORE UPDATE ON delegations
+WHEN NEW.review_reads IS NOT OLD.review_reads
+AND NOT ({_CLOSE} AND OLD.review_reads IS NULL AND NEW.review = 'accepted')
+AND NOT {_REOPEN_ACCEPTED}
+BEGIN SELECT RAISE(ABORT, 'a delegation''s outcome is written once'); END""",
+    ):
+        schema.execute(statement)
+
+
 MIGRATIONS: Final[tuple[Migration, ...]] = (
     _baseline,
     _projects,
@@ -4200,6 +4332,7 @@ MIGRATIONS: Final[tuple[Migration, ...]] = (
     _acceptance_reads,
     _model_profile_events,
     _track_grants,
+    _kept_results,
 )
 """``MIGRATIONS[0]`` creates the baseline in an empty database, and ``MIGRATIONS[i]``
 takes a database in version ``BASELINE + i - 1`` to ``BASELINE + i``."""

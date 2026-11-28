@@ -1952,6 +1952,16 @@ def recorded(f, path="results/table.csv", data=b"n,t\n1,2\n", *, session="s", op
     return inventory, reference
 
 
+SKIPPED = {
+    "item": "Step 2",
+    "step_id": "step-2",
+    "tried": [{"method": "none: the step was not needed", "limit": "the request's scope",
+               "set_by": "agent"}],
+    "other_methods": [{"method": "running it anyway", "why_not": "not attempted: not needed"}],
+}  # fmt: skip
+"""An account of a skipped step, as a finish short of achieved gives it (``giving_up``)."""
+
+
 @pytest.mark.asyncio
 async def test_one_progress_call_finishes_a_step_and_starts_the_next(fixture):
     """Several steps in one call, and results that carry the next call's counters, so the
@@ -2024,10 +2034,11 @@ async def test_one_progress_call_finishes_a_step_and_starts_the_next(fixture):
         expected_status_revision=ended["plan"]["status_revision"],
         expected_progress_cursor=ended["plan"]["progress_cursor"],
         outcome={"status": "partially_achieved", "summary": "Two of three",
-                 "evidence": [], "remaining_work": ["Step 2"]},
+                 "evidence": [], "remaining_work": [SKIPPED]},
     )  # fmt: skip
     assert finished["plan"]["status"] == "completed"
     assert "open_steps" not in finished["plan"]
+    assert "remaining_work_incomplete" not in finished
 
 
 @pytest.mark.asyncio
@@ -2607,7 +2618,8 @@ async def test_only_the_platform_says_who_recorded_an_outcomes_evidence(fixture)
                 "expected_progress_cursor": cursor, "reason": "Done", "status": "abandoned",
                 "outcome": None} | ({"status": "completed", "outcome": {
                     "status": "not_achieved", "summary": "S", "evidence": evidence,
-                    "remaining_work": ["All"]}} if evidence is not None else {})  # fmt: skip
+                    "remaining_work": [{**SKIPPED, "step_id": "step-0"}]}}
+                    if evidence is not None else {})  # fmt: skip
 
     for op, evidence, match in (
         ("forged", [forged], "written_by is the platform's"),

@@ -1,0 +1,507 @@
+# SPDX-License-Identifier: MIT
+"""Where the plan tools check what an agent gives before they keep it (plans-and-
+delegation spec, PD-9, PD-10): a finish short of achieved and its account of each item it
+gives up, a delegated run's blocked track step, and evidence given by a workspace path.
+
+Each row of a table is one path, walked end to end through ``cli.main`` against the
+in-process worker and the scripted gateway (``loop_harness``; ``test_delegation``'s
+``delegating`` fixture for a delegated run), and what is observable at its far end is
+checked: what the call returned, and what the plan's records keep. A finish or a blocked
+step that lacks its account is refused once, naming what is missing for which item, and
+the next is taken as it is given, so that the check never holds the work for good. A path
+is pinned to the revision recorded of its file as the workspace holds it at the call,
+never to an older one.
+
+The tables are data, so that a later change can make them the single definition the
+code's lists are generated from.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Any, Final, cast
+
+import pytest
+
+from sandbox_science.contracts import WriteFileRequest
+from sandbox_science.orchestrator.context.history import body
+from sandbox_science.orchestrator.projects import ProjectStore, RunRecord
+from sandbox_science.orchestrator.questions import Answer, Questions
+from sandbox_science.orchestrator.session_plans import SessionPlans
+from sandbox_science.orchestrator.worker_client import WorkerClient
+
+from .loop_harness import (
+    PROJECT,
+    SESSION,
+    TOKEN,
+    USER_PLANS,
+    Harness,
+    Reply,
+    call,
+    own,
+)
+from .loop_harness import gateway as gateway
+from .loop_harness import harness as harness
+from .loop_harness import worker as worker
+from .test_delegation import children, started, wait
+from .test_delegation import delegating as delegating
+from .test_delegation_tasks import DONE
+from .test_delegation_tracks import READ, active_plan
+
+pytestmark = pytest.mark.slow
+
+Json = dict[str, Any]
+Message = dict[str, Any]
+
+
+@dataclass(frozen=True)
+class Row:
+    """One path, named for what the specification says happens on it."""
+
+    name: str
+
+
+GIVING_UP: Final[list[Row]] = [
+    Row("a-partial-finish-without-entries-is-refused-naming-them"),
+    Row("a-partial-finish-with-entries-is-accepted"),
+    Row("a-second-finish-is-taken-as-given"),
+    Row("a-user-set-limit-with-no-question-asked-is-refused-with-the-instruction-to-ask"),
+    Row("a-user-set-limit-the-user-was-asked-about-is-accepted"),
+    Row("a-delegated-runs-blocked-step-is-refused-once-and-told-to-report-to-its-parent"),
+]
+PINS: Final[list[Row]] = [
+    Row("a-path-pins-the-revision-of-its-file-as-it-is"),
+    Row("a-path-whose-file-changed-is-recorded-again-and-pinned"),
+    Row("a-path-whose-file-cannot-be-recorded-again-is-refused-with-why"),
+]
+
+FINAL: Final = "One of the two cells is measured; the other is not."
+CELLS: Final = "cells"
+PLAN_BODY: Final[Json] = {
+    "goal": "Measure the rank of both cells",
+    "feasibility": "The dense rank fits at degree five; degree six may not fit in memory",
+    "outputs": [
+        {"title": "Ranks", "description": "Both ranks", "evidence_standard": "A rank file"}
+    ],
+    "tracks": [],
+    "phases": [
+        {
+            "phase_id": "work",
+            "title": "Work",
+            "steps": [
+                {
+                    "step_id": CELLS,
+                    "title": "Measure both cells",
+                    "description": "Measure the rank of both high-degree cells",
+                    "evidence_standard": "Each rank with its file",
+                },
+                {
+                    "step_id": "writeup",
+                    "title": "Write up",
+                    "description": "Write the report",
+                    "evidence_standard": "The report",
+                },
+            ],
+        }
+    ],
+}
+TRIED: Final[Json] = {
+    "method": "dense rank of the degree-six matrix in a kernel",
+    "limit": "a 1,200 s cap on the kernel cell",
+    "set_by": "agent",
+}
+OTHER: Final[Json] = {
+    "method": "block Wiedemann over GF(16) as a job",
+    "why_not": "not attempted: no implementation was at hand",
+}
+ENTRY: Final[Json] = {
+    "item": "The degree-six cell's rank",
+    "step_id": CELLS,
+    "tried": [TRIED],
+    "other_methods": [OTHER],
+}
+USER_LIMIT: Final[Json] = {
+    **TRIED,
+    "limit": "the 16 GiB memory ceiling the user fixed",
+    "set_by": "user",
+}
+
+
+def tool_results(record: RunRecord) -> list[Json]:
+    """A record's tool results as JSON, in order, a notice-carrying result unwrapped."""
+    found: list[Json] = []
+    for message in own(record):
+        if message["role"] != "tool":
+            continue
+        value = json.loads(body(str(message["content"])))
+        if isinstance(value, dict) and "tool_result" in value:
+            value = json.loads(cast(Json, value)["tool_result"])
+        found.append(cast(Json, value))
+    return found
+
+
+def standing(messages: Sequence[Message]) -> Json:
+    """The plan as the run's latest plan change that took left it (its result's
+    ``plan``)."""
+    for message in reversed(messages):
+        if message["role"] != "tool":
+            continue
+        value = json.loads(body(str(message["content"])))
+        if isinstance(value, dict) and "tool_result" in value:
+            value = json.loads(cast(Json, value)["tool_result"])
+        if isinstance(value, dict) and isinstance(cast(Json, value).get("plan"), dict):
+            return cast(Json, cast(Json, value)["plan"])
+    raise AssertionError("no plan change took")
+
+
+def cursor(plan: Json, step: str) -> int:
+    """A step's cursor, as the open steps of a plan change's result give it."""
+    return next(int(s["step_cursor"]) for s in plan["open_steps"] if s["step_id"] == step)
+
+
+def planned(evidence: Sequence[Json] = ()) -> list[Reply]:
+    """The run makes its plan and activates it, then records the cells blocked and the
+    write-up completed, with ``evidence`` for the write-up."""
+    return [
+        Reply(calls=[call("plan_create", operation_id="create", body=PLAN_BODY, reason="Plan.")]),
+        Reply(
+            calls_from=lambda m: [
+                call(
+                    "plan_activate",
+                    operation_id="activate",
+                    base=standing(m)["ref"],
+                    expected_status_revision=standing(m)["status_revision"],
+                    expected_progress_cursor=standing(m)["progress_cursor"],
+                    reason="Go.",
+                )
+            ]
+        ),
+        Reply(
+            calls_from=lambda m: [
+                call(
+                    "plan_progress",
+                    operation_id="progress",
+                    base=standing(m)["ref"],
+                    expected_status_revision=standing(m)["status_revision"],
+                    steps=[
+                        {
+                            "step_id": CELLS,
+                            "expected_step_cursor": cursor(standing(m), CELLS),
+                            "status": "blocked",
+                            "note": "The degree-six rank was not measured.",
+                        },
+                        {
+                            "step_id": "writeup",
+                            "expected_step_cursor": cursor(standing(m), "writeup"),
+                            "status": "completed",
+                            "note": "Written.",
+                            **({"evidence": list(evidence)} if evidence else {}),
+                        },
+                    ],
+                )
+            ]
+        ),
+    ]
+
+
+def finishing(operation: str, remaining: Sequence[Json | str]) -> Reply:
+    """A finish, partially achieved, with ``remaining`` as its remaining work."""
+    return Reply(
+        calls_from=lambda m: [
+            call(
+                "plan_finish",
+                operation_id=operation,
+                base=standing(m)["ref"],
+                expected_status_revision=standing(m)["status_revision"],
+                expected_progress_cursor=standing(m)["progress_cursor"],
+                reason="Done.",
+                outcome={
+                    "status": "partially_achieved",
+                    "summary": "One cell is measured.",
+                    "evidence": [],
+                    "remaining_work": list(remaining),
+                },
+            )
+        ]
+    )
+
+
+def kept_outcome(harness: Harness) -> Json | None:
+    """The session's current plan's outcome, as its records keep it."""
+    documents = harness.documents()
+    try:
+        current = SessionPlans(documents).current(USER_PLANS)
+    finally:
+        documents.close()
+    assert current is not None
+    head = current.head
+    return head.outcome.model_dump(mode="json") if head.outcome is not None else None
+
+
+def asked(harness: Harness) -> str:
+    """A question to the user about the memory ceiling, asked by an earlier run and
+    answered; its ID."""
+    store = ProjectStore(harness.state)
+    try:
+        questions = Questions(store.control)
+        question = questions.ask(
+            harness.context(),
+            "20261128T050000000000Z-run-earlier",
+            "call-ask",
+            "ask-ceiling",
+            "May the degree-six rank use more than the 16 GiB memory ceiling?",
+        )
+        questions.answer(
+            PROJECT, SESSION, question.question_id, Answer(kind="free", text="No, keep it.")
+        )
+        return question.question_id
+    finally:
+        store.close()
+
+
+async def walk_giving_up(row: Row, harness: Harness) -> None:
+    match row.name:
+        case "a-partial-finish-without-entries-is-refused-naming-them":
+            record = await harness.run(
+                "root",
+                [*planned(), finishing("finish", ["The other cell."]), Reply(FINAL)],
+            )
+            refused = tool_results(record)[-1]
+            error = cast(Json, refused.get("error") or {})
+            message = str(error.get("message"))
+            assert error.get("kind") == "invalid_request", refused
+            assert message.startswith("remaining_work_incomplete:"), message
+            # The blocked step with no entry, and the entry given as text, each named.
+            assert "step cells (blocked: Measure both cells) has no remaining_work entry" in (
+                message
+            ), message
+            assert "remaining_work[0] is text" in message, message
+            assert kept_outcome(harness) is None, "the finish was kept"
+        case "a-partial-finish-with-entries-is-accepted":
+            record = await harness.run(
+                "root", [*planned(), finishing("finish", [ENTRY]), Reply(FINAL)]
+            )
+            finished = tool_results(record)[-1]
+            assert "error" not in finished, finished
+            assert "remaining_work_incomplete" not in finished, finished
+            outcome = kept_outcome(harness)
+            assert outcome is not None
+            (text,) = outcome["remaining_work"]
+            assert text.startswith("The degree-six cell's rank (step cells)."), text
+            assert "Tried: dense rank of the degree-six matrix in a kernel, stopped by a " in text
+            assert "(set by the agent itself)" in text, text
+            assert "Other methods: block Wiedemann over GF(16) as a job: not attempted" in text
+        case "a-second-finish-is-taken-as-given":
+            record = await harness.run(
+                "root",
+                [
+                    *planned(),
+                    finishing("finish", ["The other cell."]),
+                    finishing("finish-again", ["The other cell."]),
+                    Reply(FINAL),
+                ],
+            )
+            refused, taken = tool_results(record)[-2:]
+            assert "error" in refused, refused
+            assert "error" not in taken, taken
+            gaps = cast(Json, taken.get("remaining_work_incomplete") or {})
+            assert any("step cells" in str(g) for g in gaps.get("missing") or []), taken
+            outcome = kept_outcome(harness)
+            assert outcome is not None
+            assert outcome["remaining_work"] == ["The other cell."], outcome
+        case "a-user-set-limit-with-no-question-asked-is-refused-with-the-instruction-to-ask":
+            entry = {**ENTRY, "tried": [USER_LIMIT]}
+            record = await harness.run(
+                "root", [*planned(), finishing("finish", [entry]), Reply(FINAL)]
+            )
+            error = cast(Json, tool_results(record)[-1].get("error") or {})
+            message = str(error.get("message"))
+            assert "tried[0]'s limit was set by the user" in message, message
+            assert "ask the user first, with ask_user, whether they will lift it" in message
+            assert "tried[0].asked" in message, message
+            assert kept_outcome(harness) is None, "the finish was kept"
+        case "a-user-set-limit-the-user-was-asked-about-is-accepted":
+            question = asked(harness)
+            entry = {**ENTRY, "tried": [{**USER_LIMIT, "asked": question}]}
+            record = await harness.run(
+                "root", [*planned(), finishing("finish", [entry]), Reply(FINAL)]
+            )
+            finished = tool_results(record)[-1]
+            assert "error" not in finished, finished
+            outcome = kept_outcome(harness)
+            assert outcome is not None
+            (text,) = outcome["remaining_work"]
+            assert f"(set by the user; the user was asked in {question})" in text, text
+        case _:
+            raise AssertionError(row.name)
+
+
+async def walk_delegated(harness: Harness) -> None:
+    """A task on a track records its step blocked with a limit the user set and no other
+    method: refused once, told to report the limit to its parent and to name another
+    method; the same record again is taken, and its note keeps the account."""
+    active_plan(harness)
+    blocked = call(
+        "track_progress",
+        step_id="table",
+        status="blocked",
+        note="The table for a = 9..16 was not made.",
+        tried=[
+            {
+                "method": "tabulating a = 9..16 in the kernel",
+                "limit": "the hour the user allowed",
+                "set_by": "user",
+            }
+        ],
+    )
+    root = await harness.run(
+        "root",
+        [
+            READ,
+            Reply(calls=[call("delegate", task="Tabulate a^16 mod 17.", track="tables")]),
+            wait(),
+            READ,
+            Reply(FINAL),
+        ],
+        delegated=[
+            Reply(calls=[blocked]),
+            Reply(calls=[blocked]),
+            Reply(calls=[call("submit_result", **DONE)]),
+            Reply("Done."),
+        ],
+    )
+    assert len(started(root)) == 1
+    (child,) = children(harness, root)
+    refused, taken = tool_results(child)[:2]
+    message = str(cast(Json, refused.get("error") or {}).get("message"))
+    assert message.startswith("left_undone:"), refused
+    assert "report it to your parent with message_parent" in message, message
+    assert "other_methods names none" in message, message
+    assert "error" not in taken, taken
+    documents = harness.documents()
+    try:
+        current = SessionPlans(documents).current(USER_PLANS)
+    finally:
+        documents.close()
+    assert current is not None
+    latest = {s.step_id: s.latest for s in current.steps}["table"]
+    assert latest is not None
+    assert latest.status == "blocked"
+    assert "Tried: tabulating a = 9..16 in the kernel, stopped by the hour the user " in (
+        latest.note
+    ), latest.note
+
+
+@pytest.mark.parametrize("row", [pytest.param(r, id=r.name) for r in GIVING_UP])
+async def test_giving_up_is_checked(row: Row, harness: Harness, delegating: Harness) -> None:
+    if row.name.startswith("a-delegated-runs"):
+        await walk_delegated(delegating)
+    else:
+        await walk_giving_up(row, harness)
+
+
+# --- Evidence given by a workspace path ---------------------------------------------------
+
+TABLE: Final = "results/table.csv"
+FIRST: Final = b"a,rank\n1,28\n"
+CHANGED: Final = b"a,rank\n1,28\n2,504\n"
+TOO_LARGE: Final = b"x" * (2 << 20)
+"""Larger than the in-process worker publishes (``loop_harness.worker``: 1 MiB)."""
+
+
+def evidence_call(note: str) -> Reply:
+    """The write-up recorded completed with the table as evidence by its path."""
+    return Reply(
+        calls_from=lambda m: [
+            call(
+                "plan_progress",
+                operation_id="evidence",
+                base=standing(m)["ref"],
+                expected_status_revision=standing(m)["status_revision"],
+                step_id="writeup",
+                expected_step_cursor=cursor(standing(m), "writeup"),
+                status="completed",
+                note=note,
+                evidence=[{"path": TABLE}],
+            )
+        ]
+    )
+
+
+def made() -> list[Reply]:
+    """The run writes the table, then makes its plan and activates it."""
+    return [
+        Reply(calls=[call("write_file", path=TABLE, content=FIRST.decode())]),
+        Reply(calls=[call("plan_create", operation_id="create", body=PLAN_BODY, reason="Plan.")]),
+        Reply(
+            calls_from=lambda m: [
+                call(
+                    "plan_activate",
+                    operation_id="activate",
+                    base=standing(m)["ref"],
+                    expected_status_revision=standing(m)["status_revision"],
+                    expected_progress_cursor=standing(m)["progress_cursor"],
+                    reason="Go.",
+                )
+            ]
+        ),
+    ]
+
+
+def behind(harness: Harness, content: bytes) -> Reply:
+    """The table changed in the workspace by a writer the platform does not record, as
+    a call's write may be when its recording is refused, while the model thinks."""
+
+    async def write() -> None:
+        async with WorkerClient(harness.worker.url, TOKEN) as client:
+            await client.write_file(
+                WriteFileRequest(
+                    context=harness.context(),
+                    path=TABLE,
+                    content_b64=base64.b64encode(content).decode(),
+                )
+            )
+
+    reply = evidence_call("The report cites the table.")
+    reply.before = write
+    return reply
+
+
+async def walk_pin(row: Row, harness: Harness) -> None:
+    match row.name:
+        case "a-path-pins-the-revision-of-its-file-as-it-is":
+            record = await harness.run(
+                "root", [*made(), evidence_call("The report cites the table."), Reply(FINAL)]
+            )
+            pinned = tool_results(record)[-1]
+            (resolved,) = pinned["evidence_resolved"]
+            assert resolved["sha256"] == hashlib.sha256(FIRST).hexdigest(), resolved
+            assert resolved["revision"] == 1, resolved
+            assert "recorded_again" not in resolved, resolved
+        case "a-path-whose-file-changed-is-recorded-again-and-pinned":
+            record = await harness.run("root", [*made(), behind(harness, CHANGED), Reply(FINAL)])
+            pinned = tool_results(record)[-1]
+            assert "error" not in pinned, pinned
+            (resolved,) = pinned["evidence_resolved"]
+            # The file as the workspace holds it, never the stale revision 1.
+            assert resolved["sha256"] == hashlib.sha256(CHANGED).hexdigest(), resolved
+            assert resolved["revision"] == 2, resolved
+            assert resolved.get("recorded_again") is True, resolved
+        case "a-path-whose-file-cannot-be-recorded-again-is-refused-with-why":
+            record = await harness.run("root", [*made(), behind(harness, TOO_LARGE), Reply(FINAL)])
+            refused = tool_results(record)[-1]
+            message = str(cast(Json, refused.get("error") or {}).get("message"))
+            assert "is not its latest recorded revision (revision 1 has SHA-256" in message
+            assert "recording it again was refused" in message, message
+            assert "Nothing is pinned" in message, message
+        case _:
+            raise AssertionError(row.name)
+
+
+@pytest.mark.parametrize("row", [pytest.param(r, id=r.name) for r in PINS])
+async def test_a_path_is_pinned_as_its_file_is(row: Row, harness: Harness) -> None:
+    await walk_pin(row, harness)

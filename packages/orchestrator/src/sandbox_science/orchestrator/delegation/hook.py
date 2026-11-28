@@ -1718,6 +1718,14 @@ def _named(delegation: Delegation) -> dict[str, object]:
     return {**found, "check": {"entry": check.get("handle"), "revision": check.get("revision")}}
 
 
+RESULT_BEFORE_FAILURE: Final = (
+    "The child submitted this result, then its run failed: the result is the child's as it "
+    "submitted it, with the platform's marks (set_by), and errors say how the run failed; "
+    "check what it cites before you rely on it."
+)
+"""What an outcome says of a result a child submitted before its run failed (PD-19)."""
+
+
 def _ending(delegation: Delegation) -> dict[str, object]:
     found = {
         **_named(delegation),
@@ -1728,6 +1736,8 @@ def _ending(delegation: Delegation) -> dict[str, object]:
         "read_entry": delegation.read_entry,
         "read_proofs": delegation.read_proofs,
     }
+    if delegation.ended == "failed" and delegation.result is not None:
+        found["result_before_failure"] = RESULT_BEFORE_FAILURE
     if delegation.refused is not None:
         found["refused"] = delegation.refused
     if delegation.results > 1:
@@ -1850,8 +1860,9 @@ def outcome(
         lessons = result.pop("lessons", None)
         if isinstance(lessons, list) and lessons:
             shown["lessons"] = {"framing": LESSONS_FRAMING, "notes": lessons}
-        if by_platform(delegation.result) and delegation.errors:
-            # The child submitted none that checked: what was wrong with those it gave.
+        if (by_platform(delegation.result) or delegation.ended == "failed") and delegation.errors:
+            # The child submitted none that checked, or failed after it submitted: what
+            # was wrong with those it gave, or how its run failed.
             shown["errors"] = list(delegation.errors)
         return {**_ending(delegation), "result": result, **shown, **listed}
     unaccounted: dict[str, object] = {}
@@ -1977,6 +1988,8 @@ def summarized(delegation: Delegation, left: Sequence[Delegation] = ()) -> dict[
         result = delegation.result
         if by_platform(result):
             found["result_by"] = "platform"  # the child submitted none (PD-18)
+        if delegation.ended == "failed":
+            found["errors"] = list(delegation.errors[:2])  # how it failed after submitting
         if delegation.kind == "task":
             summary = str(result.get("summary") or "")
             head = summary if len(summary) <= SUMMARY_CHARS else summary[:SUMMARY_CHARS] + "…"

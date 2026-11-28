@@ -203,21 +203,45 @@ There is no approval state: plan approval (PD-6) is undecided, and the unused
 several steps in order as one change against one plan version and status revision, so a
 call can finish one step and start the next; a refused entry refuses the whole call, and
 the refusal names it (`steps[1] (step-id): …`). Evidence is an artifact, execution or
-ledger claim, or a workspace path (`{"path": …}`), which the tool pins to the file's latest
-recorded revision in the artifact inventory when the call runs, with who recorded it
-(`written_by`: session, run, time, set by the platform only), and the result says what
-each path resolved to (`evidence_resolved`). Only a revision this session recorded, whose
-bytes are kept, is pinned by path: a path with no recorded revision, a deleted file or a
-revision without its bytes is refused with the advice to `publish` it, and a file in
+ledger claim, or a workspace path (`{"path": …}`), which the tool pins to the revision
+recorded of the file as the session's workspace holds it when the call runs, with who
+recorded it (`written_by`: session, run, time, set by the platform only), and the result
+says what each path resolved to (`evidence_resolved`). The tool hashes the file in the
+workspace; when its latest recorded revision is that file with its bytes kept, that
+revision is pinned, and otherwise the tool records the file again, as `publish` does,
+and pins the revision that makes (`recorded_again`). It never pins an older revision: a
+path the workspace holds no file at is refused with the advice to claim a revision by its
+artifact ID, and a file that changed since its latest revision and could not be recorded
+again is refused with the recording's reason and both hashes, nothing pinned. Only a
+revision this session recorded, whose bytes are kept, is pinned by path, and a file in
 another session's area, or a shared file another session last recorded, is refused with
-the advice to claim it by its artifact ID. A finish's outcome takes evidence the same way. An artifact claim
+the advice to claim it by its artifact ID; without a worker (a run with no publisher) a
+path is pinned to its latest recorded revision as the inventory alone knows it. A
+finish's outcome takes evidence the same way. An artifact claim
 given by ID is checked against the inventory: the revision must exist with that SHA-256
 and keep its bytes, and the platform names who recorded it, this session or another;
 `written_by` given by an author is refused, by the tool and by the store for every author
 but a caller that verified it. A call whose evidence the tool resolves or checks is
 digested as given, and an operation ID already recorded is answered before any check or
 resolution, after the reread fence: an exact retry returns its first receipt and what its
-paths first resolved to, whatever the plan or the files are now. Every plan change's result
+paths first resolved to, whatever the plan or the files are now, and hashes or records no
+file. A finish short of `achieved` gives each item left undone, every `blocked` or
+`skipped` step among them, its own `remaining_work` entry as an object: `item`,
+`step_id` for a plan step, `tried` (each `method`, the `limit` that stopped it and who set
+it, `set_by`: `user`, `platform` or `agent`, and for a limit the user set the
+`question_id` of the `ask_user` question about it, `asked`) and `other_methods` (each
+`method` with `why_not`, why it does not fit or that it was not attempted). Where the store
+would otherwise take the finish, a `blocked` or `skipped` step no entry names, an entry
+given as text or naming a step the plan does not have, an entry's missing part, and a
+limit the user set with no question of the session's named refuse it once a plan and run
+(`remaining_work_incomplete`, each gap by its place, with the instruction to ask the user
+first for the user's limit); the plan's next finish is taken as it is given, its result
+naming what is still missing. The outcome keeps each entry as one text: the item, each
+attempt with its limit and who set it, then the other methods. A progress call that
+records a step `blocked` or `skipped` says in its result what a finish will need
+(`left_undone`). A revision the run makes with `plan_revise` grants the track of each of
+the session's running tasks again at the new version where it leaves the track a step it
+had, and its result says so for each (`running_tracks`, PD-9). Every plan change's result
 carries `plan`: the current reference, status, status revision and progress cursor, the
 number of steps in each state, and, for an open plan, the open steps (at most 16, the rest
 counted) with their cursors, which the next change names, so no read is needed for
