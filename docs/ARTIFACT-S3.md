@@ -24,11 +24,15 @@ checksum extensions are disabled; the application verifies exact length and
 SHA-256 independently after upload. See the official [SDK configuration](https://docs.aws.amazon.com/boto3/latest/guide/configuration.html)
 and [conditional PUT](https://docs.aws.amazon.com/boto3/latest/reference/services/s3/client/put_object.html).
 
-The default socket inactivity timeout is 15 seconds, with a 300-second elapsed
-budget checked between full-read chunks and after prefix reads. These checks do
-not preempt an SDK call while it is still receiving data; they are not a strict
-wall-clock deadline against a trickling peer. Backing endpoints are trusted
-operator configuration. Cancellation retains admitted I/O and transfer ownership
+The default socket inactivity timeout is 15 seconds. An upload, and a full read, each
+have an elapsed budget of 300 seconds plus the time the object's size takes at 1 MiB/s
+(`S3_FLOOR_RATE`), so a 1 GiB file has 300 s and 1024 s more for each; a publication's
+upload and read-back instead share what is left of its transfer's deadline (30 minutes by
+default, [held reservations](ARTIFACTS.md#held-reservations)), and a prefix read has 300
+seconds. The budget is checked before each read of the upload's body, between
+full-read chunks and after prefix reads; these checks do not preempt an SDK call while
+it is still receiving data, so they are not a strict wall-clock deadline against a
+trickling peer. Backing endpoints are trusted operator configuration. Cancellation retains admitted I/O and transfer ownership
 until that I/O drains.
 
 The owner-only `control.sqlite3.artifacts/storage.toml` stores the destination.

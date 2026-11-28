@@ -448,9 +448,11 @@ Every transfer has a deadline: a publication's holds its slot from its reservati
 its commit for at most 30 minutes (`TRANSFER_DEADLINE_SECONDS`, the publisher's
 `transfer_deadline`), past which it fails, gives its reservation back (released, or
 orphaned once its bytes may be installed) and says that retrying may help. The worker's
-stream is stopped at it, and the S3 upload and read-back each end at the backing's
-timeout and within what is left of it, an upload that trickles included, as its body is
-read no further. A write or fsync the kernel never finishes cannot be stopped: its run
+stream is stopped at it, and what is left of it bounds the S3 upload and its read-back
+together, an upload that trickles included, as its body is read no further ([S3
+backing](ARTIFACT-S3.md); without a transfer's deadline, as for `archive` or a release's
+completion, each has the backing's timeout plus the time the file's size takes at
+1 MiB/s). A write or fsync the kernel never finishes cannot be stopped: its run
 renews its lease, so the reservation is never stale, the release command refuses, and
 closing the run waits for the transfer. The record therefore also names the oldest
 reservation whose run still lives (`oldest_live_seconds`, `oldest_live`), and the

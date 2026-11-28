@@ -7,7 +7,7 @@ import hashlib
 import importlib
 from collections.abc import Callable, Generator
 from contextlib import closing, contextmanager
-from typing import BinaryIO, NotRequired, Protocol, TypedDict, Unpack, cast
+from typing import BinaryIO, Final, NotRequired, Protocol, TypedDict, Unpack, cast
 
 from sandbox_science.contracts.clock import SYSTEM_CLOCK, Clock
 
@@ -101,6 +101,12 @@ def _precondition(error: Exception) -> bool:
     )
 
 
+S3_FLOOR_RATE: Final = 1 << 20
+"""The slowest rate, in bytes a second, an upload or a read of an artifact's bytes is given
+time for beside the backing's ``timeout`` when no deadline of its own bounds it: a 1 GiB
+file has 300 s and 1024 s more for each."""
+
+
 class S3Backing:
     """Immutable conditional writes and independently verified, bounded reads."""
 
@@ -125,13 +131,17 @@ class S3Backing:
         finally:
             client.close()
 
+    def bound(self, blob: Blob) -> float:
+        """How long one upload or read of ``blob`` may take when nothing else bounds it:
+        the backing's ``timeout``, and the time its size takes at ``S3_FLOOR_RATE``."""
+        return self.timeout + blob.size / S3_FLOOR_RATE
+
     def retain(self, blob: Blob, source: BinaryIO, *, within: float | None = None) -> None:
-        """Never replace an existing key; identical retries verify the existing bytes. The
-        upload and its read-back each end at ``timeout``, and both within ``within``
-        seconds when given: an upload that trickles stops, as its body is read no further
-        past its deadline."""
-        bound = self.timeout if within is None else min(self.timeout, within)
-        deadline = self.clock.monotonic() + bound
+        """Never replace an existing key; identical retries verify the existing bytes.
+        Within a publication's deadline, ``within`` seconds bound the upload and its
+        read-back together; without one, each has ``bound``. An upload that trickles
+        stops, as its body is read no further past its deadline."""
+        deadline = self.clock.monotonic() + (self.bound(blob) if within is None else within)
         with self._client() as (client, errors):
             source.seek(0)
             try:
@@ -145,15 +155,16 @@ class S3Backing:
             except errors as error:
                 if not _precondition(error):
                     raise
-        self.copy(blob, within=max(0.0, deadline - self.clock.monotonic()))
+        self.copy(
+            blob, within=None if within is None else max(0.0, deadline - self.clock.monotonic())
+        )
 
     def copy(
         self, blob: Blob, target: BinaryIO | None = None, *, within: float | None = None
     ) -> None:
         """Verify a complete read, optionally spooling it to a caller-owned file, within
-        ``timeout``, and within ``within`` seconds when given."""
-        bound = self.timeout if within is None else min(self.timeout, within)
-        deadline = self.clock.monotonic() + bound
+        ``within`` seconds when given, else within ``bound``."""
+        deadline = self.clock.monotonic() + (self.bound(blob) if within is None else within)
         with self._client() as (client, _):
             response = client.get_object(
                 Bucket=self.settings.bucket, Key=self.settings.key(blob.sha256)
