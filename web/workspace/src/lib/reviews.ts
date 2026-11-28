@@ -344,6 +344,8 @@ export function finalReviewEnd(
   if (items && items.total > 0) {
     const rest = [
       [items.read_in_part ?? 0, 'read in part'],
+      [items.read_through_agent ?? 0, "read through the agent's own reads, as it reported them"],
+      [items.read_by_reference ?? 0, 'recorded by hash only, read by reference'],
       [items.not_read ?? 0, 'with nothing to read'],
       [items.unreviewed, 'not reviewed'],
     ] as const;

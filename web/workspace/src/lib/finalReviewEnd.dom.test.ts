@@ -71,6 +71,17 @@ describe("how a run's review ended", () => {
     expect(lines.join(' ')).not.toMatch(/rev-|fnd-|ev-|artifact-|op-1/);
   });
 
+  it("counts files recorded by their hash, read through the agent's reads or by reference", () => {
+    const items = { total: 10, reviewed: 6, read_through_agent: 2, read_by_reference: 1 };
+    const lines = finalReviewEnd({
+      final_review: { open: {}, items: { ...items, unreviewed: 1, not_recorded: 0 } },
+    });
+    expect(lines[0]).toBe(
+      "Reviewed whole: 6 of 10 items of the session's work; 2 read through the agent's own" +
+        ' reads, as it reported them, 1 recorded by hash only, read by reference, 1 not reviewed.',
+    );
+  });
+
   it('names a skipped backlog and an inconclusive final review in plain words', () => {
     expect(
       finalReviewEnd({

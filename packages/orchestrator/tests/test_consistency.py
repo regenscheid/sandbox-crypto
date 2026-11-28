@@ -536,7 +536,7 @@ async def test_a_reviewers_summary_and_checked_statements_hold_no_hidden_text(st
     statements = [p["checked"]["statement"] for k, p in records if k == "checked"]
     assert statements == ["The transcript is present.\nNothing else."]
     retry = [m for m in model.requests[-1] if m["role"] == "user"][-1]["content"]
-    assert retry.startswith("the summary holds U+200B")
+    assert retry.startswith("Your final output was refused: the summary holds U+200B")
 
 
 def test_value_finding_has_pinned_document_and_log_anchors(store) -> None:

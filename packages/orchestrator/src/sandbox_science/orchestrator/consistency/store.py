@@ -41,6 +41,7 @@ from sandbox_science.orchestrator.session_plans import SessionPlans
 from . import snapshot_reads
 from .actions import Earlier, plan_item
 from .models import (
+    DISPATCH_CALLS,
     FINAL_CITED_ENTRIES,
     FINAL_FEED_BYTES,
     FINAL_FEED_ITEMS,
@@ -153,14 +154,17 @@ def final_config(config: ReviewConfig) -> ReviewConfig:
     )
 
 
-def window_config(config: ReviewConfig, backlog: int) -> ReviewConfig:
+def window_config(config: ReviewConfig, backlog: int, calls: int | None = None) -> ReviewConfig:
     """The settings a checkpoint runs with when ``backlog`` new items wait after the
     watermark (CR-49): its window grows to hold them, up to ``WINDOW_GROWTH`` times its
     configured ``max_feed_items``, and its calls, time, context, bytes and any token cap
     grow in proportion, each within its ceiling; a backlog that fits the configured
-    window changes nothing."""
+    window changes nothing. Given the ``calls`` left in the project's hour, it grows only
+    as far as they cover (CR-31 as amended)."""
     base = config.max_feed_items
     items = min(backlog, base * WINDOW_GROWTH, _FEED_ITEMS_BOUND)
+    if calls is not None:
+        items = min(items, calls * base // config.max_turns)
     if items <= base:
         return config
     scale = items / base
@@ -184,6 +188,15 @@ def window_config(config: ReviewConfig, backlog: int) -> ReviewConfig:
         )
     # Validated as the runner will load it, so a grown window never stores what it refuses.
     return ReviewConfig.model_validate({**config.model_dump(), **update})
+
+
+def window_calls(config: ReviewConfig, items: int) -> int:
+    """The calls a review of ``items`` new items needs left in the project's hour to start
+    (CR-31 as amended): its calls scaled to its items as a grown window's are
+    (``window_config``), at least ``DISPATCH_CALLS``, never more than its own call limit
+    or the hour's. A re-check, which holds no new item, needs the least."""
+    scaled = math.ceil(config.max_turns * items / config.max_feed_items)
+    return min(max(DISPATCH_CALLS, scaled), config.max_turns, config.calls_per_hour)
 
 
 def _field_bound(name: str) -> int:
@@ -741,8 +754,9 @@ class ReviewStore:
         (``unreviewed_reasons``: how many meet each reason recorded), each range with its
         new items and its reasons, a range of no review item (actions and raw sources
         alone) left out; and the session's new items by how they were read (``items``:
-        ``reviewed`` whole, ``read_in_part``, ``not_read`` for nothing to read, by the
-        reviews' records, ``item_readings``), how many no review covered and how many
+        ``reviewed`` whole, ``read_in_part``, ``not_read`` for nothing to read, and the
+        files recorded by their hash, ``read_through_agent`` and ``read_by_reference``, by
+        the reviews' records, ``item_readings``), how many no review covered and how many
         predate recorded coverage: the position reviewed up to is no measure of coverage.
         Positions up to
         ``not_recorded_through`` were reviewed before reviews recorded their coverage: their
@@ -761,6 +775,8 @@ class ReviewStore:
                     "reviewed": 0,
                     "read_in_part": 0,
                     "not_read": 0,
+                    "read_through_agent": 0,
+                    "read_by_reference": 0,
                     "unreviewed": 0,
                     "not_recorded": 0,
                 },
@@ -791,7 +807,10 @@ class ReviewStore:
             earlier = snapshot_reads.items_in(db, project, session, [(1, unrecorded)])[0]
             readings = snapshot_reads.item_readings(db, project, session)
         read = [r for seq, r in readings.items() if seq > unrecorded]
-        whole, part, none = (read.count(name) for name in ("whole", "partial", "unread"))
+        whole, part, none, agent, hashed = (
+            read.count(name)
+            for name in ("whole", "partial", "unread", "agent_read", "by_reference")
+        )
         return {
             "reviewed_through": row[0] if row else 0,
             "feed_end": head,
@@ -807,7 +826,9 @@ class ReviewStore:
                 "reviewed": whole,
                 "read_in_part": part,
                 "not_read": none,
-                "unreviewed": total - whole - part - none - earlier,
+                "read_through_agent": agent,
+                "read_by_reference": hashed,
+                "unreviewed": total - whole - part - none - agent - hashed - earlier,
                 "not_recorded": earlier,
             },
             "not_recorded_through": unrecorded or None,
@@ -1097,15 +1118,18 @@ class ReviewStore:
     def confirmation_targets(self, project: str, session: str) -> list[tuple[str, int]]:
         """The findings whose queued re-check the session's next dispatch carries (CR-42):
         open or stale, its own or a stale one of another session queued for it (CR-44),
-        not math or suggestions, tried fewer than ``RECHECK_ATTEMPTS`` times by the
-        session's reviews, and not held by a running review. Each attempt that cannot
-        decide is recorded on the finding, a new revision, so the next dispatch tries it
-        again. All of them, read a page at a time; the snapshot admits what fits."""
+        not math or suggestions, and not held by a running review, whose session's reviews
+        have tried it fewer than ``RECHECK_ATTEMPTS`` times with a verdict, and fewer than
+        as many times that a limit, a failure or a restart ended (CR-42 as amended). Each
+        attempt that cannot decide is recorded on the finding, a new revision, so the next
+        dispatch tries it again. All of them, read a page at a time; the snapshot admits
+        what fits."""
         self.scope(project, session)
         found: list[tuple[str, int]] = []
         after = 0
         while True:
             with self.documents.control.read() as tx:
+                # A try recorded before tries were told apart counts as one with a verdict.
                 rows = tx.sql.execute(
                     "SELECT f.rowid,f.finding_id,f.revision FROM review_findings f WHERE "
                     "f.project=:project AND recheck IS NOT NULL "
@@ -1114,7 +1138,12 @@ class ReviewStore:
                     "AND status IN ('open','stale') "
                     "AND (SELECT count(*) FROM review_finding_history h JOIN review_runs r "
                     "ON r.review_id=h.review_id WHERE h.finding_id=f.finding_id "
-                    "AND h.answer='inconclusive' AND r.session=:session)<:attempts "
+                    "AND h.answer='inconclusive' AND r.session=:session "
+                    "AND coalesce(json_extract(h.recheck,'$.counted'),1))<:attempts "
+                    "AND (SELECT count(*) FROM review_finding_history h JOIN review_runs r "
+                    "ON r.review_id=h.review_id WHERE h.finding_id=f.finding_id "
+                    "AND h.answer='inconclusive' AND r.session=:session "
+                    "AND coalesce(json_extract(h.recheck,'$.stopped'),0))<:attempts "
                     "AND NOT EXISTS(SELECT 1 FROM review_confirmation_targets t JOIN "
                     "review_runs r USING(review_id) WHERE t.finding_id=f.finding_id "
                     "AND t.revision=f.revision AND r.state='running') "
@@ -1197,6 +1226,9 @@ class ReviewStore:
             classifier = {**(classifier or {}), "final": True, "recheck": True}
         if kind == "confirmation" and not targets and not (recheck_of is not None and dismissals):
             return None
+        if recheck_of is None and self._short(project, session, kind, config):
+            # No snapshot is planned while the hour has fewer calls than its window needs.
+            return None
         if kind == "checkpoint" and recheck_of is None:
             config = self._grown(project, session, config)
         plan = self._plan(
@@ -1248,13 +1280,33 @@ class ReviewStore:
 
     def _grown(self, project: str, session: str, config: ReviewConfig) -> ReviewConfig:
         """A checkpoint's settings for the backlog after the watermark (``window_config``),
-        or ``config`` while a failed window waits for its retry, whose window shrinks."""
+        grown only as far as the calls left in the project's hour cover, or ``config``
+        while a failed window waits for its retry, whose window shrinks."""
         with self.documents.control.read() as tx:
             window = snapshot_reads.dispatch_window(tx.sql, project, session)
             if window.retry is not None or window.failures:
                 return config
             waiting = snapshot_reads.backlog(tx.sql, project, session, window.watermark)
-        return window_config(config, waiting)
+            hourly, held = self._spent(tx.sql, project)
+        return window_config(config, waiting, config.calls_per_hour - hourly - held)
+
+    def _short(self, project: str, session: str, kind: ReviewType, config: ReviewConfig) -> bool:
+        """Whether the project's hour has fewer calls left than a review of ``kind`` would
+        need, which defers it (``_deferred``) before its snapshot is planned: a re-check
+        the least, an author-work review by the new items its configured window would hold,
+        at most; the review as planned is checked again when it is committed."""
+        with self.documents.control.write() as tx:
+            db = tx.sql
+            self._window(db, project, session)
+            items = 0
+            if kind != "confirmation":
+                window = snapshot_reads.dispatch_window(db, project, session)
+                (waiting,) = snapshot_reads.items_in(
+                    db, project, session, [(window.watermark + 1, window.end)]
+                )
+                shrink = 4 ** min(window.failures, 2)
+                items = min(waiting, max(1, config.max_feed_items // shrink))
+            return self._deferred(db, project, session, config, window_calls(config, items))
 
     def dispatch_failed(
         self,
@@ -1417,6 +1469,9 @@ class ReviewStore:
                     prior_items=PRIOR_ITEMS,
                     prior_bytes=PRIOR_BYTES,
                 )
+                # A file recorded by its hash comes with the agent's own reads of it, when
+                # they show all of it (CR-49 as amended).
+                pinned = [*pinned, *snapshot_reads.agent_reads(tx.sql, project, session, pinned)]
             planner.select_feed(selected_end, pinned)
         for index, row in enumerate(findings[:MAX_SNAPSHOT_FINDINGS]):
             if not planner.admitted(index):
@@ -1485,6 +1540,7 @@ class ReviewStore:
                 run=author_run,
                 viewed=snapshot_reads.viewed(db, project, session, viewed),
             )
+            pinned = [*pinned, *snapshot_reads.agent_reads(db, project, session, pinned)]
             known = snapshot_reads.recorded_unreviewed(db, project, session)
             left = [
                 found
@@ -1865,8 +1921,11 @@ class ReviewStore:
         ):
             return False
         final = (classifier or {}).get("final") is True
-        # A final review has a budget of its own; the hourly calls limit the run's others.
-        if not final and self._deferred(db, project, session, config):
+        # A final review has a budget of its own; the hourly calls limit the run's others,
+        # each starting only with the calls its window needs (CR-31 as amended).
+        if not final and self._deferred(
+            db, project, session, config, self._needs(db, project, session, plan, config)
+        ):
             return False
         db.execute(
             """INSERT INTO review_runs(review_id,project,session,kind,author_run,owner,state,
@@ -1978,23 +2037,34 @@ class ReviewStore:
         return True
 
     def _deferred(
-        self, db: sqlite3.Connection, project: str, session: str, config: ReviewConfig
+        self,
+        db: sqlite3.Connection,
+        project: str,
+        session: str,
+        config: ReviewConfig,
+        needed: int,
     ) -> bool:
-        """Whether the project's reviewer has no calls left this hour (lab 38): then no
-        review starts, and the session's work waits as one pending review, covering all of
-        it since the last, which the next safe point or run boundary starts once calls are
-        left. The first deferral of a pending review is recorded."""
-        hourly = db.execute(
-            "SELECT count(*) FROM review_calls WHERE project=? AND created>?",
-            (project, self.clock() - 3600),
-        ).fetchone()[0]
-        if hourly < config.calls_per_hour:
+        """Whether the project's hour has fewer calls left than the review needs
+        (``needed``, ``window_calls``; lab 38, CR-31 as amended): what the last hour's
+        calls and the project's running reviews hold is spent (``_spent``). Then no review
+        starts, and the session's work waits as one pending review, covering all of it
+        since the last, which the next safe point or run boundary starts once the calls
+        are left. A deferral is recorded once until a review is dispatched again, one the
+        user asked for included, with the calls it needs."""
+        hourly, held = self._spent(db, project)
+        if config.calls_per_hour - hourly - held >= needed:
             return False
-        first = db.execute(
-            "UPDATE review_windows SET requested=1 WHERE project=? AND session=? AND requested=0",
+        db.execute(
+            "UPDATE review_windows SET requested=1 WHERE project=? AND session=?",
             (project, session),
-        ).rowcount
-        if first:
+        )
+        said = self.review_log.recent(db, project, session, "review.deferred", 1)
+        started = self.review_log.recent(db, project, session, "review.dispatched", 1)
+        if (
+            not said
+            or (started and started[0].seq > said[0].seq)
+            or said[0].payload.get("reason") != "calls_per_hour"
+        ):
             # No review exists yet: the event is the session's.
             self.review_log.append(
                 db,
@@ -2002,10 +2072,51 @@ class ReviewStore:
                 project,
                 session,
                 session,
-                {"reason": "calls_per_hour", "calls": hourly, "limit": config.calls_per_hour},
+                {
+                    "reason": "calls_per_hour",
+                    "calls": hourly,
+                    "running": held,
+                    "needed": needed,
+                    "limit": config.calls_per_hour,
+                },
                 datetime.fromtimestamp(self.clock(), UTC),
             )
         return True
+
+    def _hourly(self, db: sqlite3.Connection, project: str) -> int:
+        """The project's reviewer calls in the last hour, over all its sessions."""
+        return int(
+            db.execute(
+                "SELECT count(*) FROM review_calls WHERE project=? AND created>?",
+                (project, self.clock() - 3600),
+            ).fetchone()[0]
+        )
+
+    def _spent(self, db: sqlite3.Connection, project: str) -> tuple[int, int]:
+        """What a review dispatched now cannot use of the project's hour: the calls of the
+        last hour, and those its running reviews whose owners hold their leases may still
+        make, each up to its own call limit (CR-31 as amended)."""
+        (held,) = db.execute(
+            "SELECT coalesce(sum(max(0,json_extract(config,'$.max_turns')-calls)),0) "
+            "FROM review_runs WHERE project=? AND state='running' AND lease_until>?",
+            (project, self.clock()),
+        ).fetchone()
+        return self._hourly(db, project), int(held)
+
+    @staticmethod
+    def _needs(
+        db: sqlite3.Connection,
+        project: str,
+        session: str,
+        plan: SnapshotPlan,
+        config: ReviewConfig,
+    ) -> int:
+        """The calls the planned review needs left in the project's hour (``window_calls``):
+        a re-check's the least, an author-work review's by the new items its window holds."""
+        if plan.kind == "confirmation":
+            return window_calls(config, 0)
+        (items,) = snapshot_reads.items_in(db, project, session, [(plan.first, plan.selected_end)])
+        return window_calls(config, items)
 
     def off(self, project: str, session: str, reason: str) -> bool:
         """Record that the session's reviews are off, and why, once: not when its latest
@@ -2369,7 +2480,8 @@ class ReviewStore:
         be copied, an observation left out for its size (``omitted``) or one that was not
         observed (CR-50); and whether the review had nothing else to read: a re-check
         given any such item, or a window whose new items are all such. An item cut short,
-        which keeps its head and tail, is read."""
+        which keeps its head and tail, is read; so is a window's file recorded by its hash,
+        by reference (``_by_hash``), but not a re-check's, whose places are read whole."""
         rows = [
             evidence
             for (evidence,) in db.execute(
@@ -2383,14 +2495,41 @@ class ReviewStore:
         if not rows or run["kind"] == "confirmation":
             return rows, bool(rows)
         window = {e for _, copies in ReviewStore._window_items(db, run) for e in copies}
-        unread = [evidence for evidence in rows if evidence in window]
+        hashed = ReviewStore._by_hash(db, run["review_id"])
+        unread = [evidence for evidence in rows if evidence in window and evidence not in hashed]
         return unread, bool(window) and window <= set(unread)
+
+    @staticmethod
+    def _by_hash(db: sqlite3.Connection, review: str) -> dict[str, str | None]:
+        """The files the review holds that the artifact store recorded by their hash, their
+        bytes not kept (``hash_only``, CR-49 as amended), each by its evidence ID, with the
+        ``agent_read`` item the review was given of it, the agent's own reads, or None:
+        read by reference."""
+        given = {
+            dump(stored_json(locator).get("agent_read")): evidence
+            for evidence, locator in db.execute(
+                "SELECT evidence_id,locator FROM review_evidence WHERE review_id=? "
+                "AND kind='agent_read'",
+                (review,),
+            )
+        }
+        found: dict[str, str | None] = {}
+        for evidence, locator in db.execute(
+            "SELECT evidence_id,locator FROM review_evidence WHERE review_id=? AND "
+            "kind='artifact' AND json_extract(payload,'$.availability')='hash_only'",
+            (review,),
+        ):
+            pinned = cast(Json, stored_json(locator).get("artifact") or {})
+            key = dump({k: pinned.get(k) for k in ("artifact_id", "revision", "sha256")})
+            found[evidence] = given.get(key)
+        return found
 
     @staticmethod
     def _examined(db: sqlite3.Connection, review: str) -> set[str]:
         """The evidence the reviewer examined: what it read, and what a call of its that
         succeeded named, a checked claim's evidence, a finding's or a decision's anchors,
-        an image it viewed or a citation's source."""
+        an image it viewed or a citation's source. A file recorded by its hash is examined
+        when the agent's reads of it are."""
         found = {
             evidence
             for (evidence,) in db.execute(
@@ -2422,6 +2561,11 @@ class ReviewStore:
                     if isinstance(a, dict)
                 )
             found.update(n for n in named if isinstance(n, str))
+        found.update(
+            evidence
+            for evidence, read in ReviewStore._by_hash(db, review).items()
+            if read is not None and read in found
+        )
         return found
 
     def _coverage(
@@ -2438,11 +2582,13 @@ class ReviewStore:
         it covered none, and ``from``, the first it covered; the new items it covered,
         those it left unreviewed, those it examined, those cut short or with nothing to
         read (``partial``), and of these the ones with nothing to read (``unread``,
-        ``_unread``). Without a verdict it covered none. With one, a new item is covered when the
-        reviewer did not name it unreviewed and, when only what it examined counts,
-        examined it (``_examined``). A checkpoint covers its window in feed order, up to
-        the first item it did not cover; a final review newest first, back to the first it
-        did not cover (CR-48)."""
+        ``_unread``), and the files recorded by their hash, read through the agent's own
+        reads (``agent_read``) or by reference (``by_reference``, ``_by_hash``). Without a
+        verdict it covered none. With one, a new item is covered when the reviewer did not
+        name it unreviewed and, when only what it examined counts, examined it
+        (``_examined``). A checkpoint covers its window in feed order, up to the first item
+        it did not cover; a final review newest first, back to the first it did not cover
+        (CR-48)."""
         items = self._window_items(db, run)
         final = is_final(run)
         examined = self._examined(db, run["review_id"])
@@ -2481,12 +2627,15 @@ class ReviewStore:
             )
             if evidence in window
         ]
+        hashed = {e: read for e, read in self._by_hash(db, run["review_id"]).items() if e in window}
         return {
             "through": through,
             "from": first,
             "end": run["end_seq"],
             "partial": partial,
             "unread": ReviewStore._unread(db, run)[0],
+            "agent_read": [e for e, read in hashed.items() if read is not None],
+            "by_reference": [e for e, read in hashed.items() if read is None],
             "verdict": verdict,
             "examined_only": examined_only,
             "covered": covered,
@@ -2505,7 +2654,10 @@ class ReviewStore:
         summary: str,
     ) -> None:
         """Record each re-check this review held and did not answer as inconclusive, and
-        why: it was capped, failed, or gave no answer with a valid anchor (CR-42)."""
+        why: it was capped, failed, or gave no answer with a valid anchor (CR-42). Only a
+        review that reached a verdict uses up one of a finding's tries; one a limit, a
+        failure or a restart ended counts toward a bound of its own, but not one the
+        project's hourly calls capped, which should not have started (CR-42 as amended)."""
         from .findings import Findings
 
         findings = Findings(self)
@@ -2513,6 +2665,9 @@ class ReviewStore:
             f"The re-check ended {outcome} without an answer with a valid anchor: {summary}",
             2000,
         )
+        counted = outcome in ("passed", "findings", "inconclusive")
+        config = ReviewConfig.model_validate_json(run["config"])
+        hour = outcome == "capped" and self._hourly(db, project) >= config.calls_per_hour
         for finding, revision in db.execute(
             "SELECT finding_id,revision FROM review_confirmation_targets WHERE review_id=? "
             "ORDER BY rowid",
@@ -2521,7 +2676,9 @@ class ReviewStore:
             # A target may be a stale finding of an earlier session (CR-44).
             current = findings.load_in(db, project, finding)
             if current["revision"] == revision:
-                findings.inconclusive(db, run, current, why)
+                findings.inconclusive(
+                    db, run, current, why, counted=counted, stopped=not counted and not hour
+                )
 
     def recover(self, project: str, session: str) -> int:
         """Drop only expired owners, never another live harness process's review."""
@@ -2592,10 +2749,7 @@ class ReviewStore:
             ):
                 raise DocumentError(CONFLICT, "reviewer rubric version changed before reservation")
             config = ReviewConfig.model_validate_json(found["config"])
-            count = db.execute(
-                "SELECT count(*) FROM review_calls WHERE project=? AND created>?",
-                (project, self.clock() - 3600),
-            ).fetchone()[0]
+            count = self._hourly(db, project)
             if found["calls"]:
                 # The prompt's provenance is the review's, recorded with its first call.
                 pin = None
@@ -2640,10 +2794,7 @@ class ReviewStore:
         found = self.run(project, session, review)
         config = ReviewConfig.model_validate(found["config"])
         with self.documents.control.read() as tx:
-            hourly = tx.sql.execute(
-                "SELECT count(*) FROM review_calls WHERE project=? AND created>?",
-                (project, self.clock() - 3600),
-            ).fetchone()[0]
+            hourly = self._hourly(tx.sql, project)
         left = [(config.max_turns - found["calls"], "calls")]
         if not is_final(found):
             left.append((config.calls_per_hour - hourly, "calls_per_hour"))
@@ -2658,10 +2809,7 @@ class ReviewStore:
         found = self.run(project, session, review)
         config = ReviewConfig.model_validate(found["config"])
         with self.documents.control.read() as tx:
-            hourly = tx.sql.execute(
-                "SELECT count(*) FROM review_calls WHERE project=? AND created>?",
-                (project, self.clock() - 3600),
-            ).fetchone()[0]
+            hourly = self._hourly(tx.sql, project)
         used = max(found["estimated_tokens"], found["input_tokens"] + found["output_tokens"])
         calls = f"after {found['calls']} {'call' if found['calls'] == 1 else 'calls'}"
         if found["state"] != "running":
@@ -2975,6 +3123,10 @@ class ReviewStore:
                 if copied is not None:
                     source = copied
                     # An empty source remains exact; exposure is recorded separately.
+            elif item["kind"] == "agent_read" and isinstance(item["payload"].get("text"), str):
+                # The agent's report of a file recorded by its hash, which the result
+                # labels as the agent's (CR-49 as amended).
+                source = item["payload"]["text"]
 
         result: Json = {
             "evidence": evidence,
@@ -2990,6 +3142,8 @@ class ReviewStore:
             result["source_sha256"] = locator.get("artifact", {}).get("sha256")
             result["availability"] = item["payload"].get("availability")
             result["locator"]["empty_source"] = source == "" and item["complete"]
+        if item["kind"] == "agent_read":
+            result["reported"] = item["payload"].get("label")
         result["locator"]["returned_characters"] = len(result["text"])
         result["locator"]["total_characters"] = len(source)
         if owner is None:

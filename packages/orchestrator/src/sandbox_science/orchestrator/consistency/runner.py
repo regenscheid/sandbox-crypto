@@ -109,6 +109,26 @@ class Checked(Contract):
     evidence: tuple[str, ...] = Field(min_length=1, max_length=16)
 
 
+REFUSED_ERRORS: Final = 4
+"""The most of a refused final output's errors its retry and its summary name."""
+
+
+def why_refused(error: ValidationError | DocumentError) -> str:
+    """Why the reviewer's final output was refused, in a line: each field and what was
+    wrong with it, as the check found it, without the output's own text, at most
+    ``REFUSED_ERRORS`` of them and 500 characters."""
+    if isinstance(error, DocumentError):
+        return clipped(error.message, 500)
+    found = error.errors(include_url=False, include_context=False, include_input=False)
+    parts = [
+        ": ".join(part for part in (".".join(str(p) for p in e["loc"]), e["msg"]) if part)
+        for e in found[:REFUSED_ERRORS]
+    ]
+    if len(found) > REFUSED_ERRORS:
+        parts.append(f"and {len(found) - REFUSED_ERRORS} more")
+    return clipped("; ".join(parts), 500)
+
+
 def schema(name: str, description: str, properties: Json, required: list[str]) -> ToolSpec:
     return ToolSpec(
         name,
@@ -660,7 +680,6 @@ class ReviewerRunner:
                 messages.extend(framed(viewed) for viewed in self.viewed)
                 self.viewed.clear()
                 continue
-            refusal = ""
             try:
                 finish = ReviewerFinish.model_validate_json(content)
                 finish = finish.model_copy(
@@ -668,19 +687,20 @@ class ReviewerRunner:
                 )
             except (ValidationError, DocumentError) as error:
                 invalid += 1
+                # What was wrong, field by field, without the output itself (CR-33).
+                why = why_refused(error)
                 if invalid > 1:
                     await self._finish(
-                        "failed", "The reviewer returned invalid final output after one retry."
+                        "failed",
+                        f"The reviewer returned invalid final output after one retry: {why}.",
                     )
                     return
-                if isinstance(error, DocumentError):
-                    refusal = f"{error.message}. "
                 messages.append(
                     {
                         "role": "user",
                         "content": (
-                            f"{refusal}Return the required JSON outcome, summary and "
-                            "cap_reached fields."
+                            f"Your final output was refused: {why}. Return only the JSON "
+                            "outcome, summary and cap_reached fields, with unreviewed if any."
                         ),
                     }
                 )

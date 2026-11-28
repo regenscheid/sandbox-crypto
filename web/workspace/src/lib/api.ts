@@ -197,13 +197,16 @@ export interface FinalReviewSummary {
   /** The ranges left unreviewed, the first 16, each with its new items and why. */
   unreviewed?: { start: number; end: number; items?: number; reasons?: string[] }[];
   /** The session's new items by how the reviews read them: whole, in part, or with
-   * nothing to read; how many no review covered; how many predate recorded coverage.
+   * nothing to read; files recorded by their hash, read through the agent's own reads or
+   * by reference; how many no review covered; how many predate recorded coverage.
    * The position reviewed up to is no measure. */
   items?: {
     total: number;
     reviewed: number;
     read_in_part?: number;
     not_read?: number;
+    read_through_agent?: number;
+    read_by_reference?: number;
     unreviewed: number;
     not_recorded: number;
     working_files_deleted?: number;

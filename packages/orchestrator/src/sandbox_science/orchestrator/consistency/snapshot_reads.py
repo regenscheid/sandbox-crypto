@@ -7,6 +7,7 @@ These reads own no review transaction, lease, watermark update or call accountin
 from __future__ import annotations
 
 import bisect
+import hashlib
 import json
 import sqlite3
 from collections.abc import Sequence
@@ -330,6 +331,116 @@ def feed_items(
 _FOLDED = "(kind='action' OR (kind='source' AND source_key NOT GLOB 'quoted:*'))"
 """Feed rows that are not items one by one: actions, which the actions item lists, and
 raw sources, which only a quote brings in."""
+AGENT_READ_BYTES: Final = 1024 * 1024
+"""The most bytes of the agent's own reads one snapshot is given, of files the artifact
+store recorded by their hash (``agent_reads``); a file past it is read by reference."""
+AGENT_READ: Final = (
+    "Reported by the agent, not read by the platform: what the session's read_file calls "
+    "showed of this file, put together from their tool records, which show every byte of "
+    "it; the platform kept none of its bytes. Its SHA-256 matches the hash recorded for "
+    "the revision, which the sandbox reported and the platform cannot check."
+)
+"""How an ``agent_read`` item says what it is."""
+
+
+def agent_reads(
+    db: sqlite3.Connection, project: str, session: str, items: Sequence[EvidenceItem]
+) -> list[EvidenceItem]:
+    """For each artifact among ``items`` the store recorded by its hash, its bytes not kept
+    (``hash_only``), what the session's runs' ``read_file`` calls showed of it, when they
+    show every byte from its start to its end and the text has the revision's SHA-256
+    (CR-49 as amended): an ``agent_read`` item, the agent's report, labelled as one
+    (``AGENT_READ``), which the platform did not read; at most ``TEXT_BYTES`` a file and
+    ``AGENT_READ_BYTES`` in all. Reads that show part of it count when together they show
+    all of it; a file they do not is read by reference."""
+    from .artifacts import TEXT_BYTES
+
+    found: list[EvidenceItem] = []
+    given: set[str] = set()
+    room = AGENT_READ_BYTES
+    for item in items:
+        payload = stored_json(item.payload) if item.kind == "artifact" else {}
+        reference = cast(Json, payload.get("reference") or {})
+        sha256, size = reference.get("sha256"), reference.get("size")
+        revision = {k: reference.get(k) for k in ("artifact_id", "revision", "sha256")}
+        if (
+            payload.get("availability") != "hash_only"
+            or not isinstance(sha256, str)
+            or type(size) is not int
+            or not 0 < size <= min(TEXT_BYTES, room)
+            or dump(revision) in given
+        ):
+            continue
+        shown = _read_whole(db, project, session, sha256, size)
+        if shown is None:
+            continue
+        text, reads = shown
+        room -= size
+        given.add(dump(revision))
+        locator = {"agent_read": revision, "reported_by": "agent"}
+        record = {
+            "reported_by": "agent",
+            "label": AGENT_READ,
+            "hash": "matches",
+            "reads": reads,
+            "text": text,
+        }
+        encoded = dump(record)
+        found.append(EvidenceItem("agent_read", dump(locator), encoded, digest(encoded), 1))
+    return found
+
+
+def _read_whole(
+    db: sqlite3.Connection, project: str, session: str, sha256: str, size: int
+) -> tuple[str, list[Json]] | None:
+    """The text the session's ``read_file`` calls showed of the file whose SHA-256 is
+    ``sha256``, every byte from 0 to ``size`` put in its place, and each read it took (its
+    archive message, run and path); None when they leave a byte out, or the bytes they
+    showed have another hash or are not UTF-8. A read whose bytes disagree with those an
+    earlier one showed is not taken."""
+    whole, seen = bytearray(size), bytearray(size)
+    reads: list[Json] = []
+    for message, detail, label, run, content in db.execute(
+        "SELECT s.message_id,s.detail,s.label,m.run,m.content FROM source_reads s "
+        "JOIN archive_messages m ON m.project=s.project AND m.message_id=s.message_id "
+        "WHERE s.project=? AND s.session=? AND s.kind='file' AND s.source=? "
+        "AND s.tool='read_file' ORDER BY s.rowid",
+        (project, session, sha256),
+    ):
+        text = _read_text(content)
+        ranges = cast(list[object], stored_json(detail).get("ranges") or [])
+        shown = cast(list[object], ranges[0]) if len(ranges) == 1 else []
+        if text is None or len(shown) != 2 or not all(type(n) is int for n in shown):
+            continue
+        start, end = cast(list[int], shown)
+        raw = text.encode()
+        if end - start != len(raw) or not 0 <= start < end <= size:
+            continue
+        if any(seen[i] and whole[i] != raw[i - start] for i in range(start, end)):
+            continue
+        whole[start:end], seen[start:end] = raw, b"\x01" * len(raw)
+        reads.append({"message": message, "run": run, "path": label})
+    if 0 in seen or hashlib.sha256(whole).hexdigest() != sha256:
+        return None
+    try:
+        return whole.decode("utf-8"), reads
+    except UnicodeDecodeError:
+        return None
+
+
+def _read_text(content: str | None) -> str | None:
+    """The text a ``read_file`` result showed, as the model got it: its ``content``, under
+    ``tool_result`` when notices rode on it; None for a result cut short or not JSON."""
+    try:
+        found: object = json.loads(content or "")
+        if isinstance(found, dict):
+            inner = cast(Json, found).get("tool_result")
+            if isinstance(inner, str):
+                found = json.loads(inner)
+    except (ValueError, RecursionError):
+        return None
+    shown = cast(Json, found).get("content") if isinstance(found, dict) else None
+    return shown if isinstance(shown, str) else None
 
 
 def backlog(db: sqlite3.Connection, project: str, session: str, after: int) -> int:
@@ -760,15 +871,17 @@ def merged(ranges: Sequence[tuple[int, int]]) -> list[tuple[int, int]]:
     return found
 
 
-_READINGS: Final = {"unread": 0, "partial": 1, "whole": 2}
+_READINGS: Final = {"unread": 0, "by_reference": 1, "partial": 2, "agent_read": 3, "whole": 4}
 """How an item was read, worst first: the best reading of an item counts."""
 
 
 def item_readings(db: sqlite3.Connection, project: str, session: str) -> dict[int, str]:
     """How the session's author-work reviews read each new item they covered, by its feed
-    position: ``whole``, ``partial`` (cut short) or ``unread`` (nothing to read), the
-    best of its readings, as each review's coverage record names its items (CR-49 as
-    amended); a record from before coverage named items covers its range whole."""
+    position: ``whole``, ``partial`` (cut short), ``unread`` (nothing to read), or for a
+    file recorded by its hash, ``agent_read`` (through the agent's own reads of it) or
+    ``by_reference``, the best of its readings, as each review's coverage record names its
+    items (CR-49 as amended); a record from before coverage named items covers its range
+    whole."""
     found: dict[int, str] = {}
     for review, start, end, payload in db.execute(
         "SELECT r.review_id,r.start_seq,r.end_seq,c.payload FROM review_runs r "
@@ -784,6 +897,11 @@ def item_readings(db: sqlite3.Connection, project: str, session: str) -> dict[in
         covered = set(cast(list[str], coverage.get("covered") or []))
         partial = set(cast(list[str], coverage.get("partial") or []))
         unread = set(cast(list[str], coverage.get("unread") or []))
+        hashed = {
+            evidence: name
+            for name in ("by_reference", "agent_read")
+            for evidence in cast(list[str], coverage.get(name) or [])
+        }
         readings: dict[int, str] = {}
         if not covered:
             for (seq,) in db.execute(
@@ -801,7 +919,9 @@ def item_readings(db: sqlite3.Connection, project: str, session: str) -> dict[in
             if evidence not in covered:
                 continue
             reading = (
-                "unread" if evidence in unread else "partial" if evidence in partial else "whole"
+                "unread"
+                if evidence in unread
+                else hashed.get(evidence) or ("partial" if evidence in partial else "whole")
             )
             seq = int(seq)
             if _READINGS[reading] > _READINGS.get(readings.get(seq, ""), -1):

@@ -26,7 +26,8 @@ first revision and its fix names the second, which the snapshots hold. The final
 setting (CR-48) changed them once more, by the configuration digest the run records, and
 ``sandbox-consistency-13`` again, with the user's request pinned in every snapshot, and
 ``sandbox-consistency-14``, and ``sandbox-consistency-15``, with the user's answers to the
-agent's questions as the user's instructions."""
+agent's questions as the user's instructions, and ``sandbox-consistency-16``, with files
+recorded by their hash and an answer that finishes short of what was asked."""
 
 from __future__ import annotations
 
@@ -56,9 +57,9 @@ from .test_consistency import store as store
 
 GOLDEN = {
     # Author and fallback windows now include recent prior evidence for boundary checks.
-    "author": "c954d47adcef18b6bcd78a6bc29d3fd13255bb170f16721d2e2ffea9e6fcb241",
-    "confirmation": "d16dc9306a1398ed570bd3da382b0fc0e23db0c6e0fd6337eb7b8d73bcdec18d",
-    "fallback": "26d548bb7d91f4698d3768f455e823a98d56389188690fb5e735ba8237e878d4",
+    "author": "c00f675982e8854cdbb18f211d0cb4943919b3fab87b0f6a2aa0a7ebd8d3dd31",
+    "confirmation": "7d94aac236e594ecef0470f61805fe7f7925d5c31b86ff90c03e5b86847fa84c",
+    "fallback": "63d952dbfb7df7ca8cdc0d851b135f5ce47ca769c230046699b19fcb5c23f092",
 }
 
 
