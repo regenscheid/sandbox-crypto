@@ -23,7 +23,8 @@ from typing import Any, cast
 
 import pytest
 
-from sandbox_science.contracts import SYSTEM_CLOCK, Clock
+from sandbox_science.contracts import SYSTEM_CLOCK, Clock, wait_or_sleep
+from sandbox_science.orchestrator import chat as chat_module
 from sandbox_science.orchestrator import cli
 from sandbox_science.orchestrator import service as service_module
 from sandbox_science.orchestrator.artifact_publisher import ArtifactPublisher
@@ -798,12 +799,50 @@ class Suspended:
         await asyncio.sleep(seconds)
 
 
+class Looks:
+    """The waits of a run's lease loop between its looks at the lease (``session_lease``),
+    held until the test lets them pass: which of the run's checks sees a takeover first,
+    its lease loop's or its next call's, is then the test's choice, not the machine's."""
+
+    def __init__(self) -> None:
+        self.allowed = asyncio.Event()
+
+    async def wait(self, clock: Clock, stopping: asyncio.Event, seconds: float) -> bool:
+        if not self.allowed.is_set():
+            waits = [asyncio.ensure_future(event.wait()) for event in (self.allowed, stopping)]
+            try:
+                await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for waiting in waits:
+                    waiting.cancel()
+                await asyncio.gather(*waits, return_exceptions=True)
+        return await wait_or_sleep(clock, stopping, seconds)
+
+
+@pytest.mark.parametrize(
+    "first",
+    [
+        "lease",
+        pytest.param(
+            "call",
+            marks=pytest.mark.xfail(
+                strict=True,
+                reason="T1-3: a run whose next call sees the takeover before its lease loop "
+                "does fails as a harness error (chat.py:277-300) and its work is left "
+                "persistence_error, where a lost lease stops it interrupted (patch routed)",
+            ),
+        ),
+    ],
+)
 async def test_a_run_that_lost_its_session_after_a_suspend_makes_no_effect(
-    harness: Harness,
+    harness: Harness, monkeypatch: pytest.MonkeyPatch, first: str
 ) -> None:
-    """RS-5: after a suspend, another holder may take the session; the old run's next
-    effect is refused, and it stops."""
-    wall, gate = Suspended(), Gate()
+    """RS-5, RS-12: after a suspend, another holder may take the session. Whichever of the
+    old run's checks sees that first, its lease loop's next look or its next call's, the
+    run makes no effect, asks its model nothing more, and stops as a run that lost its
+    lease does: ``interrupted``, the cause its work keeps for recovery to read."""
+    wall, gate, looks = Suspended(), Gate(), Looks()
+    monkeypatch.setattr(chat_module, "wait_or_sleep", looks.wait)
     marker = harness.tmp / "after-the-takeover"
     post(harness, "m-1", "Run a command.")
     async with serving(
@@ -819,14 +858,19 @@ async def test_a_run_that_lost_its_session_after_a_suspend_makes_no_effect(
         assert lease is not None
         wall.offset = 30.0  # the machine slept: by wall time the lease expired
         other.acquire(PROJECT, SESSION, "second-run", "second-holder")
+        if first == "lease":
+            looks.allowed.set()  # its lease loop looks while its model call still waits
+            await eventually(lambda: other.ended(PROJECT, SESSION, lease.run), timeout=30)
         gate.release.set()  # the old run's model call returns, asking for a shell command
-        await eventually(lambda: other.ended(PROJECT, SESSION, lease.run), timeout=10)
+        await eventually(lambda: other.ended(PROJECT, SESSION, lease.run), timeout=30)
         stopped = [e.data for e in other.events(PROJECT, SESSION, lease.run) if e.kind == "stopped"]
+        work = WorkRecords(ProjectStore(harness.state).control).for_run(PROJECT, SESSION, lease.run)
         other.release(PROJECT, SESSION, "second-holder")
     assert not marker.exists()
-    assert [data["stopped"] for data in stopped] == ["error"]  # it stopped at the call
-    assert [data["failure"] for data in stopped] == ["harness"]
     assert len(harness.gateway.main) == 1  # and asked its model nothing more
+    assert [(data["stopped"], data["failure"]) for data in stopped] == [("interrupted", None)]
+    assert work is not None
+    assert work.reason == "interrupted"
 
 
 async def test_a_cancel_as_the_run_closes_leaves_its_answer_and_record(
