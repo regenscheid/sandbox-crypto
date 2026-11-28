@@ -2448,6 +2448,9 @@ HANDOVERS: Final[list[Walk]] = [
     Walk("a-task-the-platform-accepted-is-told-so-when-taken-over"),
     Walk("a-second-take-over-names-the-run-that-held-the-task"),
     Walk("a-plain-message-to-an-earlier-trees-returned-task-names-the-take-over"),
+    Walk("a-later-main-run-takes-over-a-returned-task-awaiting-review"),
+    Walk("a-task-in-its-own-environment-is-taken-over-in-a-new-one"),
+    Walk("a-taken-over-tasks-report-to-its-parent-reaches-the-later-run"),
 ]
 """A follow-up the user sends after an answer ended its tree: the session's next main run
 finds the task it is about (``delegation_status`` scope session) and takes it over
@@ -2785,6 +2788,41 @@ async def walk_handover(row: Walk, harness: Harness, verdicts: Verdicts) -> None
                 == [(name(first), name(second)), (name(second), name(third))],
                 handovers_of(harness, task),
             )
+        case "a-taken-over-tasks-report-to-its-parent-reaches-the-later-run":
+            # The reopened task reports to its parent: the message reaches the later run,
+            # whose next model call carries it, not the run that delegated the task.
+            task, first = await accepted_earlier(harness)
+            report = "The table for a = 9..16 is done; a^16 = 1 throughout."
+            _, later = await drive(
+                harness,
+                "later",
+                [*follow_on(task), Reply(FINAL)],
+                routed={
+                    TASK_TEXT: [
+                        Reply(calls=[call("read_file", path=TABLE)]),
+                        Reply(calls=[call("message_parent", text=report)]),
+                        Reply(calls=[call("submit_result", **SECOND)]),
+                        Reply("Done again."),
+                    ]
+                },
+            )
+            store = ProjectStore(harness.state)
+            try:
+                with store.control.read() as tx:
+                    found_message = tx.sql.execute(
+                        "SELECT recipient_delegation, delivered_run FROM agent_messages "
+                        "WHERE project_id=? AND session_id=? AND body=?",
+                        (PROJECT, SESSION, report),
+                    ).fetchone()
+            finally:
+                store.close()
+            verdicts.check(
+                "routed",
+                found_message is not None
+                and found_message[0] is None
+                and found_message[1] == name(later),
+                (found_message, name(first), name(later)),
+            )
         case "the-new-parent-reviews-the-taken-over-tasks-next-result":
             task, _, later = await taken_over_flow(harness)
             runs = sorted(
@@ -3069,20 +3107,80 @@ def ledger_claim(harness: Harness) -> None:
     "row", [pytest.param(r, id=r.name, marks=marks(r.known)) for r in HANDOVERS]
 )
 async def test_a_task_is_taken_over(
-    row: Walk, delegating: Harness, monkeypatch: pytest.MonkeyPatch
+    row: Walk, delegating: Harness, service: ChildService, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     verdicts = Verdicts(row.known)
     if row.name.startswith("each-tree-reviews-the-results"):
         await review_intake_by_tree(delegating, verdicts, monkeypatch)
     elif row.name in AWAITING:
         await walk_awaiting(row, delegating, verdicts, monkeypatch)
+    elif row.name.startswith("a-task-in-its-own-environment-is-taken-over"):
+        await own_environment_taken_over(delegating, verdicts, service)
     else:
         await walk_handover(row, delegating, verdicts)
     verdicts.settle()
 
 
+async def own_environment_taken_over(
+    harness: Harness, verdicts: Verdicts, service: ChildService
+) -> None:
+    """The first tree accepts a task that worked in an environment of its own, which its
+    acceptance releases; the later run takes it over, and the task works in a new one,
+    seeded with its write area as the session holds it, keyed by the reopening's run,
+    where it finds its table, and is told what did not survive (PD-46 as built)."""
+    configure(harness, depth=1, child_environments="tasks")
+    _, first = await drive(
+        harness,
+        "root",
+        [
+            Reply(calls=[call("delegate", task=TASK_TEXT)]),
+            waiting(),
+            on_first("accept_delegation"),
+            Reply(FINAL),
+        ],
+        routed={
+            TASK_TEXT: [
+                Reply(calls=[call("write_file", path=TABLE, content="1 1 1 1 1 1 1 1\n")]),
+                Reply(calls=[call("submit_result", **FIRST)]),
+                Reply("Done."),
+            ]
+        },
+    )
+    (task,) = started(first)
+    _, later = await drive(harness, "later", [*follow_on(task), Reply(FINAL)], routed=AGAIN)
+    runs = runs_of(harness, task)
+    verdicts.check("taken", handovers_of(harness, task) == [(name(first), name(later))], task)
+    verdicts.check("taken", len(runs) == 2, [r.run_id for r in runs])
+    if len(runs) != 2:
+        return
+    seeded = [r for r in service.requests if r.seeds]
+    verdicts.check(
+        "environment",
+        [(r.delegation_id, r.seeds) for r in seeded]
+        == [(f"{task}.{runs[1].run_id}", (f"work/{task}",))],
+        seeded,
+    )
+    verdicts.check(
+        "environment",
+        runs[0].context.environment_id != runs[1].context.environment_id
+        and runs[1].context.environment_id in {c.environment_id for c in service.made.values()},
+        (runs[0].context.environment_id, runs[1].context.environment_id),
+    )
+    told = json.dumps(own(runs[1]))
+    verdicts.check(
+        "told",
+        "took the task over" in told and "you work in a new one made from the session's" in told,
+        told[:2000],
+    )
+    read = tool_results(runs[1])[0]
+    verdicts.check("files", "1 1 1 1" in json.dumps(read), read)
+
+
 AWAITING: Final = frozenset(
-    {"a-plain-message-to-an-earlier-trees-returned-task-names-the-take-over"}
+    {
+        "a-plain-message-to-an-earlier-trees-returned-task-names-the-take-over",
+        "a-later-main-run-takes-over-a-returned-task-awaiting-review",
+    }
 )
 """The rows whose earlier tree ends with its task's result unreviewed (``awaiting_earlier``)."""
 
@@ -3143,6 +3241,36 @@ async def walk_awaiting(
                 message,
             )
             nothing_taken(verdicts, harness, task, name(first), 1)
+        case "a-later-main-run-takes-over-a-returned-task-awaiting-review":
+            _, later = await drive(harness, "later", [*follow_on(task), Reply(FINAL)], routed=AGAIN)
+            runs = runs_of(harness, task)
+            verdicts.check(
+                "taken", handovers_of(harness, task) == [(name(first), name(later))], task
+            )
+            told = json.dumps(own(runs[1])) if len(runs) == 2 else ""
+            verdicts.check(
+                "told",
+                f"Run {first.run_id}, which delegated this task, has ended with the result "
+                "you returned unreviewed"
+                in told
+                and "Where you worked was kept while your result awaited review" in told,
+                told[:2000],
+            )
+            read = tool_results(runs[1])[0] if len(runs) == 2 else {}
+            verdicts.check("files", "1 1 1 1" in json.dumps(read), read)
+            store = ProjectStore(harness.state)
+            try:
+                reviews = DelegationRecords(store.control).reviews(PROJECT, SESSION, task)
+            finally:
+                store.close()
+            # Its first result was reopened before any review closed it; its second is the
+            # later run's, which accepted it.
+            verdicts.check(
+                "review",
+                [(r.number, r.review, r.review_reason) for r in reviews]
+                == [(2, "accepted", "parent")],
+                reviews,
+            )
         case _:
             raise AssertionError(row.name)
 
