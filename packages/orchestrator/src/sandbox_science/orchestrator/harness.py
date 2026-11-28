@@ -1734,6 +1734,7 @@ class Harness:
             placement=self.placement(admitted),
             release_kernel=release_kernel,
             notify=accepted if depth == 0 else None,
+            tier_refusal=self.child_tier_refusal,
         )
 
     async def child_tier_refusal(self, environment_id: str) -> str | None:

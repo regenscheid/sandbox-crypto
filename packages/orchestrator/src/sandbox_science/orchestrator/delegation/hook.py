@@ -360,10 +360,13 @@ class Delegations(TurnHook):
         placement: ChildPlacement | None = None,
         release_kernel: Callable[[str], Awaitable[object]] | None = None,
         notify: Callable[[dict[str, object]], Awaitable[None]] | None = None,
+        tier_refusal: Callable[[str], Awaitable[str | None]] | None = None,
     ) -> None:
         """``release_kernel`` stops the kernels of a closed task in the session's
         environment (PD-46); ``notify`` tells the user of the tasks the platform accepted
-        for a main run. ``offer`` says whether the run gets the tools; ``max_turns`` initializes the
+        for a main run; ``tier_refusal`` says why a child environment may not run the
+        project's work, its isolation tier in effect below the minimum (CE-10), ``None``
+        when it may. ``offer`` says whether the run gets the tools; ``max_turns`` initializes the
         parent's remaining calls; children get their role's configured turn allowance.
         ``wake`` returns once the user writes to the session, which ends a wait;
         Nothing is reserved for a child: its tokens and turns are soft caps its resource
@@ -410,6 +413,9 @@ class Delegations(TurnHook):
         child shares the session's environment."""
         self.release_kernel = release_kernel
         self.notify = notify
+        self.tier_refusal = tier_refusal
+        """The isolation check a child environment's run starts with, which a reopening's
+        new environment meets before the reopening commits; without it, none."""
         self.connectors: Connectors | None = None
         """The run's own connectors, which a task brief's narrowing must stay within
         (DA-6): the harness sets them with the run's toolbox; ``None`` without any."""
@@ -1118,8 +1124,10 @@ class Delegations(TurnHook):
         ``run`` and seeded with the task's write area as the session holds it now, its
         hand-back folder left out, so that the task finds its files where they are; or why
         it can have none, which refuses the reopening. A new one is waited for until the
-        worker makes it ready: one that never is refuses the reopening, saying so, and the
-        task stays accepted. The worker keeps one environment a key, whatever its phase, so
+        worker makes it ready, and its isolation tier in effect is then checked as a run's
+        start checks it (``tier_refusal``, CE-10): one that never is ready, or cannot run
+        the project's work, refuses the reopening, saying so, is released, and the task
+        stays accepted. The worker keeps one environment a key, whatever its phase, so
         each reopening's attempt has its own key, its run's: an environment ended for an
         attempt that did not happen (``unused``) never stands in the way of the next."""
         placement, environment_id = self.placement, found.environment_id
@@ -1159,21 +1167,32 @@ class Delegations(TurnHook):
         # reopening, not the task, which stays accepted with its results (the re-check of
         # K4); the worker, or the wait past its ready_by, has ended it.
         ready = await placement.ready(made.environment_id) if made.phase in LIVE_PHASES else made
-        if ready.phase != "ready":
+        # A ready one on a node without the runtime the project needs is not ready for it:
+        # the run's start would refuse it and end the task failed, which no message could
+        # reopen again (the second re-check of K4).
+        below = (
+            await self.tier_refusal(made.environment_id)
+            if ready.phase == "ready" and self.tier_refusal is not None
+            else None
+        )
+        if ready.phase != "ready" or below is not None:
             if ready.phase in LIVE_PHASES:
                 await self.unused(
                     ReopenPlan(run, self.limits.cap, environment=made.environment_id, fresh=True)
                 )
+            why = (
+                f"cannot run the project's work ({below})"
+                if below is not None
+                else f"did not become ready ({ready.message or ready.failure or ready.phase})"
+            )
             return (
                 None,
                 False,
                 (
                     UNAVAILABLE,
                     "its environment was released when it was accepted, and the new one made "
-                    "for its reopening did not become ready "
-                    f"({ready.message or ready.failure or ready.phase}), so it was released; "
-                    "the task stays accepted with its results: send the message again to try "
-                    "again",
+                    f"for its reopening {why}, so it was released; the task stays accepted "
+                    "with its results: send the message again to try again",
                 ),
             )
         return made.environment_id, True, None
