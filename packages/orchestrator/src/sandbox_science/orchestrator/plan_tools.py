@@ -418,8 +418,9 @@ DESCRIPTIONS = {
     "account of several steps; tried, each method with the limit that stopped it and who "
     "set it (user, platform, or agent for a limit you set yourself), and for a limit the "
     "user set the question_id of the ask_user question that asked them whether they will "
-    "lift it; and other_methods, at least one, each with why it does not fit or that it was "
-    "not attempted. Abandoning gives up the work the plan leaves: give the same account in "
+    "lift it, or settled_by, the ID of the user's message that already settles it; and "
+    "other_methods, at least one, each with why it does not fit or that it was not "
+    "attempted. Abandoning gives up the work the plan leaves: give the same account in "
     "an outcome short of achieved, an entry for each step begun and not completed; a step "
     "never begun needs none. A finish that "
     "lacks these is refused once, naming what is missing for which item.",
@@ -1435,7 +1436,9 @@ class PlanTools:
             label = ", ".join(steps) if steps else _cut(entry.item, MAX_LABEL)
             found += [
                 (known or entries, f"{where} ({label}): {gap}")
-                for gap in gaps(entry.tried, entry.other_methods, asked=self._asked)
+                for gap in gaps(
+                    entry.tried, entry.other_methods, asked=self._asked, settled=self._settled
+                )
             ]
         missing = [
             (frozenset({f"step:{step_id}"}), f"{named} has no remaining_work entry naming it")
@@ -1443,6 +1446,40 @@ class PlanTools:
             if step_id not in given
         ]
         return missing + found
+
+    def _settled(self, message: str) -> bool:
+        """Whether ``message`` is one of the session's messages in the user's own words, by
+        the ledger's one rule of them (``written_by``): an archive ID (``msg-…``) of the
+        user's chat message or task, or a chat message's ID the user wrote."""
+        # The ledger's provenance reads the archive, whose history imports this module.
+        from .ledger.provenance import written_by
+        from .notices import PLATFORM_AUTHORS
+
+        scope = self.authority.scope
+        with self.plans.documents.control.read() as tx:
+            db = tx.sql
+            row = db.execute(
+                "SELECT session FROM archive_messages WHERE project=? AND message_id=?",
+                (scope.project_id, message),
+            ).fetchone()
+            if row is not None:
+                return (
+                    row[0] == scope.session_id
+                    and written_by(db, scope.project_id, message) == "user"
+                )
+            return (
+                db.execute(
+                    "SELECT 1 FROM session_messages WHERE project_id=? AND session_id=? "
+                    "AND message_id=? AND author NOT IN (SELECT value FROM json_each(?))",
+                    (
+                        scope.project_id,
+                        scope.session_id,
+                        message,
+                        json.dumps(sorted(PLATFORM_AUTHORS)),
+                    ),
+                ).fetchone()
+                is not None
+            )
 
     def _asked(self, question: str) -> bool:
         """Whether ``question`` is one of the session's questions to the user, open or

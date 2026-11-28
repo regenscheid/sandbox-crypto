@@ -5,8 +5,9 @@ An item left undone is accounted for by what was tried, each attempt with the li
 stopped it and who set that limit (the user, the platform or the agent itself), and at
 least one other method with why it does not fit or that it was not attempted. Where a
 limit the user set stops an item, the user is asked before it is given up: a main run
-asks with ``ask_user`` and names the question; a delegated run, which cannot ask,
-reports it to its parent with ``message_parent`` and names that message. ``plan_finish``
+asks with ``ask_user`` and names the question, unless a message of the user's already
+settles it (``settled_by``); a delegated run, which cannot ask, reports it to its parent
+with ``message_parent`` and names that message, unless its brief settles it. ``plan_finish``
 short of achieved, or abandoning the plan, takes the account in each ``remaining_work``
 entry, one entry naming one step or several, and a delegated run's blocked or skipped
 track step in its progress; each refuses a call that lacks it once for the plan and the
@@ -63,12 +64,19 @@ class Tried(PlanModel):
 
 
 class Attempt(Tried):
-    """An attempt as a main run gives it, which asks the user about a limit they set."""
+    """An attempt as a main run gives it, which asks the user about a limit they set,
+    unless a message of the user's already settles it."""
 
     asked: Identifier | None = Field(
         default=None,
         description="For a limit the user set: the question_id of the ask_user question "
         "that asked them whether they will lift it",
+    )
+    settled_by: Identifier | None = Field(
+        default=None,
+        description="For a limit the user set, in place of asked: the ID of the user's own "
+        "message that already settles it, such as one saying to stop, to pause, or to fall "
+        "back to another method (its archive ID, msg-..., from its header, or its chat ID)",
     )
 
 
@@ -80,6 +88,11 @@ class ReportedAttempt(Tried):
         default=None,
         description="For a limit the user set: the message_id of the message_parent "
         "message that reported it to your parent",
+    )
+    settled_by: Literal["brief"] | None = Field(
+        default=None,
+        description="For a limit the user set, in place of reported: brief, when your brief "
+        "already settles it, saying what to do when that limit stops you",
     )
 
 
@@ -124,13 +137,17 @@ def gaps(
     *,
     asked: Asked | None,
     reported: Asked | None = None,
+    settled: Asked | None = None,
 ) -> list[str]:
     """What an account lacks, each part named by its place: no attempt, an attempt with
     no method, limit or who set it, one whose limit the user set and the user was not
-    asked about (``asked`` says whether the session holds a question; ``None`` for a run
-    that cannot ask, which reports it to its parent instead, and ``reported`` says
-    whether a message is one it sent its parent), and no other method or one with no
-    method or reason. Each part is checked for presence only."""
+    asked about (``asked`` says whether the session holds a question), unless a message of
+    the user's settles it (``settled_by``, which ``settled`` says is one the user wrote in
+    the session); for a run that cannot ask (``asked`` ``None``), one it neither reported
+    to its parent (``reported`` says whether a message is one it sent its parent) nor
+    names its brief as settling; and no other method or one with no method or reason.
+    Each part is checked for presence only: whether a message or a brief really settles a
+    limit is the review's to judge."""
     found: list[str] = []
     if not tried:
         found.append(
@@ -153,25 +170,42 @@ def gaps(
         if attempt.set_by != "user":
             continue
         if asked is None:
-            message = attempt.reported if isinstance(attempt, ReportedAttempt) else None
+            delegated = attempt if isinstance(attempt, ReportedAttempt) else None
+            message = delegated.reported if delegated is not None else None
             if message is not None and reported is not None and reported(message):
+                continue
+            if delegated is not None and delegated.settled_by == "brief":
                 continue
             named = f" ({message} is not a message you sent your parent)" if message else ""
             found.append(
                 f"{where}'s limit was set by the user, whom a delegated run cannot ask: "
                 "report it to your parent with message_parent, which can ask the user "
                 "whether they will lift it, before you give the work up, then give that "
-                f"message's message_id as {where}.reported{named}"
+                f"message's message_id as {where}.reported{named}; or, where your brief "
+                f"already settles it, give {where}.settled_by: brief"
             )
             continue
-        question = attempt.asked if isinstance(attempt, Attempt) else None
-        if question is None or not asked(question):
-            named = f" ({question} is not a question of this session)" if question else ""
-            found.append(
-                f"{where}'s limit was set by the user, and the session holds no question to "
-                f"the user about it{named}: ask the user first, with ask_user, whether they "
-                f"will lift it, then give that question's question_id as {where}.asked"
-            )
+        main = attempt if isinstance(attempt, Attempt) else None
+        question = main.asked if main is not None else None
+        if question is not None and asked(question):
+            continue
+        said = main.settled_by if main is not None else None
+        if said is not None and settled is not None and settled(said):
+            continue
+        named = (
+            f" ({question} is not a question of this session)"
+            if question
+            else f" ({said} is not a message the user wrote in this session)"
+            if said
+            else ""
+        )
+        found.append(
+            f"{where}'s limit was set by the user, and the session holds no question to "
+            f"the user about it{named}: ask the user first, with ask_user, whether they "
+            f"will lift it, then give that question's question_id as {where}.asked; or, "
+            "where a message of the user's already settles it, give that message's ID as "
+            f"{where}.settled_by"
+        )
     if not others:
         found.append(
             "other_methods names none: give at least one other method, with why it does "
@@ -203,8 +237,12 @@ def kept(item: str, tried: Sequence[Tried], others: Sequence[OtherMethod]) -> st
                 text += f" (set by {WHO[attempt.set_by]}"
                 if isinstance(attempt, Attempt) and attempt.asked:
                     text += f"; the user was asked in {attempt.asked})"
+                elif isinstance(attempt, Attempt) and attempt.settled_by:
+                    text += f"; settled by the user's message {attempt.settled_by})"
                 elif isinstance(attempt, ReportedAttempt) and attempt.reported:
                     text += f"; reported to the parent in {attempt.reported})"
+                elif isinstance(attempt, ReportedAttempt) and attempt.settled_by:
+                    text += "; settled by the brief)"
                 else:
                     text += ")"
             said.append(text)

@@ -83,6 +83,8 @@ GIVING_UP: Final[list[Row]] = [
     Row("a-draft-plan-abandoned-before-any-step-started-is-abandoned-at-once"),
     Row("an-abandon-accounts-only-for-the-steps-that-were-started"),
     Row("a-finish-is-refused-again-only-for-a-step-it-had-not-been-refused-for"),
+    Row("a-user-set-limit-a-users-message-settles-is-accepted"),
+    Row("a-delegated-runs-brief-settles-a-users-limit"),
 ]
 """The review of K4 added the five before the last two, and the plan's record of what a
 finish taken as given left unaccounted (``a-second-finish-is-taken-as-given``, and the
@@ -587,7 +589,34 @@ async def walk_giving_up(row: Row, harness: Harness) -> None:
             assert "tried[0]'s limit was set by the user" in message, message
             assert "ask the user first, with ask_user, whether they will lift it" in message
             assert "tried[0].asked" in message, message
+            # Or the user's own message that already settles it (K3's rubric).
+            assert "tried[0].settled_by" in message, message
             assert kept_outcome(harness) is None, "the finish was kept"
+        case "a-user-set-limit-a-users-message-settles-is-accepted":
+            # The user's task settles the limit (stop at the 16 GiB ceiling): its message,
+            # by the archive ID its header names, stands in for a question.
+
+            def settled(messages: list[Message]) -> Sequence[tuple[str, Json]]:
+                found = next(
+                    match[1]
+                    for message in messages
+                    if message["role"] == "user"
+                    and (match := _ARCHIVED.search(str(message.get("content"))))
+                )
+                entry = {**ENTRY, "tried": [{**USER_LIMIT, "settled_by": found}]}
+                finish = finishing("finish", [entry]).calls_from
+                assert finish is not None
+                return finish(messages)
+
+            record = await harness.run(
+                "root", [*planned(), Reply(calls_from=settled), Reply(FINAL)]
+            )
+            finished = tool_results(record)[-1]
+            assert "error" not in finished, finished
+            outcome = kept_outcome(harness)
+            assert outcome is not None
+            (text,) = outcome["remaining_work"]
+            assert "settled by the user's message msg-" in text, text
         case "a-user-set-limit-the-user-was-asked-about-is-accepted":
             question = asked(harness)
             entry = {**ENTRY, "tried": [{**USER_LIMIT, "asked": question}]}
@@ -644,6 +673,8 @@ async def walk_delegated(harness: Harness) -> None:
     message = str(cast(Json, refused.get("error") or {}).get("message"))
     assert message.startswith("left_undone:"), refused
     assert "report it to your parent with message_parent" in message, message
+    # Or its brief, which settles it (K3's rubric).
+    assert "settled_by: brief" in message, message
     assert "other_methods names none" in message, message
     assert "error" not in taken, taken
     documents = harness.documents()
@@ -673,6 +704,7 @@ TRACK_OTHER: Final[Json] = {
     "why_not": "not attempted: the same hour bounds it",
 }
 _MESSAGE = re.compile(r"agm-[0-9a-f]{24}")
+_ARCHIVED = re.compile(r"\[(msg-[0-9a-f]{16}) · (?:task|user message)\]")
 
 
 def reported_progress(messages: Sequence[Message]) -> list[tuple[str, Json]]:
@@ -690,6 +722,43 @@ def reported_progress(messages: Sequence[Message]) -> list[tuple[str, Json]]:
             other_methods=[TRACK_OTHER],
         )
     ]
+
+
+async def walk_settled_by_brief(harness: Harness) -> None:
+    """A task on a track stopped by a limit the user set, which its brief settles (the
+    parent's brief says what to do at that limit), names the brief in place of a report
+    to its parent: taken the first time (K3's rubric, the review of K4)."""
+    active_plan(harness)
+    root = await harness.run(
+        "root",
+        [
+            READ,
+            Reply(calls=[call("delegate", task="Tabulate a^16 mod 17.", track="tables")]),
+            wait(),
+            READ,
+            Reply(FINAL),
+        ],
+        delegated=[
+            Reply(
+                calls=[
+                    call(
+                        "track_progress",
+                        step_id="table",
+                        status="blocked",
+                        note="The table for a = 9..16 was not made.",
+                        tried=[{**TRACK_TRIED, "settled_by": "brief"}],
+                        other_methods=[TRACK_OTHER],
+                    )
+                ]
+            ),
+            Reply(calls=[call("submit_result", **DONE)]),
+            Reply("Done."),
+        ],
+    )
+    (child,) = children(harness, root)
+    recorded = tool_results(child)[0]
+    assert "error" not in recorded, recorded
+    assert "receipt" in recorded, recorded
 
 
 async def walk_reported(harness: Harness) -> None:
@@ -787,6 +856,8 @@ async def test_giving_up_is_checked(row: Row, harness: Harness, delegating: Harn
         await walk_delegated(delegating)
     elif row.name.startswith("a-delegated-run-names-its-report"):
         await walk_reported(delegating)
+    elif row.name.startswith("a-delegated-runs-brief-settles"):
+        await walk_settled_by_brief(delegating)
     elif row.name.startswith("a-delegated-runs-refusal-holds"):
         await walk_reopened(delegating)
     else:

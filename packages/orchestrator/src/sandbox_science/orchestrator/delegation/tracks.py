@@ -116,7 +116,8 @@ SPECS: Final = (
         "why it does not fit or that it was not attempted; where a limit the user set "
         "stops it, report it to your parent with message_parent first, since only your "
         "parent can ask the user, and give that message's message_id as the attempt's "
-        "reported. A record that lacks these is refused once, naming what is missing.",
+        "reported, or settled_by: brief where your brief already settles it. A record that "
+        "lacks these is refused once, naming what is missing.",
         {
             "type": "object",
             "properties": {

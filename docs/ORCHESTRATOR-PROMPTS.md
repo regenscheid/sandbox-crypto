@@ -241,7 +241,8 @@ file. A finish short of `achieved` gives each item left undone, every `blocked` 
 `step_id` for a plan step (or `step_ids`, for one account of several steps), `tried`
 (each `method`, the `limit` that stopped it and who set
 it, `set_by`: `user`, `platform` or `agent`, and for a limit the user set the
-`question_id` of the `ask_user` question about it, `asked`) and `other_methods` (each
+`question_id` of the `ask_user` question about it, `asked`, or the ID of the user's
+message that already settles it, `settled_by`) and `other_methods` (each
 `method` with `why_not`, why it does not fit or that it was not attempted). Where the store
 would otherwise take the finish, a `blocked` or `skipped` step no entry names, an entry
 given as text or naming a step the plan does not have, an entry's missing part, and a
