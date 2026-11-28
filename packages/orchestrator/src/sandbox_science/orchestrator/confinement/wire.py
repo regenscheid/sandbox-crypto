@@ -282,8 +282,9 @@ class LoopState(Contract):
     """Mutable loop metadata; historical payloads are never included."""
 
     system: WireMessage | None = None
-    """The system message, in the attempt's first state only (``log_init``), from which
-    the host keeps it; every later state leaves it out."""
+    """The system message, in the attempt's first state (``log_init``) and its last (the
+    run's reply) only: the host keeps it from the first it gets, and the other states
+    leave it out."""
     turns: Counter
     max_turns: Counter
     max_input_chars: Counter

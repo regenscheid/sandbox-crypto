@@ -330,7 +330,9 @@ had its continuation, stay in control. Older control/runtime peers are refused.
 
 Private control protocol 12 sends what a model call's preparation needs once per
 attempt, not once per call. The loop's state carries the system message only in the
-attempt's first state (`log_init`), from which the host keeps it. A fold's reply
+attempt's first state (`log_init`), from which the host keeps it, and in its last, the
+run's reply, so that an attempt whose first request failed before the host kept it still
+ends with its transcript. A fold's reply
 carries the view the fold rebuilt only when it differs from the one the host sent last
 (`FoldReply.kept`). A model intent's capture carries each part's text once: a later
 intent names a part that an earlier admitted intent of the attempt carried whole by

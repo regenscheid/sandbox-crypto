@@ -453,6 +453,27 @@ async def test_the_host_takes_only_the_loops_own_summaries_from_the_runtime(
     assert record.summaries["connectors"] == {"offered": False, "reason": "none"}
 
 
+async def test_an_attempt_whose_first_request_failed_ends_with_its_transcript(
+    harness: Harness, tmp_path: Path
+) -> None:
+    """The attempt's first request (``log_init``), from whose loop state the host keeps
+    its copy of the run, fails before the host has one: the runtime's loop ends failed,
+    and its reply, which carries the system message as the first request's state does,
+    gives the host the run, which ends with its record as a failed run does, never with
+    the protocol's refusal of a state that lacks it."""
+
+    async def failing(kind: Capability, value: JsonValue, host: Relay) -> JsonValue:
+        if kind is Capability.LOG_INIT:
+            raise TransportError("unavailable", "synthetic failure of the attempt's first request")
+        return await host(kind, value)
+
+    (record,) = await confined(harness, tmp_path, to_host=failing)
+    # The loop counts a failure before its first turn as its cleanup's.
+    assert (record.stopped, record.failure, record.final_text) == ("error", "cleanup", None)
+    assert [message["role"] for message in record.messages] == ["system"]
+    assert harness.gateway.main == []  # no model call was made
+
+
 def test_the_runtimes_summaries_are_bounded_before_the_record_is_saved() -> None:
     """A run's record keeps at most ``MAX_RUNTIME_SUMMARIES`` of its runtime's summaries:
     one past them would stop every later run of its session, whose preparation reads it."""

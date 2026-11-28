@@ -65,7 +65,8 @@ from .wire import (
 
 def state(run: Transcript, *, system: bool = False) -> LoopState:
     """The loop's state as the host is told it; with ``system``, as only the attempt's
-    first is (``log_init``), its system message, which the host keeps from then on."""
+    first (``log_init``) and its last (the run's reply) are, its system message, which the
+    host keeps from the first it gets."""
     return LoopState(
         system=WireMessage.of(run.context.messages[0]) if system else None,
         turns=run.turns,
@@ -483,7 +484,9 @@ class RuntimeLoops:
             return payload(
                 RunReply(
                     attempt=given.attempt,
-                    state=state(run),
+                    # With the system message: an attempt whose first request failed before
+                    # the host kept it still ends with its transcript.
+                    state=state(run, system=True),
                     summaries=cast(dict[str, JsonValue], json_value(run.summaries)),
                 )
             )
