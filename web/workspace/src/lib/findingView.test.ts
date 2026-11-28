@@ -158,6 +158,21 @@ describe('the finding card', () => {
         'verdict without deciding it).',
       'Decide it yourself: set it fixed if the fix holds, or dismiss it with a reason.',
     ]);
+    // A re-check whose places are too large for one snapshot runs out its tries too.
+    const unfit = Array.from({ length: 3 }, (_, n) => ({
+      review: `rv-${n}`,
+      ended: 'did_not_fit' as const,
+      limit: 'snapshot',
+    }));
+    expect(
+      queuedText({
+        recheck: { cause: 'fix' } as never,
+        recheck_ended: { session: 's', bound: 'stopped', attempts: 3, tries: unfit },
+      }),
+    ).toEqual([
+      "Its re-check is no longer tried in this session: its 3 tries ran out (3 too large for a review's snapshot).",
+      'Decide it yourself: set it fixed if the fix holds, or dismiss it with a reason.',
+    ]);
   });
 
   it('shows the latest re-check with its answer, reviewer, evidence and places', () => {

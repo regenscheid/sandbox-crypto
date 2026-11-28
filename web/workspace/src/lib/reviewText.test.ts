@@ -143,6 +143,22 @@ describe('what the reviews panel says, after review', () => {
         "at the next run once they are left; the session's work is reviewed in its place at " +
         'most once meanwhile.',
     );
+    // The session's work its reservation holds back is said too, with its own time.
+    expect(
+      waitingText({
+        ...hour,
+        type: 'confirmation',
+        needed: 24,
+        work: { since: 1791990060, needed: 36, reserved: 24 },
+      }),
+    ).toBe(
+      `The project's reviewer used 225 of its 240 calls in the hour before ${when(1791990000)}. ` +
+        "A re-check of the session's findings waits for the 24 calls it may make, and starts " +
+        "at the next run once they are left; the session's work is reviewed in its place at " +
+        `most once meanwhile. The session's work has waited behind it since ${when(1791990060)}, ` +
+        "needing 36 calls with the re-check's; once it has waited 30 minutes, one review of " +
+        'it starts on its own calls.',
+    );
     expect(waitingText({ ...hour, type: 'checkpoint', needed: 48, reserved: 24 })).toBe(
       `The project's reviewer used 225 of its 240 calls in the hour before ${when(1791990000)}. ` +
         "The session's work since its last review waits for one review, which starts at the " +

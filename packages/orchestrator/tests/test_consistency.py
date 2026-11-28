@@ -431,7 +431,13 @@ def test_unadmitted_confirmation_group_falls_back_to_author_feed(store, monkeypa
     assert not record["coverage_complete"]
     reviews.finish("p", "s", fallback, "owner", "inconclusive", "Fix evidence did not fit.")
     assert not reviews.progress("p", "s")["remaining"]
-    assert reviews.confirmation_targets("p", "s") == [(raised["finding_id"], response["revision"])]
+    # The re-check that did not fit stays queued, its try recorded as one the snapshot's
+    # bounds ended, so that a re-check that never fits runs out its tries (CR-42 as amended).
+    tried = Findings(reviews).get("p", "s", raised["finding_id"])
+    assert tried["latest_recheck"]["limit"] == "snapshot"
+    assert reviews.confirmation_targets("p", "s") == [
+        (raised["finding_id"], response["revision"] + 1)
+    ]
 
 
 @pytest.mark.asyncio

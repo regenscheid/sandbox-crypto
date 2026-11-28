@@ -78,7 +78,7 @@ export interface QueuedRecheck {
   attempts: number;
 }
 /** How a re-check try that ran out a finding's tries ended (CR-42 as amended). */
-export type TryEnding = 'undecided' | 'hour' | 'limit' | 'failure' | 'restart';
+export type TryEnding = 'undecided' | 'did_not_fit' | 'hour' | 'limit' | 'failure' | 'restart';
 /**
  * A queued re-check whose tries in its session ran out: no re-check of the finding runs
  * there again. The tries that ran them out, oldest first, each with how it ended.
@@ -343,6 +343,7 @@ function reason(name: string): string {
 /** How a re-check try that ran out a finding's tries ended, in plain words. */
 const ENDINGS: Record<string, string> = {
   undecided: 'reached a verdict without deciding it',
+  did_not_fit: "too large for a review's snapshot",
   hour: "cut short by the project's hourly reviewer calls",
   limit: 'ended by a limit of the review',
   failure: 'failed',

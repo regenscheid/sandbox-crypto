@@ -16,14 +16,19 @@ items a snapshot holds, and how its coverage and the final summary count them.
   re-check starts only when the hour covers every call it may make, when it is planned
   and again when it is committed; the session's author work does not wait behind it,
   but takes its place once at most: after that, only a review that leaves the re-check
-  its calls starts, and the re-check's wait is recorded and shown (CR-31, CR-42 as
-  amended);
+  its calls starts, and the re-check's wait is recorded and shown, and so is the work's,
+  which goes through by itself after half an hour of it; a re-check's wait is its
+  findings', which ends when they leave the queue or are tried, a re-check that cannot
+  fit a snapshot among them, which holds no call back (CR-31, CR-42 as amended);
 - ``RECHECKS``: how a finding's re-check tries end, and whether its re-check is still
   queued after them: only a try that reached a verdict uses up one of its three; a try a
   limit, a failure or a restart ended, the hourly calls among them, has a bound of its
   own; the record names the limit that ended it, the one the reviewer was told when it
   was told its last call had come; tries that run out say so, and why, on the finding,
   in the end summary and to the run (CR-42 as amended);
+- ``ENDED``: which run is told that a finding's tries ran out: the next to ask in the
+  session where it was re-checked, once, whatever ended the last try, a final review's
+  warn finding among them (CR-42 as amended);
 - ``REFUSED``: a reviewer whose final output is refused twice: the retry and the failed
   review's summary say why, in the platform's words only (CR-33);
 - ``WITHHELD``: a file the artifact store recorded by its hash, its bytes not kept, and
@@ -43,7 +48,7 @@ import base64
 import hashlib
 import json
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Final, TypedDict, cast
 
@@ -59,9 +64,15 @@ from sandbox_science.orchestrator.consistency.models import ReviewConfig, Review
 from sandbox_science.orchestrator.consistency.notices import FindingNotices
 from sandbox_science.orchestrator.consistency.rubric import RUBRIC
 from sandbox_science.orchestrator.consistency.runner import ReviewerRunner
-from sandbox_science.orchestrator.consistency.snapshot import SnapshotPlan
+from sandbox_science.orchestrator.consistency.snapshot import (
+    MAX_ITEM_BYTES,
+    EvidenceItem,
+    FindingGroup,
+    SnapshotPlan,
+)
 from sandbox_science.orchestrator.consistency.snapshot_reads import AGENT_READ_BYTES
-from sandbox_science.orchestrator.consistency.store import ReviewStore
+from sandbox_science.orchestrator.consistency.store import RESERVE_HOLD_SECONDS, ReviewStore
+from sandbox_science.orchestrator.consistency.values import digest, dump
 from sandbox_science.orchestrator.context import agent
 from sandbox_science.orchestrator.context.history import Archive
 from sandbox_science.orchestrator.context.history.log import RunArchive
@@ -89,7 +100,7 @@ from .test_consistency import store as store
 from .test_consistency_budget import claims
 from .test_delegation import CHECK, children, submitted, wait
 from .test_delegation import delegating as delegating
-from .test_finding_lifecycle import P2, R1, R2, raise_on
+from .test_finding_lifecycle import P2, P6, R1, R2, R3, raise_on
 from .test_review_limits import deferrals
 from .test_session_plans import body, step
 
@@ -251,24 +262,44 @@ def test_a_checkpoint_skips_only_for_its_backlog_never_for_the_hour(
     assert ranges == ([(seqs[0], seqs[skipped - 1])] if skipped else [])
 
 
-def queued_finding(reviews: ReviewStore) -> str:
-    """A ``fail`` finding on a document block, whose re-check the next revision queued."""
+def queued_finding(reviews: ReviewStore, *, severity: str = "fail", final: bool = False) -> str:
+    """A finding on a document block, ``fail`` unless ``severity`` says otherwise, raised
+    by a run's final review with ``final``, whose re-check the next revision queued."""
     documents = reviews.documents
     doc = documents.create(
         "p", name="report", title="Report", text=R1, author=MAIN, session_id="s"
     ).document_id
     reviews.ingest_documents("p", "s")
-    first = reviews.dispatch("p", "s", "terminal", **START)
+    ending: Json = {"final": True, "answer": "Done."} if final else {}
+    first = reviews.dispatch("p", "s", "terminal", **ending, **START)
     assert first is not None
-    finding = raise_on(reviews, first, P2, "fail", "contradicting_value", "f1")
+    finding = raise_on(reviews, first, P2, severity, "contradicting_value", "f1")
     reviews.finish("p", "s", first, "owner", "findings", "One finding.")
     documents.edit_source("p", doc, base=1, text=R2, author=USER, reason="r2", operation_id="r2")
     assert Findings(reviews).queue_rechecks("p", "s") == 1
     return finding
 
 
-def queued(reviews: ReviewStore, finding: str) -> bool:
-    return finding in {target for target, _ in reviews.confirmation_targets("p", "s")}
+def queued(reviews: ReviewStore, finding: str, session: str = "s") -> bool:
+    return finding in {target for target, _ in reviews.confirmation_targets("p", session)}
+
+
+def finished(reviews: ReviewStore, review: str | None) -> str:
+    """The kind of review ``review`` started as, which then passes."""
+    assert review is not None
+    kind = str(reviews.run("p", "s", review)["kind"])
+    reviews.finish("p", "s", review, "owner", "passed", "Checked.")
+    return kind
+
+
+def works(documents: Any) -> list[Any]:
+    """The waits recorded for the session's own work, newest first."""
+    return [d for d in deferrals(documents) if d.payload.get("type") != "confirmation"]
+
+
+def rechecks(documents: Any) -> list[Any]:
+    """The waits recorded for the session's re-checks, newest first."""
+    return [d for d in deferrals(documents) if d.payload.get("type") == "confirmation"]
 
 
 def test_a_recheck_waits_for_every_call_it_may_make_and_author_work_goes_on(store) -> None:
@@ -306,22 +337,23 @@ def test_a_recheck_waits_for_every_call_it_may_make_and_author_work_goes_on(stor
 
 
 def test_a_recheck_a_checkpoint_took_the_place_of_keeps_its_calls(store) -> None:
-    """The probe: twelve dispatches, each with 12 to 23 of the hour's calls left and three
-    new items. A checkpoint takes the waiting re-check's place once, and the re-check's
-    wait is recorded then; after that no review starts that would leave it fewer than the
-    24 calls it may make, the wait stays recorded once and the review list shows it, and
-    once the hour has them the re-check runs (CR-42 as amended)."""
+    """The probe: twelve dispatches a minute apart, each with 20 of the hour's calls left
+    and three new items. A checkpoint takes the waiting re-check's place once, and the
+    re-check's wait is recorded then; after that no review starts that would leave it
+    fewer than the 24 calls it may make, the session's work is recorded waiting behind
+    it, each wait once, and the review list shows them; once the hour has the re-check's
+    calls it runs (CR-42 as amended)."""
     reviews, documents, now = store
     finding = queued_finding(reviews)
+    now[0] += 3601
+    spend(reviews, 240 - 20)
     kinds: list[str] = []
     for n in range(12):
-        now[0] += 3601
-        spend(reviews, 240 - 12 - n)
+        now[0] += 60
         claims(reviews, 3, f"round-{n}")
         review = reviews.dispatch("p", "s", "confirmation", **START)
         if review is not None:
-            kinds.append(reviews.run("p", "s", review)["kind"])
-            reviews.finish("p", "s", review, "owner", "passed", "Checked.")
+            kinds.append(finished(reviews, review))
             # The re-check stays asked for: the next safe point tries it again, new work
             # or none.
             now[0] += ReviewConfig().min_interval_seconds
@@ -330,30 +362,71 @@ def test_a_recheck_a_checkpoint_took_the_place_of_keeps_its_calls(store) -> None
         assert waiting is not None, f"dispatch {n + 1}: the re-check's wait is not shown"
         assert (waiting["type"], waiting["needed"]) == ("confirmation", 24)
     assert kinds == ["checkpoint"], "checkpoints kept taking the waiting re-check's place"
-    waits = [d for d in deferrals(documents) if d.payload.get("type") == "confirmation"]
-    assert len(waits) == 1
+    assert len(rechecks(documents)) == 1
     assert queued(reviews, finding)
-    # A checkpoint asked for by itself, as at a run's end, leaves the re-check its calls
-    # too: its full window of 16 new items needs 24 calls, and the re-check 24 more.
-    now[0] += 3601
-    spend(reviews, 240 - 47)
-    claims(reviews, 3, "asked")
-    assert reviews.dispatch("p", "s", "checkpoint", **START) is None
-    (deferral, *_) = deferrals(documents)
-    assert (deferral.payload["type"], deferral.payload["needed"]) == ("checkpoint", 24 + 24)
-    # One that leaves them starts.
-    now[0] += 3601
-    spend(reviews, 240 - 48)
-    checkpoint = reviews.dispatch("p", "s", "checkpoint", **START)
-    assert checkpoint is not None
-    reviews.finish("p", "s", checkpoint, "owner", "passed", "Checked.")
-    assert queued(reviews, finding)
+    # The session's work is recorded waiting too, with the calls it leaves the re-check.
+    (work,) = works(documents)
+    assert (work.payload["needed"], work.payload["reserved"]) == (12 + 24, 24)
+    shown = reviews.listing("p", "s")["waiting"]
+    assert (shown.get("work") or {}).get("reserved") == 24, shown
     # With the hour's calls back, the re-check runs, and its wait is over.
     now[0] += 3601
     recheck = reviews.dispatch("p", "s", "confirmation", **START)
     assert recheck is not None
     assert reviews.run("p", "s", recheck)["kind"] == "confirmation"
     assert (reviews.listing("p", "s")["waiting"] or {}).get("type") != "confirmation"
+
+
+def test_a_checkpoint_asked_for_by_itself_leaves_a_waiting_recheck_its_calls(store) -> None:
+    """A checkpoint asked for by itself, as at a run's end, once one took a waiting
+    re-check's place: it starts only when it leaves the re-check its 24 calls, its own
+    full window of 16 new items needing 24 more (CR-42 as amended)."""
+    reviews, documents, now = store
+    finding = queued_finding(reviews)
+    now[0] += 3601
+    spend(reviews, 225)
+    claims(reviews, 3, "first")
+    assert finished(reviews, reviews.dispatch("p", "s", "confirmation", **START)) == "checkpoint"
+    now[0] += 3601
+    spend(reviews, 240 - 48)
+    claims(reviews, 16, "asked")
+    assert finished(reviews, reviews.dispatch("p", "s", "checkpoint", **START)) == "checkpoint"
+    spend(reviews, 1)
+    claims(reviews, 16, "again")
+    assert reviews.dispatch("p", "s", "checkpoint", **START) is None
+    (work, *_) = works(documents)
+    assert (work.payload["needed"], work.payload["reserved"]) == (24 + 24, 24)
+    assert queued(reviews, finding)
+
+
+def test_the_work_a_waiting_recheck_holds_back_goes_through_after_half_an_hour(store) -> None:
+    """Other sessions, or final reviews, which ignore the hourly calls, can keep the hour
+    short of a waiting re-check's calls for as long as they like: the session's work its
+    reservation holds back is recorded waiting, and once it has waited
+    ``RESERVE_HOLD_SECONDS`` one review of it goes through on its own calls; the next is
+    held again, its wait recorded anew (CR-42 as amended)."""
+    reviews, documents, now = store
+    queued_finding(reviews)
+    now[0] += 3601
+    spend(reviews, 240 - 20)
+    claims(reviews, 3, "first")
+    assert finished(reviews, reviews.dispatch("p", "s", "confirmation", **START)) == "checkpoint"
+    now[0] += 60
+    claims(reviews, 3, "held")
+    assert reviews.dispatch("p", "s", "confirmation", **START) is None
+    (held,) = works(documents)
+    assert held.payload["reserved"] == 24
+    now[0] += RESERVE_HOLD_SECONDS - 60
+    claims(reviews, 3, "still")
+    assert reviews.dispatch("p", "s", "confirmation", **START) is None
+    now[0] += 60
+    through = reviews.dispatch("p", "s", "confirmation", **START)
+    assert through is not None, "the session's work waited behind the re-check for ever"
+    assert finished(reviews, through) == "checkpoint"
+    now[0] += 60
+    claims(reviews, 3, "again")
+    assert reviews.dispatch("p", "s", "confirmation", **START) is None
+    assert len(works(documents)) == 2
 
 
 def test_a_final_review_takes_no_place_of_a_waiting_recheck(store) -> None:
@@ -373,6 +446,116 @@ def test_a_final_review_takes_no_place_of_a_waiting_recheck(store) -> None:
     review = reviews.dispatch("p", "s", "confirmation", **START)
     assert review is not None, "the final review was taken for one in the re-check's place"
     assert reviews.run("p", "s", review)["kind"] == "checkpoint"
+
+
+class Oversized(ReviewStore):
+    """A review store whose findings' groups never fit a snapshot: each holds an item past
+    the bound one item may have, as the places a fix names may add up to."""
+
+    def _finding_group(
+        self, project: str, session: str, row: tuple[Any, ...], granted: frozenset[str]
+    ) -> FindingGroup:
+        group = super()._finding_group(project, session, row, granted)
+        text = "x" * (MAX_ITEM_BYTES + 1)
+        big = EvidenceItem("transcript", dump({"oversized": group.finding}), text, digest(text), 1)
+        return replace(group, items=(*group.items, big))
+
+
+def test_a_recheck_that_never_fits_a_snapshot_holds_no_calls_back(store) -> None:
+    """F1, the probe: a re-check whose group never fits a snapshot, which a checkpoint took
+    the place of in a short hour; then five dispatches a minute apart, with 30 calls left
+    and three new items each. Each serves the session's work in the re-check's place on
+    its own calls, and records a try the snapshot's bounds ended, so that after three the
+    re-check's tries run out and say so; then the session's work needs only its own calls,
+    under 24 left too (CR-42 as amended)."""
+    _, documents, now = store
+    reviews = Oversized(documents, clock=store[0].clock)
+    finding = queued_finding(reviews)
+    now[0] += 3601
+    spend(reviews, 225)
+    claims(reviews, 3, "short")
+    assert finished(reviews, reviews.dispatch("p", "s", "confirmation", **START)) == "checkpoint"
+    now[0] += 3601
+    spend(reviews, 240 - 30)
+    kinds: list[str] = []
+    for n in range(5):
+        now[0] += 60
+        claims(reviews, 3, f"unfit-{n}")
+        kind: ReviewType = "confirmation" if queued(reviews, finding) else "checkpoint"
+        review = reviews.dispatch("p", "s", kind, **START)
+        held = f"dispatch {n + 1} held the work back for a re-check that cannot fit"
+        assert review is not None, held
+        kinds.append(finished(reviews, review))
+    assert "confirmation" not in kinds
+    found = Findings(reviews).get("p", "s", finding)
+    assert found["latest_recheck"]["limit"] == "snapshot"
+    assert [t["ended"] for t in found["recheck_ended"]["tries"]] == ["did_not_fit"] * 3
+    assert not queued(reviews, finding)
+    now[0] += 3601
+    spend(reviews, 225)
+    claims(reviews, 3, "after")
+    assert finished(reviews, reviews.dispatch("p", "s", "checkpoint", **START)) == "checkpoint"
+
+
+def two_findings(reviews: ReviewStore) -> tuple[str, str, str]:
+    """Two ``fail`` findings of one review, on paragraphs 2 and 6 of a report, the next
+    revision changing paragraph 2 only, which queues the first one's re-check: the
+    document and the two findings."""
+    documents = reviews.documents
+    doc = documents.create(
+        "p", name="report", title="Report", text=R1, author=MAIN, session_id="s"
+    ).document_id
+    reviews.ingest_documents("p", "s")
+    first = reviews.dispatch("p", "s", "terminal", **START)
+    assert first is not None
+    a = raise_on(reviews, first, P2, "fail", "contradicting_value", "fa")
+    b = raise_on(reviews, first, P6, "fail", "contradicting_value", "fb")
+    reviews.finish("p", "s", first, "owner", "findings", "Two findings.")
+    documents.edit_source("p", doc, base=1, text=R2, author=USER, reason="r2", operation_id="r2")
+    assert Findings(reviews).queue_rechecks("p", "s") == 1
+    return doc, a, b
+
+
+def test_a_recheck_waits_on_its_own_not_on_one_that_left_the_queue(store) -> None:
+    """F2: re-check A waits and a checkpoint takes its place, then A leaves the queue, set
+    fixed by the user; re-check B, queued later, waits on its own: its wait is recorded
+    with its own time, names its finding, and a checkpoint may take its place once
+    (CR-42 as amended)."""
+    reviews, documents, now = store
+    doc, a, b = two_findings(reviews)
+    now[0] += 3601
+    spend(reviews, 225)
+    claims(reviews, 3, "a")
+    assert finished(reviews, reviews.dispatch("p", "s", "confirmation", **START)) == "checkpoint"
+    fixed = Findings(reviews).get("p", "s", a)
+    Findings(reviews).respond(
+        "p",
+        "s",
+        {
+            "finding": a,
+            "expected": fixed["revision"],
+            "action": "set",
+            "status": "fixed",
+            "explanation": "Checked by hand.",
+            "operation_id": "fix-a",
+        },
+        USER,
+    )
+    documents.edit_source("p", doc, base=2, text=R3, author=USER, reason="r3", operation_id="r3")
+    assert Findings(reviews).queue_rechecks("p", "s") == 1
+    assert queued(reviews, b)
+    assert not queued(reviews, a)
+    now[0] += 60
+    claims(reviews, 3, "b")
+    review = reviews.dispatch("p", "s", "confirmation", **START)
+    assert review is not None, "B's re-check took A's wait, passed over already"
+    assert finished(reviews, review) == "checkpoint"
+    latest, first = rechecks(documents)
+    assert [t[0] for t in latest.payload["targets"]] == [b]
+    assert [t[0] for t in first.payload["targets"]] == [a]
+    waiting = reviews.listing("p", "s")["waiting"]
+    assert waiting is not None
+    assert waiting["since"] == latest.time.timestamp(), "B's wait is shown with A's time"
 
 
 class Raced(ReviewStore):
@@ -547,11 +730,12 @@ class Rolled:
         return ModelTurn(None, (ToolCall("c1", "review_manifest", "{}"),))
 
 
-def delivered(reviews: ReviewStore) -> list[Json]:
-    """What the finding notices offer the reviewed run now, which it then acknowledges."""
+def delivered(reviews: ReviewStore, session: str = "s", run: str = "author-1") -> list[Json]:
+    """What the finding notices offer the session's run ``run`` now, the reviewed run's
+    by default, which it then acknowledges."""
     notices = FindingNotices(reviews)
-    found = notices.pending("p", "s", "author-1", set(), raised_for="author-1")
-    notices.acknowledge("p", "s", "author-1", [n["notice_id"] for n in found])
+    found = notices.pending("p", session, run, set(), raised_for=run)
+    notices.acknowledge("p", session, run, [n["notice_id"] for n in found])
     return found
 
 
@@ -606,6 +790,75 @@ async def test_only_a_try_that_reached_a_verdict_uses_up_a_recheck(store, case: 
     assert summary["fixes_claimed"] == int(case.queued)
     notices = [n for n in delivered(reviews) if n.get("recheck_ended")]
     assert len(notices) == int(not case.queued)
+
+
+@dataclass(frozen=True)
+class Ended:
+    """A finding whose re-check's three tries fail, the last ending as ``last`` says:
+    ``failed``; ``dropped``, by the next run's recovery once its run's lease lapsed; or
+    ``deadline``, ended at its run's end; of ``severity``, raised by a run's final review
+    with ``final``; with ``later``, a stale finding of the session re-checked in another
+    one. The run told that its tries ran out is the next run of the session where it was
+    re-checked to ask, and only that one."""
+
+    name: str
+    last: str = "failed"
+    severity: str = "fail"
+    final: bool = False
+    later: bool = False
+
+
+ENDED: Final = (
+    Ended("the_run_that_asks_next_is_told"),
+    Ended("after_a_try_the_next_runs_recovery_dropped", last="dropped"),
+    Ended("after_a_try_its_runs_end_ended", last="deadline"),
+    Ended("a_final_reviews_warn_finding_that_reached_the_agent", severity="warn", final=True),
+    Ended("a_stale_finding_rechecked_in_a_later_session", later=True),
+)
+
+
+@pytest.mark.parametrize("case", [pytest.param(c, id=c.name) for c in ENDED])
+def test_the_next_run_is_told_once_that_a_findings_tries_ran_out(store, case: Ended) -> None:
+    """F3 and the warn findings: the notice that a finding's re-check tries ran out goes
+    to the session where it was re-checked, to whichever of its runs asks next, once:
+    not only to the run whose review made the last try, which a restart or the run's end
+    may have ended, and to a warn finding that reached the agent as much as to a fail one
+    (CR-42 as amended)."""
+    reviews, _, now = store
+    finding = queued_finding(reviews, severity=case.severity, final=case.final)
+    assert [n["finding"] for n in delivered(reviews)] == [finding]
+    session = "s"
+    if case.later:
+        assert Findings(reviews).stale("p", "s") == 1
+        assert Findings(reviews).queue_rechecks("p", "other") == 1
+        session = "other"
+    for n in range(3):
+        now[0] += 3601
+        start = Start(author_run=f"{session}-tries", owner="owner", alias="reviewer")
+        review = reviews.dispatch("p", session, "confirmation", **start)
+        assert review is not None
+        ending = case.last if n == 2 else "failed"
+        if ending == "dropped":
+            now[0] += 121
+            assert reviews.recover("p", session) == 1
+        else:
+            outcome = "capped" if ending == "deadline" else "failed"
+            reviews.finish(
+                "p",
+                session,
+                review,
+                "owner",
+                outcome,
+                f"The re-check ended {ending}.",
+                cap_reached=ending == "deadline",
+                deadline=ending == "deadline",
+            )
+    assert not queued(reviews, finding, session)
+    told = [n for n in delivered(reviews, session, "next") if n.get("recheck_ended")]
+    assert [n["finding"] for n in told] == [finding], "the run that asked next was not told"
+    assert told[0]["recheck_ended"]["session"] == session
+    assert "no longer tried" in told[0]["recheck_ended"]["said"]
+    assert not [n for n in delivered(reviews, session, "after") if n.get("recheck_ended")]
 
 
 def test_a_call_the_hour_refused_is_named_by_the_hour_once_it_rolls_over(store) -> None:
@@ -1180,9 +1433,10 @@ async def test_a_root_that_delegated_has_its_final_review_told_it_could_ask(
 
 
 def test_every_row_is_named_once() -> None:
-    tables: Sequence[Sequence[Budget | Recheck | Refused | Withheld]] = (
+    tables: Sequence[Sequence[Budget | Recheck | Ended | Refused | Withheld]] = (
         BUDGETS,
         RECHECKS,
+        ENDED,
         REFUSED,
         WITHHELD,
     )

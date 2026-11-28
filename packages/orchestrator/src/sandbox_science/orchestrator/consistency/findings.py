@@ -110,8 +110,10 @@ def actor_kind(actor: str) -> str:
 
 def _ending(state: str, limit: str | None) -> str:
     """How a re-check try that reached no verdict ended, by its review's state and the
-    limit its record names: ``hour``, the project's hourly calls; ``limit``, another;
-    ``failure``; or ``restart``, lost to one."""
+    limit its record names: ``did_not_fit``, the snapshot's bounds; ``hour``, the
+    project's hourly calls; ``limit``, another; ``failure``; or ``restart``, lost to one."""
+    if limit == "snapshot":
+        return "did_not_fit"
     if state == "failed":
         return "failure"
     if state == "dropped":
@@ -123,9 +125,10 @@ def tries_ended(db: sqlite3.Connection, finding: str, session: str) -> Json | No
     """Whether the re-check of ``finding`` queued for ``session`` is no longer tried there,
     its tries in the session's reviews run out (CR-42 as amended): then the session, the
     bound reached, and each try that reached it, oldest first, with its review and how it
-    ended: ``undecided`` (a verdict that did not decide it), or ``hour``, ``limit`` (the
-    limit named), ``failure`` or ``restart``. None while the re-check is still tried. The
-    bound is the session's, over every queueing of the finding's re-check there."""
+    ended: ``undecided`` (a verdict that did not decide it), or ``did_not_fit`` (a snapshot's
+    bounds), ``hour``, ``limit`` (the limit named), ``failure`` or ``restart``. None while
+    the re-check is still tried. The bound is the session's, over every queueing of the
+    finding's re-check there."""
     rows = db.execute(
         "SELECT h.review_id,r.state,coalesce(json_extract(h.recheck,'$.counted'),1),"
         "coalesce(json_extract(h.recheck,'$.stopped'),0),json_extract(h.recheck,'$.limit') "
@@ -156,6 +159,7 @@ def tries_ended(db: sqlite3.Connection, finding: str, session: str) -> Json | No
 
 _ENDED: Final = {
     "undecided": "reached a verdict that did not decide it",
+    "did_not_fit": "did not fit a review's snapshot",
     "hour": "was cut short by the project's hourly reviewer calls",
     "limit": "was ended by a limit of its review",
     "failure": "failed",
@@ -1994,8 +1998,10 @@ class Findings:
         reached a verdict, uses up one of its ``RECHECK_ATTEMPTS`` in each session; any
         other, which a limit, a failure or a restart ended (``stopped``), one of as many
         tries of that kind. The try that runs them out says so: its queue entry keeps how
-        they ended (``tries_ended``), and the finding is offered to the run again, which
-        its notice tells (CR-42 as amended)."""
+        they ended (``tries_ended``), with the revision it ended at, and, when the agent
+        is told of the finding (``_told``), a notice of that revision is filed in the
+        session where it was re-checked, for whichever of its runs asks next, once
+        (``FindingNotices.pending``, CR-42 as amended)."""
         recheck = cast(Json | None, found.get("recheck"))
         if recheck is None or found["status"] not in ("open", "stale"):
             return None
@@ -2044,19 +2050,58 @@ class Findings:
                 "counted": counted,
             },
             # An inconclusive try leaves the finding to the agent it reached; the last
-            # tells the run that none follows, once (lab 40: never one per try).
-            notify=ends,
+            # tells a run that none follows, once (lab 40: never one per try), below.
+            notify=False,
             carry=True,
             answer="inconclusive",
             recheck=record,
             columns={"latest_recheck": record, "recheck": {**recheck, "attempts": attempts}},
         )
         if ends and (ended := tries_ended(db, found["finding_id"], session)) is not None:
+            revision = int(result["revision"])
+            kept = {**recheck, "attempts": attempts, "ended": {**ended, "revision": revision}}
             db.execute(
                 "UPDATE review_findings SET recheck=? WHERE finding_id=?",
-                (dump({**recheck, "attempts": attempts, "ended": ended}), found["finding_id"]),
+                (dump(kept), found["finding_id"]),
             )
+            if self._told(db, found):
+                # Filed where it was re-checked, a carried notice of the revision included:
+                # a stale finding of an earlier session is re-checked in a later one (CR-44).
+                db.execute(
+                    "INSERT INTO review_notices(finding_id,revision,project,session) "
+                    "VALUES(?,?,?,?) ON CONFLICT(finding_id,revision) "
+                    "DO UPDATE SET session=excluded.session",
+                    (found["finding_id"], revision, found["project"], session),
+                )
         return result
+
+    @staticmethod
+    def _told(db: sqlite3.Connection, found: Json) -> bool:
+        """Whether the agent is told of ``found``, a review's finding: one not a
+        suggestion and not at its re-flag bound, at or above the project's interrupt
+        severity, or below it one that reached the agent as a notice before, as a run's
+        final review's ``warn`` findings do (CR-48)."""
+        if (
+            found["origin"] != "review"
+            or found["category"] in ADVISORY_CATEGORIES
+            or found.get("at_bound")
+        ):
+            return False
+        configuration = db.execute(
+            "SELECT payload FROM review_config WHERE project=? ORDER BY number DESC LIMIT 1",
+            (found["project"],),
+        ).fetchone()
+        threshold = (
+            ReviewConfig.model_validate_json(configuration[0]) if configuration else ReviewConfig()
+        ).interrupt_severity
+        if SEVERITY_RANK[found["severity"]] <= SEVERITY_RANK[threshold]:
+            return True
+        return (
+            db.execute(
+                "SELECT 1 FROM review_notices WHERE finding_id=? LIMIT 1", (found["finding_id"],)
+            ).fetchone()
+            is not None
+        )
 
     @staticmethod
     def confirmation_reads(

@@ -159,12 +159,20 @@ export function waitingText(waiting: Json): string {
   const used =
     `The project's reviewer used ${text(found['calls'])} of its ${text(found['limit'])} ` +
     `calls in the hour before ${when(found['since'] as number | undefined)}.`;
-  if (found['type'] === 'confirmation')
+  if (found['type'] === 'confirmation') {
+    const work = found['work'];
+    const behind =
+      typeof work === 'object' && work !== null && !Array.isArray(work)
+        ? ` The session's work has waited behind it since ${when(work['since'] as number | undefined)}, ` +
+          `needing ${text(work['needed'])} calls with the re-check's; once it has waited 30 ` +
+          'minutes, one review of it starts on its own calls.'
+        : '';
     return (
       `${used} A re-check of the session's findings waits for the ${text(found['needed'])} ` +
       "calls it may make, and starts at the next run once they are left; the session's " +
-      'work is reviewed in its place at most once meanwhile.'
+      `work is reviewed in its place at most once meanwhile.${behind}`
     );
+  }
   const reserved = text(found['reserved']);
   return (
     `${used} The session's work since its last review waits for one review, which starts ` +

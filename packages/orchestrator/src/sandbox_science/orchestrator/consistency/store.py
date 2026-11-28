@@ -135,10 +135,33 @@ UNREVIEWED_SHOWN: Final = 16
 """The most unreviewed ranges a summary or a final review's record lists."""
 _HANDLE: Final = re.compile(r"(?<![\w-])(?:REF|[ICRADT])-[1-9][0-9]{0,8}(?![\w-])")
 """A ledger entry's handle as a final answer names it."""
-_RECHECK: Final = ("confirmation",)
-"""The kind of review a re-check is."""
+RESERVE_HOLD_SECONDS: Final = 1800
+"""How long the calls a waiting re-check is left (``ReviewStore._reserved``) may hold the
+session's own work back, from when that work's wait was recorded: half the hour the calls
+are counted over. The hour's calls age out within it; a hold that outlasts half of it
+means other sessions, or final reviews outside the hourly calls, take calls as fast as
+they free, so holding the work longer would starve it without bringing the re-check its
+calls sooner. Then one review of the work goes through on its own calls, and the next is
+held again (CR-42 as amended)."""
 _AUTHOR_WORK: Final = ("checkpoint", "terminal")
 """The kinds of review of the session's work."""
+_WAIT_TARGETS: Final = 100
+"""The most queued re-checks a recorded re-check wait names (a page of them)."""
+_WAITS_READ: Final = 32
+"""The most recent re-check waits read to find those still open; each names every re-check
+queued when it was recorded, so the latest open one names any that waits."""
+
+
+def _wait_targets(payload: Json) -> set[tuple[str, int]]:
+    """The findings a recorded re-check wait names, each at its revision."""
+    found = payload.get("targets")
+    named: set[tuple[str, int]] = set()
+    for target in cast(list[object], found) if isinstance(found, list) else []:
+        if isinstance(target, list) and len(cast(list[object], target)) == 2:
+            finding, revision = cast(list[object], target)
+            if isinstance(finding, str) and type(revision) is int:
+                named.add((finding, revision))
+    return named
 
 
 class _Wait(NamedTuple):
@@ -1351,12 +1374,11 @@ class ReviewStore:
             # The re-check waits for the hour to cover every call it may make, queued, and
             # its wait is recorded. The session's work may be reviewed in its place once,
             # as far as the hour covers it; after that, only a review that leaves the
-            # re-check its calls starts, and none does while the hour has fewer than the
-            # re-check alone needs (CR-42 as amended).
+            # re-check its calls starts, or one the re-check has held back for
+            # ``RESERVE_HOLD_SECONDS``, and the work's wait is recorded too (CR-42 as
+            # amended).
             self._short(project, session, kind, config)
-            if self._passed_over(project, session) or not self._estimated_items(
-                project, session, config
-            ):
+            if not self._estimated_items(project, session, config):
                 return None
             kind = "checkpoint"
         if recheck_of is None and self._short(project, session, kind, config):
@@ -1388,14 +1410,20 @@ class ReviewStore:
             }
             if not plan.targets and not held & set(dismissals):
                 return None
-        elif plan.kind == "confirmation" and not plan.targets:
+        unfit: list[tuple[str, int]] = []
+        if recheck_of is None and plan.kind == "confirmation" and not plan.targets:
             # Serve author work instead, with the configuration and targets as they are
-            # now: the review may have been disabled or reconfigured meanwhile.
+            # now: the review may have been disabled or reconfigured meanwhile. None of
+            # the re-checks fits a snapshot: each records a try the snapshot's bounds
+            # ended, on the review in its place, which holds none of its calls back
+            # (CR-42 as amended).
             self.scope(project, session)
             config, config_revision = self.config(project)
             if not config.enabled:
                 return None
+            tried = targets[:MAX_SNAPSHOT_FINDINGS]
             targets = self.confirmation_targets(project, session)
+            unfit = [target for target in tried if target in targets]
             plan = self._plan(
                 project, session, "terminal", targets, False, author_run, viewed, config
             )
@@ -1414,6 +1442,7 @@ class ReviewStore:
                 config_revision=config_revision,
                 classifier=classifier,
                 recheck=recheck,
+                unfit=unfit,
             )
         return review if committed else None
 
@@ -2045,11 +2074,14 @@ class ReviewStore:
         config_revision: str,
         classifier: Json | None,
         recheck: int = 0,
+        unfit: Sequence[tuple[str, int]] = (),
     ) -> bool:
         """Commit the planned review, unless its window, a pinned response body or its
         macro context changed since, a review is already running, its confirmation failed
         too often, or the project's hour no longer has the calls it needs, with those an
-        author-work review leaves the session's re-check (``_reserved``, of ``recheck``)."""
+        author-work review leaves the session's re-check (``_reserved``, of ``recheck``).
+        ``unfit``: the re-checks that did not fit a snapshot, in whose place it reviews the
+        session's work, leaving them nothing; each records a try (``_unfit``)."""
         self._window(db, project, session)
         window = plan.window
         actual = db.execute(
@@ -2087,7 +2119,9 @@ class ReviewStore:
         # author-work review with those it leaves a re-check it took the place of (CR-42).
         if not final:
             reserved = (
-                0 if plan.kind == "confirmation" else self._reserved(db, project, session, recheck)
+                0
+                if plan.kind == "confirmation" or unfit
+                else self._reserved(db, project, session, recheck)
             )
             needed = self._needs(db, project, session, plan, config) + reserved
             if self._deferred(db, project, session, config, needed, plan.kind, reserved):
@@ -2156,11 +2190,9 @@ class ReviewStore:
             "UPDATE review_windows SET last_dispatch=?,requested=0 WHERE project=? AND session=?",
             (self.clock(), project, session),
         )
-        if (
-            plan.kind != "confirmation"
-            and self._waiting(db, project, session, _RECHECK) is not None
-            and self._targets(db, project, session, 0, 1)
-        ):
+        if unfit:
+            self._unfit(db, project, session, review, unfit)
+        if plan.kind != "confirmation" and self._recheck_waits(db, project, session):
             # A review of the session's work while its re-check waits leaves the re-check
             # asked for: the next safe point after it tries it again (CR-42 as amended).
             db.execute(
@@ -2228,10 +2260,12 @@ class ReviewStore:
         the project's running reviews hold is spent (``_spent``). Then no review starts,
         and the session's work waits as one pending review, covering all of it since the
         last, which the next safe point or run boundary starts once the calls are left; or
-        its re-check waits, queued. A wait is recorded once until a review of its kind, a
-        re-check or one of the session's work, is dispatched again, one the user asked
-        for included, with the calls it needs; the session's review list gives them as
-        they stand when it is read (``listing``)."""
+        its re-check waits, queued. The work's wait is recorded once until a review of it
+        is dispatched again, one the user asked for included (``_work_waiting``); a
+        re-check's names the findings whose re-checks wait, each at its revision, and is
+        recorded again only for one that no recorded wait names (``_recheck_waits``): each
+        with the calls it needs, which the session's review list gives as they stand when
+        it is read (``listing``)."""
         hourly, held = self._spent(db, project)
         if config.calls_per_hour - hourly - held >= needed:
             return False
@@ -2239,8 +2273,22 @@ class ReviewStore:
             "UPDATE review_windows SET requested=1 WHERE project=? AND session=?",
             (project, session),
         )
-        kinds = _RECHECK if kind == "confirmation" else _AUTHOR_WORK
-        if self._waiting(db, project, session, kinds) is None:
+        named: Json = {}
+        if kind == "confirmation":
+            waiting = [
+                [finding, revision]
+                for _, finding, revision in self._targets(db, project, session, 0, _WAIT_TARGETS)
+            ]
+            recorded = {
+                target
+                for wait in self._recheck_waits(db, project, session)
+                for target in _wait_targets(wait.payload)
+            }
+            new = any((finding, revision) not in recorded for finding, revision in waiting)
+            named = {"targets": waiting}
+        else:
+            new = self._work_waiting(db, project, session) is None
+        if new:
             # No review exists yet: the event is the session's.
             self.review_log.append(
                 db,
@@ -2256,35 +2304,59 @@ class ReviewStore:
                     "needed": needed,
                     **({"reserved": reserved} if reserved else {}),
                     "limit": config.calls_per_hour,
+                    **named,
                 },
                 datetime.fromtimestamp(self.clock(), UTC),
             )
         return True
 
     @staticmethod
-    def _waiting(
-        db: sqlite3.Connection, project: str, session: str, kinds: Sequence[str]
-    ) -> _Wait | None:
-        """The session's recorded wait for the hour's calls of a review of ``kinds``
-        (``_deferred``) when no review that answers it was dispatched after it: its
-        re-check's (``_RECHECK``), which a re-check under the hourly calls answers, not the
-        one after a final review's answering turn, which holds its own findings only; or
-        its author work's (``_AUTHOR_WORK``), which any review of that work answers, a
-        final review included."""
-        wanted = dump(list(kinds))
+    def _work_waiting(db: sqlite3.Connection, project: str, session: str) -> _Wait | None:
+        """The session's recorded wait for the hour's calls of a review of its work
+        (``_deferred``), when no review of that work, a final review included, was
+        dispatched after it."""
         row = db.execute(
             "SELECT seq,time,payload FROM control_events WHERE project=? "
             "AND subject_type='review' AND session=? AND kind='review.deferred' "
             "AND json_extract(payload,'$.reason')='calls_per_hour' "
             "AND coalesce(json_extract(payload,'$.type'),'checkpoint') IN "
             "(SELECT value FROM json_each(?)) ORDER BY seq DESC LIMIT 1",
-            (project, session, wanted),
+            (project, session, dump(list(_AUTHOR_WORK))),
         ).fetchone()
-        if row is None or ReviewStore._dispatched_since(
-            db, project, session, kinds, row[0], hourly=kinds == _RECHECK
-        ):
+        if row is None or ReviewStore._dispatched_since(db, project, session, _AUTHOR_WORK, row[0]):
             return None
         return _Wait(int(row[0]), stored_json(row[2]), datetime.fromisoformat(row[1]).timestamp())
+
+    @staticmethod
+    def _recheck_waits(db: sqlite3.Connection, project: str, session: str) -> list[_Wait]:
+        """The session's recorded re-check waits for the hour's calls (``_deferred``) that
+        are still open, oldest first: each names the findings whose re-checks waited, each
+        at its revision, and is open while one of them is queued at that revision
+        (``confirmation_targets``). It ends with that finding's re-check: when one holds
+        it, when it leaves the queue (set fixed or dismissed, or its tries run out), or
+        when a try of it is recorded, one the snapshot's bounds ended among them, which
+        each try records as a new revision (CR-42 as amended). A wait never passes to a
+        re-check queued after it."""
+        queued = {
+            (finding, revision)
+            for _, finding, revision in ReviewStore._targets(db, project, session, 0, _WAIT_TARGETS)
+        }
+        if not queued:
+            return []
+        rows = db.execute(
+            "SELECT seq,time,payload FROM control_events WHERE project=? "
+            "AND subject_type='review' AND session=? AND kind='review.deferred' "
+            "AND json_extract(payload,'$.reason')='calls_per_hour' "
+            "AND json_extract(payload,'$.type')='confirmation' ORDER BY seq DESC LIMIT ?",
+            (project, session, _WAITS_READ),
+        ).fetchall()
+        return [
+            _Wait(int(seq), payload, datetime.fromisoformat(time).timestamp())
+            for seq, time, payload in (
+                (row[0], row[1], stored_json(row[2])) for row in reversed(rows)
+            )
+            if _wait_targets(payload) & queued
+        ]
 
     @staticmethod
     def _dispatched_since(
@@ -2310,32 +2382,59 @@ class ReviewStore:
             is not None
         )
 
-    def _passed_over(self, project: str, session: str) -> bool:
-        """Whether a review of the session's work took the place of its waiting re-check
-        (``_passed_over_in``)."""
-        with self.documents.control.read() as tx:
-            return self._passed_over_in(tx.sql, project, session)
-
     @staticmethod
     def _passed_over_in(db: sqlite3.Connection, project: str, session: str) -> bool:
-        """Whether the session's re-check waits for the hour's calls (``_waiting``) and a
-        review of its work under those calls was dispatched after its wait was recorded:
-        one took its place while it waited (CR-42 as amended). A run's final review, with
-        a budget of its own, takes none of the calls the re-check waits for."""
-        wait = ReviewStore._waiting(db, project, session, _RECHECK)
-        return wait is not None and ReviewStore._dispatched_since(
-            db, project, session, _AUTHOR_WORK, wait.seq, hourly=True
+        """Whether a re-check of the session waits for the hour's calls (``_recheck_waits``)
+        and a review of its work under those calls was dispatched after the wait was
+        recorded: one took its place while it waited (CR-42 as amended). A run's final
+        review, with a budget of its own, takes none of the calls the re-check waits for."""
+        return any(
+            ReviewStore._dispatched_since(db, project, session, _AUTHOR_WORK, wait.seq, hourly=True)
+            for wait in ReviewStore._recheck_waits(db, project, session)
         )
 
     def _reserved(self, db: sqlite3.Connection, project: str, session: str, recheck: int) -> int:
         """The calls of the project's hour a review of the session's work leaves its
-        re-check (CR-42 as amended): once one has taken the place of the re-check while it
+        re-check (CR-42 as amended): once one has taken the place of a re-check while it
         waits for the hour's calls (``_passed_over_in``), every call the re-check may make
-        (``recheck``), while it is still queued; otherwise none. A re-check waits behind
-        the session's work once, then the session's work waits behind it."""
+        (``recheck``); otherwise none. A re-check waits behind the session's work once,
+        then the session's work waits behind it, its wait recorded, but for no more than
+        ``RESERVE_HOLD_SECONDS``: other sessions, and final reviews outside the hourly
+        calls, may keep the hour short of the re-check's calls for ever, and then one
+        review of the work goes through on its own calls."""
         if not self._passed_over_in(db, project, session):
             return 0
-        return recheck if self._targets(db, project, session, 0, 1) else 0
+        work = self._work_waiting(db, project, session)
+        if work is not None and self.clock() - work.since >= RESERVE_HOLD_SECONDS:
+            return 0
+        return recheck
+
+    def _unfit(
+        self,
+        db: sqlite3.Connection,
+        project: str,
+        session: str,
+        review: str,
+        unfit: Sequence[tuple[str, int]],
+    ) -> None:
+        """Record, for each queued re-check that did not fit a snapshot (``unfit``, each
+        finding at its revision), a try a limit ended, the snapshot's bounds
+        (``snapshot``), on ``review``, which reviews the session's work in its place: a
+        re-check that never fits runs out its tries and says so, and its wait ends with
+        each try, so that it holds none of the session's calls back (CR-42 as amended)."""
+        from .findings import Findings
+
+        findings = Findings(self)
+        run = self.load_run(db, project, session, review)
+        why = (
+            "The re-check did not fit a review's snapshot: the finding, the places its fix "
+            "names and what they pin together pass the bounds of one snapshot. Review "
+            f"{review} reviewed the session's work in its place."
+        )
+        for finding, revision in unfit:
+            current = findings.load_in(db, project, finding)
+            if current["revision"] == revision:
+                findings.inconclusive(db, run, current, why, counted=False, limit="snapshot")
 
     def _hourly(self, db: sqlite3.Connection, project: str) -> int:
         """The project's reviewer calls in the last hour, over all its sessions."""
@@ -3630,32 +3729,48 @@ class ReviewStore:
                 and deferred[0].payload.get("reason") != "calls_per_hour"
                 else None
             )
-            # A wait for the hour's calls lasts until a review of its kind is dispatched:
-            # the session's re-check's while it is queued, which its work waits behind once
-            # a review of that work took its place, or else its work's (CR-42 as amended).
-            hour = self._waiting(db, project, session, _RECHECK)
-            if hour is None or not self._targets(db, project, session, 0, 1):
-                hour = self._waiting(db, project, session, _AUTHOR_WORK)
-            if hour is not None:
-                # Recorded once; its calls are given as they stand now (CR-31 as amended).
-                kind = cast(ReviewType, hour.payload.get("type") or "checkpoint")
-                hourly, held = self._spent(db, project)
-                reserved = (
-                    0
-                    if kind == "confirmation"
-                    else self._reserved(
-                        db, project, session, window_calls(config, 0, "confirmation")
-                    )
-                )
-                waiting = {
-                    **{k: v for k, v in hour.payload.items() if k != "reserved"},
-                    "since": hour.since,
+            # A wait for the hour's calls lasts until a review that answers it: the oldest
+            # open wait of the session's re-checks, which its work waits behind once a
+            # review of that work took a re-check's place, shown with the work's own wait,
+            # or else its work's (CR-42 as amended). Recorded once; their calls are given as
+            # they stand now (CR-31 as amended).
+            hourly, held = self._spent(db, project)
+            work = self._work_waiting(db, project, session)
+            reserved = self._reserved(db, project, session, window_calls(config, 0, "confirmation"))
+            worked: Json | None = None
+            if work is not None:
+                kind = cast(ReviewType, work.payload.get("type") or "checkpoint")
+                worked = {
+                    **{k: v for k, v in work.payload.items() if k != "reserved"},
+                    "since": work.since,
                     "calls": hourly,
                     "running": held,
                     "needed": self._estimated(db, project, session, kind, config) + reserved,
                     **({"reserved": reserved} if reserved else {}),
                     "limit": config.calls_per_hour,
                 }
+            waits = self._recheck_waits(db, project, session)
+            if waits:
+                queued = {
+                    (finding, revision)
+                    for _, finding, revision in self._targets(
+                        db, project, session, 0, _WAIT_TARGETS
+                    )
+                }
+                named = {target for wait in waits for target in _wait_targets(wait.payload)}
+                first = waits[0]
+                waiting = {
+                    **{k: v for k, v in first.payload.items() if k != "targets"},
+                    "since": first.since,
+                    "calls": hourly,
+                    "running": held,
+                    "needed": self._estimated(db, project, session, "confirmation", config),
+                    "limit": config.calls_per_hour,
+                    "findings": sorted({finding for finding, _ in named & queued}),
+                    **({"work": worked} if worked is not None else {}),
+                }
+            elif worked is not None:
+                waiting = worked
             # Reviews off, and none dispatched since: the session's work goes unreviewed.
             stopped = self.review_log.recent(db, project, session, "review.off", 1)
             off = (
