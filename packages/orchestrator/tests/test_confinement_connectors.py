@@ -78,6 +78,7 @@ from sandbox_science.orchestrator.confinement.wire import (
     McpAnswer,
     McpFailure,
     RequestConfirmation,
+    ToolsListed,
     payload,
 )
 from sandbox_science.orchestrator.connectors import ConnectorError, Connectors
@@ -150,11 +151,18 @@ class Checks:
         return ListingReportReply(drifted=False)
 
 
+WRITE_TOOL = "firecrawl-mcp_firecrawl_monitor_create"
+"""A tool the connectors list beside ``READ_TOOL``, which is not a read."""
+
+
 def answered(project: str, asked: dict[str, Any]) -> JsonValue:
-    """A connector's answer: one tool listed, or the call made, said by its project."""
+    """A connector's answer: its tools listed, or the call made, said by its project."""
     if asked["method"] == "tools/list":
         result: dict[str, JsonValue] = {
-            "tools": [{"name": READ_TOOL, "inputSchema": {"type": "object"}}]
+            "tools": [
+                {"name": name, "inputSchema": {"type": "object"}}
+                for name in (READ_TOOL, WRITE_TOOL)
+            ]
         }
     else:
         text = f"{project} ran {asked['params']['name']}"
@@ -170,6 +178,8 @@ class Connector:
         self.project, self.socket = project, socket
         self.asked: list[dict[str, Any]] = []
         self.released: list[str] = []
+        self.listed: list[str] = []
+        """The servers it was asked to list for a canary or a check (``list_mcp_tools``)."""
         self.hold = asyncio.Event()
         self.hold.set()
         self.answer: Callable[[dict[str, Any]], Awaitable[JsonValue]] | None = None
@@ -188,6 +198,9 @@ class Connector:
         if kind is Capability.MCP_RELEASE:
             self.released.append(cast(dict[str, str], value)["attempt"])
             return None
+        if kind is Capability.LIST_MCP_TOOLS:
+            self.listed.append(cast(dict[str, str], value)["server"])
+            return payload(ToolsListed(status="listed", tool_count=2, digest=DIGEST))
         if kind is not Capability.MCP_REQUEST:
             raise TransportError("denied", "a connector serves MCP requests only")
         asked = cast(dict[str, Any], value)

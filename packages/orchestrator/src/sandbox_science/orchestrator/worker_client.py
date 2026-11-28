@@ -123,6 +123,8 @@ from sandbox_science.contracts.permission_requests import (
     GrantWithdrawn,
     PermissionConfirmation,
     PermissionConfirmed,
+    PermissionSuperseded,
+    PermissionSupersession,
     WorkerPermissionAnswer,
     WorkerPermissionAnswered,
     WorkerPermissionListing,
@@ -598,6 +600,16 @@ class WorkerClient:
         (D98): any client, for its own projects."""
         return await self._call(
             "POST", f"/v1/permission-requests/{seq}/confirm", PermissionConfirmed, asked
+        )
+
+    async def supersede_permission_request(
+        self, seq: int, asked: PermissionSupersession
+    ) -> PermissionSuperseded:
+        """Withdraw MCP request ``seq`` for the later request a retry of the same call made
+        under another policy revision (docs/specs/connector-sandboxes.md, CS-37): any
+        client, for its own projects."""
+        return await self._call(
+            "POST", f"/v1/permission-requests/{seq}/supersede", PermissionSuperseded, asked
         )
 
     async def report_mcp_listing(self, report: ListingReport) -> ListingReported:

@@ -31,6 +31,7 @@ import secrets
 import stat
 from collections.abc import Callable, Coroutine, Mapping
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Final, Protocol, cast
 
@@ -42,8 +43,10 @@ from sandbox_science.contracts.clock import wait_or_sleep
 from sandbox_science.contracts.model import Contract, Identifier
 from sandbox_science.orchestrator.connectors import ConnectorError
 from sandbox_science.orchestrator.continuity.records import Ownership
+from sandbox_science.orchestrator.mcp_canaries import LIST_SECONDS, Listing
 from sandbox_science.orchestrator.mcp_direct import HeldCall, RequestCheck
 
+from .canaries import MARGIN
 from .listings import WorkerListings, report
 from .requests import confirm
 from .transport import (
@@ -65,6 +68,8 @@ from .wire import (
     McpRequest,
     RequestConfirmation,
     RequestConfirmed,
+    ToolListing,
+    ToolsListed,
     payload,
     typed,
 )
@@ -167,6 +172,9 @@ class Link:
     idle: asyncio.Event = field(default_factory=asyncio.Event)
     slots: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(CONNECTOR_CALLS))
     """The requests the hub may send this connection at once (``ConnectorHub.calls``)."""
+    since: datetime | None = None
+    """When it made its handshake."""
+    superseded_at: datetime | None = None
 
     @property
     def closed(self) -> bool:
@@ -202,6 +210,8 @@ class ConnectorHub:
         self._changed: dict[str, asyncio.Event] = {p: asyncio.Event() for p in registrations}
         self._down: set[str] = set()
         """Projects whose wait ran out: their next waits end at once until one connects."""
+        self._away: dict[str, datetime] = {project: clock.now() for project in registrations}
+        """Since when each project with no current connection has had none."""
         self._tasks: set[asyncio.Task[None]] = set()
         self._closing = False
 
@@ -266,6 +276,7 @@ class ConnectorHub:
             links.remove(link)
         if self._current.get(link.project) is link:
             del self._current[link.project]
+            self._away.setdefault(link.project, self.clock.now())
             self._changed[link.project].set()
 
     def _supersede(self, link: Link) -> None:
@@ -273,9 +284,10 @@ class ConnectorHub:
         most ``drain`` seconds from now."""
         if link.superseded:
             return
-        link.superseded = True
+        link.superseded, link.superseded_at = True, self.clock.now()
         if self._current.get(link.project) is link:
             del self._current[link.project]
+            self._away.setdefault(link.project, self.clock.now())
         _log.info("project %s's connector connection is superseded", link.project)
         self._spawn(self._drained(link))
 
@@ -348,11 +360,13 @@ class ConnectorHub:
         ):
             raise TransportError("conflict", "connector project, image or servers mismatch")
         link.servers, link.ready = tuple(sorted(registration.servers)), True
+        link.since = self.clock.now()
         previous = self._current.get(link.project)
         if previous is not None and previous is not link:
             self._supersede(previous)
         self._current[link.project] = link
         self._down.discard(link.project)
+        self._away.pop(link.project, None)
         self._changed[link.project].set()
         _log.info("project %s's connector connected", link.project)
         return payload(ConnectorReady(project=link.project, servers=link.servers))
@@ -363,6 +377,69 @@ class ConnectorHub:
         if relay is None or relay.in_flight == 0:
             raise TransportError("denied", "relay is absent, released or not in flight here")
         return relay
+
+    async def connected(self, project: str) -> bool:
+        """Whether ``project``'s connector is connected, waited for once within ``wait``, and
+        not at all while a wait for it ran out and none connected since: what a run waits
+        for before it lists its servers (CS-34)."""
+        try:
+            await self._link(project)
+        except ConnectorError:
+            return False
+        return True
+
+    def available(self, project: str) -> bool:
+        """Whether ``project``'s connector is connected now."""
+        return self.current(project) is not None
+
+    async def list_tools(self, project: str, server: str) -> Listing:
+        """One bounded listing of ``server``'s tools by ``project``'s connector, for a canary
+        or the user's check: never a tool call, sent only on a connection that is current
+        now, and in no relay, so the connector's report of it is bound to its project and
+        servers. Every failure is a status, as the runtime's (``RuntimeSource``)."""
+        link = self.current(project)
+        if link is None or link.channel is None:
+            return Listing("unavailable", error_kind="connector_unavailable")
+        if server not in link.servers:
+            return Listing("unavailable", error_kind="undeclared_server")
+        try:
+            async with asyncio.timeout(LIST_SECONDS + MARGIN):
+                await link.slots.acquire()
+                try:
+                    value = await link.channel.request(
+                        Capability.LIST_MCP_TOOLS, payload(ToolListing(server=server)), timeout=None
+                    )
+                finally:
+                    link.slots.release()
+            listed = typed(ToolsListed, value)
+        except TimeoutError:
+            return Listing("timeout", error_kind="timeout")
+        except TransportError:
+            return Listing(
+                "unavailable", error_kind="connector_lost" if link.closed else "connector_refused"
+            )
+        except ValidationError:
+            return Listing("unavailable", error_kind="malformed_listing")
+        return Listing(listed.status, listed.tool_count, listed.digest, listed.error_kind)
+
+    def status(self) -> dict[str, ProjectConnector]:
+        """Each project's connector as control sees it now: its current connection, since
+        when, or since when it has had none, and the superseded connections that still
+        drain, with their relays' requests in flight (CS-20)."""
+        found: dict[str, ProjectConnector] = {}
+        for project in sorted(self._files):
+            current = self.current(project)
+            draining = tuple(
+                Draining(since=link.superseded_at, requests=link.in_flight)
+                for link in self._links[project]
+                if link.superseded and not link.closed and link.superseded_at is not None
+            )
+            found[project] = ProjectConnector(
+                connected=current is not None,
+                since=current.since if current is not None else self._away.get(project),
+                draining=draining,
+            )
+        return found
 
     async def _link(self, project: str) -> Link:
         """The project's current connection, waited for within ``wait`` once, and at once
@@ -533,6 +610,37 @@ class ConnectorHub:
             ),
             return_exceptions=True,
         )
+
+
+@dataclass(frozen=True)
+class ConnectorSource:
+    """The canary runner's ``ListingSource`` for one project's connector: each listing
+    asked of that connector now (``ConnectorHub.list_tools``), never waited for."""
+
+    hub: ConnectorHub
+    project: str
+
+    async def list(self, server: str) -> Listing:
+        return await self.hub.list_tools(self.project, server)
+
+
+@dataclass(frozen=True, slots=True)
+class Draining:
+    """A superseded connection with requests still in flight (``ConnectorHub.status``)."""
+
+    since: datetime
+    requests: int
+
+
+@dataclass(frozen=True, slots=True)
+class ProjectConnector:
+    """A project's connector as control sees it (``ConnectorHub.status``): whether one is
+    connected and current, since when it is, or since when none has been, and the
+    superseded connections that still drain."""
+
+    connected: bool
+    since: datetime | None
+    draining: tuple[Draining, ...] = ()
 
 
 def _named(value: JsonValue) -> str | None:

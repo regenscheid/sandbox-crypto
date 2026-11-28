@@ -317,3 +317,78 @@ def test_a_read_only_store_before_any_writer_has_no_canaries(tmp_path: Path) -> 
         assert CanaryStore(reader).latest(["papers"]) == {}
     finally:
         reader.close()
+
+
+async def test_each_projects_canaries_are_its_own(
+    control: ControlStore, caplog: pytest.LogCaptureFixture
+) -> None:
+    """CS-19: on connector sandboxes each project's canaries list through its own
+    connector; each result names its project, and its change, latest result and row bound
+    are that project's alone. The direct path's results name none."""
+    caplog.set_level(logging.INFO, logger="sandbox_science.orchestrator.mcp_canaries")
+    clock = FakeClock()
+    store = CanaryStore(control, rows=2)
+    crypto = Source(clock, {"papers": [LISTED]})
+    lattice = Source(clock, {"papers": [DOWN, LISTED]})
+    for _ in range(3):
+        for project, source in (("crypto", crypto), ("lattice", lattice)):
+            await CanaryRunner(store, source, ["papers"], clock=clock, project=project).run_once()
+    await CanaryRunner(store, Source(clock, {"papers": [DOWN]}), ["papers"], clock=clock).run_once()
+    assert store.latest_of("crypto", ["papers"])["papers"].status == "listed"
+    assert store.latest_of("lattice", ["papers"])["papers"].status == "listed"
+    assert store.latest_of(None, ["papers"])["papers"].status == "unavailable"
+    assert store.latest_of("quantum", ["papers"]) == {}
+    # The workspace's read, as before: the newest result of the server, whoever's.
+    assert store.latest(["papers"])["papers"].project is None
+    # Each project's rows are bounded apart.
+    rows = store.history("papers")
+    assert [row.project for row in rows].count("crypto") == 2
+    assert [row.project for row in rows].count("lattice") == 2
+    # A change is one of the project's own results: lattice's first was not listed.
+    changes = [
+        tuple(getattr(record, name, None) for name in ("project", "previous", "status"))
+        for record in _events(caplog, CHANGED)
+    ]
+    assert changes == [
+        ("lattice", None, "unavailable"),
+        ("lattice", "unavailable", "listed"),
+        (None, None, "unavailable"),
+    ]
+
+
+def test_a_store_from_before_canary_projects_keeps_its_results(tmp_path: Path) -> None:
+    """Version 95: ``mcp_canaries`` gains the result's project; a result recorded before
+    has none, and reads as the direct path's."""
+    path = store_path(tmp_path)
+    before = migrations.BASELINE + migrations.MIGRATIONS.index(migrations._mcp_canary_projects) - 1
+    clock = FakeClock()
+    with at_version(before):
+        older = ControlStore(path)
+        older.initialize()
+        older.close()
+    db = sqlite3.connect(path)
+    try:
+        db.execute(
+            "INSERT INTO mcp_canaries (server, at, status, tool_count, digest, elapsed_ms, "
+            "error_kind) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("papers", stamp(clock.now()), "listed", 2, "a" * 64, 5, None),
+        )
+        db.commit()
+    finally:
+        db.close()
+    control = ControlStore(path)
+    try:
+        store = CanaryStore(control)
+        (kept,) = store.history("papers")
+        assert (kept.status, kept.project) == ("listed", None)
+        assert store.latest_of(None, ["papers"])["papers"] == kept
+        store.record(CanaryResult("papers", clock.now(), "listed", 2, "a" * 64, 5, None, "crypto"))
+        assert store.latest_of("crypto", ["papers"])["papers"].project == "crypto"
+        with pytest.raises(sqlite3.IntegrityError), control.write() as tx:
+            tx.sql.execute(
+                "INSERT INTO mcp_canaries (server, at, status, tool_count, digest, elapsed_ms, "
+                "error_kind, project) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                ("papers", stamp(clock.now()), "timeout", None, None, 1, "timeout", "no/such"),
+            )
+    finally:
+        control.close()

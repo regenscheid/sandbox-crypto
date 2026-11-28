@@ -10,16 +10,25 @@ import hashlib
 import hmac
 import secrets
 import stat
-from collections.abc import AsyncGenerator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import asdict
 from functools import partial
 from pathlib import Path
-from typing import Final
+from typing import Final, Literal
 
 from aiohttp import WSCloseCode, web
-from pydantic import Field, JsonValue, ValidationError, field_validator, model_validator
+from pydantic import (
+    AwareDatetime,
+    Field,
+    JsonValue,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
+from sandbox_science.contracts import SYSTEM_CLOCK
+from sandbox_science.contracts.clock import wait_or_sleep
 from sandbox_science.contracts.logs import configure_logging
 from sandbox_science.contracts.model import Contract, Identifier
 from sandbox_science.orchestrator import deployment_scope
@@ -39,7 +48,12 @@ from sandbox_science.orchestrator.harness import (
 )
 from sandbox_science.orchestrator.jobstate import JobState
 from sandbox_science.orchestrator.mathcheck import MathChecker
-from sandbox_science.orchestrator.mcp_canaries import INTERVAL, CanaryRunner, CanaryStore
+from sandbox_science.orchestrator.mcp_canaries import (
+    INTERVAL,
+    CanaryResult,
+    CanaryRunner,
+    CanaryStore,
+)
 from sandbox_science.orchestrator.mcp_direct import WorkerRequestCheck
 from sandbox_science.orchestrator.model import DEFAULT_API
 from sandbox_science.orchestrator.model_profiles import ApiKind, Effort, ModelRole
@@ -54,7 +68,13 @@ from sandbox_science.orchestrator.worker_client import WorkerClient
 from .canaries import RuntimeSource
 from .connector_access import ConnectorAccess
 from .connector_calls import RuntimeMcpClient
-from .connector_hub import ConnectorHub
+from .connector_hub import (
+    CONNECTOR_WAIT,
+    ConnectorHub,
+    ConnectorRegistration,
+    ConnectorSource,
+    ProjectConnector,
+)
 from .credentials import (
     JOURNAL,
     MAX_REQUEST_BYTES,
@@ -88,7 +108,6 @@ from .wire import (
     Ready,
     ResumeBranch,
     ResumeReady,
-    ToolListing,
     ToolsListed,
     Waiting,
     payload,
@@ -122,10 +141,18 @@ class ConnectorProject(Contract):
     """The owner's registration of the project's connector: its token and servers (CS-10)."""
 
 
+class ConnectorCanaries(Contract):
+    """Each connector project's canaries (CS-19): the servers its connector serves, listed
+    through it every ``interval`` seconds, the first time once the connectors have had
+    ``CONNECTOR_WAIT`` to connect."""
+
+    interval: float = Field(default=INTERVAL, ge=60, le=86400)
+
+
 class ConnectorAccessSettings(Contract):
     """The run service's connectors on connector sandboxes (docs/specs/connector-sandboxes.md):
     the deployment's servers, what the index says of them, the listener connectors reach
-    control on, and the projects that get connectors."""
+    control on, the projects that get connectors, and their canaries."""
 
     listen: str
     """Control's connector listener, a port of its own (CS-9)."""
@@ -133,12 +160,62 @@ class ConnectorAccessSettings(Contract):
     about: dict[str, str] = Field(default_factory=dict[str, str])
     index: tuple[str, ...] | None = None
     projects: dict[Identifier, ConnectorProject] = Field(min_length=1, max_length=MAX_CONNECTORS)
+    canaries: ConnectorCanaries | None = None
 
     @field_validator("listen")
     @classmethod
     def valid_listen(cls, value: str) -> str:
         bind_address(value)
         return value
+
+
+class CheckRequest(Contract):
+    """``POST /mcp-check``'s body: the server, and on connector sandboxes the project whose
+    connector lists it (CS-20)."""
+
+    server: Identifier
+    project: Identifier | None = None
+
+
+class CanaryStatus(Contract):
+    status: Literal["listed", "unavailable", "denied", "timeout"]
+    at: AwareDatetime
+    tool_count: int | None = None
+    error_kind: str | None = None
+
+
+class ServerStatus(Contract):
+    """A server of a connector project, as control finds it (CS-20): ``served`` by the
+    project's connector, ``not_in_policy`` when the project's revision in force, the floor
+    or the ceiling leaves it out, or ``connector_unavailable`` since ``since``."""
+
+    state: Literal["served", "not_in_policy", "connector_unavailable"]
+    since: AwareDatetime | None = None
+    canary: CanaryStatus | None = None
+
+
+class DrainingStatus(Contract):
+    since: AwareDatetime
+    requests: int = Field(ge=0)
+
+
+class ConnectorStatus(Contract):
+    connected: bool
+    since: AwareDatetime | None = None
+    """Since when it is connected, or since when none has been."""
+    draining: tuple[DrainingStatus, ...] = ()
+    """The superseded connections still in use, with their requests in flight."""
+
+
+class ProjectStatus(Contract):
+    connector: ConnectorStatus
+    servers: dict[Identifier, ServerStatus]
+
+
+class McpStatus(Contract):
+    """``GET /mcp-status``: each connector project's connector and servers (CS-20)."""
+
+    projects: dict[Identifier, ProjectStatus]
 
 
 class CanarySettings(Contract):
@@ -325,6 +402,11 @@ def create_app(settings: ControlSettings) -> web.Application:
     instance = secrets.token_hex(16) if settings.manager_token_sha256_file else None
     runtime_seen = asyncio.Event()
     hub = _connector_hub(app, settings) if settings.connectors is not None else None
+    canaries_read = (
+        CanaryStore(ControlStore(control_path(settings.state_dir), readonly=True))
+        if settings.connectors is not None and settings.connectors.canaries is not None
+        else None
+    )
 
     async def health(request: web.Request) -> web.Response:
         status: dict[str, bool | int | str] = dict(lifecycle.health())
@@ -663,14 +745,12 @@ def create_app(settings: ControlSettings) -> web.Application:
     checking = asyncio.Lock()
     listings = RuntimeSource(lambda: lifecycle.channel if lifecycle.handshaken else None)
 
-    async def mcp_check(request: web.Request) -> web.Response:
-        """The workspace user's availability check of one ``direct`` server: one bounded
-        listing by the connected runtime's client, never a tool call, answered as its
-        outcome (``ToolsListed``) and stored nowhere. One check at a time. The token's
-        digest is read for each check, so that a Secret can rotate; while it cannot be read
-        (missing, not private, not a digest) the route answers 404, as without one."""
-        digest_file, direct = settings.check_token_sha256_file, settings.direct
-        if digest_file is None or direct is None:
+    def checked(request: web.Request) -> None:
+        """The workspace's check token, its digest read at each request so that a Secret can
+        rotate; while it cannot be read (missing, not private, not a digest) the routes
+        answer 404, as without one."""
+        digest_file = settings.check_token_sha256_file
+        if digest_file is None or (settings.direct is None and hub is None):
             raise web.HTTPNotFound()
         header = request.headers.get("Authorization", "")
         supplied = header.removeprefix("Bearer ") if header.startswith("Bearer ") else ""
@@ -680,23 +760,67 @@ def create_app(settings: ControlSettings) -> web.Application:
             raise web.HTTPNotFound() from None
         if not hmac.compare_digest(hashlib.sha256(supplied.encode()).hexdigest(), expected):
             raise web.HTTPNotFound()
+
+    async def mcp_check(request: web.Request) -> web.Response:
+        """The workspace user's availability check of one server: one bounded listing, never
+        a tool call, answered as its outcome (``ToolsListed``) and stored nowhere, by the
+        connected runtime's client on the direct path, or by the named project's connector
+        on connector sandboxes (CS-20). One check at a time."""
+        checked(request)
         if request.content_length is None or request.content_length > MAX_REQUEST_BYTES:
             raise web.HTTPBadRequest(text="a check is one small JSON object")
         try:
-            asked = ToolListing.model_validate_json(await request.read())
+            asked = CheckRequest.model_validate_json(await request.read())
         except ValidationError:
-            raise web.HTTPBadRequest(text='expected {"server": "<name>"}') from None
-        if asked.server not in direct.servers:
-            raise web.HTTPNotFound(text="not a configured MCP server")
-        async with checking:
-            found = await listings.list(asked.server)
+            raise web.HTTPBadRequest(
+                text='expected {"server": "<name>"}, with "project" on connector sandboxes'
+            ) from None
+        direct = settings.direct
+        if hub is not None:
+            project = asked.project
+            registration = hub.registration(project) if project in hub.projects else None
+            if project is None or registration is None or asked.server not in registration.servers:
+                raise web.HTTPNotFound(text="not a server of that project's connector")
+            async with checking:
+                found = await hub.list_tools(project, asked.server)
+        elif direct is not None:
+            if asked.server not in direct.servers or asked.project not in (None, direct.project):
+                raise web.HTTPNotFound(text="not a configured MCP server")
+            async with checking:
+                found = await listings.list(asked.server)
+        else:
+            raise web.HTTPNotFound()
         return web.json_response(ToolsListed.model_validate(asdict(found)).model_dump(mode="json"))
+
+    async def mcp_status(request: web.Request) -> web.Response:
+        """Each connector project's connector and servers, as control finds them now
+        (CS-20), with the check token: on connector sandboxes only."""
+        checked(request)
+        connectors = settings.connectors
+        if hub is None or connectors is None:
+            raise web.HTTPNotFound()
+        # The hub's state on its own loop; only the canaries' rows are read in a thread.
+        found = hub.status()
+        registrations = {project: hub.registration(project) for project in found}
+        reader = canaries_read
+        latest = (
+            await asyncio.to_thread(
+                lambda: {
+                    project: reader.latest_of(project, connectors.servers) for project in found
+                }
+            )
+            if reader is not None
+            else {}
+        )
+        status = _mcp_status(found, registrations, connectors.servers, latest)
+        return web.json_response(status.model_dump(mode="json"))
 
     app.router.add_get("/health", health)
     app.router.add_get("/live", live)
     app.router.add_get("/ready", ready)
     app.router.add_get("/control", control)
     app.router.add_post("/mcp-check", mcp_check)
+    app.router.add_get("/mcp-status", mcp_status)
     if settings.canaries is not None:
         _canaries(app, settings, settings.canaries, lifecycle, runtime_seen)
     app.on_shutdown.append(lifecycle.shutdown)
@@ -706,6 +830,13 @@ def create_app(settings: ControlSettings) -> web.Application:
         await asyncio.to_thread(deployment_scope.record, settings.state_dir, settings.projects)
 
     app.on_startup.append(record_scope)
+    if canaries_read is not None:
+        reader = canaries_read
+
+        async def close_canaries(app: web.Application) -> None:
+            reader.control.close()
+
+        app.on_cleanup.append(close_canaries)
     digest_file, generation_file = settings.manager_token_sha256_file, settings.generation_file
     if digest_file is not None and generation_file is not None:
         credentials = RuntimeCredentials(
@@ -736,7 +867,8 @@ def create_app(settings: ControlSettings) -> web.Application:
 def _connector_hub(app: web.Application, settings: ControlSettings) -> ConnectorHub:
     """The connectors' hub and listener (docs/specs/connector-sandboxes.md, CS-9): it lives
     as long as the service, beside every runtime connection, with a worker client of its
-    own for the connectors' held calls and listing reports."""
+    own for the connectors' held calls and listing reports, and runs the connector
+    projects' canaries when ``connectors.canaries`` asks."""
     connectors = settings.connectors
     assert connectors is not None  # noqa: S101 - called only with connectors
     hub = ConnectorHub(
@@ -747,9 +879,12 @@ def _connector_hub(app: web.Application, settings: ControlSettings) -> Connector
     listener.router.add_get("/connector", hub.accept)
     runner = web.AppRunner(listener)
     worker: WorkerClient | None = None
+    stop_canaries = asyncio.Event()
+    canaries: asyncio.Task[None] | None = None
+    control = ControlStore(control_path(settings.state_dir))
 
     async def start(app: web.Application) -> None:
-        nonlocal worker
+        nonlocal worker, canaries
         worker = WorkerClient(
             settings.worker,
             private_token(settings.worker_token_file),
@@ -760,17 +895,100 @@ def _connector_hub(app: web.Application, settings: ControlSettings) -> Connector
         host, port = bind_address(connectors.listen)
         ssl = settings.tls.context() if settings.tls is not None else None
         await web.TCPSite(runner, host, port, ssl_context=ssl).start()
+        if connectors.canaries is not None:
+            await asyncio.to_thread(control.initialize)
+            canaries = asyncio.create_task(
+                _project_canaries(hub, CanaryStore(control), connectors.canaries, stop_canaries)
+            )
 
     async def stop(app: web.Application) -> None:
+        stop_canaries.set()
+        if canaries is not None:
+            canaries.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await canaries
         # Every connector's connection first, so the listener's cleanup waits on none.
         await hub.close()
         await runner.cleanup()
         if worker is not None:
             await worker.close()
+        control.close()
 
     app.on_startup.append(start)
     app.on_cleanup.append(stop)
     return hub
+
+
+async def _project_canaries(
+    hub: ConnectorHub, store: CanaryStore, canaries: ConnectorCanaries, stop: asyncio.Event
+) -> None:
+    """Each connector project's canaries, every ``interval``, the first once the connectors
+    have had ``CONNECTOR_WAIT`` to connect: each project's registered servers listed
+    through its own connector, recorded as that project's (CS-19)."""
+    if await wait_or_sleep(SYSTEM_CLOCK, stop, CONNECTOR_WAIT):
+        return
+    while not stop.is_set():
+        for project in sorted(hub.projects):
+            registration = hub.registration(project)
+            if registration is None or not registration.servers:
+                continue
+            runner = CanaryRunner(
+                store,
+                ConnectorSource(hub, project),
+                registration.servers,
+                interval=canaries.interval,
+                project=project,
+            )
+            await runner.run_once()
+        if await wait_or_sleep(SYSTEM_CLOCK, stop, canaries.interval):
+            return
+
+
+def _mcp_status(
+    found: Mapping[str, ProjectConnector],
+    registrations: Mapping[str, ConnectorRegistration | None],
+    deployment: Sequence[str],
+    canaries: Mapping[str, Mapping[str, CanaryResult]],
+) -> McpStatus:
+    """What ``GET /mcp-status`` says: each connector project's connector, and each of the
+    deployment's servers as that project gets it, with its latest canary."""
+    projects: dict[str, ProjectStatus] = {}
+    for project, connector in found.items():
+        registration = registrations.get(project)
+        latest = canaries.get(project, {})
+        servers: dict[str, ServerStatus] = {}
+        for server in deployment:
+            canary = latest.get(server)
+            said = (
+                CanaryStatus(
+                    status=canary.status,
+                    at=canary.at,
+                    tool_count=canary.tool_count,
+                    error_kind=canary.error_kind,
+                )
+                if canary is not None
+                else None
+            )
+            if registration is not None and server not in registration.servers:
+                servers[server] = ServerStatus(state="not_in_policy")
+            elif registration is not None and connector.connected:
+                servers[server] = ServerStatus(state="served", since=connector.since, canary=said)
+            else:
+                servers[server] = ServerStatus(
+                    state="connector_unavailable", since=connector.since, canary=said
+                )
+        projects[project] = ProjectStatus(
+            connector=ConnectorStatus(
+                connected=connector.connected,
+                since=connector.since,
+                draining=tuple(
+                    DrainingStatus(since=found.since, requests=found.requests)
+                    for found in connector.draining
+                ),
+            ),
+            servers=servers,
+        )
+    return McpStatus(projects=projects)
 
 
 def _canaries(

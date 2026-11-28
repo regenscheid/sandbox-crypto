@@ -4,7 +4,9 @@ connector sandbox (docs/specs/connector-sandboxes.md, CS-13, CS-21 to CS-23).
 
 A run of a project whose connector the owner registered with servers is offered those
 servers, its requests relayed to that project's connector alone (``ConnectorMcpClient``),
-their tools' classes taken for that project. A project no server is named for, or whose
+their tools' classes taken for that project; it waits once for that connector before it
+lists them (CS-34), and a held call whose retry names a later request has the worker
+withdraw the one it waited on (CS-37). A project no server is named for, or whose
 policy leaves every server out (registered with none), gets no connector, and its runs
 are told so (``withheld``). A project whose registration is missing or cannot be read yet
 is offered the deployment's servers, which then wait for its connector and are
@@ -15,6 +17,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from functools import partial
 from typing import TYPE_CHECKING, Final
 
 from sandbox_science.orchestrator.connectors import ToolClassSource
@@ -61,7 +64,14 @@ class ConnectorAccess:
         if servers is None:
             return None
         classes = self.classes(project) if self.classes is not None else None
-        return McpOffer(ConnectorMcpClient(self.loops, project), servers, classes)
+        return McpOffer(
+            ConnectorMcpClient(self.loops, project),
+            servers,
+            classes,
+            ready=partial(self.hub.connected, project),
+            available=partial(self.hub.available, project),
+            supersedes=True,
+        )
 
     def withheld(self, project: str) -> dict[str, object] | None:
         if self.served(project) is not None:

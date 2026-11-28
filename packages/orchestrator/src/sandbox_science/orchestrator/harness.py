@@ -37,6 +37,7 @@ from sandbox_science.contracts import (
 from sandbox_science.contracts.child_environments import RetainedFile, is_child_environment
 from sandbox_science.contracts.context import ExecutionAuthority
 from sandbox_science.contracts.logs import log_context
+from sandbox_science.contracts.permission_requests import PermissionSupersession
 from sandbox_science.contracts.recovery import RecoveryFence
 from sandbox_science.contracts.worker import Language
 
@@ -423,6 +424,15 @@ class McpOffer:
     client: McpClient
     servers: tuple[str, ...]
     classes: ToolClassSource | None = None
+    ready: Callable[[], Awaitable[bool]] | None = None
+    """On connector sandboxes, the run's one wait for its project's connector before its
+    servers are listed (docs/specs/connector-sandboxes.md, CS-34)."""
+    available: Callable[[], bool] | None = None
+    """Whether the project's connector is connected now, so that ``mcp_tools`` lists again
+    the servers its absence left unlisted."""
+    supersedes: bool = False
+    """Whether a held call whose retry names a later request has the worker withdraw the one
+    it waited on (CS-37)."""
 
 
 class McpReach(Protocol):
@@ -2237,6 +2247,13 @@ class Harness:
             clock=self.clock,
         )
 
+    async def _supersede(self, project: str, superseded: int, request: int) -> None:
+        """Have the worker withdraw permission request ``superseded``, which a held call of
+        ``project`` waited on, for ``request``, a later request of the same call under
+        another policy revision (docs/specs/connector-sandboxes.md, CS-37)."""
+        asked = PermissionSupersession(project_id=project, by=request)
+        await self.client.supersede_permission_request(superseded, asked)
+
     def _on_approval(
         self, chat: RunChat | None, admitted: Admitted
     ) -> Callable[[dict[str, object] | None], Awaitable[None]] | None:
@@ -2352,6 +2369,9 @@ class Harness:
                 if delegated and stores is not None
                 else None
             )
+            if offer.ready is not None:
+                # Once, before the listings, each of which keeps its own bound (CS-34).
+                await offer.ready()
             connectors = Connectors(
                 offer.client,
                 [server for server in offer.servers if server not in off],
@@ -2366,6 +2386,10 @@ class Harness:
                 # Binary results the runtime's client gets become artifacts (D98).
                 binaries=ArtifactBinaries(self.client, context),
                 classes=offer.classes,
+                on_supersede=functools.partial(self._supersede, context.project_id)
+                if offer.supersedes
+                else None,
+                available=offer.available,
             )
             await connectors.load(taken=HARNESS_TOOL_NAMES)
             if chat is not None and connectors.failed:

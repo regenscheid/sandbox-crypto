@@ -8,11 +8,15 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
-from typing import Any
+from pathlib import Path
+from typing import Any, cast
 
 import pytest
 
 from sandbox_science.contracts import ErrorKind, ExecutionContext
+from sandbox_science.orchestrator.confinement.connector_access import ConnectorAccess
+from sandbox_science.orchestrator.confinement.connector_hub import ConnectorHub
+from sandbox_science.orchestrator.confinement.host import HostLoops
 from sandbox_science.orchestrator.connectors import Connectors
 from sandbox_science.orchestrator.delegation.narrowing import (
     NO_CONNECTORS as NARROWING_NO_CONNECTORS,
@@ -352,6 +356,38 @@ async def test_a_project_the_connectors_do_not_serve_is_told_so(delegating: Harn
     child_system = str(delegating.gateway.children[0][0]["content"])
     assert child_system.count(DELEGATED_NO_CONNECTORS.text) == 1
     assert "elsewhere" not in child_system
+
+
+@pytest.mark.parametrize("reason", ["not_configured", "policy"])
+async def test_a_project_without_a_connector_sandbox_is_told_why(
+    delegating: Harness, tmp_path: Path, reason: str
+) -> None:
+    """CS-22: on connector sandboxes, a project no server is named for, or whose policy
+    leaves every server out (its connector registered with none), gets no connector: its
+    runs are told so, and their records and started events say why, in place of
+    ``other_project``. Nothing is asked of any connector."""
+    files = {"crypto": tmp_path / "crypto.connector.json"}
+    if reason == "policy":
+        files[PROJECT] = tmp_path / "project.connector.json"
+        files[PROJECT].write_text(json.dumps({"token": None, "servers": []}))
+        files[PROJECT].chmod(0o600)
+    hub = ConnectorHub(files, image_revision="a" * 40)
+    post(delegating, "m-1", "Read the papers.")
+    root_script = [Reply(calls=[call("delegate", task="Search ePrint.")]), wait(), Reply("Done.")]
+    delegating.gateway.routed = {"Search ePrint.": [*submitted(DONE, "Done.")]}
+    async with serving(delegating, *root_script) as service:
+        service.harness.mcp = ConnectorAccess(cast(HostLoops, None), hub, (PORTAL, WEB))
+        found = await ended(delegating, 2)
+    await hub.close()
+    (root,) = [record for record in found if record.parent is None]
+    (child,) = children(delegating, root)
+    for record in (root, child):
+        assert "mcp_tools" not in tools(record)
+        assert record.summaries["connectors"] == {"offered": False, "reason": reason}
+        events = run_events(delegating, record)
+        assert events[0].data["connectors"] == {"offered": False, "reason": reason}
+    system = str(delegating.gateway.main[0][0]["content"])
+    assert system.count(NO_CONNECTORS.text) == 1
 
 
 async def test_a_project_the_connectors_serve_gets_no_such_note(delegating: Harness) -> None:

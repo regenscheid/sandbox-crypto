@@ -20,7 +20,9 @@ withdraw the requests its live answers cover (``withdraw_grant``, D97).
 Any client may also confirm one MCP request for its own projects (``confirm``): whether
 it is a given call's and stands as a refusal said. The harness asks before it trusts a
 refusal that names a request, since an MCP server can write one; the answer is a yes or
-a no, never the request's record.
+a no, never the request's record. And it may withdraw one for the later request a retry
+of the same call made under another policy revision (``supersede``, CS-37), so that the
+card shown is the request the call waits on.
 """
 
 from __future__ import annotations
@@ -43,6 +45,8 @@ from sandbox_science.contracts.permission_requests import (
     PackagesAsked,
     PackageSource,
     PermissionConfirmation,
+    PermissionSuperseded,
+    PermissionSupersession,
     WorkerPermissionAnswer,
     WorkerPermissionAnswered,
     WorkerPermissionListing,
@@ -64,6 +68,9 @@ _SCOPES = {
     "hold": ("session",),
 }
 _GRANTS = frozenset({"none", "once", "session", "project"})
+_SAME_CALL = ("caller", "server", "method", "tool", "arguments")
+"""The key fields a superseding request shares with the request it supersedes: all but
+the project (checked apart) and the policy revision, which differs."""
 
 
 class PermissionRequestError(Exception):
@@ -142,6 +149,46 @@ class PermissionDesk:
             "arguments": asked.arguments,
         }
         return self.permissions.confirms(seq, asked.reason, call, now)
+
+    def supersede(
+        self,
+        seq: int,
+        allows: Callable[[str], bool],
+        asked: PermissionSupersession,
+        now: datetime,
+    ) -> PermissionSuperseded:
+        """Withdraw MCP request ``seq`` for request ``asked.by``, a retry of the same call
+        under another policy revision (CS-37): only when both are unanswered MCP requests of
+        ``asked``'s project, a project the client is allowed, with the same caller, server,
+        method, tool and arguments under different revisions, ``by`` recorded later. The
+        withdrawal is a denial marked ``withdrawn``, as a revoked grant's (``withdraw``), so
+        the card the chat shows is the request the call waits on. Blocking."""
+        if not allows(asked.project_id):
+            raise PermissionRequestError(f"no project {asked.project_id}", missing=True)
+        self.permissions.refresh()
+        before = self._mcp_key(seq, asked.project_id)
+        after = self._mcp_key(asked.by, asked.project_id)
+        if any(before[name] != after[name] for name in _SAME_CALL):
+            raise PermissionRequestError(f"request {asked.by} is not request {seq}'s call")
+        if before["policy_digest"] == after["policy_digest"] or asked.by <= seq:
+            raise PermissionRequestError(
+                f"request {asked.by} is no later request of the call under another revision"
+            )
+        for number in (seq, asked.by):
+            if self.permissions.answer(number) is not None or self.permissions.withdrawn(number):
+                raise PermissionRequestError(f"request {number} is answered or withdrawn")
+        self.permissions.withdraw(seq, f"superseded by request {asked.by}", now)
+        return PermissionSuperseded(seq=seq, by=asked.by)
+
+    def _mcp_key(self, seq: int, project_id: str) -> dict[str, str | int]:
+        """The key's fields of MCP request ``seq`` of ``project_id``; missing otherwise."""
+        request = self.permissions.pending(seq)
+        if request is None or request.key.kind != "mcp":
+            raise PermissionRequestError(f"no MCP permission request {seq}", missing=True)
+        fields = request.key.fields()
+        if fields["project_id"] != project_id:
+            raise PermissionRequestError(f"no MCP permission request {seq}", missing=True)
+        return fields
 
     @staticmethod
     def _project(request: PermissionRequest, owners: Mapping[str, EnvironmentInfo]) -> str | None:

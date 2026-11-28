@@ -2,9 +2,11 @@
 # Connector sandboxes: connectors for every project
 
 Status: Proposed design (2026-11-28, lane M1, phase 1), amended after an independent
-review the same day; not decided. Lanes C1 to C3 are being built (phase 2, part 1): C1, the
-fence inputs per project, and C2, control's connector listener, its hub and the connector
-process, are built; the lab of OpenShell behaviours C4 relies on (CS-36) has run. It proposes an amendment to D98
+review the same day; not decided. Lanes C1 to C3 are built (phase 2, part 1), with no
+production caller until C4: C1, the fence inputs per project; C2, control's connector
+listener, its hub and the connector process; C3, the canaries, checks and status per
+project, the run's wait, the relisting, superseded requests and re-issued reads. The lab of
+OpenShell behaviours C4 relies on (CS-36) has run. It proposes an amendment to D98
 ([decisions](../DECISIONS.md)) and the amendments to other specs [listed
 below](#amendments-to-other-specs). Requirements are numbered CS-n. A reference such as
 `orchestrator/harness.py:2279` names a file under `packages/<member>/src/sandbox_science/`
@@ -284,13 +286,15 @@ no placeholder             record; mcp_request(relay)          revision) ─► 
 - CS-20. **The workspace's views.** An instance's users see every project, as now (D94).
   Each project's Connectors page lists the services named for it (CS-21), each in its state
   from control (`GET /mcp-status`, with the workspace's check token): `served`, with its
-  latest reported listing, canary and the user's check; `not_in_policy`, when the project's
+  latest canary; `not_in_policy`, when the project's
   revision in force does not declare it or the floor or ceiling rules it out; or
   `connector_unavailable`, with since when. The same status gives each project's current
-  connection and its draining ones with their relays in flight, which the owners read too (on
-  a host with the check token, in Kubernetes over the manager listener). The user's check
-  names the project and lists through that project's connector (`POST /mcp-check` gains
-  `project`). Approvals, grants and
+  connection, since when, and its draining ones with their requests in flight, which the
+  owners read too (on a host with the check token, in Kubernetes over the manager listener,
+  lane C5). The latest reported listing stays the worker's (`GET /v1/mcp-listings`), and a
+  check's outcome is stored nowhere, as now, so the workspace shows them beside the status.
+  The user's check names the project and lists through that project's connector
+  (`POST /mcp-check` gains `project`, which connector sandboxes require). Approvals, grants and
   the classification review stay per project. The Monitor view lists canaries by project and
   service. `elsewhere` and `--mcp-project` go (`workspace/mcp_services.py:139-141`,
   `:151-153`, `:249-278`, `workspace/cli.py:567`).
@@ -318,7 +322,8 @@ no placeholder             record; mcp_request(relay)          revision) ─► 
   `"policy"` when its policy, the floor or the pool ceiling leaves them all out, in place of
   `other_project` (`orchestrator/harness.py:440-455`, `:2315-2325`).
 - CS-23. **Control's settings.** `control.json`'s `connectors` (the servers, `about`, `index`,
-  the connector projects, the listener and the canaries' interval) replaces `direct` and
+  the connector projects, the listener and the canaries' interval, `canaries.interval`,
+  whose first run waits `CONNECTOR_WAIT` for the connectors to connect) replaces `direct` and
   `canaries.project` (`orchestrator/confinement/server.py:99-116`). `McpAccess`
   (`orchestrator/harness.py:419-437`) names, per project, the servers its connector serves and
   the classes' source (`WorkerToolClasses`, `orchestrator/confinement/listings.py:160`, made
@@ -489,12 +494,13 @@ no placeholder             record; mcp_request(relay)          revision) ─► 
     connected, at most once a minute, where a listing that failed for another reason is
     listed again once a run (`orchestrator/tools.py:961-978`): a replacement or a restart
     costs a run no tools for longer than it lasts.
-  - A call waits within `CONNECTOR_WAIT`, then fails `unavailable` with nothing sent. A call
-    whose answer is lost after it was sent, because its connector's connection was lost
-    (`connector_lost`), is sent once more on the project's next connector when the trusted
-    side classes its tool `read` for every call (reads are free, D95, and asking again can
-    only repeat a read); any other lost answer is `no_usable_answer`, an effect the attempt
-    stops to reconcile.
+  - A call waits within `CONNECTOR_WAIT`, then fails `connector_unavailable` with nothing
+    sent. A call whose answer is lost after it was sent, because its connector's connection
+    was lost (`connector_lost`), is sent once more, and once only, on the project's next
+    connector when the trusted side, asked again then, classes its tool `read` for every call
+    (reads are free, D95, and asking again can only repeat a read); any other lost answer is
+    an unknown effect (`no_usable_answer`, or `connector_lost` for a call that is not a
+    read), which the attempt stops to reconcile.
   - `load_tools` is unaffected. The no-connectors notice is only for a project that gets no
     server (CS-22), never for one whose connector is down.
 
@@ -521,14 +527,18 @@ no placeholder             record; mcp_request(relay)          revision) ─► 
   another request than the one it waits on (a policy revision changed the request's key,
   CS-30), the call ends its wait on the old request and announces the new one (a `waiting`
   event, and for a delegated run its attributed request and its parent's notice,
-  `orchestrator/delegation/requests.py:301-351`), and the host has the worker withdraw the old
+  `orchestrator/delegation/requests.py:301-351`; its wait on the old ends first, as a wait
+  that ends does), and the host has the worker withdraw the old
   (`POST /v1/permission-requests/{seq}/supersede`, naming the new request): the worker
   withdraws it, as a revoked grant's answers are withdrawn
   (`worker/permissions.py:210-238`), only when both are unanswered MCP requests of the
   client's project with the same caller, server, method, tool and arguments under different
   revisions, the new one recorded later. The card the chat shows is then always the request
-  the call waits on. Until now a call waited on its first request's number however its retry
-  was refused (`orchestrator/connectors.py:794-810`).
+  the call waits on. A withdrawal the worker refuses or cannot make is logged, and the call
+  waits on the new request all the same. Until now a call waited on its first request's
+  number however its retry was refused (`orchestrator/connectors.py:794-810`); the direct
+  path keeps that until it retires (CS-38), since its runtime sandbox is replaced with its
+  revision and its calls end with it.
 - CS-38. **Rollout.** Control keeps `direct`, and the runtime its own client, exactly as now
   through lanes C2 to C6, for every project no connector serves; a `control.json` naming both
   `direct` and `connectors` is refused. On a host `up` deletes the recorded runtime sandbox
@@ -599,7 +609,7 @@ decides where a fixture names it, and every token is synthetic.
 | F4 | A's connector token | A connector presents it with project B, another image revision, or servers not registered for A | The handshake is refused |
 | F5 | Any relayed request | It is read on the connector's side | It carries a relay ID, never the attempt's capability or a project |
 | F6 | A's connector with a call in flight | A's token is superseded while it is connected | A new call waits for the next connector and is sent on it; the reply in flight, and its callbacks, are taken on the old connection, which then closes; a call unanswered at `RELAY_SECONDS` is `no_usable_answer`; the old token is refused at a new connection, so an orphaned process holding it gets no relay |
-| F7 | No connector of A connected | A run of A starts and calls a tool | The run waits once within `CONNECTOR_WAIT` (a fake clock); the index names A's servers `connector_unavailable`; the call is `unavailable` and nothing is sent; once A's connector connects, `mcp_tools` lists them again |
+| F7 | No connector of A connected | A run of A starts and calls a tool | The run waits once within `CONNECTOR_WAIT` (a fake clock); the index names A's servers `connector_unavailable`; the call is `connector_unavailable` and nothing is sent; once A's connector connects, `mcp_tools` lists them again |
 | F8 | Projects A and B, B's policy not declaring server S2 | `up` with a fake OpenShell CLI | Two connector sandboxes, each labelled for its project, bound with the revision its fence names, its middleware config naming its project, attaching only the providers its endpoints bind; B's has no S2 endpoint; the runtime's sandbox has no MCP endpoint, middleware, provider, label or binding |
 | F9 | F8's deployment, with connector processes over a fake proxy and the real middleware | A scripted run of A calls a tool | The request leaves A's connector sandbox: the `mcp-call` record names project A and A's sandbox, decided under A's revision, and B's proxy and middleware records see nothing; each sandbox attaches only the providers its endpoints bind. With a shared provider both hold one placeholder (CS-6), so no string tells them apart; with a provider of B's own, its placeholder is in no request of A's |
 | F10 | A's connector bound to R1 | R2 is granted to A; later a classification revision of A is accepted | Within `FENCE_POLL` A's connector is fenced, then one bound to R2 is created, and A's waiting call goes out under R2; the classification change creates first; B's connector is untouched |
@@ -634,7 +644,13 @@ and the reasons a project gets no connector (`not_configured`, `policy`) in cont
 `ConnectorAccess`; C3 keeps the run's one wait before it lists, the index's
 `connector_unavailable`, the reasons in the runs' records and events, and the relisting. In
 C2 a call whose connection was lost (`connector_lost`) leaves its effect unknown, as
-`no_usable_answer` does; C3 sends a confirmed read once more.
+`no_usable_answer` does; C3 sends a confirmed read once more. C3 gave the direct path's
+canary results no project (they list for its one project, as before), kept the
+workspace's read of a server's newest result whoever's it is until C6, and made the
+supersession of CS-37 a connector sandbox's only. The canaries' `ConnectorSource` is in
+`connector_hub.py` rather than `canaries.py`, which the hub imports. A request that waited
+for a slot of a connection superseded meanwhile goes to the project's next connector, and
+one whose frame the closing socket refused was not sent (`connector_unavailable`).
 
 C1 to C3 have no production caller until C4 (working rule 1): they wait in stacked branches
 and merge with it. C4 follows the lab of CS-36, which has run; C5 follows C4; C6 follows C5; C7 follows C4

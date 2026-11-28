@@ -326,6 +326,8 @@ class Connectors:
         binaries: BinarySink | None = None,
         narrowing: Narrowing | None = None,
         classes: ToolClassSource | None = None,
+        on_supersede: Callable[[int, int], Awaitable[None]] | None = None,
+        available: Callable[[], bool] | None = None,
     ) -> None:
         self.narrowing = narrowing
         """A delegated task's narrowing (DA-6): only the tools every level admits are
@@ -382,6 +384,15 @@ class Connectors:
         self.retried = False
         self.narrowed: set[str] = set()
         """Listed tools the narrowing leaves out: loading one is ``not_permitted``."""
+        self.on_supersede = on_supersede
+        """Has the worker withdraw a held call's request when its retry is refused naming a
+        later one, the request it then waits on (docs/specs/connector-sandboxes.md, CS-37)."""
+        self.available = available
+        """Whether the project's connector is connected now, on connector sandboxes: a
+        server its absence left unlisted is listed again once it is (CS-34)."""
+        self.unreached: set[str] = set()
+        """Failed servers whose listing found the project's connector not connected."""
+        self.relisted_at: float | None = None
 
     @property
     def specs(self) -> list[ToolSpec]:
@@ -399,13 +410,29 @@ class Connectors:
         self._register(listings, *await self._classes_of(listings))
 
     async def relist(self) -> list[str]:
-        """List once more, once in the run, each server whose listing failed: the servers
+        """List once more each server whose listing failed: once in the run for a failure of
+        the server's, and, for one its project's connector was not connected for (CS-34),
+        whenever it is connected now, at most once every ``RELIST_SECONDS``. The servers
         that answered now, whose tools join the index."""
-        if self.retried or not self.failed:
+        due = [server for server in self.failed if server not in self.unreached]
+        if self.retried:
+            due = []
+        elif due:
+            self.retried = True
+        waiting = [server for server in self.failed if server in self.unreached]
+        now = asyncio.get_running_loop().time()
+        if (
+            waiting
+            and self.available is not None
+            and self.available()
+            and (self.relisted_at is None or now - self.relisted_at >= RELIST_SECONDS)
+        ):
+            self.relisted_at = now
+            due.extend(waiting)
+        if not due:
             return []
-        self.retried = True
         listings: dict[str, list[tuple[str, dict[str, Any]]]] = {}
-        for server in list(self.failed):
+        for server in due:
             listed = await self._listed(server, 1)
             if listed is not None:
                 listings[server] = self._kept(server, listed, self.taken | set(self.tools))
@@ -423,7 +450,11 @@ class Connectors:
                     listed = await self._list(server)
             except ConnectorError as error:
                 failure = f"{error.kind}: {error.message}"
-                if attempt < attempts:
+                if error.kind in UNREACHED:
+                    # The project's connector is not connected: asking again now finds it
+                    # no more connected; it is listed again once it is (CS-34).
+                    self.unreached.add(server)
+                elif attempt < attempts:
                     _log.info("listing MCP server %s failed (%s): trying again", server, failure)
                     await asyncio.sleep(delay)
                     delay *= 2
@@ -432,6 +463,7 @@ class Connectors:
                 failure = f"no listing in {self.list_seconds:g} s"
             else:
                 self.failed.pop(server, None)
+                self.unreached.discard(server)
                 return listed
             self.failed[server] = " ".join(clean(failure).split())[:MAX_FAILURE]
             _log.warning("the tools of MCP server %s are not offered: %s", server, failure)
@@ -777,8 +809,9 @@ class Connectors:
             return dump({"error": {"kind": "connector_disabled", "message": message}}), record
         loop = asyncio.get_running_loop()
         started = loop.time()
-        waiting: object = None
+        waiting: int | None = None
         asked = started
+        resent = False
         try:
             while True:
                 try:
@@ -808,7 +841,27 @@ class Connectors:
                                 {"permission_request": request, "server": tool.server,
                                  "tool": name}
                             )  # fmt: skip
+                        elif request != waiting:
+                            # A later request of the same call: a policy revision changed its
+                            # key (CS-37). The call waits on it, says so, and has the worker
+                            # withdraw the one it waited on, so the card is the one it waits on.
+                            superseded, waiting = waiting, request
+                            record["permission_request"] = request
+                            record.setdefault("superseded_requests", []).append(superseded)
+                            await self.on_approval(None)
+                            await self.on_approval(
+                                {"permission_request": request, "server": tool.server,
+                                 "tool": name}
+                            )  # fmt: skip
+                            await self._supersede(superseded, request)
                         await asyncio.sleep(APPROVAL_POLL[0 if elapsed < 60 else 1])
+                        continue
+                    if error.kind == "connector_lost" and not resent and await self._read(name):
+                        # Its connector's connection went with the call in flight: a call of
+                        # a tool classed read for every call is sent once more, on the
+                        # project's next connector, as asking again only repeats a read.
+                        resent = True
+                        record["resent"] = True
                         continue
                     if error.kind in LOST:
                         raise UnknownEffectError(error.kind, error.message) from error
@@ -846,6 +899,28 @@ class Connectors:
             return dump({"error": {"kind": "tool_error", "message": text}}), record
         return CONNECTOR_RESULT.text + text, record
 
+    async def _supersede(self, superseded: int, request: int) -> None:
+        """Have the worker withdraw ``superseded``, for ``request``; a failure is logged, and
+        costs the call nothing: it waits on ``request`` either way."""
+        if self.on_supersede is None:
+            return
+        try:
+            await self.on_supersede(superseded, request)
+        except Exception as error:  # the call goes on waiting on the new one
+            _log.warning(
+                "permission request %d was not withdrawn for request %d: %s",
+                superseded,
+                request,
+                error,
+            )
+
+    async def _read(self, name: str) -> bool:
+        """Whether the trusted side classes tool ``name`` a read for every call, asked now."""
+        if self.classes is None:
+            return False
+        found = await self.classed(name)
+        return found is not None and found.confirmed and found.effect_class == "read"
+
     async def _keep_binaries(
         self, server: str, name: str, result: dict[str, Any], record: dict[str, Any]
     ) -> dict[str, Any]:
@@ -869,6 +944,11 @@ MAX_APPROVAL_WAIT: Final = 2 * 3600.0
 _ANSWERED: Final = frozenset({"approval_required", "approval_denied", "escalation_timed_out"})
 LOST: Final = frozenset({"no_usable_answer", "connector_lost"})
 """A call's failures after it was sent: its effect is unknown."""
+UNREACHED: Final = frozenset({"connector_unavailable", "connector_lost"})
+"""A listing's failures because the project's connector sandbox was not connected."""
+RELIST_SECONDS: Final = 60.0
+"""How often ``mcp_tools`` lists again, at most, a server whose project's connector was not
+connected, once it is (docs/specs/connector-sandboxes.md, CS-34)."""
 
 
 def _digest(server: str, name: str, tool: Mapping[str, Any]) -> str | None:

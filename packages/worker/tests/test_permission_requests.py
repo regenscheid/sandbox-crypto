@@ -518,3 +518,75 @@ def test_requests_that_timed_out_leave_the_listing_to_those_that_wait(tmp_path: 
             assert listing.truncated == 2
         finally:
             permissions.close()
+
+
+def revised_call(
+    sink: EventStore,
+    policy: str,
+    *,
+    project: str = "p1",
+    tool: str = "send",
+    arguments: str = ARGS,
+    caller: str = "agent-runtime",
+) -> int:
+    """``held_call``'s call, held under the policy revision ``policy``."""
+    key = RequestKey.mcp(project, caller, policy, "papers", "tools/call", tool, arguments)
+    return escalate(
+        sink, key, escalation=LONG, project=project, caller=caller, session="s-1",
+        run="main-1", server="papers", method="tools/call", tool=tool, effect="communicate",
+        max_grant="session", caller_kind="agent", summary={"recipient": "a@example.org"},
+    )  # fmt: skip
+
+
+async def test_a_held_calls_request_is_superseded_only_by_its_later_request_under_a_new_revision(
+    api: tuple[TestClient[Any, Any], EventStore, Permissions],
+) -> None:
+    """CS-37: a held call's retry under another policy revision is a new request; the run
+    service has the worker withdraw the one the call waited on, and only that: both
+    unanswered MCP requests of its project, of the same call, the new one later."""
+    client, sink, permissions = api
+    revised = "sha256:" + "e" * 64
+    old = held_call(sink)
+    new = revised_call(sink, revised)
+    elsewhere = revised_call(sink, revised, tool="other")  # another call
+    same = revised_call(sink, DIGEST)  # the same revision: a retry of the same request
+    theirs = held_call(sink, project="p2")
+    caller = revised_call(sink, revised, caller="orchestrator")
+
+    async def supersede(seq: int, by: int, project: str = "p1") -> tuple[int, Any]:
+        response = await client.post(
+            f"/v1/permission-requests/{seq}/supersede",
+            json={"project_id": project, "by": by},
+            headers=headers("harness"),
+        )
+        return response.status, await response.json()
+
+    for seq, by in (
+        (old, elsewhere),  # another call's request
+        (old, same),  # under the same revision
+        (old, caller),  # another caller's
+        (new, old),  # the later one, superseded by the earlier
+    ):
+        status, body = await supersede(seq, by)
+        assert status == 409, (seq, by, body)
+    assert (await supersede(old, theirs))[0] == 404  # another project's request
+    assert (await supersede(old, 9999))[0] == 404  # no such request
+    assert (await supersede(theirs, theirs, "p2"))[0] == 403  # not this client's project
+    status, body = await supersede(old, new)
+    assert (status, body) == (200, {"seq": old, "by": new})
+    assert permissions.withdrawn(old)
+    assert not permissions.withdrawn(new)
+    listed = await client.get("/v1/permission-requests?project=p1", headers=headers("workspace"))
+    seqs = [item["seq"] for item in (await listed.json())["requests"]]
+    assert old not in seqs
+    assert new in seqs
+    # A withdrawn or answered request is superseded no more.
+    assert (await supersede(old, new))[0] == 409
+    answered = revised_call(sink, "sha256:" + "f" * 64)
+    response = await client.post(
+        f"/v1/permission-requests/{new}/answer",
+        json={"approve": True, "scope": "call"},
+        headers=headers("workspace"),
+    )
+    assert response.status == 201, await response.text()
+    assert (await supersede(new, answered))[0] == 409

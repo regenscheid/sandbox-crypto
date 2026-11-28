@@ -958,8 +958,9 @@ class Toolbox:
         connectors = self.connectors
         answer: dict[str, Any] = {}
         notes: list[str] = []
-        if connectors.failed and not connectors.retried:
-            # A server whose listing failed at the run's start is listed once more.
+        if connectors.failed:
+            # A server whose listing failed at the run's start is listed once more, and one
+            # its project's connector was not connected for, again once it is (CS-34).
             relisted = await connectors.relist()
             if relisted:
                 self._defer(connectors, set(self.entries) - set(self.deferred))
