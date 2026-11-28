@@ -25,9 +25,10 @@ _LIBRARY: Final = (
 _LIMITS: Final = (
     "A limit stops a method, not the question. Before calling part of the {asked} out of "
     "reach, measure your method's time and memory on a smaller case and work from that, "
-    "not from a bound on one construction, and try a method that fits (fewer rows than the "
-    "full system, packed or sparse storage, reusing lower-degree work, out of core); a "
-    "fitting method that takes hours runs as a checkpointed background job. {when}, account "
+    "not from a worst-case bound, and try a method that fits (a different algorithm or "
+    "representation, a smaller instance that settles the same question, reusing work "
+    "already done, out-of-core storage); a fitting method that takes hours runs as a "
+    "checkpointed background job. {when}, account "
     "for each item left undone: what you tried, the limit that stopped each attempt and who "
     "set it ({who}: a cap you chose stops that attempt, not the method), and another method "
     "and why not, or say plainly that you did not attempt it; {ask}"

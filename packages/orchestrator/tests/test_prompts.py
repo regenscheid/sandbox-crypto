@@ -88,16 +88,23 @@ HOSTILE = "Authorization: Bearer test-secret-prompt-not-a-credential"
 # Each installed version and the SHA-256 of its UTF-8 text. Changing a text means a new
 # version: add it here, and keep the old version's entry for its records.
 GOLDEN = {
+    "sandbox-main-27": ("83bd8ff2217b695211091d46eed30cf4d54101caac1662e6a63096a88d28812d"),
     "sandbox-main-26": "67c3344d121d550cafa95e33c6247f73746178c688192a4e3a9b3094be8a73f0",
     "sandbox-main-25": "7c42ddd8d6b4b14bed1ad07877af37f1a6ed900c76b7ad79ba09b209fc4494d1",
     "sandbox-main-24": "e07e265d62d1e6edc64d36aac402ba809b4a8948b71be454838e3c8c652e95ec",
     "sandbox-main-23": "b8d82cbed2fca2ef5846c644c9a3c7149ddf3dcb4b41d05a8c5b82440e1dc2d7",
     "sandbox-main-22": "7369664e75e0d1a3586e52cd154bd31861074be29200384389116a22b9f501f1",
     "sandbox-main-21": "ca636732c6ae4cf804d66b4c8fcae41868911f71fb02b66f7aa5dbc47695fbe4",
+    "sandbox-delegated-task-26": (
+        "fe51eb7f64b74eb53f81af67018f675d295fc9b82a5bc3cde1e1d88c18c5d7dc"
+    ),
     "sandbox-delegated-task-25": "3584a705bebe793b97bcf7a4e131b6653c38380f0bfc0ba3ced7a1c35763e4e7",
     "sandbox-delegated-task-24": "ce6e866ff7f6913208fd02b289dce058e47f0bf7b5b33f403af862bf88c87c27",
     "sandbox-delegated-task-23": "5c562cbeeb29c472f6c88d480011e7e83b50cc9ce0b2494b0a99d17550911951",
     "sandbox-delegated-task-22": "5dd3211a400ef077310cd82051001253cf985483d9dfcc144c29bbf9adc6169a",
+    "sandbox-delegated-check-20": (
+        "4d5831c3a2fb2d9e61f12cd7908721146e2ff9e0ac7636ee098e9a735ac06df4"
+    ),
     "sandbox-delegated-check-19": (
         "4162cca75e6a2ae374ee43c26fc9aad03e578f3a6510db161efd764502e4b08a"
     ),
@@ -116,6 +123,7 @@ GOLDEN = {
     "sandbox-delegated-check-16": (
         "7eb1ee655c907708a71f0f9b7b86cc3aca165706d3b76d537d4f30d204efab1e"
     ),
+    "sandbox-main-plan-10": ("71ed7a43a278b651af9081f11298349ae3e8fba0f8753c590ebbb1a2bfe89d69"),
     "sandbox-main-plan-9": "e4be0b510b6f5810ac2d4f06fd0b7e2b28a656ccb2cda2031123aca300337a9b",
     "sandbox-main-plan-8": "721ca6fd047dbd108b8807967d2f343037b4ea3a75b3f9b78a2be66849b7c5ca",
     "sandbox-main-plan-7": "9b471d3bcf1d3eb6c535d26c597a9e5b6a3c60a8dfbce5d5199827f337992d4b",
@@ -398,7 +406,7 @@ HEADINGS = {
     ],
 }
 """Each prompt's headings, in order, after its first paragraph, which says who the agent
-is (``sandbox-main-26``, ``sandbox-delegated-task-25``, ``sandbox-delegated-check-19``): the
+is (``sandbox-main-27``, ``sandbox-delegated-task-26``, ``sandbox-delegated-check-20``): the
 standing research rules first."""
 STALE = (
     "self-approve",
@@ -646,9 +654,10 @@ def test_the_wording_follow_up_is_where_the_prompts_speak_of_it() -> None:
         "remaining_work entry as an object holding the account the standing research rules "
         "ask for: item and step_id, or step_ids for several steps given up for one reason; "
         "tried, each method with its limit and set_by",
-        "where you asked the user to lift that limit, asked, the question_id of the ask_user "
-        "question; and other_methods, each a method with why_not, which can say it was not "
-        "attempted",
+        "for a limit the user set, either asked, the question_id of the ask_user question that "
+        "asked them to lift it, or settled_by, the message_id of their message that already "
+        "settles it (a stop, a pause, a fallback given beforehand)",
+        "and other_methods, each a method with why_not, which can say it was not attempted",
     ):
         assert said in plan, said
     # The account of a partial finish, and asking before stopping at a limit the user set,
@@ -688,7 +697,7 @@ def test_every_role_states_the_standing_rules_once_and_names_the_platform() -> N
     for rule in (
         "paper library first",
         "A limit stops a method",
-        "not from a bound on one construction",
+        "not from a worst-case bound",
         "A cross-check rebuilds",
         "exclude a kind of case from a sample",
         "the limit that stopped each attempt and who set it",

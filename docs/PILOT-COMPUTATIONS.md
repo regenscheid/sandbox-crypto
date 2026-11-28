@@ -21,7 +21,7 @@ before repeating them. This adds no mandatory USER approval gate.
 The base's standing research rules carry the same measurement to the point where a
 limit would stop the work: a limit stops a method, not the question, so before part of
 the request is called out of reach the method's time and memory are measured on a
-smaller case, not taken from a bound on one construction, and a method that fits is
+smaller case, not taken from a worst-case bound, and a method that fits is
 tried; a cap the agent chose stops that attempt, not the method, and a limit the user could
 lift is asked about before the work is given up, unless something the user said settles it
 ([MAIN provenance](MAIN-PROMPT-PROVENANCE.md)).

@@ -138,7 +138,7 @@ IN_ORDER: Final = frozenset(
 someone else (a question to the user, a message to a parent or a child, the decision on a
 child's check-in), stage a skill's files, change the run's tools, or record a delegated
 run's result, which a later submission replaces (``submit_result``)."""
-MAIN_VERSION: Final = "sandbox-main-26"
+MAIN_VERSION: Final = "sandbox-main-27"
 """The version of ``SYSTEM_PROMPT``'s text: headed sections, each rule once, the standing
 research rules first. A section for one model family would go after "How you work"."""
 SYSTEM_PROMPT: Final = (

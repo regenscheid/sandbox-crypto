@@ -226,9 +226,9 @@ STANDING: Final[dict[str, tuple[str, ...]]] = {
         "the request names by its archive number",
         "A limit stops a method, not the question.",
         "measure your method's time and memory on a smaller case",
-        "not from a bound on one construction",
-        "fewer rows than the full system, packed or sparse storage, reusing lower-degree "
-        "work, out of core",
+        "not from a worst-case bound",
+        "a different algorithm or representation, a smaller instance that settles the same "
+        "question, reusing work already done, out-of-core storage",
         "When you finish short of what was asked, account for each item left undone: what "
         "you tried",
         "the limit that stopped each attempt and who set it",

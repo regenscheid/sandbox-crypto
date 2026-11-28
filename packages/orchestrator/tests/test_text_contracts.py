@@ -180,6 +180,7 @@ PENDING: Final[dict[str, str]] = {
     "other_methods": "the methods an item left undone was not tried with",
     "why_not": "why such a method does not fit",
     "step_ids": "the several plan steps one account of work given up covers",
+    "settled_by": "the user's message that already settles a limit they set",
 }
 """Names of ``plan_finish``'s ``remaining_work`` and ``track_progress``'s account of work
 given up, which the texts word against lane K4's shapes (``giving_up.py`` on

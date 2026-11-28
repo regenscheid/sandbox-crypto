@@ -15,7 +15,7 @@ The system message is its sections' texts joined by a blank line, in order
 ([`loop.py`](../packages/orchestrator/src/sandbox_science/orchestrator/loop.py)
 `_sections`):
 
-1. `main`, version `sandbox-main-26`: `SYSTEM_PROMPT`. A caller's other system text is
+1. `main`, version `sandbox-main-27`: `SYSTEM_PROMPT`. A caller's other system text is
    a `custom` section with no version; supplying the exact built-in text counts as
    `main`, which says what the text is, not who supplied it. Its first paragraph says
    who the agent is; Markdown headings follow, each once: *Standing research rules*,
@@ -54,7 +54,7 @@ The system message is its sections' texts joined by a blank line, in order
 5. `skills`, with no version, when the project pins skills: the framing
    `sandbox-skills-index-5`, the index of the run's skills and the skills loaded at its
    start ([skills](SKILLS.md)); the `skills` pin below names the framing's version.
-6. `planning`, version `sandbox-main-plan-9`, when the plan tools are offered. Plan
+6. `planning`, version `sandbox-main-plan-10`, when the plan tools are offered. Plan
    tools offered without their hook, or the hook without the tools, refuse before any
    model call.
 
@@ -95,7 +95,14 @@ among them, has a `remaining_work` object, with `item` and `step_id`, or `step_i
 several steps given up for one reason,
 `tried` (each method's `limit`, `set_by` and, where the user was asked to lift it,
 `asked`, the `question_id` of the `ask_user` question) and `other_methods` (each with
-`why_not`, which can say it was not attempted).
+`why_not`, which can say it was not attempted). MAIN version 27 and the delegated prompts'
+next versions (`sandbox-delegated-task-26`, `sandbox-delegated-check-20`) word the rules'
+methods generally (a different algorithm or representation, a smaller instance that
+settles the same question, reusing work already done, out-of-core storage) and measure
+against a worst-case bound rather than any one construction; planning version 10 lets a
+limit the user set be settled, in place of a question, by `settled_by`, the `message_id`
+of the user's message that already settles it (a stop, a pause, a fallback given
+beforehand).
 
 ## Pins
 

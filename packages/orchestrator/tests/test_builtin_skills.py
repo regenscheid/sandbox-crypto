@@ -277,9 +277,9 @@ def test_the_skills_point_to_the_standing_rules_and_say_them_nowhere_else() -> N
     for said in (
         "A cell past that limit is not out of reach while some method fits it, as the "
         "standing rule on limits in your system message says.",
-        "its memory from how the library actually stores the objects, not from a byte per entry",
-        "a sparse, packed or out-of-core representation, fewer rows than the whole system, "
-        "reusing the work of a lower degree or a smaller instance",
+        "and its memory from how the library actually stores the objects; run it under the limit",
+        "a sparse, packed or out-of-core representation; a subsystem or a smaller instance "
+        "that settles the same question; and reusing earlier or smaller computations",
         "Stop only when no method fits the user's limits or the user says so, and then "
         "report what each method would need.",
         "Never exceed a limit the user set.",
@@ -290,7 +290,10 @@ def test_the_skills_point_to_the_standing_rules_and_say_them_nowhere_else() -> N
         "kind and without it",
     ):
         assert said in computation, said
-    for gone in ("modular", "one or two", "report rather than keep trying", "not yet out of"):
+    for gone in (
+        *("modular", "one or two", "report rather than keep trying", "not yet out of"),
+        *("byte per entry", "fewer rows", "lower degree"),
+    ):
         assert gone not in computation, gone
     for rule in ("A cross-check rebuilds every number", "the value the source predicts"):
         assert rule in STANDING, rule
