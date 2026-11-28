@@ -523,8 +523,10 @@ before the result goes back to the model, it records the files the worker report
   delegation, the tool call, the model the gateway named, and the execution with its
   attempt's end; it says the worker reported the file, not that the call wrote it.
 - The call's record keeps `recorded_files` (counts, the files left out by reason, up to
-  100 entries, and under `unrecorded` up to 100 of the files left out, each with its
-  reason and what the store said), the model's result carries the counts, and the run's record
+  100 entries, and under `unrecorded` up to 100 of the files it wrote that were left out,
+  each with its reason and what the store said; a deletion left out is counted, never
+  named there, since it is no file written but not recorded), the model's result carries
+  the counts, and the run's record
   keeps up to 200 of its recorded files with their total in `summaries["files"]`.
   Recording never fails a call: if it stops part way, the files recorded before stay,
   and the report says it stopped.

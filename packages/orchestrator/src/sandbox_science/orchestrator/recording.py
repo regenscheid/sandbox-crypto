@@ -7,7 +7,8 @@ deleted, leaves out the project's ignore patterns, and records each one: its byt
 to 1 GiB while the project's budget allows and a transfer of them is admitted,
 otherwise its hash and size, with the reason; a deleted artifact gets a tombstone. One
 call records at most 100 files and 2 GiB of bytes; what it leaves out, and why, is
-reported with the call, and the call's record names each file left out with its reason.
+reported with the call, and the call's record names each file it wrote that was left
+out, with its reason.
 A project that records results only records nothing here. The worker reported the
 files written while the call ran; that is what a revision says, never that the call
 wrote them (RA-34). Files the worker did not attribute to the call, and any file in
@@ -147,20 +148,32 @@ class Recorded:
     left_out: Counter[str] = field(default_factory=Counter[str])
     """Files not recorded, by reason."""
     unrecorded: dict[str, str] = field(default_factory=dict[str, str])
-    """Up to ``MAX_FILES`` of those files, each with its reason, for the call's record:
-    the files it wrote that no revision names (``unrecorded``)."""
+    """Up to ``MAX_FILES`` of the files the call wrote that were left out, each with its
+    reason, for the call's record: the files it wrote that no revision names
+    (``unrecorded``). A path it deleted is counted in ``left_out`` only."""
     incomplete: bool = False
     failed: str | None = None
     """Why recording stopped part way; the files recorded before stay."""
     unattributed: int = 0
     """Files not recorded as the call's, since the worker did not attribute them to it."""
 
-    def leave(self, paths: Sequence[str], reason: str, detail: str | None = None) -> None:
-        """``paths`` are left out for ``reason``, which counts them; each one's record
-        says ``detail`` too, such as what the store said."""
+    def leave(
+        self,
+        paths: Sequence[str],
+        reason: str,
+        detail: str | None = None,
+        *,
+        written: bool = True,
+    ) -> None:
+        """``paths`` are left out for ``reason``, which counts them; each one the call
+        wrote is named in its record with ``detail`` too, such as what the store said. A
+        path it deleted (``written`` false) is counted only: it is no file written but not
+        recorded."""
         if not paths:
             return
         self.left_out[reason] += len(paths)
+        if not written:
+            return
         said = f"{reason}: {detail}" if detail else reason
         for path in paths[: max(0, MAX_FILES - len(self.unrecorded))]:
             self.unrecorded.setdefault(path, said[:MAX_REASON])
@@ -261,7 +274,8 @@ class FileRecorder:
             settings = self.settings.get(self.context.project_id)
         except DocumentError:
             _log.exception("the project's file settings could not be read")
-            recorded.leave([*written.paths, *written.deleted], "settings unavailable")
+            recorded.leave(written.paths, "settings unavailable")
+            recorded.leave(written.deleted, "settings unavailable", written=False)
             return
         if settings.recording == "results":
             return
@@ -269,7 +283,8 @@ class FileRecorder:
         # Matching is bounded, but a thousand paths are still kept off the event loop.
         paths, unusable = await asyncio.to_thread(_kept, rules, written.paths)
         gone, unusable_gone = await asyncio.to_thread(_kept, rules, written.deleted)
-        recorded.leave([*unusable, *unusable_gone], "a name no artifact can have")
+        recorded.leave(unusable, "a name no artifact can have")
+        recorded.leave(unusable_gone, "a name no artifact can have", written=False)
         execution = written.execution
         attribution: dict[str, Any] = {
             "kind": "execution_record",
@@ -382,14 +397,14 @@ class FileRecorder:
             recorded.files.append(entry)
         for index, path in enumerate(gone):
             if attempts >= MAX_FILES:
-                recorded.leave(gone[index:], "over the 100-file limit of a call")
+                recorded.leave(gone[index:], "over the 100-file limit of a call", written=False)
                 break
             attempts += 1
             try:
                 entry = await self._deletion(source, key, path)
             except (DocumentError, ValueError) as error:
                 _log.warning("recording the deletion of %s failed: %s", path, error)
-                recorded.leave([path], "could not be recorded", str(error))
+                recorded.leave([path], "could not be recorded", str(error), written=False)
                 continue
             if entry is not None:
                 recorded.files.append(entry)

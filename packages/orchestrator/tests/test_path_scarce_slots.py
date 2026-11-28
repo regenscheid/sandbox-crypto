@@ -688,6 +688,22 @@ async def test_a_file_written_but_not_recorded_is_named_so_by_the_result_check(
     assert "wrote or published no file" not in problem["problem"]
 
 
+async def test_a_deletion_left_out_is_never_named_written_but_not_recorded(
+    recording: Recording,
+) -> None:
+    """A path the call deleted is not a file it wrote: when its tombstone cannot be
+    recorded, the call's record counts the gap and names no deleted path among the files
+    written but not recorded, so the result check never says it was written."""
+    await recording.call("write_file", path="table.txt", content="4 4\n")
+    recording.inventory.limits = ArtifactLimits(project_operations=1)  # the tombstone's is over
+    deleted = await recording.call("shell", script="rm table.txt")
+    report = deleted.record["recorded_files"]
+    assert report["left_out"] == {"could not be recorded": 1}, report
+    assert "unrecorded" not in report
+    answer = await _submitted(deleted.record, ["table.txt"])
+    assert "written but not recorded" not in json.dumps(answer)
+
+
 async def test_a_capture_an_operator_released_is_written_but_not_recorded_on_replay(
     recording: Recording,
 ) -> None:
