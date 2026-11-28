@@ -6,11 +6,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import hashlib
 import json
 import os
 import platform
 import shlex
+import signal
 import socket
 import subprocess
 import sys
@@ -1077,6 +1079,141 @@ async def test_a_stream_not_read_to_its_end_is_marked_as_cut(
     finally:
         unblock.set()
         await instance.shutdown()
+
+
+class Calls:
+    """An executor in this process with its package gate open, and the messages it sent."""
+
+    def __init__(self, root: Path, **options: Any) -> None:
+        self.messages: list[dict[str, Any]] = []
+        self.instance = executor.Executor(root, self._send, **options)
+        self.asked = 0
+
+    async def _send(self, message: dict[str, Any]) -> None:
+        self.messages.append(message)
+
+    async def open(self) -> None:
+        await self.instance.handle(
+            {
+                "id": 0,
+                "op": "package_gate",
+                "incarnation": self.instance.admission.incarnation,
+                "generation": 0,
+                "mode": "ready",
+                "operation": "",
+                "revision": None,
+            }
+        )
+
+    async def end(self, op: str, script: str, timeout: float) -> dict[str, Any]:
+        """Run ``script`` as a shell call or a job, and its end event."""
+        self.asked += 1
+        execution = f"exe-{self.asked:024x}"
+        request = {"op": op, "session": "s1", "script": script, "timeout": timeout}
+        await self.instance.handle({"id": self.asked, **request, "execution": execution})
+        return await eventually(
+            lambda: next(
+                (m for m in self.messages if m.get("event") == "end"
+                 and m["execution"] == execution),
+                None,
+            ),
+            timeout=60,
+        )  # fmt: skip
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("op", ["shell", "job"])
+async def test_a_command_that_leaves_a_process_holding_its_output_ends_with_its_exit(
+    tmp_path: Path, op: str
+) -> None:
+    """Shell 8: a call ends when its command exits, though what it left running holds its
+    output open: that is ended then, the exit code is the command's own, and the output is
+    all the command wrote. A job's leftovers end with the job, and its log is whole."""
+    calls = Calls(tmp_path)
+    pid = tmp_path / "leftover"
+    await calls.open()
+    try:
+        end = await calls.end(op, f"sleep 8 & echo $! > {shlex.quote(str(pid))}; echo hi", 3)
+        result = end["result"]
+        assert (end["state"], result["exit_code"], result["error"]) == ("succeeded", 0, None)
+        assert result["elapsed_seconds"] < 3  # its exit, not its limit
+        assert result["stdout"] == {
+            "name": "stdout", "text": "hi\n", "total_bytes": 3, "truncated": False,
+        }  # fmt: skip
+        assert not _alive(int(pid.read_text()))  # the sleep went with it
+        if op == "job":
+            log = tmp_path / "sessions" / "s1" / ".jobs" / end["execution"] / "stdout.log"
+            assert log.read_text() == "hi\n"
+    finally:
+        await calls.instance.shutdown()
+
+
+ESCAPING_WRITER = (
+    "import ctypes, os, sys, time\n"
+    "ctypes.CDLL(None).prctl(4, 0)\n"  # PR_SET_DUMPABLE: its marks cannot be read
+    "os.setsid()\n"  # and it leaves the call's session
+    "open(sys.argv[1], 'w').write(str(os.getpid()))\n"
+    "for _ in range(600):\n"
+    "    print('tick', flush=True)\n"
+    "    time.sleep(0.05)\n"
+)
+"""A process the call's ending cannot find, that writes to its output for 30 s."""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("leftover", ["found", "escaped"])
+async def test_a_leftover_that_keeps_writing_is_read_within_the_grace_or_marked(
+    tmp_path: Path, leftover: str
+) -> None:
+    """Shell 5, Shell 8: a leftover that goes on writing after its command exited is ended
+    with it when the ending finds it, and what it wrote by then is read whole; one that
+    escaped the ending keeps the output open, which is read until the grace and marked
+    as cut. Either way the call ends with its command, not at its limit."""
+    calls = Calls(tmp_path, output_grace=0.5)
+    pid = tmp_path / "writer"
+    if leftover == "found":
+        loop = "while :; do echo tick; sleep 0.05; done"
+        writer = f"( echo $BASHPID > {shlex.quote(str(pid))}; {loop} ) &"
+    else:
+        program = shlex.quote(ESCAPING_WRITER)
+        writer = f"{shlex.quote(sys.executable)} -I -c {program} {shlex.quote(str(pid))} &"
+    script = f"{writer}\nwhile [ ! -s {shlex.quote(str(pid))} ]; do sleep 0.01; done; echo started"
+    await calls.open()
+    try:
+        end = await calls.end("shell", script, 10)
+        result = end["result"]
+        assert (end["state"], result["exit_code"]) == ("succeeded", 0)
+        assert result["elapsed_seconds"] < 10  # its exit, not its limit
+        text = result["stdout"]["text"]
+        assert "started\n" in text
+        marked = "[… not read to its end within 0.5 s of the command's end …]"
+        if leftover == "found":
+            assert marked not in text
+            assert result["stdout"]["truncated"] is False
+            assert not _alive(int(pid.read_text()))
+        else:
+            assert text.endswith(f"\n{marked}\n")
+            assert result["stdout"]["truncated"] is True
+    finally:
+        if pid.exists() and pid.read_text().strip():
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(int(pid.read_text()), signal.SIGKILL)  # only the case's own writer
+        await calls.instance.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_command_that_runs_past_its_limit_still_times_out(tmp_path: Path) -> None:
+    """Ending a call at its command's exit leaves a command that runs past its limit,
+    leftovers or not, timed out."""
+    calls = Calls(tmp_path)
+    await calls.open()
+    try:
+        end = await calls.end("shell", "sleep 30 & sleep 30", 1)
+        assert end["state"] == "timed_out"
+        assert end["result"]["error"]["kind"] == "timed_out"
+        assert end["result"]["elapsed_seconds"] >= 1
+    finally:
+        await calls.instance.shutdown()
 
 
 def test_the_environments_tools_come_first_on_path(tmp_path: Path) -> None:

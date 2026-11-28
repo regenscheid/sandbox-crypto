@@ -153,6 +153,8 @@ MAX_OUTPUTS = 10_000
 """Rich outputs a cell returns; one note stands for any beyond them or the limit."""
 STREAM_CHUNK = 64 * 1024
 """Characters of output per stream event."""
+STREAM_LIMIT = 64 * 1024
+"""The buffer bound of a command's pipe readers, asyncio's own default."""
 OUTPUT_GRACE = 5.0
 """Seconds a command's streams get to be read to their end once it and what it left running
 have ended, as a process that escaped them can hold one open, or a job's log not take its
@@ -344,6 +346,44 @@ class LiveOutput:
                 return
 
 
+class CommandProtocol(asyncio.subprocess.SubprocessStreamProtocol):
+    """A command's pipes and its exit, told apart: ``Process.wait`` returns only once the
+    pipes have closed too, and a process the command left running holds them open for as
+    long as it runs (Shell 8 ends it when the command ends)."""
+
+    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+        super().__init__(limit=STREAM_LIMIT, loop=loop)
+        self.exited: asyncio.Future[None] = loop.create_future()
+        """Done once the command itself has exited, whoever still holds its pipes."""
+        self._pipes: asyncio.BaseTransport | None = None
+
+    def connection_made(self, transport: asyncio.BaseTransport) -> None:
+        super().connection_made(transport)
+        self._pipes = transport
+
+    def process_exited(self) -> None:
+        super().process_exited()
+        if not self.exited.done():
+            self.exited.set_result(None)
+
+    def close(self) -> None:
+        """Let the pipes go, whoever holds their other ends; once the command has exited,
+        this ends nothing. Again, nothing."""
+        if self._pipes is not None:
+            self._pipes.close()
+
+
+async def start_command(
+    *argv: str, **options: Any
+) -> tuple[asyncio.subprocess.Process, CommandProtocol]:
+    """``asyncio.create_subprocess_exec``, with the protocol that says when it exits."""
+    loop = asyncio.get_running_loop()
+    transport, protocol = await loop.subprocess_exec(
+        lambda: CommandProtocol(loop), *argv, **options
+    )
+    return asyncio.subprocess.Process(transport, protocol, loop), protocol
+
+
 def write_log(descriptor: int, data: bytes) -> None:
     """Write a bounded chunk completely; propagate ENOSPC/EDQUOT to end the job."""
     view = memoryview(data)
@@ -405,6 +445,8 @@ class Running:
     closing: bool = False
     """Its session was closed under it, which stops the kernel."""
     process: asyncio.subprocess.Process | None = None
+    exited: asyncio.Future[None] | None = None
+    """Done once its command has exited, its pipes held open or not (``CommandProtocol``)."""
     leader: sandbox_processes.Leader | None = None
     kernel: Kernel | None = None
     session: str = ""
@@ -1649,6 +1691,7 @@ class Executor:
         logs: dict[str, int] = {}
         readers: list[asyncio.Task[None]] = []
         live: LiveOutput | None = None
+        command: CommandProtocol | None = None
         state, error, exit_code, signal_number = "failed", None, None, None
         written: Message = {}
         session = env["SESSION_WORKSPACE"].rsplit("/", 1)[-1]
@@ -1684,9 +1727,9 @@ class Executor:
                         self.admission.launch(running, timeout),
                         self.binding_guard(set(running.bindings), running.binding_inventory),
                     ):
-                        process = await self.own_launch(
+                        process, command = await self.own_launch(
                             running,
-                            asyncio.create_subprocess_exec(
+                            start_command(
                                 *argv,
                                 cwd=cwd,
                                 env={**env, sandbox_processes.OWNER: running.owner},
@@ -1696,7 +1739,7 @@ class Executor:
                                 start_new_session=True,
                             ),
                         )
-                        running.process = process
+                        running.process, running.exited = process, command.exited
                         running.started = True
                 except OSError as exc:
                     error = {"kind": "invalid_request", "message": f"cannot run {argv[0]!r}: {exc}"}
@@ -1726,11 +1769,12 @@ class Executor:
             remaining = max(0.0, timeout - running.waited)
             running.deadline = self.clock.monotonic() + remaining
             try:
-                await asyncio.wait_for(process.wait(), remaining)
+                # The command's own exit, not its pipes' close, which waits for its leftovers.
+                await asyncio.wait_for(asyncio.shield(command.exited), remaining)
             except TimeoutError:
                 timed_out = True
                 await self.terminate(running)
-            # What the command left running may not outlive it, and would hold its pipes.
+            # What the command left running ends with it (Shell 8), and its pipes with that.
             await end_and_collect(running.owner, running.leader)
             _, pending = await asyncio.wait(readers, timeout=self.output_grace)
             for capture, reader in zip(captures.values(), readers, strict=True):
@@ -1776,6 +1820,8 @@ class Executor:
                     reader.cancel()
             if readers:
                 await asyncio.gather(*readers, return_exceptions=True)
+            if command is not None:
+                command.close()  # pipes that a process which escaped the ending still holds
             for descriptor in logs.values():
                 os.close(descriptor)
             if running.process is not None:
