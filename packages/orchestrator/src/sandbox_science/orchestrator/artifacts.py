@@ -245,6 +245,16 @@ class ArtifactInventory:
         ).fetchone()
         return Reserved(row[0], row[1], row[2])
 
+    def _fits_after(self, db: sqlite3.Connection, project: str, blob: Blob) -> bool:
+        """Whether a transfer of ``blob`` would fit the retention quotas once the
+        transfers in progress have finished, their bytes released: then retrying helps."""
+        for scope, limit in ((None, self.limits.total_bytes), (project, self.limits.project_bytes)):
+            reserved = self._reserved(db, scope, (project, blob))
+            kept = self._usage(db, scope)[1]
+            if kept + reserved.charged - reserved.staged + blob.size > limit:
+                return False
+        return True
+
     def _admits(self, db: sqlite3.Connection, project: str, size: int) -> bool:
         """Whether a transfer of ``size`` bytes would get a slot now."""
         for scope, count_limit, stage_limit in _ADMISSION:
@@ -278,11 +288,13 @@ class ArtifactInventory:
             try:
                 self._budget(db, project)
             except DocumentError as error:
+                try:  # full only for the bytes of transfers in progress?
+                    self._budget(db, project, in_progress=False)
+                    retry = self._fits_after(db, project, Blob(sha256, size))
+                except DocumentError:
+                    retry = False
                 raise TransferRefusedError(
-                    f"{error.message}: retrying will not help until an operator frees "
-                    "space or raises the quota",
-                    note="quota",
-                    retry=False,
+                    f"{error.message}: {_quota_advice(retry)}", note="quota", retry=retry
                 ) from None
             for scope, count_limit, stage_limit in _ADMISSION:
                 scoped = project if scope else None
@@ -292,13 +304,14 @@ class ArtifactInventory:
                 kept = self._usage(db, scoped)[1]
                 limit = self.limits.project_bytes if scoped else self.limits.total_bytes
                 if kept + reserved.charged + size > limit:
+                    retry = self._fits_after(db, project, Blob(sha256, size))
                     raise TransferRefusedError(
                         f"the artifact retention quota {_whose(scoped)} has no room for "
                         f"{size} more bytes: {kept} kept and {reserved.charged} reserved of "
-                        f"{limit}; retrying will not help until an operator frees space or "
-                        "raises the quota",
+                        f"{limit}, {reserved.staged} of them by transfers in progress; "
+                        f"{_quota_advice(retry)}",
                         note="quota",
-                        retry=False,
+                        retry=retry,
                     )
             db.execute(
                 "INSERT INTO artifact_transfers"
@@ -415,16 +428,20 @@ class ArtifactInventory:
         ).fetchone()
         return (0, 0, 0, 0) if row is None else (row[0], row[1], row[2], row[3])
 
-    def _budget(self, db: sqlite3.Connection, project: str) -> None:
+    def _budget(self, db: sqlite3.Connection, project: str, *, in_progress: bool = True) -> None:
+        """Refuse when a quota is over its limit; without ``in_progress``, as if the bytes
+        of the transfers in progress were not reserved."""
         limits = self.limits
         for scope, byte_limit, revision_limit, operation_limit in (
             (None, limits.total_bytes, limits.total_revisions, limits.total_operations),
             (project, limits.project_bytes, limits.project_revisions, limits.project_operations),
         ):
             count, size, operations, _ = self._usage(db, scope)
+            reserved = self._reserved(db, scope)
+            charged = reserved.charged if in_progress else reserved.charged - reserved.staged
             if (
                 count > revision_limit
-                or size + self._reserved(db, scope).charged > byte_limit
+                or size + charged > byte_limit
                 or operations > operation_limit
             ):
                 raise DocumentError(
@@ -1521,6 +1538,13 @@ def _not_kept(revision: ArtifactRevision) -> str:
     """Why a revision's bytes were not kept, in words."""
     note = revision.content_note
     return NOT_KEPT.get(note, "the store did not keep them") if note else "they were not kept"
+
+
+def _quota_advice(retry: bool) -> str:
+    """Whether retrying a transfer the retention quota refused can help."""
+    if retry:
+        return "they are in progress: retry when they finish"
+    return "retrying will not help until an operator frees space or raises the quota"
 
 
 def _whose(project: str | None) -> str:

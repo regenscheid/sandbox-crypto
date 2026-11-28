@@ -408,8 +408,9 @@ the code gives it back on its own failures:
   are released` when the slots are held past `HELD_SECONDS` (600 s, longer than any
   transfer may take) or by reservations with no recorded owner, and `…; they are in
   progress: retry when they finish` otherwise; a quota refusal says retrying will not
-  help until an operator frees space or raises the quota. `publish` then omits its
-  usual "the call may be made again".
+  help until an operator frees space or raises the quota, unless the transfer would fit
+  once the transfers in progress have finished, when it says to retry then. `publish`
+  then omits its usual "the call may be made again".
 - `room()` counts the slots too, so recording records a file whose transfer no slot
   would admit by its hash and size (`content_note: admission`) rather than capture it
   in the worker for nothing.

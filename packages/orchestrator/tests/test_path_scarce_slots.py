@@ -46,7 +46,11 @@ from sandbox_science.orchestrator.artifact_publisher import (
     ArtifactPublicationOutcome,
     ArtifactPublisher,
 )
-from sandbox_science.orchestrator.artifacts import ArtifactInventory, ArtifactLimits
+from sandbox_science.orchestrator.artifacts import (
+    ArtifactInventory,
+    ArtifactLimits,
+    TransferRefusedError,
+)
 from sandbox_science.orchestrator.consistency.artifacts import project_artifact
 from sandbox_science.orchestrator.consistency.store import ReviewStore
 from sandbox_science.orchestrator.context.agent import AgentContext
@@ -413,6 +417,36 @@ async def test_an_orphan_charges_its_blob_once_and_never_refuses_its_own_retry(
     retried = await bench.publish("big.bin")
     assert retried.receipt.state == "recorded", retried.receipt.message
     assert _slots(bench.documents, "artifact_transfers") == []
+
+
+def test_a_quota_refusal_caused_by_transfers_in_progress_says_retrying_helps(
+    tmp_path: Path,
+) -> None:
+    """Bytes reserved by transfers still in progress leave a quota whose overflow goes
+    when they finish: the refusal says so, and the same request is admitted then."""
+    documents = DocumentStore(tmp_path / "control.sqlite3")
+    try:
+        inventory = ArtifactInventory(
+            documents, limits=ArtifactLimits(project_bytes=1000), clock=FakeClock()
+        )
+        first = inventory.reserve_transfer("p1", 600, "a" * 64, actor="s1", operation="first")
+        with pytest.raises(TransferRefusedError) as refused:
+            inventory.reserve_transfer("p1", 600, "b" * 64, actor="s1", operation="second")
+        assert refused.value.retry is True
+        assert refused.value.message.endswith("in progress: retry when they finish")
+        inventory.release_transfer("p1", first)
+        assert inventory.reserve_transfer("p1", 600, "b" * 64, actor="s1", operation="second")
+        # A quota full without them is no transient refusal.
+        with pytest.raises(TransferRefusedError) as full:
+            inventory.reserve_transfer("p1", 600, "c" * 64, actor="s1", operation="third")
+        assert full.value.retry is True  # the second's 600 bytes are still in progress
+        inventory.limits = ArtifactLimits(project_bytes=500)
+        with pytest.raises(TransferRefusedError) as tightened:
+            inventory.reserve_transfer("p1", 600, "c" * 64, actor="s1", operation="third")
+        assert tightened.value.retry is False
+        assert "retrying will not help" in tightened.value.message
+    finally:
+        documents.close()
 
 
 def _upload(
