@@ -33,22 +33,28 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Final, cast
 
 import pytest
 
 from sandbox_science.contracts import ExecutionContext
 from sandbox_science.orchestrator.context.folding import FoldLifecycle, FoldPoint
-from sandbox_science.orchestrator.context.history import Archive
+from sandbox_science.orchestrator.context.history import Archive, body
+from sandbox_science.orchestrator.documents import USER
 from sandbox_science.orchestrator.hooks import Closing as HookClosing
 from sandbox_science.orchestrator.hooks import Notice, RunView, TurnHook
 from sandbox_science.orchestrator.loop import run_task
 from sandbox_science.orchestrator.model import ModelTurn, ToolCall, ToolSpec
-from sandbox_science.orchestrator.notices import FOLD_REGION
+from sandbox_science.orchestrator.notices import FOLD_REGION, STATE_BLOCK
 from sandbox_science.orchestrator.projects import ProjectStore, RunRecord
 from sandbox_science.orchestrator.runstate import RunState
+from sandbox_science.orchestrator.skills import builtin
+from sandbox_science.orchestrator.skills.builtin import builtin_pack
+from sandbox_science.orchestrator.skills.store import SkillStore
 from sandbox_science.orchestrator.tool_entry import Request, ToolEntry, ToolOutcome
 from sandbox_science.orchestrator.tools import Toolbox
 from sandbox_science.orchestrator.worker_client import WorkerClient
@@ -492,3 +498,118 @@ async def test_the_engine_is_told_why_the_run_is_closing(row: Reasons) -> None:
     )
     assert transcript.failure is None
     assert engine.seen == [None, *row.told]
+
+
+# --- The table: what a fold leaves of the skills a run loaded (CM-29b) ------------------
+
+SHIPPED: Final = Path(__file__).resolve().parents[3] / "skills" / "builtin"
+"""The built-in skills this checkout ships, which the skills rows' runs are given."""
+LOADED: Final = "builtin/computation"
+"""A built-in skill a run loads with the skills tool; its body is about 11,000 characters."""
+AT_START: Final = "builtin/literature-search"
+"""A built-in skill the project's settings give at every run's start (SK-38)."""
+
+
+def load(skill: str) -> tuple[str, Json]:
+    return call("skills", action="load", names=[skill])
+
+
+async def loaded_by_an_earlier_run(harness: Harness, skill: str) -> RunRecord:
+    """An earlier run loaded ``LOADED``; this run's first call folds the oldest span, which
+    holds that load, and the run then loads ``skill``."""
+    await harness.run("run-0", [Reply(calls=[load(LOADED)]), Reply("Loaded.")])
+    seed(harness, OVER)
+    script = [Reply(calls=[load(skill)]), Reply("Done.")]
+    record = await harness.run("run-1", script, options=ROOMY)
+    assert TRIGGER < estimates(record)[0] < WALL, estimates(record)
+    return record
+
+
+async def stubbed_in_this_run(harness: Harness, skill: str) -> RunRecord:
+    """The run loaded ``LOADED``, then made results that take its view past the trigger:
+    the fold's span is older work, and the load's result, past the floor and older than
+    the newest five, becomes a stub. The run then loads ``skill``."""
+    seed(harness, UNDER - 3)  # the shipped skills' index and start body take the rest
+    script = [
+        Reply(calls=[load(LOADED)]),
+        Reply(calls=printing(6)),
+        Reply(calls=[load(skill)]),
+        Reply("Done."),
+    ]
+    record = await harness.run("run-1", script, options=ROOMY)
+    measured = estimates(record)
+    assert max(measured[:2]) < TRIGGER < measured[2] < WALL, measured
+    return record
+
+
+@dataclass(frozen=True)
+class Skills:
+    """A run whose view folds, the skill it had loaded, the call after the fold, and what
+    CM-29b says follows: whether that call's state block names the skill as folded out,
+    and what loading it again gives (``whole``: the body; else the short note)."""
+
+    name: str
+    walk: Callable[[Harness, str], Awaitable[RunRecord]]
+    skill: str
+    after: int
+    """The call after the fold, by its index among the run's calls."""
+    named: bool
+    whole: bool
+
+
+SKILLS: Final[tuple[Skills, ...]] = (
+    Skills("loaded_by_an_earlier_run", loaded_by_an_earlier_run, LOADED, 0, True, True),
+    Skills("stubbed_in_this_run", stubbed_in_this_run, LOADED, 2, True, True),
+    Skills("given_at_the_start", loaded_by_an_earlier_run, AT_START, 0, False, False),
+)
+
+
+def given_at_start(harness: Harness, skill: str) -> None:
+    """The project's skill settings give ``skill`` whole at every run's start (SK-38)."""
+    store = ProjectStore(harness.state)
+    try:
+        skills = SkillStore(store.control)
+        skills.ensure(PROJECT, builtin_pack())
+        revision = skills.settings(PROJECT).revision
+        skills.set_settings(PROJECT, USER, revision, always=(skill,), excluded=())
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("row", SKILLS, ids=[row.name for row in SKILLS])
+async def test_a_fold_says_which_loaded_skills_it_took(
+    harness: Harness, row: Skills, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CM-29b, SK-12, SK-38: a body a fold or a stub takes out of the view is named in that
+    rebuild's state block, with its revision, as loading whole again, and the fold's record
+    lists it; loading it again gives it whole. A body the system message gives stays
+    loaded through the fold: it is not named, and loading it again gives the short note."""
+    monkeypatch.setattr(builtin, "ROOT", SHIPPED)
+    harness.gateway.per_token = 4.0
+    given_at_start(harness, AT_START)
+    record = await row.walk(harness, row.skill)
+    request = harness.gateway.main[row.after]
+    assert folded(request)
+    block = next(
+        body(str(m["content"]))
+        for m in request
+        if body(str(m.get("content", ""))).startswith(STATE_BLOCK.text)
+    )
+    # What loading it again gave the model: the last result its final call was sent.
+    result = body(str(harness.gateway.main[-1][-1]["content"]))
+    if row.whole:
+        found = re.search(rf"{re.escape(row.skill)} at (\S+), body SHA-256", result)
+        assert found is not None, result[:300]
+        assert "\n<skill-" in result
+        revision = found[1]
+    else:
+        assert result.startswith(f"{row.skill} is already loaded"), result[:300]
+        revision = None
+    applied = [e for e in events(harness, record) if e.get("fold")]
+    if row.named:
+        assert f"{row.skill} at {revision}" in block
+        assert "load gives each whole again" in block
+        assert applied[0]["skills"] == [row.skill]
+    else:
+        assert row.skill not in block
+        assert row.skill not in applied[0].get("skills", [])

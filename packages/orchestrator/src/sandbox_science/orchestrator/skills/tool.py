@@ -127,6 +127,9 @@ class SkillTool:
         self.chars = 0
         self.started: list[dict[str, Any]] = []
         """The records of the skills loaded at the start, or left out past the cap."""
+        self.start: dict[str, tuple[str, int]] = {}
+        """The bodies the system message gives (SK-38), each one's SHA-256 and characters:
+        no fold takes them out of the run's view."""
         bodies: dict[str, str] = {}
         left: list[str] = []
         for skill in skills.always:
@@ -137,6 +140,7 @@ class SkillTool:
             if self.chars + len(text) <= MAX_LOADED:
                 bodies[skill] = text
                 self.loaded[skill] = entry.body_sha256
+                self.start[skill] = (entry.body_sha256, len(text))
                 self.chars += len(text)
                 self.started.append({**item, **_hashes(entry, text), "status": "loaded"})
             else:
@@ -316,12 +320,25 @@ class SkillTool:
                 self.chars += chars
 
     def refit(self, bodies: Mapping[str, tuple[str, int]]) -> None:
-        """After a fold rebuilt the run's view: the bodies it still holds are loaded and
-        count toward the run's limit; one it no longer holds loads whole again
-        (docs/specs/context-management.md, CM-29b)."""
-        self.loaded = {skill: sha256 for skill, (sha256, _) in bodies.items()}
-        self.held = dict(self.loaded)
-        self.chars = sum(chars for _, chars in bodies.values())
+        """After a fold rebuilt the run's view: the bodies it still holds, and those the
+        system message gives, are loaded and count toward the run's limit; one it no longer
+        holds loads whole again (docs/specs/context-management.md, CM-29b)."""
+        held = {skill: found for skill, found in bodies.items() if self.start.get(skill) != found}
+        self.held = {skill: sha256 for skill, (sha256, _) in held.items()}
+        self.loaded = self.held | {skill: sha256 for skill, (sha256, _) in self.start.items()}
+        self.chars = sum(chars for _, chars in (*self.start.values(), *held.values()))
+
+    def unheld(self, bodies: Mapping[str, tuple[str, int]]) -> list[Entry]:
+        """The skills the run counts as loaded whose bodies ``bodies``, a rebuilt view's, no
+        longer holds, but for those the system message gives: a fold or a stub took them
+        out of the view, and they load whole again (CM-29b)."""
+        return [
+            self.by_id[skill]
+            for skill, sha256 in self.loaded.items()
+            if skill not in self.start
+            and skill in self.by_id
+            and bodies.get(skill, ("", 0))[0] != sha256
+        ]
 
     async def _stage(self, loads: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Stage the packs of the skills just loaded that have helper code, once a pack

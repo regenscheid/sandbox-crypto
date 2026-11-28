@@ -177,10 +177,11 @@ class Folder:
         another model, and ``former`` that model, which writes the refit's narratives
         (CM-31). ``carried`` names the earlier run that kept a fold, and that fold, which
         this run applies at its start (CM-24a): the run lists it among its folds. ``events``
-        writes a ``fold`` event, ``refit`` tells the skills what a rebuilt view holds
-        (CM-29b), and ``specs`` gives the tools the run sends; the harness sets them once
-        it has made them. ``admit`` reserves allowance before each narrative call,
-        and ``release`` clears its in-flight hold after the call settles."""
+        writes a ``fold`` event, ``unheld`` names the loaded skills a rebuilt view no longer
+        holds and ``refit`` tells the skills what it holds (CM-29b), and ``specs`` gives the
+        tools the run sends; the harness sets them once it has made them. ``admit``
+        reserves allowance before each narrative call, and ``release`` clears its
+        in-flight hold after the call settles."""
         self.archive, self.context, self.run = archive, context, run
         self.parent = parent
         self.view, self.start, self.ceiling, self.chunk = view, start, ceiling, chunk
@@ -204,6 +205,11 @@ class Folder:
         self.clock, self.patience = clock, patience
         self.events: Callable[[Json], Awaitable[None]] | None = None
         self.refit: Callable[[View], None] | None = None
+        self.unheld: Callable[[View], Sequence[tuple[str, str]]] | None = None
+        """The skills the run had loaded that a rebuilt view no longer holds, each with its
+        revision, which that view's state block names (CM-29b); the harness sets it."""
+        self.dropped: tuple[tuple[str, str], ...] = ()
+        """Those the last rebuild named."""
         self.specs: Callable[[], Sequence[ToolSpec]] = tuple
         self.geometry: Geometry | None = None
         self.running: _Running | None = None
@@ -735,6 +741,8 @@ class Folder:
             made["attempts"] = list(done.attempts)
         if done is not None and done.proposed is not None:
             made["proposals"] = done.proposed
+        if self.dropped:  # the loaded skills whose text this fold took (CM-29b)
+            made["skills"] = [skill for skill, _ in self.dropped]
         self.folds.append(made)
         await self._event({**made, "calls": calls} if calls else made)
 
@@ -897,6 +905,7 @@ class Folder:
         per_token = self.per_token(point)
         digest = await threaded(self._digested, per_token)
         view = await threaded(self._view, per_token, digest)
+        self.dropped = tuple(self.unheld(view)) if self.unheld is not None else ()
         view = await settle(
             view,
             self.archive,
@@ -904,6 +913,7 @@ class Folder:
             run=self.run,
             parent=self.parent,
             kernels=self.kernels,
+            skills=self.dropped,
             patience=self.patience,
             clock=self.clock,
         )

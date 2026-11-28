@@ -525,6 +525,7 @@ async def settle(
     run: str,
     kernels: Sequence[KernelInfo] | None,
     parent: str | None = None,
+    skills: Sequence[tuple[str, str]] = (),
     patience: float = PATIENCE,
     clock: Clock = SYSTEM_CLOCK,
 ) -> View:
@@ -534,7 +535,9 @@ async def settle(
     is among ``kernels``, those running as ``run`` started (``None``: unknown). A
     rebuild during ``run`` adds none before its own part. The state block holds the
     research-state digest too, when the view has one; a delegated run's (``parent``)
-    holds what CM-37a gives it."""
+    holds what CM-37a gives it. It names ``skills``, by ID and revision, the loaded
+    skills whose text this rebuild took out of the view, which load whole again
+    (CM-29b)."""
     parts: list[Part] = []
     text = ""
     if view.words is not None:
@@ -542,6 +545,12 @@ async def settle(
         if view.folded is not None:
             first, last = view.folded
             folded = f"Folded: the messages at positions {first} to {last}. "
+        if skills:
+            named = ", ".join(f"{skill} at {revision}" for skill, revision in skills)
+            folded += (
+                f"Loaded skills whose text this fold took out of the conversation: {named}; "
+                "the skills tool's load gives each whole again. "
+            )
         if view.folds_left_out:
             folded += (
                 f"Left out of the fold region, over its budget: the fold records "

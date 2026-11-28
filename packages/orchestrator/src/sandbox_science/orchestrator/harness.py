@@ -1267,6 +1267,7 @@ class Harness:
                         chat.context_stop = lambda: folder.stopped
                         folder.events = functools.partial(chat.write, "fold")
                         folder.refit = functools.partial(_refit, toolbox, discovery)
+                        folder.unheld = functools.partial(_unheld, toolbox)
                         folder.specs = lambda: toolbox.specs
                     log = prepared.log if prepared is not None else None
                     if self.stores is not None and chat is not None:
@@ -2603,6 +2604,14 @@ def _refit(toolbox: Toolbox, discovery: SkillDiscovery | None, view: View) -> No
     if discovery is not None:
         discovery.shown.clear()
         discovery.shown.update(view.discovered)
+
+
+def _unheld(toolbox: Toolbox, view: View) -> tuple[tuple[str, str], ...]:
+    """The skills the run had loaded whose bodies ``view``, a rebuilt one, no longer holds,
+    each with its revision: its state block names them (CM-29b)."""
+    if toolbox.skills is None:
+        return ()
+    return tuple((found.qualified, found.revision) for found in toolbox.skills.unheld(view.loaded))
 
 
 def _skills(
