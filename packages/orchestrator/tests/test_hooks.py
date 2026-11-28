@@ -5,12 +5,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from datetime import UTC, datetime
-from typing import Literal, cast
+from typing import Any, Literal, cast
 
 import pytest
 
 from sandbox_science.contracts import ExecutionContext
+from sandbox_science.orchestrator.context.agent import AgentContext
 from sandbox_science.orchestrator.harness import save
 from sandbox_science.orchestrator.hooks import (
     Closing,
@@ -21,10 +23,11 @@ from sandbox_science.orchestrator.hooks import (
     RunView,
     TurnHook,
 )
-from sandbox_science.orchestrator.loop import Transcript, run_task
+from sandbox_science.orchestrator.loop import Transcript, attach_notices, run_task
 from sandbox_science.orchestrator.model import ModelTurn
 from sandbox_science.orchestrator.projects import ProjectStore, RunRecord
-from sandbox_science.orchestrator.tools import Toolbox
+from sandbox_science.orchestrator.tool_entry import ToolOutcome
+from sandbox_science.orchestrator.tools import Toolbox, bound
 from sandbox_science.orchestrator.worker_client import WorkerClient
 
 from .scripted import ScriptedModel, ToolCall
@@ -90,6 +93,39 @@ async def test_a_notice_too_long_for_a_tool_result_is_not_attached() -> None:
     )
     assert "error" in json.loads(tool_result(transcript))
     assert transcript.delivered_ids("a") == frozenset()
+
+
+@pytest.mark.parametrize("toolbox_cut", [False, True], ids=["whole", "cut_by_the_toolbox"])
+def test_a_result_the_notices_cut_says_what_the_model_was_shown(toolbox_cut: bool) -> None:
+    """The notices riding on a result cut it to its head and tail to fit; its record says
+    so (``cut``), in the characters of what the tool returned, so that the read register
+    never takes it for a whole read (CM-12). A result the toolbox had cut already narrows
+    the head and tail the toolbox kept; one the notices did not cut keeps no ``cut``."""
+    returned = "".join(chr(ord("a") + n % 26) for n in range(40_000))
+    text, record = returned[:30_000], {}
+    if toolbox_cut:
+        text = bound(returned, 10_000)
+        record = {"cut": {"length": 40_000, "shown": [[0, 5_000], [35_000, 40_000]]}}
+    outcome = ToolOutcome(text, cast(dict[str, Any], record))
+    notice = Notice("a", ("a-1",), "notices", ["x" * 1_000])
+    attach_notices(Transcript(context=AgentContext(messages=[])), outcome, 8_000, [notice])
+    shown = json.loads(outcome.text)["tool_result"]
+    head, omitted, tail = re.split(r"\n\[… (\d+) characters omitted …\]\n", shown)
+    assert head
+    assert len(head) == len(tail) < 5_000
+    length = 40_000 if toolbox_cut else 30_000
+    assert outcome.record["cut"] == {
+        "length": length,
+        "shown": [[0, len(head)], [length - len(tail), length]],
+    }
+    source = returned if toolbox_cut else text
+    assert source.startswith(head)
+    assert source.endswith(tail)
+    assert int(omitted) == len(text) - 2 * len(head)
+    small = ToolOutcome("short", {})
+    attach_notices(Transcript(context=AgentContext(messages=[])), small, 8_000, [notice])
+    assert json.loads(small.text)["tool_result"] == "short"
+    assert "cut" not in small.record
 
 
 class Failing(TurnHook):

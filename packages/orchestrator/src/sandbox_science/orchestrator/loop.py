@@ -692,7 +692,9 @@ def attach_notices(
 ) -> None:
     """Deterministic bounded tool attachment shared with the trusted capability handler.
     The tool groups the attached notices make relevant are loaded; a notice not attached
-    loads none."""
+    loads none. A result the notices cut to its head and tail says so in its record
+    (``record['cut']``, as the toolbox's own cut does), so that the read register records
+    what the model was given, never a whole read (CM-12)."""
     if outcome.whole:
         return
     extra: dict[str, object] = {}
@@ -719,8 +721,37 @@ def attach_notices(
         size //= 2
         text = bound(outcome.text, size)
         combined = dump({"tool_result": text, **extra})
+    if size < len(outcome.text):
+        _narrowed(outcome.record, len(outcome.text), size // 2)
     outcome.text = combined
     outcome.record.update(extra)
+
+
+def _narrowed(record: dict[str, Any], length: int, half: int) -> None:
+    """``record['cut']`` once a result of ``length`` characters keeps only its first and
+    last ``half`` (``tools.bound``): the characters of what the tool returned that the
+    model was shown. A result the toolbox cut already keeps the head and tail of the
+    tool's own text, so its ranges narrow to what is left of them."""
+    cut = record.get("cut")
+    prior = cast(dict[str, Any], cut) if isinstance(cut, dict) else {}
+    total, shown = prior.get("length"), prior.get("shown")
+    if (
+        type(total) is int
+        and isinstance(shown, list)
+        and len(cast(list[object], shown)) == 2
+        and all(
+            isinstance(r, list) and len(cast(list[object], r)) == 2
+            and all(type(n) is int for n in cast(list[object], r))
+            for r in cast(list[object], shown)
+        )
+    ):  # fmt: skip
+        (_, head), (tail, _) = cast(list[list[int]], shown)
+        record["cut"] = {
+            "length": total,
+            "shown": [[0, min(head, half)], [max(tail, total - half), total]],
+        }
+    else:
+        record["cut"] = {"length": length, "shown": [[0, half], [length - half, length]]}
 
 
 def _model_call(

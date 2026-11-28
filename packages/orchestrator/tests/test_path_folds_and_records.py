@@ -22,12 +22,15 @@ check-in record and the job itself show. ``RECORDS`` walks a run whose calls out
 their inline bound (``context/history/snapshot.py``): what its saved record, the
 command's transcript, the time reader (``tool-mix``) and the view's calibration say of
 them; the workspace's run view says the same in its own test (``transcript.test.ts``).
+The last row walks a ``read_file`` of a returned task's file whose result a job's notice
+cuts as it rides on it (CM-12, PD-46): what the read register and the acceptance record.
 
 The tables walk the faults the third test run showed (2026-11-28): a fold applied after
 ``plan_finish`` broke the final answer's cache (``folds.py:320-324``), loaded skill bodies
 dropped without a word (``skills/tool.py:318-325``), a watcher failure with no cause
 (``jobs.py:1061-1080``), and ``usage: []`` for usage the stored history kept
-(``harness.py:730``).
+(``harness.py:730``); and one the reviews found: a read the riding notices cut, recorded
+whole (``loop.py:716-723``, ``reads.py:97``).
 """
 
 from __future__ import annotations
@@ -47,6 +50,7 @@ from sandbox_science.orchestrator.cli_tool_mix import measure
 from sandbox_science.orchestrator.context.folding import FoldLifecycle, FoldPoint
 from sandbox_science.orchestrator.context.history import Archive, body
 from sandbox_science.orchestrator.context.history.memory import RunMemory
+from sandbox_science.orchestrator.context.history.reads import Register
 from sandbox_science.orchestrator.context.history.snapshot import INLINE_BYTES
 from sandbox_science.orchestrator.documents import USER
 from sandbox_science.orchestrator.hooks import Closing as HookClosing
@@ -65,6 +69,7 @@ from sandbox_science.orchestrator.tools import Toolbox
 from sandbox_science.orchestrator.worker_client import WorkerClient
 
 from .loop_harness import (
+    AREA,
     PLAN,
     PROJECT,
     SESSION,
@@ -79,6 +84,7 @@ from .loop_harness import gateway as gateway
 from .loop_harness import harness as harness
 from .loop_harness import worker as worker
 from .scripted import ScriptedModel
+from .test_delegation import delegating as delegating
 from .test_history_folds import PRINT, ROOMY, ROOMY_ENRICHED, folds, name, seed
 from .test_path_closing import AGENT, agent_plan, plan_calls, plans
 from .test_run_service import post
@@ -805,3 +811,120 @@ async def test_a_record_says_where_its_calls_usage_is(harness: Harness, row: Kep
     (session,) = cast(list[Json], timed["sessions"])
     assert cast(Json, cast(Json, session["time"])["main"])["model_calls"] == row.calls
     assert calibration  # the latest calls, read from wherever the record keeps them
+
+
+# --- The table: a read whose text the notices riding on it cut (CM-12, PD-46) -----------
+
+READ_TASK: Final = "Tabulate the residues and save the table."
+TABLE_TEXT: Final = "a^16 mod 17, one row each:\n" + "\n" * 9_000 + "1 1 1 1 1 1 1 1\n"
+"""A table ``read_file`` shows whole, 9,043 characters, which its result escapes to some
+18,000: with a job's notice riding on it, the result passes the 20,000 characters a
+tool result takes (``capabilities.DEFAULT_OUTPUT_CHARS``) and is cut to fit."""
+NOISY: Final = call(
+    "start_job",
+    script="while [ ! -e go ]; do sleep 0.02; done; head -c 3000 /dev/zero | tr '\\0' o",
+    purpose="wait for go",
+    expected_progress="ends when the file appears, printing 3,000 characters",
+)
+"""A job whose completion notice, its output's tail among it, rides on the next tool
+result once the test lets it end (``Harness.end_job``)."""
+
+
+def table_path(messages: list[Message]) -> str:
+    """The table a returned task's result names, as the parent reads it."""
+    (delegation,) = dict.fromkeys(re.findall(r"dlg-[0-9a-f]{24}", json.dumps(messages)))
+    return f"work/{delegation}/table.txt"
+
+
+@pytest.mark.parametrize("riding", [True, False], ids=["notices_cut_it", "read_whole"])
+async def test_a_read_cut_by_its_notices_is_partial_and_acceptance_says_so(
+    delegating: Harness, riding: bool
+) -> None:
+    """A ``read_file`` result whose riding notices cut its text was not read whole: the
+    read register records what the model was shown, a partial read with the characters
+    it saw, and the acceptance of the task whose file it was names the file as read in
+    part, not read. The control: the same read with nothing riding on it is whole."""
+    harness = delegating
+
+    async def end() -> None:
+        await harness.end_job()
+
+    def read(messages: list[Message]) -> list[tuple[str, Json]]:
+        return [call("read_file", path=table_path(messages))]
+
+    def accept(messages: list[Message]) -> list[tuple[str, Json]]:
+        (delegation,) = dict.fromkeys(re.findall(r"dlg-[0-9a-f]{24}", json.dumps(messages)))
+        return [call("accept_delegation", delegation_id=delegation)]
+
+    child = [
+        Reply(calls=[call("write_file", path=f"{AREA}/table.txt", content=TABLE_TEXT)]),
+        Reply(
+            calls=[
+                call(
+                    "submit_result",
+                    status="complete",
+                    summary="Tabulated; saved as table.txt.",
+                    deviations=[],
+                    open_questions=[],
+                    result_files=[f"{AREA}/table.txt"],
+                )
+            ]
+        ),
+        Reply("Done."),
+    ]
+    script = [
+        Reply(calls=[call("delegate", task=READ_TASK), *([NOISY] if riding else [])]),
+        Reply(calls_from=waits_for_the_child),
+        Reply(calls_from=read, before=end if riding else None),
+        Reply(calls_from=accept),
+        Reply("The table is in hand."),
+    ]
+    record = await harness.run("root", script, routed={READ_TASK: child})
+    assert record.stopped == "answered"
+    # What the model was given for the read: the result, with the job's notice riding on
+    # it and the result's text cut to fit, or the result alone and whole.
+    given = next(
+        str(m["content"])
+        for m in harness.gateway.main[-2]
+        if m["role"] == "tool" and "read_file" in str(m["content"])[:120]
+    )
+    message = given[1:21]
+    shown = cast(Json, json.loads(body(given)))
+    assert ("job_notices" in shown) is riding
+    assert ("characters omitted" in str(shown.get("tool_result"))) is riding
+    store = ProjectStore(harness.state)
+    try:
+        ((_, found),) = Register(store.control).of_messages(PROJECT, [message])
+    finally:
+        store.close()
+    assert found.kind == "file"
+    assert found.extent == ("partial" if riding else "whole"), found
+    assert ("cut" in found.detail) is riding
+    if riding:  # the characters of the result the model was shown, its head and its tail
+        head, omitted, tail = re.split(
+            r"\n\[… (\d+) characters omitted …\]\n", str(shown["tool_result"])
+        )
+        length = len(head) + int(omitted) + len(tail)
+        assert found.detail["cut"] == {
+            "length": length,
+            "shown": [[0, len(head)], [length - len(tail), length]],
+        }
+        assert "ranges" not in found.detail  # nothing of it counts toward the whole
+    accepted = next(
+        cast(Json, json.loads(body(str(m["content"]))))
+        for m in harness.gateway.main[-1]
+        if m["role"] == "tool" and "accept_delegation" in str(m["content"])[:120]
+    )
+    (table,) = cast(list[Json], accepted["files"])
+    assert table["read"] is not riding
+    assert table.get("read_in_part", False) is riding
+    if riding:
+        assert "read in part" in str(accepted["unread"])
+    else:
+        assert "unread" not in accepted
+
+
+def waits_for_the_child(messages: list[Message]) -> list[tuple[str, Json]]:
+    """A wait on the delegation the run started."""
+    (delegation,) = dict.fromkeys(re.findall(r"dlg-[0-9a-f]{24}", json.dumps(messages)))
+    return [call("wait_delegations", delegation_ids=[delegation])]
