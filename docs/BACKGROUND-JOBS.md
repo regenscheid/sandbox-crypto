@@ -340,7 +340,14 @@ last attempt left, which files may be its (`survived`: those changed since it st
 its workspace survived). A restarted job's lost attempt has a notice of its own while the
 job goes on, `<ID>.lost-<attempt>` (an identifier, as a run record keeps notice IDs) in the delivered and acknowledged notices, with what was
 lost, the attempt that follows and the lost attempt's logs. After a tool call,
-the notices ride on its result; a long result keeps its head and tail. Fetch failures
+the notices ride on its result; a long result keeps its head and tail. The result
+waits for them at most `NOTICE_WAIT_SECONDS` (5 s): notices that take longer to make
+(the worker's job listing, then each ended job's status and its files' record) go on
+being made, and come at the next safe point once they are made, at a turn as a message
+of their own, before the next model call at the earliest, or on a later result; the
+run's start and a closing answer wait for them, and a run that ends first leaves them
+for the next run. A listing slower than that bound is logged with how long it took.
+One making of the notices is under way at a time. Fetch failures
 do not mark any undelivered notice seen. Notices a successful model call saw enter the run's
 `delivered["jobs"]`, and are acknowledged only after `harness.save` keeps that
 run's record in the control store. A failed turn or save can
