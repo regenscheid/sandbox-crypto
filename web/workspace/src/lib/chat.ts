@@ -557,6 +557,18 @@ export function foldText(data: Record<string, unknown>): string {
     return `The folded region is over its budget of ${budget.toLocaleString('en-US')} tokens, with nothing left to merge.`;
   }
   if (state === 'region_within_budget') return 'The folded region is back within its budget.';
+  if (state === 'held') {
+    const why =
+      {
+        finished: 'the run has finished its work',
+        answered: "the call after the run's answer",
+        report: "the run's report round",
+      }[text(data['reason'])] ?? 'the run is closing';
+    return (
+      `A fold that is due waits for the view's wall (${why}), so that the next call reads the ` +
+      'prompt cache the earlier calls wrote; one that is ready waits too, or goes to the next run.'
+    );
+  }
   const freed = typeof data['freed'] === 'number' ? data['freed'].toLocaleString('en-US') : '?';
   const how =
     state === 'applied'
@@ -570,12 +582,18 @@ export function foldText(data: Record<string, unknown>): string {
     typeof kept === 'number' && kept > 0
       ? ` It proposed ${kept} research-state ${kept === 1 ? 'update' : 'updates'} for the user to accept or dismiss.`
       : '';
+  // The loaded skills whose text the fold took out of the view (context management, CM-29b).
+  const skills = list(data['skills']).map((skill) => visible(String(skill)));
+  const took = skills.length
+    ? ` It took the text of the loaded ${skills.length === 1 ? 'skill' : 'skills'} ${skills.join(', ')}, which ${skills.length === 1 ? 'loads' : 'load'} whole again.`
+    : '';
   return (
     `${overview ? `Overview (level ${level}) of` : 'Folded'}${positions}, ${how}: about ${freed} tokens freed, ${String(data['stubs'] ?? 0)} results stubbed.` +
     (reason && state !== 'applied'
       ? ` ${visible(reason.replace(/^(skeleton-only|built by code): /, 'The narrative failed: '))}.`
       : '') +
-    proposed
+    proposed +
+    took
   );
 }
 

@@ -155,6 +155,28 @@ describe('fold events in the chat', () => {
     expect(foldText({ state: 'region_within_budget' })).toBe(
       'The folded region is back within its budget.',
     );
+    // A closing run's fold waits for the wall (CM-24), and says why the run is closing.
+    expect(foldText({ state: 'held', reason: 'finished', tokens: 101000 })).toBe(
+      "A fold that is due waits for the view's wall (the run has finished its work), so that the next call reads the prompt cache the earlier calls wrote; one that is ready waits too, or goes to the next run.",
+    );
+    expect(foldText({ state: 'held', reason: 'answered' })).toContain(
+      "waits for the view's wall (the call after the run's answer)",
+    );
+    expect(foldText({ state: 'held', reason: 'report' })).toContain(
+      "waits for the view's wall (the run's report round)",
+    );
+    // The loaded skills a fold took out of the view load whole again (CM-29b).
+    expect(
+      foldText({
+        state: 'skeleton_only',
+        span: [1, 40],
+        freed: 9000,
+        stubs: 1,
+        skills: ['builtin/computation'],
+      }),
+    ).toBe(
+      'Folded positions 1 to 40, skeleton-only: about 9,000 tokens freed, 1 results stubbed. It took the text of the loaded skill builtin/computation, which loads whole again.',
+    );
     const entries = chatEntries([
       {
         seq: 1,
