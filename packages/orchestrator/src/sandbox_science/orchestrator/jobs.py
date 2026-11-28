@@ -81,6 +81,35 @@ class WatcherAnswer(Contract):
     note: str = Field(min_length=1, max_length=1000, pattern=r"^[^\r\n]+$")
 
 
+MAX_WATCHER_ANSWER: Final = 1200
+"""The characters of the longest answer a watcher check takes."""
+CHECK_FAILED: Final = "The watcher could not check this job ({}); the job itself is not affected."
+"""The note of a check that failed, which wakes the agent: why, in the words of
+``check_failure``, and that the watcher, which can do nothing to a job, left it as it was."""
+
+
+class _UnusableAnswerError(ValueError):
+    """A watcher's answer that is not one a check takes, with why in the note's words."""
+
+
+def check_failure(error: BaseException, timeout: float) -> str:
+    """Why a watcher check failed, in a few words for its note: the kind of failure and,
+    for the gateway's, the HTTP status it answered, never an error's text, which can
+    quote the gateway's answer (a failed run's record keeps only its phase for the same
+    reason). The service's log keeps the error whole."""
+    if isinstance(error, _UnusableAnswerError):
+        return str(error)
+    if isinstance(error, TimeoutError):
+        return f"its model did not answer within {timeout:g} seconds"
+    if isinstance(error, ValidationError):
+        return "its model's answer was not the JSON object asked for"
+    if isinstance(error, ModelError):
+        kind = "" if type(error) is ModelError else f" ({type(error).__name__})"
+        status = f": the gateway answered HTTP {error.status}" if error.status else ""
+        return f"its model call failed{kind}{status}"
+    return f"the platform could not make it ({type(error).__name__})"
+
+
 class WaitRequest(Contract):
     job_ids: tuple[Identifier, ...] = Field(min_length=1, max_length=100)
     mode: Literal["all", "first"] = "all"
@@ -1056,28 +1085,38 @@ class JobTools:
             intent_id = reply.intent_id
             input_tokens, output_tokens, cost = reply.input_tokens, reply.output_tokens, reply.cost
             cost_source = reply.cost_source
-            if reply.tool_calls or reply.text is None or len(reply.text) > 1200:
-                raise ValueError("watcher returned tools, no text, or an oversized answer")
+            if reply.tool_calls:
+                raise _UnusableAnswerError("its model answered with a tool call")
+            if not reply.text:
+                raise _UnusableAnswerError("its model answered with no text")
+            if len(reply.text) > MAX_WATCHER_ANSWER:
+                raise _UnusableAnswerError(
+                    f"its model's answer was {len(reply.text):,} characters, over "
+                    f"{MAX_WATCHER_ANSWER:,}"
+                )
             answer = WatcherAnswer.model_validate_json(reply.text)
         except (Exception, asyncio.CancelledError) as error:
             if isinstance(error, ModelError):
                 cost, intent_id = error.cost, error.intent_id
-            await asyncio.to_thread(
-                self.state.finish_call,
-                reservation,
-                "invalid_or_failed",
-                resolved,
-                input_tokens,
-                output_tokens,
-                cost,
-                cost_source,
-                intent_id,
-            )
-            # Failure wakes the main agent; the watcher never takes action on its own.
             current = asyncio.current_task()
             if current is not None and current.cancelling():
+                # Cancelled: the reservation is spent, its call's outcome unknown.
+                await asyncio.to_thread(
+                    self.state.finish_call,
+                    reservation,
+                    "invalid_or_failed",
+                    resolved,
+                    input_tokens,
+                    output_tokens,
+                    cost,
+                    cost_source,
+                    intent_id,
+                )
                 raise
-            answer = WatcherAnswer(state="needs_attention", note="The watcher check failed.")
+            _log.warning("the watcher check of job %s failed: %r", execution.execution_id, error)
+            # Failure wakes the main agent with why; the watcher never takes action.
+            note = CHECK_FAILED.format(check_failure(error, self.watcher_timeout))
+            answer = WatcherAnswer(state="needs_attention", note=note)
         await asyncio.to_thread(
             self.state.finish_call,
             reservation,

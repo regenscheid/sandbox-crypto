@@ -41,12 +41,13 @@ from typing import Any, Final, cast
 
 import pytest
 
-from sandbox_science.contracts import ExecutionContext
+from sandbox_science.contracts import ExecutionContext, ExecutionState
 from sandbox_science.orchestrator.context.folding import FoldLifecycle, FoldPoint
 from sandbox_science.orchestrator.context.history import Archive, body
 from sandbox_science.orchestrator.documents import USER
 from sandbox_science.orchestrator.hooks import Closing as HookClosing
 from sandbox_science.orchestrator.hooks import Notice, RunView, TurnHook
+from sandbox_science.orchestrator.jobstate import JobState
 from sandbox_science.orchestrator.loop import run_task
 from sandbox_science.orchestrator.model import ModelTurn, ToolCall, ToolSpec
 from sandbox_science.orchestrator.notices import FOLD_REGION, STATE_BLOCK
@@ -59,7 +60,17 @@ from sandbox_science.orchestrator.tool_entry import Request, ToolEntry, ToolOutc
 from sandbox_science.orchestrator.tools import Toolbox
 from sandbox_science.orchestrator.worker_client import WorkerClient
 
-from .loop_harness import PLAN, PROJECT, SESSION, Harness, Message, Reply, call
+from .loop_harness import (
+    PLAN,
+    PROJECT,
+    SESSION,
+    TOKEN,
+    Harness,
+    Message,
+    Reply,
+    call,
+    start_job,
+)
 from .loop_harness import gateway as gateway
 from .loop_harness import harness as harness
 from .loop_harness import worker as worker
@@ -613,3 +624,95 @@ async def test_a_fold_says_which_loaded_skills_it_took(
     else:
         assert row.skill not in block
         assert row.skill not in applied[0].get("skills", [])
+
+
+# --- The table: a watcher check that fails (docs/BACKGROUND-JOBS.md) --------------------
+
+WATCHED: Final = ("--watcher-model", "watcher", "--watcher-first-check", "0.1")
+"""The job watcher on, its first check due a tenth of a second after a job starts."""
+_JOB = re.compile(r"exe-[0-9a-f]{24}")
+
+
+def waits_for_the_job(messages: list[Message]) -> list[tuple[str, Json]]:
+    """A wait on the job the run started, as its result names it."""
+    (job,) = {found for m in messages if m["role"] == "tool" for found in _JOB.findall(str(m))}
+    return [call("wait_jobs", job_ids=[job])]
+
+
+@dataclass(frozen=True)
+class Watched:
+    """What the watcher's model call meets at a job's first check, and what follows: the
+    wait the model reads ends ``reason``, its check-in's note says ``said`` (for a failure,
+    why the check failed and that the job is not affected), and the job runs on."""
+
+    name: str
+    reply: Callable[[Harness], Reply]
+    reason: str
+    said: str
+
+
+def ended_then_fine(harness: Harness) -> Reply:
+    async def end() -> None:
+        await harness.end_job()
+
+    return Reply('{"state":"fine","note":"The job waits for its file, as expected."}', before=end)
+
+
+WATCHER: Final[tuple[Watched, ...]] = (
+    Watched(
+        "gateway_error",
+        lambda harness: Reply(status=400, error="the request was refused"),
+        "needs_attention",
+        "The watcher could not check this job (its model call failed: the gateway answered "
+        "HTTP 400); the job itself is not affected.",
+    ),
+    Watched(
+        "unusable_answer",
+        lambda harness: Reply("It seems fine to me."),
+        "needs_attention",
+        "The watcher could not check this job (its model's answer was not the JSON object "
+        "asked for); the job itself is not affected.",
+    ),
+    Watched("checked", ended_then_fine, "ended", "The job waits for its file, as expected."),
+)
+
+
+@pytest.mark.parametrize("row", WATCHER, ids=[row.name for row in WATCHER])
+async def test_a_watcher_check_that_fails_says_why(harness: Harness, row: Watched) -> None:
+    """The third test run's watcher failure woke the agent with "The watcher check
+    failed." and nothing more. A check whose model call fails, or whose answer is not the
+    one asked for, says why in the note the agent reads and the job's check-in keeps, and
+    that the job is not affected; the job runs on. A check that answers is the control."""
+    reply = row.reply(harness)
+    harness.gateway.reviewer = lambda messages: reply
+    script = [
+        Reply(calls=[start_job()]),
+        Reply(calls_from=waits_for_the_job),
+        Reply("The job goes on."),
+    ]
+    try:
+        record = await harness.run("run-1", script, options=WATCHED)
+        waited = cast(Json, json.loads(body(str(harness.gateway.main[-1][-1]["content"]))))
+        if isinstance(waited.get("tool_result"), str):  # a job's notice rode on it
+            waited = cast(Json, json.loads(waited["tool_result"]))
+        assert waited["reason"] == row.reason
+        check = cast(Json, waited["checkin"]) if "checkin" in waited else None
+        (job,) = [j["job_id"] for j in cast(list[Json], waited["jobs"])]
+        state = JobState(harness.state)
+        try:
+            (kept,) = [c for c in state.checkins(harness.context()) if c["job_id"] == job]
+        finally:
+            state.close()
+        assert kept["note"] == row.said
+        if row.reason == "needs_attention":
+            assert check is not None
+            assert check["note"] == row.said
+            assert [j["state"] for j in cast(list[Json], waited["jobs"])] == ["running"]
+            # The job is not affected: it is still running after the run, until it ends.
+            async with WorkerClient(harness.worker.url, TOKEN) as client:
+                status = await client.job_status(job, project_id=PROJECT)
+            assert status.execution.state is ExecutionState.RUNNING
+        assert record.stopped == "answered"
+    finally:
+        if row.reason == "needs_attention":
+            await harness.end_job()

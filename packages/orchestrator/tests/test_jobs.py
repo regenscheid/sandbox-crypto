@@ -10,7 +10,7 @@ from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Final, cast
 
 import pytest
 
@@ -33,6 +33,7 @@ from sandbox_science.contracts.worker import UncollectedFile
 from sandbox_science.orchestrator.documents import DocumentStore, store_path
 from sandbox_science.orchestrator.effects import UnknownEffectError
 from sandbox_science.orchestrator.jobs import (
+    CHECK_FAILED,
     JOB_SPECS,
     WATCHER_PROMPT,
     JobTools,
@@ -548,26 +549,36 @@ async def test_accepted_job_with_failed_follow_up_keeps_unknown_effect(
     assert len(worker.requested) == 1
 
 
+NOT_THE_OBJECT: Final = "its model's answer was not the JSON object asked for"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "reply",
+    ("reply", "why"),
     [
-        ModelTurn('{"state":"cancel","note":"kill it"}'),
-        ModelTurn('{"state":"fine","note":"a\\nb"}'),
-        ModelTurn('{"state":"fine","note":"ok","script":"rm"}'),
-        ModelTurn("x" * 2000),
-        ModelTurn(None),
-        ModelTurn(None, tool_calls=(ToolCall("call", "cancel_job", "{}"),), model="small"),
+        (ModelTurn('{"state":"cancel","note":"kill it"}'), NOT_THE_OBJECT),
+        (ModelTurn('{"state":"fine","note":"a\\nb"}'), NOT_THE_OBJECT),
+        (ModelTurn('{"state":"fine","note":"ok","script":"rm"}'), NOT_THE_OBJECT),
+        (ModelTurn("x" * 2000), "its model's answer was 2,000 characters, over 1,200"),
+        (ModelTurn(None), "its model answered with no text"),
+        (
+            ModelTurn(None, tool_calls=(ToolCall("call", "cancel_job", "{}"),), model="small"),
+            "its model answered with a tool call",
+        ),
     ],
 )
 async def test_invalid_watcher_output_wakes_without_authority(
-    tmp_path: Path, reply: ModelTurn
+    tmp_path: Path, reply: ModelTurn, why: str
 ) -> None:
+    """An answer a check cannot take wakes the agent, the note saying why and that the job
+    is not affected, and does nothing to the job."""
     worker = FakeWorker()
     watcher = ScriptedModel([reply])
     jobs = tools(worker, tmp_path, watcher=watcher, watcher_alias="watcher", first_check_seconds=5)
     text, _ = await asyncio.wait_for(jobs.wait({"job_ids": ["exe-1"]}, "op"), 5)
-    assert json.loads(text)["reason"] == "needs_attention"
+    woken = json.loads(text)
+    assert woken["reason"] == "needs_attention"
+    assert woken["checkin"]["note"] == CHECK_FAILED.format(why)
     assert worker.cancelled == []
     state = JobState(tmp_path)
     assert (
@@ -576,7 +587,8 @@ async def test_invalid_watcher_output_wakes_without_authority(
     )
     with sqlite3.connect(state.path) as db:
         rows = db.execute("SELECT outcome,model FROM job_watcher_calls").fetchall()
-    assert rows == [('{"state":"needs_attention","note":"The watcher check failed."}', reply.model)]
+    answer = {"state": "needs_attention", "note": CHECK_FAILED.format(why)}
+    assert rows == [(json.dumps(answer, separators=(",", ":")), reply.model)]
 
 
 @pytest.mark.asyncio
@@ -609,6 +621,10 @@ async def test_watcher_failure_and_cancellation_preserve_reserved_input(
     status = await worker.job_status("exe-1", project_id="p")
     task = asyncio.create_task(jobs._check(status))
     await asyncio.wait_for(entered.wait(), 5)
+    why = {
+        "model": "its model call failed",  # the error's text, a credential here, is not kept
+        "timeout": "its model did not answer within 0.01 seconds",
+    }.get(failure, "")
     if failure == "cancel":
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -617,7 +633,7 @@ async def test_watcher_failure_and_cancellation_preserve_reserved_input(
     else:
         result = await asyncio.wait_for(task, 5)
         assert result is not None
-        assert result["note"] == "The watcher check failed."
+        assert result["note"] == CHECK_FAILED.format(why)
     state = JobState(tmp_path)
     assert (
         state.watcher_provenance(CONTEXT, 1).provenance
@@ -627,11 +643,11 @@ async def test_watcher_failure_and_cancellation_preserve_reserved_input(
         outcome, model, input_tokens, output_tokens = db.execute(
             "SELECT outcome,model,input_tokens,output_tokens FROM job_watcher_calls"
         ).fetchone()
+    answer = {"state": "needs_attention", "note": CHECK_FAILED.format(why)}
     assert outcome == (
-        "invalid_or_failed"
-        if failure == "cancel"
-        else '{"state":"needs_attention","note":"The watcher check failed."}'
+        "invalid_or_failed" if failure == "cancel" else json.dumps(answer, separators=(",", ":"))
     )
+    assert "test-secret" not in outcome
     assert (model, input_tokens, output_tokens) == (None, None, None)
     assert worker.cancelled == []
     assert worker.records["exe-1"].state is ExecutionState.RUNNING

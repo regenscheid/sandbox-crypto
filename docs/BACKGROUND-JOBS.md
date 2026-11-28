@@ -300,10 +300,16 @@ The watcher receives purpose, expected progress, elapsed time, available CPU
 and memory measurements, and bounded output head and tail as untrusted data.
 It gets no tools. The only accepted response is
 `{"state":"fine"|"needs_attention","note":"one short line"}`; unknown fields,
-tool calls, large answers and multiline notes are refused and wake the agent
-with a check-failed notice. A job completing during the check takes precedence
-when evaluating the wait's completion condition. Only the main agent decides
-what to do next.
+tool calls, large answers and multiline notes are refused. A refused answer, a model
+call that fails and one with no answer within 60 seconds wake the agent as a check
+that needs attention, whose note says why and that the job is not affected: such as
+`The watcher could not check this job (its model call failed: the gateway answered HTTP
+400); the job itself is not affected.` The note names the kind of failure, and the HTTP
+status for the gateway's, never an error's text, which can quote the gateway's answer;
+the service's log keeps the error whole (`jobs.check_failure`). The wait's result, the
+job's check-in in the jobs view and the watcher call's record all carry that note. A
+job completing during the check takes precedence when evaluating the wait's
+completion condition. Only the main agent decides what to do next.
 
 Watcher calls reserve their budget before contacting the model. The default
 is 60 calls per project in a rolling hour (`--watcher-calls-per-hour`), shared
