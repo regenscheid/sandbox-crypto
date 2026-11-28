@@ -205,7 +205,9 @@ def _models(control: ControlStore, project: str, session: str, run: str, timing:
 
 def scan(control: ControlStore, project: str, session: str, run: str) -> RunTiming:
     """One recorded run's time, from its record, its tool records and its model calls'
-    intents (or, for a run without intents, its record's usage)."""
+    intents (or, for a run without intents, its calls' usage: in its stored history, or
+    inline in its record, whose ``usage`` is null when only the stored history keeps
+    it)."""
     timing = RunTiming()
     with control.read() as tx:
         db = tx.sql
@@ -239,14 +241,25 @@ def scan(control: ControlStore, project: str, session: str, run: str) -> RunTimi
             timing.tool(str(name), duration, waited)
     if found is not None:
         _span(timing, found[0], found[1])
-    if not _models(control, project, session, run, timing) and found is not None and found[2]:
+    if _models(control, project, session, run, timing) or found is None:
+        return timing
+    with control.read() as tx:
+        calls = tx.sql.execute(
+            "SELECT json_extract(item,'$.duration_ms'),json_extract(item,'$.prepared_ms'),"
+            "json_extract(item,'$.recorded_ms') FROM run_collections WHERE project=? "
+            "AND session=? AND run=? AND collection='usage' ORDER BY position",
+            (project, session, run),
+        ).fetchall()
+    if not calls and found[2]:
         for usage in cast(list[object], json.loads(found[2])):
             entry: Mapping[str, object] = (
                 cast(Mapping[str, object], usage) if isinstance(usage, dict) else {}
             )
-            timing.model(
-                entry.get("duration_ms"), entry.get("prepared_ms"), entry.get("recorded_ms")
+            calls.append(
+                (entry.get("duration_ms"), entry.get("prepared_ms"), entry.get("recorded_ms"))
             )
+    for duration, prepared, recorded in calls:
+        timing.model(duration, prepared, recorded)
     return timing
 
 

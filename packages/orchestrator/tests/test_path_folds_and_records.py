@@ -20,12 +20,13 @@ again; a body the system message gives stays loaded. ``WATCHER`` walks a watcher
 whose model call fails (docs/BACKGROUND-JOBS.md): what the wait's result, the job's
 check-in record and the job itself show. ``RECORDS`` walks a run whose calls outgrow
 their inline bound (``context/history/snapshot.py``): what its saved record, the
-workspace's run view and the time reader say of them.
+command's transcript, the time reader (``tool-mix``) and the view's calibration say of
+them; the workspace's run view says the same in its own test (``transcript.test.ts``).
 
-Each row's reason names the fault the third test run showed (2026-11-28): a fold applied
-after ``plan_finish`` broke the final answer's cache (``folds.py:320-324``), loaded skill
-bodies dropped without a word (``skills/tool.py:318-325``), a watcher failure with no
-cause (``jobs.py:1061-1080``), and ``usage: []`` for usage the stored history kept
+The tables walk the faults the third test run showed (2026-11-28): a fold applied after
+``plan_finish`` broke the final answer's cache (``folds.py:320-324``), loaded skill bodies
+dropped without a word (``skills/tool.py:318-325``), a watcher failure with no cause
+(``jobs.py:1061-1080``), and ``usage: []`` for usage the stored history kept
 (``harness.py:730``).
 """
 
@@ -42,8 +43,11 @@ from typing import Any, Final, cast
 import pytest
 
 from sandbox_science.contracts import ExecutionContext, ExecutionState
+from sandbox_science.orchestrator.cli_tool_mix import measure
 from sandbox_science.orchestrator.context.folding import FoldLifecycle, FoldPoint
 from sandbox_science.orchestrator.context.history import Archive, body
+from sandbox_science.orchestrator.context.history.memory import RunMemory
+from sandbox_science.orchestrator.context.history.snapshot import INLINE_BYTES
 from sandbox_science.orchestrator.documents import USER
 from sandbox_science.orchestrator.hooks import Closing as HookClosing
 from sandbox_science.orchestrator.hooks import Notice, RunView, TurnHook
@@ -378,6 +382,7 @@ async def test_a_fold_that_is_due_waits_while_the_run_closes(harness: Harness, r
     held = [e for e in seen.folds if e.get("state") == "held"]
     assert [e["reason"] for e in held] == [row.held], seen.folds
     assert held[0]["tokens"] > TRIGGER
+    assert summary["held"] == 1  # the one safe point at which the fold waited
     after = await harness.run("run-2", [Reply("Again.")], options=ROOMY)
     if row.enriched:
         # Ready, the fold was kept, and the next run starts from it, as carried.
@@ -716,3 +721,84 @@ async def test_a_watcher_check_that_fails_says_why(harness: Harness, row: Watche
     finally:
         if row.reason == "needs_attention":
             await harness.end_job()
+
+
+# --- The table: a record whose calls outgrow its inline bound -------------------------
+
+LONG_RUN: Final = 125
+"""Model calls that, each naming its upstream deployment and the gateway's version in
+full, outgrow the record's 128 KiB inline bound for usage (``snapshot.INLINE_BYTES``)."""
+VERSION: Final = "1.102.1+" + "v" * 120
+"""The gateway's version as its header names it, 128 characters, as many as a call's
+record keeps."""
+UPSTREAM: Final = {
+    "x-litellm-model-id": "deployment-" + "d" * 117,
+    "x-litellm-model-region": "region-" + "r" * 121,
+    "x-litellm-attempted-fallbacks": "0" * 128,
+    "x-litellm-attempted-retries": "0" * 128,
+}
+"""What the gateway's headers say of the deployment that served a call, 128 characters
+each, as many as a call's record keeps (``model.MAX_UPSTREAM``)."""
+
+
+@dataclass(frozen=True)
+class Kept:
+    """A run's model calls, and what its saved record, the command's transcript and the
+    time reader say of them: inline, or ``null`` with how many the stored history keeps."""
+
+    name: str
+    calls: int
+    inline: bool
+
+
+RECORDS: Final[tuple[Kept, ...]] = (
+    Kept("within_the_bound", 3, True),
+    Kept("past_the_bound", LONG_RUN, False),
+)
+
+
+@pytest.mark.parametrize("row", RECORDS, ids=[row.name for row in RECORDS])
+async def test_a_record_says_where_its_calls_usage_is(harness: Harness, row: Kept) -> None:
+    """The third test run's record said ``usage: []`` for 336 calls its stored history
+    kept, which reads as none. Past the inline bound the record's usage is ``null``, its
+    stored history counts the calls and says where they are, and the readers count them
+    all: the time reader (``tool-mix``) and the record's own reader for calibration."""
+    harness.gateway.upstream, harness.gateway.version = dict(UPSTREAM), VERSION
+    # Each call is a new search: a call repeated, or a run of calls with nothing new, is
+    # one the runaway guard or the resource check-ins would stop.
+    searches = (
+        Reply(calls=[call("history_search", query=f"note {n}")]) for n in range(row.calls - 1)
+    )
+    script = [*searches, Reply("Done.")]
+    record = await harness.run("run-1", script)
+    stored = record.stored_history
+    assert stored is not None
+    collections = cast(Json, stored["collections"])
+    assert collections["usage"] == row.calls
+    assert (stored["project"], stored["session"], stored["run"]) == (
+        PROJECT,
+        SESSION,
+        name(record),
+    )
+    written = json.loads((harness.tmp / "run-1.json").read_text())
+    if row.inline:
+        assert record.usage is not None
+        assert len(record.usage) == row.calls
+        assert len(written["usage"]) == row.calls
+    else:
+        assert record.usage is None
+        assert written["usage"] is None
+    store = ProjectStore(harness.state)
+    try:
+        # Where the record says: the run's stored history, every call of it.
+        kept = list(RunMemory(store.control, (PROJECT, SESSION, name(record))).usage())
+        timed = measure(store, PROJECT, SESSION)
+        calibration = store.usage(PROJECT, SESSION, "main")
+    finally:
+        store.close()
+    assert len(kept) == row.calls
+    size = sum(len(json.dumps(u.model_dump(mode="json"), ensure_ascii=False)) for u in kept)
+    assert (size > INLINE_BYTES) is not row.inline, size
+    (session,) = cast(list[Json], timed["sessions"])
+    assert cast(Json, cast(Json, session["time"])["main"])["model_calls"] == row.calls
+    assert calibration  # the latest calls, read from wherever the record keeps them

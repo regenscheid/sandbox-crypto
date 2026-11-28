@@ -216,4 +216,13 @@ describe("a run's model usage", () => {
     expect(usageLine(undefined)).toBeNull();
     expect(usageLine([])).toBeNull();
   });
+  it('counts the calls only the stored history keeps, rather than saying there were none', () => {
+    expect(usageLine(null, 336)).toBe(
+      "336 model calls, their usage kept in the run's stored history, which Context management shows",
+    );
+    expect(usageLine(null, 1)).toBe(
+      "1 model call, their usage kept in the run's stored history, which Context management shows",
+    );
+    expect(usageLine(null)).toBeNull();
+  });
 });

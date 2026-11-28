@@ -291,6 +291,8 @@ async def test_delegated_runs_call_the_delegated_model(delegating: Harness) -> N
     )
     (child,) = children(delegating, root)
     assert (root.alias, child.alias) == ("main", "delegated")
+    assert child.usage is not None
+    assert root.usage is not None
     assert {usage.model for usage in child.usage} == {"scripted-delegated"}
     assert {usage.model for usage in root.usage} == {"scripted-main"}
     (delegation_id,) = started(root)
@@ -304,6 +306,7 @@ async def test_without_its_own_alias_a_child_calls_mains(delegating: Harness) ->
     )
     (child,) = children(delegating, root)
     assert child.alias == "main"
+    assert child.usage is not None
     assert {usage.model for usage in child.usage} == {"scripted-main"}
 
 

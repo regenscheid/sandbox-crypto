@@ -130,6 +130,7 @@ async def test_a_run_writes_its_events_as_it_goes(harness: Harness) -> None:
     assert started["prompt_provenance"] is not None
     assert user == {"message_id": None, "text": TASK}
     assert cast(list[dict[str, str]], asked["tool_calls"])[0]["name"] == "plan_read"
+    assert record.usage is not None
     assert asked["usage"] == record.usage[0].model_dump(mode="json")
     assert (tool["name"], tool["turn"]) == ("plan_read", 1)
     assert answered["text"] == "Done."

@@ -683,6 +683,8 @@ class Finished:
             else transcript.context.messages
         )
         tools = inline(transcript.tool_records) if memory is not None else transcript.tool_records
+        # Usage past the inline bound is null, not empty: its stored history keeps every
+        # call, and ``stored_history`` counts them (``collections.usage``).
         usage = (
             inline(transcript.context.usage)
             if memory is not None
@@ -727,7 +729,7 @@ class Finished:
             ),
             "tools": tools or [],
             "delivered": delivered if complete else {},
-            "usage": usage or [],
+            "usage": usage,
             "summaries": summaries,
         }
         if memory is not None:
@@ -745,8 +747,9 @@ class Finished:
                 "ended_at": self.ended_at.isoformat(),
             }
             if not fits(checked, 1024 * 1024):
-                for name in ("messages", "tools", "usage"):
+                for name in ("messages", "tools"):
                     fields[name] = []
+                fields["usage"] = None  # its stored history keeps it, and counts it
                 fields["delivered"] = {}
                 fields["prompt_provenance"] = None
         return fields
