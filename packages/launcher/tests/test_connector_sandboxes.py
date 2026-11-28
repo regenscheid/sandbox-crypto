@@ -170,16 +170,20 @@ def test_up_gives_each_project_a_connector_sandbox_and_the_runtime_no_mcp_egress
     for name, project, servers in named:
         found = registered(layout, project)
         assert found["servers"] == servers
-        digest = hashlib.sha256(found["token"].encode()).hexdigest()[:16]
-        assert tokens(site["journal"], name) == [digest]
+        # Control reads the token's digest alone; the connector holds the token.
+        assert set(found) == {"token_sha256", "servers"}
+        uploaded = (tmp_path / "uploads" / name / "connector.token").read_text().strip()
+        assert hashlib.sha256(uploaded.encode()).hexdigest() == found["token_sha256"]
+        assert tokens(site["journal"], name) == [found["token_sha256"][:16]]
         uploaded = json.loads((tmp_path / "uploads" / name / "connector.json").read_text())
         assert uploaded["project"] == project
         assert sorted(uploaded["servers"]) == servers
         assert uploaded["control_url"] == f"http://host.openshell.internal:{listen}/connector"
         mode = os.stat(tmp_path / "uploads" / name / "connector.token").st_mode
         assert mode & 0o077 == 0
-    for project in ("crypto", "lattice"):
-        assert registered(layout, project)["token"] not in launcher.output
+    for name in (crypto_name, lattice_name):
+        token = (tmp_path / "uploads" / name / "connector.token").read_text().strip()
+        assert token not in launcher.output
     host = json.loads((layout.root / "orchestrator/control.json").read_text())
     assert host["connectors"]["servers"] == [SERVER, PAPERS]
     assert set(host["connectors"]["projects"]) == {"crypto", "lattice"}
@@ -214,7 +218,7 @@ def test_a_connector_whose_process_ends_is_attached_again_with_a_new_token(
     wait_for(lambda: len(tokens(site["journal"], name)) == 2, "the connector was not attached")
     first, second = tokens(site["journal"], name)
     assert first != second
-    assert hashlib.sha256(registered(layout, "crypto")["token"].encode()).hexdigest()[:16] == second
+    assert registered(layout, "crypto")["token_sha256"][:16] == second
     # The same sandbox: attached again, not replaced.
     assert [n for n in sandboxes(tmp_path) if n.startswith("ss-conn-")] == [name]
     launcher.process.send_signal(signal.SIGINT)

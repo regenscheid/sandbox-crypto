@@ -18,8 +18,9 @@ which has no MCP egress (orchestrator.py):
   its endpoints bind; once Ready, bound through the worker to the revision its fence was
   compiled from (``ConnectorBinding``), which the worker refuses once another is in force;
 - its token: every attach registers a new one first in ``connectors/<project>/
-  registration.json``, which control reads at each connection and relay (CS-10), so that a
-  process that outlived its exec is fenced; then its settings (``connector.json``) and its
+  registration.json``, by its SHA-256, which control reads at each connection and relay
+  (CS-10), so that a process that outlived its exec is fenced; then its settings
+  (``connector.json``) and its
   token go into the sandbox, and its process runs as an exec session the launcher holds
   (``connector-<project>``), which ends when its control connection does (CS-35).
 
@@ -204,8 +205,11 @@ def settings(config: LauncherConfig, project: str, egress: direct_mcp.DirectEgre
 
 def register(path: Path, token: str | None, servers: Sequence[str] = ()) -> None:
     """The owner's registration of a project's connector, which control reads (CS-10): its
-    token and its servers, or neither for a project that gets no server."""
-    write_private(path, json.dumps({"token": token, "servers": list(servers)}) + "\n")
+    token's SHA-256, never the token, and its servers, or neither for a project that gets
+    no server. It replaces the last in one step (``write_private``), so control never reads
+    half of one."""
+    digest = hashlib.sha256(token.encode()).hexdigest() if token is not None else None
+    write_private(path, json.dumps({"token_sha256": digest, "servers": list(servers)}) + "\n")
 
 
 async def delete_recorded(

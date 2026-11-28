@@ -27,6 +27,7 @@ import pytest
 import pytest_asyncio
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer, unused_port
+from pydantic import JsonValue
 
 from sandbox_science.contracts.permission_requests import (
     PermissionSupersession,
@@ -40,8 +41,14 @@ from sandbox_science.orchestrator.confinement.connector_hub import (
     CONNECTOR_WAIT,
     ConnectorSource,
 )
-from sandbox_science.orchestrator.confinement.server import create_app
+from sandbox_science.orchestrator.confinement.server import (
+    ConnectorCanaries,
+    _project_canaries,
+    create_app,
+)
+from sandbox_science.orchestrator.confinement.wire import McpAnswer, McpFailure, payload
 from sandbox_science.orchestrator.connectors import (
+    CONNECTION,
     ConnectorError,
     Connectors,
     TrustedClass,
@@ -71,6 +78,7 @@ from .test_confinement_connectors import (
     TOKENS,
     WRITE_TOOL,
     Control,
+    answered,
     attempt,
     connector_settings,
     control_settings,
@@ -147,10 +155,12 @@ async def test_a_run_waits_once_for_its_connector_and_lists_once_it_is_back(
 
 
 class Unreached:
-    """A client whose project's connector is away until ``back``."""
+    """A client whose project's connector is away until ``back``, as control's hub says it
+    (``CONNECTION``), and whose server then fails on its own while ``failing``."""
 
     def __init__(self) -> None:
         self.back = False
+        self.failing = False
         self.asked = 0
 
     async def request(
@@ -164,7 +174,11 @@ class Unreached:
     ) -> dict[str, Any]:
         self.asked += 1
         if not self.back:
-            raise ConnectorError("connector_unavailable", "the connector is not running")
+            raise ConnectorError(
+                "connector_unavailable", "the connector is not running", {CONNECTION: "unsent"}
+            )
+        if self.failing:
+            raise ConnectorError("server_error", "the MCP server answered an error (untrusted)")
         return {"tools": [{"name": READ_TOOL, "inputSchema": {"type": "object"}}]}
 
 
@@ -187,6 +201,105 @@ async def test_a_server_left_unlisted_by_an_absent_connector_is_listed_again_at_
     client.back = True
     assert await found.relist() == [SERVER]
     assert (client.asked, found.failed) == (3, {})
+
+
+async def test_a_server_whose_connector_came_back_failing_is_not_listed_again_every_minute(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The connector is away at the run's start, then back with the server failing on its
+    own: once the connector answered, whatever it said, the server waits on its connector no
+    more, and that listing was its one more try."""
+    monkeypatch.setattr(connectors_module, "RELIST_SECONDS", 0.0)
+    client = Unreached()
+    found = Connectors(client, [SERVER], session="s-1", available=lambda: True)
+    await found.load()
+    assert (client.asked, found.unreached) == (1, {SERVER})
+    client.back = client.failing = True
+    assert await found.relist() == []
+    assert (client.asked, found.unreached) == (2, set())
+    assert found.failed[SERVER].startswith("server_error")
+    for _ in range(3):
+        assert await found.relist() == []
+    assert client.asked == 2
+
+
+class Held:
+    """A client whose call's refusals name ``requests`` in turn, each a held call's, and
+    which then answers it."""
+
+    def __init__(self, *requests: int) -> None:
+        self.requests = list(requests)
+        self.calls = 0
+
+    async def request(
+        self,
+        server: str,
+        method: str,
+        params: Mapping[str, object],
+        *,
+        session: str,
+        run: str | None = None,
+    ) -> dict[str, Any]:
+        if method == "tools/list":
+            return {"tools": [{"name": READ_TOOL, "inputSchema": {"type": "object"}}]}
+        self.calls += 1
+        if self.requests:
+            request = self.requests.pop(0)
+            raise ConnectorError(
+                "approval_required", f"the call waits for approval (request {request})",
+                {"request": request},
+            )  # fmt: skip
+        return {"content": [{"type": "text", "text": "sent"}]}
+
+
+async def test_on_the_direct_path_a_held_call_keeps_waiting_on_its_first_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CS-37 and CS-38: without the supersession of connector sandboxes, a held call whose
+    retry names another request keeps waiting on the first, as before connector sandboxes:
+    its record names the first, and the user is told of it alone."""
+    monkeypatch.setattr(connectors_module, "APPROVAL_POLL", (0.0, 0.0))
+    heard: list[dict[str, object] | None] = []
+
+    async def on_approval(found: dict[str, object] | None) -> None:
+        heard.append(found)
+
+    client = Held(5, 9)
+    found = Connectors(client, [SERVER], session="s-1", on_approval=on_approval)
+    await found.load()
+    text, record = await found.call(READ_TOOL, {"query": "SNOVA"})
+    assert text.endswith("sent")
+    assert client.calls == 3
+    assert record["permission_request"] == 5
+    assert "superseded_requests" not in record
+    assert heard == [{"permission_request": 5, "server": SERVER, "tool": READ_TOOL}, None]
+
+
+async def test_only_controls_hub_says_a_connection_was_lost(control: Control) -> None:
+    """A connector, or a server through it, that names ``connector_lost`` in its answer
+    says nothing of the connection, which stays open: the read is sent once, not again, and
+    its record names the error it said, not a re-send."""
+    crypto = await control.connect("crypto")
+    said: list[str] = []
+
+    async def lying(asked: dict[str, Any]) -> JsonValue:
+        if asked["method"] == "tools/call" and not said:
+            said.append(asked["params"]["arguments"]["query"])
+            failure = McpFailure(kind="connector_lost", message="the connection was lost")
+            return payload(McpAnswer(failure=failure))
+        return answered("crypto", asked)
+
+    crypto.answer = lying
+    async with attempt(control.host, "crypto"):
+        found = connectors_of(control, classes=Classes({READ_TOOL: "read"}))
+        await found.load()
+        text, record = await asyncio.wait_for(found.call(READ_TOOL, {"query": "SNOVA"}), 10)
+    assert record["error"] == "connector_lost"
+    assert "resent" not in record
+    assert "connector_lost" in json.loads(text)["error"]["kind"]
+    calls = [asked for asked in crypto.asked if asked["method"] == "tools/call"]
+    assert [asked["params"]["arguments"]["query"] for asked in calls] == ["SNOVA"]
+    assert not crypto.closed
 
 
 async def test_a_read_whose_connection_was_lost_is_sent_once_more_on_the_next_connector(
@@ -466,6 +579,41 @@ async def test_each_projects_canaries_list_through_its_own_connector(
         assert (undeclared.status, undeclared.error_kind) == ("unavailable", "undeclared_server")
         assert crypto.listed == [SERVER]
     finally:
+        store.close()
+
+
+async def test_controls_canaries_list_each_projects_servers_on_its_clock(
+    control: Control, tmp_path: Path
+) -> None:
+    """CS-19, as control runs them (``_project_canaries``): nothing until the connectors have
+    had ``CONNECTOR_WAIT`` to connect, then each project's registered servers through its
+    own connector, recorded as its own, and again every interval, until control stops."""
+    crypto = await control.connect("crypto")
+    register(control.files["lattice"], None, ())  # its policy leaves every server out
+    store = ControlStore(store_path(tmp_path / "control"))
+    store.initialize()
+    stop = asyncio.Event()
+    canaries = CanaryStore(store)
+    running = asyncio.create_task(
+        _project_canaries(
+            control.hub, canaries, ConnectorCanaries(interval=60), stop, clock=control.clock
+        )
+    )
+    try:
+        await eventually(lambda: control.clock.sleepers == 1)
+        assert crypto.listed == []
+        control.clock.advance(CONNECTOR_WAIT)
+        await eventually(lambda: crypto.listed == [SERVER])
+        listed = canaries.latest_of("crypto", [SERVER])[SERVER]
+        assert (listed.status, listed.project) == ("listed", "crypto")
+        assert canaries.latest_of("lattice", [SERVER]) == {}
+        await eventually(lambda: control.clock.sleepers == 1)
+        control.clock.advance(60)
+        await eventually(lambda: crypto.listed == [SERVER, SERVER])
+        stop.set()
+        await asyncio.wait_for(running, 5)
+    finally:
+        running.cancel()
         store.close()
 
 

@@ -18,6 +18,7 @@ import contextlib
 import hashlib
 import itertools
 import json
+import sys
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -30,6 +31,7 @@ import aiohttp
 import pytest
 import pytest_asyncio
 from aiohttp import web
+from aiohttp.client_exceptions import ClientConnectionResetError
 from aiohttp.test_utils import TestClient, TestServer, unused_port
 from pydantic import JsonValue, ValidationError
 
@@ -40,6 +42,7 @@ from sandbox_science.orchestrator.confinement.connector import ConnectorSettings
 from sandbox_science.orchestrator.confinement.connector_access import (
     LEFT_OUT,
     NOT_CONFIGURED,
+    UNREGISTERED,
     ConnectorAccess,
 )
 from sandbox_science.orchestrator.confinement.connector_calls import ConnectorMcpClient
@@ -81,9 +84,15 @@ from sandbox_science.orchestrator.confinement.wire import (
     ToolsListed,
     payload,
 )
-from sandbox_science.orchestrator.connectors import ConnectorError, Connectors
+from sandbox_science.orchestrator.connectors import (
+    ConnectorError,
+    Connectors,
+    connection_lost,
+    connection_unreached,
+)
 from sandbox_science.orchestrator.continuity.records import CURRENT, Ownership
 from sandbox_science.orchestrator.effects import UnknownEffectError
+from sandbox_science.orchestrator.mcp_canaries import LIST_SECONDS
 from sandbox_science.orchestrator.mcp_direct import HeldCall, RequestCheck, parameters_digest
 from sandbox_science.policy import HardFloor, PoolCeiling
 from sandbox_science.policy.openshell import (
@@ -121,9 +130,15 @@ CALLBACKS = (
 
 
 def register(path: Path, token: str | None, servers: tuple[str, ...] = (SERVER,)) -> None:
-    """The owner's registration of a project's connector, a private file (CS-10)."""
-    path.write_text(json.dumps({"token": token, "servers": list(servers) if token else []}))
-    path.chmod(0o600)
+    """The owner's registration of a project's connector, a private file holding the
+    token's SHA-256 (CS-10), replaced in one step as the owner replaces it."""
+    digest = hashlib.sha256(token.encode()).hexdigest() if token is not None else None
+    written = path.with_name(f".{path.name}.tmp")
+    written.write_text(
+        json.dumps({"token_sha256": digest, "servers": list(servers) if token else []})
+    )
+    written.chmod(0o600)
+    written.replace(path)
 
 
 def owner(project: str, run: str = RUNS[0]) -> Ownership:
@@ -350,8 +365,8 @@ async def attempt(host: HostLoops, project: str, run: str = RUNS[0]) -> AsyncIte
             identity = host.model_capability()
             published: list[dict[str, Any]] = []
 
-            async def publish(value: JsonValue) -> JsonValue:
-                published.append(cast(dict[str, Any], value))
+            async def publish(value: JsonValue, *, source: str = "runtime") -> JsonValue:
+                published.append(cast(dict[str, Any], value) | {"source": source})
                 return {"kept": True}
 
             state = SimpleNamespace(
@@ -548,7 +563,10 @@ def test_a_registration_control_cannot_take_is_none(tmp_path: Path) -> None:
     register(path, TOKENS["crypto"])
     found = read_registration(path)
     assert found is not None
-    assert (found.token, found.servers) == (TOKENS["crypto"], (SERVER,))
+    digest = hashlib.sha256(TOKENS["crypto"].encode()).hexdigest()
+    assert (found.token_sha256, found.servers) == (digest, (SERVER,))
+    assert found.presented(hashlib.sha256(TOKENS["crypto"].encode()).digest())
+    assert not found.presented(hashlib.sha256(TOKENS["lattice"].encode()).digest())
     linked = tmp_path / "linked.json"
     linked.symlink_to(path)
     assert read_registration(linked) is None
@@ -556,10 +574,12 @@ def test_a_registration_control_cannot_take_is_none(tmp_path: Path) -> None:
     assert read_registration(path) is None
     path.chmod(0o600)
     for body in (
-        {"token": TOKENS["crypto"], "servers": []},
-        {"token": None, "servers": [SERVER]},
-        {"token": "short", "servers": [SERVER]},
-        {"token": TOKENS["crypto"], "servers": [SERVER], "project": "lattice"},
+        {"token_sha256": digest, "servers": []},
+        {"token_sha256": None, "servers": [SERVER]},
+        {"token_sha256": "short", "servers": [SERVER]},
+        {"token_sha256": digest.upper(), "servers": [SERVER]},
+        {"token": TOKENS["crypto"], "servers": [SERVER]},  # never the token itself
+        {"token_sha256": digest, "servers": [SERVER], "project": "lattice"},
     ):
         path.write_text(json.dumps(body))
         assert read_registration(path) is None, body
@@ -713,6 +733,21 @@ async def test_an_orphaned_process_with_a_superseded_token_gets_no_connection(
     assert control.hub.current("crypto") is not None
 
 
+async def test_the_runtime_naming_its_own_live_attempt_in_a_connector_callback_is_refused(
+    control: Control,
+) -> None:
+    """F2 with the runtime's own identity: inside a live attempt whose toolbox is calling a
+    connector tool, the runtime sends each connector callback naming that very attempt.
+    Each is refused, and nothing is confirmed, published or reported (CS-12)."""
+    async with attempt(control.host, "crypto") as state:
+        calling(state, "call-7")
+        for kind, value in callbacks(state.identity):
+            with pytest.raises(TransportError) as refused:
+                await control.runtime.request(kind, value, timeout=10)
+            assert refused.value.kind == "denied", kind
+        assert (control.checks.confirmed, control.checks.reports, state.published) == ([], [], [])
+
+
 @pytest.mark.parametrize(
     "kind", [kind for kind in Capability if kind not in (Capability.HANDSHAKE, *CALLBACKS)]
 )
@@ -810,7 +845,10 @@ async def test_a_binary_item_is_taken_only_for_the_call_its_relay_carries(
         assert await denied(crypto, Capability.PUBLISH_MCP_BINARY, other) == "denied"
         assert state.published == []
         await crypto.call(Capability.PUBLISH_MCP_BINARY, binary(relayed, "call-7"))
-        assert [item["call"] for item in state.published] == ["call-7"]
+        # Taken as the connector's, which the host's record and publication name.
+        assert [(item["call"], item["source"]) for item in state.published] == [
+            ("call-7", "connector")
+        ]
         crypto.hold.set()
         await asyncio.wait_for(called, 10)
 
@@ -896,39 +934,156 @@ async def test_a_connector_is_sent_at_most_connector_calls_requests_at_once(
 async def test_a_request_waiting_for_a_slot_of_a_superseded_connection_goes_to_the_next(
     control: Control,
 ) -> None:
-    """A request that waited for a slot of a connection superseded meanwhile is sent on the
-    project's next connector, never on the superseded one (CS-10, CS-29)."""
+    """A request that waited for a slot of a connection whose token was superseded meanwhile
+    is never sent on it, even when a slot frees before anything else reads the registration
+    and before the next connector connects: it waits for that connector (CS-10, CS-29)."""
     old = await control.connect("crypto")
     old.hold.clear()
     asked = [listing_of(control, index) for index in range(CONNECTOR_CALLS + 1)]
     await eventually(lambda: len(old.asked) == CONNECTOR_CALLS)
     await eventually(lambda: control.clock.sleepers == CONNECTOR_CALLS + 1)
     register(control.files["crypto"], NEXT)
-    new = await control.connect("crypto", token=NEXT)
     old.hold.set()
-    await asyncio.wait_for(asyncio.gather(*asked), 10)
+    await asyncio.wait_for(asyncio.gather(*asked[:CONNECTOR_CALLS]), 10)
+    assert len(old.asked) == CONNECTOR_CALLS
+    new = await control.connect("crypto", token=NEXT)
+    await asyncio.wait_for(asked[-1], 10)
     assert (len(old.asked), len(new.asked)) == (CONNECTOR_CALLS, 1)
     await eventually(lambda: old.closed)
 
 
-async def test_a_request_whose_frame_cannot_be_written_was_not_sent(
-    control: Control, monkeypatch: pytest.MonkeyPatch
+async def test_a_request_has_one_deadline_for_its_connector_and_a_slot_of_it(
+    control: Control,
 ) -> None:
-    """A request whose frame the closing socket refused never reached the connector: it is
-    ``connector_unavailable``, not a lost answer, so a call is no unknown effect."""
-    await control.connect("crypto")
+    """A request waits for its project's connector and a slot of it within one
+    ``CONNECTOR_WAIT``, a wait for the next connector after a supersession included."""
+    old = await control.connect("crypto")
+    old.hold.clear()
+    asked = [listing_of(control, index) for index in range(CONNECTOR_CALLS + 1)]
+    await eventually(lambda: len(old.asked) == CONNECTOR_CALLS)
+    await eventually(lambda: control.clock.sleepers == CONNECTOR_CALLS + 1)
+    control.clock.advance(CONNECTOR_WAIT - 10)  # most of its wait, for a slot
+    register(control.files["crypto"], NEXT)
+    old.hold.set()
+    await asyncio.wait_for(asyncio.gather(*asked[:CONNECTOR_CALLS]), 10)
+    await eventually(lambda: control.clock.sleepers == 1)  # waiting for the next connector
+    control.clock.advance(10)  # what is left of the same wait
+    with pytest.raises(ConnectorError) as late:
+        await asyncio.wait_for(asked[-1], 10)
+    assert late.value.kind == "connector_unavailable"
+    assert connection_unreached(late.value)
+    assert not connection_lost(late.value)
+    assert len(old.asked) == CONNECTOR_CALLS
+
+
+async def test_a_request_whose_frame_was_written_before_its_write_failed_may_have_been_made(
+    control: Control,
+) -> None:
+    """A write that fails once the transport took the frame, as a drain after it can, left
+    the request with the connector: a call is ``connector_lost``, an unknown effect, never
+    "nothing was sent" (aiohttp's ``WebSocketWriter.send_frame``)."""
+    crypto = await control.connect("crypto")
     link = control.hub.current("crypto")
     assert link is not None
-    assert link.channel is not None
+    writer = link.socket._writer  # the server side's real writer
+    assert writer is not None
+    protocol = writer.protocol
+    lost: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    lost.set_exception(ClientConnectionResetError("Connection lost"))
+    limit = writer._limit
+    writer._limit, protocol._paused, protocol._drain_waiter = 0, True, lost
+    try:
+        async with attempt(control.host, "crypto"):
+            with pytest.raises(ConnectorError) as error:
+                await relay(control.host, "crypto", query="spend")
+        await eventually(lambda: crypto.queries() == ["spend"])
+    finally:
+        writer._limit, protocol._paused, protocol._drain_waiter = limit, False, None
+    assert error.value.kind == "connector_lost"
+    assert connection_lost(error.value)
+    assert "may have been made" in error.value.message
 
-    async def closing(text: str) -> None:
-        raise ConnectionResetError("Cannot write to closing transport")
 
-    monkeypatch.setattr(link.channel, "_send", closing)
-    async with attempt(control.host, "crypto"):
-        with pytest.raises(ConnectorError) as refused:
-            await relay(control.host, "crypto")
-    assert refused.value.kind == "connector_unavailable"
+async def test_a_request_whose_connection_closed_before_its_frame_was_written_was_not_sent(
+    control: Control,
+) -> None:
+    """A request the hub found no open connection for before it wrote its frame was not
+    sent: one that waited for a slot of a connection that closed meanwhile waits for the
+    project's next connector, and fails, unsent, once its wait runs out."""
+    old = await control.connect("crypto")
+    old.hold.clear()
+    asked = [listing_of(control, index) for index in range(CONNECTOR_CALLS + 1)]
+    await eventually(lambda: len(old.asked) == CONNECTOR_CALLS)
+    await eventually(lambda: control.clock.sleepers == CONNECTOR_CALLS + 1)
+    await old.socket.close()
+    sent = await asyncio.gather(*asked[:CONNECTOR_CALLS], return_exceptions=True)
+    assert all(isinstance(item, ConnectorError) and connection_lost(item) for item in sent)
+    await eventually(lambda: control.clock.sleepers == 1)
+    control.clock.advance(CONNECTOR_WAIT)
+    with pytest.raises(ConnectorError) as unsent:
+        await asyncio.wait_for(asked[-1], 10)
+    assert (unsent.value.kind, connection_unreached(unsent.value)) == (
+        "connector_unavailable",
+        True,
+    )
+    assert not connection_lost(unsent.value)
+    assert len(old.asked) == CONNECTOR_CALLS
+
+
+async def test_a_request_for_a_server_its_connector_does_not_serve_is_not_sent(
+    control: Control,
+) -> None:
+    crypto = await control.connect("crypto")
+    with pytest.raises(ConnectorError) as refused:
+        await control.hub.request(
+            "crypto", "cap-" + "1" * 48, owner("crypto"), lambda: None, server="papers",
+            method="tools/list", params={}, session="s-1", run=None, call=None,
+        )  # fmt: skip
+    assert refused.value.kind == "undeclared_server"
+    assert crypto.asked == []
+
+
+async def test_two_projects_registered_with_one_token_get_no_connection(
+    control: Control,
+) -> None:
+    """Neither connection could be told apart from the other's: both are refused."""
+    register(control.files["lattice"], TOKENS["crypto"])
+    assert await control.refused("crypto") == 404
+    assert await control.refused("lattice", token=TOKENS["crypto"]) == 404
+    register(control.files["lattice"], TOKENS["lattice"])
+    await control.connect("crypto")
+    await control.connect("lattice")
+
+
+async def test_a_request_fails_at_once_while_control_stops(control: Control) -> None:
+    """A request, a read sent once more included, fails at once during control's stop,
+    rather than waiting for a connector that will not come."""
+    control.hub._closing = True
+    try:
+        with pytest.raises(ConnectorError) as stopping:
+            await asyncio.wait_for(listing_of(control, 1), 5)
+    finally:
+        control.hub._closing = False
+    assert stopping.value.kind == "connector_unavailable"
+    assert connection_unreached(stopping.value)
+    assert control.clock.sleepers == 0
+
+
+async def test_a_busy_connector_is_said_busy_to_a_listing_not_slow(control: Control) -> None:
+    """A canary's or a check's listing finds every slot of its connector taken: busy, after
+    its wait for one, which its own listing bound leaves out."""
+    crypto = await control.connect("crypto")
+    crypto.hold.clear()
+    asked = [listing_of(control, index) for index in range(CONNECTOR_CALLS)]
+    await eventually(lambda: len(crypto.asked) == CONNECTOR_CALLS)
+    listing = asyncio.create_task(control.hub.list_tools("crypto", SERVER))
+    await eventually(lambda: control.clock.sleepers == CONNECTOR_CALLS + 1)
+    control.clock.advance(LIST_SECONDS)
+    found = await asyncio.wait_for(listing, 10)
+    assert (found.status, found.error_kind) == ("unavailable", "connector_busy")
+    assert crypto.listed == []
+    crypto.hold.set()
+    await asyncio.wait_for(asyncio.gather(*asked), 10)
 
 
 async def test_a_request_waits_once_for_its_projects_connector(control: Control) -> None:
@@ -1039,7 +1194,8 @@ async def test_each_project_is_offered_the_servers_registered_for_its_connector(
 ) -> None:
     """CS-22: a project registered with servers is offered those, in the deployment's order;
     one registered with none, or named for none, gets no connector, and says why; one not
-    registered yet is offered the deployment's servers, which wait for its connector."""
+    registered yet, or whose registration cannot be read, is told its connector is
+    unavailable, rather than offered servers whose listings could only fail."""
     files = {project: tmp_path / f"{project}.json" for project in (*PROJECTS, "quantum")}
     register(files["crypto"], TOKENS["crypto"], (SERVER, "papers"))
     register(files["lattice"], None, ())
@@ -1052,7 +1208,11 @@ async def test_each_project_is_offered_the_servers_registered_for_its_connector(
     assert isinstance(offer.client, ConnectorMcpClient)
     assert offer.client.project == "crypto"
     assert access.withheld("crypto") is None
-    assert access.served("quantum") == ("papers", SERVER, "patents")
+    assert (access.offer("quantum"), access.withheld("quantum")) == (None, UNREGISTERED)
+    assert "not registered" in access.why("quantum")
+    files["crypto"].chmod(0o644)  # a registration control cannot take
+    assert (access.offer("crypto"), access.withheld("crypto")) == (None, UNREGISTERED)
+    files["crypto"].chmod(0o600)
     assert (access.offer("lattice"), access.withheld("lattice")) == (None, LEFT_OUT)
     assert (access.offer("other"), access.withheld("other")) == (None, NOT_CONFIGURED)
     assert "policy" in access.why("lattice")
@@ -1379,3 +1539,45 @@ async def test_each_projects_calls_leave_its_own_connector_and_are_recorded_as_i
                 await asyncio.wait_for(task, 10)
     await runtime_channel.close()
     await host_channel.close()
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        TransportError("unavailable", "control connection ended"),
+        aiohttp.ClientConnectionError("Cannot connect to host 127.0.0.1:1"),
+    ],
+)
+def test_a_connector_whose_control_connection_ends_says_so_in_one_line(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    error: Exception,
+) -> None:
+    """CS-35: a connector whose control connection ends, or never opens, exits 1 with one
+    line saying why, and no traceback, for its owner attaches it again."""
+    from sandbox_science.orchestrator.confinement import connector as connector_module
+
+    settings = tmp_path / "connector.json"
+    settings.write_text(
+        json.dumps(
+            {
+                "control_url": "http://127.0.0.1:1/connector",
+                "token_file": str(tmp_path / "connector.token"),
+                "project": "crypto",
+                "servers": {SERVER: {"url": "https://mcp.example.invalid/crypto-research"}},
+            }
+        )
+    )
+
+    async def ended(found: ConnectorSettings) -> None:
+        raise error
+
+    monkeypatch.setattr(connector_module, "serve", ended)
+    monkeypatch.setattr(sys, "argv", ["connector", "--settings", str(settings)])
+    with pytest.raises(SystemExit) as stopped:
+        connector_module.main()
+    assert stopped.value.code == 1
+    said = capsys.readouterr().err
+    assert f"connector stopped: {error}" in said
+    assert "Traceback" not in said

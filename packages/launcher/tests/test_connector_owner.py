@@ -311,7 +311,7 @@ async def test_a_policy_revision_fences_first_and_a_classification_creates_first
     await owner.start()
     first = owner.held["crypto"].owned.name
     lattice = owner.held["lattice"].owned
-    token = site.registered("lattice")["token"]
+    token = site.registered("lattice")["token_sha256"]
     site.worker.events.clear()
     async with keeping(site, owner):
 
@@ -335,7 +335,7 @@ async def test_a_policy_revision_fences_first_and_a_classification_creates_first
         assert owner.held["lattice"].owned == lattice
         assert not any(project == "lattice" for _, project, _ in site.worker.events)
         assert lattice.name in site.sandboxes()
-        assert site.registered("lattice")["token"] == token
+        assert site.registered("lattice")["token_sha256"] == token
 
 
 @pytest.mark.parametrize(
@@ -762,8 +762,8 @@ async def test_a_call_made_once_its_connector_is_fenced_goes_out_under_the_new_r
         assert all(connected.hub.available(project) for project in PROJECTS), site.said
         first = owner.held["crypto"].owned
         other = owner.held["lattice"].owned
-        token = site.registered("crypto")["token"]
-        other_token = site.registered("lattice")["token"]
+        token = site.registered("crypto")["token_sha256"]
+        other_token = site.registered("lattice")["token_sha256"]
         go = asyncio.Event()
         run = owner._run  # held back until the test has made its call
 
@@ -777,7 +777,7 @@ async def test_a_call_made_once_its_connector_is_fenced_goes_out_under_the_new_r
         second = store.add_policy(granted)
         async with keeping(site, owner):
             site.worker.policies["crypto"] = granted
-            await eventually(lambda: site.registered("crypto")["token"] != token, timeout=60)
+            await eventually(lambda: site.registered("crypto")["token_sha256"] != token, timeout=60)
             waiting = asyncio.ensure_future(connected.run("crypto", "cap-" + "2" * 48))
             await asyncio.sleep(0.5)
             assert not waiting.done()  # nothing goes to the fenced connector
@@ -795,5 +795,5 @@ async def test_a_call_made_once_its_connector_is_fenced_goes_out_under_the_new_r
             await eventually(lambda: first.id in site.worker.unbound, timeout=60)
             assert first.name not in site.sandboxes()
             assert owner.held["lattice"].owned == other
-            assert site.registered("lattice")["token"] == other_token
+            assert site.registered("lattice")["token_sha256"] == other_token
             assert connected.hub.available("lattice")

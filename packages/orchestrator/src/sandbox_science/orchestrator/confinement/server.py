@@ -27,7 +27,7 @@ from pydantic import (
     model_validator,
 )
 
-from sandbox_science.contracts import SYSTEM_CLOCK
+from sandbox_science.contracts import SYSTEM_CLOCK, Clock
 from sandbox_science.contracts.clock import wait_or_sleep
 from sandbox_science.contracts.logs import configure_logging
 from sandbox_science.contracts.model import Contract, Identifier
@@ -742,7 +742,8 @@ def create_app(settings: ControlSettings) -> web.Application:
                     cleanup.push_async_callback(service.close)
         return socket
 
-    checking = asyncio.Lock()
+    checking: dict[str | None, asyncio.Lock] = {}
+    """One check at a time for each project's connector, and for the runtime's client."""
     listings = RuntimeSource(lambda: lifecycle.channel if lifecycle.handshaken else None)
 
     def checked(request: web.Request) -> None:
@@ -765,7 +766,7 @@ def create_app(settings: ControlSettings) -> web.Application:
         """The workspace user's availability check of one server: one bounded listing, never
         a tool call, answered as its outcome (``ToolsListed``) and stored nowhere, by the
         connected runtime's client on the direct path, or by the named project's connector
-        on connector sandboxes (CS-20). One check at a time."""
+        on connector sandboxes (CS-20). One check at a time, for each project."""
         checked(request)
         if request.content_length is None or request.content_length > MAX_REQUEST_BYTES:
             raise web.HTTPBadRequest(text="a check is one small JSON object")
@@ -781,12 +782,12 @@ def create_app(settings: ControlSettings) -> web.Application:
             registration = hub.registration(project) if project in hub.projects else None
             if project is None or registration is None or asked.server not in registration.servers:
                 raise web.HTTPNotFound(text="not a server of that project's connector")
-            async with checking:
+            async with checking.setdefault(project, asyncio.Lock()):
                 found = await hub.list_tools(project, asked.server)
         elif direct is not None:
             if asked.server not in direct.servers or asked.project not in (None, direct.project):
                 raise web.HTTPNotFound(text="not a configured MCP server")
-            async with checking:
+            async with checking.setdefault(None, asyncio.Lock()):
                 found = await listings.list(asked.server)
         else:
             raise web.HTTPNotFound()
@@ -920,12 +921,16 @@ def _connector_hub(app: web.Application, settings: ControlSettings) -> Connector
 
 
 async def _project_canaries(
-    hub: ConnectorHub, store: CanaryStore, canaries: ConnectorCanaries, stop: asyncio.Event
+    hub: ConnectorHub,
+    store: CanaryStore,
+    canaries: ConnectorCanaries,
+    stop: asyncio.Event,
+    clock: Clock = SYSTEM_CLOCK,
 ) -> None:
     """Each connector project's canaries, every ``interval``, the first once the connectors
     have had ``CONNECTOR_WAIT`` to connect: each project's registered servers listed
     through its own connector, recorded as that project's (CS-19)."""
-    if await wait_or_sleep(SYSTEM_CLOCK, stop, CONNECTOR_WAIT):
+    if await wait_or_sleep(clock, stop, CONNECTOR_WAIT):
         return
     while not stop.is_set():
         for project in sorted(hub.projects):
@@ -940,7 +945,7 @@ async def _project_canaries(
                 project=project,
             )
             await runner.run_once()
-        if await wait_or_sleep(SYSTEM_CLOCK, stop, canaries.interval):
+        if await wait_or_sleep(clock, stop, canaries.interval):
             return
 
 

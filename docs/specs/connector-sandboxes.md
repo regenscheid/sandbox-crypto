@@ -170,9 +170,13 @@ no placeholder             record; mcp_request(relay)          revision) ─► 
   "occupied": each issue supersedes the last at once, while the old connector is still
   connected, since a replacement needs the next token before the old one is gone (CS-29).
   Every attach, on a host too, registers a new token first, so an orphaned process that
-  outlived its exec (KRB-11) is fenced. Control rereads a project's registration at the
-  handshake and before each new relay. A connection whose token is superseded sends no new
-  relay; it stays authenticated by its handshake, but only for the replies and callbacks of
+  outlived its exec (KRB-11) is fenced. The registration holds the token's SHA-256, never
+  the token, as control holds digests of its other callers' tokens, and the owner replaces
+  it in one step (a temporary file renamed over it), since control fails closed on one it
+  cannot read: the connection is superseded. Two projects registered with one token get no
+  connection. Control rereads a project's registration at the handshake and before each new
+  relay, a request that waited for a slot included. A connection whose token is superseded
+  sends no new relay; it stays authenticated by its handshake, but only for the replies and callbacks of
   its own relays in flight, until they end, at most `RELAY_SECONDS` (1800 s,
   `orchestrator/confinement/host.py:109-111`) after the supersession, when control closes it.
   The runtime's own token, checked at every frame (`orchestrator/confinement/server.py:322-327`),
@@ -670,6 +674,28 @@ its unbind at deletion takes the worker's 404 as done. The workspace shows the f
 connector project's services, and its check names that project, until C6. F9 and F10 run
 the real connector process through the OpenShell CLI's stand-in, each with the placeholders
 of its own sandbox's providers, behind a fake proxy in front of the real middleware.
+
+The independent review of C1 to C3 led to these, built on top of C4: a request waiting for
+a slot rereads the registration before it is sent, and has one `CONNECTOR_WAIT` for a
+connector and a slot of it, the next connector's after a supersession included; a request
+is said not sent only when the hub found no open, current connection before writing its
+frame, and a write that fails after that is `connector_lost`, since the transport may have
+taken the frame before a wait to drain failed; whether a connection was lost, or a request
+not sent, is the hub's word alone (`CONNECTION` in the error's data), never a kind a
+connector or a server names; a held call on the direct path keeps waiting on its first
+request, as before (CS-38); a server that was unreached is no longer so once its connector
+answered for it, whatever it said, and that listing is its one more try; the worker's check
+that both requests are unanswered and its withdrawal are one step under the lock answers
+take, and an answer to a superseded request names the one the call waits on; a listing
+finding its connector's slots all taken is `connector_busy`, its wait for a slot outside its
+own bound; one check at a time per project; a request for a server the connector does not
+serve is not sent, and a request during control's stop fails at once; a project whose
+registration is missing or unreadable is told its connector is unavailable
+(`connector_unavailable`), rather than offered servers whose listings could only fail; a
+connector's binary items are published and recorded as the connector's (`connector-mcp`);
+and the connector process ends with one line, not a traceback. Until C6 the workspace
+shows no connector project's canary and offers no availability check on connector
+sandboxes: no deployment turns connectors on for its users before C6.
 
 C1 to C3 had no production caller until C4 (working rule 1): they wait in stacked branches
 and merge with it. C4 follows the lab of CS-36, which has run; C5 follows C4; C6 follows C5; C7 follows C4

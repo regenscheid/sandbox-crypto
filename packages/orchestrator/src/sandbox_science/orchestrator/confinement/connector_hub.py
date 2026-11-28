@@ -12,8 +12,10 @@ that connection, never the attempt's capability or a project. The connector's ca
 the hub takes each only for a relay with a request in flight on that very connection; a
 listing report naming none is a canary's or a check's, bound to the connection's project.
 
-The registration is read again at the handshake and before each new relay. When its token
-changed, the connection that presented the old one is superseded: it is sent no new relay,
+The registration holds the token's SHA-256, never the token, and its owner replaces it in
+one step (a temporary file renamed over it). It is read again at the handshake and before
+each new relay, a request waiting for a slot included. When its token changed, the
+connection that presented the old one is superseded: it is sent no new relay,
 and takes only the replies and callbacks of its relays in flight, until they end or
 ``RELAY_SECONDS`` pass, when the hub closes it. A superseded token opens no connection, so
 a process that outlived its exec gets no relay (KRB-11); what it can still do with its
@@ -41,7 +43,7 @@ from pydantic import Field, JsonValue, ValidationError, model_validator
 from sandbox_science.contracts import SYSTEM_CLOCK, Clock
 from sandbox_science.contracts.clock import wait_or_sleep
 from sandbox_science.contracts.model import Contract, Identifier
-from sandbox_science.orchestrator.connectors import ConnectorError
+from sandbox_science.orchestrator.connectors import CONNECTION, ConnectorError
 from sandbox_science.orchestrator.continuity.records import Ownership
 from sandbox_science.orchestrator.mcp_canaries import LIST_SECONDS, Listing
 from sandbox_science.orchestrator.mcp_direct import HeldCall, RequestCheck
@@ -92,22 +94,33 @@ RELEASE_SECONDS: Final = 5.0
 """How long the hub waits for a connector to take ``mcp_release``; it is a courtesy, since
 the connector forgets the least recently used relay's client anyway."""
 MAX_REGISTRATION_BYTES: Final = 64 * 1024
-"""A registration file's bound: its token and at most 64 server names."""
+"""A registration file's bound: its token's digest and at most 64 server names."""
+LOST: Final = {CONNECTION: "lost"}
+"""A request sent on a connection that went before its answer: its effect is unknown."""
+UNSENT: Final = {CONNECTION: "unsent"}
+"""A request never sent, for want of a connected connector or of a free slot of one."""
 
 
 class ConnectorRegistration(Contract):
-    """The owner's registration of a project's connector (CS-10): its token and the
-    servers it serves. A project that gets no server is registered with none and no
+    """The owner's registration of a project's connector (CS-10): its token's SHA-256 and
+    the servers it serves. A project that gets no server is registered with none and no
     token, and no connection is ever accepted for it."""
 
-    token: str | None = Field(default=None, min_length=32, max_length=256, pattern=r"^[!-~]+$")
+    token_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     servers: tuple[Identifier, ...] = Field(default=(), max_length=64)
 
     @model_validator(mode="after")
     def _token_with_servers(self) -> ConnectorRegistration:
-        if (self.token is None) != (not self.servers):
+        if (self.token_sha256 is None) != (not self.servers):
             raise ValueError("a registration has a token exactly when it has servers")
         return self
+
+    def presented(self, digest: bytes) -> bool:
+        """Whether a connection that presented the token of SHA-256 ``digest`` holds this
+        registration's token."""
+        return self.token_sha256 is not None and hmac.compare_digest(
+            bytes.fromhex(self.token_sha256), digest
+        )
 
 
 def read_registration(path: Path) -> ConnectorRegistration | None:
@@ -135,7 +148,7 @@ class RelayTarget(Protocol):
 
     confirmed: dict[int, HeldCall]
 
-    async def publish(self, value: JsonValue) -> JsonValue: ...
+    async def publish(self, value: JsonValue, *, source: str = "runtime") -> JsonValue: ...
 
 
 @dataclass(eq=False)
@@ -178,7 +191,8 @@ class Link:
 
     @property
     def closed(self) -> bool:
-        return self.channel is None or self.channel.closed
+        """Its channel or its socket is closed, or closing: nothing more goes out on it."""
+        return self.channel is None or self.channel.closed or self.socket.closed
 
 
 def _digest(token: str) -> bytes:
@@ -229,10 +243,7 @@ class ConnectorHub:
         if link is None or link.closed or link.superseded:
             return None
         registration = self.registration(project)
-        if registration is None or registration.token is None:
-            self._supersede(link)
-            return None
-        if not hmac.compare_digest(_digest(registration.token), link.token):
+        if registration is None or not registration.presented(link.token):
             self._supersede(link)
             return None
         return link
@@ -242,15 +253,18 @@ class ConnectorHub:
         project = request.headers.get(CONNECTOR_HEADER, "")
         header = request.headers.get("Authorization", "")
         supplied = header.removeprefix("Bearer ") if header.startswith("Bearer ") else ""
+        digest = _digest(supplied)
         registration = self.registration(project) if project in self._files else None
-        token = registration.token if registration is not None else None
-        if token is None or not hmac.compare_digest(supplied.encode(), token.encode()):
+        if registration is None or not registration.presented(digest):
+            raise web.HTTPNotFound()
+        if self._shared(project, digest):
+            # Two projects registered with one token: neither connection could be told apart.
+            _log.warning("project %s's connector token is registered for another project", project)
             raise web.HTTPNotFound()
         if request.headers.get(CONTROL_HEADER) != str(CONTROL_PROTOCOL):
             raise web.HTTPUnprocessableEntity(text="control protocol mismatch")
         if self._closing:
             raise web.HTTPServiceUnavailable(text="control service is stopping")
-        digest = _digest(supplied)
         if any(
             link.token == digest and not link.superseded and not link.closed
             for link in self._links[project]
@@ -269,6 +283,16 @@ class ConnectorHub:
         finally:
             self._ended(link)
         return socket
+
+    def _shared(self, project: str, digest: bytes) -> bool:
+        """Whether another project's registration names the token of SHA-256 ``digest``."""
+        for other in self._files:
+            if other == project:
+                continue
+            found = self.registration(other)
+            if found is not None and found.presented(digest):
+                return True
+        return False
 
     def _ended(self, link: Link) -> None:
         links = self._links[link.project]
@@ -329,7 +353,7 @@ class ConnectorHub:
             target = relay.target()
             if target is None or asked.call not in relay.calls:
                 raise TransportError("denied", "no call of the relay is in flight")
-            return await target.publish(value)
+            return await target.publish(value, source="connector")
         owner = relay.owner
         return payload(
             await report(
@@ -347,11 +371,7 @@ class ConnectorHub:
             raise TransportError("conflict", "the connector already made its handshake")
         hello = typed(ConnectorHello, value)
         registration = self.registration(link.project)
-        if (
-            registration is None
-            or registration.token is None
-            or not hmac.compare_digest(_digest(registration.token), link.token)
-        ):
+        if registration is None or not registration.presented(link.token):
             raise TransportError("denied", "the connector's registration was superseded")
         if (
             hello.project != link.project
@@ -402,15 +422,18 @@ class ConnectorHub:
             return Listing("unavailable", error_kind="connector_unavailable")
         if server not in link.servers:
             return Listing("unavailable", error_kind="undeclared_server")
+        # A slot first, outside the listing's own bound: a connector busy with relays is
+        # said to be so, not to be slow to list.
+        if not await _acquire(self.clock, link.slots, LIST_SECONDS):
+            return Listing("unavailable", error_kind="connector_busy")
         try:
-            async with asyncio.timeout(LIST_SECONDS + MARGIN):
-                await link.slots.acquire()
-                try:
+            try:
+                async with asyncio.timeout(LIST_SECONDS + MARGIN):
                     value = await link.channel.request(
                         Capability.LIST_MCP_TOOLS, payload(ToolListing(server=server)), timeout=None
                     )
-                finally:
-                    link.slots.release()
+            finally:
+                link.slots.release()
             listed = typed(ToolsListed, value)
         except TimeoutError:
             return Listing("timeout", error_kind="timeout")
@@ -441,13 +464,20 @@ class ConnectorHub:
             )
         return found
 
-    async def _link(self, project: str) -> Link:
-        """The project's current connection, waited for within ``wait`` once, and at once
-        while a wait for it ran out and none connected since."""
+    async def _link(self, project: str, deadline: float | None = None) -> Link:
+        """The project's current connection, waited for until ``deadline`` (``wait`` from
+        now by default) once, and at once while a wait for it ran out and none connected
+        since, or while control stops."""
         if project not in self._files:
-            raise ConnectorError("connector_unavailable", "the project has no connector")
-        deadline = self.clock.monotonic() + self.wait
+            raise ConnectorError("connector_unavailable", "the project has no connector", UNSENT)
+        if deadline is None:
+            deadline = self.clock.monotonic() + self.wait
         while True:
+            if self._closing:
+                raise ConnectorError(
+                    "connector_unavailable", "the control service is stopping; nothing was sent",
+                    UNSENT,
+                )  # fmt: skip
             link = self.current(project)
             if link is not None:
                 return link
@@ -457,6 +487,7 @@ class ConnectorHub:
                 raise ConnectorError(
                     "connector_unavailable",
                     "the project's connector sandbox is not running; nothing was sent",
+                    UNSENT,
                 )
             changed = self._changed[project]
             changed.clear()
@@ -493,22 +524,32 @@ class ConnectorHub:
         call: str | None,
     ) -> McpAnswer:
         """One MCP request of ``attempt`` (of ``owner.project``) on its project's
-        connector. Nothing is sent while no connector of the project is connected; a
-        request whose answer is lost after it was sent is ``connector_lost`` when the
-        connection went, else, for a call, ``no_usable_answer``."""
+        connector, within one ``wait`` for a connector and a slot of it. Nothing is sent
+        while no connector of the project is connected and current; a request whose answer
+        is lost once its frame was being written is ``connector_lost`` when the connection
+        went, else, for a call, ``no_usable_answer``."""
         if owner.project != project:
             raise ConnectorError("denied", "the attempt is not this connector's project")
+        deadline = self.clock.monotonic() + self.wait
         while True:
-            link = await self._link(project)
-            if not await _acquire(self.clock, link.slots, self.wait):
+            link = await self._link(project, deadline)
+            if not await _acquire(self.clock, link.slots, deadline - self.clock.monotonic()):
                 raise ConnectorError(
-                    "connector_unavailable", "the project's connector is busy; nothing was sent"
-                )
-            if not link.closed and not link.superseded:
+                    "connector_unavailable", "the project's connector is busy; nothing was sent",
+                    UNSENT,
+                )  # fmt: skip
+            # The registration is read again for each new relay, a request that waited for
+            # a slot included: one whose connection went, or whose token was superseded,
+            # meanwhile waits for the project's next connector instead (CS-10, CS-29).
+            if self.current(project) is link:
                 break
-            # It went, or was superseded, while the request waited for a slot: the request
-            # waits for the project's next connector instead (CS-29).
             link.slots.release()
+        if server not in link.servers:
+            link.slots.release()
+            raise ConnectorError(
+                "undeclared_server", "the project's connector serves no such server; nothing "
+                "was sent",
+            )  # fmt: skip
         relay = self._relay(link, attempt, owner, target)
         try:
             try:
@@ -534,10 +575,14 @@ class ConnectorHub:
                     Capability.MCP_REQUEST, payload(asked), timeout=RELAY_SECONDS
                 )
             except (ConnectionError, RuntimeError):
-                # The frame could not be written: the socket closed under it, so the
-                # connector read no request.
+                # The write failed once the frame was being written: the transport may have
+                # taken it before a wait to drain failed, so the connector may hold the
+                # request and make it. The link was current, and so open, just before.
                 raise ConnectorError(
-                    "connector_unavailable", "the connector's connection closed; nothing was sent"
+                    "connector_lost",
+                    "the connector's connection was lost as the request was sent"
+                    + (": the call may have been made" if method == "tools/call" else ""),
+                    LOST,
                 ) from None
             except TransportError as error:
                 if link.closed:
@@ -545,6 +590,7 @@ class ConnectorHub:
                         "connector_lost",
                         "the connector's connection was lost"
                         + (": the call may have been made" if method == "tools/call" else ""),
+                        LOST,
                     ) from None
                 if method == "tools/call" and error.kind not in ("denied", "invalid_request"):
                     raise ConnectorError(

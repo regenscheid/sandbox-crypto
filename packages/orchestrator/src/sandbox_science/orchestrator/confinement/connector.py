@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import sys
 from functools import partial
 from pathlib import Path
 
@@ -162,7 +163,13 @@ def main() -> None:
     args = parser.parse_args()
     configure_logging("connector")
     settings = ConnectorSettings.model_validate_json(args.settings.read_text(encoding="utf-8"))
-    asyncio.run(serve(settings))
+    try:
+        asyncio.run(serve(settings))
+    except (TransportError, aiohttp.ClientError, OSError) as error:
+        # Its control connection ended, or never opened: said in one line, as its owner
+        # attaches it again (CS-35), with no traceback.
+        print(f"connector stopped: {error}", file=sys.stderr, flush=True)
+        raise SystemExit(1) from None
 
 
 if __name__ == "__main__":

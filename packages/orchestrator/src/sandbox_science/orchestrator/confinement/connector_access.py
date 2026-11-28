@@ -8,9 +8,9 @@ their tools' classes taken for that project; it waits once for that connector be
 lists them (CS-34), and a held call whose retry names a later request has the worker
 withdraw the one it waited on (CS-37). A project no server is named for, or whose
 policy leaves every server out (registered with none), gets no connector, and its runs
-are told so (``withheld``). A project whose registration is missing or cannot be read yet
-is offered the deployment's servers, which then wait for its connector and are
-unavailable until it connects.
+are told so (``withheld``). So does a project whose registration is missing or cannot be
+read, as while its owner has not yet made its connector: its runs are told that its
+connector is unavailable, rather than offered servers whose listings could only fail.
 """
 
 from __future__ import annotations
@@ -34,6 +34,9 @@ NOT_CONFIGURED: Final = {"offered": False, "reason": "not_configured"}
 LEFT_OUT: Final = {"offered": False, "reason": "policy"}
 """What they say when its project's policy, the floor or the ceiling leaves every server
 out (CS-22)."""
+UNREGISTERED: Final = {"offered": False, "reason": "connector_unavailable"}
+"""What they say when its project's connector is not registered, or its registration cannot
+be read."""
 
 
 @dataclass(frozen=True)
@@ -55,8 +58,7 @@ class ConnectorAccess:
             return None
         registration = self.hub.registration(project)
         if registration is None:
-            # Not registered yet (the owner is starting it): the servers wait for it.
-            return self.servers
+            return None  # its connector is unavailable: see ``withheld``
         return tuple(server for server in self.servers if server in registration.servers) or None
 
     def offer(self, project: str) -> McpOffer | None:
@@ -76,9 +78,16 @@ class ConnectorAccess:
     def withheld(self, project: str) -> dict[str, object] | None:
         if self.served(project) is not None:
             return None
-        return dict(NOT_CONFIGURED if project not in self.hub.projects else LEFT_OUT)
+        if project not in self.hub.projects:
+            return dict(NOT_CONFIGURED)
+        return dict(UNREGISTERED if self.hub.registration(project) is None else LEFT_OUT)
 
     def why(self, project: str) -> str:
         if project not in self.hub.projects:
             return f"no connector server is named for project {project}"
+        if self.hub.registration(project) is None:
+            return (
+                f"project {project}'s connector is not registered, or its registration "
+                "cannot be read"
+            )
         return f"project {project}'s policy leaves every connector server out"

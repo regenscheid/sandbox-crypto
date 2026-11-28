@@ -369,7 +369,7 @@ async def test_a_project_without_a_connector_sandbox_is_told_why(
     files = {"crypto": tmp_path / "crypto.connector.json"}
     if reason == "policy":
         files[PROJECT] = tmp_path / "project.connector.json"
-        files[PROJECT].write_text(json.dumps({"token": None, "servers": []}))
+        files[PROJECT].write_text(json.dumps({"token_sha256": None, "servers": []}))
         files[PROJECT].chmod(0o600)
     hub = ConnectorHub(files, image_revision="a" * 40)
     post(delegating, "m-1", "Read the papers.")

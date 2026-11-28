@@ -556,10 +556,11 @@ class Prepared:
                 raise TransportError("denied", "capability is not available on an attempt")
             return None
 
-    async def publish(self, value: JsonValue) -> JsonValue:
+    async def publish(self, value: JsonValue, *, source: str = "runtime") -> JsonValue:
         """``publish_mcp_binary``: one binary item of the connector call the host is relaying
-        to the runtime (D98). Outside the attempt's lock, which that call's ``tool`` holds
-        while the runtime answers it; the host's index names its tool's server."""
+        to the runtime (D98), or to its project's connector (``source`` ``connector``).
+        Outside the attempt's lock, which that call's ``tool`` holds while the runtime
+        answers it; the host's index names its tool's server."""
         with authority(self.owner):
             if not isinstance(self.log, RunArchive):
                 raise TransportError("internal", "missing canonical attempt archive")
@@ -567,7 +568,9 @@ class Prepared:
                 check_owner(tx.sql, self.owner)
             if self._closing:
                 raise TransportError("denied", "attempt capability is closing")
-            return await self.binaries.publish(value, self.relaying, self.toolbox.connectors)
+            return await self.binaries.publish(
+                value, self.relaying, self.toolbox.connectors, source=source
+            )
 
     async def append(self, request: LogAppend) -> JsonValue:
         if self.shadow is None:

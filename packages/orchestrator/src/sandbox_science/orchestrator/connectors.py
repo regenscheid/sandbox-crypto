@@ -53,7 +53,9 @@ runtime's sandbox (``mcp_direct``). The MCP proxy that stood there before retire
 - a call sent whose answer cannot be read is ``no_usable_answer``, or ``connector_lost``
   when its project's connector sandbox lost its connection with the call in flight
   (docs/specs/connector-sandboxes.md, CS-34): the server may have done the work, so the
-  harness leaves its intent pending for reconciliation;
+  harness leaves its intent pending for reconciliation. Whether a connection was lost, or
+  a request not sent for want of one, is control's hub's word alone (``CONNECTION`` in the
+  error's data), never a kind a connector or a server names;
 - a result whose brackets nest deeper than ``MAX_NESTING`` is ``result_too_nested``, and
   its text is neither shown nor kept: the archive's readers parse what it keeps
   (``jsontext``);
@@ -159,6 +161,25 @@ class ConnectorError(Exception):
     def __init__(self, kind: str, message: str, data: Mapping[str, object] | None = None) -> None:
         super().__init__(f"{kind}: {message}")
         self.kind, self.message, self.data = kind, message, dict(data or {})
+
+
+CONNECTION: Final = "connection"
+"""The key of ``ConnectorError.data`` that control's hub alone sets: ``lost`` for a request
+sent on a connector connection that went before its answer came, its effect unknown, and
+``unsent`` for one never sent, for want of a connected connector or a free slot of one. A
+kind a connector, a server or the middleware names never says either (CS-34)."""
+
+
+def connection_lost(error: ConnectorError) -> bool:
+    """Whether the hub sent ``error``'s request on a connection that went before its
+    answer: its effect is unknown, and a read may be sent once more."""
+    return error.data.get(CONNECTION) == "lost"
+
+
+def connection_unreached(error: ConnectorError) -> bool:
+    """Whether the hub found the project's connector not connected for ``error``'s request,
+    or lost it: a listing of it is tried again once the connector is back."""
+    return error.data.get(CONNECTION) in ("lost", "unsent")
 
 
 def encode_message(message: Mapping[str, object]) -> bytes:
@@ -412,8 +433,9 @@ class Connectors:
     async def relist(self) -> list[str]:
         """List once more each server whose listing failed: once in the run for a failure of
         the server's, and, for one its project's connector was not connected for (CS-34),
-        whenever it is connected now, at most once every ``RELIST_SECONDS``. The servers
-        that answered now, whose tools join the index."""
+        whenever it is connected now, at most once every ``RELIST_SECONDS``, which is that
+        server's one more try should its connector answer for it with a failure of its
+        own. The servers that answered now, whose tools join the index."""
         due = [server for server in self.failed if server not in self.unreached]
         if self.retried:
             due = []
@@ -429,6 +451,7 @@ class Connectors:
         ):
             self.relisted_at = now
             due.extend(waiting)
+            self.retried = True
         if not due:
             return []
         listings: dict[str, list[tuple[str, dict[str, Any]]]] = {}
@@ -450,15 +473,21 @@ class Connectors:
                     listed = await self._list(server)
             except ConnectorError as error:
                 failure = f"{error.kind}: {error.message}"
-                if error.kind in UNREACHED:
+                if connection_unreached(error):
                     # The project's connector is not connected: asking again now finds it
                     # no more connected; it is listed again once it is (CS-34).
                     self.unreached.add(server)
-                elif attempt < attempts:
-                    _log.info("listing MCP server %s failed (%s): trying again", server, failure)
-                    await asyncio.sleep(delay)
-                    delay *= 2
-                    continue
+                else:
+                    # The connector answered, for the server: a failure of its own, which the
+                    # relisting of an absent connector's servers no longer waits on.
+                    self.unreached.discard(server)
+                    if attempt < attempts:
+                        _log.info(
+                            "listing MCP server %s failed (%s): trying again", server, failure
+                        )
+                        await asyncio.sleep(delay)
+                        delay *= 2
+                        continue
             except TimeoutError:
                 failure = f"no listing in {self.list_seconds:g} s"
             else:
@@ -841,10 +870,12 @@ class Connectors:
                                 {"permission_request": request, "server": tool.server,
                                  "tool": name}
                             )  # fmt: skip
-                        elif request != waiting:
+                        elif request != waiting and self.on_supersede is not None:
                             # A later request of the same call: a policy revision changed its
-                            # key (CS-37). The call waits on it, says so, and has the worker
-                            # withdraw the one it waited on, so the card is the one it waits on.
+                            # key (CS-37). On connector sandboxes the call waits on it, says
+                            # so, and has the worker withdraw the one it waited on, so the
+                            # card is the one it waits on; the direct path keeps the first
+                            # until it retires (CS-38).
                             superseded, waiting = waiting, request
                             record["permission_request"] = request
                             record.setdefault("superseded_requests", []).append(superseded)
@@ -856,14 +887,15 @@ class Connectors:
                             await self._supersede(superseded, request)
                         await asyncio.sleep(APPROVAL_POLL[0 if elapsed < 60 else 1])
                         continue
-                    if error.kind == "connector_lost" and not resent and await self._read(name):
+                    lost = connection_lost(error)
+                    if lost and not resent and await self._read(name):
                         # Its connector's connection went with the call in flight: a call of
                         # a tool classed read for every call is sent once more, on the
                         # project's next connector, as asking again only repeats a read.
                         resent = True
                         record["resent"] = True
                         continue
-                    if error.kind in LOST:
+                    if lost or error.kind == "no_usable_answer":
                         raise UnknownEffectError(error.kind, error.message) from error
                     record["error"] = error.kind
                     if error.kind in _ANSWERED and "request" in error.data:
@@ -942,10 +974,6 @@ after. Each retry is one more audited request at the policy middleware."""
 MAX_APPROVAL_WAIT: Final = 2 * 3600.0
 """The longest a call waits for an answer; the policy's timeout usually ends it first."""
 _ANSWERED: Final = frozenset({"approval_required", "approval_denied", "escalation_timed_out"})
-LOST: Final = frozenset({"no_usable_answer", "connector_lost"})
-"""A call's failures after it was sent: its effect is unknown."""
-UNREACHED: Final = frozenset({"connector_unavailable", "connector_lost"})
-"""A listing's failures because the project's connector sandbox was not connected."""
 RELIST_SECONDS: Final = 60.0
 """How often ``mcp_tools`` lists again, at most, a server whose project's connector was not
 connected, once it is (docs/specs/connector-sandboxes.md, CS-34)."""
