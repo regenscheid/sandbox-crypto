@@ -299,6 +299,10 @@ class UserUploads:
                 try:
                     if admission is not None and admission.sha256 is None:
                         self.release(admission)
+                    elif admission is not None and admission.sha256 is not None:
+                        # A takeover of pinned bytes that failed once it held them: back
+                        # to orphaned (or released), never active with no owner.
+                        self.settle(admission, Blob(admission.sha256, admission.capacity))
                 finally:
                     lease.close()
             raise

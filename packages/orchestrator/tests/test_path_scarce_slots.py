@@ -24,9 +24,11 @@ for S3 backing.
 from __future__ import annotations
 
 import base64
+import errno
 import hashlib
 import json
 import sys
+import tempfile
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -505,6 +507,42 @@ def test_a_failed_upload_leaves_no_slot_held(tmp_path: Path, remote: FakeS3, cas
         slots = _slots(documents, "user_upload_transfers")
         assert [state for _, state in slots] == ["orphaned"] * case.orphaned
         # A retry of the same upload ID completes, taking over an orphaned reservation.
+        for upload_id in faulted:
+            _upload(uploads, upload_id, _content(upload_id))
+        assert _slots(documents, "user_upload_transfers") == []
+    finally:
+        documents.close()
+
+
+def test_a_failed_takeover_of_an_orphaned_upload_leaves_it_orphaned(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A retry takes an orphaned upload's reservation over, and fails after taking it,
+    before its writer exists (no file descriptor for its scratch): the reservation goes
+    back to orphaned, taking no slot, rather than staying active with no owner."""
+    documents = prepared(tmp_path)
+    try:
+        uploads = UserUploads(documents)
+        faulted = ["u0", "u1"]
+        _trigger(documents, "BEFORE INSERT ON user_upload_blobs")
+        for upload_id in faulted:
+            with pytest.raises(DocumentError):
+                _upload(uploads, upload_id, _content(upload_id))
+        _sql(documents, "DROP TRIGGER injected_fault")
+        original = tempfile.TemporaryFile
+
+        def exhausted(*args: Any, **kwargs: Any) -> Any:
+            raise OSError(errno.EMFILE, "Too many open files")
+
+        monkeypatch.setattr(tempfile, "TemporaryFile", exhausted)
+        for upload_id in faulted:
+            with pytest.raises(DocumentError):
+                _upload(uploads, upload_id, _content(upload_id))
+        monkeypatch.setattr(tempfile, "TemporaryFile", original)
+        slots = _slots(documents, "user_upload_transfers")
+        assert [state for _, state in slots] == ["orphaned", "orphaned"]
+        for index in range(LATER):
+            _upload(uploads, f"later-{index}", _content(f"later-{index}"))
         for upload_id in faulted:
             _upload(uploads, upload_id, _content(upload_id))
         assert _slots(documents, "user_upload_transfers") == []

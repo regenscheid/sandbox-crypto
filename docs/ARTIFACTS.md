@@ -402,7 +402,8 @@ the code gives it back on its own failures:
   them. A crash, or a store that fails at that moment, leaves the reservation `active`.
 - An upload's reservation records its time the same way. A failure once its bytes are
   pinned releases it when a committed upload or revision references them, and orphans
-  it otherwise; a retry of the same upload ID takes it over again, taking a slot.
+  it otherwise; a retry of the same upload ID takes it over again, taking a slot, and
+  a retry that fails after taking it over leaves it orphaned again.
 - A refusal names its cause and says whether retrying helps: `2 transfers of project p
   held since 2026-11-28 04:32:57 UTC by operations …; retrying will not help until they
   are released` when the slots are held past `HELD_SECONDS` (600 s, longer than any
