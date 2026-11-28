@@ -137,6 +137,11 @@ if TYPE_CHECKING:
 _log = logging.getLogger(__name__)
 
 _REFUSALS: Final = frozenset({CONFLICT, INVALID_REQUEST, POLICY_DENIED, UNAVAILABLE})
+REOPEN_KEYS: Final = 4
+"""The keys one reopening of an accepted task tries at the worker for a new environment,
+passing over those whose environment ended (``Delegations._environment_again``)."""
+LIVE_PHASES: Final = frozenset({"creating", "preparing", "ready"})
+"""The phases of a child environment that a run can still work in, or will."""
 """The worker's refusal kinds a reopening's refusal keeps as they are; another is told as
 ``unavailable``."""
 DELEGATIONS_SOURCE: Final = "delegations"
@@ -1084,10 +1089,17 @@ class Delegations(TurnHook):
             self.parent,
             self.work,
         )
-        running = await threaded(self.records.running, context.project_id, context.session_id)
-        if not owned or len(running) >= self.limits.cap:
-            # The message's own transaction refuses it, for another tree or the cap: no
-            # environment is made for a reopening that cannot happen.
+        reopenable = await threaded(
+            self.records.reopenable,
+            context.project_id,
+            context.session_id,
+            delegation_id,
+            self.limits.cap,
+        )
+        if not owned or not reopenable:
+            # The message's own transaction refuses it, naming why: another tree, its
+            # work, the cap or a busy track. No environment is made for a reopening that
+            # cannot happen.
             return ReopenPlan(run, self.limits.cap, self.work, fenced=True)
         environment, fresh, refused = await self._environment_again(found)
         return ReopenPlan(
@@ -1107,7 +1119,10 @@ class Delegations(TurnHook):
         acceptance or not (PD-46, CE-4): that environment, while the worker still has it
         ready; else a new one of the same profile, admitted now and seeded with the task's
         write area as its acceptance handed it back, so that the task finds its files where
-        it left them; or why it can have none, which refuses the reopening."""
+        it left them; or why it can have none, which refuses the reopening. The worker
+        keeps one environment a key, whatever its phase: a key whose environment ended,
+        made for a reopening that did not happen (``unused``), is passed over for the
+        next, up to ``REOPEN_KEYS``."""
         placement, environment_id = self.placement, found.environment_id
         if placement is None or environment_id is None:
             return None, False, (UNAVAILABLE, "this run has no environments of their own")
@@ -1121,27 +1136,56 @@ class Delegations(TurnHook):
             self.records.write_area, context.project_id, context.session_id, found.delegation_id
         )
         profile = found.brief.get("profile")
+        key = f"{found.delegation_id}.{found.results + 1}"
+        for attempt in range(1, REOPEN_KEYS + 1):
+            try:
+                made = await placement.admit(
+                    # A reopening has its own key; another attempt at it, its next.
+                    key if attempt == 1 else f"{key}.{attempt}",
+                    [],
+                    profile if isinstance(profile, str) else None,
+                    self.limits.child_profile,
+                    seeds=(area,),
+                )
+            except WorkerAPIError as error:
+                kind = error.kind.value if error.kind.value in _REFUSALS else UNAVAILABLE
+                return (
+                    None,
+                    False,
+                    (
+                        kind,
+                        "its environment was released when it was accepted, and the worker "
+                        f"refused a new one: {error.message}",
+                    ),
+                )
+            if made.phase in LIVE_PHASES:
+                return made.environment_id, True, None
+        return (
+            None,
+            False,
+            (
+                UNAVAILABLE,
+                "its environment was released when it was accepted, and the environments "
+                f"made for its reopening since have ended ({REOPEN_KEYS} tried): accept the "
+                "work as it stands, or call delegate with a new task",
+            ),
+        )
+
+    async def unused(self, plan: ReopenPlan) -> None:
+        """End the environment admitted for a reopening that did not happen, as one
+        nothing will use (CE-4), so that none is left behind; a later attempt at the
+        reopening admits another (``_environment_again``)."""
+        if not plan.fresh or plan.environment is None or self.placement is None:
+            return
         try:
-            made = await placement.admit(
-                # The worker keeps one environment a key: a reopening has its own.
-                f"{found.delegation_id}.{found.results + 1}",
-                [],
-                profile if isinstance(profile, str) else None,
-                self.limits.child_profile,
-                seeds=(area,),
-            )
+            await self.placement.end(plan.environment, "abandoned")
         except WorkerAPIError as error:
-            kind = error.kind.value if error.kind.value in _REFUSALS else UNAVAILABLE
-            return (
-                None,
-                False,
-                (
-                    kind,
-                    "its environment was released when it was accepted, and the worker "
-                    f"refused a new one: {error.message}",
-                ),
+            # Kept live, it is the next attempt's, which finds it under the same key.
+            _log.warning(
+                "the environment %s made for a reopening was not ended: %s",
+                plan.environment,
+                error.message,
             )
-        return made.environment_id, True, None
 
     async def reopened(self, reopened: Reopened) -> None:
         """Run a returned or accepted task a message reopened as this run's child (PD-46):

@@ -1177,6 +1177,8 @@ RETURNS: Final[list[Walk]] = [
     Walk("an-accepted-task-is-reopened-for-follow-on-work"),
     Walk("an-accepted-task-in-its-own-environment-is-reopened-in-a-new-one"),
     Walk("another-trees-accepted-task-takes-no-follow-on-work"),
+    Walk("an-accepted-task-on-a-busy-track-makes-no-environment-for-its-reopening"),
+    Walk("a-reopening-refused-at-its-message-ends-the-environment-made-for-it"),
 ]
 """Not walked here: a task past ``review_max`` (60 s at least, and a CLI run reads the
 system clock; ``test_parent_review`` walks it on the hook with a fake clock)."""
@@ -1426,6 +1428,8 @@ async def walk_return(
             await accepted_then_reopened(harness, verdicts)
         case "an-accepted-task-in-its-own-environment-is-reopened-in-a-new-one":
             await accepted_then_reopened(harness, verdicts, service)
+        case "an-accepted-task-on-a-busy-track-makes-no-environment-for-its-reopening":
+            await busy_track_reopening(harness, verdicts, service)
         case "another-trees-accepted-task-takes-no-follow-on-work":
             # In an environment of its own, which its acceptance releases: the refused
             # message makes none for it.
@@ -1560,10 +1564,147 @@ async def accepted_then_reopened(
 
 
 @pytest.mark.parametrize("row", [pytest.param(r, id=r.name, marks=marks(r.known)) for r in RETURNS])
-async def test_the_return_path(row: Walk, delegating: Harness, service: ChildService) -> None:
+async def test_the_return_path(
+    row: Walk, delegating: Harness, service: ChildService, monkeypatch: pytest.MonkeyPatch
+) -> None:
     verdicts = Verdicts(row.known)
-    await walk_return(row, delegating, verdicts, service)
+    if row.name.startswith("a-reopening-refused-at-its-message"):
+        await reopening_refused_at_its_message(delegating, verdicts, service, monkeypatch)
+    else:
+        await walk_return(row, delegating, verdicts, service)
     verdicts.settle()
+
+
+def ids(messages: Sequence[Message]) -> list[str]:
+    """The delegations a run's tool results named, in the order first named."""
+    found: list[str] = []
+    for message in messages:
+        if message["role"] == "tool":
+            found += [i for i in _ID.findall(str(message["content"])) if i not in found]
+    return found
+
+
+async def busy_track_reopening(harness: Harness, verdicts: Verdicts, service: ChildService) -> None:
+    """An accepted task in an environment of its own, on a track another task now works
+    on: its parent's message is refused for the busy track before an environment is made
+    for the reopening (the review of K4)."""
+    configure(harness, depth=1, child_environments="tasks")
+    active_plan(harness)
+    other = "Tabulate a^16 mod 17 again, by Euler's criterion."
+
+    async def held() -> None:
+        # Running until its parent's message to the accepted task was answered.
+        await eventually(lambda: len(harness.gateway.main) >= 7, timeout=30)
+
+    _, root = await drive(
+        harness,
+        "root",
+        [
+            READ,
+            Reply(calls=[call("delegate", task=TASK_TEXT, track="tables")]),
+            waiting(),
+            on_first("accept_delegation"),
+            Reply(calls=[call("delegate", task=other, track="tables")]),
+            on_first("message_child", text=FEEDBACK),
+            Reply(calls_from=lambda m: [call("wait_delegations", delegation_ids=[ids(m)[-1]])]),
+            Reply(FINAL),
+        ],
+        routed={
+            TASK_TEXT: returned_then_reopened()[:3],
+            other: [
+                Reply(calls=[call("list_files", path=".")], before=held),
+                Reply(calls=[call("submit_result", **FIRST)]),
+                Reply("Done."),
+            ],
+        },
+    )
+    first, *_ = started(root)
+    refused = cast(Json, tool_results(root)[5].get("error") or {})
+    verdicts.check("refused", str(refused.get("message")).startswith("track_busy:"), refused)
+    verdicts.check("refused", delegation(harness, first).results == 1)
+    made = [r for r in service.requests if r.seeds]
+    verdicts.check("environment", not made, made)
+
+
+async def reopening_refused_at_its_message(
+    harness: Harness, verdicts: Verdicts, service: ChildService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An accepted task in an environment of its own, whose acceptance released it: the
+    environment made for its reopening is ended when the message's own transaction
+    refuses the reopening (a delegated run started meanwhile, past the cap); the message
+    sent again reopens it in a new one, never the ended one (the review of K4)."""
+    from sandbox_science.orchestrator import agent_messages
+    from sandbox_science.orchestrator.control import ControlError
+
+    configure(harness, depth=1, child_environments="tasks")
+    original = agent_messages.reopen_in
+    raced: list[bool] = []
+
+    def racing(*args: Any, **kwargs: Any) -> Any:
+        if not raced:
+            raced.append(True)
+            raise ControlError(
+                "unavailable",
+                "limit_reached: 1 delegated runs are running in this session; wait for one to end",
+            )
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(agent_messages, "reopen_in", racing)
+    _, root = await drive(
+        harness,
+        "root",
+        [
+            Reply(calls=[call("delegate", task=TASK_TEXT)]),
+            waiting(),
+            on_first("accept_delegation"),
+            on_first("message_child", text=FEEDBACK),
+            on_first("message_child", text=FEEDBACK),
+            waiting(),
+            Reply(FINAL),
+        ],
+        routed={
+            TASK_TEXT: [
+                Reply(calls=[call("write_file", path=TABLE, content="1 1 1 1 1 1 1 1\n")]),
+                Reply(calls=[call("submit_result", **FIRST)]),
+                Reply("Done."),
+                Reply(calls=[call("read_file", path=TABLE)]),
+                Reply(calls=[call("submit_result", **SECOND)]),
+                Reply("Done again."),
+            ]
+        },
+    )
+    (delegation_id,) = started(root)
+    refused, sent = tool_results(root)[3], tool_results(root)[4]
+    message = str(cast(Json, refused.get("error") or {}).get("message"))
+    verdicts.check("refused", message.startswith("limit_reached:"), refused)
+    seeded = [r for r in service.requests if r.seeds]
+    keys = [r.delegation_id for r in seeded]
+    made = {c.delegation_id: c for c in service.made.values()}
+    # The refused reopening's environment is ended as one nothing will use, nothing left
+    # behind.
+    first = made.get(f"{delegation_id}.2")
+    ends = dict(zip(service.ended, service.reasons, strict=True))
+    verdicts.check(
+        "left_behind",
+        first is not None and ends.get(first.environment_id) == "abandoned",
+        (keys, ends),
+    )
+    # The message sent again reopens the task in a new one, which it works in.
+    verdicts.check("again", cast(Json, sent.get("reopened") or {}).get("result") == 2, sent)
+    runs = sorted(
+        (r for r in children(harness, root) if r.delegation == delegation_id),
+        key=lambda r: r.started_at,
+    )
+    again = runs[1].context.environment_id if len(runs) == 2 else None
+    verdicts.check(
+        "again",
+        again is not None
+        and (first is None or again != first.environment_id)
+        and again in {c.environment_id for c in service.made.values()},
+        (again, keys),
+    )
+    read = tool_results(runs[1])[0] if len(runs) == 2 else {}
+    verdicts.check("again", "1 1 1 1" in json.dumps(read), read)
 
 
 # --- 4. Trees: depth two, a parent at its limit, a resumed tree ------------------------

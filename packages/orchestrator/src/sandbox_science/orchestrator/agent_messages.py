@@ -122,6 +122,11 @@ class Reopener(Protocol):
         """Run the reopened task's next run, as the parent's child."""
         ...
 
+    async def unused(self, plan: ReopenPlan) -> None:
+        """End what ``plan`` made for a reopening that did not happen: an accepted task's
+        new environment, so that none is left behind."""
+        ...
+
 
 @dataclass(frozen=True)
 class MessagePage:
@@ -731,22 +736,34 @@ class AgentMailbox(TurnHook):
                 await threaded(self._references, request.references) if request.references else ()
             )
             reopener = self.reopener
-            sent = await threaded(
-                self.store.deliver_child,
-                project,
-                session,
-                self.run,
-                self.delegation,
-                request.delegation_id,
-                request.text,
-                operation,
-                references,
-                reopen=(
-                    await reopener.plan_reopen(request.delegation_id)
-                    if reopener is not None
-                    else None
-                ),
+            plan = (
+                await reopener.plan_reopen(request.delegation_id) if reopener is not None else None
             )
+            try:
+                sent = await threaded(
+                    self.store.deliver_child,
+                    project,
+                    session,
+                    self.run,
+                    self.delegation,
+                    request.delegation_id,
+                    request.text,
+                    operation,
+                    references,
+                    reopen=plan,
+                )
+            except Exception:
+                if reopener is not None and plan is not None:
+                    # Refused in the message's own transaction: what was made for the
+                    # reopening is ended, none left behind.
+                    await reopener.unused(plan)
+                raise
+            if (
+                reopener is not None
+                and plan is not None
+                and (sent.reopened is None or sent.reopened.environment_id != plan.environment)
+            ):
+                await reopener.unused(plan)  # the message was an earlier one's retry
             message = sent.message
             if sent.reopened is not None and reopener is not None:
                 # Committed with the message: the task runs again, as this run's child.

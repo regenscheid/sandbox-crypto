@@ -890,6 +890,19 @@ class DelegationRecords:
                 tx.sql, project, session, str(row[0]), caller, work
             )
 
+    def reopenable(self, project: str, session: str, delegation_id: str, cap: int | None) -> bool:
+        """Whether a message could reopen ``delegation_id`` now, as ``reopen_in`` checks
+        before what an accepted task's environment needs (``_reopenable``): it awaits
+        review or was accepted, its work continues this tree's latest, the session runs
+        fewer than ``cap`` delegated runs and no other task runs on its track. Read before
+        anything is made for a reopening, so that one refused makes none."""
+        with self.control.read() as tx:
+            try:
+                _reopenable(tx.sql, project, session, delegation_id, cap=cap)
+            except ControlError:
+                return False
+        return True
+
     def running(self, project: str, session: str) -> list[str]:
         """The runs of the session's delegations still running, by their records' names:
         one tree's, the session's lease's (PD-38)."""
@@ -1380,53 +1393,10 @@ def reopen_in(
     awaits review or was accepted, its work can continue in the session's current tree,
     the session runs fewer than ``cap`` delegated runs (PD-38) and no other task runs on
     its track (PD-9). The caller checks that its sender is the task's parent."""
-    row = db.execute(
-        "SELECT d.review, d.ended, d.kind, d.run, d.brief, d.environment_id, d.results, "  # noqa: S608
-        "w.work, w.state, w.current, w.root, s.root, s.epoch "
-        f"FROM delegations d {_WORK_JOIN}"
-        "LEFT JOIN research_sessions s ON s.project = d.project_id AND s.session = d.session_id "
-        "WHERE d.project_id = ? AND d.session_id = ? AND d.delegation_id = ?",
-        (project, session, delegation_id),
-    ).fetchone()
-    if row is None:
-        raise ControlError(NOT_FOUND, f"no delegation {delegation_id!r} in this session")
-    review, ended, kind, previous, brief, environment_id, results = row[:7]
-    work, state, current, root, session_root, epoch = row[7:]
-    if review not in ("awaiting", "accepted"):
-        raise ControlError(
-            CONFLICT,
-            f"not_returned: delegation {delegation_id!r} is {_state(ended, review, kind)}",
-        )
-    accepted = review == "accepted"
-    if work is None or state != "completed" or current != previous or root != session_root:
-        raise ControlError(
-            CONFLICT,
-            f"delegation {delegation_id!r} cannot continue: its work is not this tree's latest",
-        )
-    if cap is not None and (
-        db.execute(
-            "SELECT count(*) FROM delegations WHERE project_id = ? AND session_id = ? "
-            "AND ended IS NULL",
-            (project, session),
-        ).fetchone()[0]
-        >= cap
-    ):
-        raise ControlError(
-            UNAVAILABLE,
-            f"limit_reached: {cap} delegated runs are running in this session; wait for one to end",
-        )
-    loaded: object = json.loads(brief)
-    track = (
-        cast(dict[str, object], cast(dict[str, object], loaded).get("track") or {}).get("track_id")
-        if isinstance(loaded, dict)
-        else None
+    review, previous, environment_id, results, work, epoch = _reopenable(
+        db, project, session, delegation_id, cap=cap
     )
-    if track is not None and (busy := db.execute(_ON_TRACK, (project, session, track)).fetchone()):
-        raise ControlError(
-            CONFLICT,
-            f"track_busy: delegation {busy[0]} works on track {track!r}; a track has one "
-            "running task at most",
-        )
+    accepted = review == "accepted"
     if accepted and environment_id is not None and environment is None:
         raise ControlError(
             CONFLICT,
@@ -1459,6 +1429,63 @@ def reopen_in(
         accepted=accepted,
         fresh=accepted and fresh,
     )
+
+
+def _reopenable(
+    db: sqlite3.Connection, project: str, session: str, delegation_id: str, *, cap: int | None
+) -> tuple[str, str, str | None, int, str, int]:
+    """The checks a reopening meets before what an accepted task's environment needs
+    (``reopen_in``): the task awaits review or was accepted, its work can continue in the
+    session's current tree, the session runs fewer than ``cap`` delegated runs and no
+    other task runs on its track; its review, run, environment, results, work and the
+    session's epoch."""
+    row = db.execute(
+        "SELECT d.review, d.ended, d.kind, d.run, d.brief, d.environment_id, d.results, "  # noqa: S608
+        "w.work, w.state, w.current, w.root, s.root, s.epoch "
+        f"FROM delegations d {_WORK_JOIN}"
+        "LEFT JOIN research_sessions s ON s.project = d.project_id AND s.session = d.session_id "
+        "WHERE d.project_id = ? AND d.session_id = ? AND d.delegation_id = ?",
+        (project, session, delegation_id),
+    ).fetchone()
+    if row is None:
+        raise ControlError(NOT_FOUND, f"no delegation {delegation_id!r} in this session")
+    review, ended, kind, previous, brief, environment_id, results = row[:7]
+    work, state, current, root, session_root, epoch = row[7:]
+    if review not in ("awaiting", "accepted"):
+        raise ControlError(
+            CONFLICT,
+            f"not_returned: delegation {delegation_id!r} is {_state(ended, review, kind)}",
+        )
+    if work is None or state != "completed" or current != previous or root != session_root:
+        raise ControlError(
+            CONFLICT,
+            f"delegation {delegation_id!r} cannot continue: its work is not this tree's latest",
+        )
+    if cap is not None and (
+        db.execute(
+            "SELECT count(*) FROM delegations WHERE project_id = ? AND session_id = ? "
+            "AND ended IS NULL",
+            (project, session),
+        ).fetchone()[0]
+        >= cap
+    ):
+        raise ControlError(
+            UNAVAILABLE,
+            f"limit_reached: {cap} delegated runs are running in this session; wait for one to end",
+        )
+    loaded: object = json.loads(brief)
+    track = (
+        cast(dict[str, object], cast(dict[str, object], loaded).get("track") or {}).get("track_id")
+        if isinstance(loaded, dict)
+        else None
+    )
+    if track is not None and (busy := db.execute(_ON_TRACK, (project, session, track)).fetchone()):
+        raise ControlError(
+            CONFLICT,
+            f"track_busy: delegation {busy[0]} works on track {track!r}; a track has one "
+            "running task at most",
+        )
+    return str(review), str(previous), environment_id, int(results), str(work), int(epoch)
 
 
 def close_awaiting(
