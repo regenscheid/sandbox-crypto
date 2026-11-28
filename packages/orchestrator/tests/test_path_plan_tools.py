@@ -82,6 +82,7 @@ GIVING_UP: Final[list[Row]] = [
     Row("a-delegated-runs-refusal-holds-for-its-reopened-run"),
     Row("a-draft-plan-abandoned-before-any-step-started-is-abandoned-at-once"),
     Row("an-abandon-accounts-only-for-the-steps-that-were-started"),
+    Row("a-finish-is-refused-again-only-for-a-step-it-had-not-been-refused-for"),
 ]
 """The review of K4 added the five before the last two, and the plan's record of what a
 finish taken as given left unaccounted (``a-second-finish-is-taken-as-given``, and the
@@ -514,6 +515,68 @@ async def walk_giving_up(row: Row, harness: Harness) -> None:
             assert message.startswith("remaining_work_incomplete:"), refused
             assert "step cells (in_progress: Measure both cells)" in message, message
             assert "writeup" not in message, message
+        case "a-finish-is-refused-again-only-for-a-step-it-had-not-been-refused-for":
+            # Refused at the first version for the cells; a revision adds a step, recorded
+            # blocked: the next finish is refused once more, for that step alone, and the
+            # one after is taken as given, keeping both gaps (the re-check of K4).
+            extra = {
+                "step_id": "extra",
+                "title": "Measure the third cell",
+                "description": "Measure the rank of the third cell",
+                "evidence_standard": "Its rank with its file",
+            }
+            revised = json.loads(json.dumps(PLAN_BODY))
+            revised["phases"][0]["steps"].append(extra)
+            revise = Reply(
+                calls_from=lambda m: [
+                    call(
+                        "plan_revise",
+                        operation_id="revise",
+                        base=standing(m)["ref"],
+                        body=revised,
+                        reason="A third cell.",
+                    )
+                ]
+            )
+            blocked = Reply(
+                calls_from=lambda m: [
+                    call(
+                        "plan_progress",
+                        operation_id="extra-blocked",
+                        base=standing(m)["ref"],
+                        expected_status_revision=standing(m)["status_revision"],
+                        step_id="extra",
+                        expected_step_cursor=cursor(standing(m), "extra"),
+                        status="blocked",
+                        note="The third cell's rank was not measured.",
+                    )
+                ]
+            )
+            record = await harness.run(
+                "root",
+                [
+                    *planned(),
+                    finishing("finish", ["The other cell."]),
+                    revise,
+                    blocked,
+                    finishing("finish-again", ["The other cell."]),
+                    finishing("finish-last", ["The other cell."]),
+                    Reply(FINAL),
+                ],
+            )
+            answers = tool_results(record)
+            first, again, last = answers[-5], answers[-2], answers[-1]
+            said = str(cast(Json, first.get("error") or {}).get("message"))
+            assert "step cells" in said, first
+            message = str(cast(Json, again.get("error") or {}).get("message"))
+            assert message.startswith("remaining_work_incomplete:"), again
+            assert "step extra (blocked: Measure the third cell)" in message, message
+            assert "step cells" not in message, message
+            assert "is text" not in message, message
+            assert "error" not in last, last
+            gaps = kept_unaccounted(harness)
+            assert any("step cells" in gap for gap in gaps), gaps
+            assert any("step extra" in gap for gap in gaps), gaps
         case "a-user-set-limit-with-no-question-asked-is-refused-with-the-instruction-to-ask":
             entry = {**ENTRY, "tried": [USER_LIMIT]}
             record = await harness.run(

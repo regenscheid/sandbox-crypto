@@ -1298,20 +1298,25 @@ class PlanTools:
             raise DocumentError(INVALID_REQUEST, _invalid("plan_finish", error)) from None
 
     def _accounted(self, request: Finish) -> list[str]:
-        """What a finish leaves unaccounted for (``_unaccounted``), refused the first time
-        for its plan and this run's research work, a Resume's attempts of it included,
-        naming each gap, and taken as given after (``TAKEN_AS_GIVEN``), the plan's record
-        keeping what it lacked."""
-        unaccounted = self._unaccounted(request)
-        if unaccounted and self.plans.refuse_once(
-            self.authority.scope, request.base.plan_id, self.work
-        ):
-            # Refused once a plan and work, so that a finish is never held for good.
+        """What a finish leaves unaccounted for (``_unaccounted``): refused, naming the
+        gaps of each step it was not refused for before on its plan in this run's research
+        work, a Resume's attempts of it included; taken as given once none is new
+        (``TAKEN_AS_GIVEN``), the plan's record keeping what it lacked. A plan's steps
+        bound the refusals, so none loops."""
+        found = self._unaccounted(request)
+        if not found:
+            return []
+        keys = frozenset(key for keyed, _ in found for key in keyed)
+        new = self.plans.refused_for(self.authority.scope, request.base.plan_id, self.work, keys)
+        if new:
+            # Refused once for each step it leaves unaccounted, so that a finish is never
+            # held for good: the gaps of a step it was refused for before are taken as given.
+            fresh = [gap for keyed, gap in found if keyed & new]
             raise DocumentError(
                 INVALID_REQUEST,
-                f"{LEFT_UNDONE}{named(unaccounted)}. Give them, then call plan_finish again.",
+                f"{LEFT_UNDONE}{named(fresh)}. Give them, then call plan_finish again.",
             )
-        return unaccounted
+        return [gap for _, gap in found]
 
     def _admissible(self, request: PlanModel) -> bool:
         """Whether ``request`` is an exact retry, whose receipt stands however its paths
@@ -1351,7 +1356,7 @@ class PlanTools:
             self._accounted(request)
         return False
 
-    def _unaccounted(self, request: Finish) -> list[str]:
+    def _unaccounted(self, request: Finish) -> list[tuple[frozenset[str], str]]:
         """What a finish short of achieved, or an abandon, leaves unaccounted for
         (``giving_up``): each step it gives up that no entry names (a finish's blocked or
         skipped steps; an abandon's every step begun and not completed, a step never begun
@@ -1388,49 +1393,53 @@ class PlanTools:
             if latest.status != "completed" or not step.matches_current_step:
                 left[step.step_id] = latest.status
         titles = {s.step_id: s.title for phase in plan.version.body.phases for s in phase.steps}
-        named_left = [
-            f"step {step_id} ({status}: {titles[step_id]})" for step_id, status in left.items()
-        ]
+        named_left = {
+            step_id: f"step {step_id} ({status}: {titles[step_id]})"
+            for step_id, status in left.items()
+        }
         if outcome is None:
             # An abandon with no outcome: its account has no place to be given.
-            return (
-                [
-                    "an abandoned plan gives up the work it leaves: give outcome, short of "
-                    "achieved (partially_achieved or not_achieved, its summary and evidence), "
-                    "with a remaining_work entry for each step not completed: "
-                    + "; ".join(named_left[:MAX_STEP_IDS])
-                    + (
-                        f"; and {len(named_left) - MAX_STEP_IDS} more"
-                        if len(named_left) > MAX_STEP_IDS
-                        else ""
-                    )
-                ]
-                if left
-                else []
-            )
-        found: list[str] = []
+            return [
+                (
+                    frozenset({f"step:{step_id}"}),
+                    f"{named} needs a remaining_work entry, in an outcome short of achieved "
+                    "(partially_achieved or not_achieved, with its summary and evidence): an "
+                    "abandoned plan gives up the work it leaves",
+                )
+                for step_id, named in named_left.items()
+            ]
+        # Each gap is keyed by the steps it is about, a gap no step of the plan names by
+        # ``entries``: the plan's steps bound the refusals (``_accounted``).
+        found: list[tuple[frozenset[str], str]] = []
         given: set[str] = set()
+        entries = frozenset({"entries"})
         for index, entry in enumerate(outcome.remaining_work):
             where = f"remaining_work[{index}]"
             if isinstance(entry, str):
                 found.append(
-                    f"{where} is text: give it as an object with item, step_id (or step_ids), "
-                    "tried and other_methods"
+                    (
+                        entries,
+                        f"{where} is text: give it as an object with item, step_id (or "
+                        "step_ids), tried and other_methods",
+                    )
                 )
                 continue
             steps = entry.steps()
+            known = frozenset(f"step:{step_id}" for step_id in steps if step_id in titles)
             for step_id in steps:
                 given.add(step_id)
                 if step_id not in titles:
-                    found.append(f"{where} names step {step_id}, which the plan does not have")
+                    found.append(
+                        (entries, f"{where} names step {step_id}, which the plan does not have")
+                    )
             label = ", ".join(steps) if steps else _cut(entry.item, MAX_LABEL)
             found += [
-                f"{where} ({label}): {gap}"
+                (known or entries, f"{where} ({label}): {gap}")
                 for gap in gaps(entry.tried, entry.other_methods, asked=self._asked)
             ]
         missing = [
-            f"{named} has no remaining_work entry naming it"
-            for step_id, named in zip(left, named_left, strict=True)
+            (frozenset({f"step:{step_id}"}), f"{named} has no remaining_work entry naming it")
+            for step_id, named in named_left.items()
             if step_id not in given
         ]
         return missing + found

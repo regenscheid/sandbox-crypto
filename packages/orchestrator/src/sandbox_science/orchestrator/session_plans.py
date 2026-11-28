@@ -15,7 +15,7 @@ import copy
 import hashlib
 import json
 import sqlite3
-from collections.abc import Generator
+from collections.abc import Collection, Generator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Annotated, Final, Literal, Self, TypeVar, cast
@@ -938,30 +938,42 @@ class SessionPlans:
                 "verified; an author's evidence leaves it out",
             )
 
-    def refuse_once(self, scope: PlanScope, plan_id: str, work: str) -> bool:
-        """Mark that an account of work given up on ``plan_id`` was refused in ``work``, the
-        run's durable research work, which a Resume or a reopened task's next run
-        continues; whether this is the first refusal there, the only one there is
-        (``giving_up``): a later call of the work takes the account as given."""
+    def refused_for(
+        self, scope: PlanScope, plan_id: str, work: str, keys: Collection[str]
+    ) -> frozenset[str]:
+        """Of ``keys``, the steps (and ``entries``, for gaps no step names) an account of
+        work given up on ``plan_id`` leaves unaccounted, those it was not refused for
+        before in ``work``, the run's durable research work, which a Resume or a reopened
+        task's next run continues; each is kept as refused now (``giving_up``). An account
+        none of whose gaps is new is taken as given, so that a plan's steps bound its
+        refusals: a new version's or a follow-on run's new gaps are refused once more."""
         scope = _checked(PlanScope, scope)
         plan_id = _checked(PlanRef, PlanRef(plan_id=plan_id, version=1)).plan_id
         if not 1 <= len(work.encode()) <= 256:
             raise DocumentError(INVALID_REQUEST, "invalid research work name")
         with self.documents.control.write() as tx:
-            return (
+            row = tx.sql.execute(
+                "SELECT steps FROM giving_up_refusals WHERE project=? AND session=? "
+                "AND plan_id=? AND work=?",
+                (scope.project_id, scope.session_id, plan_id, work),
+            ).fetchone()
+            before = set(cast(list[str], json.loads(row[0]))) if row is not None else set[str]()
+            new = frozenset(keys) - before
+            if new:
                 tx.sql.execute(
-                    "INSERT OR IGNORE INTO giving_up_refusals "
-                    "(project,session,plan_id,work,refused_at) VALUES (?,?,?,?,?)",
+                    "INSERT INTO giving_up_refusals (project,session,plan_id,work,refused_at,"
+                    "steps) VALUES (?,?,?,?,?,?) ON CONFLICT (project,session,plan_id,work) "
+                    "DO UPDATE SET steps=excluded.steps, refused_at=excluded.refused_at",
                     (
                         scope.project_id,
                         scope.session_id,
                         plan_id,
                         work,
                         datetime.now(UTC).isoformat(),
+                        json.dumps(sorted(before | new)),
                     ),
-                ).rowcount
-                == 1
-            )
+                )
+        return new
 
     def recorded(self, authority: PlanAuthority, operation: str) -> bool:
         """Whether ``authority`` already made a change under ``operation``: a call with it

@@ -245,11 +245,13 @@ it, `set_by`: `user`, `platform` or `agent`, and for a limit the user set the
 `method` with `why_not`, why it does not fit or that it was not attempted). Where the store
 would otherwise take the finish, a `blocked` or `skipped` step no entry names, an entry
 given as text or naming a step the plan does not have, an entry's missing part, and a
-limit the user set with no question of the session's named refuse it once a plan and
-research work, a Resume's attempts of the work included (`remaining_work_incomplete`, each
-gap by its place, with the instruction to ask the user first for the user's limit,
-`giving_up_refusals`); the plan's next finish is taken as it is given, its result naming
-what is still missing and the plan's record keeping it (`unaccounted`). An abandon
+limit the user set with no question of the session's named refuse it once for each step
+a plan and research work leaves unaccounted, a Resume's attempts of the work included
+(`remaining_work_incomplete`, each gap by its place, with the instruction to ask the user
+first for the user's limit, `giving_up_refusals`); a finish whose gaps are all of steps it
+was refused for is taken as it is given, its result naming what is still missing and the
+plan's record keeping it (`unaccounted`), and a gap of a new step, a revision's, is
+refused once more, naming only it. An abandon
 (`status: abandoned`) gives up the work the plan leaves and takes the same account, in an
 outcome short of `achieved` with an entry for each step begun and not completed, a step
 never begun needing none; one with none is

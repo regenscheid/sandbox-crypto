@@ -476,8 +476,10 @@ class TrackTools:
             missing = gaps(
                 request.tried, request.other_methods, asked=None, reported=self._reported
             )
-            if missing and self.plans.refuse_once(self.authority.scope, granted.plan_id, self.work):
-                # Refused once a plan and work, so that a record is never held for good.
+            if missing and self.plans.refused_for(
+                self.authority.scope, granted.plan_id, self.work, {f"step:{request.step_id}"}
+            ):
+                # Refused once for each step a plan and work: never held for good.
                 raise DocumentError(
                     INVALID_REQUEST,
                     f"{GIVEN_UP}{named(missing)}. Give them, then record the step again.",

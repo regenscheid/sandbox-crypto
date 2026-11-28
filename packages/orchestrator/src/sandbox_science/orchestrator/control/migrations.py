@@ -4133,9 +4133,11 @@ def _kept_results(schema: Schema) -> None:
     with its wider CHECK, its rows, indexes and triggers as they were. The step copies
     ``delegation_results`` whole, as version 93 copies ``run_events``: the store needs that
     much free disk, and the first start of this version takes longer on a store with many
-    results. ``giving_up_refusals`` keeps, for each plan and run's research work, that an
-    account of work given up was refused there once, so that a Resume or a reopened task's
-    next run takes the account as given (PD-10)."""
+    results. ``giving_up_refusals`` keeps, for each plan and run's research work, the steps
+    an account of work given up was refused for there (``steps``, and ``entries`` for gaps
+    no step names), so that a later finish is refused only for steps it was not refused for
+    before, a Resume or a reopened task's next run among them, and is otherwise taken as
+    given (PD-10)."""
     outcome = (
         "(NEW.result IS NULL OR (NEW.ended IS NOT NULL "
         "AND NEW.ended NOT IN ('cancelled', 'interrupted') "
@@ -4232,10 +4234,16 @@ BEGIN SELECT RAISE(ABORT, 'a delegation''s reviews are kept as written'); END"""
     plan_id TEXT NOT NULL CHECK (length(plan_id) BETWEEN 1 AND 128),
     work TEXT NOT NULL CHECK (length(CAST(work AS BLOB)) BETWEEN 1 AND 256),
     refused_at TEXT NOT NULL CHECK (length(refused_at) BETWEEN 1 AND 64),
+    steps TEXT NOT NULL CHECK (json_valid(steps) AND json_type(steps) = 'array'
+        AND length(CAST(steps AS BLOB)) <= 65536),
     PRIMARY KEY (project, session, plan_id, work)
 ) STRICT, WITHOUT ROWID""",
         """CREATE TRIGGER giving_up_refusals_kept BEFORE UPDATE ON giving_up_refusals
-BEGIN SELECT RAISE(ABORT, 'a refusal is kept as written'); END""",
+WHEN NEW.project IS NOT OLD.project OR NEW.session IS NOT OLD.session
+OR NEW.plan_id IS NOT OLD.plan_id OR NEW.work IS NOT OLD.work
+OR EXISTS (SELECT 1 FROM json_each(OLD.steps) AS o
+    WHERE o.value NOT IN (SELECT value FROM json_each(NEW.steps)))
+BEGIN SELECT RAISE(ABORT, 'a refusal is kept as written: its steps only grow'); END""",
         """CREATE TRIGGER delegation_reviews_no_delete BEFORE DELETE ON delegation_reviews
 BEGIN SELECT RAISE(ABORT, 'a delegation''s reviews are kept as written'); END""",
         # Each close written so far is its latest result's.
