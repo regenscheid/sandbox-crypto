@@ -1258,6 +1258,7 @@ class Harness:
                                 discovery,
                                 connectors=toolbox.connectors,
                                 outcome=toolbox.outcome,
+                                grant=toolbox.tracks.grant if toolbox.tracks is not None else None,
                             ),
                         )
                     if view is not None:
@@ -1575,16 +1576,17 @@ class Harness:
         recovering: bool = False,
         connectors: Connectors | None = None,
         outcome: Outcome | None = None,
+        grant: TrackGrant | None = None,
     ) -> tuple[TurnHook, ...]:
         """The user's messages, which reach the model last, and the run's events, which
         come last. No hook keeps a budget (D102): a configured project cost limit is the
         model-call journal's, and a delegated run's tokens are a soft cap its resource
         check-ins keep. A delegated run's calls that may change something need its root's
         lease and the plan's leave (PD-34); the user writes to the root. A delegated run's
-        ``outcome`` is the one its ``submit_result`` records into (``_outcome``)."""
+        ``outcome`` is the one its ``submit_result`` records into (``_outcome``), and
+        ``grant`` the grant on its track its track tools hold, which its fence shares."""
         request = admitted.request
         if request.parent is not None and self.stores is not None:
-            grant = await threaded(_running_grant, self.stores, admitted)
             fence = await threaded(
                 ChildFence,
                 SessionPlans(self.stores.documents),

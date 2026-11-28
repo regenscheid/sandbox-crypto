@@ -20,6 +20,7 @@ plan's finish does (``giving_up``), the run telling its parent of a limit the us
 from __future__ import annotations
 
 import json
+import threading
 from dataclasses import dataclass
 from typing import Any, Final, Literal
 
@@ -263,7 +264,9 @@ class TrackGrant:
     granted again at the plan's current version, and written back, when a revision since
     leaves the track a step it had, by step ID, as a reopened task's is (``regrant``);
     otherwise why the track takes no progress any more. The run's track tools and its
-    fence read the same grant. Call it in a thread."""
+    fence share one grant, which keeps what the run was shown of its track: progress on a
+    step that changed since, or is new to the track, waits until the run is shown it, by
+    the fence's notice or its own ``track_read`` (``unseen``). Call it in a thread."""
 
     def __init__(
         self,
@@ -280,6 +283,13 @@ class TrackGrant:
         self.plans, self.records, self.context = plans, records, context
         self.delegation_id, self.granted, self.track = delegation_id, granted, track
         self.reader = _reader(context, "track-grant")
+        self._lock = threading.Lock()
+        self.told: PlanRef | str = granted
+        """The grant the run was last told of by a notice, the one it started under at
+        first, or why its track takes no progress."""
+        self.shown: PlanRef = granted
+        """The last grant whose track the run was shown, by a notice or its
+        ``track_read``: its steps as they stand at it."""
 
     def latest(self) -> PlanRef:
         """The latest grant written back of the delegation's track, or the one the run
@@ -310,6 +320,38 @@ class TrackGrant:
                 self.track,
             )
         return found
+
+    def tell(self) -> tuple[PlanRef | str, PlanRef] | None:
+        """The grant, or why there is none, the run is to be told of now, with the grant
+        it was last shown, which the notice's changes are since; None when it was told of
+        it already. Telling it a grant shows it the track there."""
+        found = self.standing()
+        with self._lock:
+            if found == self.told:
+                return None
+            self.told, since = found, self.shown
+            if isinstance(found, PlanRef):
+                self.shown = found
+        return found, since
+
+    def saw(self, found: PlanRef) -> None:
+        """The run read its track at ``found`` (``track_read``)."""
+        with self._lock:
+            self.shown = found
+
+    def unseen(self, found: PlanRef, step_id: str) -> bool:
+        """Whether step ``step_id`` of the track at ``found`` changed since the grant the
+        run was last shown, or is new to its track there: a call made before the run was
+        shown it rests on what the step was."""
+        with self._lock:
+            shown = self.shown
+        if found == shown:
+            return False
+        old = self.plans.version(self.reader, shown).body
+        new = self.plans.version(self.reader, found).body
+        if step_id not in {s["step_id"] for s in steps_of(old, self.track)}:
+            return True
+        return step_id in step_changes(old, new).changed
 
 
 def regrant_running(
@@ -413,6 +455,14 @@ class TrackTools:
         titles = {s["step_id"]: s["title"] for s in steps_of(current.version.body, self.track)}
         if request.step_id not in titles:
             raise DocumentError(NOT_FOUND, f"your track has no step {request.step_id!r}")
+        if self.grant.unseen(granted, request.step_id):
+            raise DocumentError(
+                CONFLICT,
+                f"plan_changed: step {request.step_id!r} of your track changed in version "
+                f"{granted.version} of the plan, or is new to your track, since you were "
+                "shown it; read it with track_read, or in the notice that shows it, then "
+                "record again",
+            )
         note = request.note
         if request.status in ("blocked", "skipped"):
             missing = gaps(request.tried, request.other_methods, asked=None)
@@ -475,6 +525,7 @@ class TrackTools:
             {**step, "status": status.get(step["step_id"], "pending")}
             for step in steps_of(current.version.body, self.track)
         ]
+        self.grant.saw(granted)
         return {
             "plan": granted.model_dump(mode="json"),
             "track": self.track,

@@ -12,7 +12,9 @@ task's progress on its track is recorded under the grant its track holds now (PD
 revision that leaves its track a step it had grants it again at the new version
 (``TrackGrant``), and the fence tells the run so before its next model call, with its
 track's steps as they now are; only a track the plan no longer holds refuses progress,
-and the run is told why. The first refusal is kept, and the delegation's outcome reports
+and the run is told why. The fence and the run's track tools share the grant, so a call
+on a step that changed since the run was last shown its track waits for that notice, or
+the run's ``track_read``. The first refusal is kept, and the delegation's outcome reports
 it, so the parent learns why the run stopped.
 
 Connector tools are judged by the class the host gives each listed tool from the
@@ -41,7 +43,6 @@ from sandbox_science.orchestrator.notices import TRACK
 from sandbox_science.orchestrator.projects import ProjectStore, SessionSnapshot
 from sandbox_science.orchestrator.session_plans import (
     PlanAuthority,
-    PlanRef,
     PlanScope,
     SessionPlans,
 )
@@ -98,11 +99,8 @@ class ChildFence(TurnHook):
         self.refused: str | None = None
         """Why the fence first refused a call, if it did."""
         self.grant = grant
-        self.told: PlanRef | str | None = grant.granted if grant is not None else None
-        """The grant the run was last told of, the one it started under at first, or why
-        its track takes no progress."""
-        self.shown: PlanRef | None = self.told if isinstance(self.told, PlanRef) else None
-        """The last grant the run was told of, which the next one's changes are since."""
+        """The run's grant on its track, shared with its track tools, which keeps what
+        the run was told and shown of its track (``TrackGrant``)."""
         self.connectors = connectors
 
     async def gate(self, effect: Effect) -> Refusal | None:
@@ -160,20 +158,15 @@ class ChildFence(TurnHook):
 
     def _track_notice(self) -> dict[str, object] | None:
         grant = self.grant
-        if grant is None:
+        if grant is None or (told := grant.tell()) is None:
             return None
-        found = grant.standing()
-        if found == self.told:
-            return None
-        self.told = found
+        found, since = told
         if isinstance(found, str):
             return {
                 "track": grant.track,
                 "progress": f"none: {found}",
                 "next": "Record no progress on your track, and say so in your result.",
             }
-        since = self.shown if self.shown is not None else grant.granted
-        self.shown = found
         version = grant.plans.version(grant.reader, found)
         reason = " ".join(version.reason.split())
         return {

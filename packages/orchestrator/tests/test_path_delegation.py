@@ -1845,11 +1845,15 @@ TRACK_REVISIONS: Final[list[Walk]] = [
     Walk("a-parents-revision-keeps-the-running-tasks-track"),
     Walk("a-users-revision-keeps-the-running-tasks-track"),
     Walk("a-revision-that-takes-the-tracks-steps-fences-the-running-task"),
+    Walk("a-revision-that-changes-a-step-holds-its-progress-until-the-task-is-shown-it"),
 ]
 """A revision of the plan while a task on one of its tracks runs (PD-9): a revision that
 leaves the track a step it had grants it again at the new version, so the task's next
 ``track_progress`` is taken and the task is told; only one that takes the track's steps
-fences its progress."""
+fences its progress. A call on a step the revision changed, made before the task was
+shown it, is refused until the task is: by the notice before its next model call, or its
+own ``track_read`` (the review of K4)."""
+CHANGED_STEP: Final = "Tabulate a^16 mod 17 in hexadecimal"
 ON_TRACK: Final = "Tabulate a^16 mod 17."
 REVISED: Final = "The user moved the write-up forward."
 
@@ -1888,6 +1892,9 @@ async def walk_track_revision(row: Walk, harness: Harness, verdicts: Verdicts) -
     body_after = json.loads(json.dumps(TRACKED))
     if "takes" in row.name:
         del body_after["phases"][0]["steps"][0]["track_id"]
+    changes = "changes-a-step" in row.name
+    if changes:
+        body_after["phases"][0]["steps"][0]["description"] = CHANGED_STEP
     by_parent = "parent" in row.name
 
     async def revised() -> None:
@@ -1929,6 +1936,8 @@ async def walk_track_revision(row: Walk, harness: Harness, verdicts: Verdicts) -
     root += [revise] if by_parent else []
     root += [waiting(), READ, Reply(FINAL)]
     progress = call("track_progress", step_id="table", status="completed", note="Tabulated.")
+    # A step the revision changed: its call made before the task was shown it, then again.
+    again = [Reply(calls=[progress])] if changes else []
     _, record = await drive(
         harness,
         "root",
@@ -1936,6 +1945,7 @@ async def walk_track_revision(row: Walk, harness: Harness, verdicts: Verdicts) -
         routed={
             ON_TRACK: [
                 Reply(calls=[progress], before=revised),
+                *again,
                 Reply(calls=[call("submit_result", **TASK_DONE)]),
                 Reply("Done."),
             ]
@@ -1953,6 +1963,30 @@ async def walk_track_revision(row: Walk, harness: Harness, verdicts: Verdicts) -
         verdicts.check("progress", message.startswith(f"plan_changed: {gone}"), progressed)
         verdicts.check(
             "told", told is not None and gone in str(told.get("progress")), told or "no notice"
+        )
+        return
+    if changes:
+        # Refused, naming the step and how to see it; the notice shows it changed; the
+        # call made after the notice is taken at the new version.
+        message = str(cast(Json, progressed.get("error") or {}).get("message"))
+        verdicts.check(
+            "progress",
+            message.startswith("plan_changed: step 'table' of your track changed")
+            and "track_read" in message,
+            progressed,
+        )
+        lines = cast(list[str], (told or {}).get("steps") or [])
+        verdicts.check(
+            "told",
+            told is not None
+            and told.get("granted_again_at_version") == 2
+            and any(line.startswith("table:") and "changed since" in line for line in lines),
+            told or "no notice",
+        )
+        recorded = tool_results(runs[0])[1]
+        receipt = cast(Json, recorded.get("receipt") or {})
+        verdicts.check(
+            "recorded", cast(Json, receipt.get("ref") or {}).get("version") == 2, recorded
         )
         return
     receipt = cast(Json, progressed.get("receipt") or {})

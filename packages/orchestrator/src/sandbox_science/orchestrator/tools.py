@@ -700,6 +700,8 @@ class Toolbox:
         self.skills = capabilities.service(caps.SKILLS)
         self.outcome = capabilities.service(caps.RESULT)
         """A delegated run's result, which its ``submit_result`` records."""
+        self.tracks = capabilities.service(caps.TRACKS)
+        """A task's track tools, whose grant its fence shares (``TrackGrant``)."""
         self.delegated = delegated
         self.clock = clock
         """Times each call for its record's ``timing``."""
