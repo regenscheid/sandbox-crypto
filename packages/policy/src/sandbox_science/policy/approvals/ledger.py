@@ -93,6 +93,8 @@ class Approvals:
         """The requests the worker withdrew: closed for good."""
         self._revoked_by: dict[int, AnsweredBy] = {}
         """Who revoked the grant a withdrawn request's approval came from, when named."""
+        self._superseded_by: dict[int, int] = {}
+        """The later request of the same call that took a withdrawn request's place."""
 
     @property
     def last_seq(self) -> int:
@@ -148,6 +150,8 @@ class Approvals:
             self._answered.add(answer.request_seq)
             if answer.by is not None:
                 self._revoked_by[answer.request_seq] = answer.by
+            if answer.superseded_by is not None:
+                self._superseded_by[answer.request_seq] = answer.superseded_by
             return
         self._answers.append(
             Answer(
@@ -254,6 +258,12 @@ class Approvals:
         """Whether the worker withdrew request ``seq``: nothing grants it again."""
         with self._lock:
             return seq in self._withdrawn
+
+    def superseded_by(self, seq: int) -> int | None:
+        """The later request of the same call whose withdrawal of request ``seq`` superseded
+        it, under another policy revision, if one did."""
+        with self._lock:
+            return self._superseded_by.get(seq)
 
     def revoked_by(self, seq: int) -> AnsweredBy | None:
         """Who revoked the grant whose withdrawal closed request ``seq``, when named."""

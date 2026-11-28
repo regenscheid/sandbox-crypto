@@ -4,12 +4,15 @@ the worker's routes over the policy middleware's event store."""
 
 from __future__ import annotations
 
+import asyncio
+import threading
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
+import pytest
 import pytest_asyncio
 from aiohttp.test_utils import TestClient
 
@@ -23,8 +26,10 @@ from sandbox_science.policy.approvals import (
     RequestKey,
     body_digest,
     request_lines,
+    withdrawal_payload,
 )
 from sandbox_science.testing import FakeClock
+from sandbox_science.worker import permissions as permissions_module
 from sandbox_science.worker.app import create_app
 from sandbox_science.worker.artifacts import Blobs
 from sandbox_science.worker.backends import LocalBackend
@@ -590,3 +595,66 @@ async def test_a_held_calls_request_is_superseded_only_by_its_later_request_unde
     )
     assert response.status == 201, await response.text()
     assert (await supersede(new, answered))[0] == 409
+
+
+async def test_an_answer_and_a_supersession_of_one_request_never_both_land(
+    api: tuple[TestClient[Any, Any], EventStore, Permissions], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CS-37: a supersession's check that both requests are unanswered, and its withdrawal,
+    are one step under the lock answers take. An answer that comes during it waits for it,
+    and is refused, naming the request the call now waits on; one that came first stands,
+    and the supersession is refused."""
+    client, sink, permissions = api
+    revised = "sha256:" + "e" * 64
+    old, new = held_call(sink), revised_call(sink, revised)
+    inside, release = threading.Event(), threading.Event()
+    payload = withdrawal_payload
+
+    def held_back(*args: Any, **options: Any) -> dict[str, object]:
+        # Between the supersession's check and its withdrawal's append.
+        inside.set()
+        assert release.wait(10)
+        return payload(*args, **options)
+
+    monkeypatch.setattr(permissions_module, "withdrawal_payload", held_back)
+    superseding = asyncio.ensure_future(
+        client.post(
+            f"/v1/permission-requests/{old}/supersede",
+            json={"project_id": "p1", "by": new},
+            headers=headers("harness"),
+        )
+    )
+    assert await asyncio.to_thread(inside.wait, 10)
+    answering = asyncio.ensure_future(
+        client.post(
+            f"/v1/permission-requests/{old}/answer",
+            json={"approve": True, "scope": "call"},
+            headers=headers("workspace"),
+        )
+    )
+    await asyncio.sleep(0.3)
+    assert not answering.done()  # it waits for the supersession's step
+    release.set()
+    assert (await superseding).status == 200
+    refused = await answering
+    assert refused.status == 409
+    assert f"superseded by request {new}" in await refused.text()
+    with StoreReader(sink.path) as reader:
+        approvals = [r for r in reader.records(kinds=KINDS) if r.kind == "approval"]
+    assert approvals == []
+    # The other order: the answer stands, and the supersession is refused.
+    monkeypatch.setattr(permissions_module, "withdrawal_payload", payload)
+    later = revised_call(sink, "sha256:" + "f" * 64)
+    answered = await client.post(
+        f"/v1/permission-requests/{new}/answer",
+        json={"approve": True, "scope": "call"},
+        headers=headers("workspace"),
+    )
+    assert answered.status == 201, await answered.text()
+    response = await client.post(
+        f"/v1/permission-requests/{new}/supersede",
+        json={"project_id": "p1", "by": later},
+        headers=headers("harness"),
+    )
+    assert response.status == 409
+    assert not permissions.withdrawn(new)

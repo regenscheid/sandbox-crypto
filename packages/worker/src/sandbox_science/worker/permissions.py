@@ -87,6 +87,9 @@ class Permissions:
         self._approvals = Approvals()
         self._writer: EventStore | None = None
         self._lock = threading.Lock()
+        self._deciding = threading.RLock()
+        """Held while an answer, a withdrawal or a supersession reads the ledger and appends
+        its record, so that two of them never both decide one request."""
         self._keys: dict[int, RequestKey] = {}
         """The requests this worker recorded since it started, by sequence number."""
         self._drifts = DriftLedger()
@@ -191,16 +194,18 @@ class Permissions:
     ) -> tuple[int, str]:
         """Record the user's answer to request ``seq``, which the workspace relays, as the
         source ``workspace``, naming the grants it comes from and the user who gave it: the
-        record's number and kind. ValueError if it cannot be answered so. Blocking."""
-        self.refresh()
-        kind, payload = prepare_answer(
-            self._approvals, seq, approve=approve, scope=scope, hours=hours, now=now,
-            grants=grants, by=by,
-        )  # fmt: skip
-        try:
-            record = self._store().append(kind, ANSWERS, payload)
-        except EventStoreError as exc:
-            raise PermissionStoreError(f"the answer could not be recorded: {exc}") from exc
+        record's number and kind. ValueError if it cannot be answered so: one withdrawn or
+        superseded before it, as an answer and a supersession decide in turn. Blocking."""
+        with self._deciding:
+            self.refresh()
+            kind, payload = prepare_answer(
+                self._approvals, seq, approve=approve, scope=scope, hours=hours, now=now,
+                grants=grants, by=by,
+            )  # fmt: skip
+            try:
+                record = self._store().append(kind, ANSWERS, payload)
+            except EventStoreError as exc:
+                raise PermissionStoreError(f"the answer could not be recorded: {exc}") from exc
         try:
             self.refresh()
         except PermissionStoreError as exc:
@@ -215,12 +220,35 @@ class Permissions:
         holds it, so that a failed read does not stop it; a second one is harmless.
         """
         del now  # a withdrawal has no expiry
-        try:
+        with self._deciding:
+            try:
+                self.refresh()
+            except PermissionStoreError as exc:
+                _log.warning("withdrawing request %d without reading the store: %s", seq, exc)
+            if self._approvals.withdrawn(seq):
+                return
+            self._withdraw(seq, reason, by)
+
+    def supersede(self, seq: int, by: int, now: datetime) -> None:
+        """Withdraw MCP request ``seq`` for ``by``, a later request of the same call under
+        another policy revision (CS-37), only while neither is answered or withdrawn: the
+        check and the withdrawal are one step, under the lock answers take, so a user's
+        answer and the supersession never both land. Whichever comes first decides, and the
+        other is refused: an answer after it names ``by``. ValueError when one is answered
+        or withdrawn. Blocking."""
+        del now  # a withdrawal has no expiry
+        with self._deciding:
             self.refresh()
-        except PermissionStoreError as exc:
-            _log.warning("withdrawing request %d without reading the store: %s", seq, exc)
-        if self._approvals.withdrawn(seq):
-            return
+            for number in (seq, by):
+                if self._approvals.answer_to(number) is not None or self._approvals.withdrawn(
+                    number
+                ):
+                    raise ValueError(f"request {number} is answered or withdrawn")
+            self._withdraw(seq, f"superseded by request {by}", None, superseded_by=by)
+
+    def _withdraw(
+        self, seq: int, reason: str, by: AnsweredBy | None, *, superseded_by: int | None = None
+    ) -> None:
         with self._lock:
             key = self._keys.get(seq)
         if key is None:
@@ -228,8 +256,9 @@ class Permissions:
             if request is None:
                 raise PermissionStoreError(f"request {seq} is not known: it cannot be withdrawn")
             key = request.key
+        payload = withdrawal_payload(seq, key, reason, by, superseded_by=superseded_by)
         try:
-            self._store().append(DENIAL, SOURCE, withdrawal_payload(seq, key, reason, by))
+            self._store().append(DENIAL, SOURCE, payload)
         except EventStoreError as exc:
             raise PermissionStoreError(f"request {seq} could not be withdrawn: {exc}") from exc
         try:

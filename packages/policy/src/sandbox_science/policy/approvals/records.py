@@ -197,6 +197,9 @@ class AnswerPayload(_Payload):
     withdrawn: Annotated[bool, BeforeValidator(lambda value: value is True)] = False
     grants: Annotated[tuple[GrantName, ...], Field(max_length=MAX_ANSWER_GRANTS)] = ()
     by: Annotated[AnsweredBy | None, BeforeValidator(_answerer)] = None
+    superseded_by: Integer | None = None
+    """For a withdrawal, the later request of the same call, under another policy revision,
+    that took its place (docs/specs/connector-sandboxes.md, CS-37)."""
 
     @model_validator(mode="after")
     def _scope(self) -> Self:
@@ -287,11 +290,16 @@ def answer_payload(
 
 
 def withdrawal_payload(
-    seq: int, key: RequestKey, reason: str, by: AnsweredBy | None = None
+    seq: int,
+    key: RequestKey,
+    reason: str,
+    by: AnsweredBy | None = None,
+    *,
+    superseded_by: int | None = None,
 ) -> dict[str, object]:
     """The payload of the denial with which the worker closes request ``seq`` for good,
     built from its key alone, so that no read of the store is needed, naming the user who
-    revoked its grant, if one did."""
+    revoked its grant, if one did, or the later request that superseded it."""
     payload: dict[str, object] = {
         "request_seq": seq,
         "scope": DEFAULT_SCOPES[key.kind],
@@ -302,4 +310,6 @@ def withdrawal_payload(
     }
     if by is not None:
         payload["by"] = by.payload()
+    if superseded_by is not None:
+        payload["superseded_by"] = superseded_by
     return payload

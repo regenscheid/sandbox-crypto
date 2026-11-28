@@ -45,6 +45,13 @@ def prepare_answer(
                 f"permission request {seq} was withdrawn: its provisioning operation has "
                 "ended, and its files can no longer be granted"
             )
+        later = approvals.superseded_by(seq)
+        if later is not None:
+            raise ValueError(
+                f"permission request {seq} was superseded by request {later}, the same call "
+                "under the project's new policy revision: the call waits on that one, so "
+                f"answer request {later}"
+            )
         raise ValueError(
             f"permission request {seq} was withdrawn when its grant was revoked; "
             "a new try asks again"

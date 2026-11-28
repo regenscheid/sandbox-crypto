@@ -174,10 +174,11 @@ class PermissionDesk:
             raise PermissionRequestError(
                 f"request {asked.by} is no later request of the call under another revision"
             )
-        for number in (seq, asked.by):
-            if self.permissions.answer(number) is not None or self.permissions.withdrawn(number):
-                raise PermissionRequestError(f"request {number} is answered or withdrawn")
-        self.permissions.withdraw(seq, f"superseded by request {asked.by}", now)
+        try:
+            # The check that both are unanswered, and the withdrawal, in one step (CS-37).
+            self.permissions.supersede(seq, asked.by, now)
+        except ValueError as exc:
+            raise PermissionRequestError(str(exc)) from None
         return PermissionSuperseded(seq=seq, by=asked.by)
 
     def _mcp_key(self, seq: int, project_id: str) -> dict[str, str | int]:
