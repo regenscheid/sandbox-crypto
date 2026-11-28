@@ -155,7 +155,11 @@ no placeholder             record; mcp_request(relay)          revision) ─► 
   connector token, which control compares in constant time with the one registered for the
   project; anything else is 404. One connection per project is current: another with the
   current token is refused (409) while it is connected, as a second runtime is
-  (`orchestrator/confinement/server.py:298-299`).
+  (`orchestrator/confinement/server.py:298-299`). *Since the review of C4 (2026-11-28):* a
+  connection that has not authenticated holds no socket for long: one that sends no
+  request, or too slow a one, is closed after `CONNECTING_SECONDS` (10 s), a refused upgrade
+  closes its connection, and an upgraded one that makes no handshake within
+  `HANDSHAKE_SECONDS` (30 s) is closed.
 - CS-10. **Registration and tokens.** The owner registers each connector with control: its
   project's token, one per connector sandbox, and the servers its connector serves (CS-22);
   a project that gets no server is registered with none, and has no token.
@@ -342,18 +346,22 @@ no placeholder             record; mcp_request(relay)          revision) ─► 
   given the services and control's status route, no longer one project
   (`launcher/parts.py:402-404`).
 - CS-25. **Owners.** On a host the launcher owns the connector sandboxes
-  (`launcher/connectors.py`, new), as it owns the runtime's (`launcher/orchestrator.py:340-375`).
-  In Kubernetes the runtime manager does (`launcher/runtime_manager/connectors.py`, new),
-  beside the runtime's sandbox (`launcher/runtime_manager/manager.py:629-664`), which amends
-  KRB-1 and its non-goals. Connector sandboxes exist only while the runtime's record does:
-  the owner creates a project's connector without an operator command whenever the runtime
-  has a record and the project's connector is missing, since a connector sandbox holds no
-  state a wrong creation could fork, and never otherwise, so `request stop --delete` (KRB-15)
-  ends them and nothing makes them again until a bootstrap. A connector record with no ID, or
-  whose name the gateway reports under another ID, blocks automatic action for its project
-  until the operator reconciles it, as KRB-17 does for the runtime's. The manager's records
-  are on its PVC under `connectors/<project>/`, and it holds connector tokens in memory only
-  until they are uploaded, never on its volume (CS-35).
+  (`launcher/connectors.py`, new), as it owns the runtime's
+  (`launcher/orchestrator.py:340-375`). In Kubernetes the runtime manager does
+  (`launcher/runtime_manager/connectors.py`, new), beside the runtime's sandbox
+  (`launcher/runtime_manager/manager.py:629-664`), which amends KRB-1 and its non-goals.
+  Connector sandboxes exist only while the runtime's record does: the owner creates a
+  project's connector without an operator command whenever the runtime has a record and the
+  project's connector is missing, since a connector sandbox holds no state a wrong creation
+  could fork, and never otherwise, so `request stop --delete` (KRB-15) ends them and nothing
+  makes them again until a bootstrap. A connector record with no ID, or whose name the
+  gateway reports under another ID, blocks automatic action for its project until the
+  operator reconciles it, as KRB-17 does for the runtime's, and for that project alone: on a
+  host the other projects' connectors start, `up` says which is blocked and why, `status`
+  shows it, and `down` keeps its sandbox until it can be confirmed (since the review of C4,
+  2026-11-28). The manager's records are on its PVC under `connectors/<project>/`, and it
+  holds connector tokens in memory only until they are uploaded, never on its volume
+  (CS-35).
 - CS-26. **Kubernetes.** The site file gets `[connectors]`, the connector sandboxes' Kata
   placement (`runtime_class_name`, `node_selector`, `requests`, `limits`; by default the
   runtime's class and selector and the sizes of CS-32). The site generator writes control's
@@ -402,7 +410,11 @@ no placeholder             record; mcp_request(relay)          revision) ─► 
     (CS-10), so control sends the old connector no new call, and only then binds the new
     sandbox, uploads its settings and token, runs it and lets it connect. A call meanwhile
     waits within `CONNECTOR_WAIT`. No call goes out under a superseded revision once the
-    owner has seen it, at most `FENCE_POLL` after the change;
+    owner has seen it, at most `FENCE_POLL` after the change. *Since the review of C4
+    (2026-11-28):* the owner registers the next token before it creates the new sandbox, so
+    the old connector serves nothing more even when no successor can be made: its calls
+    wait, then fail `connector_unavailable`, until the recovery makes one, and the owner's
+    log says the connector was not replaced;
   - a new **classification revision** creates first and switches when the new connector is
     connected: the old fence is never wider than the middleware's decision, which reads the
     binding at every call (`policy_middleware/evaluator.py:877`), so the switch only adds what
@@ -495,10 +507,16 @@ no placeholder             record; mcp_request(relay)          revision) ─► 
     (`connector_unavailable`: the project's connector sandbox is not running), and the run's
     `started` event and record say so (`orchestrator/connectors.py:399-437`, `:596-610`).
     After a wait that ran out, later waits for that project end at once until it connects.
+    A project whose registration is missing or cannot be read, as after a first start that
+    failed before its token was registered, is one whose connector is down: its runs are
+    offered the deployment's servers, which wait as above, and are listed once it connects
+    (since the review of C4, 2026-11-28).
   - `mcp_tools` lists such a server again when it is called after the connector has
     connected, at most once a minute, where a listing that failed for another reason is
     listed again once a run (`orchestrator/tools.py:961-978`): a replacement or a restart
-    costs a run no tools for longer than it lasts.
+    costs a run no tools for longer than it lasts. Each server has its own once: one whose
+    connector was down at the run's start, and that answered for it with a failure of its
+    own once connected, still gets its own try.
   - A call waits within `CONNECTOR_WAIT`, then fails `connector_unavailable` with nothing
     sent. A call whose answer is lost after it was sent, because its connector's connection
     was lost (`connector_lost`), is sent once more, and once only, on the project's next
@@ -675,27 +693,45 @@ connector project's services, and its check names that project, until C6. F9 and
 the real connector process through the OpenShell CLI's stand-in, each with the placeholders
 of its own sandbox's providers, behind a fake proxy in front of the real middleware.
 
-The independent review of C1 to C3 led to these, built on top of C4: a request waiting for
-a slot rereads the registration before it is sent, and has one `CONNECTOR_WAIT` for a
-connector and a slot of it, the next connector's after a supersession included; a request
-is said not sent only when the hub found no open, current connection before writing its
-frame, and a write that fails after that is `connector_lost`, since the transport may have
-taken the frame before a wait to drain failed; whether a connection was lost, or a request
-not sent, is the hub's word alone (`CONNECTION` in the error's data), never a kind a
-connector or a server names; a held call on the direct path keeps waiting on its first
-request, as before (CS-38); a server that was unreached is no longer so once its connector
-answered for it, whatever it said, and that listing is its one more try; the worker's check
-that both requests are unanswered and its withdrawal are one step under the lock answers
-take, and an answer to a superseded request names the one the call waits on; a listing
-finding its connector's slots all taken is `connector_busy`, its wait for a slot outside its
-own bound; one check at a time per project; a request for a server the connector does not
-serve is not sent, and a request during control's stop fails at once; a project whose
-registration is missing or unreadable is told its connector is unavailable
-(`connector_unavailable`), rather than offered servers whose listings could only fail; a
-connector's binary items are published and recorded as the connector's (`connector-mcp`);
-and the connector process ends with one line, not a traceback. Until C6 the workspace
-shows no connector project's canary and offers no availability check on connector
-sandboxes: no deployment turns connectors on for its users before C6.
+The independent review of C1 to C3 led to these, built on top of C4: a request waiting for a
+slot rereads the registration before it is sent, and has one `CONNECTOR_WAIT` for a
+connector and a slot of it, the next connector's after a supersession included; a request is
+said not sent only when the hub found no open, current connection before writing its frame,
+and a write that fails after that is `connector_lost`, since the transport may have taken
+the frame before a wait to drain failed; whether a connection was lost, or a request not
+sent, is the hub's word alone (`CONNECTION` in the error's data), never a kind a connector
+or a server names; a held call on the direct path keeps waiting on its first request, as
+before (CS-38); a server that was unreached is no longer so once its connector answered for
+it, whatever it said; the worker's check that both requests are unanswered and its
+withdrawal are one step under the lock answers take, and an answer to a superseded request
+names the one the call waits on; a listing finding its connector's slots all taken is
+`connector_busy`, its wait for a slot outside its own bound; one check at a time per
+project; a request for a server the connector does not serve is not sent, and a request
+during control's stop fails at once; a connector's binary items are published and recorded
+as the connector's (`connector-mcp`); and the connector process ends with one line, not a
+traceback.
+
+The review of C4 led to these, built on top of it. One project's unexpected error, in its
+fence poll or its recovery, is caught and said for that project, and the others' polls and
+recoveries go on; a worker answer cut short is the launcher's error, not a crash; an early
+end of the watch over the connectors is said at once. A policy revision registers the next
+token before it creates the new sandbox (CS-29). A project's uncertain record blocks that
+project's connector alone (CS-25). A recovery that gave up says so in a closing line, and
+`status` shows each project's connector: running in its sandbox, recovering (attempt n of
+10) and why, blocked and why, not running, or none for a policy that leaves every server
+out. A project whose registration is missing or unreadable is one whose connector is down
+(CS-34), which replaces the review of C1 to C3's "connector unavailable" for it, and each
+server has its own one more try, so a listing made once its connector came back is no longer
+the try of a server its connector then answered for with a failure (CS-34). The middleware's
+command line answers a request only while it has not ended, its check and its record one
+store transaction (`EventStore.append_checked`), as the worker's answers, refusals and
+supersessions now are too: a request ends one way only, whichever process ends it, so the
+command line no longer answers an answered request again. The connector listener bounds
+connections that have not authenticated (CS-9). A classification that becomes readable later
+changes the fence, and `stop` deletes the connector token the launcher kept. Until C6 the
+workspace shows no connector project's canary and offers no availability check on connector
+sandboxes: this branch merges to `main` only after C6 and the C8 lab pass on real OpenShell,
+so the owner's instance does not get C4 before then.
 
 C1 to C3 had no production caller until C4 (working rule 1): they wait in stacked branches
 and merge with it. C4 follows the lab of CS-36, which has run; C5 follows C4; C6 follows C5; C7 follows C4
