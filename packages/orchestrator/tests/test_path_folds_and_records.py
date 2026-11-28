@@ -25,8 +25,9 @@ them; the workspace's run view says the same in its own test (``transcript.test.
 The last row walks a ``read_file`` of a returned task's file whose result a job's notice
 cuts as it rides on it (CM-12, PD-46): what the read register and the acceptance record.
 
-The tables walk the faults the third test run showed (2026-11-28): a fold applied after
-``plan_finish`` broke the final answer's cache (``folds.py:320-324``), loaded skill bodies
+The tables walk the faults the third test run showed (2026-11-28): a fold begun past the
+trigger and applied after ``plan_finish`` broke the final answer's cache (``folds.py:298-299``
+applied a kept fold at any safe point, ``320-324`` began one), loaded skill bodies
 dropped without a word (``skills/tool.py:318-325``), a watcher failure with no cause
 (``jobs.py:1061-1080``), and ``usage: []`` for usage the stored history kept
 (``harness.py:730``); and one the reviews found: a read the riding notices cut, recorded
