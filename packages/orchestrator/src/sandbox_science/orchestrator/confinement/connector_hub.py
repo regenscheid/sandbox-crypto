@@ -90,6 +90,12 @@ RELAY_SECONDS: Final = 1800.0
 """How long the host waits for the answer to one relayed MCP request, a call's own bound
 (``CALL_SECONDS``) and the publication of its binary results; a superseded connection is
 kept for its relays in flight as long."""
+HANDSHAKE_SECONDS: Final = 30.0
+"""How long a connection that presented its project's token may take to make its
+handshake before it is closed, so that it holds none of control's sockets for longer."""
+CONNECTING_SECONDS: Final = 10.0
+"""How long the connector listener keeps a connection that has made no request yet, or
+none since its last, before it closes it: a slow or idle client holds no socket longer."""
 RELEASE_SECONDS: Final = 5.0
 """How long the hub waits for a connector to take ``mcp_release``; it is a courtesy, since
 the connector forgets the least recently used relay's client anyway."""
@@ -188,6 +194,8 @@ class Link:
     since: datetime | None = None
     """When it made its handshake."""
     superseded_at: datetime | None = None
+    settled: asyncio.Event = field(default_factory=asyncio.Event)
+    """Set once it made its handshake, or ended."""
 
     @property
     def closed(self) -> bool:
@@ -256,20 +264,22 @@ class ConnectorHub:
         digest = _digest(supplied)
         registration = self.registration(project) if project in self._files else None
         if registration is None or not registration.presented(digest):
-            raise web.HTTPNotFound()
+            raise _closing(web.HTTPNotFound())
         if self._shared(project, digest):
             # Two projects registered with one token: neither connection could be told apart.
             _log.warning("project %s's connector token is registered for another project", project)
-            raise web.HTTPNotFound()
+            raise _closing(web.HTTPNotFound())
         if request.headers.get(CONTROL_HEADER) != str(CONTROL_PROTOCOL):
-            raise web.HTTPUnprocessableEntity(text="control protocol mismatch")
+            raise _closing(web.HTTPUnprocessableEntity(text="control protocol mismatch"))
         if self._closing:
-            raise web.HTTPServiceUnavailable(text="control service is stopping")
+            raise _closing(web.HTTPServiceUnavailable(text="control service is stopping"))
         if any(
             link.token == digest and not link.superseded and not link.closed
             for link in self._links[project]
         ):
-            raise web.HTTPConflict(text="a connector of this project already holds the token")
+            raise _closing(
+                web.HTTPConflict(text="a connector of this project already holds the token")
+            )
         socket = web.WebSocketResponse(max_msg_size=MAX_FRAME_BYTES, heartbeat=15)
         link = Link(project, digest, socket, slots=asyncio.Semaphore(self.calls))
         link.idle.set()
@@ -279,10 +289,19 @@ class ConnectorHub:
         self._links[project].append(link)
         try:
             await socket.prepare(request)
+            self._spawn(self._handshake_bound(link))
             await serve_socket(socket, link.channel)
         finally:
             self._ended(link)
         return socket
+
+    async def _handshake_bound(self, link: Link) -> None:
+        """Close a connection that makes no handshake within ``HANDSHAKE_SECONDS``."""
+        if await wait_or_sleep(self.clock, link.settled, HANDSHAKE_SECONDS):
+            return
+        if not link.ready and not link.closed:
+            _log.warning("project %s's connector made no handshake in time: closed", link.project)
+            await link.socket.close(code=WSCloseCode.POLICY_VIOLATION, message=b"no handshake")
 
     def _shared(self, project: str, digest: bytes) -> bool:
         """Whether another project's registration names the token of SHA-256 ``digest``."""
@@ -295,6 +314,7 @@ class ConnectorHub:
         return False
 
     def _ended(self, link: Link) -> None:
+        link.settled.set()
         links = self._links[link.project]
         if link in links:
             links.remove(link)
@@ -381,6 +401,7 @@ class ConnectorHub:
             raise TransportError("conflict", "connector project, image or servers mismatch")
         link.servers, link.ready = tuple(sorted(registration.servers)), True
         link.since = self.clock.now()
+        link.settled.set()
         previous = self._current.get(link.project)
         if previous is not None and previous is not link:
             self._supersede(previous)
@@ -687,6 +708,13 @@ class ProjectConnector:
     connected: bool
     since: datetime | None
     draining: tuple[Draining, ...] = ()
+
+
+def _closing(refusal: web.HTTPException) -> web.HTTPException:
+    """``refusal``, closing its connection once answered: a refused client keeps no socket
+    of the listener's open for its next try."""
+    refusal.force_close()
+    return refusal
 
 
 def _named(value: JsonValue) -> str | None:

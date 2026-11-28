@@ -36,6 +36,7 @@ from sandbox_science.contracts.permission_requests import (
 from sandbox_science.contracts.worker import PROTOCOL_HEADER, PROTOCOL_VERSION
 from sandbox_science.event_store import EventStore
 from sandbox_science.orchestrator import connectors as connectors_module
+from sandbox_science.orchestrator.confinement.connector_access import ConnectorAccess
 from sandbox_science.orchestrator.confinement.connector_calls import ConnectorMcpClient
 from sandbox_science.orchestrator.confinement.connector_hub import (
     CONNECTOR_WAIT,
@@ -208,7 +209,8 @@ async def test_a_server_whose_connector_came_back_failing_is_not_listed_again_ev
 ) -> None:
     """The connector is away at the run's start, then back with the server failing on its
     own: once the connector answered, whatever it said, the server waits on its connector no
-    more, and that listing was its one more try."""
+    more. It then has its own one more try, as a server that failed at the start has, and
+    no other (review of C4, should-fix 7)."""
     monkeypatch.setattr(connectors_module, "RELIST_SECONDS", 0.0)
     client = Unreached()
     found = Connectors(client, [SERVER], session="s-1", available=lambda: True)
@@ -218,9 +220,92 @@ async def test_a_server_whose_connector_came_back_failing_is_not_listed_again_ev
     assert await found.relist() == []
     assert (client.asked, found.unreached) == (2, set())
     assert found.failed[SERVER].startswith("server_error")
-    for _ in range(3):
+    assert await found.relist() == []  # its own one more try
+    assert client.asked == 3
+    for _ in range(2):
         assert await found.relist() == []
-    assert client.asked == 2
+    assert client.asked == 3
+
+
+class Failing:
+    """A client whose servers ``failing`` names fail on their own, and whose servers
+    ``away`` names wait on an absent connector until ``back``."""
+
+    def __init__(self, failing: set[str], away: set[str]) -> None:
+        self.failing, self.away = failing, away
+        self.back = False
+        self.asked: list[str] = []
+
+    async def request(
+        self,
+        server: str,
+        method: str,
+        params: Mapping[str, object],
+        *,
+        session: str,
+        run: str | None = None,
+    ) -> dict[str, Any]:
+        self.asked.append(server)
+        if server in self.away and not self.back:
+            raise ConnectorError(
+                "connector_unavailable", "the connector is not running", {CONNECTION: "unsent"}
+            )
+        if server in self.failing:
+            raise ConnectorError("server_error", "the MCP server answered an error (untrusted)")
+        return {"tools": [{"name": f"{server}_search", "inputSchema": {"type": "object"}}]}
+
+
+async def test_each_server_has_its_own_one_more_try(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Review of C4, should-fix 7: one server's retry is not another's. ``papers`` fails at
+    the run's start, ``crypto-research-mcp`` waits on its absent connector; the first
+    relisting retries one and reaches the other, which then fails on its own and still has
+    its own one more try."""
+    monkeypatch.setattr(connectors_module, "RELIST_SECONDS", 0.0)
+    client = Failing({"papers", SERVER}, {SERVER})
+    found = Connectors(client, ["papers", SERVER], session="s-1", available=lambda: True)
+    await found.load()
+    assert found.unreached == {SERVER}
+    assert client.asked.count("papers") == 3  # LIST_ATTEMPTS at the start
+    client.back = True
+    client.asked.clear()
+    assert await found.relist() == []
+    assert sorted(client.asked) == ["crypto-research-mcp", "papers"]
+    client.asked.clear()
+    assert await found.relist() == []
+    assert client.asked == [SERVER]  # its own one more try
+    client.asked.clear()
+    assert await found.relist() == []
+    assert client.asked == []
+
+
+async def test_a_run_whose_connector_is_not_registered_waits_and_lists_it_once_back(
+    control: Control,
+) -> None:
+    """Review of C4, must-fix 3 (CS-34): a project whose connector is not registered (its
+    first start failed before its token was) is one whose connector is down. A run waits
+    for it once, finds its servers ``connector_unavailable``, is not told the project has no
+    connector tools, and lists them once its connector is back."""
+    control.files["crypto"].unlink()
+    access = ConnectorAccess(control.host, control.hub, (SERVER,))
+    assert access.withheld("crypto") is None
+    offer = access.offer("crypto")
+    assert offer is not None
+    assert offer.ready is not None
+    async with attempt(control.host, "crypto"):
+        found = Connectors(
+            offer.client, list(offer.servers), session="s-1", run=RUNS[0], available=offer.available
+        )
+        ready = asyncio.ensure_future(offer.ready())
+        await eventually(lambda: control.clock.sleepers == 1)
+        control.clock.advance(CONNECTOR_WAIT)
+        assert await asyncio.wait_for(ready, 5) is False
+        await asyncio.wait_for(found.load(), 5)
+        assert found.unreached == {SERVER}
+        assert found.failed[SERVER].startswith("connector_unavailable")
+        register(control.files["crypto"], TOKENS["crypto"])
+        await control.connect("crypto")
+        assert await found.relist() == [SERVER]
+        assert READ_TOOL in found.tools
 
 
 class Held:

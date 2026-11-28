@@ -65,6 +65,7 @@ from sandbox_science.orchestrator.skills.embeddings import SkillVectors
 from sandbox_science.orchestrator.skills.store import SkillStore
 from sandbox_science.orchestrator.worker_client import WorkerClient
 
+from . import connector_hub
 from .canaries import RuntimeSource
 from .connector_access import ConnectorAccess
 from .connector_calls import RuntimeMcpClient
@@ -878,7 +879,8 @@ def _connector_hub(app: web.Application, settings: ControlSettings) -> Connector
     )
     listener = web.Application(client_max_size=MAX_FRAME_BYTES)
     listener.router.add_get("/connector", hub.accept)
-    runner = web.AppRunner(listener)
+    # A connection that makes no request, or a slow one, holds no socket for long.
+    runner = web.AppRunner(listener, keepalive_timeout=connector_hub.CONNECTING_SECONDS)
     worker: WorkerClient | None = None
     stop_canaries = asyncio.Event()
     canaries: asyncio.Task[None] | None = None

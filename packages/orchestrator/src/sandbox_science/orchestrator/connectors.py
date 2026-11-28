@@ -402,7 +402,8 @@ class Connectors:
         """The run's calls by server and tool, each counted by outcome: ``ok``, the
         error kind its record names, or ``unknown`` for one whose effect is unknown."""
         self.taken: set[str] = set()
-        self.retried = False
+        self.retried: set[str] = set()
+        """The servers whose own one more try in the run was made."""
         self.narrowed: set[str] = set()
         """Listed tools the narrowing leaves out: loading one is ``not_permitted``."""
         self.on_supersede = on_supersede
@@ -432,15 +433,16 @@ class Connectors:
 
     async def relist(self) -> list[str]:
         """List once more each server whose listing failed: once in the run for a failure of
-        the server's, and, for one its project's connector was not connected for (CS-34),
-        whenever it is connected now, at most once every ``RELIST_SECONDS``, which is that
-        server's one more try should its connector answer for it with a failure of its
-        own. The servers that answered now, whose tools join the index."""
-        due = [server for server in self.failed if server not in self.unreached]
-        if self.retried:
-            due = []
-        elif due:
-            self.retried = True
+        the server's own, each server its own try, and, for one its project's connector was
+        not connected for (CS-34), whenever it is connected now, at most once every
+        ``RELIST_SECONDS``, which leaves it its own try should its connector then answer
+        for it with a failure. The servers that answered now, whose tools join the index."""
+        due = [
+            server
+            for server in self.failed
+            if server not in self.unreached and server not in self.retried
+        ]
+        self.retried.update(due)
         waiting = [server for server in self.failed if server in self.unreached]
         now = asyncio.get_running_loop().time()
         if (
@@ -451,7 +453,6 @@ class Connectors:
         ):
             self.relisted_at = now
             due.extend(waiting)
-            self.retried = True
         if not due:
             return []
         listings: dict[str, list[tuple[str, dict[str, Any]]]] = {}

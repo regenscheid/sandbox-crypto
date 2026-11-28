@@ -37,12 +37,12 @@ from pydantic import JsonValue, ValidationError
 
 from sandbox_science.contracts.worker import PROTOCOL_HEADER, PROTOCOL_VERSION
 from sandbox_science.event_store import EventStore
+from sandbox_science.orchestrator.confinement import connector_hub
 from sandbox_science.orchestrator.confinement.canaries import DirectServerSettings
 from sandbox_science.orchestrator.confinement.connector import ConnectorSettings, serve
 from sandbox_science.orchestrator.confinement.connector_access import (
     LEFT_OUT,
     NOT_CONFIGURED,
-    UNREGISTERED,
     ConnectorAccess,
 )
 from sandbox_science.orchestrator.confinement.connector_calls import ConnectorMcpClient
@@ -50,6 +50,7 @@ from sandbox_science.orchestrator.confinement.connector_hub import (
     CONNECTOR_CALLS,
     CONNECTOR_HEADER,
     CONNECTOR_WAIT,
+    HANDSHAKE_SECONDS,
     MAX_REGISTRATION_BYTES,
     RELAY_SECONDS,
     ConnectorHub,
@@ -1069,6 +1070,17 @@ async def test_a_request_fails_at_once_while_control_stops(control: Control) -> 
     assert control.clock.sleepers == 0
 
 
+async def test_a_connection_that_never_makes_its_handshake_is_closed(control: Control) -> None:
+    """Review of C4, a nit: a connection holding its project's token that does not make its
+    handshake within ``HANDSHAKE_SECONDS`` is closed, so it holds no socket of control's."""
+    slow = await control.connect("crypto", hello=False)
+    await eventually(lambda: control.clock.sleepers >= 1)
+    control.clock.advance(HANDSHAKE_SECONDS)
+    await eventually(lambda: slow.closed)
+    assert control.hub.current("crypto") is None
+    await control.connect("crypto")  # the token connects again, and handshakes
+
+
 async def test_a_busy_connector_is_said_busy_to_a_listing_not_slow(control: Control) -> None:
     """A canary's or a check's listing finds every slot of its connector taken: busy, after
     its wait for one, which its own listing bound leaves out."""
@@ -1193,9 +1205,10 @@ async def test_each_project_is_offered_the_servers_registered_for_its_connector(
     tmp_path: Path,
 ) -> None:
     """CS-22: a project registered with servers is offered those, in the deployment's order;
-    one registered with none, or named for none, gets no connector, and says why; one not
-    registered yet, or whose registration cannot be read, is told its connector is
-    unavailable, rather than offered servers whose listings could only fail."""
+    one registered with none, or named for none, gets no connector, and says why. One not
+    registered yet, or whose registration cannot be read, is one whose connector is down
+    (CS-34): it is offered the deployment's servers, which wait for its connector, and is
+    never told it has no connector tools (review of C4, must-fix 3)."""
     files = {project: tmp_path / f"{project}.json" for project in (*PROJECTS, "quantum")}
     register(files["crypto"], TOKENS["crypto"], (SERVER, "papers"))
     register(files["lattice"], None, ())
@@ -1208,10 +1221,11 @@ async def test_each_project_is_offered_the_servers_registered_for_its_connector(
     assert isinstance(offer.client, ConnectorMcpClient)
     assert offer.client.project == "crypto"
     assert access.withheld("crypto") is None
-    assert (access.offer("quantum"), access.withheld("quantum")) == (None, UNREGISTERED)
-    assert "not registered" in access.why("quantum")
+    assert access.served("quantum") == ("papers", SERVER, "patents")
+    assert access.withheld("quantum") is None
     files["crypto"].chmod(0o644)  # a registration control cannot take
-    assert (access.offer("crypto"), access.withheld("crypto")) == (None, UNREGISTERED)
+    assert access.served("crypto") == ("papers", SERVER, "patents")
+    assert access.withheld("crypto") is None
     files["crypto"].chmod(0o600)
     assert (access.offer("lattice"), access.withheld("lattice")) == (None, LEFT_OUT)
     assert (access.offer("other"), access.withheld("other")) == (None, NOT_CONFIGURED)
@@ -1340,6 +1354,53 @@ async def test_control_serves_connectors_on_their_own_listener(tmp_path: Path) -
             finally:
                 await crypto.close()
                 await session.close()
+
+
+async def test_the_connector_listener_holds_no_unauthenticated_connection_for_long(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The listener takes connections from wherever its port is reachable, before any
+    token: one that sends no request, or too slow a one, is closed once
+    ``CONNECTING_SECONDS`` pass, and a refused upgrade closes its connection rather than
+    keeping it alive, so connections that never authenticate hold no socket for long (the
+    upgraded ones are bounded by ``HANDSHAKE_SECONDS``, one per token)."""
+    monkeypatch.setattr(connector_hub, "CONNECTING_SECONDS", 0.5)
+
+    async def worker_route(request: web.Request) -> web.Response:
+        del request
+        return web.json_response(
+            {"protocol": PROTOCOL_VERSION, "ready": True},
+            headers={PROTOCOL_HEADER: str(PROTOCOL_VERSION)},
+        )
+
+    worker = web.Application()
+    worker.router.add_route("*", "/{tail:.*}", worker_route)
+    port = unused_port()
+    async with TestServer(worker) as backend:
+        settings = control_settings(
+            tmp_path,
+            worker=str(backend.make_url("")),
+            **connector_settings(tmp_path, f"127.0.0.1:{port}"),
+        )
+        async with TestClient(TestServer(create_app(settings))):
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            try:
+                assert await asyncio.wait_for(reader.read(), 10) == b""  # closed, unasked
+            finally:
+                writer.close()
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            try:
+                writer.write(
+                    b"GET /connector HTTP/1.1\r\nHost: control\r\nConnection: keep-alive\r\n"
+                    b"Authorization: Bearer test-not-a-connector-token\r\n\r\n"
+                )
+                await writer.drain()
+                answer = await asyncio.wait_for(reader.read(), 10)  # to the server's close
+            finally:
+                writer.close()
+    head = answer.partition(b"\r\n\r\n")[0].lower()
+    assert head.startswith(b"http/1.1 4"), head
+    assert b"connection: close" in head
 
 
 @dataclass
