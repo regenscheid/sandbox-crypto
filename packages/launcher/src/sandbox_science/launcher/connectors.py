@@ -275,8 +275,9 @@ async def delete_recorded(
 def states(config: LauncherConfig, layout: Layout) -> dict[str, str]:
     """Each connector project's connector as the state directory shows it, for ``status``:
     blocked, and why; with no connector, its policy leaving every server out; recovering,
-    within its bound until it has run a minute, in the sandbox recorded if one is, and why;
-    running in its recorded sandbox; or not running."""
+    while an attempt is under way or the last one failed, in the sandbox recorded if one
+    is, and why; running in its recorded sandbox, an attempt that succeeded included, which
+    the bound counts until it has run a minute; or not running."""
     shown: dict[str, str] = {}
     sandboxes_of = recorded(layout)
     for project in config.connector_projects():
@@ -291,7 +292,7 @@ def states(config: LauncherConfig, layout: Layout) -> dict[str, str]:
             shown[project] = f"blocked{after}: {found.error or 'see the launcher log'}"
         elif _registered_none(directory / "registration.json"):
             shown[project] = "no connector: its policy leaves every server out"
-        elif found is not None and found.attempts:
+        elif found is not None and found.attempts and (found.pending or found.error):
             where = f" in {names}" if names else ""
             why = f": {found.error}" if found.error else ""
             shown[project] = f"recovering{where}, attempt {found.attempts}/10{why}"

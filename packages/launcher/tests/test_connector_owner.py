@@ -431,6 +431,41 @@ async def test_a_connector_that_never_started_is_made_again_within_the_bound(
     ]
 
 
+async def test_a_connector_attached_again_is_said_to_run_at_once(sites: Sites) -> None:
+    """Re-check of C4, item 4: crypto's connector process ends, and its recovery attaches it
+    again to its sandbox; status says it runs from then on, not "recovering" for the minute
+    the recovery's bound keeps the attempt, while that bound still counts it."""
+    site = sites()
+    clock = FakeClock()
+    owner = site.owner(clock=clock)
+    await owner.start()
+    held = owner.held["crypto"]
+    first = held.running
+    assert first is not None
+    journal = site.layout.root / "connectors" / "crypto" / "infrastructure-recovery.json"
+
+    def attached() -> RecoveryState | None:
+        running = owner.held["crypto"].running
+        if running is None or running is first or running.process.returncode is not None:
+            return None
+        try:
+            found = RecoveryState.model_validate_json(journal.read_bytes())
+        except (OSError, ValidationError):
+            return None
+        return None if found.pending else found
+
+    async with keeping(site, owner):
+        first.process.terminate()
+        deadline = time.monotonic() + 60
+        while (found := attached()) is None:
+            assert time.monotonic() < deadline, site.said[-3:]
+            clock.advance(31)
+            await asyncio.sleep(0.1)
+        assert (found.attempts, found.error) == (1, None)  # the bound still counts it
+        shown = connectors.states(site.config, site.layout)
+        assert shown["crypto"] == f"running in {held.owned.name}"
+
+
 async def test_a_connector_whose_sandbox_keeps_failing_is_tried_ten_times_at_most(
     sites: Sites,
 ) -> None:
