@@ -657,6 +657,9 @@ class Watched:
 
 
 def ended_then_fine(harness: Harness) -> Reply:
+    """The watcher's answer that the job is fine, given once the job has ended: the wait
+    ends as the job does, woken by nothing the watcher said."""
+
     async def end() -> None:
         await harness.end_job()
 
