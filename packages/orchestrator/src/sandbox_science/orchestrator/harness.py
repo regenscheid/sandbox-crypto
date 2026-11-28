@@ -2611,11 +2611,14 @@ def _refit(toolbox: Toolbox, discovery: SkillDiscovery | None, view: View) -> No
 
 
 def _unheld(toolbox: Toolbox, view: View) -> tuple[tuple[str, str], ...]:
-    """The skills the run had loaded whose bodies ``view``, a rebuilt one, no longer holds,
-    each with its revision: its state block names them (CM-29b)."""
+    """The skills a fold or a stub took out of ``view``, a rebuilt one, and no load gave
+    again, at any rebuild and in any run (``View.removed``), each with its revision, but
+    those the system message gives: its state block names them (CM-29b). None for a run
+    without the skills tool, whose load the line names."""
     if toolbox.skills is None:
         return ()
-    return tuple((found.qualified, found.revision) for found in toolbox.skills.unheld(view.loaded))
+    start = toolbox.skills.start
+    return tuple((skill, revision) for skill, revision in view.removed if skill not in start)
 
 
 def _skills(

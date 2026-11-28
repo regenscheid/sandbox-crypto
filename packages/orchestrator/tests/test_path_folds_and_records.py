@@ -667,6 +667,37 @@ async def stubbed_in_this_run(harness: Harness, skill: str) -> RunRecord:
     return record
 
 
+FAR: Final = (100, 4_000)
+"""Seeded earlier calls, and their results' characters, that put a main run's first call
+far past ``ROOMY``'s wall, about 141,000 tokens, in results too small to stub: each fold
+frees about a chunk, so that its safe point folds again and again."""
+
+
+async def folded_again_at_one_safe_point(harness: Harness, skill: str) -> RunRecord:
+    """An earlier run loaded ``LOADED``; this run's first call is far past the wall, and
+    its safe point folds again and again, the first fold taking the span that holds the
+    load: the state block the call is sent, the last rebuild's, names it all the same. The
+    run then loads ``skill``."""
+    await harness.run("run-0", [Reply(calls=[load(LOADED)]), Reply("Loaded.")])
+    seed(harness, *FAR)
+    record = await harness.run("run-1", [Reply(calls=[load(skill)]), Reply("Done.")], options=ROOMY)
+    assert estimates(record)[0] > WALL, estimates(record)
+    assert len(folds(record)["folds"]) >= 2, folds(record)["folds"]
+    return record
+
+
+async def named_in_the_next_run(harness: Harness, skill: str) -> RunRecord:
+    """An earlier run loaded ``LOADED``; the next run's first call folds the span that
+    holds it, and that run answers without loading it again; the run after that starts
+    from the folded view, and its start's state block names the skill. It then loads
+    ``skill``."""
+    await harness.run("run-0", [Reply(calls=[load(LOADED)]), Reply("Loaded.")])
+    seed(harness, OVER)
+    first = await harness.run("run-1", [Reply("Noted.")], options=ROOMY)
+    assert folds(first)["folds"]
+    return await harness.run("run-2", [Reply(calls=[load(skill)]), Reply("Done.")], options=ROOMY)
+
+
 @dataclass(frozen=True)
 class Skills:
     """A run whose view folds, the skill it had loaded, the call after the fold, and what
@@ -680,12 +711,19 @@ class Skills:
     """The call after the fold, by its index among the run's calls."""
     named: bool
     whole: bool
+    folded_here: bool = True
+    """Whether the run itself folded, so that its fold events list the skill; else an
+    earlier run's fold took it."""
 
 
 SKILLS: Final[tuple[Skills, ...]] = (
     Skills("loaded_by_an_earlier_run", loaded_by_an_earlier_run, LOADED, 0, True, True),
     Skills("stubbed_in_this_run", stubbed_in_this_run, LOADED, 2, True, True),
     Skills("given_at_the_start", loaded_by_an_earlier_run, AT_START, 0, False, False),
+    Skills("folded_again_at_one_safe_point", folded_again_at_one_safe_point, LOADED, 0, True, True),
+    Skills(
+        "named_in_the_next_run", named_in_the_next_run, LOADED, 0, True, True, folded_here=False
+    ),
 )
 
 
@@ -705,10 +743,12 @@ def given_at_start(harness: Harness, skill: str) -> None:
 async def test_a_fold_says_which_loaded_skills_it_took(
     harness: Harness, row: Skills, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """CM-29b, SK-12, SK-38: a body a fold or a stub takes out of the view is named in that
-    rebuild's state block, with its revision, as loading whole again, and the fold's record
-    lists it; loading it again gives it whole. A body the system message gives stays
-    loaded through the fold: it is not named, and loading it again gives the short note."""
+    """CM-29b, SK-12, SK-38: a body a fold or a stub takes out of the view is named in every
+    state block from then on, with its revision, as loading whole again, until a load gives
+    it again: at a safe point that folds again and again, and at a later run's start (the
+    review of lane K5), and each fold's record lists it; loading it again gives it whole. A
+    body the system message gives stays loaded through the fold: it is not named, and
+    loading it again gives the short note."""
     monkeypatch.setattr(builtin, "ROOT", SHIPPED)
     harness.gateway.per_token = 4.0
     given_at_start(harness, AT_START)
@@ -731,13 +771,34 @@ async def test_a_fold_says_which_loaded_skills_it_took(
         assert result.startswith(f"{row.skill} is already loaded"), result[:300]
         revision = None
     applied = [e for e in events(harness, record) if e.get("fold")]
+    assert bool(applied) is row.folded_here, applied
     if row.named:
         assert f"{row.skill} at {revision}" in block
         assert "load gives each whole again" in block
-        assert applied[0]["skills"] == [row.skill]
+        # Each rebuild's state block names it until the load gives it again, and each
+        # fold's event until then lists it.
+        listed = [e for e in applied if e.get("skills")]
+        assert all(e["skills"] == [row.skill] for e in listed), applied
+        assert applied[:1] == listed[:1], applied
+        if row.name == "folded_again_at_one_safe_point":
+            assert len(listed) >= 2, applied  # folds of the one safe point
+            assert len(applied) > len(listed), applied  # and one after the load
+            assert row.skill not in state_block(harness.gateway.main[-1])
     else:
         assert row.skill not in block
         assert row.skill not in applied[0].get("skills", [])
+
+
+def state_block(request: Sequence[Message]) -> str:
+    """The state block a request carries, or nothing."""
+    return next(
+        (
+            body(str(m["content"]))
+            for m in request
+            if body(str(m.get("content", ""))).startswith(STATE_BLOCK.text)
+        ),
+        "",
+    )
 
 
 # --- The table: a watcher check that fails (docs/BACKGROUND-JOBS.md) --------------------

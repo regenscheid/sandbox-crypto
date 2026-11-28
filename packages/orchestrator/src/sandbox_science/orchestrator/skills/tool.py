@@ -58,10 +58,11 @@ MAX_READ: Final = 64 * 1024
 MAX_FOUND: Final = 8
 NAME: Final = "skills"
 _GIVEN: Final = re.compile(
-    r"^(\S+) at \S+, body SHA-256 ([0-9a-f]{64})[^\n]*\n<skill-(\w+)>\n(.*?)\n</skill-\3>",
+    r"^(\S+) at (\S+), body SHA-256 ([0-9a-f]{64})[^\n]*\n<skill-(\w+)>\n(.*?)\n</skill-\4>",
     re.MULTILINE | re.DOTALL,
 )
-"""A body as ``_load`` gives it: its head, then the body between its markers."""
+"""A body as ``_load`` gives it: its head, with the skill's ID and revision, then the body
+between its markers."""
 SPEC: Final = ToolSpec(
     NAME,
     "Search, load and read the skills the system message lists. search: words for the work, "
@@ -328,18 +329,6 @@ class SkillTool:
         self.loaded = self.held | {skill: sha256 for skill, (sha256, _) in self.start.items()}
         self.chars = sum(chars for _, chars in (*self.start.values(), *held.values()))
 
-    def unheld(self, bodies: Mapping[str, tuple[str, int]]) -> list[Entry]:
-        """The skills the run counts as loaded whose bodies ``bodies``, a rebuilt view's, no
-        longer holds, but for those the system message gives: a fold or a stub took them
-        out of the view, and they load whole again (CM-29b)."""
-        return [
-            self.by_id[skill]
-            for skill, sha256 in self.loaded.items()
-            if skill not in self.start
-            and skill in self.by_id
-            and bodies.get(skill, ("", 0))[0] != sha256
-        ]
-
     async def _stage(self, loads: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Stage the packs of the skills just loaded that have helper code, once a pack
         (SK-16); a staging that fails leaves the load as it is, and says so."""
@@ -478,8 +467,18 @@ def given(results: Iterable[str]) -> dict[str, tuple[str, int]]:
     SHA-256 and characters, the latest when one was given twice."""
     found: dict[str, tuple[str, int]] = {}
     for text in results:
-        for skill, sha256, _, body in _GIVEN.findall(text):
+        for skill, _, sha256, _, body in _GIVEN.findall(text):
             found[skill] = (sha256, len(body))
+    return found
+
+
+def given_at(results: Iterable[str]) -> dict[str, tuple[str, str]]:
+    """The bodies the ``skills`` tool gave in these results, by skill: each one's revision
+    and body SHA-256, the latest when one was given twice."""
+    found: dict[str, tuple[str, str]] = {}
+    for text in results:
+        for skill, revision, sha256, _, _ in _GIVEN.findall(text):
+            found[skill] = (revision, sha256)
     return found
 
 

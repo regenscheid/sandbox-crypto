@@ -206,8 +206,10 @@ class Folder:
         self.events: Callable[[Json], Awaitable[None]] | None = None
         self.refit: Callable[[View], None] | None = None
         self.unheld: Callable[[View], Sequence[tuple[str, str]]] | None = None
-        """The skills the run had loaded that a rebuilt view no longer holds, each with its
-        revision, which that view's state block names (CM-29b); the harness sets it."""
+        """The loaded skills a rebuilt view no longer holds, at that rebuild or an earlier
+        one and in this run or an earlier one (``View.removed``), but the run's start
+        bodies, each with its revision, which that view's state block names (CM-29b); the
+        harness sets it, and without it the view's ``removed`` are named."""
         self.dropped: tuple[tuple[str, str], ...] = ()
         """Those the last rebuild named."""
         self.specs: Callable[[], Sequence[ToolSpec]] = tuple
@@ -741,7 +743,7 @@ class Folder:
             made["attempts"] = list(done.attempts)
         if done is not None and done.proposed is not None:
             made["proposals"] = done.proposed
-        if self.dropped:  # the loaded skills whose text this fold took (CM-29b)
+        if self.dropped:  # the loaded skills its state block names as taken (CM-29b)
             made["skills"] = [skill for skill, _ in self.dropped]
         self.folds.append(made)
         await self._event({**made, "calls": calls} if calls else made)
@@ -905,7 +907,7 @@ class Folder:
         per_token = self.per_token(point)
         digest = await threaded(self._digested, per_token)
         view = await threaded(self._view, per_token, digest)
-        self.dropped = tuple(self.unheld(view)) if self.unheld is not None else ()
+        self.dropped = tuple(self.unheld(view)) if self.unheld is not None else view.removed
         view = await settle(
             view,
             self.archive,
