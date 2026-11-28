@@ -331,9 +331,10 @@ no placeholder             record; mcp_request(relay)          revision) ─► 
   `"policy"` when its policy, the floor or the pool ceiling leaves them all out, in place of
   `other_project` (`orchestrator/harness.py:440-455`, `:2315-2325`).
 - CS-23. **Control's settings.** `control.json`'s `connectors` (the servers, `about`, `index`,
-  the connector projects, the listener and the canaries' interval, `canaries.interval`,
-  whose first run waits `CONNECTOR_WAIT` for the connectors to connect) replaces `direct` and
-  `canaries.project` (`orchestrator/confinement/server.py:99-116`). `McpAccess`
+  the connector projects, each with its registration file and its own servers as the
+  deployment's config names them for it, the listener and the canaries' interval,
+  `canaries.interval`, whose first run waits `CONNECTOR_WAIT` for the connectors to connect)
+  replaces `direct` and `canaries.project` (`orchestrator/confinement/server.py:99-116`). `McpAccess`
   (`orchestrator/harness.py:419-437`) names, per project, the servers its connector serves and
   the classes' source (`WorkerToolClasses`, `orchestrator/confinement/listings.py:160`, made
   for the run's project rather than once for `direct.project`,
@@ -414,7 +415,8 @@ no placeholder             record; mcp_request(relay)          revision) ─► 
     (2026-11-28):* the owner registers the next token before it creates the new sandbox, so
     the old connector serves nothing more even when no successor can be made: its calls
     wait, then fail `connector_unavailable`, until the recovery makes one, and the owner's
-    log says the connector was not replaced;
+    log says the connector was not replaced. The poll tries each new set of revisions once:
+    every further try is the recovery's, within its bound (re-check of C4);
   - a new **classification revision** creates first and switches when the new connector is
     connected: the old fence is never wider than the middleware's decision, which reads the
     binding at every call (`policy_middleware/evaluator.py:877`), so the switch only adds what
@@ -509,8 +511,9 @@ no placeholder             record; mcp_request(relay)          revision) ─► 
     After a wait that ran out, later waits for that project end at once until it connects.
     A project whose registration is missing or cannot be read, as after a first start that
     failed before its token was registered, is one whose connector is down: its runs are
-    offered the deployment's servers, which wait as above, and are listed once it connects
-    (since the review of C4, 2026-11-28).
+    offered its own servers, as the deployment's config names them for it (CS-23), which
+    wait as above, and are listed once it connects (since the review of C4 and its
+    re-check, 2026-11-28).
   - `mcp_tools` lists such a server again when it is called after the connector has
     connected, at most once a minute, where a listing that failed for another reason is
     listed again once a run (`orchestrator/tools.py:961-978`): a replacement or a restart
@@ -723,15 +726,24 @@ out. A project whose registration is missing or unreadable is one whose connecto
 (CS-34), which replaces the review of C1 to C3's "connector unavailable" for it, and each
 server has its own one more try, so a listing made once its connector came back is no longer
 the try of a server its connector then answered for with a failure (CS-34). The middleware's
-command line answers a request only while it has not ended, its check and its record one
-store transaction (`EventStore.append_checked`), as the worker's answers, refusals and
-supersessions now are too: a request ends one way only, whichever process ends it, so the
-command line no longer answers an answered request again. The connector listener bounds
+command line and the worker each decide on what they read and again in the store transaction
+that records the ending (`EventStore.append_checked`), so two writers never both win a race:
+the operator's newest answer still decides (D76), but an ending stored after the command
+line read the store refuses its answer, and the worker's answers, refusals and supersessions
+refuse a request answered already, whoever answered it. The connector listener bounds
 connections that have not authenticated (CS-9). A classification that becomes readable later
 changes the fence, and `stop` deletes the connector token the launcher kept. Until C6 the
 workspace shows no connector project's canary and offers no availability check on connector
 sandboxes: this branch merges to `main` only after C6 and the C8 lab pass on real OpenShell,
 so the owner's instance does not get C4 before then.
+
+The re-check of C4 led to these: the operator's answers keep D76, as above, rather than
+ending a request for good; a running connector whose successor cannot be made is tried by
+the poll once for each set of revisions, every further try being the recovery's, within its
+bound (CS-29), where each try had restarted that bound by keeping the project busy; a
+project not registered is offered its own servers (CS-34); and `status` says a connector
+that its recovery attached again runs, while the bound still counts the attempt until it has
+run a minute.
 
 C1 to C3 had no production caller until C4 (working rule 1): they wait in stacked branches
 and merge with it. C4 follows the lab of CS-36, which has run; C5 follows C4; C6 follows C5; C7 follows C4
