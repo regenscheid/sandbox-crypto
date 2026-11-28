@@ -337,6 +337,11 @@ the stored history for every call made it about 0.5 ms an answer on a developer'
 machine, and on the cluster about 12 ms; kept as it is sent, about 0.02 ms."""
 LONG_RUN: Final = 320
 """The answers of the long run: more than 300, as the cluster's runs reach."""
+LONG_RUN_SECONDS: Final = 900
+"""The long run's own time limit, past the suite's 300 s: it takes about 230 s alone on two
+CPUs, and about 420 s on a machine whose load is 44. Its timeout ends the test's process
+(``method="thread"``), as CI's does, so that an xdist worker stuck in it cannot hang the
+session: xdist reports the worker crashed, and goes on."""
 _EDGE: Final = 70
 """The calls of the run's first and last stretches whose medians the slope compares, the
 first stretch after the run's first 20."""
@@ -373,6 +378,7 @@ def journal(harness: Harness) -> list[ModelUsage]:
     return [ModelUsage.model_validate_json(row[0]) for row in rows]
 
 
+@pytest.mark.timeout(LONG_RUN_SECONDS, method="thread")
 async def test_the_platforms_time_before_a_call_stays_flat_over_a_long_run_of_realistic_answers(
     long_harness: Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -4,19 +4,22 @@ history. A legacy auxiliary row whose charge an observed canonical call holds is
 out of the spend (``materializations.fallback``); those rows are found once for the
 query, where they were searched again for each row in the window, which read the
 project's observations for every review call of a long run's day. The rows and the
-gate's answer are the row-by-row search's, which ``REFERENCE`` keeps as it was."""
+gate's answer are the row-by-row search's, which ``reference`` keeps as it was; the
+query's plan, as SQLite gives it, has each table's search run once (``paid_searches``)."""
 
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Iterator
 from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
 
+from sandbox_science.orchestrator import runstate
 from sandbox_science.orchestrator.continuity import materializations
 from sandbox_science.orchestrator.continuity.materializations import Table, link
 from sandbox_science.orchestrator.continuity.records import WorkRecords, authority
@@ -211,3 +214,46 @@ def test_the_gate_answers_as_the_row_by_row_search_did(
         with monkeypatch.context() as before:
             before.setattr(materializations, "fallback", reference)
             assert answer == (state.cost_gate("p", now), state.unpriced_calls("p", now - WINDOW))
+
+
+def paid_searches(projects: ProjectStore, since: datetime | None) -> list[str]:
+    """How the gate's usage query runs each search of the observations that hold a
+    legacy row's charge (``paid``, the fallbacks'): the subquery steps of its plan, as
+    ``EXPLAIN QUERY PLAN`` names them, whose own steps read those observations."""
+    query, values = runstate._run_usage("p", since)
+    with projects.control.read() as tx:
+        steps = [
+            (int(row[0]), int(row[1]), str(row[3]))
+            for row in tx.sql.execute(f"EXPLAIN QUERY PLAN {query}", values)
+        ]
+    below: defaultdict[int, list[int]] = defaultdict(list)
+    for step, parent, _ in steps:
+        below[parent].append(step)
+    detail = {step: text for step, _, text in steps}
+
+    def reads_paid(step: int) -> bool:
+        return any(
+            re.match(r"(SEARCH|SCAN) paid\b", detail[child]) or reads_paid(child)
+            for child in below[step]
+        )
+
+    return [text for step, _, text in steps if "SUBQUERY" in text and reads_paid(step)]
+
+
+@pytest.mark.parametrize("hours", [None, 6])
+def test_each_fallback_searches_the_observations_once_for_the_query(
+    projects: ProjectStore, monkeypatch: pytest.MonkeyPatch, hours: int | None
+) -> None:
+    """Each of the four legacy tables' fallbacks searches the project's observations once
+    for the query (a ``LIST SUBQUERY``), never again for each of its rows (a ``CORRELATED
+    SCALAR SUBQUERY``), as the row-by-row search did, which the plan shows too."""
+    history(projects)
+    since = None if hours is None else START + timedelta(hours=hours)
+    found = paid_searches(projects, since)
+    assert len(found) == len(KINDS), found
+    assert all(re.fullmatch(r"LIST SUBQUERY \d+", text) for text in found), found
+    with monkeypatch.context() as before:
+        before.setattr(materializations, "fallback", reference)
+        row_by_row = paid_searches(projects, since)
+    assert len(row_by_row) == len(KINDS), row_by_row
+    assert all(text.startswith("CORRELATED SCALAR SUBQUERY") for text in row_by_row), row_by_row
