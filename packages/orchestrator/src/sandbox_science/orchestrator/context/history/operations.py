@@ -126,23 +126,27 @@ class ToolJournal:
             ).fetchall()
         return [PendingTool(*row) for row in rows]
 
-    def unanswered(self, project: str, session: str, run: str) -> dict[ToolCall, str]:
-        """The run's calls whose intent has no recorded result, each as its intent keeps it,
-        with its operation: the calls a Stop cut off as they ran, at most a reply's. One
-        page, as ``pending`` reads it."""
-        with self.control.read() as tx:
-            rows = tx.sql.execute(
-                "SELECT i.operation_id,i.call_id,i.tool,i.arguments FROM tool_intents i "
-                "WHERE i.project=? AND i.session=? AND i.run=? AND NOT EXISTS "
-                "(SELECT 1 FROM archive_tool_records r WHERE r.project=i.project "
-                "AND r.session=i.session AND r.run=i.run AND r.operation_id=i.operation_id) "
-                "ORDER BY i.seq LIMIT ?",
-                (project, session, run, PAGE),
-            ).fetchall()
-        return {
-            ToolCall(str(call), str(tool), str(arguments)): str(operation)
-            for operation, call, tool, arguments in rows
-        }
+    def unanswered(self, project: str, session: str, run: str) -> dict[str, str]:
+        """The run's calls whose intent has no recorded result, by call ID, each with its
+        operation: the calls a Stop cut off as they ran, all of them, read a page at a time
+        as ``pending`` reads them. A call ID given twice keeps its latest intent."""
+        found: dict[str, str] = {}
+        after = 0
+        while True:
+            with self.control.read() as tx:
+                rows = tx.sql.execute(
+                    "SELECT i.seq,i.operation_id,i.call_id FROM tool_intents i "
+                    "WHERE i.project=? AND i.session=? AND i.run=? AND i.seq>? AND NOT EXISTS "
+                    "(SELECT 1 FROM archive_tool_records r WHERE r.project=i.project "
+                    "AND r.session=i.session AND r.run=i.run AND r.operation_id=i.operation_id) "
+                    "ORDER BY i.seq LIMIT ?",
+                    (project, session, run, after, PAGE),
+                ).fetchall()
+            for seq, operation, call in rows:
+                found[str(call)] = str(operation)
+                after = int(seq)
+            if len(rows) < PAGE:
+                return found
 
     def intent(
         self,

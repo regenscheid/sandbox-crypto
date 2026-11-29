@@ -30,6 +30,7 @@ import os
 import re
 import signal
 import sys
+import threading
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
@@ -49,7 +50,7 @@ from sandbox_science.contracts.restarts import RESTART_POLICY
 from sandbox_science.contracts.worker import TERMINAL_STATES
 from sandbox_science.orchestrator import environment_claim
 from sandbox_science.orchestrator.agent_messages import WAIT_MAX
-from sandbox_science.orchestrator.chat import salvage_of
+from sandbox_science.orchestrator.chat import salvage_of, session_lease
 from sandbox_science.orchestrator.confinement.host import REPLY_SECONDS, HostLoops
 from sandbox_science.orchestrator.confinement.models import (
     CallbackGateway,
@@ -60,13 +61,14 @@ from sandbox_science.orchestrator.confinement.runtime_loop import RuntimeLoops
 from sandbox_science.orchestrator.confinement.transport import Capability, Channel, TransportError
 from sandbox_science.orchestrator.consistency.models import ReviewConfig
 from sandbox_science.orchestrator.context import agent
-from sandbox_science.orchestrator.context.history import body
+from sandbox_science.orchestrator.context.history import Archive, Entry, body
 from sandbox_science.orchestrator.continuity.auto_recovery import interruption
 from sandbox_science.orchestrator.continuity.records import Work, WorkRecords
 from sandbox_science.orchestrator.continuity.resources import ResourceRequests
+from sandbox_science.orchestrator.delegation.environments import WALL_TIME
 from sandbox_science.orchestrator.delegation.records import Delegation, DelegationRecords
 from sandbox_science.orchestrator.finalization import PLACEHOLDER, record_and_acknowledge
-from sandbox_science.orchestrator.harness import Admitted, Role
+from sandbox_science.orchestrator.harness import Admitted, Role, RunRequest, admit
 from sandbox_science.orchestrator.hooks import REFUSED, SALVAGED, Notice, contribute
 from sandbox_science.orchestrator.jobstate import lost_notice_id, notice_job
 from sandbox_science.orchestrator.loop import MAX_TURNS, RUNAWAY, Transcript
@@ -82,7 +84,7 @@ from sandbox_science.orchestrator.projects import ProjectError, ProjectStore, Ru
 from sandbox_science.orchestrator.questions import Questions
 from sandbox_science.orchestrator.repeated_notices import NoticesMayRepeat, repeated_after
 from sandbox_science.orchestrator.runstate import RunEvent
-from sandbox_science.orchestrator.service import RunService
+from sandbox_science.orchestrator.service import LogSink, RunService
 from sandbox_science.orchestrator.session_plans import SessionPlans
 from sandbox_science.orchestrator.tools import Toolbox
 from sandbox_science.orchestrator.worker_client import WorkerAPIError, WorkerClient
@@ -1491,11 +1493,13 @@ def began(harness: Harness, name: str) -> Path | None:
     return next(iter([*root.glob(f"{name}.began"), *root.glob(f"work/*/{name}.began")]), None)
 
 
-def last_calls(record: RunRecord) -> list[tuple[str, Json | None]]:
-    """The calls of the record's last answer when its conversation ends in them, each with
-    its result as the model reads it, or ``None`` for a call the conversation leaves
-    without one."""
-    messages = record.messages
+WAITED: Final = frozenset({"wait_jobs", "wait_delegations", "wait_agent_message", "ask_user"})
+"""The calls that only wait, whose stopped result says the call waited, not that it ran."""
+
+
+def last_calls(messages: Sequence[Json]) -> list[tuple[str, Json | None]]:
+    """The calls of a conversation's last answer when it ends in them, each with its result
+    as the model reads it, or ``None`` for a call the conversation leaves without one."""
     answers = [i for i, message in enumerate(messages) if message.get("role") == "assistant"]
     if not answers or not messages[answers[-1]].get("tool_calls"):
         return []
@@ -1519,7 +1523,7 @@ def stopped_in(record: RunRecord | None, tool: str | None) -> str | None:
     when it holds."""
     if record is None:
         return "no record"
-    found = last_calls(record)
+    found = last_calls(record.messages)
     if unanswered := [name for name, result in found if result is None]:
         return f"calls without a result: {unanswered}"
     if tool is None:
@@ -1529,8 +1533,12 @@ def stopped_in(record: RunRecord | None, tool: str | None) -> str | None:
     error = cast(Json, found[-1][1]).get("error")
     if not isinstance(error, dict) or cast(Json, error).get("kind") != "cancelled":
         return f"{tool}'s result does not say the run was stopped: {found[-1][1]}"
-    if not str(cast(Json, error).get("message")).startswith("stopped:"):
+    said = str(cast(Json, error).get("message"))
+    if not said.startswith("stopped:"):
         return f"{tool}'s result does not say the run was stopped: {error}"
+    while_it = "while this call waited" if tool in WAITED else "while this call ran"
+    if while_it not in said:
+        return f"{tool}'s result does not say the run was stopped {while_it}: {said}"
     return None
 
 
@@ -1877,6 +1885,100 @@ async def test_a_stop_crossing_the_runtimes_next_command_ends_within_the_bound(
     assert stopped_in(record, "shell") is None, stopped_in(record, "shell")
 
 
+@pytest.mark.parametrize("way", WAYS)
+async def test_a_run_its_wall_time_ends_keeps_the_call_it_cut_off(
+    harness: Harness, tmp_path: Path, way: Way
+) -> None:
+    """A run ended as ``run_child`` ends a delegated run whose environment's wall time
+    passes as a call of its runs: its stop set, its task cancelled, and the stop's end its
+    wall time (CE-9). The call it was in is kept with a result that says the run's wall
+    time ended it, as a Stop's is."""
+    stop = asyncio.Event()
+    async with arrangement(harness, tmp_path, way) as service:
+        harness.gateway.script = [Reply(calls=[call("shell", script=runs_until("wall"))])]
+        admitted = await admit(
+            service.harness.client,
+            service.stores.projects,
+            RunRequest(PROJECT, SESSION, TASK),
+            LogSink(),
+            min_isolation_tier=None,
+        )
+        name = run_name(admitted.started_at, admitted.run_id)
+        async with session_lease(service.runs, admitted.context, name):
+            running = asyncio.ensure_future(
+                service.harness.start(admitted, LogSink(), stop=stop, stopped_as=lambda: WALL_TIME)
+            )
+            try:
+                await eventually(lambda: began(harness, "wall") is not None, timeout=30)
+                stop.set()  # as the wall-time watch ends it (``harness._expire``)
+                running.cancel()
+                finished = await asyncio.wait_for(asyncio.shield(running), 4 * STOP_WITHIN)
+            finally:
+                if (marker := began(harness, "wall")) is not None:
+                    marker.with_suffix(".go").touch()
+            found = last_calls(list(finished.transcript.context.messages))
+    assert finished.transcript.stopped == WALL_TIME
+    assert [tool for tool, _ in found] == ["shell"], found
+    result = found[0][1]
+    assert result is not None, "the call the wall time cut off kept no result"
+    said = str(cast(Json, result["error"])["message"])
+    assert said.startswith("stopped: the run's wall time ended it while this call ran"), said
+
+
+@pytest.mark.parametrize("way", WAYS)
+async def test_a_drain_behind_a_stop_leaves_no_call_without_its_result(
+    harness: Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, way: Way
+) -> None:
+    """A second cancel, as a drain right behind the user's Stop, comes as the run's end
+    writes the results of the calls the Stop cut off: it waits for them, and each call of
+    the answer keeps a result, the one under way and the one after it."""
+    entered, release = threading.Event(), threading.Event()
+    original = Archive.append
+
+    def held(self: Archive, project: str, session: str, run: str, entry: Entry, **kwargs: Any):
+        if (
+            not entered.is_set()
+            and entry.kind == "tool_result"
+            and "stopped: the run was stopped" in (entry.content or "")
+        ):
+            entered.set()
+            release.wait(30)
+        return original(self, project, session, run, entry, **kwargs)
+
+    monkeypatch.setattr(Archive, "append", held)
+    shells = [call("shell", script=runs_until("one")), call("shell", script=runs_until("two"))]
+    script = [Reply(calls=shells)]
+
+    async def stop(case: Case) -> None:
+        await eventually(lambda: began(harness, "one") is not None, timeout=30)
+        lease = case.service.runs.lease(PROJECT, SESSION)
+        assert lease is not None
+        active = case.service.active[PROJECT, SESSION]
+        case.service.runs.cancel(PROJECT, SESSION, lease.run)
+        await case.service.maintenance_tick()  # the service reads the user's cancel
+        try:
+            await eventually(entered.is_set, timeout=30, describe="the Stop's results written")
+            assert active.task is not None
+            active.task.cancel()  # the drain's, right behind the Stop
+        finally:
+            release.set()
+            if (marker := began(harness, "one")) is not None:
+                marker.with_suffix(".go").touch()
+
+    async with arrangement(harness, tmp_path, way) as service:
+        run = await run_one(Case(harness, service, monkeypatch), script, during=stop)
+        record = saved(harness, run)
+    assert record is not None
+    assert record.stopped == "cancelled", record.stopped
+    found = last_calls(record.messages)
+    assert [tool for tool, _ in found] == ["shell", "shell"], found
+    said = [str(cast(Json, result["error"])["message"]) if result else None for _, result in found]
+    assert said[0] is not None, said
+    assert "while this call ran" in said[0], said
+    assert said[1] is not None, said
+    assert "before this call ran" in said[1], said
+
+
 # --- A run interrupted while it waits ----------------------------------------------------------
 
 INTERRUPTIONS: Final = ("drain", "bridge_loss", "lease_lost", "child")
@@ -2008,7 +2110,7 @@ async def test_a_run_interrupted_while_it_waits_is_left_for_its_resume(
             else f"child: {delegation}, "
             f"{child_record.stopped if child_record is not None else None}"
         )
-        kept = last_calls(child_record) if child_record is not None else []
+        kept = last_calls(child_record.messages) if child_record is not None else []
         found["child_open"] = None if kept == [("shell", None)] else f"child_open: {kept}"
     verdict(found, {})
 

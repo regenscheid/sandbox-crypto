@@ -124,6 +124,9 @@ OUTPUT_LIMIT: Final = "output_limit"
 """Why a call the output limit cut off did not run (``not_run``)."""
 STOPPED: Final = "stopped"
 """How a call's result begins when the run's Stop cut the call off (``stopped_call``)."""
+WAITS: Final = frozenset({"wait_jobs", "wait_delegations", "wait_agent_message", ASK_USER})
+"""The calls that only wait, for a job, a child, a message or the user's answer: one a
+Stop cuts off was abandoned as it waited, and started nothing (``stopped_call``)."""
 CONCURRENT: Final = 8
 """The most read-class calls of one reply that run at once."""
 IN_ORDER: Final = frozenset(
@@ -929,32 +932,38 @@ def not_run(reason: str) -> ToolOutcome:
     )
 
 
-def stopped_call(*, ran: bool) -> ToolOutcome:
-    """The result of a call the run's Stop cut off (RS-11): one that ran, abandoned as it
-    ran, whose effect so far is not known (``abandoned``); or one of the same answer that
+def stopped_call(*, ran: bool, wait: bool = False, by: str = "the run was stopped") -> ToolOutcome:
+    """The result of a call the run's Stop cut off (RS-11), ``by`` saying what stopped the
+    run: one that ran, abandoned as it ran, whose effect so far is not known, or, for a call
+    that only waits (``wait``), as it waited (``abandoned``); or one of the same answer that
     had not begun, which did not run (``not_run``)."""
-    message = (
-        f"{STOPPED}: the run was stopped while this call ran; the call was abandoned, and "
-        "what it did is not known: a command or job it started may still be running"
-        if ran
-        else f"{STOPPED}: the run was stopped before this call ran; it did not run"
-    )
+    if not ran:
+        message = f"{STOPPED}: {by} before this call ran; it did not run"
+    elif wait:
+        message = f"{STOPPED}: {by} while this call waited; the wait was abandoned"
+    else:
+        message = (
+            f"{STOPPED}: {by} while this call ran; the call was abandoned, and what it did "
+            "is not known: a command or job it started may still be running"
+        )
     return ToolOutcome(
         dump({"error": {"kind": "cancelled", "message": message}}),
         {"error": "cancelled", STOPPED: "abandoned" if ran else "not_run"},
     )
 
 
-async def close_stopped(transcript: Transcript, ran: Mapping[ToolCall, str]) -> None:
-    """A run its Stop ended, ``cancelled``: each call of its last answer that has no result
-    is given one (``stopped_call``), in the answer's order, so that its record and archive
-    keep the whole conversation (RS-11). ``ran`` names the calls whose intent was saved,
-    each with its operation, which the result settles: they ran. A run its stop ends
-    otherwise, interrupted, leaves its calls open, for a Resume to reconcile them by their
-    original identity."""
+async def close_stopped(
+    transcript: Transcript, ran: Mapping[str, str], *, by: str = "the run was stopped"
+) -> None:
+    """A run its Stop ended, ``cancelled`` or at its wall time, ``by`` saying which: each
+    call of its last answer that has no result is given one (``stopped_call``), in the
+    answer's order, so that its record and archive keep the whole conversation (RS-11).
+    ``ran`` names the calls whose intent was saved, by call ID, each with its operation,
+    which the result settles: they ran. A run its stop ends otherwise, interrupted, leaves
+    its calls open, for a Resume to reconcile them by their original identity."""
     for call in _open_calls(transcript.context.messages):
-        operation = ran.get(call)
-        outcome = stopped_call(ran=operation is not None)
+        operation = ran.get(call.id)
+        outcome = stopped_call(ran=operation is not None, wait=call.name in WAITS, by=by)
         await _append(
             transcript,
             {"role": "tool", "tool_call_id": call.id, "content": outcome.text},

@@ -15,12 +15,13 @@ from pathlib import Path
 import pytest
 
 from sandbox_science.contracts import ErrorKind, ExecutionContext
+from sandbox_science.orchestrator.context.agent import AgentContext
 from sandbox_science.orchestrator.context.history import Archive, Entry, RunArchive
 from sandbox_science.orchestrator.context.history.operations import PAGE, ToolJournal, ToolRecord
 from sandbox_science.orchestrator.control import ControlError, ControlStore
 from sandbox_science.orchestrator.effects import UnknownEffectError
 from sandbox_science.orchestrator.hooks import Effect
-from sandbox_science.orchestrator.loop import run_task
+from sandbox_science.orchestrator.loop import Transcript, close_stopped, run_task
 from sandbox_science.orchestrator.model import ModelTurn, ToolSpec
 from sandbox_science.orchestrator.projects import ProjectStore
 from sandbox_science.orchestrator.tools import Request, Toolbox, ToolEntry, ToolOutcome
@@ -570,3 +571,35 @@ def test_record_discovery_refuses_invalid_bounds(projects: ProjectStore, after, 
     with pytest.raises(ControlError) as error:
         Archive(projects.control).tool_records("p", "s", RUN, after=after, limit=limit)
     assert error.value.kind == "invalid_request"
+
+
+def test_every_call_a_stop_cut_off_is_found_past_a_page(projects: ProjectStore) -> None:
+    """The calls a Stop cut off as they ran, which the run's end closes, are all its
+    intents with no result, however many pages a reply's read calls made of them."""
+    journal = ToolJournal(projects.control)
+    count = PAGE + 50
+    for index in range(count):
+        journal.start(CONTEXT, RUN, f"op-{index}", ToolCall(f"call-{index}", "arithmetic", "{}"))
+    found = journal.unanswered("p", "s", RUN)
+    assert len(found) == count
+    assert found[f"call-{count - 1}"] == f"op-{count - 1}"
+
+
+async def test_a_call_a_stop_cut_off_is_found_by_its_id_alone(projects: ProjectStore) -> None:
+    """A call the run's Stop cut off as it ran is matched to its intent by its call ID, so
+    its result says it ran, whatever form its intent kept its arguments in."""
+    journal = ToolJournal(projects.control)
+    journal.start(CONTEXT, RUN, "op-1", ToolCall("call-1", "shell", '{"script": "make"}'))
+    called = {"name": "shell", "arguments": '{"script":"make"}'}
+    answer = {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [{"id": "call-1", "type": "function", "function": called}],
+    }
+    transcript = Transcript(
+        context=AgentContext(messages=[{"role": "system", "content": "system"}, answer])
+    )
+    await close_stopped(transcript, journal.unanswered("p", "s", RUN))
+    result = transcript.context.messages[-1]
+    assert result["tool_call_id"] == "call-1"
+    assert "while this call ran" in str(result["content"])

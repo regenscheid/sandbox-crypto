@@ -43,7 +43,7 @@ from sandbox_science.contracts.worker import Language
 from . import capabilities as caps
 from . import figurechecks, mathchecks
 from .agent_messages import AgentMailbox, AgentMessageStore
-from .aio import threaded
+from .aio import stopping, threaded
 from .artifact_publisher import ArtifactPublisher
 from .artifacts import ArtifactInventory
 from .chat import EventLog, RunChat, SessionHeld, UserMessages
@@ -132,7 +132,6 @@ from .model import (
     Message,
     ModelError,
     ModelGateway,
-    ToolCall,
     adapter_of,
     cached_for,
     run_compaction,
@@ -1367,12 +1366,14 @@ class Harness:
                     )
                     if transcript.stopped == "cancelled" and stopped_as is not None:
                         transcript.stopped = stopped_as()
-                    if transcript.stopped == "cancelled":
-                        # The Stop that ended it cut off the calls it was in: each is kept,
-                        # with a result that says so (RS-11). The Stop stands if that fails:
-                        # the calls then stay without one, which a later view gives (CM-29a).
+                    if transcript.stopped in ("cancelled", WALL_TIME):
+                        # The stop that ended it cut off the calls it was in: each is kept,
+                        # with a result that says so (RS-11), a cancel meanwhile, such as a
+                        # drain behind the Stop, waiting for them all. The stop stands if
+                        # that fails: the calls then stay without one, which a later view
+                        # gives (CM-29a).
                         try:
-                            await close_stopped(transcript, await self._unanswered(admitted))
+                            await stopping(self._close_stopped(admitted, transcript), stop)
                         except Exception:
                             _log.exception(
                                 "the calls run %s's Stop cut off stay without a result",
@@ -1412,18 +1413,25 @@ class Harness:
             limits=self._limits(admitted.request),
         )
 
-    async def _unanswered(self, admitted: Admitted) -> dict[ToolCall, str]:
-        """The run's calls whose intent has no result, each with its operation: those its
-        Stop cut off as they ran (``close_stopped``). None without stores."""
-        if self.stores is None:
-            return {}
-        context = admitted.context
-        return await threaded(
-            ToolJournal(self.stores.projects.control).unanswered,
-            context.project_id,
-            context.session_id,
-            run_name(admitted.started_at, admitted.run_id),
+    async def _close_stopped(self, admitted: Admitted, transcript: Transcript) -> None:
+        """Give each call the run's stop cut off a result that says so (``close_stopped``),
+        as the run ends ``cancelled`` or at its wall time; an interrupted run keeps its
+        calls open, for a Resume to reconcile them."""
+        by = (
+            "the run's wall time ended it"
+            if transcript.stopped == WALL_TIME
+            else "the run was stopped"
         )
+        ran: dict[str, str] = {}
+        if self.stores is not None:
+            context = admitted.context
+            ran = await threaded(
+                ToolJournal(self.stores.projects.control).unanswered,
+                context.project_id,
+                context.session_id,
+                run_name(admitted.started_at, admitted.run_id),
+            )
+        await close_stopped(transcript, ran, by=by)
 
     async def _compaction(self, request: RunRequest) -> int | None:
         """The run's provider-compaction trigger in input tokens, in that context mode
