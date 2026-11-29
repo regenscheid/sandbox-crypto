@@ -272,6 +272,7 @@ async def create_owned(
     binding: Binding | None = None,
     providers: Sequence[str] = (),
     project: str | None = None,
+    labels: Mapping[str, str] | None = None,
     prefix: str = ORCHESTRATOR_PREFIX,
     subject: str = "orchestrator",
     shielded: bool = False,
@@ -280,8 +281,8 @@ async def create_owned(
     until it is Ready; ``driver_config`` is OpenShell's ``--driver-config-json``, and
     ``providers`` the OpenShell providers attached to it (a connector sandbox's, or the
     direct MCP path's, D98), whose placeholders alone its processes see, and ``project``
-    the project it is labelled for (``PROJECT_LABEL``). Once it is Ready, ``binding`` binds
-    its ID to the project's policy revision.
+    the project it is labelled for (``PROJECT_LABEL``), with ``labels`` beside it. Once it is
+    Ready, ``binding`` binds its ID to the project's policy revision.
 
     Every failure leaves the record for ``delete_recorded`` to reconcile. A sandbox the
     gateway reports absent after the create returned raises ``CreateRolledBackError``.
@@ -297,7 +298,14 @@ async def create_owned(
     store.write(Owned(name, None))
     placement = ("--driver-config-json", driver_config) if driver_config is not None else ()
     attached = [option for provider in providers for option in ("--provider", provider)]
-    labelled = ("--label", f"{PROJECT_LABEL}={project}") if project is not None else ()
+    labelled = [
+        *(("--label", f"{PROJECT_LABEL}={project}") if project is not None else ()),
+        *(
+            option
+            for key, value in (labels or {}).items()
+            for option in ("--label", f"{key}={value}")
+        ),
+    ]
     create = cli.run(
         "sandbox", "create", "--name", name, "--from", image, "--policy", str(policy),
         *placement, *attached, *labelled, "--no-auto-providers", "--detach", "--",

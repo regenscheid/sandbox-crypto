@@ -300,11 +300,9 @@ def control_settings(site: Site, bundle: BundleConfig) -> dict[str, Any]:
     project's connector sandbox."""
     direct = bundle.mcp_direct
     if direct is not None and bundle.connectors is not None:
-        connectors: dict[str, Any] = {
-            "connectors": _control_connectors(bundle),
-            # The workspace's token for the user's availability check (CS-20).
-            "check_token_sha256_file": f"{PRIVATE}/{CHECK_DIGEST}",
-        }
+        # No availability check (CS-20): the workspace is given no check token beside
+        # connector sandboxes, so control names no digest of one.
+        connectors: dict[str, Any] = {"connectors": _control_connectors(bundle)}
     else:
         connectors = _direct_settings(bundle)
     return {
@@ -370,9 +368,20 @@ def _cache_url(site: Site, bundle: BundleConfig) -> str:
 def _admin_hosts(site: Site, bundle: BundleConfig) -> list[str]:
     """The hard floor's names: the gateway's and the site's administration hosts; with
     ``[connectors]`` control's Service too, whose connector listener (8445) no research
-    sandbox may name, as no compiled research policy does."""
+    sandbox may name, as no compiled research policy does: in each spelling of its name
+    (the floor matches names without case or a trailing dot). Its address is not known
+    here: a Service's is a private one, which a research sandbox reaches only where its
+    project's policy names that address exactly and the pool ceiling admits it, since
+    wildcards and defaults never grant a non-public destination; the site's ``[openshell]
+    admin_hosts`` can add it to the floor, and 8445 takes a connector's token alone."""
+    name = f"{bundle.name}-control"
     control = (
-        (_qualified(site, bundle, "control"), _host(bundle, "control"))
+        (
+            _qualified(site, bundle, "control"),
+            _host(bundle, "control"),
+            f"{name}.{bundle.namespace}",
+            name,
+        )
         if bundle.connectors is not None
         else ()
     )

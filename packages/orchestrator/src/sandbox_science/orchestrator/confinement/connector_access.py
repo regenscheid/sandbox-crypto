@@ -9,8 +9,9 @@ lists them (CS-34), and a held call whose retry names a later request has the wo
 withdraw the one it waited on (CS-37). A project no server is named for, or whose
 policy leaves every server out (registered with none), gets no connector, and its runs
 are told so (``withheld``). A project whose registration is missing or cannot be read, as
-when its owner's first start of it failed before its token was registered, is one whose
-connector is down (CS-34): its runs are offered its own servers, as the deployment's config
+when its owner's first start of it failed before its token was registered, or its owner
+fenced it (``ConnectorCredentials.unregister``), is one whose connector is down (CS-34):
+its runs are offered its own servers, as the deployment's config
 names them for it (``configured``), which wait for its connector, are
 ``connector_unavailable`` meanwhile, and are listed once it connects.
 """

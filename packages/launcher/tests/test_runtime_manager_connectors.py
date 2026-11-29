@@ -23,6 +23,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import signal
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -32,8 +35,9 @@ import yaml
 from pydantic import ValidationError
 
 from sandbox_science.launcher.config import LauncherError
+from sandbox_science.launcher.infrastructure import RecoveryState
 from sandbox_science.launcher.runtime_manager import RuntimeManager
-from sandbox_science.launcher.runtime_manager.connectors import REMOTE
+from sandbox_science.launcher.runtime_manager.connectors import CREATE_GRACE, REMOTE
 from sandbox_science.launcher.runtime_manager.settings import (
     ANCHOR_PATH,
     ManagerConnectors,
@@ -230,7 +234,7 @@ def connected(site: Site, *projects: str) -> bool:
     return all(
         len(names := of(site, project)) == 1
         and names[0] in running_in
-        and shown.get(project) == f"running in {names[0]}"
+        and str(shown.get(project, "")).partition("; kept ")[0] == f"running in {names[0]}"
         for project in projects
     )
 
@@ -392,16 +396,22 @@ def test_every_connector_driver_config_mounts_one_of_its_projects_anchor_claims(
             ManagerConnectors.model_validate(base | {"anchor": anchor})
 
 
-@pytest.mark.parametrize("recorded", ["no ID, absent", "no ID, present", "another ID"])
+@pytest.mark.parametrize(
+    "recorded",
+    ["no ID, absent", "no ID, absent, its create recent", "no ID, present", "another ID"],
+)
 async def test_a_record_the_gateway_settles_is_taken_up_and_only_an_uncertain_one_blocks(
     site: Site, recorded: str
 ) -> None:
-    """CS-25: crypto's record with no ID is looked up at the gateway: absent, it is cleared;
-    present, it takes the ID the gateway reports, and that sandbox is deleted by it. Either
-    way crypto's connector is made. A name the gateway reports under another ID blocks
-    crypto alone, said in status: the teardown refuses it, saying so, and leaves that
-    sandbox alone, and so does ``request replace-connector --project crypto``, which drops
-    the record, so that crypto's connector is made. Lattice's is made throughout."""
+    """CS-25: crypto's record with no ID is looked up at the gateway: absent once its
+    create's bound and OpenShell's have passed, it is cleared; absent before, it is kept,
+    holding its claim, since a sandbox may still come up under it, and crypto's connector
+    mounts the other; present, it takes the ID the gateway reports, and that sandbox is
+    deleted by it. Each way crypto's connector is made. A name the gateway reports under
+    another ID blocks crypto alone, said in status, and fences it: the teardown refuses it,
+    saying so, and leaves that sandbox alone, and so does ``request replace-connector
+    --project crypto``, answered at once, which drops the record, so that crypto's connector
+    is made. Lattice's is made throughout."""
     site.set_fake(providers=[SERVER])
     found = worker(site)
     name = "ss-conn-0123456789"
@@ -418,6 +428,9 @@ async def test_a_record_the_gateway_settles_is_taken_up_and_only_an_uncertain_on
     else:
         record.write_text(json.dumps({"name": name, "id": None}))
     record.chmod(0o600)
+    if recorded == "no ID, absent":
+        settled = time.time() - site.settings().start_timeout - CREATE_GRACE - 60
+        os.utime(record, (settled, settled))
     async with serving(manager(site, found)) as serving_manager:
         assert await site.ask(serving_manager, "bootstrap") is None
         await eventually(lambda: connected(site, "lattice"), describe="lattice's connector")
@@ -435,14 +448,20 @@ async def test_a_record_the_gateway_settles_is_taken_up_and_only_an_uncertain_on
             assert name in site.fake()["sandboxes"]  # never another's to delete
             assert await site.ask(serving_manager, "bootstrap") is None
             await eventually(blocked, describe="crypto's block again")
+            assert site.control.reading("crypto") == "down"  # fenced while blocked
             assert await site.ask(serving_manager, "replace-connector", "crypto") is None
-            assert not record.exists()
+            await eventually(lambda: not record.exists(), describe="the record dropped")
             assert name in site.fake()["sandboxes"]
         await eventually(lambda: connected(site, "crypto"), describe="crypto's connector")
         if recorded == "no ID, present":
             assert name not in site.fake()["sandboxes"]
             assert "made-id" in found.unbound
-        assert not record.exists()
+        if recorded == "no ID, absent, its create recent":
+            (made,) = of(site, "crypto")
+            assert mounted(connectors(site)[made]["driver_config"]) == CLAIMS["crypto"][1]
+            assert record.exists()
+        else:
+            assert not record.exists()
 
 
 async def test_a_control_restart_attaches_every_connector_again_with_a_new_token(
@@ -524,13 +543,13 @@ async def test_a_new_policy_revision_fences_the_projects_connector_first(site: S
         await eventually(lambda: old_id in found.unbound, describe="the old one's unbinding")
         assert first not in connectors(site)
         assert ("bind", "crypto", revision) in found.events
-        # Fenced first: crypto's first request after the change registers it with no
-        # server, before anything that can fail; the successor holds the next one's token.
+        # Fenced first: crypto's first request after the change unregisters it, before
+        # anything that can fail; the successor holds the next one's token.
         (project, fence), (_, request) = site.control.connector_asked[asked : asked + 2]
         assert project == "crypto"
         issues = site.control.connector_issues["crypto"]
         fenced = next(issue for issue in issues if issue.request == fence)
-        assert (fenced.servers, fenced.token) == ((), None)
+        assert fenced.unregister
         issued = next(issue for issue in issues if issue.request == request)
         assert token_of(site, second) == issued.token
         creates = [step for step in site.steps() if step.startswith("openshell sandbox create")]
@@ -544,15 +563,14 @@ async def test_a_replacement_waits_while_both_anchor_claims_are_mounted(
     site: Site, outcome: str
 ) -> None:
     """CS-39: crypto's second new revision while its first connector still drains finds
-    both of crypto's claims mounted, by that connector and its successor: the replacement
-    waits, and status says so. Once the first is deleted its successor's successor mounts
-    the claim it held; past the wait's bound the replacement fails, said, makes nothing,
-    and the fenced successor is retired all the same; ``request stop --delete`` ends the
+    both of crypto's claims mounted, by that connector and its successor, fenced and
+    draining too: the replacement waits, and status says so. Once the first's process ends
+    and it is deleted, its successor's successor mounts the claim it held; past the wait's
+    bound the replacement fails, said, makes nothing; ``request stop --delete`` ends the
     wait and deletes them all."""
     site.set_fake(providers=[SERVER])
     found = worker(site)
-    drain = 2.0 if outcome == "freed" else 30.0
-    held = manager(site, found, drain=drain, claim_wait=0.5 if outcome == "bound" else None)
+    held = manager(site, found, drain=30.0, claim_wait=0.5 if outcome == "bound" else None)
     async with serving(held):
         assert await site.ask(held, "bootstrap") is None
         await eventually(lambda: connected(site, *PROJECTS), describe="the connectors")
@@ -566,6 +584,13 @@ async def test_a_replacement_waits_while_both_anchor_claims_are_mounted(
             if len(names) == 1 and names[0] in live and shown == f"running in {names[0]}":
                 return names[0]
             return None
+
+        def end(name: str) -> None:
+            """The connector's process ends, as one does once control closes its drained
+            connection (CS-30)."""
+            for pid, running in live_connectors(site.tmp_path).items():
+                if running == name:
+                    os.kill(pid, signal.SIGTERM)
 
         found.policies["crypto"] += b"# a second revision\n"
         second = await eventually(lambda: successor(first), describe="crypto's successor")
@@ -601,6 +626,7 @@ async def test_a_replacement_waits_while_both_anchor_claims_are_mounted(
             ] == [first, second]
             assert site.status()["connectors"]["crypto"] != f"running in {second}"
             return
+        end(first)
         third = await eventually(lambda: successor(first, second), describe="the third connector")
         made = {made["name"]: mounted(made["driver_config"]) for made in created(site)}
         assert (made[first], made[second], made[third]) == (*CLAIMS["crypto"], CLAIMS["crypto"][0])
@@ -638,6 +664,24 @@ async def test_beside_connectors_replace_removes_the_old_runtime_sandboxs_bindin
         assert "labels" not in runtime
         assert runtime.get("providers", []) == []
         assert "mcp-" not in runtime["policy"]
+
+
+@pytest.mark.parametrize("action", ["refresh-provider", "replace-connector"])
+async def test_a_connector_request_leaves_the_runtimes_own_recovery_alone(
+    site: Site, action: str
+) -> None:
+    """A request about the connectors or their provider is no runtime action: the runtime's
+    recovery journal, which says how its own attach goes, is as it was."""
+    site.set_fake(providers=[SERVER])
+    found = worker(site)
+    async with serving(manager(site, found)) as serving_manager:
+        assert await site.ask(serving_manager, "bootstrap") is None
+        await eventually(lambda: connected(site, *PROJECTS), describe="the connectors")
+        mid = RecoveryState(attempts=2, retry_after=1.0, error="an attempt of the runtime's")
+        serving_manager.recovery.save(mid)
+        project = "crypto" if action == "replace-connector" else None
+        assert await site.ask(serving_manager, action, project) is None
+        assert site.recovery() == mid.model_dump(mode="json")
 
 
 async def test_a_refresh_provider_request_asks_the_pods_next_start(site: Site) -> None:

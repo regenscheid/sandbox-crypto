@@ -1553,8 +1553,13 @@ def test_with_connectors_research_sandboxes_may_not_name_control_and_no_check_to
     for hosts in (worker.environments.admin_hosts, middleware.admin_hosts):
         assert f"{control}.cluster.local" in hosts
         assert control in hosts
+        # Every spelling of its name, the shorter ones its Pods' search domains complete.
+        assert f"{NAME}-control.{NAMESPACE}" in hosts
+        assert f"{NAME}-control" in hosts
     assert not (secrets / "workspace/mcp-check-token").exists()
     assert not (secrets / "control/mcp-check-token.sha256").exists()
+    settings = ControlSettings.model_validate_json((secrets / "control/control.json").read_text())
+    assert settings.check_token_sha256_file is None  # it names no file that is not there
     (tmp_path / "plain").mkdir()
     plain = generate(tmp_path / "plain", direct=True)
     openshell = load_worker(plain / "secrets/worker/worker.toml").openshell

@@ -30,7 +30,9 @@ SIGTERM (noting so), so only SIGKILL ends it. ``gateway-refuses`` fails every
 ``sandbox`` and ``provider`` command as a CLI whose gateway refuses connections does;
 ``create-silent`` fails ``sandbox create`` without a word on stderr; and
 ``create-rolls-back`` makes the sandbox Provisioning with a ``message``, answers one
-``sandbox get`` with it and then forgets it, as a gateway that rolled it back.
+``sandbox get`` with it and then removes it, as a gateway that rolled it back.
+``sandbox get`` prints a sandbox as OpenShell 0.1.10 does: its labels at the top level, its
+policy as the authored document, and no providers; ``sandbox list`` pages through them.
 ``sandbox create`` keeps its ``--driver-config-json``, its ``--label`` pairs, and its
 ``--provider`` names, and with any of them its policy (refusing a provider the state
 lacks); with the state's ``record`` naming a file, it notes that file's content as it was
@@ -56,7 +58,10 @@ file while it runs, and ends when its sandbox is deleted or on SIGTERM, as the g
 ends an exec whose stream closes. A connector's exec (docs/specs/connector-sandboxes.md)
 does the same with ``connector-<pid>.live``: it notes the SHA-256 of the token uploaded to
 its sandbox, says ``connector ready``, and with ``connector-exits-once`` ends a moment
-later the first time in each sandbox, as one does when control drops its connection.
+later the first time in each sandbox, as one does when control drops its connection. With
+the fake control's ``registrations.json`` beside the state file, it is refused, as control
+refuses a connection, when its token is not its project's current one or another
+connector process holds it.
 With the state's ``connector`` naming a Python, a proxy and each provider's placeholders,
 it runs the real connector instead, from the uploaded settings, with the placeholders of
 its sandbox's providers alone in its environment. With the state's ``runtime`` naming a
@@ -92,6 +97,8 @@ from sandbox_science.contracts.openshell_version import OPENSHELL_VERSION_OUTPUT
 
 args = sys.argv[1:]
 state_file = Path(os.environ["FAKE_OPENSHELL"])
+HIDDEN = ("providers", "policy_document")
+"""What the state keeps of a sandbox that OpenShell 0.1.10's ``sandbox get`` does not print."""
 behaviour = json.loads(os.environ.get("FAKE_PARTS", "{}")).get("openshell", "")
 RUNTIME = "sandbox_science.orchestrator.confinement.runtime"
 CONNECTOR = "sandbox_science.orchestrator.confinement.connector"
@@ -268,6 +275,15 @@ def connector(name: str) -> None:
         )
         sys.exit(1)
 
+    with locked():
+        refused = refusal(settings.get("project"), digest)
+        if refused is None:
+            marker.with_suffix(".digest").write_text(digest)
+    if refused is not None:
+        note(f"connector {name} refused: {refused}")
+        print(f"connector stopped: {refused}", flush=True)
+        sys.exit(1)
+
     def stopped(*_: object) -> None:
         marker.unlink(missing_ok=True)
         sys.exit(0)
@@ -291,6 +307,34 @@ def connector(name: str) -> None:
             marker.unlink(missing_ok=True)
             note(f"connector {name} exits")
             sys.exit(1)
+
+
+def refusal(project: object, digest: str) -> str | None:
+    """What control answers a connection of ``project``'s that presents the token of SHA-256
+    ``digest``, as the fake control registered it: refused when it is not the project's
+    current token, or another connection holds it; None for one accepted. Without a
+    registrations file nothing is checked."""
+    registrations = state_file.parent / "registrations.json"
+    if not registrations.exists():
+        return None
+    if json.loads(registrations.read_text()).get(str(project)) != digest:
+        return "control refused its token: not the project's current one"
+    for marker, _ in live():
+        held = marker.with_suffix(".digest")
+        if marker.name.startswith("connector-") and held.exists() and held.read_text() == digest:
+            return "conflict: a connector of this project already holds the token"
+    return None
+
+
+def document(policy: str) -> object:
+    """A policy as OpenShell 0.1.10's ``sandbox get -o json`` gives it: the authored document
+    as JSON, not its YAML text."""
+    import yaml
+
+    try:
+        return yaml.safe_load(policy)
+    except yaml.YAMLError:
+        return policy
 
 
 def real_connector(name: str, sandbox: dict[str, Any], found: dict[str, Any]) -> None:
@@ -498,7 +542,7 @@ match args:
         sweep(state)
         found = state["sandboxes"].get(name)
         if found is not None and found.pop("rolls_back", False):
-            del state["sandboxes"][name]  # this answer is the last before the rollback
+            gone(state, name)  # this answer is the last before the rollback
             save(state)
         if found is not None and found.get("phase") == "Ready":
             busy = claim_busy(state, name, found)
@@ -509,7 +553,30 @@ match args:
             said = "status: 'Some requested entity was not found', self: \"sandbox not found\""
             print(f"\x1b[31mError:\x1b[0m   \u00d7 {said}", file=sys.stderr)
             sys.exit(1)
-        print(json.dumps({"name": name, **found}))
+        # As OpenShell 0.1.10 prints it: its labels at the top level, its policy as the
+        # authored document, and no providers.
+        shown = {key: value for key, value in found.items() if key not in HIDDEN}
+        if isinstance(found.get("policy"), str):
+            shown["policy"] = found.get("policy_document") or document(found["policy"])
+        print(json.dumps({"name": name, **shown}))
+    case ["sandbox", "list", "--page-size", size, *rest] if rest[-2:] == ["-o", "json"]:
+        state = load()
+        sweep(state)
+        start = int(rest[1]) if rest[:1] == ["--page-token"] else 0
+        names = sorted(state["sandboxes"])
+        page = names[start : start + int(size)]
+        listed = [
+            {
+                "name": listed_name,
+                "id": state["sandboxes"][listed_name].get("id"),
+                "phase": state["sandboxes"][listed_name].get("phase"),
+                "labels": state["sandboxes"][listed_name].get("labels", {}),
+            }
+            for listed_name in page
+        ]
+        following = start + len(page)
+        token = str(following) if following < len(names) else ""
+        print(json.dumps({"sandboxes": listed, "next_page_token": token}))
     case [
         "sandbox", "create", "--name", name, "--from", image, "--policy", policy,
         "--provider", provider, "--no-auto-providers", "--detach", "--", *command,
@@ -526,6 +593,7 @@ match args:
             "image": image,
             "providers": [provider],
             "policy": Path(policy).read_text(),
+            "policy_document": document(Path(policy).read_text()),
         }
         state.setdefault("created", []).append({"name": name, "driver_config": None, "labels": {}})
         save(state)
@@ -585,6 +653,8 @@ match args:
                 sys.exit(1)
             made["providers"] = attached
             made["policy"] = Path(policy).read_text()
+        if "policy" in made:
+            made["policy_document"] = document(made["policy"])
         state["sandboxes"][name] = made
         state.setdefault("created", []).append(
             {

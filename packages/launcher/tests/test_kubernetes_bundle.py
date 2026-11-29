@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import runpy
 import stat
 import tomllib
 from pathlib import Path
@@ -3037,6 +3038,25 @@ def test_with_connectors_the_init_container_mounts_the_marker_directory_alone():
         "mountPath": str(DEFAULT_STATE / PROVIDER_DIRECTORY),
         "subPath": "runtime/provider",
     }
+
+
+def test_the_marker_directory_is_made_before_the_init_container_mounts_it(tmp_path):
+    """Kubelet makes a missing ``subPath`` as root when the container mounting it starts, and
+    the manager refuses a marker directory not its own: the state helper, the first init
+    container, makes it as the service's own before the registering one mounts it."""
+    spec = pod(objects(configured(with_connectors())), "runtime-manager")
+    names = [init["name"] for init in spec["initContainers"]]
+    mounting = [
+        init["name"]
+        for init in spec["initContainers"]
+        if any(mount.get("subPath") == "runtime/provider" for mount in init["volumeMounts"])
+    ]
+    assert names[0] == "initialize-state"
+    assert spec["initContainers"][0]["args"][-2:] == ["--component", "runtime-manager"]
+    assert mounting == ["register-mcp-provider"]
+    helper = Path(__file__).resolve().parents[3] / "images/services/initialize_state.py"
+    runpy.run_path(str(helper))["initialize"](tmp_path, "runtime-manager")
+    assert (tmp_path / "runtime" / "provider").is_dir()
 
 
 def test_port_8445_is_admitted_from_the_runtimes_supervisors_alone():

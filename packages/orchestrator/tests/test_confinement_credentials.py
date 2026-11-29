@@ -10,6 +10,7 @@ import secrets
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any, cast
 
 import aiohttp
 import pytest
@@ -17,6 +18,8 @@ from aiohttp import web
 from aiohttp.test_utils import BaseTestServer, TestServer
 from pydantic import ValidationError
 
+from sandbox_science.orchestrator.confinement.connector_access import ConnectorAccess
+from sandbox_science.orchestrator.confinement.connector_hub import ConnectorHub
 from sandbox_science.orchestrator.confinement.credentials import (
     CONNECTOR_JOURNAL,
     JOURNAL,
@@ -563,6 +566,73 @@ def test_a_project_left_with_no_server_is_registered_with_none_and_no_token(
     assert issuer.issue(SECOND, "crypto", ()) == none
 
 
+def test_an_unregister_removes_the_registration_and_supersedes_every_earlier_request(
+    tmp_path: Path,
+) -> None:
+    """The fence: the project's registration and token go at once, the request replays,
+    and no replay or late request of an earlier one registers anything again; the other
+    project's are untouched, and the manager's next request registers it again."""
+    issuer = connector_credentials(tmp_path)
+    crypto = issuer.issue(FIRST, "crypto", ("papers",))
+    lattice = issuer.issue(SECOND, "lattice", SERVERS)
+    files = connector_files(tmp_path)["crypto"]
+    issuer.unregister(THIRD, "crypto")
+    assert registered(tmp_path, "crypto") is None
+    assert not files.token.exists()
+    issuer.unregister(THIRD, "crypto")  # a replay
+    assert registered(tmp_path, "crypto") is None
+    with pytest.raises(CredentialsError) as replayed:
+        issuer.issue(FIRST, "crypto", ("papers",))
+    assert replayed.value.kind == "superseded"
+    assert registered(tmp_path, "crypto") is None
+    with pytest.raises(CredentialsError) as reused:
+        issuer.issue(THIRD, "crypto", ("papers",))
+    assert reused.value.kind == "superseded"
+    assert registered(tmp_path, "lattice") == {
+        "token_sha256": digest(lattice.token),
+        "servers": list(SERVERS),
+    }
+    following = issuer.issue("d" * 32, "crypto", ("papers",))
+    assert following.token not in (None, crypto.token)
+    assert registered(tmp_path, "crypto") == {
+        "token_sha256": digest(following.token),
+        "servers": ["papers"],
+    }
+    with pytest.raises(CredentialsError) as late:
+        issuer.unregister(THIRD, "crypto")
+    assert late.value.kind == "superseded"
+    assert registered(tmp_path, "crypto") is not None
+    with pytest.raises(CredentialsError) as unknown:
+        issuer.unregister("e" * 32, "other")
+    assert unknown.value.kind == "invalid_request"
+    # Its journal reads again at control's restart, the project unregistered until asked.
+    issuer.unregister("f" * 32, "crypto")
+    restarted = connector_credentials(tmp_path)
+    assert registered(tmp_path, "crypto") is None
+    with pytest.raises(CredentialsError) as fenced:
+        restarted.issue("d" * 32, "crypto", ("papers",))
+    assert fenced.value.kind == "superseded"
+    assert restarted.issue("0" * 32, "crypto", ("papers",)).token is not None
+
+
+def test_a_fenced_project_is_one_whose_connector_is_down(tmp_path: Path) -> None:
+    """A run that starts while its project's connector is fenced is offered the project's
+    own servers, which wait for its connector (CS-34), never told its policy leaves every
+    server out."""
+    issuer = connector_credentials(tmp_path)
+    files = connector_files(tmp_path)["crypto"]
+    issuer.issue(FIRST, "crypto", ("papers",))  # the connector's token
+    issuer.unregister(SECOND, "crypto")  # the fence
+    hub = ConnectorHub({"crypto": files.registration}, image_revision="r")
+    access = ConnectorAccess(cast(Any, None), hub, SERVERS, configured={"crypto": ("papers",)})
+    assert access.served("crypto") == ("papers",), access.withheld("crypto")
+    assert access.withheld("crypto") is None
+    # Left out by its policy, registered with no server: told so.
+    issuer.issue(THIRD, "crypto", ())
+    assert access.served("crypto") is None
+    assert access.withheld("crypto") == {"offered": False, "reason": "policy"}
+
+
 def test_control_start_unregisters_every_connector_project(tmp_path: Path) -> None:
     issued = connector_credentials(tmp_path).issue(FIRST, "crypto", ("papers",))
     restarted = connector_credentials(tmp_path)
@@ -696,6 +766,59 @@ async def test_the_manager_listener_issues_connector_tokens_never_409(
             )
             for refused, expected in refusals:
                 assert (await ask_connector(client, manager, refused))[0] == expected
+
+
+async def test_the_manager_listener_unregisters_a_project_at_once(
+    tmp_path: Path, unused_tcp_port_factory: Callable[[], int]
+) -> None:
+    """The fence over the real control service: the project's token opens no connection
+    from then on, and its connection takes no new relay; the request replays, an earlier
+    one is superseded, and it is the manager's alone to ask for."""
+    from .test_confinement_connectors import open_connector
+
+    port, listen = unused_tcp_port_factory(), unused_tcp_port_factory()
+    worker = web.Application()
+    worker.router.add_get("/v1/ready", worker_ready)
+    async with TestServer(worker) as backend:
+        app = create_app(connector_control(tmp_path, str(backend.make_url("")), port, listen))
+        async with TestServer(app), aiohttp.ClientSession() as client:
+            manager = f"http://127.0.0.1:{port}"
+            url = f"http://127.0.0.1:{listen}/connector"
+            body = {"request": FIRST, "project": "crypto", "servers": ["papers"]}
+            status, issued = await ask_connector(client, manager, body)
+            assert status == 200
+            assert issued is not None
+            fence = {"request": SECOND, "project": "crypto"}
+
+            async def unregister(
+                asked: object, token: str = MANAGER
+            ) -> tuple[int, dict[str, object] | None]:
+                async with client.post(
+                    manager + "/connectors/unregister",
+                    data=asked if isinstance(asked, str) else json.dumps(asked),
+                    headers={"Authorization": "Bearer " + token},
+                ) as reply:
+                    parsed = (
+                        await reply.json() if reply.content_type == "application/json" else None
+                    )
+                    return reply.status, parsed
+
+            assert (await unregister(fence, token="test-secret-wrong"))[0] == 404
+            assert registered(tmp_path, "crypto") is not None
+            assert await unregister(fence) == (200, {"project": "crypto"})
+            assert registered(tmp_path, "crypto") is None
+            with pytest.raises(aiohttp.WSServerHandshakeError) as refused:
+                await open_connector(client, url, "crypto", token=str(issued["token"]))
+            assert refused.value.status == 404
+            assert await unregister(fence) == (200, {"project": "crypto"})
+            assert (await ask_connector(client, manager, body))[0] == 410
+            assert registered(tmp_path, "crypto") is None
+            for asked, expected in (
+                ({"request": "d" * 32, "project": "other"}, 400),
+                ({"request": "d" * 32}, 400),
+                ("not json", 400),
+            ):
+                assert (await unregister(asked))[0] == expected
 
 
 async def test_without_connector_token_files_control_issues_no_connector_token(

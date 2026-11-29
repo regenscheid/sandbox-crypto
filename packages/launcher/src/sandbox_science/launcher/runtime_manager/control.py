@@ -180,6 +180,29 @@ class ControlClient:
             + said
         )
 
+    def unregister_connector(self, request: str, project: str) -> None:
+        """``project`` unregistered under ``request``: its registration and token removed at
+        once, so that its connector is down until the next issue, never left out by its
+        policy (CS-34); or the refusal as an exception."""
+        if not _REQUEST.fullmatch(request):
+            raise ValueError("a credentials request ID is 32 lowercase hex digits")
+        body = json.dumps({"request": request, "project": project})
+        status, value = self._call("POST", "/connectors/unregister", body.encode())
+        if status == 200:
+            if not isinstance(value, dict) or cast(dict[str, object], value).get("project") != (
+                project
+            ):
+                raise ControlError("control unregistered another connector")
+            return
+        said = _message(value)
+        if status == 410:
+            raise SupersededError("control superseded the connector's unregister" + said)
+        if status == 404:
+            raise ControlError("control refused the manager's token, or issues no connector's")
+        raise ControlError(
+            f"control answered project {project}'s connector unregister with HTTP {status}" + said
+        )
+
 
 def _known(value: object, fields: object) -> dict[str, object]:
     """``value``'s keys that ``fields`` names; the health carries others the manager

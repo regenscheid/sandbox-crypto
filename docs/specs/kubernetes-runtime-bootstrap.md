@@ -158,7 +158,10 @@ a later direction (backlog), not this design.
 
 - KRB-9. **Its own small RWO PVC** (a storage class attachable from any node the
   manager may use), at `/var/lib/sandbox-science/runtime`, mode 700, from
-  `initialize-state --component runtime-manager`. Records, atomic and mode 600:
+  `initialize-state --component runtime-manager`, with its `provider` directory (the
+  `request refresh-provider` marker's, which an init container mounts by `subPath`;
+  kubelet makes a missing `subPath` as root, so the helper makes again an empty one that
+  is not the service's own). Records, atomic and mode 600:
   `sandbox.json` (name, ID or null, image digest and revision, driver-config digest;
   today's `{name, id}` keys, so `recorded()` stays compatible);
   `infrastructure-recovery.json` (`RecoveryState`); `credentials.json` (the in-flight

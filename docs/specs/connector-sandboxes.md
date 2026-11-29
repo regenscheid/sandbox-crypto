@@ -189,9 +189,14 @@ no placeholder             record; mcp_request(relay)          revision) ─► 
   The runtime's own token, checked at every frame (`orchestrator/confinement/server.py:322-327`),
   keeps its rule.
   In Kubernetes the manager marks each request used as soon as control answers it, before
-  anything is uploaded, so that no later attach is given the same token, and `request stop
-  --delete` has control register each project with no server; the route's byte bound fits a
-  project of 64 servers of 63 characters.
+  anything is uploaded, so that no later attach is given the same token; the route's byte
+  bound fits a project of 64 servers of 63 characters. The manager's fence, `request stop
+  --delete` and `request replace-connector` have control unregister the project on `POST
+  /connectors/unregister` (`{"request", "project"}`), journaled as an issue is: its
+  registration and token go at once, and the request becomes the project's latest, so that
+  no replay or late request of an earlier one registers anything again. An unregistered
+  project's connector is down (CS-34), as after control's restart; only a project its policy
+  leaves with no server is registered with none.
 - CS-11. **The handshake**, `ConnectorHello` (image revision, project, servers), is refused
   unless the project is the token's, the image revision is control's and the servers are the
   ones registered for the project.
@@ -374,13 +379,24 @@ no placeholder             record; mcp_request(relay)          revision) ─► 
   holds connector tokens in memory only until they are uploaded, never on its volume
   (CS-35).
   In Kubernetes the create is shielded from cancellation, as the deletion is, and a record
-  without an ID is looked up at the next adopt: absent, it is cleared; present, it takes the
-  gateway's ID. Only a name the gateway reports under another ID, or without one, blocks,
-  that project alone, which `request replace-connector --project` settles without a
-  teardown: it drops that record, leaving the sandbox alone, deletes the project's other
-  connector sandboxes, and has its connector made again. The sandboxes recorded for a project
-  the settings no longer name, or for every one without `[connectors]`, are deleted by
-  identity and unbound at each start and at `request stop --delete`.
+  without an ID is looked up at the next adopt: present, it takes the gateway's ID; absent,
+  it is cleared once no sandbox can still come up under it, the create's own bound and
+  OpenShell's five-minute bootstrap grace with a margin (`CREATE_GRACE`, 7 minutes, the
+  worker's `creation_grace`) having passed since it was written, and kept until then,
+  holding its claim, its deletion tried again so that a sandbox the gateway makes late is
+  deleted by its ID. Every connector sandbox is labelled with its project's anchor claims'
+  digest (`sandbox-science.io/connector-claims`) beside its project, and each adopt records
+  and deletes by its ID any sandbox the gateway lists with the manager's name scheme and
+  both labels that no record names. Only a name the gateway reports under another ID, or
+  without one, blocks, that project alone, which `request replace-connector --project`
+  settles without a teardown: answered at once, in the project's own task, which a
+  replacement waiting for an anchor claim gives way to, it fences the project, drops that
+  record, leaving the sandbox alone, deletes the project's other connector sandboxes, and
+  has its connector made again. The sandboxes recorded for a project the settings no longer
+  name, or for every one without `[connectors]`, are deleted by identity and unbound at each
+  start and at `request stop --delete`, one pass at a time, the teardown's after the start's
+  has ended; the worker refuses the unbind of a project its client no longer lists, which
+  is said once and left, inert with its sandbox gone.
 - CS-26. **Kubernetes.** The site file gets `[connectors]`, off by default, the connector
   sandboxes' Kata placement (`runtime_class_name`, `node_selector`, `requests`, `limits`; by
   default the runtime's class and selector and the sizes of CS-32) and their anchor claims
@@ -463,10 +479,18 @@ no placeholder             record; mcp_request(relay)          revision) ─► 
     `status` say why.
   In Kubernetes the fence comes before anything that can fail, the compile and the policy
   file included: the project's current record is unlinked and its directory synced, then
-  control registers the project with no server; the token of the new connector is asked for
-  only once its fence compiled. A fence that fails is tried again at every poll until it
-  succeeds, and the poll tries each new set of inputs once for a project with no connector
-  held, as on a host.
+  control unregisters the project (CS-10), so that a run that starts meanwhile is offered
+  its servers and waits for its connector, `connector_unavailable` until one runs, never
+  told its policy leaves every server out; the token of the new connector is asked for
+  only once its fence compiled, and a revision that leaves every server out has control
+  register the project with none. The old connector is retired at the fence, so that its
+  claim frees once it has drained and is deleted (CS-39). A fence that fails is tried again
+  at every poll until it succeeds, and the poll tries each new set of inputs once for a
+  project with no connector held, as on a host. A blocked project, and one not attached
+  again since the manager's start (the gateway or the worker away, say), is fenced too:
+  unregistered once, and its current record fenced as soon as what it was made from is no
+  longer wanted, so that a process of the previous manager's that outlived its exec
+  (KRB-11) takes no relay under inputs no longer in force.
 - CS-30. **Calls in flight.** A replaced connector's calls finish on its old connection,
   whose replies and callbacks control takes until they end (CS-10). A permission request is
   keyed by project, caller, policy revision and call, not by sandbox, and no answer's scope
@@ -515,11 +539,14 @@ no placeholder             record; mcp_request(relay)          revision) ─► 
   gateway being away is no attempt, nor does the time a replacement holds the project count
   toward the minute of running that begins the count anew, and a teardown, `request
   replace-connector` and new inputs begin it anew. A deletion the gateway does not confirm is
-  tried again with backoff for `DELETE_BOUND` (30 minutes), its claim held meanwhile, and an
-  unbind the worker could not make is journaled and tried at every poll. Status shows each
-  project as running in its sandbox; recovering, its attempt of ten and why; given up and
-  why; waiting for an anchor claim or for an old sandbox's deletion; blocked and why; or with
-  no connector, and why.
+  tried again with backoff for `DELETE_BOUND` (30 minutes), its claim held meanwhile, then
+  kept, shown in status with what to do, and tried again by the next adopt, `request
+  replace-connector` or `request stop --delete`; an unbind the worker could not make is
+  journaled and tried at every poll. Status shows each project as running in its sandbox, or
+  to be attached again under a control that restarted; recovering, its attempt of ten and
+  why; given up and why; replaced at the operator's request, or why that stopped; waiting
+  for an anchor claim or for an old sandbox's deletion; blocked and why; or with no
+  connector, and why; and each sandbox of its kept after its deletion's bound.
 ## Cost and failure
 
 - CS-32. **Resources.** In Kubernetes a connector sandbox is a workload Pod under Kata on the
@@ -650,9 +677,11 @@ no placeholder             record; mcp_request(relay)          revision) ─► 
   claim a sandbox holds on one node cannot be attached on another (a `Multi-Attach error`),
   so a project's connectors mount the two in turn: each record's name says which claim its
   sandbox mounts, and a new sandbox mounts the one no record names. While both are named, by
-  a connector still draining and its successor, a replacement waits for the older one's
-  deletion, within its drain, the stop and deletion after it and a minute, and status says
-  so; fenced first, it takes the inputs in force again once it has waited. One
+  connectors draining or not yet deleted, a replacement waits for one's deletion, within its
+  drain, the stop and deletion after it and a minute, and status says so; fenced first, it
+  takes the inputs in force again once it has waited. Its predecessor is retired at the
+  fence, so the replacement waits only for a claim that can free; with both claims named by
+  sandboxes kept after their deletion's bound it stops at once, saying what frees them. One
   read-write-many claim for every connector would put Longhorn's share-manager Pod (84 MiB,
   with no limits and no fast failover) under every connector, so that its failure would stop
   them all; with two claims for each project a claim's failure stops that project's

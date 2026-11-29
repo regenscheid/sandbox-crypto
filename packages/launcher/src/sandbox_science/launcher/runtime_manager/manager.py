@@ -157,9 +157,9 @@ def request_deadline(settings: RuntimeManagerSettings) -> float:
     replace = stop_exec + delete + drain + create + attach
     reconcile = stop_exec + 2 * _CLI_CALL + attach  # an automatic attempt under way
     # A teardown deletes the connector sandboxes too, every project's at once, each after an
-    # attempt of its under way, at most three records, then has control register it with no
-    # server; one that waits for an anchor claim stops waiting within a second. Those of
-    # projects the settings no longer name go within three deletions' bound.
+    # attempt of its under way, at most three records, then has control unregister it; one
+    # that waits for an anchor claim stops waiting within a second. Those of projects the
+    # settings no longer name go within three deletions' bound, after the start's pass ends.
     connectors = (
         1 + stop_exec + create + attach + 3 * delete + 2 * _CONTROL_CALL + 3 * delete
         if settings.connectors is not None
@@ -297,8 +297,13 @@ class RuntimeManager:
         self.classifications = classifications or worker_reader(settings)
         """Reads the project's classification revisions in force for the fence (``fence``)."""
         link = settings.worker
-        self.connector_threads = ThreadPoolExecutor(max_workers=8, thread_name_prefix="connectors")
-        """The connectors' worker, control and compile calls, apart from the runtime's."""
+        self.connector_threads = (
+            ThreadPoolExecutor(max_workers=8, thread_name_prefix="connectors")
+            if settings.connectors is not None
+            else None
+        )
+        """The connectors' worker, control and compile calls, apart from the runtime's: with
+        ``connectors`` alone, and shut down when the manager stops."""
         made = (
             WorkerApi(link.url, link.token_file, link.ca_file, executor=self.connector_threads)
             if link is not None and connector_api is None
@@ -333,6 +338,8 @@ class RuntimeManager:
         """Each connector project's connector sandbox, with ``connectors`` (``connectors``)."""
         self.connector_delete_delays = connector_delete_delays
         self.connector_delete_bound = connector_delete_bound
+        self._pruning: asyncio.Task[None] | None = None
+        """The start's pass over the projects the settings no longer name (``_prune``)."""
         self._control_instance: str | None = None
         """Control's instance as its health last named it."""
         self._tearing = False
@@ -465,8 +472,8 @@ class RuntimeManager:
                     )
                 )
             )
-        # Beside the serve loop, never its end when it is done.
-        pruning = (
+        # Beside the serve loop, never its end when it is done; a teardown takes it over.
+        self._pruning = (
             asyncio.create_task(self._prune()) if (self.root / "connectors").is_dir() else None
         )
         try:
@@ -475,14 +482,16 @@ class RuntimeManager:
                 if task is not stopped:
                     await task
         finally:
-            for task in (*tasks, *((pruning,) if pruning is not None else ())):
+            for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
-            if pruning is not None:
-                await asyncio.gather(pruning, return_exceptions=True)
+            await self._stop_pruning()
             await self._stop_exec()
             if self.connectors is not None:
                 await self.connectors.stop()
+            if self.connector_threads is not None:
+                # Queued calls are dropped; one under way ends within its own bound.
+                self.connector_threads.shutdown(wait=False, cancel_futures=True)
             self._status()
             say("runtime manager stopped; the runtime sandbox is kept")
 
@@ -512,11 +521,20 @@ class RuntimeManager:
                 self.connector_api,
                 stopping=self.stopping,
                 timeout=self.settings.stop_timeout,
+                create_bound=self.settings.start_timeout,
                 clock=self.clock,
                 delays=self.connector_delete_delays,
                 bound=self.connector_delete_bound,
                 say=say,
             )
+
+    async def _stop_pruning(self) -> None:
+        """The start's pass over the projects the settings no longer name ended, so that a
+        teardown's pass is the one owner of their records' deletion."""
+        pruning, self._pruning = self._pruning, None
+        if pruning is not None:
+            pruning.cancel()
+            await asyncio.gather(pruning, return_exceptions=True)
 
     def _connectors_not_now(self) -> str | None:
         """Why connector sandboxes may not be made now, or None: they may while the runtime
@@ -1061,6 +1079,7 @@ class RuntimeManager:
         self._tearing = True
         try:
             kept = await self.connectors.teardown() if self.connectors is not None else None
+            await self._stop_pruning()  # this pass is the one owner of those records
             unnamed = await self._delete_unnamed()
             await self._stop_exec()
             if not await self._delete():
@@ -1089,6 +1108,7 @@ class RuntimeManager:
                     self.cli,
                     self.connector_api,
                     timeout=self.settings.stop_timeout,
+                    create_bound=self.settings.start_timeout,
                     clock=self.clock,
                     say=say,
                 ),
@@ -1100,13 +1120,14 @@ class RuntimeManager:
             }
         return deleted.blocked
 
-    async def _replace_connector(self, project: str | None) -> None:
-        """The operator's ``request replace-connector --project``: that project's connector
-        sandboxes deleted by identity and its block and recovery cleared, so that it is made
-        again, fenced first."""
+    def _replace_connector(self, project: str | None) -> None:
+        """The operator's ``request replace-connector --project``, answered at once: that
+        project's connector fenced, its sandboxes deleted by identity and its block and
+        recovery cleared in its own task, so that it is made again; nothing a connector
+        waits on holds the serve loop."""
         if self.connectors is None or project is None:
             raise LauncherError("the runtime manager has no connector sandboxes to replace")
-        await self.connectors.replace_connector(project)
+        say(self.connectors.replace_connector(project))
 
     def _refresh_provider(self) -> None:
         """Ask for the MCP provider's update at the Pod's next start, which its registering
@@ -1251,12 +1272,15 @@ class RuntimeManager:
             elif request.action == "refresh-provider":
                 self._refresh_provider()
             elif request.action == "replace-connector":
-                await self._replace_connector(request.project)
+                self._replace_connector(request.project)
             else:
                 await self._teardown()
-            self.recovery.save(RecoveryState())
-            self._wanted = False
-            self._cleared("action", "exited")
+            if request.action in ("refresh-provider", "replace-connector"):
+                self._cleared("action")  # the runtime's own recovery is left as it is
+            else:
+                self.recovery.save(RecoveryState())
+                self._wanted = False
+                self._cleared("action", "exited")
             await self._look()  # the retention of a runtime just made, before the receipt
         except (LauncherError, OSError, ValueError) as exc:
             error = error_text(exc)

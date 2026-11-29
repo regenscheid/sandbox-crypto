@@ -249,6 +249,16 @@ class ConnectorCredentialsRequest(StrictContract):
         return value
 
 
+class ConnectorUnregisterRequest(StrictContract):
+    """The manager's journaled request to unregister one project's connector (CS-10): its
+    fence, a teardown or the operator's ``replace-connector``. The project's registration
+    and token go at once, so that its connector is down (CS-34) until the manager's next
+    issue, and every earlier request of the project is superseded."""
+
+    request: RequestId
+    project: Identifier
+
+
 class ConnectorIssued(Contract):
     """A project's connector token, or none for a project that gets no server."""
 
@@ -257,10 +267,11 @@ class ConnectorIssued(Contract):
 
 
 class ConnectorIssue(Contract):
-    """One request of a project's. ``revoked``: its values are being made, none issued yet."""
+    """One request of a project's. ``revoked``: its values are being made, none issued yet;
+    ``unregistered``: the project has no registration since it."""
 
     request: RequestId
-    state: Literal["revoked", "issued", "superseded"]
+    state: Literal["revoked", "issued", "superseded", "unregistered"]
     servers: tuple[Identifier, ...] = ()
     token_sha256: Sha256 | None = None
 
@@ -288,7 +299,9 @@ class ConnectorCredentials:
     an older one is refused as superseded, and a new one mints a token, publishes it and
     the registration (its SHA-256 and servers) in one step each, and journals it. Never
     refused as occupied: the registration it replaces is the project's old token's
-    supersession, which takes no new relay from then on. Called from the event loop, so
+    supersession, which takes no new relay from then on. An unregister removes both files
+    at once and journals itself as the project's latest request, so that no replay or late
+    request of an earlier one registers anything again. Called from the event loop, so
     requests are serialized.
     """
 
@@ -371,6 +384,33 @@ class ConnectorCredentials:
             ConnectorIssue(request=request, state="issued", servers=servers, token_sha256=digest),
         )
         return ConnectorIssued(project=project, token=token)
+
+    def unregister(self, request: str, project: str) -> None:
+        """The project unregistered under ``request``: its registration and token removed,
+        so that its connector is down (CS-34) and its token takes no new relay; replayed
+        while it is the project's latest request, and refused as superseded once it is not."""
+        files = self._projects.get(project)
+        if files is None:
+            raise CredentialsError(
+                "invalid_request", f"{project} is not a project control issues connector tokens for"
+            )
+        issues = self._journal.projects.get(project, ())
+        latest = issues[-1] if issues else None
+        replay = latest is not None and latest.request == request
+        if (replay and latest is not None and latest.state != "unregistered") or (
+            not replay and any(issue.request == request for issue in issues)
+        ):
+            raise CredentialsError("superseded", "the request was superseded")
+        # Removed before the journal names the request: a crash between leaves the project
+        # unregistered, as control's restart does anyway.
+        for path in (files.registration, files.token):
+            path.unlink(missing_ok=True)
+        if replay:
+            return
+        if latest is not None:
+            issues = (*issues[:-1], latest.model_copy(update={"state": "superseded"}))
+        issues = (*issues, ConnectorIssue(request=request, state="unregistered"))
+        self._save(self._journal.projects | {project: issues})
 
     def _current(
         self, project: str, files: ConnectorFiles, latest: ConnectorIssue

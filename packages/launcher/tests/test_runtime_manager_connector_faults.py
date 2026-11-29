@@ -16,7 +16,13 @@ against the fake CLI's stand-ins:
 - a token the attach was given is never given again, and a crash between the fence and its
   record never revives the fenced connector;
 - projects the settings no longer name lose their sandboxes, a teardown leaves no token
-  registered, and the runtime sandbox the direct path made is replaced.
+  registered, and the runtime sandbox the direct path made is replaced;
+- a fenced project reads to control as one whose connector is down, never as one its
+  policy leaves with no server, a blocked one and one not attached again since the start
+  included;
+- the operator's ``request replace-connector`` never holds the serve loop, a sandbox kept
+  after its deletion's bound is shown and costs no later replacement its claim wait, and a
+  claim is free only once no sandbox can still come up on it.
 """
 
 from __future__ import annotations
@@ -27,17 +33,30 @@ import json
 import secrets
 from collections.abc import Sequence
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
 
 from sandbox_science.contracts.classifications import RuntimeClassifications
+from sandbox_science.launcher import runtime_owner
 from sandbox_science.launcher.config import LauncherError
+from sandbox_science.launcher.mcp import OpenShellError
 from sandbox_science.launcher.runtime_manager import RuntimeManager
-from sandbox_science.launcher.runtime_manager.connectors import ConnectorSandboxes
+from sandbox_science.launcher.runtime_manager.connectors import (
+    CLAIMS_LABEL,
+    REMOTE,
+    ConnectorSandboxes,
+    Held,
+    Kept,
+    claims_label,
+    delete_unnamed,
+)
 from sandbox_science.launcher.runtime_manager.control import ConnectorIssued, ControlError
+from sandbox_science.launcher.runtime_manager.records import ManagerRequest
+from sandbox_science.launcher.runtime_owner import FileOwnership, Owned
 from sandbox_science.launcher.sandboxes import WorkerUnreachableError
-from sandbox_science.launcher.state import write_private
+from sandbox_science.launcher.state import private_dir, write_private
 from sandbox_science.orchestrator.confinement.credentials import (
     CONNECTOR_JOURNAL,
     ConnectorCredentials,
@@ -96,7 +115,9 @@ def shown(site: Site, project: str) -> str:
 
 
 def running_in(site: Site, project: str, name: str) -> bool:
-    return shown(site, project) == f"running in {name}"
+    """Status says the project's connector runs in ``name``, whatever it adds of a sandbox
+    kept after its deletion's bound."""
+    return shown(site, project).partition("; kept ")[0] == f"running in {name}"
 
 
 def successor(site: Site, project: str, *before: str) -> str | None:
@@ -119,8 +140,8 @@ def sandboxes_of(held: RuntimeManager) -> ConnectorSandboxes:
 
 
 class FlakyControl:
-    """Control as the manager asks it for crypto's tokens: its next ``failures`` requests,
-    or its next ``token_failures`` that name servers, get a 503."""
+    """Control as the manager asks it for crypto's tokens and unregisters: its next
+    ``failures`` requests, or its next ``token_failures`` that name servers, get a 503."""
 
     def __init__(self, inner: Any) -> None:
         self.inner, self.failures, self.token_failures = inner, 0, 0
@@ -133,6 +154,12 @@ class FlakyControl:
                 self.token_failures -= 1
             raise ControlError("control answered the connector token request with HTTP 503")
         return self.inner.issue_connector(request, project, servers)
+
+    def unregister_connector(self, request: str, project: str) -> None:
+        if project == "crypto" and self.failures:
+            self.failures -= 1
+            raise ControlError("control answered the connector unregister with HTTP 503")
+        self.inner.unregister_connector(request, project)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self.inner, name)
@@ -209,6 +236,9 @@ class IssuingControl:
     ) -> ConnectorIssued:
         issued = self.issuer.issue(request, project, servers)
         return ConnectorIssued(project=issued.project, token=issued.token)
+
+    def unregister_connector(self, request: str, project: str) -> None:
+        self.issuer.unregister(request, project)
 
 
 async def bootstrapped(site: Site, held: RuntimeManager) -> None:
@@ -342,6 +372,9 @@ async def test_a_failure_at_each_step_of_a_replacement_comes_after_its_fence(
             await eventually(lambda: first not in connectors(site), describe="the retirement")
             assert of(site, "crypto") == []
             assert site.control.connector_token("crypto") is None
+            # CS-29: a revision that does not compile leaves crypto's connector down, its
+            # runs' calls connector_unavailable; one with no server has its runs told so.
+            assert site.control.reading("crypto") == ("down" if step == "compile" else "policy")
         else:
             await eventually(
                 lambda: (
@@ -432,7 +465,9 @@ async def test_status_says_when_a_connectors_recovery_gave_up(site: Site) -> Non
         assert "replace-connector --project crypto" in said
 
 
-async def test_control_away_does_not_begin_a_failing_connectors_bound_anew(site: Site) -> None:
+async def test_control_away_does_not_begin_a_failing_connectors_bound_anew(
+    site: Site, monkeypatch: pytest.MonkeyPatch
+) -> None:
     site.set_fake(providers=[SERVER])
     found = RefusingWorker(two_projects(site))
     held = RuntimeManager(
@@ -448,12 +483,31 @@ async def test_control_away_does_not_begin_a_failing_connectors_bound_anew(site:
         connector_poll=0.05,
         connector_drain=0.3,
     )
+    recovery = sandboxes_of(held).recovery["crypto"]
+    observe = recovery.observe
+    paused: dict[str, float] = {}
+    """The first and the latest of crypto's recovery's looks that found it paused, in a row."""
+
+    def observed(state: str, clock: Any, steady: float) -> None:
+        if state == "paused":
+            paused.setdefault("since", clock.monotonic())
+            paused["last"] = clock.monotonic()
+        else:
+            paused.clear()
+        observe(state, clock, steady)
+
+    monkeypatch.setattr(recovery, "observe", observed)
+
+    def paused_for() -> float:
+        return paused["last"] - paused["since"] if paused else 0.0
+
     async with serving(held):
         assert await site.ask(held, "bootstrap") is None
         await eventually(lambda: journal(site, "crypto").get("attempts", 0) >= 3)
         counted = journal(site, "crypto")["attempts"]
         await site.control.down()
-        await asyncio.sleep(3.0)
+        # Long enough paused that a bound begun anew would show: twice its steady minute.
+        await eventually(lambda: paused_for() >= 2 * held.steady, describe="the pause")
         await site.control.up(site.tls)
         await site.ticks()
         assert journal(site, "crypto").get("attempts", 0) >= counted
@@ -484,11 +538,11 @@ async def test_the_worker_away_uses_no_attempt(site: Site) -> None:
 
 async def test_a_retirement_that_failed_to_delete_does_not_hold_its_claim(site: Site) -> None:
     """A replaced connector the gateway does not delete keeps its record and its claim; the
-    deletion is tried again, a later replacement waits for it, saying so, and mounts the
-    claim once the gateway confirms the sandbox gone."""
+    deletion is tried again, a later replacement, its predecessor still draining, waits for
+    it, saying so, and mounts the claim once the gateway confirms the sandbox gone."""
     site.set_fake(providers=[SERVER])
     found = worker(site)
-    held = manager(site, found)
+    held = manager(site, found, drain=30.0)
     sandboxes = sandboxes_of(held)
     async with serving(held):
         await bootstrapped(site, held)
@@ -622,6 +676,7 @@ async def test_stop_delete_leaves_no_connector_token_registered(site: Site) -> N
         await bootstrapped(site, held)
         assert await site.ask(held, "stop") is None
         assert {p: site.control.connector_token(p) for p in PROJECTS} == dict.fromkeys(PROJECTS)
+        assert {p: site.control.reading(p) for p in PROJECTS} == dict.fromkeys(PROJECTS, "down")
 
 
 # Tokens.
@@ -722,6 +777,7 @@ async def test_the_claim_check_finds_a_claim_freed_before_its_sandbox_is_gone(
         site.set_fake(providers=[SERVER], undeletable=[first])
         found.policies["crypto"] += b"# a second revision\n"
         second = await eventually(lambda: successor(site, "crypto", first))
+        site.set_fake(providers=[SERVER], undeletable=[first, second])
         found.policies["crypto"] += b"# a third revision\n"
 
         def third() -> str | None:
@@ -736,8 +792,552 @@ async def test_the_claim_check_finds_a_claim_freed_before_its_sandbox_is_gone(
             )
 
         await eventually(third, timeout=SHORT, describe="the third create")
-    assert first in site.fake()["sandboxes"]
+    assert {first, second} <= set(site.fake()["sandboxes"])
     assert claim_violations(site.tmp_path) != []
     # The automatic check, which would find it too, has nothing left to judge.
     (site.tmp_path / "journal").unlink()
     site.set_fake(providers=[SERVER], undeletable=[])
+
+
+# What runs read while a project is fenced (CS-34).
+
+
+async def test_a_replacement_waiting_for_the_gateway_leaves_its_project_down(site: Site) -> None:
+    """A new revision while the gateway is away fences crypto at once, and its replacement
+    waits for the gateway: meanwhile control reads crypto as a project whose connector is
+    down, whose runs are offered its servers and wait for it, never as one its policy
+    leaves with none; once the gateway answers, crypto's successor runs."""
+    site.set_fake(providers=[SERVER])
+    found = worker(site)
+    async with serving(manager(site, found)) as held:
+        await bootstrapped(site, held)
+        (first,) = of(site, "crypto")
+        site.set_fake(providers=[SERVER], behaviour="gateway-refuses")
+        await eventually(lambda: site.status().get("note_kind") == "gateway_unreachable")
+        token = site.control.connector_token("crypto")
+        found.policies["crypto"] += b"# a new revision\n"
+        await eventually(
+            lambda: site.control.connector_token("crypto") != token, describe="the fence"
+        )
+        await site.ticks()
+        assert site.control.reading("crypto") == "down"
+        assert site.control.reading("lattice") == "served"
+        site.set_fake(providers=[SERVER], behaviour="")
+        await eventually(lambda: successor(site, "crypto", first), timeout=SHORT)
+        assert site.control.reading("crypto") == "served"
+
+
+async def test_a_project_blocked_at_its_adopt_is_fenced(site: Site) -> None:
+    """A start that finds a record of crypto's under another ID blocks crypto, and fences
+    it: a process of the previous manager's that outlived its exec (KRB-11) takes no relay
+    on the token it had, until the operator settles the record."""
+    site.set_fake(providers=[SERVER])
+    found = worker(site)
+    async with serving(manager(site, found)) as first_manager:
+        await bootstrapped(site, first_manager)
+    assert site.control.reading("crypto") == "served"  # the stopped manager's token stands
+    stray = site.root / "connectors" / "crypto" / "records" / "abcdef012345-b.json"
+    stray.write_text(json.dumps({"name": "ss-conn-0123456789", "id": "recorded-id"}))
+    stray.chmod(0o600)
+    now = site.fake()["sandboxes"]
+    now["ss-conn-0123456789"] = {"id": "someone-else", "phase": "Ready", "image": "x", "policy": ""}
+    site.set_fake(providers=[SERVER], sandboxes=now)
+    async with serving(manager(site, found)):
+        await eventually(
+            lambda: shown(site, "crypto").startswith("blocked: "), describe="the block"
+        )
+        await eventually(
+            lambda: site.control.reading("crypto") == "down", timeout=SHORT, describe="the fence"
+        )
+        await eventually(lambda: connected(site, "lattice"))
+        assert site.control.reading("lattice") == "served"
+
+
+async def test_a_revision_made_before_the_first_adopt_is_fenced(site: Site) -> None:
+    """A start with the gateway away attaches no connector until it answers; a revision
+    made meanwhile fences crypto at once, since a fence needs control and the runtime's
+    record alone, so that the previous manager's connector takes no relay under the old
+    one; once the gateway answers, crypto's connector is made from the new revision."""
+    site.set_fake(providers=[SERVER])
+    found = worker(site)
+    async with serving(manager(site, found)) as first_manager:
+        await bootstrapped(site, first_manager)
+    (first,) = of(site, "crypto")
+    site.set_fake(providers=[SERVER], behaviour="gateway-refuses")
+    async with serving(manager(site, found)):
+        await site.ticks()
+        assert site.control.reading("crypto") == "served"  # nothing changed: kept
+        found.policies["crypto"] += b"# a new revision\n"
+        revision = digest(found.policies["crypto"])
+        await eventually(
+            lambda: site.control.reading("crypto") == "down", timeout=SHORT, describe="the fence"
+        )
+        assert not (site.root / "connectors" / "crypto" / "current.json").exists()
+        assert site.control.reading("lattice") == "served"
+        site.set_fake(providers=[SERVER], behaviour="")
+        await eventually(
+            lambda: (
+                successor(site, "crypto", first) is not None
+                and ("bind", "crypto", revision) in found.events
+            ),
+            timeout=SHORT,
+            describe="crypto's connector of the new revision",
+        )
+
+
+# The operator's replacement, and sandboxes kept after their deletion's bound.
+
+
+async def test_replace_connector_never_holds_the_serve_loop(site: Site) -> None:
+    """``request replace-connector`` while crypto's replacement waits for an anchor claim is
+    answered at once, the waiting replacement giving way, and the manager goes on looking
+    at control meanwhile: the work is the project's own task."""
+    site.set_fake(providers=[SERVER])
+    found = worker(site)
+    held = manager(site, found, drain=30.0)
+    async with serving(held):
+        await bootstrapped(site, held)
+        (first,) = of(site, "crypto")
+        found.policies["crypto"] += b"# a second revision\n"
+        await eventually(lambda: successor(site, "crypto", first))
+        found.policies["crypto"] += b"# a third revision\n"
+        # Both claims mounted by connectors draining: the replacement waits, holding its lock.
+        await eventually(lambda: shown(site, "crypto").startswith("waiting for an anchor claim"))
+        selected = ManagerRequest(
+            nonce="replacement-" + secrets.token_hex(16),
+            instance=held.instance,
+            action="replace-connector",
+            project="crypto",
+        )
+        (site.root / "request.json").write_text(selected.model_dump_json(exclude_none=True))
+        held.requested.set()
+
+        def answered() -> dict[str, Any] | None:
+            try:
+                found = json.loads((site.root / "result.json").read_text())
+            except (FileNotFoundError, ValueError):
+                return None
+            return found if found.get("nonce") == selected.nonce else None
+
+        receipt = await eventually(answered, timeout=5.0, describe="the receipt")
+        assert receipt.get("error") is None
+        before = site.control.health_calls
+        await eventually(
+            lambda: site.control.health_calls >= before + 5,
+            timeout=5.0,
+            describe="the serve loop's next looks at control",
+        )
+
+
+async def test_a_replacement_the_operator_asked_for_says_why_it_stopped(site: Site) -> None:
+    """The receipt only says what was started: a replacement whose fence control does not
+    answer stops, said in status until the project's connector runs again, which its
+    recovery makes once control answers."""
+    site.set_fake(providers=[SERVER])
+    found = worker(site)
+    async with serving(manager(site, found)) as held:
+        await bootstrapped(site, held)
+        (first,) = of(site, "crypto")
+        await site.control.down()
+        assert await site.ask(held, "replace-connector", "crypto") is None
+        await eventually(
+            lambda: shown(site, "crypto").startswith("request replace-connector stopped: "),
+            describe="why it stopped",
+        )
+        await site.control.up(site.tls)
+        await eventually(lambda: successor(site, "crypto", first), timeout=SHORT)
+
+
+def kept_after_its_bound(site: Site, found: Worker) -> RuntimeManager:
+    """A manager whose deletions give up after a second, its claim wait at its default."""
+    return RuntimeManager(
+        site.settings(**connector_settings(site)),
+        classifications=found.read,
+        connector_api=found,
+        poll=0.02,
+        health_interval=0.05,
+        delays=(0.02,) * 6,
+        gateway_backoff=(0.05, 0.2),
+        gateway_interval=0.5,
+        connector_poll=0.05,
+        connector_drain=0.3,
+        connector_delete_delays=(0.2,),
+        connector_delete_bound=1.0,
+    )
+
+
+async def kept(site: Site, held: RuntimeManager, found: Worker) -> tuple[str, str]:
+    """Crypto's first connector replaced and kept, its deletion given up; its second."""
+    await bootstrapped(site, held)
+    (first,) = of(site, "crypto")
+    site.set_fake(providers=[SERVER], undeletable=[first])
+    found.policies["crypto"] += b"# a second revision\n"
+    second = await eventually(lambda: successor(site, "crypto", first))
+    sandboxes = sandboxes_of(held)
+    await eventually(
+        lambda: (
+            not any(deletion.project == "crypto" for deletion in sandboxes.deleting.values())
+            and not sandboxes.retiring
+        ),
+        describe="the first's deletion given up",
+    )
+    assert first in connectors(site)
+    return first, second
+
+
+async def test_status_names_a_sandbox_whose_deletion_gave_up(site: Site) -> None:
+    site.set_fake(providers=[SERVER])
+    found = worker(site)
+    async with serving(kept_after_its_bound(site, found)) as held:
+        first, second = await kept(site, held, found)
+        await site.ticks()
+        said = shown(site, "crypto")
+        assert said.startswith(f"running in {second}; kept {first} after its deletion's"), said
+        assert "request replace-connector --project crypto" in said
+    site.set_fake(providers=[SERVER], undeletable=[])
+
+
+async def test_a_kept_sandbox_does_not_cost_the_next_replacement_its_claim_wait(
+    site: Site,
+) -> None:
+    """The kept sandbox holds one claim and the running connector the other: the next
+    revision retires the running one at its fence, so the replacement waits for the claim
+    that frees with it, never its whole claim wait for one that cannot."""
+    site.set_fake(providers=[SERVER])
+    found = worker(site)
+    async with serving(kept_after_its_bound(site, found)) as held:
+        first, second = await kept(site, held, found)
+        found.policies["crypto"] += b"# a third revision\n"
+        seen: set[str] = set()
+
+        def third() -> str | None:
+            seen.add(shown(site, "crypto"))
+            return successor(site, "crypto", first, second)
+
+        try:
+            await eventually(third, timeout=SHORT, describe="crypto's third connector")
+        except AssertionError as exc:
+            raise AssertionError(f"{exc}; status showed {sorted(seen)}") from None
+    site.set_fake(providers=[SERVER], undeletable=[])
+
+
+async def test_a_replacement_whose_claims_are_both_kept_stops_and_says_what_frees_them(
+    site: Site,
+) -> None:
+    """Both of crypto's claims mounted by sandboxes kept after their deletion's bound: no
+    claim can free until the operator acts, so the replacement stops at once, saying what
+    to do, rather than wait its whole bound."""
+    found = worker(site)
+    sandboxes = ConnectorSandboxes(
+        site.settings(**connector_settings(site)),
+        cli=cast(Any, None),
+        env={},
+        control=cast(Any, None),
+        api=found,
+        read=found.read,
+    )
+    sandboxes.allowed = lambda: None
+    records = private_dir(sandboxes.directory("crypto") / "records")
+    for suffix in ("a", "b"):
+        record = records / f"0123456789ab-{suffix}.json"
+        FileOwnership(record).write(Owned(f"ss-conn-012345678{suffix}", f"id-{suffix}"))
+        sandboxes.kept[record] = Kept("crypto", f"ss-conn-012345678{suffix}", "not confirmed")
+    with pytest.raises(LauncherError, match="kept after their deletion's bound"):
+        await asyncio.wait_for(sandboxes._idle_claim("crypto"), 5)
+
+
+# Creates of unknown outcome.
+
+
+class SlowCreate:
+    """The gateway as the manager's first connector create meets it: no answer in time,
+    and the sandbox made two seconds later all the same."""
+
+    def __init__(self, inner: Any) -> None:
+        self.inner, self.done = inner, False
+        self.later: list[asyncio.Future[str]] = []
+        self.names: list[str] = []
+
+    async def run(self, *args: str, timeout: float = 120.0) -> str:
+        if args[:2] == ("sandbox", "create") and args[3].startswith("ss-conn-") and not self.done:
+            self.done = True
+            self.names.append(args[3])
+            given = list(args)
+            at = given.index("--policy") + 1  # the gateway has the request's policy
+            copy = Path(given[at]).with_name("policy-sent-to-the-gateway.yaml")
+            copy.write_bytes(Path(given[at]).read_bytes())
+            given[at] = str(copy)
+
+            async def made() -> str:
+                await asyncio.sleep(2.0)
+                return await self.inner.run(*given, timeout=timeout)
+
+            self.later.append(asyncio.ensure_future(made()))
+            raise OpenShellError(f"openshell sandbox create gave no answer within {timeout:g} s")
+        return await self.inner.run(*args, timeout=timeout)
+
+    async def sandbox(self, name: str) -> Any:
+        return await self.inner.sandbox(name)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.inner, name)
+
+
+def unrecorded(site: Site) -> list[str]:
+    """The connector sandboxes the gateway has that no record of the manager's names."""
+    texts = {path.read_text() for path in (site.root / "connectors").glob("*/records/*.json")}
+    return [name for name in connectors(site) if not any(name in text for text in texts)]
+
+
+async def test_a_create_of_unknown_outcome_never_leaves_an_unrecorded_sandbox(site: Site) -> None:
+    """A create whose command gave no answer keeps its record, and its claim, while a
+    sandbox may still come up under it: the one the gateway makes late takes its ID and is
+    deleted by it, and the project's connector mounts the other claim meanwhile."""
+    site.set_fake(providers=[SERVER])
+    found = worker(site)
+    held = manager(site, found)
+    slow = SlowCreate(sandboxes_of(held).cli)
+    sandboxes_of(held).cli = cast(Any, slow)
+    async with serving(held):
+        assert await site.ask(held, "bootstrap") is None
+        await eventually(lambda: bool(slow.later) and slow.later[0].done(), timeout=SHORT)
+        assert unrecorded(site) == []
+        (late,) = slow.names
+        await eventually(lambda: late not in connectors(site), timeout=SHORT, describe="its end")
+        assert unrecorded(site) == []
+        await eventually(lambda: connected(site, *PROJECTS), timeout=SHORT)
+
+
+async def test_an_unrecorded_connector_sandbox_of_this_manager_is_deleted_at_the_adopt(
+    site: Site,
+) -> None:
+    """A connector sandbox the gateway lists with this manager's name scheme and crypto's
+    labels, which no record names, came up after its create's record went: the next adopt
+    records it and deletes it by its ID, unbound. One with another deployment's claims
+    label is left alone."""
+    site.set_fake(providers=[SERVER])
+    found = worker(site)
+    async with serving(manager(site, found)) as first_manager:
+        await bootstrapped(site, first_manager)
+    ours, theirs = "ss-conn-0123456789", "ss-conn-9876543210"
+    now = site.fake()["sandboxes"]
+    for name, label in ((ours, claims_label(CLAIMS["crypto"])), (theirs, "0" * 16)):
+        now[name] = {
+            "id": f"{name}-id",
+            "phase": "Ready",
+            "image": "x",
+            "policy": "",
+            "labels": {PROJECT_LABEL: "crypto", CLAIMS_LABEL: label},
+        }
+    site.set_fake(providers=[SERVER], sandboxes=now)
+    async with serving(manager(site, found)):
+        await eventually(lambda: ours not in connectors(site), timeout=SHORT, describe="its end")
+        await eventually(lambda: f"{ours}-id" in found.unbound)
+        assert theirs in connectors(site)
+        await eventually(lambda: connected(site, "lattice"))
+    now = site.fake()["sandboxes"]
+    del now[theirs]
+    site.set_fake(providers=[SERVER], sandboxes=now)
+
+
+# Projects no longer named.
+
+
+async def test_two_passes_over_the_unnamed_records_report_only_what_the_gateway_kept(
+    site: Site,
+) -> None:
+    """Each record's deletion has one owner: two passes at once over the records of
+    projects no longer named, as the start's and a teardown's could be, delete each
+    sandbox once, and report nothing kept that the gateway confirmed gone."""
+    site.set_fake(providers=[SERVER])
+    found = worker(site)
+    held = manager(site, found)
+    async with serving(held):
+        await bootstrapped(site, held)
+    made = sorted(connectors(site))
+    root = site.root / "connectors"
+    passes = await asyncio.gather(
+        delete_unnamed(root, (), held.cli, found, timeout=30),
+        delete_unnamed(root, (), held.cli, found, timeout=30),
+    )
+    assert connectors(site) == {}
+    assert [deleted.blocked for deleted in passes] == [{}, {}]
+    assert sorted(name for deleted in passes for name in deleted.names) == made
+
+
+class RefusingUnbindWorker(Worker):
+    """Refuses each unbind, as the worker refuses one of a project the manager's client
+    no longer lists (``policy_denied``)."""
+
+    async def unbind_runtime(self, sandbox_id: str) -> bool:
+        raise LauncherError(
+            f"the worker refused DELETE /v1/runtime-sandboxes/{sandbox_id}: policy_denied"
+        )
+
+
+async def test_a_dropped_projects_refused_unbind_is_said_once_and_left(
+    site: Site, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The worker refuses every unbind of a project the settings no longer name: its
+    binding, inert with its sandbox gone, is left, said once, and journals nothing that
+    would keep the project's directory."""
+    site.set_fake(providers=[SERVER])
+    found = worker(site)
+    async with serving(manager(site, found)) as first:
+        await bootstrapped(site, first)
+    (dropped,) = of(site, "lattice")
+    fewer = connector_settings(site)
+    del fewer["connectors"]["projects"]["lattice"]
+    del fewer["connectors"]["anchor"]["claims"]["lattice"]
+    refusing = RefusingUnbindWorker(two_projects(site))
+    async with serving(manager(site, refusing, **fewer)):
+        await eventually(lambda: dropped not in connectors(site), timeout=SHORT)
+        await eventually(
+            lambda: not (site.root / "connectors" / "lattice").exists(),
+            timeout=SHORT,
+            describe="lattice's records and journals gone",
+        )
+    said = capsys.readouterr().out
+    left = "is left: the worker refuses it for a project the settings no longer name"
+    assert said.count(left) == 1, said
+    assert "removed at the next poll" not in said
+
+
+# What the manager holds, apart for each project.
+
+
+class AwayFor(Worker):
+    """The worker away for the projects ``away`` names, answering the others."""
+
+    away: frozenset[str] = frozenset()
+
+    async def read(self, project: str, servers: Sequence[str]) -> RuntimeClassifications:
+        if project in self.away:
+            raise WorkerUnreachableError(
+                "the worker did not answer GET /v1/runtime-classifications: timed out"
+            )
+        return await super().read(project, servers)
+
+
+def unserved(site: Site, found: Worker) -> ConnectorSandboxes:
+    """A project's connectors as the manager holds them, never served."""
+    sandboxes = ConnectorSandboxes(
+        site.settings(**connector_settings(site)),
+        cli=cast(Any, None),
+        env={},
+        control=cast(Any, None),
+        api=found,
+        read=found.read,
+    )
+    sandboxes.allowed = lambda: None
+    return sandboxes
+
+
+async def test_one_projects_unread_inputs_never_pause_anothers_recovery(site: Site) -> None:
+    """The worker not answering crypto's read pauses crypto's recovery alone: lattice's
+    goes on, and status gives the worker's absence as crypto's reason alone."""
+    found = AwayFor(two_projects(site))
+    found.away = frozenset({"crypto"})
+    sandboxes = unserved(site, found)
+    assert await sandboxes._read("crypto") is None
+    assert sandboxes._state("crypto") == "paused"
+    assert sandboxes._state("lattice") == "down"
+    shown_now = sandboxes.status()
+    assert shown_now["crypto"].startswith("not made: the worker answers")
+    assert shown_now["lattice"] == "not made yet"
+
+
+async def test_status_says_a_connector_attached_under_an_earlier_control_is_attached_again(
+    site: Site,
+) -> None:
+    """A connector whose process runs, attached under a control instance that has since
+    restarted, is down to the recovery: status says it is attached again, not running."""
+    sandboxes = unserved(site, worker(site))
+    name = "ss-conn-0123456789"
+    sandboxes.held["crypto"] = Held(
+        cast(Any, None),
+        CLAIMS["crypto"][0],
+        (SERVER,),
+        "{}",
+        Owned(name, "sandbox-id"),
+        site.root / "record.json",
+        process=cast(Any, SimpleNamespace(returncode=None)),
+        instance="earlier",
+    )
+    sandboxes.instance = lambda: "earlier"
+    assert sandboxes.status()["crypto"] == f"running in {name}"
+    sandboxes.instance = lambda: "later"
+    assert sandboxes._state("crypto") == "down"
+    assert sandboxes.status()["crypto"].startswith(f"attached again in {name} shortly")
+
+
+async def test_the_connector_threads_come_with_connectors_alone_and_end_with_the_manager(
+    site: Site,
+) -> None:
+    assert site.manager().connector_threads is None
+    found = worker(site)
+    held = manager(site, found)
+    threads = held.connector_threads
+    assert threads is not None
+    async with serving(held):
+        await site.ticks()
+    with pytest.raises(RuntimeError):
+        threads.submit(print)
+
+
+async def test_a_direct_path_runtime_is_found_without_its_providers(site: Site) -> None:
+    """OpenShell 0.1.10's ``sandbox get`` prints no providers: a runtime sandbox the direct
+    path made is found by its project label and its MCP endpoints, its policy given as the
+    authored document."""
+    held = manager(site, worker(site))
+    owned = Owned("ss-orch-0123456789", "sandbox-id")
+    policy = {
+        "network_policies": {
+            f"mcp-{SERVER}": {
+                "endpoints": [{"host": "mcp.example.test", "port": 443, "protocol": "mcp"}]
+            },
+            "sandbox-science-state-service": {
+                "endpoints": [{"host": "state.example.test", "port": 443}]
+            },
+        }
+    }
+    direct: dict[str, object] = {
+        "id": "sandbox-id",
+        "name": owned.name,
+        "phase": "Ready",
+        "labels": {PROJECT_LABEL: "crypto"},
+        "policy": policy,
+    }
+    assert held._direct_leftover(owned, direct) == "a project label, MCP endpoints"
+    assert held._direct_leftover(owned, direct | {"labels": {}}) == "MCP endpoints"
+    plain = {"network_policies": {"sandbox-science-state-service": {"endpoints": []}}}
+    assert held._direct_leftover(owned, direct | {"labels": {}, "policy": plain}) is None
+
+
+async def test_the_fake_connector_is_refused_a_token_not_current_or_held_already(
+    site: Site,
+) -> None:
+    """The stand-in presents its token as a real connector does: a second process with the
+    token a running one holds is refused, and so is one whose token control no longer
+    registers, so that a manager handing a token twice, or a stale one, fails here."""
+    site.set_fake(providers=[SERVER])
+    found = worker(site)
+    held = manager(site, found)
+    async with serving(held):
+        await bootstrapped(site, held)
+        (name,) = of(site, "crypto")
+        argv = runtime_owner.connector_argv(
+            str(site.cli), name, held.settings.python, remote=REMOTE
+        )
+
+        async def presented() -> str:
+            process = await asyncio.create_subprocess_exec(
+                *argv, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT
+            )
+            output, _ = await asyncio.wait_for(process.communicate(), SHORT)
+            assert process.returncode == 1
+            return output.decode()
+
+        assert "already holds the token" in await presented()
+    site.control.restart()  # every project unregistered, its connector's process ended
+    assert "not the project's current one" in await presented()

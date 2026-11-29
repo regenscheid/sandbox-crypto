@@ -671,7 +671,10 @@ sandbox-science.io/connector-project=<project>,sandbox-science.io/connector-name
   (`POST /connectors/credentials` on the manager listener, whose bound fits a project of the
   most servers the config allows) and keeps with its registration in its memory volume beside
   the runtime's token. A restart of control unregisters every project until the manager asks
-  again, and `request stop --delete` has control register each project with no server.
+  again, and the manager's fence, `request stop --delete` and `request replace-connector`
+  have control unregister a project (`POST /connectors/unregister`): its runs are then offered
+  its servers and wait for its connector, as for one that is down, never told its policy
+  leaves every server out.
 - **The network.** The app Pod admits TCP 8445 from the `network.runtimes` peers alone: a
   sandbox's traffic leaves through its supervisor Pod, whose labels OpenShell fixes, so no
   NetworkPolicy can tell a connector sandbox from the runtime's or a research one. The runtime
@@ -690,30 +693,43 @@ sandbox-science.io/connector-project=<project>,sandbox-science.io/connector-name
   was made from equals what the manager wants: the image, the servers and their settings,
   the providers, the pool ceiling and targets, control's URL, the placement, the revisions in
   force and its claim. Any difference, at a poll, at the manager's start or in a recovery,
-  fences first: before anything that can fail, its record goes and control registers the
-  project with no server, tried again at every poll until control answers; a revision that
-  does not compile, or leaves every server out, then gives the project no connector and
-  retires the old one. A connector whose process ends, or that runs under an earlier control,
-  is attached again with a new token, and one whose sandbox is gone, dead or made from other
-  inputs made anew, within ten attempts, whatever `recover_infrastructure` says; the worker,
-  control or the gateway being away uses none, and a teardown, `request replace-connector`
-  and a project's new inputs begin them anew. Each start attaches every current connector
-  again first, and deletes the other recorded sandboxes in the background. A deletion the
-  gateway does not confirm is tried again with backoff for 30 minutes, and an unbind the
-  worker could not make at every poll. `request stop --delete` deletes every connector
-  sandbox by identity and unbinds it; replacing the runtime leaves them alone, and deletes
-  the binding a runtime sandbox of the direct path kept. A record without an ID is looked up:
-  absent, it is cleared; present, it takes the gateway's ID. A name the gateway reports under
-  another ID blocks that project's connector alone: `request replace-connector --project
-  <project>` drops that record, leaving the sandbox alone, deletes the project's other
-  connector sandboxes and has it made again. `request status` shows each project's connector
-  under `manager`'s `connectors` (running in its sandbox; recovering, with its attempt and
-  why; gave up and why; waiting for an anchor claim or an old sandbox's deletion; blocked and
-  why; or no connector and why), and each project's recovery journal under `connectors`.
+  fences first: before anything that can fail, its record goes and control unregisters the
+  project, tried again at every poll until control answers, and the old connector is retired,
+  draining first; a revision that does not compile then gives the project no connector, its
+  runs' calls `connector_unavailable`, and one that leaves every server out has control
+  register it with none, so that its runs are told so. A blocked project, and one not yet
+  attached again since the manager's start, is fenced too. A connector whose process ends, or
+  that runs under an earlier control, is attached again with a new token, and one whose
+  sandbox is gone, dead or made from other inputs made anew, within ten attempts, whatever
+  `recover_infrastructure` says; the worker, control or the gateway being away uses none, and
+  a teardown, `request replace-connector` and a project's new inputs begin them anew. Each
+  start attaches every current connector again first, and deletes the other recorded
+  sandboxes in the background. A deletion the gateway does not confirm is tried again with
+  backoff for 30 minutes, then kept, shown in status, and tried again by the next adopt,
+  `request replace-connector` or `request stop --delete`; an unbind the worker could not make
+  is tried at every poll. `request stop --delete` deletes every connector sandbox by identity
+  and unbinds it; replacing the runtime leaves them alone, and deletes the binding a runtime
+  sandbox of the direct path kept. A record without an ID is looked up: present, it takes the
+  gateway's ID; absent, it is cleared once no sandbox can come up under it any more, 7
+  minutes after the create's bound, and holds its claim until then; and each start, and each
+  recovery with no connector held, deletes by its ID any connector sandbox the gateway lists
+  with the manager's labels (`sandbox-science.io/project` and
+  `sandbox-science.io/connector-claims`, its anchor claims' digest) that no record names. A
+  name the gateway reports under another ID blocks that project's connector alone: `request
+  replace-connector --project <project>`, answered at once and carried out in the project's
+  own task, fences it, drops that record, leaving the sandbox alone, deletes the project's
+  other connector sandboxes and has it made again. `request status` shows each project's
+  connector under `manager`'s `connectors` (running in its sandbox, or attached again shortly
+  under a control that restarted; recovering, with its attempt and why; gave up and why;
+  replaced at the operator's request, or why that stopped; waiting for an anchor claim or an
+  old sandbox's deletion; blocked and why; or no connector and why; then any sandbox of its
+  kept after its deletion's bound), and each project's recovery journal under `connectors`.
 - **The provider** is created when the gateway lacks it and updated only on `request
   refresh-provider` and a restart of the manager's Pod, after which every connector is
   attached again and takes the new value; the registering init container mounts only the
-  marker's directory of the manager's PVC (`runtime/provider`). Without `[connectors]` it
+  marker's directory of the manager's PVC (`runtime/provider`), which the state helper makes
+  first, mode 700: kubelet would make a missing one as root, which the manager refuses, so
+  the helper makes an empty one that is not the manager's own again. Without `[connectors]` it
   creates or updates the provider at each start of the Pod, as before
   ([prep](KUBERNETES-PREP.md#the-direct-mcp-paths-provider)).
 - **Resources.** Each connector sandbox's workload Pod requests 0.1 CPU, 256 MiB of memory and

@@ -85,6 +85,7 @@ from .credentials import (
     ConnectorCredentials,
     ConnectorCredentialsRequest,
     ConnectorFiles,
+    ConnectorUnregisterRequest,
     CredentialsError,
     CredentialsRequest,
     RefusalKind,
@@ -392,7 +393,8 @@ def _manager_app(
     connectors: ConnectorCredentials | None = None,
 ) -> web.Application:
     """The runtime manager's listener: health and credential issue, the runtime's and, on
-    connector sandboxes, each connector project's (CS-10), nothing else."""
+    connector sandboxes, each connector project's and its unregister (CS-10), nothing
+    else."""
     # A connector's request names its project's servers, so the listener reads more with
     # connector sandboxes; each route keeps its own bound.
     largest = MAX_CONNECTOR_REQUEST_BYTES if connectors is not None else MAX_REQUEST_BYTES
@@ -458,10 +460,32 @@ def _manager_app(
             return refused(400 if error.kind == "invalid_request" else 410, error.kind, str(error))
         return web.json_response(issued.model_dump(mode="json"))
 
+    async def unregister_connector(request: web.Request) -> web.Response:
+        """A project unregistered, its token removed at once: its connector is down, never
+        left out by its policy, until the manager's next issue (CS-10, CS-34)."""
+        assert connectors is not None  # noqa: S101 - routed only with connectors
+        body = await body_of(request)
+        if isinstance(body, web.Response):
+            return body
+        try:
+            asked = ConnectorUnregisterRequest.model_validate_json(body)
+        except ValidationError:
+            return refused(
+                400, "invalid_request", 'expected {"request": "<32 hex>", "project": "<project>"}'
+            )
+        if lifecycle.draining:
+            return refused(503, "unavailable", "control service is draining")
+        try:
+            connectors.unregister(asked.request, asked.project)
+        except CredentialsError as error:
+            return refused(400 if error.kind == "invalid_request" else 410, error.kind, str(error))
+        return web.json_response({"project": asked.project})
+
     app.router.add_get("/health", health)
     app.router.add_post("/runtime/credentials", issue)
     if connectors is not None:
         app.router.add_post("/connectors/credentials", issue_connector)
+        app.router.add_post("/connectors/unregister", unregister_connector)
     return app
 
 

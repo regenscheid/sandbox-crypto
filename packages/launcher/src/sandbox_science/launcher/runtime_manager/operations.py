@@ -22,10 +22,12 @@ deploy/runtime-manager -- sandbox-science-runtime-manager request bootstrap``:
   provider's values, and with connectors it otherwise only creates a provider the gateway
   lacks. Every connector is attached again at that start, as at every start, so each takes
   the new value. Without connectors the provider is updated at each start of the Pod.
-- ``request replace-connector --project P`` deletes project P's connector sandboxes by
-  identity, drops a record whose name another sandbox now has, and clears the project's
-  block and recovery, so that its connector is made again, fenced first: the way to settle
-  a project whose record is uncertain, or whose recovery gave up, without a teardown.
+- ``request replace-connector --project P`` fences project P's connector, deletes its
+  connector sandboxes by identity, drops a record whose name another sandbox now has, and
+  clears the project's block and recovery, so that its connector is made again: the way to
+  settle a project whose record is uncertain, or whose recovery gave up, or to try again
+  the deletion of a sandbox kept after its bound, without a teardown. It is answered at once
+  and carried out in the project's own task; ``request status`` shows how it goes.
 - ``request status`` shows the serving process, the record, the recovery journal, each
   connector project's (``connectors``), and the last look at the runtime's workspace
   volumes (``volumes``): what it deleted and kept and why, and the room on each node the
@@ -72,8 +74,8 @@ DONE = {
     "forget": "the record of a sandbox never created is cleared; request bootstrap next",
     "refresh-provider": "the MCP provider is updated at the manager Pod's next start: restart "
     "it now (kubectl rollout restart deployment/<name>-runtime-manager)",
-    "replace-connector": "the project's connector sandboxes are deleted; its connector is made "
-    "again, fenced first",
+    "replace-connector": "the project's connector is replaced: it is fenced, its sandboxes are "
+    "deleted by their IDs and it is made again; request status shows how it goes",
 }
 
 

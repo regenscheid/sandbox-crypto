@@ -7,8 +7,12 @@ request replays, an older one answers 410, and a new one revokes before it answe
 while a runtime is live. A runtime is live while a ``runtime-<pid>.live`` marker of the
 fake OpenShell CLI names a running process; revoking stops those processes, as control's
 refusal at the next frame ends a real runtime. Each connector project's tokens follow
-CS-10 the same way, never answering 409; a restart stops the connectors' processes too,
-as a real connector exits when its control connection drops.
+CS-10 the same way, never answering 409, and its unregister removes its registration at
+once; a restart unregisters every project and stops the connectors' processes too, as a
+real connector exits when its control connection drops. What is registered goes to
+``registrations.json`` beside the fake CLI's markers, each project's token by its SHA-256,
+which the fake connector presents as a real one does: one whose token is not current, or
+is held by another connection, is refused.
 """
 
 from __future__ import annotations
@@ -127,6 +131,8 @@ class ConnectorIssue:
     servers: tuple[str, ...]
     token: str | None
     state: str = "issued"
+    unregister: bool = False
+    """The fence's request: the project unregistered, its connector down (CS-34)."""
 
 
 def live_connectors(directory: Path) -> dict[int, str]:
@@ -156,7 +162,7 @@ class FakeControl:
         default_factory=dict[str, list[ConnectorIssue]]
     )
     connector_asked: list[tuple[str, str]] = field(default_factory=list[tuple[str, str]])
-    """Each connector token request, by project and request ID, in order."""
+    """Each connector token request and unregister, by project and request ID, in order."""
     health_calls: int = 0
     occupied: bool | None = None
     """Forces occupancy; None reads the runtime markers."""
@@ -184,6 +190,7 @@ class FakeControl:
         for issues in self.connector_issues.values():
             if issues and issues[-1].state == "issued":
                 issues[-1].state = "superseded"
+        self._registered()
         for pid in live_connectors(self.markers):
             os.kill(pid, signal.SIGTERM)
 
@@ -191,6 +198,27 @@ class FakeControl:
         """The project's current connector token."""
         issues = self.connector_issues.get(project, [])
         return issues[-1].token if issues and issues[-1].state == "issued" else None
+
+    def reading(self, project: str) -> str:
+        """What control's connector access makes of the project's registration now: ``down``
+        with none, whose runs wait for its connector (CS-34); ``policy`` when registered with
+        no server, whose runs are told its policy leaves every server out; else ``served``."""
+        issues = self.connector_issues.get(project, [])
+        if not issues or issues[-1].state != "issued":
+            return "down"
+        return "served" if issues[-1].servers else "policy"
+
+    def _registered(self) -> None:
+        """Each registered project's token, by its SHA-256, for the fake connector."""
+        current = {
+            project: hashlib.sha256(issues[-1].token.encode()).hexdigest()
+            for project, issues in self.connector_issues.items()
+            if issues and issues[-1].state == "issued" and issues[-1].token is not None
+        }
+        path = self.markers / "registrations.json"
+        temporary = path.with_name(".registrations.json.tmp")
+        temporary.write_text(json.dumps(current))
+        temporary.replace(path)
 
     def latest(self) -> Issue:
         return self.issues[-1]
@@ -260,7 +288,30 @@ class FakeControl:
             latest.state = "superseded"
         token = secrets.token_hex(32) if servers else None
         issues.append(ConnectorIssue(asked, servers, token))
+        self._registered()
         return web.json_response({"project": project, "token": token})
+
+    async def unregister_connector(self, request: web.Request) -> web.Response:
+        supplied = request.headers.get("Authorization", "").removeprefix("Bearer ")
+        if (
+            hashlib.sha256(supplied.encode()).digest()
+            != hashlib.sha256(MANAGER_TOKEN.encode()).digest()
+        ):
+            raise web.HTTPNotFound()
+        body = json.loads(await request.read())
+        asked, project = str(body["request"]), str(body["project"])
+        self.connector_asked.append((project, asked))
+        issues = self.connector_issues.setdefault(project, [])
+        latest = issues[-1] if issues else None
+        if latest is not None and latest.request == asked and latest.state == "unregistered":
+            return web.json_response({"project": project})
+        if any(issue.request == asked for issue in issues):
+            return web.json_response({"error": "superseded", "message": "old"}, status=410)
+        if latest is not None:
+            latest.state = "superseded"
+        issues.append(ConnectorIssue(asked, (), None, state="unregistered", unregister=True))
+        self._registered()
+        return web.json_response({"project": project})
 
     async def down(self) -> None:
         """Stop listening, so the manager's calls are refused, as when control is down."""
@@ -282,6 +333,7 @@ class FakeControl:
         app.router.add_get("/health", self.health)
         app.router.add_post("/runtime/credentials", self.issue)
         app.router.add_post("/connectors/credentials", self.issue_connector)
+        app.router.add_post("/connectors/unregister", self.unregister_connector)
         self.runner = web.AppRunner(app)
         await self.runner.setup()
         self.site = web.TCPSite(self.runner, "127.0.0.1", 0, ssl_context=tls.server())
