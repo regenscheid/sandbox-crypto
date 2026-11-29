@@ -137,7 +137,8 @@ MAX_STREAK_TEXT: Final = 256
 PASSIVE: Final = frozenset({"wait_agent_message", "wait_jobs", "ask_user"})
 """The calls that only wait, for a message, a job or the user's answer, and own no effect
 that must finish: the run's Stop or its runtime's loss ends them, as it ends a call still
-waiting at the job notices' gate (``Prepared.interrupt``)."""
+waiting at the job notices' gate, and the job notices' own points and closing, which wait
+for their notices (``Prepared.interrupt``)."""
 
 
 def loop_notice_refusal(
@@ -740,6 +741,11 @@ class Prepared:
             AppendReply(message=WireMessage.of(kept), retained=retained, toolbox=toolbox)
         )
 
+    def _notices(self, value: JsonValue) -> bool:
+        """Whether a hook request is the job notices' (``JOBS``)."""
+        slot = typed(HookRequest, value).slot
+        return slot < len(self.hooks) and self.hooks[slot].name == JOBS.id
+
     def _gates(self) -> tuple[TurnHook, ...]:
         """The attempt's hooks as a tool call's gates, the job notices' marking the call as
         one the run's Stop ends while it waits there (``interrupt``)."""
@@ -760,6 +766,10 @@ class Prepared:
                 self._child_wait = (
                     slot < len(self.hooks) and self.hooks[slot].name == DELEGATIONS.id
                 )
+            if kind in (Capability.NOTICES, Capability.CLOSING) and self._notices(value):
+                # The job notices' wait for notices being made, or for the worker's
+                # listing, owns no effect: a recording is the artifact publisher's own.
+                self._passive_wait = asyncio.current_task()
             try:
                 yield
             finally:
@@ -774,9 +784,10 @@ class Prepared:
         await owned(self._close_task)
 
     def interrupt(self) -> None:
-        """End a call that only waits (``PASSIVE``), or one still waiting at the job
-        notices' gate, which has had no effect yet: as the run stops or its runtime goes,
-        nothing waits for its result. Neither owns an effect that must finish: what a job
+        """End a call that only waits (``PASSIVE``), one still waiting at the job notices'
+        gate, which has had no effect yet, or the job notices' own wait for their notices
+        at a point or a closing: as the run stops or its runtime goes, nothing waits for
+        its result. Neither owns an effect that must finish: what a job
         wait records is the artifact publisher's own work, which goes on, and a watcher's
         call keeps its reservation. Otherwise such a call holds the attempt's lock, and
         the run's end, for as long as its wait lasts."""

@@ -1384,9 +1384,10 @@ async def test_a_run_woken_by_a_restart_notice_keeps_its_record(
 
 STOP_WITHIN: Final = 15.0
 """How long a confined run the user stops while a call of its waits may take to end."""
-STOPPED_WAITS: Final = ("gate", "wait_jobs", "wait_delegations", "ask_user")
-"""Where the run's call waits: at its gate, behind job notices whose listing the worker
-holds; in a wait for a job; in a wait for a child; for the user's answer."""
+STOPPED_WAITS: Final = ("gate", "closing", "wait_jobs", "wait_delegations", "ask_user")
+"""Where the run waits: a call at its gate, or the run's closing, behind job notices whose
+listing the worker holds; a call in a wait for a job, for a child, or for the user's
+answer."""
 
 
 def intents(harness: Harness, tool: str) -> int:
@@ -1425,6 +1426,10 @@ async def test_a_confined_run_stopped_while_a_call_waits_ends_within_a_bound(
     async def blocked() -> None:
         await free.wait()
 
+    async def ended_then_held() -> None:
+        await harness.end_job("go")  # its notice rides on the next result, made at once
+        listing.until = asyncio.Event()  # the closing's own listing is held
+
     script: list[Reply]
     match waits:
         case "gate":
@@ -1433,27 +1438,34 @@ async def test_a_confined_run_stopped_while_a_call_waits_ends_within_a_bound(
                 Reply(calls_from=asked, before=end_and_hold),
                 Reply(calls_from=asked),
             ]
-            tool, count = "job_status", 2
+            waiting = lambda: intents(harness, "job_status") >= 2  # noqa: E731
+        case "closing":
+            script = [
+                Reply(calls=[start_job("go")]),
+                Reply(calls_from=asked),
+                Reply("The job ended.", before=ended_then_held),
+            ]
+            waiting = lambda: listing.held >= 1  # noqa: E731
         case "wait_jobs":
             script = [
                 Reply(calls=[start_job("go")]),
                 Reply(calls_from=lambda seen: [call("wait_jobs", job_ids=[_job_of(seen)])]),
             ]
-            tool, count = "wait_jobs", 1
+            waiting = lambda: intents(harness, "wait_jobs") >= 1  # noqa: E731
         case "wait_delegations":
             harness.gateway.routed = {task: submitted(DONE, "Done.", before=blocked)}
             script = [Reply(calls=[call("delegate", task=task)]), wait()]
-            tool, count = "wait_delegations", 1
+            waiting = lambda: intents(harness, "wait_delegations") >= 1  # noqa: E731
         case _:
             question = call(
                 "ask_user", question="Which curve?", options=[{"label": "A"}, {"label": "B"}]
             )
             script = [Reply(calls=[question])]
-            tool, count = "ask_user", 1
+            waiting = lambda: intents(harness, "ask_user") >= 1  # noqa: E731
     took: list[float] = []
 
     async def stop(case: Case) -> None:
-        await eventually(lambda: intents(harness, tool) >= count, timeout=30, describe=tool)
+        await eventually(waiting, timeout=30, describe=f"the run waiting ({waits})")
         lease = case.service.runs.lease(PROJECT, SESSION)
         assert lease is not None
         active = case.service.active[PROJECT, SESSION]
