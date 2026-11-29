@@ -230,11 +230,13 @@ async def test_the_platforms_time_before_a_call_stays_bounded_at_a_long_transcri
     call's usage records it."""
     folding(monkeypatch, ceiling=1_000_000)  # no fold before the transcript is long
     records = await confined(long_harness, tmp_path, *script(95, 12_000), max_turns=100)
-    usage = [u for u in records[-1].usage if (u.input_tokens or 0) >= LONG_TOKENS]
+    kept = records[-1].usage
+    assert kept is not None
+    usage = [u for u in kept if (u.input_tokens or 0) >= LONG_TOKENS]
     prepared = [u.prepared_ms for u in usage if u.prepared_ms is not None]
     recorded = [u.recorded_ms for u in usage if u.recorded_ms is not None]
     assert len(recorded) == len(prepared)  # each after a turn of tool calls
-    assert len(prepared) >= 5, [u.input_tokens for u in records[-1].usage][-5:]
+    assert len(prepared) >= 5, [u.input_tokens for u in kept][-5:]
     assert statistics.median(prepared) < PRECALL_BOUND_MS, prepared
 
 

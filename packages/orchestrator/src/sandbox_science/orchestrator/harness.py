@@ -683,6 +683,10 @@ class Finished:
             else transcript.context.messages
         )
         tools = inline(transcript.tool_records) if memory is not None else transcript.tool_records
+        # Usage past the inline bound is an empty list, as messages and tools are: the
+        # stored history keeps every call, and ``stored_history`` counts them
+        # (``collections.usage``), which readers take with the empty list. Never null:
+        # SQLite's json_each reads a null as one call, and older code rejects it.
         usage = (
             inline(transcript.context.usage)
             if memory is not None
@@ -1267,6 +1271,7 @@ class Harness:
                         chat.context_stop = lambda: folder.stopped
                         folder.events = functools.partial(chat.write, "fold")
                         folder.refit = functools.partial(_refit, toolbox, discovery)
+                        folder.unheld = functools.partial(_unheld, toolbox)
                         folder.specs = lambda: toolbox.specs
                     log = prepared.log if prepared is not None else None
                     if self.stores is not None and chat is not None:
@@ -2606,6 +2611,17 @@ def _refit(toolbox: Toolbox, discovery: SkillDiscovery | None, view: View) -> No
     if discovery is not None:
         discovery.shown.clear()
         discovery.shown.update(view.discovered)
+
+
+def _unheld(toolbox: Toolbox, view: View) -> tuple[tuple[str, str], ...]:
+    """The skills a fold or a stub took out of ``view``, a rebuilt one, and no load gave
+    again, at any rebuild and in any run (``View.removed``), each with its revision, but
+    those the system message gives: its state block names them (CM-29b). None for a run
+    without the skills tool, whose load the line names."""
+    if toolbox.skills is None:
+        return ()
+    start = toolbox.skills.start
+    return tuple((skill, revision) for skill, revision in view.removed if skill not in start)
 
 
 def _skills(

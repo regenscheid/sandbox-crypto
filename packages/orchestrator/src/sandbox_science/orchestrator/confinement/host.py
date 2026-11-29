@@ -38,6 +38,7 @@ from sandbox_science.orchestrator.hooks import (
     Notice,
     TurnHook,
     checked_ids,
+    committed,
     contribute,
     guarded,
     offered,
@@ -698,6 +699,8 @@ class Prepared:
             self.shadow.tool_records.append(retained)
             self.observation, self.observed_slots = record, set()
             self.observed_tool = call, outcome
+            # The hooks' bookkeeping of it, here as it commits: no round trip asks for it.
+            committed(self.hooks, self.shadow, record)
             if outcome.image is not None:
                 self.notices.append(outcome.image[0])
                 self.images.append(outcome.image)

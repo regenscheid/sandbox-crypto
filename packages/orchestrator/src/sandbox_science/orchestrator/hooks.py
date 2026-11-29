@@ -508,6 +508,14 @@ class TurnHook:
         """After each tool call that ran, with the outcome the transcript keeps, in the
         reply's order whatever order its calls ended in."""
 
+    def tool_committed(self, run: RunView, record: Mapping[str, Any]) -> None:
+        """As each tool result enters the conversation, a call's that did not run among
+        them, with its record as the run keeps it (its ``tool`` and ``arguments`` beside
+        the tool's own): in the process that commits it, the loop's or, for a confined
+        run, the host's as it commits what the runtime sends, so it costs no round trip
+        and no store read. For a hook's bookkeeping only: it cannot fail the call, and
+        the runtime never asks the host for it (``confinement.wire.HOOK_ASKS``)."""
+
     async def goes_on(self, run: RunView, answer: str) -> Sequence[Notice]:
         """Before the closing of an answer with no tool call, once the model call that gave
         it returned and before ``model_returned``: the notices that would carry the run on
@@ -598,6 +606,16 @@ def gap(hook: TurnHook, point: str, run: RunView, error: BaseException) -> Notic
         framing.text,
         {"source": hook.name, "point": point, "error": said, "unread": hook.unread},
     )
+
+
+def committed(hooks: Sequence[TurnHook], run: RunView, record: Mapping[str, Any]) -> None:
+    """Tell each hook of a tool result the run committed (``TurnHook.tool_committed``); a
+    hook that fails is logged, and the others are told."""
+    for hook in hooks:
+        try:
+            hook.tool_committed(run, record)
+        except Exception:
+            _log.exception("the %s hook failed on a committed tool result", hook.name)
 
 
 async def guarded[T](hook: TurnHook, point: str, run: RunView, call: Awaitable[T], default: T) -> T:

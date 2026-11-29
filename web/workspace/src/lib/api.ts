@@ -167,8 +167,10 @@ export interface RunRecord {
     /** The run's final review (CR-48); older records have none. */
     final_review?: FinalReviewSummary;
   };
-  /** Each answered model call's usage, in order; older records have none. */
-  usage?: ModelUsage[];
+  /** Each answered model call's usage, in order; older records have none. Null when the
+   * calls outgrew the record's inline bound: its stored history keeps every one, and
+   * `stored_history.collections.usage` counts them. */
+  usage?: ModelUsage[] | null;
   /** The run's hooks' summaries by hook name, such as `skills` (its discoveries and
    * start loads); older records have none. */
   summaries?: Record<string, Json>;

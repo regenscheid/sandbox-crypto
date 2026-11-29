@@ -127,6 +127,7 @@ async def test_each_message_is_archived_whole_as_it_is_added(
     assert json.loads(answer.native or b"")["choices"][0]["message"]["content"] == "Looking."
     assert final.content == "Done."
     assert final.native is not None
+    assert record.usage is not None
     assert [usage.gateway_version for usage in record.usage] == [GATEWAY_VERSION] * 2
 
 
@@ -476,9 +477,11 @@ async def test_each_call_records_the_upstream_that_served_it(harness: Harness) -
         "x-litellm-attempted-fallbacks": "0",
     }
     record = await harness.run("run-1", [Reply("Done.")])
+    assert record.usage is not None
     (usage,) = record.usage
     assert usage.upstream == {"model_id": "deployment-a", "fallbacks": "0"}
     assert base not in record.model_dump_json()
     harness.gateway.upstream = {}
     record = await harness.run("run-2", [Reply("Again.")])
+    assert record.usage is not None
     assert [u.upstream for u in record.usage] == [None]

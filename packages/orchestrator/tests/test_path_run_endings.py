@@ -1498,6 +1498,7 @@ async def test_a_record_that_does_not_validate_is_kept_without_what_failed(
     assert (record.stopped, record.answer, record.final_text) == ("answered", "Done.", "Done.")
     for name, value in case.kept.items():
         if name == "usage":
+            assert record.usage is not None
             assert len(record.usage) == value, record.usage
         elif name in ("delivered", "messages", "tools"):
             assert getattr(record, name) == value

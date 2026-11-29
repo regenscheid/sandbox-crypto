@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, cast
@@ -261,6 +261,75 @@ async def test_vm_loop_commits_host_state_without_a_local_harness_fallback(
             await host_channel.close()
             await vm_channel.close()
             await gateway_models.close()
+
+
+async def test_the_host_tells_its_hooks_of_each_committed_result_without_a_round_trip(
+    harness: Harness, tmp_path: Path
+) -> None:
+    """``TurnHook.tool_committed`` through a confined attempt: the host tells its hooks of
+    each tool result as it commits what the runtime sends, a call that did not run among
+    them, with the record it keeps; a hook that keeps its bookkeeping there, as the fold
+    lifecycle does, is asked nothing per result (the review of lane K5)."""
+    script = [
+        Reply(calls=[call("shell", script="printf one"), call("no_such_tool")]),
+        Reply("Done."),
+    ]
+    told: list[tuple[str, bool]] = []
+
+    class Committed(TurnHook):
+        name = "committed_fixture"
+
+        def tool_committed(self, run: RunView, record: Mapping[str, Any]) -> None:
+            told.append((str(record.get("tool")), record.get("error") is None))
+
+    async with serving(harness, *script, serve=False) as service:
+        gateway_models = ModelGateway(harness.gateway.url, API_KEY)
+
+        async def host_handle(kind: Capability, value: JsonValue) -> JsonValue:
+            return await host.capability(kind, value)
+
+        async def vm_handle(kind: Capability, value: JsonValue) -> JsonValue:
+            if kind is Capability.RUN:
+                return await runtime.run(value)
+            if kind is Capability.CANCEL:
+                return await runtime.cancel(value)
+            if kind is Capability.MODEL:
+                return await vm_models.complete(value)
+            if kind is Capability.MODEL_INFO:
+                return await vm_models.info(value)
+            raise TransportError("denied", "fixture refused capability")
+
+        host_channel = Channel(lambda text: vm_channel.receive(text), host_handle)
+        vm_channel = Channel(lambda text: host_channel.receive(text), vm_handle)
+        vm_models = RuntimeModels(gateway_models, frozenset({"main"}), vm_channel)
+        host = HostLoops(host_channel, frozenset({PROJECT}))
+        runtime = RuntimeLoops(vm_channel, gateway_models, tmp_path / "scratch")
+        runtime.scratch.mkdir()
+        service.harness.main = Role(CallbackModel(host_channel, "main", role="main"), "main")
+        service.harness.gateway = CallbackGateway(host_channel)
+
+        async def runner(
+            model: ChatModel, toolbox: Toolbox, task: str | None, **options: Any
+        ) -> Transcript:
+            options["hooks"] = (*options["hooks"], Committed())
+            return await host.run(model, toolbox, task, **options)
+
+        service.harness.loop_runner = runner
+        service.harness.prepare_attempt = lambda admitted: host.model_scope()
+        try:
+            service.runs.post(PROJECT, SESSION, "msg-runtime", "Print one", author="user")
+            assert await service.start_selected(PROJECT, SESSION)
+            task = service.active[PROJECT, SESSION].task
+            assert task is not None
+            await task
+            (record,) = records(harness)
+        finally:
+            await runtime.close()
+            await host_channel.close()
+            await vm_channel.close()
+            await gateway_models.close()
+    assert (record.stopped, record.failure) == ("answered", None)
+    assert told == [("shell", True), ("no_such_tool", False)]
 
 
 async def test_the_loops_own_notices_and_a_cut_call_cross_the_host(

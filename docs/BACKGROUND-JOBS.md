@@ -300,10 +300,17 @@ The watcher receives purpose, expected progress, elapsed time, available CPU
 and memory measurements, and bounded output head and tail as untrusted data.
 It gets no tools. The only accepted response is
 `{"state":"fine"|"needs_attention","note":"one short line"}`; unknown fields,
-tool calls, large answers and multiline notes are refused and wake the agent
-with a check-failed notice. A job completing during the check takes precedence
-when evaluating the wait's completion condition. Only the main agent decides
-what to do next.
+tool calls, large answers and multiline notes are refused. A refused answer, a model
+call that fails and one with no answer within 60 seconds wake the agent as a check
+that needs attention, whose note says why and that the job is not affected: such as
+`The watcher could not check this job (its model call failed: the gateway answered HTTP
+400); the job itself is not affected.` The note names the kind of failure, with the HTTP
+status when the gateway answered one, never an error's text, which can quote the
+gateway's answer, and so does the service's log, which keeps the error's class and the
+gateway's status (`jobs.check_failure`). The wait's result, the
+job's check-in in the jobs view and the watcher call's record all carry that note. A
+job completing during the check takes precedence when evaluating the wait's
+completion condition. Only the main agent decides what to do next.
 
 Watcher calls reserve their budget before contacting the model. The default
 is 60 calls per project in a rolling hour (`--watcher-calls-per-hour`), shared
@@ -340,7 +347,10 @@ last attempt left, which files may be its (`survived`: those changed since it st
 its workspace survived). A restarted job's lost attempt has a notice of its own while the
 job goes on, `<ID>.lost-<attempt>` (an identifier, as a run record keeps notice IDs) in the delivered and acknowledged notices, with what was
 lost, the attempt that follows and the lost attempt's logs. After a tool call,
-the notices ride on its result; a long result keeps its head and tail. Fetch failures
+the notices ride on its result, beside it and never cutting it: together they take at
+most half the output limit, and one that does not fit waits for a later safe point, so
+what the result read counts as the toolbox bounded it (context management, CM-12).
+Fetch failures
 do not mark any undelivered notice seen. Notices a successful model call saw enter the run's
 `delivered["jobs"]`, and are acknowledged only after `harness.save` keeps that
 run's record in the control store. A failed turn or save can

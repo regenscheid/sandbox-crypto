@@ -419,10 +419,13 @@ class EventLog(TurnHook):
         )
 
     async def acknowledge(self, record: RunRecord) -> None:
-        await self._catch_up(record.messages, record.usage, record.tools, {}, None)
+        # A record whose calls only its stored history keeps has none inline: an empty
+        # list, as its messages are, or None as no writer makes it now.
+        usage = record.usage or ()
+        await self._catch_up(record.messages, usage, record.tools, {}, None)
         kept, self.kept = self.kept, None
         if kept is not None and record.answer is not None and kept.get("content") == record.answer:
-            await self._reply(kept, record.usage)
+            await self._reply(kept, usage)
         await self.chat.write(
             "stopped",
             {

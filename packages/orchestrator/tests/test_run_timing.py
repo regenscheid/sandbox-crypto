@@ -13,6 +13,7 @@ from typing import Any, cast
 import pytest
 
 from sandbox_science.orchestrator import cli
+from sandbox_science.orchestrator.context.history.memory import RunMemory
 from sandbox_science.orchestrator.continuity.models import ModelIntents, observed
 from sandbox_science.orchestrator.continuity.records import WorkRecords
 from sandbox_science.orchestrator.model import Message, ModelTurn, ToolSpec, timed
@@ -157,6 +158,36 @@ def test_a_runs_time_is_split_into_model_tools_waiting_and_the_rest(
     assert timing.tool_ms == {"shell": 20000, "e-print-mcp_search": 3000}
     assert (timing.user_ms, timing.approval_ms) == (8000, 12000)
     assert (timing.tool_calls, timing.untimed_tool_calls) == (4, 1)
+
+
+def test_a_run_without_intents_is_timed_from_its_stored_usage(projects: ProjectStore) -> None:
+    """A record whose calls outgrew its inline bound has ``usage: null``: a run without
+    model intents is then timed from the calls its stored history keeps."""
+    started = datetime(2026, 10, 16, 3, tzinfo=UTC)  # RUN's name
+    for ms in (30000, 10000, 5000):
+        RunMemory(projects.control, ("p", "s", RUN)).usage().append(
+            ModelUsage(model="m", duration_ms=ms, prepared_ms=100)
+        )
+    projects.save_run(
+        RunRecord.model_validate(
+            {
+                "run_id": "run-1",
+                "context": CONTEXT.model_dump(mode="json"),
+                "task": "Work.",
+                "started_at": started,
+                "ended_at": started + timedelta(seconds=100),
+                "stopped": "answered",
+                "final_text": "Done.",
+                "stored_history": {"format": "run-history-v1", "collections": {"usage": 3}},
+                "messages": [],
+                "tools": [],
+                "usage": None,
+            }
+        )
+    )
+    (entry,) = projects.runs("p", "s")
+    timing = scan(projects.control, "p", "s", entry.name)
+    assert (timing.model_calls, timing.model_ms, timing.platform_ms) == (3, 45000, 300)
 
 
 def test_the_rest_is_what_the_parts_leave_of_the_span() -> None:

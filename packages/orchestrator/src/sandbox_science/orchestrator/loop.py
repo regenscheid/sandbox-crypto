@@ -46,6 +46,7 @@ from .hooks import (
     ToolHandler,
     TurnHook,
     checked_ids,
+    committed,
     contribute,
     guarded,
     offered,
@@ -77,7 +78,7 @@ from .skills.tool import NAME as SKILLS_TOOL
 from .stock_prompts import select_template
 from .tool_entry import LOAD_TOOLS
 from .tool_mix import ToolMix
-from .tools import MCP_TOOLS, Toolbox, ToolOutcome, bound, operation_id
+from .tools import MCP_TOOLS, Toolbox, ToolOutcome, operation_id
 from .worker_client import dump
 from .wraps import POLLS as POLLS
 from .wraps import RUNAWAY as RUNAWAY
@@ -668,7 +669,7 @@ async def _ask(hook: TurnHook, transcript: Transcript, answer: str | None) -> De
 async def _attach(
     hooks: Sequence[TurnHook], transcript: Transcript, outcome: ToolOutcome, limit: int
 ) -> None:
-    """Notices at the tool point ride on its result, which keeps its head and tail.
+    """Notices at the tool point ride on its result, which stays whole.
 
     Each notice has a key of its own, not one the tool's record uses, and together they
     take at most half of ``limit``. A hook that fails here offers nothing, and its
@@ -692,7 +693,11 @@ def attach_notices(
 ) -> None:
     """Deterministic bounded tool attachment shared with the trusted capability handler.
     The tool groups the attached notices make relevant are loaded; a notice not attached
-    loads none."""
+    loads none. The result is never cut to make room: the notices ride beside it, at most
+    half of ``limit`` together, so the model gets what the tool returned as the toolbox
+    bounded it, and the read register and a check's reads count what it read (CM-12; the
+    review of lane K5). A notice past that half is not attached, and waits as its source
+    says (``_attach``)."""
     if outcome.whole:
         return
     extra: dict[str, object] = {}
@@ -713,13 +718,7 @@ def attach_notices(
         return
     if transcript.notified is not None:
         transcript.notified(attached)
-    text, size = outcome.text, len(outcome.text)
-    combined = dump({"tool_result": text, **extra})
-    while len(combined) > limit and size > 100:
-        size //= 2
-        text = bound(outcome.text, size)
-        combined = dump({"tool_result": text, **extra})
-    outcome.text = combined
+    outcome.text = dump({"tool_result": outcome.text, **extra})
     outcome.record.update(extra)
 
 
@@ -1280,6 +1279,7 @@ async def _result(
         else record
     )
     transcript.tool_records.append(retained)
+    committed(hooks, transcript, record)
     if operation is None:
         return
     archived_records = (
