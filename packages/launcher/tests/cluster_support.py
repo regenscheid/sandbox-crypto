@@ -19,8 +19,10 @@ manager's update of a PV, clause for clause, so a change the policy refuses is r
 too: as a dry run (``dry_run``, which changes nothing and answers 422 with the policy's
 refusal in the API server's own words, ``denial``) or for real (``send``, which raises).
 With ``policy`` off the API server has no such policy, as one older than 1.30 or one whose
-binding was deleted. PV names are the provisioner's (``pvc-<UUID>``), and the policy has the
-bundle's name for the test instance (``POLICY``), so a refusal is as long as a real one.
+binding was deleted; with ``dry_run_ignored`` it makes an admitted dry run's change for real.
+PV names are the provisioner's (``pvc-<UUID>``), and the policy has the bundle's name for the
+test instance (``POLICY``), so a refusal is as long as a real one. The manager's own data
+volume (``OWN_CLAIM``) is there, Bound, from the start; ``left`` leaves it out.
 """
 
 from __future__ import annotations
@@ -45,6 +47,8 @@ SIZE = 20 * GIB
 BASE = f"/apis/longhorn.io/v1beta2/namespaces/{LONGHORN}"
 POLICY = "research-test.research.runtime-volumes"
 """The bundle's name of the test instance's admission policy and of its binding."""
+OWN_NAMESPACE, OWN_CLAIM = "research-test", "research-runtime-manager-data"
+"""The manager's own data claim, as the bundle names it for the test instance."""
 POLICY_MESSAGE = (
     "the runtime manager may only set a Released runtime workspace volume's reclaim policy "
     "to Delete, changing nothing else"
@@ -198,7 +202,11 @@ class FakeCluster:
         self.dry_runs: list[Change] = []
         self.dry_run_answer: tuple[int, str] | None = None
         """What every dry run answers instead, when set."""
+        self.dry_run_ignored = False
+        """An admitted dry run is made for real, as by an API server that ignores dryRun."""
         self.policy_name = POLICY
+        self.own = self._own_volume()
+        """The manager's own data volume: Bound, in the bundle's namespace."""
         self.provisioner = True
         self.follow, self.node_name = follow, node_name
         self.followed: dict[str, str] = {}
@@ -261,8 +269,22 @@ class FakeCluster:
             self.pvs[claim["spec"]["volumeName"]]["status"]["phase"] = "Released"
 
     def left(self) -> set[str]:
-        """The PVs that still exist."""
-        return set(self.pvs)
+        """The PVs that still exist, but the manager's own."""
+        return set(self.pvs) - {self.own}
+
+    def _own_volume(self) -> str:
+        name = "pvc-" + str(uuid.uuid4())
+        self.pvs[name] = {
+            "metadata": {"name": name, "creationTimestamp": stamp(1), "annotations": {}},
+            "spec": {
+                "claimRef": {"namespace": OWN_NAMESPACE, "name": OWN_CLAIM, "uid": "uid-own"},
+                "capacity": {"storage": "1Gi"},
+                "persistentVolumeReclaimPolicy": "Retain",
+                "storageClassName": "research-retain",
+            },
+            "status": {"phase": "Bound"},
+        }
+        return name
 
     def patched(self) -> list[str]:
         return [
@@ -346,7 +368,9 @@ class FakeCluster:
         self.dry_runs.append(change)
         if self.dry_run_answer is not None:
             return self.dry_run_answer
-        status, said, _ = self._admit(change)
+        status, said, made = self._admit(change)
+        if made is not None and self.dry_run_ignored:
+            self.pvs[change.path.removeprefix(PV_PATH)] = made
         return status, said
 
     def send(self, change: Change) -> None:

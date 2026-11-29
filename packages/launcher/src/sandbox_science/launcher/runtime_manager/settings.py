@@ -107,6 +107,14 @@ class ManagerMcp(Contract):
 
 Label = Annotated[str, StringConstraints(pattern=r"^[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?$")]
 """A Kubernetes namespace's name: a DNS label."""
+Subdomain = Annotated[
+    str,
+    StringConstraints(
+        max_length=253,
+        pattern=r"^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?(?:\.[a-z0-9](?:[-a-z0-9]*[a-z0-9])?)*$",
+    ),
+]
+"""A Kubernetes object's name of DNS subdomain form."""
 SERVICE_ACCOUNT = Path("/var/run/secrets/kubernetes.io/serviceaccount")
 """Where the bundle mounts the manager's service account token and the cluster's CA."""
 
@@ -118,13 +126,16 @@ class ManagerVolumes(Contract):
 
     namespace: Label
     """The sandbox namespace, where OpenShell makes the runtime's workspace claim."""
-    admission_policy: str = Field(
-        max_length=253,
-        pattern=r"^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?(?:\.[a-z0-9](?:[-a-z0-9]*[a-z0-9])?)*$",
-    )
+    admission_policy: Subdomain
     """The bundle's admission policy on the manager's writes to PVs, which its binding shares
     the name of (``<namespace>.<name>.runtime-volumes``): only a refusal that names both is
     the policy's (``volumes.guarded``)."""
+    manager_namespace: Label
+    """The bundle's namespace, where the manager's own data claim is."""
+    manager_claim: Subdomain
+    """The manager's own data claim (``<name>-runtime-manager-data``) in ``manager_namespace``
+    (the bundle's): the policy is checked on its PV, always Bound and never a runtime
+    volume, by a dry run of a patch that changes nothing (``volumes.guarded``)."""
     keep: int = Field(default=1, ge=0, le=16)
     """The previous runtime volumes kept, newest first, for rollback and inspection."""
     size: str | None = Field(default=None, pattern=r"^[0-9]{1,15}(?:Ki|Mi|Gi|Ti)?$")

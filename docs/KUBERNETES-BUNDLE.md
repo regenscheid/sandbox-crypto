@@ -1531,15 +1531,18 @@ openshell_workspace = "default"        # the instance's OpenShell workspace (in 
   (`volume-journal.json`): its intent first, then done or failed. The next look settles an
   intent a crash left open: done when the volume is gone or its reclaim policy is Delete,
   else failed and decided again.
-- **The policy, confirmed.** Before each look that deletes, the manager sends its own
-  release patch as a dry run (`dryRun=All`) on the current runtime's Bound volume, and
-  deletes only if this instance's admission policy refuses it: HTTP 422 with the API
-  server's message, whole, `persistentvolumes "<PV>" is forbidden: ValidatingAdmissionPolicy
-  '<N>' with binding '<N>' denied request: <the policy's message>` (`N` below). Admitted (an
-  API server without the policy, or a deleted binding), refused in other words or by
-  another policy, or not answered, it deletes nothing, and says why under `volumes` in
-  `blocked`. Confirmed, it logs `runtime volumes: the admission policy <N> is in force`,
-  and `confirmed` under `volumes` is that look's time.
+- **The policy, confirmed.** Before each look that deletes, with a runtime or before a
+  bootstrap, the manager sends a patch that changes nothing (the reclaim policy, tested and
+  replaced by its current value) as a dry run (`dryRun=All`) on its own data volume, the PV
+  of `<name>-runtime-manager-data`: always Bound and never a runtime volume, so the policy
+  refuses every update of it. It deletes only if this instance's admission policy refuses
+  it: HTTP 422 with the API server's message, whole, `persistentvolumes "<PV>" is forbidden:
+  ValidatingAdmissionPolicy '<N>' with binding '<N>' denied request: <the policy's
+  message>` (`N` below). Admitted (an API server without the policy, or a deleted binding),
+  refused in other words or by another policy, or not answered, it deletes nothing, and says
+  why under `volumes` in `blocked`; an API server that made the dry run for real would
+  change nothing. Confirmed, it logs `runtime volumes: the admission policy <N> is in
+  force`, and `confirmed` under `volumes` is that look's time.
 - **What it reports:** its log names each volume deleted and kept and why, and each node's
   room when it changes; `request status` shows the last look under `volumes`; and
   `status.json` notes `volumes` (logged as `runtime_manager_note` with kind `volumes`, every

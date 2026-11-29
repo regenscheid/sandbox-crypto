@@ -434,6 +434,11 @@ def _service(
     )
 
 
+def data_claim(config: BundleConfig, component: str) -> str:
+    """The name of ``component``'s data claim (``_pvc``), in the bundle's namespace."""
+    return f"{config.name}-{component}-data"
+
+
 def _pvc(config: BundleConfig, component: str, placement: Placement) -> dict[str, object]:
     # Only one manager Pod may ever hold its state, even on one node (KRB-9).
     access = "ReadWriteOncePod" if component == MANAGER else "ReadWriteOnce"
@@ -817,7 +822,7 @@ def _deployment(config: BundleConfig, component: str) -> dict[str, object]:
     }
     inits: list[dict[str, object]] = [initialize]
     volumes: list[dict[str, object]] = [
-        {"name": "data", "persistentVolumeClaim": {"claimName": f"{config.name}-{component}-data"}}
+        {"name": "data", "persistentVolumeClaim": {"claimName": data_claim(config, component)}}
     ]
     containers: list[dict[str, object]] = []
     for name, capacity, secret in _roles(config, component):

@@ -2707,7 +2707,10 @@ def test_unsafe_runtime_volume_sections_are_refused(change: dict, message: str):
 
 def test_the_manager_reads_its_token_where_the_bundle_mounts_it():
     settings = ManagerVolumes(
-        namespace="research-runtimes", admission_policy="research.research.runtime-volumes"
+        namespace="research-runtimes",
+        admission_policy="research.research.runtime-volumes",
+        manager_namespace="research",
+        manager_claim="research-runtime-manager-data",
     )
     assert str(settings.token_file).startswith(SERVICE_ACCOUNT)
     assert Path(SERVICE_ACCOUNT) == MANAGER_SERVICE_ACCOUNT

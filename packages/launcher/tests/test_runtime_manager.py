@@ -44,7 +44,16 @@ from sandbox_science.policy.store import Acceptance, PolicyStore
 from sandbox_science.testing import eventually as _eventually
 from sandbox_science.worker.classifications import runtime_classifications
 
-from .cluster_support import GIB, NAMESPACE, POLICY, FakeCluster, claim_of, longhorn_node
+from .cluster_support import (
+    GIB,
+    NAMESPACE,
+    OWN_CLAIM,
+    OWN_NAMESPACE,
+    POLICY,
+    FakeCluster,
+    claim_of,
+    longhorn_node,
+)
 from .conftest import openshell_stand_in
 from .manager_support import (
     WAIT,
@@ -1250,13 +1259,20 @@ async def test_a_rolled_back_record_is_cleared_only_on_confirmed_absence(site: S
 
 # The runtime's workspace volumes (``volumes``), with a cluster that follows the fake CLI
 
-VOLUMES = {"namespace": NAMESPACE, "size": "20Gi", "admission_policy": POLICY}
+VOLUMES = {
+    "namespace": NAMESPACE,
+    "size": "20Gi",
+    "admission_policy": POLICY,
+    "manager_namespace": OWN_NAMESPACE,
+    "manager_claim": OWN_CLAIM,
+}
 RESEARCH = "ss-0123456789abcdef"
 """A research environment's sandbox, whose volume the manager never touches."""
 
 
 def claims_left(cluster: FakeCluster) -> set[str]:
-    return {pv["spec"]["claimRef"]["name"] for pv in cluster.pvs.values()}
+    """The claims of the PVs left, the manager's own volume's aside."""
+    return {cluster.pvs[name]["spec"]["claimRef"]["name"] for name in cluster.left()}
 
 
 async def runtimes(site: Site, manager: RuntimeManager, replaces: int) -> list[str]:
@@ -1350,6 +1366,35 @@ async def test_a_create_short_of_room_deletes_the_old_runtime_volumes_first(
     ]
     assert names[2] in cluster.sandboxes_at_send[0]
     assert claims_left(cluster) == {claim_of(newest), claim_of(names[2]), claim_of(RESEARCH)}
+
+
+async def test_a_bootstrap_short_of_room_deletes_the_old_runtime_volumes_first(
+    site: Site,
+) -> None:
+    """With no runtime to look at, a bootstrap still has the policy checked, on the manager's
+    own volume, so the old runtime volumes go before the create (re-check F2)."""
+    cluster = FakeCluster(follow=site.state)
+    cluster.longhorn = {"node-a": longhorn_node("node-a", maximum=100 * GIB)}
+    async with serving(site.manager(cluster=cluster, volumes=VOLUMES | {"keep": 2})) as manager:
+        names = await runtimes(site, manager, 2)
+        assert await site.ask(manager, "stop") is None
+    assert site.record() is None
+    assert claims_left(cluster) == {claim_of(name) for name in names}
+    cluster.volume(RESEARCH, size=30 * GIB)  # 90 GiB of 100 scheduled: no room
+    async with serving(site.manager(cluster=cluster, volumes=VOLUMES)) as manager:
+        assert await site.ask(manager, "bootstrap") is None
+        record = site.record()
+        assert record is not None
+        await eventually(running(site))
+    assert sorted(change.path for change in cluster.sent) == sorted(
+        "/api/v1/persistentvolumes/" + cluster.followed[name] for name in names[:2]
+    )
+    assert cluster.sandboxes_at_send[0] == set()
+    assert claims_left(cluster) == {
+        claim_of(record["name"]),
+        claim_of(names[2]),
+        claim_of(RESEARCH),
+    }
 
 
 async def test_an_uncertain_record_blocks_the_retention_before_a_create(site: Site) -> None:

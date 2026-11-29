@@ -37,8 +37,8 @@ or Job names one only through its claim), or one marked ``sandbox-science.io/kee
 (``kubernetes_operations.survey``'s refusals, with no worker records: runtime volumes have
 none); anything but a runtime volume;
 the current runtime's volume and the kept ones; and anything at all while the manager's
-record of its runtime is uncertain (``blocked``) or the current runtime's volume is not
-found.
+record of its runtime is uncertain (``blocked``), the current runtime's volume is not
+found, or the bundle's admission policy is not confirmed in force (``guarded``).
 
 **No checkpoint first:** a runtime volume holds nothing durable. The runtime's writable
 filesystem holds only replaceable scratch and configuration
@@ -53,6 +53,7 @@ look settles an intent a crash left open from the volume as the cluster then sho
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -68,13 +69,13 @@ from sandbox_science.launcher.kubernetes_config import (
     RUNTIME_VOLUME_POLICY_MESSAGE,
 )
 from sandbox_science.launcher.kubernetes_operations import (
+    PV_PATH,
     SELECTED_NODE,
     Change,
     OperationError,
     Survey,
     VolumeRow,
     claim_sandbox,
-    release,
     survey,
     volume_changes,
 )
@@ -538,31 +539,65 @@ def denial(volume: str, policy: str) -> str:
     )
 
 
-def guarded(api: Cluster, seen: Look, found: Current | None, policy: str) -> str | None:
-    """Why the admission policy is not known to be in force, if it is not. The manager's own
-    release patch, as a dry run on the current runtime's Bound volume, must be refused by
-    this instance's policy: HTTP 422 with the API server's message whole, naming the policy
-    and its binding (``denial``); a refusal by any other, or cut short, is not its. Admitted,
-    the API server has no such policy (older than 1.30, or its binding gone) and the
-    manager's PV patch right reaches every PV in the cluster; refused otherwise, or not
-    answered, the policy is not confirmed. Either way nothing is deleted."""
-    if found is None:
-        return "no current runtime volume to check the admission policy against"
-    uid = _dict(_dict(_dict(seen.pvs.get(found.volume)).get("spec")).get("claimRef")).get("uid")
-    if not isinstance(uid, str) or not uid:
-        return "the current runtime volume's claim reference carries no UID to dry-run against"
-    status, said = api.dry_run(release(found.volume, uid, "Bound"))
-    if status == 422 and said == denial(found.volume, policy):
+def own_volume(seen: Look, settings: ManagerVolumes) -> tuple[str, str] | None:
+    """The manager's own data volume, Bound to its claim (``manager_claim``), and its
+    reclaim policy; None unless exactly one PV is."""
+    mine: list[tuple[str, object]] = []
+    for name, pv in seen.pvs.items():
+        spec = _dict(pv.get("spec"))
+        claim = _dict(spec.get("claimRef"))
+        if (
+            _dict(pv.get("status")).get("phase") == "Bound"
+            and claim.get("namespace") == settings.manager_namespace
+            and claim.get("name") == settings.manager_claim
+        ):
+            mine.append((name, spec.get("persistentVolumeReclaimPolicy")))
+    if len(mine) != 1:
+        return None
+    volume, reclaim = mine[0]
+    return (volume, reclaim) if isinstance(reclaim, str) and reclaim else None
+
+
+def unchanged(volume: str, reclaim: str) -> Change:
+    """A patch of PV ``volume`` that changes nothing: its reclaim policy, tested to be
+    ``reclaim`` and replaced by it. Made for real, by an API server that ignored its dry
+    run, it leaves the volume as it was."""
+    patch = [
+        {"op": "test", "path": "/spec/persistentVolumeReclaimPolicy", "value": reclaim},
+        {"op": "replace", "path": "/spec/persistentVolumeReclaimPolicy", "value": reclaim},
+    ]
+    return Change("PATCH", PV_PATH + volume, json.dumps(patch, separators=(",", ":")).encode())
+
+
+def guarded(api: Cluster, own: tuple[str, str] | None, settings: ManagerVolumes) -> str | None:
+    """Why the admission policy is not known to be in force, if it is not. A dry run of a
+    patch that changes nothing (``unchanged``) on the manager's own data volume (``own``,
+    ``own_volume``) must be refused by this instance's policy: HTTP 422 with the API
+    server's message whole, naming the policy and its binding (``denial``); a refusal by
+    any other, or cut short, is not its. That volume is always Bound and never a runtime
+    volume, so the policy refuses every update of it, with or without a runtime; and should
+    the API server make the dry run for real, nothing changes. Admitted, the API server has
+    no such policy (older than 1.30, or its binding gone) and the manager's PV patch right
+    reaches every PV in the cluster; refused otherwise, or not answered, the policy is not
+    confirmed. Either way nothing is deleted."""
+    if own is None:
+        return (
+            "the admission policy cannot be checked: no one PV is Bound to the manager's own"
+            f" claim {settings.manager_namespace}/{settings.manager_claim}"
+        )
+    volume, reclaim = own
+    status, said = api.dry_run(unchanged(volume, reclaim))
+    if status == 422 and said == denial(volume, settings.admission_policy):
         return None
     if 200 <= status < 300:
         return (
-            "the admission policy is not in force: a dry run of the manager's release patch on "
-            f"the current runtime volume {found.volume} was admitted"
+            "the admission policy is not in force: a dry run of a patch that changes nothing"
+            f" on the manager's own volume {volume} was admitted"
         )
     shown = " ".join(said.split())[:300]
     return (
-        f"the admission policy is not confirmed: the dry run on {found.volume} answered HTTP "
-        f"{status}" + (f": {shown}" if shown else "")
+        "the admission policy is not confirmed: the dry run on the manager's own volume"
+        f" {volume} answered HTTP {status}" + (f": {shown}" if shown else "")
     )
 
 
@@ -736,13 +771,14 @@ class RuntimeVolumes:
         pending: list[VolumeRow] = list(decided.delete)
         error: str | None = None
         if delete and blocked is None:
-            policy = self.settings.admission_policy
-            blocked = guarded(api, seen, found, policy)
+            own = own_volume(seen, self.settings)
+            blocked = guarded(api, own, self.settings)
             confirmed = now if blocked is None else None
-            if blocked is None:
+            if blocked is None and own is not None:
                 self.say(
-                    f"runtime volumes: the admission policy {policy} is in force: it refused the"
-                    " manager's dry run in its own words"
+                    f"runtime volumes: the admission policy {self.settings.admission_policy} is"
+                    " in force: it refused, in its own words, a dry run of a patch that changes"
+                    f" nothing on the manager's own volume {own[0]}"
                 )
         if delete and blocked is None:
             pending = []

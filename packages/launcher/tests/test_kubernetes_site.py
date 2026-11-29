@@ -1380,3 +1380,24 @@ def test_the_manager_knows_its_admission_policy_by_the_bundles_name(tmp_path: Pa
     (binding,) = [item for item in items if item["kind"] == "ValidatingAdmissionPolicyBinding"]
     assert binding["spec"]["policyName"] == policy["metadata"]["name"]
     assert volumes.admission_policy == policy["metadata"]["name"] == binding["metadata"]["name"]
+
+
+def test_the_manager_checks_the_policy_on_the_claim_the_bundle_gives_it(tmp_path: Path) -> None:
+    """The policy is checked on the manager's own data volume (re-check F2 and F3): the
+    claim the bundle renders and the manager's Pod mounts."""
+    volumes, items = _volumes_site(tmp_path)
+    (claim,) = [
+        item
+        for item in items
+        if item["kind"] == "PersistentVolumeClaim"
+        and item["metadata"]["name"] == volumes.manager_claim
+    ]
+    assert claim["metadata"]["namespace"] == volumes.manager_namespace
+    pod = next(
+        item["spec"]["template"]["spec"]
+        for item in items
+        if item["kind"] == "Deployment" and item["metadata"]["name"] == f"{NAME}-runtime-manager"
+    )
+    assert {"name": "data", "persistentVolumeClaim": {"claimName": volumes.manager_claim}} in pod[
+        "volumes"
+    ]

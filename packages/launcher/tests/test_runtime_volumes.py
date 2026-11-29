@@ -7,6 +7,7 @@ Kubernetes API client it reaches the cluster with."""
 from __future__ import annotations
 
 import contextlib
+import copy
 import http.server
 import json
 import re
@@ -54,6 +55,8 @@ from sandbox_science.testing import FakeClock
 from .cluster_support import (
     GIB,
     NAMESPACE,
+    OWN_CLAIM,
+    OWN_NAMESPACE,
     POLICY,
     POLICY_MESSAGE,
     SIZE,
@@ -75,6 +78,13 @@ LONGHORN_SETTINGS = (
     "storage-minimal-available-percentage",
 )
 """The two Longhorn settings the manager may read (the bundle's Role names them)."""
+OWN = {
+    "namespace": NAMESPACE,
+    "admission_policy": POLICY,
+    "manager_namespace": OWN_NAMESPACE,
+    "manager_claim": OWN_CLAIM,
+}
+"""The volume settings every test here starts from, as the site writes them."""
 LONG_VOLUME = "pvc-0b6e44a2-8c1f-4d7e-9a3b-5f2c71d8e4a0"
 """A PV named as its provisioner names one, whose refusal is as long as a real one."""
 CURRENT = Owned("ss-orch-cccccccccc", "id-current")
@@ -109,9 +119,7 @@ class Volumes:
         self.cluster, self.clock = cluster, FakeClock(NOW)
         self.history = RuntimeHistory(self.root / "runtimes.json", self.clock)
         self.said: list[str] = []
-        self.settings = ManagerVolumes.model_validate(
-            {"namespace": NAMESPACE, "admission_policy": POLICY} | settings
-        )
+        self.settings = ManagerVolumes.model_validate(OWN | settings)
 
     def make(self, api: Cluster | None = None) -> RuntimeVolumes:
         """The manager's volumes, as a manager starting on this state directory makes them,
@@ -670,9 +678,7 @@ def test_unsafe_volume_settings_are_refused(change: dict[str, Any]) -> None:
 
 def test_request_status_shows_the_last_look(tmp_path: Path) -> None:
     document = settings_document(tmp_path, manager_url="https://localhost:9", ca=tmp_path / "ca")
-    settings = RuntimeManagerSettings.model_validate(
-        document | {"volumes": {"namespace": NAMESPACE, "admission_policy": POLICY}}
-    )
+    settings = RuntimeManagerSettings.model_validate(document | {"volumes": OWN})
     cluster = FakeCluster()
     with_current(cluster)
     volumes = Volumes(tmp_path, cluster, root=settings.state_dir)
@@ -875,7 +881,11 @@ def test_a_previous_runtime_whose_claim_is_still_there_keeps_the_retention_due(
 # The admission policy is in force before anything is deleted (review M1)
 
 
-def test_the_policy_is_checked_by_a_dry_run_before_anything_is_deleted(tmp_path: Path) -> None:
+def test_the_policy_is_checked_on_the_managers_own_volume_by_a_patch_that_changes_nothing(
+    tmp_path: Path,
+) -> None:
+    """Before anything is deleted, a dry run of a patch that changes nothing, on the manager's
+    own data volume (re-check F2 and F3): never on the current runtime's volume."""
     cluster = FakeCluster()
     current = with_current(cluster)
     older = cluster.volume(runtime("a"), created=stamp(1))
@@ -884,15 +894,10 @@ def test_the_policy_is_checked_by_a_dry_run_before_anything_is_deleted(tmp_path:
     volumes.recorded(runtime("a"), runtime("b"))
     report = volumes.make().run(CURRENT, delete=True)
     (probe,) = cluster.dry_runs
-    assert probe.path == "/api/v1/persistentvolumes/" + current
+    assert probe.path == "/api/v1/persistentvolumes/" + cluster.own
     assert json.loads(probe.body) == [
-        {
-            "op": "test",
-            "path": "/spec/claimRef/uid",
-            "value": cluster.pvs[current]["spec"]["claimRef"]["uid"],
-        },
-        {"op": "test", "path": "/status/phase", "value": "Bound"},
-        {"op": "replace", "path": "/spec/persistentVolumeReclaimPolicy", "value": "Delete"},
+        {"op": "test", "path": "/spec/persistentVolumeReclaimPolicy", "value": "Retain"},
+        {"op": "replace", "path": "/spec/persistentVolumeReclaimPolicy", "value": "Retain"},
     ]
     assert cluster.calls.index(probe.path) < cluster.calls.index(
         "/api/v1/persistentvolumes/" + older
@@ -900,6 +905,33 @@ def test_the_policy_is_checked_by_a_dry_run_before_anything_is_deleted(tmp_path:
     assert cluster.patched() == [older]
     assert cluster.pvs[current]["spec"]["persistentVolumeReclaimPolicy"] == "Retain"
     assert report.blocked is None
+    assert any(cluster.own in line and "is in force" in line for line in volumes.said)
+
+
+@pytest.mark.parametrize("reclaim", ["Retain", "Delete"])
+def test_an_api_server_that_makes_the_dry_run_for_real_changes_nothing(
+    tmp_path: Path, reclaim: str
+) -> None:
+    """Without the policy, on an API server that ignores ``dryRun``, the check's patch is
+    made for real: it changes nothing, whatever the manager's own volume's reclaim policy,
+    and nothing is deleted (re-check F3: it was the real release of the current runtime's
+    Bound volume)."""
+    cluster = FakeCluster()
+    with_current(cluster)
+    cluster.pvs[cluster.own]["spec"]["persistentVolumeReclaimPolicy"] = reclaim
+    older = cluster.volume(runtime("a"), created=stamp(1))
+    cluster.volume(runtime("b"), created=stamp(2))
+    cluster.policy, cluster.dry_run_ignored = False, True
+    before = copy.deepcopy(cluster.pvs)
+    volumes = Volumes(tmp_path, cluster)
+    volumes.recorded(runtime("a"), runtime("b"))
+    report = volumes.make().run(CURRENT, delete=True)
+    assert cluster.dry_runs
+    assert cluster.pvs == before
+    assert cluster.sent == []
+    assert older in cluster.left()
+    assert report.blocked is not None
+    assert "not in force" in report.blocked
 
 
 @pytest.mark.parametrize(
@@ -938,20 +970,77 @@ def test_a_dry_run_the_policy_does_not_refuse_gets_nothing_deleted(
     assert "admission policy" in note
 
 
-def test_without_a_current_runtime_volume_the_policy_cannot_be_checked(tmp_path: Path) -> None:
-    """Before a bootstrap there is no runtime volume to dry-run against: nothing goes."""
+def test_before_a_bootstrap_the_policy_is_checked_on_the_managers_own_volume(
+    tmp_path: Path,
+) -> None:
+    """With no runtime, before a bootstrap or once the gateway confirms the runtime gone, the
+    manager's own volume still answers for the policy, so the old volumes go (re-check F2)."""
     cluster = FakeCluster()
     older = cluster.volume(runtime("a"), created=stamp(1))
-    cluster.volume(runtime("b"), created=stamp(2))
+    newer = cluster.volume(runtime("b"), created=stamp(2))
     volumes = Volumes(tmp_path, cluster)
     volumes.history.start(None)
     for name in (runtime("a"), runtime("b")):
         volumes.history.recorded(Owned(name, "id-" + name[-4:]), None)
     report = volumes.make().run(None, delete=True)
+    (probe,) = cluster.dry_runs
+    assert probe.path == "/api/v1/persistentvolumes/" + cluster.own
+    assert cluster.patched() == [older]
+    assert cluster.left() == {newer}
+    assert report.blocked is None
+    assert report.confirmed == NOW
+
+
+@pytest.mark.parametrize(
+    "change", ["gone", "released", "another claim", "another namespace", "two"]
+)
+def test_without_the_managers_own_volume_nothing_is_deleted(tmp_path: Path, change: str) -> None:
+    """The policy is checked on exactly one PV, Bound to the manager's own claim; without
+    one, nothing is deleted and the report says why."""
+    cluster = FakeCluster()
+    with_current(cluster)
+    older = cluster.volume(runtime("a"), created=stamp(1))
+    cluster.volume(runtime("b"), created=stamp(2))
+    settings: dict[str, Any] = {}
+    if change == "gone":
+        del cluster.pvs[cluster.own]
+    elif change == "released":
+        cluster.pvs[cluster.own]["status"]["phase"] = "Released"
+    elif change == "another claim":
+        settings["manager_claim"] = "other-runtime-manager-data"
+    elif change == "another namespace":
+        settings["manager_namespace"] = "other"
+    else:
+        twin = copy.deepcopy(cluster.pvs[cluster.own])
+        twin["metadata"]["name"] = "pvc-" + "0" * 8 + "-0000-4000-8000-" + "0" * 12
+        cluster.pvs[twin["metadata"]["name"]] = twin
+    volumes = Volumes(tmp_path, cluster, **settings)
+    volumes.recorded(runtime("a"), runtime("b"))
+    report = volumes.make().run(CURRENT, delete=True)
+    assert cluster.dry_runs == []
     assert cluster.sent == []
     assert older in cluster.left()
     assert report.blocked is not None
-    assert "no current runtime volume" in report.blocked
+    assert "cannot be checked" in report.blocked
+    own = f"{settings.get('manager_namespace', OWN_NAMESPACE)}/"
+    assert own + settings.get("manager_claim", OWN_CLAIM) in report.blocked
+    assert report.confirmed is None
+
+
+def test_a_check_that_fails_clears_the_confirmation(tmp_path: Path) -> None:
+    """``confirmed`` is the last check's, kept by looks that do not check, cleared by one that
+    does not confirm the policy."""
+    cluster = FakeCluster()
+    with_current(cluster)
+    volumes = Volumes(tmp_path, cluster)
+    volumes.recorded()
+    made = volumes.make()
+    assert made.run(CURRENT, delete=True).confirmed == NOW
+    assert made.run(CURRENT, delete=False).confirmed == NOW
+    cluster.policy = False
+    report = made.run(CURRENT, delete=True)
+    assert report.blocked is not None
+    assert report.confirmed is None
 
 
 def test_the_api_client_dry_runs_a_change_and_returns_the_answer(api: Any) -> None:
