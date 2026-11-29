@@ -649,7 +649,7 @@ ENDINGS: Final[tuple[Ending, ...]] = (
         saved=False,
         work=("blocked", "interrupted"),
         ways=("confined",),
-        known={"event": "V-18: a runtime that answers interrupted leaves no stopped event"},
+        known={"explained": UNEXPLAINED},
     ),
 )
 
@@ -712,58 +712,81 @@ async def arrangement(
         if way == "direct":
             yield service
             return
-        models = ModelGateway(harness.gateway.url, API_KEY)
-
-        async def host_side(kind: Capability, value: JsonValue) -> JsonValue:
-            if received is not None:
-                received.append((kind, value))
-            return await host.capability(kind, value)
-
-        async def runtime_side(kind: Capability, value: JsonValue) -> JsonValue:
-            if kind is Capability.RUN:
-                return await runtime.run(value)
-            if kind is Capability.CANCEL:
-                return await runtime.cancel(value)
-            if kind is Capability.MODEL:
-                return await vm_models.complete(value)
-            if kind is Capability.MODEL_INFO:
-                return await vm_models.info(value)
-            raise TransportError("denied", "fixture refused capability")
-
-        async def runtime_handle(kind: Capability, value: JsonValue) -> JsonValue:
-            if runtime_forge is None:
-                return await runtime_side(kind, value)
-            return await runtime_forge(kind, value, runtime_side)
-
-        host_channel = Channel(lambda text: vm_channel.receive(text), host_side)
-        vm_channel = Channel(lambda text: host_channel.receive(text), runtime_handle)
-        if connection is not None:
-            connection.extend((host_channel, vm_channel))
-        vm_models = RuntimeModels(models, frozenset({"main"}), vm_channel)
-        host = HostLoops(host_channel, frozenset({PROJECT}), reply_seconds=reply_seconds)
-        runtime = RuntimeLoops(vm_channel, models, tmp_path / "scratch")
-        runtime.scratch.mkdir()
-        service.harness.main = Role(CallbackModel(host_channel, "main", role="main"), "main")
-        # A delegated run's loop runs in the runtime too, as the control service's does.
-        service.harness.delegated = Role(
-            CallbackModel(host_channel, "main", role="delegated"), "main"
-        )
-        service.harness.gateway = CallbackGateway(host_channel)
-
-        async def runner(
-            model: ChatModel, toolbox: Toolbox, task: str | None, **options: Any
-        ) -> Transcript:
-            return await host.run(model, toolbox, task, **options)
-
-        service.harness.loop_runner = runner
-        service.harness.prepare_attempt = lambda admitted: host.model_scope()
-        try:
+        async with runtime_of(
+            service,
+            harness,
+            tmp_path / "scratch",
+            runtime_forge=runtime_forge,
+            received=received,
+            reply_seconds=reply_seconds,
+        ) as ends:
+            if connection is not None:
+                connection.extend(ends)
             yield service
-        finally:
-            await runtime.close()
-            await host_channel.close()
-            await vm_channel.close()
-            await models.close()
+
+
+@asynccontextmanager
+async def runtime_of(
+    service: RunService,
+    harness: Harness,
+    scratch: Path,
+    *,
+    runtime_forge: Forge | None = None,
+    received: list[tuple[Capability, JsonValue]] | None = None,
+    reply_seconds: float = REPLY_SECONDS,
+) -> AsyncIterator[tuple[Channel, Channel]]:
+    """A confined runtime for ``service``, whose loops' hooks and tools reach the host over
+    the in-memory channel, as ``test_confinement_loop.confined`` wires them, its scratch in
+    ``scratch``: the channel's two ends, host's first. ``runtime_forge``, ``received`` and
+    ``reply_seconds`` are ``arrangement``'s."""
+    models = ModelGateway(harness.gateway.url, API_KEY)
+
+    async def host_side(kind: Capability, value: JsonValue) -> JsonValue:
+        if received is not None:
+            received.append((kind, value))
+        return await host.capability(kind, value)
+
+    async def runtime_side(kind: Capability, value: JsonValue) -> JsonValue:
+        if kind is Capability.RUN:
+            return await runtime.run(value)
+        if kind is Capability.CANCEL:
+            return await runtime.cancel(value)
+        if kind is Capability.MODEL:
+            return await vm_models.complete(value)
+        if kind is Capability.MODEL_INFO:
+            return await vm_models.info(value)
+        raise TransportError("denied", "fixture refused capability")
+
+    async def runtime_handle(kind: Capability, value: JsonValue) -> JsonValue:
+        if runtime_forge is None:
+            return await runtime_side(kind, value)
+        return await runtime_forge(kind, value, runtime_side)
+
+    host_channel = Channel(lambda text: vm_channel.receive(text), host_side)
+    vm_channel = Channel(lambda text: host_channel.receive(text), runtime_handle)
+    vm_models = RuntimeModels(models, frozenset({"main"}), vm_channel)
+    host = HostLoops(host_channel, frozenset({PROJECT}), reply_seconds=reply_seconds)
+    runtime = RuntimeLoops(vm_channel, models, scratch)
+    runtime.scratch.mkdir()
+    service.harness.main = Role(CallbackModel(host_channel, "main", role="main"), "main")
+    # A delegated run's loop runs in the runtime too, as the control service's does.
+    service.harness.delegated = Role(CallbackModel(host_channel, "main", role="delegated"), "main")
+    service.harness.gateway = CallbackGateway(host_channel)
+
+    async def runner(
+        model: ChatModel, toolbox: Toolbox, task: str | None, **options: Any
+    ) -> Transcript:
+        return await host.run(model, toolbox, task, **options)
+
+    service.harness.loop_runner = runner
+    service.harness.prepare_attempt = lambda admitted: host.model_scope()
+    try:
+        yield host_channel, vm_channel
+    finally:
+        await runtime.close()
+        await host_channel.close()
+        await vm_channel.close()
+        await models.close()
 
 
 # --- What is left of a run -------------------------------------------------------------------
@@ -791,17 +814,17 @@ class Left:
         return found[0] if found else None
 
 
-def all_events(harness: Harness, run: str) -> list[RunEvent]:
+def all_events(harness: Harness, run: str, session: str = SESSION) -> list[RunEvent]:
     found: list[RunEvent] = []
-    while page := runs(harness).events(PROJECT, SESSION, run, after=found[-1].seq if found else 0):
+    while page := runs(harness).events(PROJECT, session, run, after=found[-1].seq if found else 0):
         found.extend(page)
     return found
 
 
-def saved(harness: Harness, run: str) -> RunRecord | None:
+def saved(harness: Harness, run: str, session: str = SESSION) -> RunRecord | None:
     store = ProjectStore(harness.state)
     try:
-        return store.run(PROJECT, SESSION, run)
+        return store.run(PROJECT, session, run)
     except ProjectError:
         return None
     finally:
@@ -2265,6 +2288,110 @@ async def test_a_child_whose_runtime_connection_is_lost_ends_interrupted(
     assert delegation is not None
     ended = (delegation.ended, delegation.stopped, delegation.errors)
     assert ended[:2] == ("interrupted", "interrupted"), ended
+
+
+class Gates:
+    """Model calls that wait until the test lets them answer, counting those waiting."""
+
+    def __init__(self) -> None:
+        self.entered = 0
+        self.release = asyncio.Event()
+
+    async def __call__(self) -> None:
+        self.entered += 1
+        await self.release.wait()
+
+
+def sessions(harness: Harness, count: int) -> list[str]:
+    """``count`` sessions of the project: ``SESSION``, then others opened as it is."""
+    names = [SESSION, *(f"{SESSION}-{number}" for number in range(2, count + 1))]
+    projects = ProjectStore(harness.state)
+    try:
+        for name in names[1:]:
+            projects.open_session(PROJECT, name, dedicated=False)
+    finally:
+        projects.close()
+    return names
+
+
+async def lose(
+    host_end: Channel, runtime_end: Channel, service: RunService, *, poll: bool
+) -> asyncio.Task[None]:
+    """The runtime's connection lost: both its ends close; with ``poll``, the look of a
+    poll the runtime made as it went, handled as the connection closed, is taken once the
+    runs' own tasks have ended; then the service ends for its lost runtime, as the control
+    service ends it. The runtime end's drain, which waits for the runtime's loops."""
+    closing = asyncio.create_task(runtime_end.close())
+    await host_end.close()
+    if poll:
+        tasks = [active.task for active in service.active.values() if active.task is not None]
+        await eventually(
+            lambda: all(task.done() for task in tasks), timeout=30, describe="the runs' ends"
+        )
+        await service.maintenance_tick()  # the poll's look, which lets their tasks go
+    service.lost = "bridge_loss"
+    await service.close()
+    return closing
+
+
+@pytest.mark.parametrize("poll", [False, True], ids=["closed", "poll_in_flight"])
+@pytest.mark.parametrize("count", [1, 2], ids=["one_root", "two_roots"])
+async def test_roots_whose_runtime_connection_closes_end_interrupted(
+    harness: Harness, tmp_path: Path, count: int, poll: bool
+) -> None:
+    """Confined roots, each in a session of its own, are in their model calls when their
+    runtime's connection closes, as a runtime's replacement closes it for them all: each
+    ends ``interrupted`` once, with one ``stopped`` event and no record, its work blocked
+    for a Resume, the message it was offered held and its session's lease let go, and
+    automatic recovery queues its Resume for the bridge loss (D100). A root's own task
+    ends it, so it ends so when the runtime's last poll, handled as the connection closed,
+    let go of its task before the service ended (``poll_in_flight``)."""
+    names = sessions(harness, count)
+    gates = Gates()
+    report: dict[str, dict[str, object]] = {}
+    async with (
+        serving(harness, serve=False) as service,
+        runtime_of(service, harness, tmp_path / "scratch") as (host_end, runtime_end),
+    ):
+        harness.gateway.script = [Reply("Never.", before=gates) for _ in names]
+        for number, session in enumerate(names):
+            service.runs.post(PROJECT, session, f"m-{number + 1}", TASK, author="user")
+            assert await service.start_selected(PROJECT, session)
+        await eventually(lambda: gates.entered >= len(names), timeout=30)
+        started = {session: service.active[PROJECT, session].run for session in names}
+        closing = await lose(host_end, runtime_end, service, poll=poll)
+        gates.release.set()
+        with contextlib.suppress(Exception):
+            await closing
+        await service.maintenance_tick()
+        await service.auto_recovery_tick()
+        works = WorkRecords(service.stores.projects.control)
+        queued = {session for _, session, _, _ in works.queued()}
+        for number, session in enumerate(names):
+            run = started[session]
+            assert run is not None
+            events = [e.data for e in all_events(harness, run, session) if e.kind == "stopped"]
+            work = works.for_run(PROJECT, session, run)
+            messages = {m.message_id: m.state for m in service.runs.messages(PROJECT, session)}
+            report[session] = {
+                "stopped": [event.get("stopped") for event in events],
+                "record": saved(harness, run, session) is not None,
+                "work": None if work is None else (work.state, work.reason),
+                "message": messages.get(f"m-{number + 1}"),
+                "leased": service.runs.lease(PROJECT, session) is not None,
+                "resume_queued": session in queued,
+            }
+    expected = {
+        "stopped": ["interrupted"],
+        "record": False,
+        "work": ("blocked", "interrupted"),
+        "message": "held",
+        "leased": False,
+        "resume_queued": True,
+    }
+    assert not {session: report[session] for session in names if report[session] != expected}, (
+        report
+    )
 
 
 def test_every_notice_id_a_hook_can_produce_is_an_identifier() -> None:
