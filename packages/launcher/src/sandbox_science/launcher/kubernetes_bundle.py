@@ -131,8 +131,6 @@ def _object(
         "NetworkPolicy": "networking.k8s.io/v1",
         "Certificate": "cert-manager.io/v1",
         "IngressRoute": "traefik.io/v1alpha1",
-        "Role": f"{RBAC}/v1",
-        "RoleBinding": f"{RBAC}/v1",
     }.get(kind, "v1")
     return {
         "apiVersion": api,
@@ -915,14 +913,18 @@ def _api_volume() -> dict[str, object]:
     }
 
 
-def _cluster_object(config: BundleConfig, kind: str, **fields: object) -> dict[str, object]:
-    """A cluster-wide object of this instance, named by its namespace too, as two instances
-    of one name in two namespaces would otherwise share it."""
+def _shared_object(
+    config: BundleConfig, kind: str, namespace: str | None = None, **fields: object
+) -> dict[str, object]:
+    """An object of this instance in a namespace other instances may share, or cluster-wide
+    (no ``namespace``): named by the instance's namespace and name joined by dots, which no
+    namespace or name holds, so that no two instances share one."""
     return {
-        "apiVersion": f"{RBAC if kind.startswith('Cluster') else ADMISSION}/v1",
+        "apiVersion": f"{ADMISSION if kind.startswith('ValidatingAdmission') else RBAC}/v1",
         "kind": kind,
         "metadata": {
-            "name": f"{config.namespace}-{config.name}-{VOLUMES}",
+            "name": f"{config.namespace}.{config.name}.{VOLUMES}",
+            **({"namespace": namespace} if namespace is not None else {}),
             "labels": {**_identity(config), **_labels(config)},
         },
         **fields,
@@ -959,15 +961,13 @@ def _volume_access(
         *_volume_admission(config, volumes, sandboxes),
         _object(config, "ServiceAccount", MANAGER, automountServiceAccountToken=False),
     ]
-    role = {"apiGroup": RBAC, "kind": "Role", "name": f"{config.name}-{VOLUMES}"}
     for namespace, rules in namespaced:
-        items.append(_object(config, "Role", VOLUMES, namespace=namespace, rules=rules))
-        items.append(
-            _object(
-                config, "RoleBinding", VOLUMES, namespace=namespace, subjects=subjects, roleRef=role
-            )
-        )
-    cluster_role = _cluster_object(
+        role = _shared_object(config, "Role", namespace, rules=rules)
+        name = cast("dict[str, object]", role["metadata"])["name"]
+        granted = {"apiGroup": RBAC, "kind": "Role", "name": name}
+        bound = _shared_object(config, "RoleBinding", namespace, subjects=subjects, roleRef=granted)
+        items += [role, bound]
+    cluster_role = _shared_object(
         config,
         "ClusterRole",
         rules=[
@@ -980,7 +980,7 @@ def _volume_access(
     granted = {"apiGroup": RBAC, "kind": "ClusterRole", "name": name}
     items += [
         cluster_role,
-        _cluster_object(config, "ClusterRoleBinding", subjects=subjects, roleRef=granted),
+        _shared_object(config, "ClusterRoleBinding", subjects=subjects, roleRef=granted),
     ]
     return items
 
@@ -1030,7 +1030,7 @@ def _volume_admission(
     account = f"system:serviceaccount:{config.namespace}:{config.name}-{MANAGER}"
     rule = volume_policy_rule(sandboxes, runtime_claim(volumes.openshell_workspace))
     released = " && ".join(f"({clause})" for clause in rule)
-    policy = _cluster_object(
+    policy = _shared_object(
         config,
         "ValidatingAdmissionPolicy",
         spec={
@@ -1060,7 +1060,7 @@ def _volume_admission(
         },
     )
     name = cast("dict[str, object]", policy["metadata"])["name"]
-    binding = _cluster_object(
+    binding = _shared_object(
         config,
         "ValidatingAdmissionPolicyBinding",
         spec={"policyName": name, "validationActions": ["Deny"]},

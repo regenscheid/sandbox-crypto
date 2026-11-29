@@ -1564,12 +1564,16 @@ def instance(name: str, namespace: str, *, ingress: bool = False) -> list[dict]:
     if ingress:
         data["ingress"]["workspace_host"] = f"workspace.{name}.{namespace}.test"
         data["ingress"]["preview_host"] = f"preview.{name}.{namespace}.test"
+    # Both instances look after their runtime's volumes in one shared sandbox namespace.
+    data["sandboxes"] = {"namespace": "research-runtimes"}
+    data["runtime_manager"]["volumes"] = {"kubernetes_api": [API_SERVER]}
     return objects(configured(data))
 
 
 def identity(item: dict) -> tuple[str, str, str]:
+    """An object's kind, namespace (none for a cluster-wide one) and name."""
     metadata = item["metadata"]
-    return item["kind"], metadata["namespace"], metadata["name"]
+    return item["kind"], metadata.get("namespace", ""), metadata["name"]
 
 
 def secret_names(deployment: dict) -> set[str]:
@@ -1589,6 +1593,8 @@ def selected(policy_spec_or_selector: dict) -> dict[str, str]:
         (("research", "shared"), ("research-pool", "shared")),
         (("research", "shared"), ("research-runtime", "shared")),
         (("research-app", "shared"), ("research", "shared")),
+        # Joined by "-", namespace and name would make one name of these two.
+        (("research-b", "shared"), ("b", "shared-research")),
     ],
 )
 @pytest.mark.parametrize("ingress", [False, True])
@@ -2536,8 +2542,11 @@ def test_runtime_volumes_give_the_manager_alone_a_narrow_kubernetes_authority():
             {"apiGroups": ["longhorn.io"], "resources": ["nodes", "settings"], "verbs": read}
         ],
     }
+    assert {item["metadata"]["name"] for item in kinds(items, "Role")} == {
+        "research-test.research.runtime-volumes"
+    }
     (cluster_role,) = kinds(items, "ClusterRole")
-    assert cluster_role["metadata"]["name"] == "research-test-research-runtime-volumes"
+    assert cluster_role["metadata"]["name"] == "research-test.research.runtime-volumes"
     assert "namespace" not in cluster_role["metadata"]
     assert cluster_role["rules"] == [
         {"apiGroups": [""], "resources": ["persistentvolumes"], "verbs": [*read, "patch"]},
@@ -2553,8 +2562,10 @@ def test_runtime_volumes_give_the_manager_alone_a_narrow_kubernetes_authority():
     assert len(bindings) == 3
     assert all(binding["subjects"] == [subject] for binding in bindings)
     assert {binding["roleRef"]["name"] for binding in bindings} == {
-        "research-runtime-volumes",
-        "research-test-research-runtime-volumes",
+        "research-test.research.runtime-volumes"
+    }
+    assert {binding["metadata"]["name"] for binding in bindings} == {
+        "research-test.research.runtime-volumes"
     }
     # The one write verb anywhere is the PV patch.
     writes = {
