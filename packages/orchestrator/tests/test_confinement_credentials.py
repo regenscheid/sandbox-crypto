@@ -23,6 +23,7 @@ from sandbox_science.orchestrator.confinement.credentials import (
     KEPT_ISSUES,
     ConnectorCredentials,
     ConnectorFiles,
+    ConnectorIssued,
     CredentialsError,
     Issued,
     RuntimeCredentials,
@@ -736,3 +737,56 @@ def test_control_issues_every_connector_projects_token_or_none(tmp_path: Path) -
                 listen="127.0.0.1:8445", servers=SERVERS, projects=hosted
             ),
         )
+
+
+MANY_SERVERS = tuple(f"server-{index:02d}-" + "x" * 50 for index in range(20))
+"""Twenty servers of 60 characters: within the config's bounds (64 servers, names of up to
+63 characters), and past the runtime's route's byte bound once named in one request."""
+
+
+async def test_a_project_with_many_servers_gets_its_connector_token(
+    tmp_path: Path, unused_tcp_port_factory: Callable[[], int]
+) -> None:
+    """The connector route's byte bound is sized from the config's: a request naming as
+    many servers as a project may have is answered, where the runtime's route keeps its
+    own bound."""
+    port, listen = unused_tcp_port_factory(), unused_tcp_port_factory()
+    memory = tmp_path / "memory"
+    projects = {
+        "crypto": ConnectorProject(
+            registration_file=memory / "connector-crypto.json",
+            token_file=memory / "connector-crypto.token",
+            servers=MANY_SERVERS,
+        )
+    }
+    worker = web.Application()
+    worker.router.add_get("/v1/ready", worker_ready)
+    async with TestServer(worker) as backend:
+        configured_settings = configured(
+            tmp_path,
+            str(backend.make_url("")),
+            port,
+            projects=("crypto",),
+            connectors=ConnectorAccessSettings(
+                listen=f"127.0.0.1:{listen}", servers=MANY_SERVERS, projects=projects
+            ),
+        )
+        async with TestServer(create_app(configured_settings)), aiohttp.ClientSession() as client:
+            manager = f"http://127.0.0.1:{port}"
+            body = {"request": FIRST, "project": "crypto", "servers": list(MANY_SERVERS)}
+            status, answer = await ask_connector(client, manager, body)
+            assert status == 200, (status, answer)
+            # The runtime's request is held to its own bound.
+            async with client.post(
+                manager + "/runtime/credentials",
+                data=json.dumps({"request": SECOND, "pad": "x" * 2048}),
+                headers={"Authorization": "Bearer " + MANAGER},
+            ) as reply:
+                assert reply.status == 413
+
+
+def test_issued_tokens_are_left_out_of_their_reprs() -> None:
+    token = "f" * 64
+    issued = ConnectorIssued(project="crypto", token=token)
+    assert token not in repr(issued)
+    assert token not in repr(Issued(generation="runtime-0123456789abcdef01234567", token=token))

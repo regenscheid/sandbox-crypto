@@ -33,6 +33,7 @@ from .kubernetes_config import (
     RuntimeVolumes,
     Secret,
     Service,
+    anchor_digest,
     projected_files,
 )
 
@@ -63,6 +64,9 @@ ANCHOR = "anchor"
 """The infix of the connector sandboxes' anchor claims in the sandbox namespace."""
 ANCHOR_PROJECT = "sandbox-science.io/connector-project"
 """The label naming the connector project an anchor claim is for, for the operator."""
+ANCHOR_NAMESPACE = "sandbox-science.io/connector-namespace"
+"""The label naming the bundle's namespace an anchor claim is of: two instances may share a
+sandbox namespace, and the operator deletes a project's claims by both labels."""
 ATTACHABLE = "openshell.ai/sandbox-attachable"
 ATTACHABLE_WORKSPACE = "openshell.ai/sandbox-attachable-workspace"
 """The labels OpenShell's resource admission requires of a claim a sandbox's driver config
@@ -112,9 +116,12 @@ PROVIDER_KEYS = ("CF_ACCESS_CLIENT_ID", "CF_ACCESS_CLIENT_SECRET")
 """The provider Secret's keys the registering init container gets (``access_provider.KEYS``)."""
 REGISTER_PROVIDER = "register-mcp-provider"
 """The manager Pod's init container that registers the direct path's provider (D98)."""
-PROVIDER_REFRESH = f"{DATA}/runtime/provider-refresh.json"
-"""The manager's ``request refresh-provider`` on its PVC, in its state directory
-(``runtime_manager.records.PROVIDER_REFRESH``), which that init container answers."""
+PROVIDER_SUBPATH = "runtime/provider"
+"""The directory of the manager's PVC that holds its ``request refresh-provider`` alone,
+in its state directory (``runtime_manager.records.PROVIDER_REFRESH``)."""
+PROVIDER_DIRECTORY = f"{DATA}/{PROVIDER_SUBPATH}"
+PROVIDER_REFRESH = f"{PROVIDER_DIRECTORY}/provider-refresh.json"
+"""The manager's ``request refresh-provider``, which that init container answers."""
 _INIT = Capacity(
     cpu_request_millis=50, cpu_limit_millis=100, memory_request_mib=32, memory_limit_mib=128
 )
@@ -535,14 +542,16 @@ def _register_provider(config: BundleConfig, image: str) -> dict[str, object]:
     """The manager Pod's init container that registers the direct path's provider with the
     gateway from the operator's Secret, before the manager creates a sandbox it attaches
     to (D98). The Secret's two keys are this container's environment alone
-    (``access_provider --from-environment``); the manager never sees them. It creates a
-    provider the gateway lacks, and updates an existing one only on the manager's
-    ``request refresh-provider`` (``--refresh-marker``, on the manager's PVC): an update
+    (``access_provider --from-environment``); the manager never sees them. With
+    ``[connectors]`` it creates a provider the gateway lacks, and updates an existing one
+    only on the manager's ``request refresh-provider``, a marker in a directory of the
+    manager's PVC that is all of the PVC it mounts (``--refresh-marker``): an update
     disconnects every sandbox the provider is attached to (docs/specs/connector-sandboxes.md,
-    CS-31)."""
+    CS-31). Without them it creates or updates the provider at each start of the Pod."""
     direct = config.mcp_direct
     assert direct is not None  # noqa: S101 - rendered only with [mcp_direct]
     environment = {"HOME": "/tmp", "XDG_CONFIG_HOME": XDG, **LOG_FORMAT}  # noqa: S108
+    marker = config.connectors is not None
     return {
         "name": REGISTER_PROVIDER,
         "image": image,
@@ -554,8 +563,7 @@ def _register_provider(config: BundleConfig, image: str) -> dict[str, object]:
             OPENSHELL_CLI,
             "--provider",
             direct.provider,
-            "--refresh-marker",
-            PROVIDER_REFRESH,
+            *(("--refresh-marker", PROVIDER_REFRESH) if marker else ()),
         ],
         # Only the provider's two keys, never whatever else the Secret holds.
         "env": [
@@ -573,15 +581,22 @@ def _register_provider(config: BundleConfig, image: str) -> dict[str, object]:
         "volumeMounts": [
             {"name": f"{MANAGER}-credentials", "mountPath": PRIVATE, "readOnly": True},
             {"name": f"{MANAGER}-scratch", "mountPath": "/tmp"},  # noqa: S108
-            # The manager's state, for the refresh it asked for alone.
-            {"name": "data", "mountPath": f"{DATA}/runtime", "subPath": "runtime"},
+            # The directory of the refresh the manager asked for, and nothing else of its.
+            *(
+                ({"name": "data", "mountPath": PROVIDER_DIRECTORY, "subPath": PROVIDER_SUBPATH},)
+                if marker
+                else ()
+            ),
         ],
     }
 
 
-def _anchor_suffixes(project: str) -> tuple[str, str]:
+def _anchor_suffixes(config: BundleConfig, project: str) -> tuple[str, str]:
     # Project names may hold capitals, dots and underscores, which a claim's name may not.
-    digest = hashlib.sha256(project.encode()).hexdigest()[:10]
+    connectors = config.connectors
+    anchor = connectors.anchor if connectors is not None else None
+    workspace = anchor.openshell_workspace if anchor is not None else ""
+    digest = anchor_digest(config.namespace, workspace, project)
     return (f"{ANCHOR}-{digest}-a", f"{ANCHOR}-{digest}-b")
 
 
@@ -590,7 +605,7 @@ def anchor_claims(config: BundleConfig) -> dict[str, tuple[str, str]]:
     return {
         project: cast(
             tuple[str, str],
-            tuple(f"{config.name}-{suffix}" for suffix in _anchor_suffixes(project)),
+            tuple(f"{config.name}-{suffix}" for suffix in _anchor_suffixes(config, project)),
         )
         for project in config.connector_projects()
     }
@@ -617,7 +632,7 @@ def _anchor_claims(config: BundleConfig) -> list[dict[str, object]]:
         spec["storageClassName"] = anchor.storage_class
     claims: list[dict[str, object]] = []
     for project in config.connector_projects():
-        for suffix in _anchor_suffixes(project):
+        for suffix in _anchor_suffixes(config, project):
             claim = _object(
                 config,
                 "PersistentVolumeClaim",
@@ -629,6 +644,7 @@ def _anchor_claims(config: BundleConfig) -> list[dict[str, object]]:
             metadata["labels"] = {
                 **cast(dict[str, str], metadata["labels"]),
                 ANCHOR_PROJECT: project,
+                ANCHOR_NAMESPACE: config.namespace,
                 ATTACHABLE: "true",
                 ATTACHABLE_WORKSPACE: anchor.openshell_workspace,
             }

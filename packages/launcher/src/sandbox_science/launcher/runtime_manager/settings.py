@@ -245,6 +245,15 @@ class ManagerConnectors(Contract):
     def _named(cls, value: tuple[str, ...]) -> tuple[str, ...]:
         return _providers(value)
 
+    @field_validator("placement")
+    @classmethod
+    def _kata(cls, profile: KubernetesProfile) -> KubernetesProfile:
+        if profile.runtime_class_name is None or not _KATA.fullmatch(profile.runtime_class_name):
+            raise ValueError("connector sandboxes run only under a Kata RuntimeClass (tier 3)")
+        if profile.node_selector.get("kubernetes.io/arch") != "amd64":
+            raise ValueError("the connector sandboxes' Kata placement must pin amd64 nodes")
+        return profile
+
     @model_validator(mode="after")
     def _servers(self) -> Self:
         for project, servers in self.projects.items():

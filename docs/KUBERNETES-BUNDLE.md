@@ -608,9 +608,24 @@ openshell_workspace = "default"           # the instance's OpenShell workspace
 
 An older `[mcp_direct] project = "<p>"` is read as `projects = ["<p>"]`, and `site` and
 `check --site` say so in a notice: write `projects`. Without `[connectors]`, `projects` and a
-server's `projects` are refused. `site` compiles each connector project's egress from the
-site's policy, refuses a bundle whose files do not compile, and says which projects get which
-servers; each project's revision in force in the cluster decides its calls.
+server's `projects` are refused, and the render and the Secrets are the direct path's as they
+were before connector sandboxes, so that an earlier manager reads them. `site` compiles each
+connector project's egress from the site's policy, refuses a bundle whose files do not
+compile, and says which projects get which servers; each project's revision in force in the
+cluster decides its calls. With `[connectors]`, `site` also puts control's Service on the
+research sandboxes' hard floor, beside the gateway's (no research policy may name the
+connector listener), makes no availability check token, which connectors do not use yet,
+and recommends `[runtime_manager.volumes]` when it is off.
+
+**Turning connectors on.** At its first start with `[connectors]`, the manager replaces a
+runtime sandbox the direct path made, which holds its provider, project label and MCP
+endpoints as the gateway reports them: it says so in its log and in the status note
+(`replacing`), and the new runtime sandbox holds none of them. A project dropped from
+`mcp_direct.projects`, or every one once `[connectors]` is off again, loses its connector
+sandboxes at the manager's next start, and at `request stop --delete`, deleted by identity,
+tried again with backoff, and unbound; `kubectl apply` prunes nothing, so delete its anchor
+claims then: `kubectl -n <sandbox namespace> delete pvc -l
+sandbox-science.io/connector-project=<project>,sandbox-science.io/connector-namespace=<namespace>`.
 
 - **The anchor claims.** OpenShell 0.1.10 gives every sandbox a workspace claim of the
   gateway's default size in its one class, which a replacement leaves Released with a
@@ -619,16 +634,21 @@ servers; each project's revision in force in the cluster decides its calls.
   or classification revision of its project, so each connector sandbox mounts one of its
   project's two anchor claims instead, read-only at `/sandbox/.anchor`, and OpenShell makes
   it no workspace claim. The renderer puts both in the sandbox namespace as
-  `<name>-anchor-<10 hex>-a` and `-b`, the hex from the project's name, which their label
-  `sandbox-science.io/connector-project` gives: read-write-once, `size` in `storage_class`,
-  and labelled `openshell.ai/sandbox-attachable: "true"` and
+  `<name>-anchor-<10 hex>-a` and `-b`, the hex hashing the bundle's namespace, the OpenShell
+  workspace and the project together, so that two instances sharing a sandbox namespace never
+  name the same claim (two projects whose names would collide are refused); their labels
+  `sandbox-science.io/connector-project` and `sandbox-science.io/connector-namespace` say
+  whose they are. Each is read-write-once, `size` (16Mi to 1Gi) in `storage_class`, and
+  labelled `openshell.ai/sandbox-attachable: "true"` and
   `openshell.ai/sandbox-attachable-workspace: <openshell_workspace>`, which OpenShell's
-  resource admission requires of a claim a sandbox names. A read-write-once claim a sandbox
-  holds on one node cannot be attached on another, so a project's connectors mount the two
-  in turn: a replacement mounts the one its predecessor does not hold. While both are held,
-  by a connector still draining and its successor, a further replacement waits for the older
-  one's deletion, at most its drain and the stop and deletion after it, and a minute more,
-  and `request status` says so. The class should be an ordinary replicated one that any node
+  resource admission requires of a claim a sandbox names; with `[runtime_manager.volumes]`
+  its `openshell_workspace` must be the same. A read-write-once claim a sandbox holds on one
+  node cannot be attached on another, so a project's connectors mount the two in turn: each
+  record's name says which claim its sandbox mounts, a record stays until the gateway
+  confirms its sandbox gone, and a replacement mounts the claim no record names. While both
+  are held, by a connector still draining or not yet deleted and its successor, a further
+  replacement waits, at most the drain and the stop and deletion after it and a minute more,
+  and `request status` says what for. The class should be an ordinary replicated one that any node
   can attach, with immediate binding (Longhorn's `longhorn`, with three replicas and no
   strict locality, is one), not one that keeps a claim's data on its node; a claim just freed
   may take a moment to detach from its node. One read-write-many claim could serve every
@@ -648,9 +668,10 @@ servers; each project's revision in force in the cluster decides its calls.
 - **Control** gets `connectors` in place of `direct`: its connector listener on the Pod
   network, TCP 8445 with control's TLS, which the control Service names too, and each
   connector project, whose token control mints for the runtime manager
-  (`POST /connectors/credentials` on the manager listener) and keeps with its registration in
-  its memory volume beside the runtime's token. A restart of control unregisters every
-  project until the manager asks again.
+  (`POST /connectors/credentials` on the manager listener, whose bound fits a project of the
+  most servers the config allows) and keeps with its registration in its memory volume beside
+  the runtime's token. A restart of control unregisters every project until the manager asks
+  again, and `request stop --delete` has control register each project with no server.
 - **The network.** The app Pod admits TCP 8445 from the `network.runtimes` peers alone: a
   sandbox's traffic leaves through its supervisor Pod, whose labels OpenShell fixes, so no
   NetworkPolicy can tell a connector sandbox from the runtime's or a research one. The runtime
@@ -665,20 +686,36 @@ servers; each project's revision in force in the cluster decides its calls.
   while the runtime has a record, and never otherwise, compiled at each creation from the
   project's policy revision and classification revisions in force that its worker client
   reads, labelled for the project, with the providers its endpoints bind, and bound through
-  the worker to that revision once Ready. A new revision fences the old connector first (its
-  next token issued before the new sandbox is made); a connector whose process ends, or that
-  runs under an earlier control, is attached again with a new token, within ten attempts,
-  whatever `recover_infrastructure` says; each start of the manager attaches every recorded
-  connector again rather than making it anew. `request stop --delete` deletes every connector
+  the worker to that revision once Ready. A connector is current only while everything it
+  was made from equals what the manager wants: the image, the servers and their settings,
+  the providers, the pool ceiling and targets, control's URL, the placement, the revisions in
+  force and its claim. Any difference, at a poll, at the manager's start or in a recovery,
+  fences first: before anything that can fail, its record goes and control registers the
+  project with no server, tried again at every poll until control answers; a revision that
+  does not compile, or leaves every server out, then gives the project no connector and
+  retires the old one. A connector whose process ends, or that runs under an earlier control,
+  is attached again with a new token, and one whose sandbox is gone, dead or made from other
+  inputs made anew, within ten attempts, whatever `recover_infrastructure` says; the worker,
+  control or the gateway being away uses none, and a teardown, `request replace-connector`
+  and a project's new inputs begin them anew. Each start attaches every current connector
+  again first, and deletes the other recorded sandboxes in the background. A deletion the
+  gateway does not confirm is tried again with backoff for 30 minutes, and an unbind the
+  worker could not make at every poll. `request stop --delete` deletes every connector
   sandbox by identity and unbinds it; replacing the runtime leaves them alone, and deletes
-  the binding a runtime sandbox of the direct path kept. A connector record with no ID, or
-  whose name the gateway reports under another ID, blocks that project's connector alone, and
-  `request status` says so; `request stop --delete` clears one whose name the gateway reports
-  absent, and refuses, saying so, one that is still another's. `request status` shows each
-  project's connector under `manager`'s `connectors`.
+  the binding a runtime sandbox of the direct path kept. A record without an ID is looked up:
+  absent, it is cleared; present, it takes the gateway's ID. A name the gateway reports under
+  another ID blocks that project's connector alone: `request replace-connector --project
+  <project>` drops that record, leaving the sandbox alone, deletes the project's other
+  connector sandboxes and has it made again. `request status` shows each project's connector
+  under `manager`'s `connectors` (running in its sandbox; recovering, with its attempt and
+  why; gave up and why; waiting for an anchor claim or an old sandbox's deletion; blocked and
+  why; or no connector and why), and each project's recovery journal under `connectors`.
 - **The provider** is created when the gateway lacks it and updated only on `request
   refresh-provider` and a restart of the manager's Pod, after which every connector is
-  attached again and takes the new value ([prep](KUBERNETES-PREP.md#the-direct-mcp-paths-provider)).
+  attached again and takes the new value; the registering init container mounts only the
+  marker's directory of the manager's PVC (`runtime/provider`). Without `[connectors]` it
+  creates or updates the provider at each start of the Pod, as before
+  ([prep](KUBERNETES-PREP.md#the-direct-mcp-paths-provider)).
 - **Resources.** Each connector sandbox's workload Pod requests 0.1 CPU, 256 MiB of memory and
   256 MiB of ephemeral storage, limited to 1 CPU, 768 MiB and 512 MiB unless `[connectors]`
   says otherwise: its client holds at most 64 MiB of answers. With Kata's declared Pod

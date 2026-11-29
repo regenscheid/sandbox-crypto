@@ -10,7 +10,8 @@ worker that answers each project's fence inputs as the test says:
 - a project's connectors mount its two anchor claims in turn: no claim is ever mounted by
   two sandboxes at once, and a replacement that finds both mounted waits, within its
   bound, saying so;
-- an uncertain record blocks its project alone, until the operator's teardown settles it;
+- a record the gateway settles is taken up, and only an uncertain one blocks its project
+  alone, until the operator's ``request replace-connector`` settles it;
 - a control restart, and the manager's own, attach every connector again with a new token
   and make none anew; a new policy revision fences the old connector first;
 - beside connectors the runtime's sandbox is never bound, and ``request replace`` removes
@@ -89,31 +90,43 @@ def mounted(driver_config: str) -> str:
     return claim
 
 
-@pytest.fixture(autouse=True)
-def every_connector_mounts_an_idle_anchor_claim(tmp_path: Path) -> Iterator[None]:
-    """CS-39, after each test: every connector sandbox the manager asked the gateway for,
-    its replacements and recoveries included, mounted one of its project's anchor claims
-    read-only and no other claim, so that OpenShell made it no workspace claim of its own,
-    and none that another sandbox still mounted."""
-    yield
+def claim_violations(tmp_path: Path) -> list[str]:
+    """What the fake gateway's state and journal under ``tmp_path`` show against CS-39:
+    every connector sandbox asked for mounts one of its project's anchor claims read-only
+    and no other claim, and none a claim another sandbox mounts until the gateway confirmed
+    that one gone (``sandbox gone``), never merely asked to delete it."""
     state = tmp_path / "openshell.json"
     created = json.loads(state.read_text()).get("created", []) if state.exists() else []
+    found: list[str] = []
     claims: dict[str, str] = {}
     for made in created:
         if made["name"].startswith("ss-conn-"):
-            assert made["driver_config"] is not None, made["name"]
+            if made["driver_config"] is None:
+                found.append(f"{made['name']} has no driver config")
+                continue
             claims[made["name"]] = claim = mounted(made["driver_config"])
-            assert claim in CLAIMS[made["labels"][PROJECT_LABEL]], made["name"]
+            if claim not in CLAIMS[made["labels"][PROJECT_LABEL]]:
+                found.append(f"{made['name']} mounts {claim}, not one of its project's")
     journal = tmp_path / "journal"
     holders: dict[str, str] = {}
     for step in journal.read_text().splitlines() if journal.exists() else ():
         words = step.split()
         if words[1:3] == ["sandbox", "create"] and words[3] in claims:
             claim = claims[words[3]]
-            assert claim not in holders, f"{words[3]} mounted {claim}, still {holders[claim]}'s"
+            if claim in holders:
+                found.append(f"{words[3]} mounted {claim}, still {holders[claim]}'s")
             holders[claim] = words[3]
-        elif words[1:3] == ["sandbox", "delete"]:
+        elif words[1:3] == ["sandbox", "gone"]:
             holders = {claim: name for claim, name in holders.items() if name != words[3]}
+    return found
+
+
+@pytest.fixture(autouse=True)
+def every_connector_mounts_an_idle_anchor_claim(tmp_path: Path) -> Iterator[None]:
+    """CS-39, after each test: ``claim_violations`` finds none, the replacements and
+    recoveries included."""
+    yield
+    assert claim_violations(tmp_path) == []
 
 
 def connector_settings(site: Site, *, anchor: bool = True) -> dict[str, Any]:
@@ -179,6 +192,8 @@ def manager(
         connector_poll=0.05,
         connector_drain=drain,
         connector_claim_wait=claim_wait,
+        connector_delete_delays=(0.2, 0.5, 1.0),
+        connector_delete_bound=60.0,
     )
 
 
@@ -307,12 +322,15 @@ async def test_connectors_are_made_while_the_runtime_has_a_record_and_go_with_it
         assert site.record() is None
         await site.ticks()
         assert connectors(site) == {}
-        assert site.status()["connectors"] == dict.fromkeys(PROJECTS, "not running")
+        assert site.status()["connectors"] == dict.fromkeys(
+            PROJECTS, "not made: the runtime has no sandbox recorded"
+        )
 
 
 async def test_the_manager_makes_no_connector_without_an_anchor(site: Site) -> None:
-    """The one place a connector's driver config is made refuses without the anchor
-    claims, before anything is fenced or created: no connector ever gets OpenShell's own."""
+    """Without the anchor claims no connector sandbox is made, so none ever gets
+    OpenShell's own workspace claim; the fence, which comes before anything that can fail,
+    registers the project with no server."""
     site.set_fake(providers=[SERVER])
     found = worker(site)
     async with serving(manager(site, found, **connector_settings(site, anchor=False))) as m:
@@ -327,7 +345,9 @@ async def test_the_manager_makes_no_connector_without_an_anchor(site: Site) -> N
 
         await eventually(refused, describe="the refusal of crypto's connector")
         assert connectors(site) == {}
-        assert site.control.connector_asked == []  # nothing fenced either
+        issues = [issue for issued in site.control.connector_issues.values() for issue in issued]
+        assert issues
+        assert all((issue.servers, issue.token) == ((), None) for issue in issues)
 
 
 def test_every_connector_driver_config_mounts_one_of_its_projects_anchor_claims(
@@ -358,6 +378,9 @@ def test_every_connector_driver_config_mounts_one_of_its_projects_anchor_claims(
     for connectors, claim in ((paired, CLAIMS["lattice"][0]), (unanchored, CLAIMS["crypto"][0])):
         with pytest.raises(LauncherError, match="no connector is made"):
             connector_driver_config(connectors, "crypto", claim)
+    for placement_change in ({"runtime_class_name": "runc"}, {"node_selector": {}}):
+        with pytest.raises(ValidationError, match=r"Kata|amd64"):
+            ManagerConnectors.model_validate(base | {"placement": placement | placement_change})
     (first, second) = CLAIMS["crypto"]
     for anchor in (
         {"claims": {"crypto": [first, second]}},
@@ -369,45 +392,57 @@ def test_every_connector_driver_config_mounts_one_of_its_projects_anchor_claims(
             ManagerConnectors.model_validate(base | {"anchor": anchor})
 
 
-@pytest.mark.parametrize("uncertain", ["no ID", "another ID"])
-async def test_an_uncertain_connector_record_blocks_its_project_alone(
-    site: Site, uncertain: str
+@pytest.mark.parametrize("recorded", ["no ID, absent", "no ID, present", "another ID"])
+async def test_a_record_the_gateway_settles_is_taken_up_and_only_an_uncertain_one_blocks(
+    site: Site, recorded: str
 ) -> None:
-    """CS-25: crypto's record with no ID, or naming a sandbox the gateway reports under
-    another ID, blocks crypto's connector alone, said in status; lattice's is made. The
-    operator's teardown settles a record whose sandbox is gone, and refuses, saying so, one
-    that is still another's."""
+    """CS-25: crypto's record with no ID is looked up at the gateway: absent, it is cleared;
+    present, it takes the ID the gateway reports, and that sandbox is deleted by it. Either
+    way crypto's connector is made. A name the gateway reports under another ID blocks
+    crypto alone, said in status: the teardown refuses it, saying so, and leaves that
+    sandbox alone, and so does ``request replace-connector --project crypto``, which drops
+    the record, so that crypto's connector is made. Lattice's is made throughout."""
     site.set_fake(providers=[SERVER])
     found = worker(site)
     name = "ss-conn-0123456789"
     records = private_dir(private_dir(private_dir(site.root) / "connectors") / "crypto")
     record = private_dir(records / "records") / "abcdef012345-a.json"
-    if uncertain == "no ID":
-        record.write_text(json.dumps({"name": name, "id": None}))
-    else:
+    if recorded == "another ID":
         record.write_text(json.dumps({"name": name, "id": "recorded-id"}))
         sandbox = {"id": "someone-else", "phase": "Ready", "image": "x", "policy": ""}
         site.set_fake(providers=[SERVER], sandboxes={name: sandbox})
+    elif recorded == "no ID, present":
+        record.write_text(json.dumps({"name": name, "id": None}))
+        sandbox = {"id": "made-id", "phase": "Ready", "image": "x", "policy": ""}
+        site.set_fake(providers=[SERVER], sandboxes={name: sandbox})
+    else:
+        record.write_text(json.dumps({"name": name, "id": None}))
     record.chmod(0o600)
     async with serving(manager(site, found)) as serving_manager:
         assert await site.ask(serving_manager, "bootstrap") is None
         await eventually(lambda: connected(site, "lattice"), describe="lattice's connector")
+        if recorded == "another ID":
 
-        def blocked() -> bool:
-            return site.status()["connectors"].get("crypto", "").startswith("blocked: ")
+            def blocked() -> bool:
+                return site.status()["connectors"].get("crypto", "").startswith("blocked: ")
 
-        await eventually(blocked, describe="crypto's block")
-        assert of(site, "crypto") == []
-        error = await site.ask(serving_manager, "stop")
-        assert of(site, "lattice") == []
-        if uncertain == "no ID":
-            assert error is None  # the gateway has none of that name: cleared
-            assert not record.exists()
-        else:
+            await eventually(blocked, describe="crypto's block")
+            assert of(site, "crypto") == []
+            error = await site.ask(serving_manager, "stop")
             assert error is not None
             assert "kept" in error
             assert record.exists()
             assert name in site.fake()["sandboxes"]  # never another's to delete
+            assert await site.ask(serving_manager, "bootstrap") is None
+            await eventually(blocked, describe="crypto's block again")
+            assert await site.ask(serving_manager, "replace-connector", "crypto") is None
+            assert not record.exists()
+            assert name in site.fake()["sandboxes"]
+        await eventually(lambda: connected(site, "crypto"), describe="crypto's connector")
+        if recorded == "no ID, present":
+            assert name not in site.fake()["sandboxes"]
+            assert "made-id" in found.unbound
+        assert not record.exists()
 
 
 async def test_a_control_restart_attaches_every_connector_again_with_a_new_token(
@@ -489,11 +524,14 @@ async def test_a_new_policy_revision_fences_the_projects_connector_first(site: S
         await eventually(lambda: old_id in found.unbound, describe="the old one's unbinding")
         assert first not in connectors(site)
         assert ("bind", "crypto", revision) in found.events
-        # Fenced first: the successor holds the token of crypto's first request after the
-        # change, which the manager asks for before it creates anything.
-        project, request = site.control.connector_asked[asked]
+        # Fenced first: crypto's first request after the change registers it with no
+        # server, before anything that can fail; the successor holds the next one's token.
+        (project, fence), (_, request) = site.control.connector_asked[asked : asked + 2]
         assert project == "crypto"
-        issued = next(i for i in site.control.connector_issues["crypto"] if i.request == request)
+        issues = site.control.connector_issues["crypto"]
+        fenced = next(issue for issue in issues if issue.request == fence)
+        assert (fenced.servers, fenced.token) == ((), None)
+        issued = next(issue for issue in issues if issue.request == request)
         assert token_of(site, second) == issued.token
         creates = [step for step in site.steps() if step.startswith("openshell sandbox create")]
         assert creates[-1].split()[3] == second
@@ -610,10 +648,12 @@ async def test_a_refresh_provider_request_asks_the_pods_next_start(site: Site) -
     found = worker(site)
     async with serving(manager(site, found)) as serving_manager:
         assert await site.ask(serving_manager, "refresh-provider") is None
-        marker = site.root / "provider-refresh.json"
+        # In the directory the init container mounts, and nothing else of the state's.
+        marker = site.root / "provider" / "provider-refresh.json"
         assert "requested_at" in json.loads(marker.read_text())
         assert marker.stat().st_mode & 0o777 == 0o600
-    marker.rename(site.root / "provider-refreshed.json")  # as the init container answers
+        assert marker.parent.stat().st_mode & 0o777 == 0o700
+    marker.rename(marker.with_name("provider-refreshed.json"))  # as the init container answers
     async with serving(manager(site, found)):
         await site.ticks()
-    assert not (site.root / "provider-refreshed.json").exists()
+    assert not marker.with_name("provider-refreshed.json").exists()

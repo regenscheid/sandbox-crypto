@@ -36,6 +36,9 @@ JOURNAL: Final = "runtime-credentials.json"
 CONNECTOR_JOURNAL: Final = "connector-credentials.json"
 """The connector projects' issue journal's name in control's state directory."""
 MAX_REQUEST_BYTES: Final = 1024
+MAX_CONNECTOR_REQUEST_BYTES: Final = 8 * 1024
+"""A connector token request's bound: its request ID, a project of up to 128 characters and
+up to 64 servers of up to 63 characters each, about 4.5 KiB of JSON, with room."""
 MAX_JOURNAL_BYTES: Final = 16 * 1024 * 1024
 KEPT_ISSUES: Final = 256
 """The journal keeps the latest issues only: the latest is what replays, and the window
@@ -53,7 +56,7 @@ class CredentialsRequest(StrictContract):
 
 class Issued(Contract):
     generation: Identifier
-    token: str = Field(min_length=64, max_length=64)
+    token: str = Field(min_length=64, max_length=64, repr=False)
 
 
 RefusalKind = Literal["invalid_request", "superseded", "occupied", "unavailable"]
@@ -250,7 +253,7 @@ class ConnectorIssued(Contract):
     """A project's connector token, or none for a project that gets no server."""
 
     project: Identifier
-    token: str | None = Field(default=None, min_length=64, max_length=64)
+    token: str | None = Field(default=None, min_length=64, max_length=64, repr=False)
 
 
 class ConnectorIssue(Contract):

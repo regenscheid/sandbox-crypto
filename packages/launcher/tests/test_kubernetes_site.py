@@ -8,6 +8,7 @@ import asyncio
 import datetime
 import hashlib
 import json
+import re
 import stat
 import tomllib
 from pathlib import Path
@@ -1420,6 +1421,48 @@ def test_the_manager_checks_the_policy_on_the_claim_the_bundle_gives_it(tmp_path
     ]
 
 
+BEFORE_CONNECTORS: dict[str, dict[str, str]] = json.loads(
+    (Path(__file__).with_name("fixtures") / "direct-path-before-connectors.json").read_text()
+)
+"""What ``site`` writes and the bundle renders for ``bundle_values(direct=...)`` with the
+code at ``9cacf2fe``, the last before connector sandboxes, file by file as
+``fresh_left_out`` reduces each."""
+
+
+def fresh_left_out(output: Path) -> dict[str, str]:
+    """Each file ``site`` wrote, by the SHA-256 of its content with what is made fresh at
+    each run left out: keys, certificates, tokens and their digests."""
+    found: dict[str, str] = {}
+    for path in sorted(item for item in output.rglob("*") if item.is_file()):
+        data = path.read_bytes()
+        if path.suffix in (".crt", ".key", ".pem", ".sha256") or "token" in path.name:
+            data = b"fresh"
+        elif path.name == "worker.toml":
+            data = re.sub(rb'token_sha256 = "[0-9a-f]{64}"', b'token_sha256 = "fresh"', data)
+        found[path.relative_to(output).as_posix()] = hashlib.sha256(data).hexdigest()
+    return found
+
+
+@pytest.mark.parametrize("direct", [True, False], ids=["direct path", "no MCP"])
+def test_without_connectors_the_render_and_the_secrets_are_as_before_connectors(tmp_path, direct):
+    """Without ``[connectors]`` a site's render and Secrets are, file by file, what the code
+    before connector sandboxes made of the same config, fresh keys and tokens aside: the
+    registering init container updates the provider at each start of the manager's Pod and
+    mounts none of its state, and no file names a key of the connectors, so that a manager
+    of that code reads them all."""
+    output = generate(tmp_path, direct=direct)
+    found = fresh_left_out(output)
+    rendered = render(load_bundle(tmp_path / "inputs" / "bundle.toml"))
+    found["render.json"] = hashlib.sha256(
+        json.dumps(rendered, indent=1, sort_keys=True).encode()
+    ).hexdigest()
+    pinned = BEFORE_CONNECTORS["direct" if direct else "plain"]
+    changed = sorted(
+        name for name in set(found) | set(pinned) if found.get(name) != pinned.get(name)
+    )
+    assert changed == []
+
+
 # Connector sandboxes (opt-in, docs/specs/connector-sandboxes.md, CS-21, CS-23, CS-26)
 
 
@@ -1460,7 +1503,7 @@ def test_connectors_give_control_each_projects_registration_and_the_manager_its_
     assert found.projects == {"crypto": (server,)}
     assert found.providers == ("crypto-research-mcp",)
     assert found.anchor is not None
-    digest = hashlib.sha256(b"crypto").hexdigest()[:10]
+    digest = hashlib.sha256(f"{NAMESPACE}\ndefault\ncrypto".encode()).hexdigest()[:10]
     assert found.anchor.claims == {
         "crypto": (f"{NAME}-anchor-{digest}-a", f"{NAME}-anchor-{digest}-b")
     }
@@ -1492,6 +1535,46 @@ def test_connectors_give_control_each_projects_registration_and_the_manager_its_
     assert set(found.anchor.claims["crypto"]) <= set(claims)
 
 
+def test_with_connectors_research_sandboxes_may_not_name_control_and_no_check_token_is_made(
+    tmp_path, capsys
+):
+    """With connectors, control's Service is on the research sandboxes' hard floor, beside
+    the gateway's, for the worker's compile and the middleware alike, so that no policy
+    names its connector listener; the availability check's token, which connectors do not
+    use yet, is made for no one; and ``site`` says what notices a connector sandbox's own
+    workspace claim. Without them the floor is the gateway's alone, as before."""
+    output = generate(tmp_path, connectors=CONNECTORS)
+    secrets = output / "secrets"
+    worker = load_worker(secrets / "worker/worker.toml").openshell
+    assert worker is not None
+    assert worker.environments is not None
+    middleware = load_middleware(secrets / "middleware/middleware.toml")
+    control = f"{NAME}-control.{NAMESPACE}.svc"
+    for hosts in (worker.environments.admin_hosts, middleware.admin_hosts):
+        assert f"{control}.cluster.local" in hosts
+        assert control in hosts
+    assert not (secrets / "workspace/mcp-check-token").exists()
+    assert not (secrets / "control/mcp-check-token.sha256").exists()
+    (tmp_path / "plain").mkdir()
+    plain = generate(tmp_path / "plain", direct=True)
+    openshell = load_worker(plain / "secrets/worker/worker.toml").openshell
+    assert openshell is not None
+    assert openshell.environments is not None
+    assert not any("-control." in host for host in openshell.environments.admin_hosts)
+    assert (plain / "secrets/workspace/mcp-check-token").exists()
+    readme = (output / "README.md").read_text()
+    assert "replaces a runtime sandbox the direct path made" in readme
+    assert "sandbox-science.io/connector-namespace=research-test" in readme
+
+
+def test_connectors_without_the_volumes_section_are_noticed(tmp_path, capsys):
+    site = site_file(tmp_path, connectors=CONNECTORS)
+    assert (
+        main(["check", "--config", str(tmp_path / "inputs/bundle.toml"), "--site", str(site)]) == 0
+    )
+    assert "[connectors] without [runtime_manager.volumes]" in capsys.readouterr().err
+
+
 def test_connectors_take_their_own_placement_from_the_site(tmp_path):
     configured = CONNECTORS | {
         "runtime_class_name": "kata-qemu",
@@ -1516,22 +1599,22 @@ def test_a_one_project_site_moves_to_connectors_with_its_project_read_as_project
     read as ``projects = [project]``, said, and that project alone gets a connector sandbox."""
     values = site_values(tmp_path, connectors=CONNECTORS)
     values["projects"] = [
-        {"id": "baseline-2026-11d", "profile": "crypto-base", "sessions": ["main"]},
+        {"id": "survey-2031", "profile": "crypto-base", "sessions": ["main"]},
         {"id": "notes", "profile": "minimal"},
     ]
     bundle = tmp_path / "inputs/bundle.toml"
     document = tomllib.loads(bundle.read_text())
-    document["mcp_direct"]["project"] = "baseline-2026-11d"
+    document["mcp_direct"]["project"] = "survey-2031"
     bundle.write_text(toml.dumps(document))
     site = site_file(tmp_path, values)
     assert main(["check", "--config", str(bundle), "--site", str(site)]) == 0
     err = capsys.readouterr().err
     assert (
-        "notice: mcp_direct.project is read as projects = ['baseline-2026-11d']: write "
+        "notice: mcp_direct.project is read as projects = ['survey-2031']: write "
         "projects, the projects that get connector sandboxes"
     ) in err
     assert (
-        "notice: [connectors] gives project baseline-2026-11d a connector sandbox with "
+        "notice: [connectors] gives project survey-2031 a connector sandbox with "
         "crypto-research-mcp under the site's policy"
     ) in err
     assert "the runs of notes have no connector tools" in err
@@ -1541,14 +1624,14 @@ def test_a_one_project_site_moves_to_connectors_with_its_project_read_as_project
         (output / "secrets/control/control.json").read_text()
     )
     assert control.connectors is not None
-    assert set(control.connectors.projects) == {"baseline-2026-11d"}
+    assert set(control.connectors.projects) == {"survey-2031"}
     # Without [connectors] the same section keeps its one project on the direct path.
     del document["connectors"]
     bundle.write_text(toml.dumps(document))
     direct = plan(*load(site))
     control = ControlSettings.model_validate_json(direct["secrets/control/control.json"])
     assert control.direct is not None
-    assert control.direct.project == "baseline-2026-11d"
+    assert control.direct.project == "survey-2031"
     assert control.connectors is None
 
 

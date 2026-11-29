@@ -35,8 +35,21 @@ SIGTERM (noting so), so only SIGKILL ends it. ``gateway-refuses`` fails every
 ``--provider`` names, and with any of them its policy (refusing a provider the state
 lacks); with the state's ``record`` naming a file, it notes that file's content as it was
 when create ran. Each create is listed in the state's ``created`` with its driver config
-(``null`` without one) and labels, and stays listed once its sandbox is deleted. ``sandbox
-upload`` copies each file to ``uploads/<sandbox>/`` beside the state file.
+(``null`` without one), labels and the claim it mounts, and stays listed once its sandbox
+is deleted. ``sandbox upload`` copies each file to ``uploads/<sandbox>/`` beside the state
+file.
+
+Connector sandboxes (``ss-conn-``) have stand-ins of their own, from the state:
+``fail_connector_create``, ``fail_connector_upload`` and ``fail_connector_exec`` fail that
+many creates, uploads and execs; ``delete_delay`` keeps a deleted sandbox Deleting that
+many seconds, ``undeletable`` names sandboxes a delete leaves, and ``refuse_delete`` fails
+that many deletes outright. A sandbox is gone once removed, which for a connector's is
+journaled (``sandbox gone``) and releases its claim, and ``detach_delay`` holds a released
+claim that many seconds more: a sandbox whose claim another sandbox holds, or that is still
+detaching, stays Provisioning (a Multi-Attach error). ``control_image`` and
+``control_servers`` (by project) are the handshake's checks, which a connector of another
+image, or serving another server, fails with control's conflict; ``connector-late-ready``
+has it say it is ready 5 s late.
 
 The runtime's exec writes ``runtime-<pid>.live`` (its sandbox's name) beside the state
 file while it runs, and ends when its sandbox is deleted or on SIGTERM, as the gateway
@@ -59,6 +72,8 @@ this stand-in set what it needs themselves (``fake_openshell`` in conftest).
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -228,11 +243,30 @@ def connector(name: str) -> None:
     if "exec-fails" in behaviours():
         print("error: exec failed", file=sys.stderr)
         sys.exit(1)
+    with locked():
+        failing = counted(load(), "fail_connector_exec")
+    if failing:
+        print("error: exec failed", file=sys.stderr)
+        sys.exit(1)
     if (found := load().get("connector")) is not None:
         real_connector(name, sandbox, found)
     token = uploads(name) / "connector.token"
     digest = hashlib.sha256(token.read_bytes().strip()).hexdigest() if token.exists() else "none"
     marker = state_file.parent / f"connector-{os.getpid()}.live"
+    state = load()
+    settings_file = uploads(name) / "connector.json"
+    settings = json.loads(settings_file.read_text()) if settings_file.exists() else {}
+    named = state.get("control_servers", {}).get(settings.get("project"))
+    image = state.get("control_image")
+    if (image is not None and sandbox.get("image") != image) or (
+        named is not None and set(settings.get("servers", {})) - set(named)
+    ):
+        note(f"connector {name} refused")
+        print(
+            "connector stopped: conflict: connector project, image or servers mismatch",
+            flush=True,
+        )
+        sys.exit(1)
 
     def stopped(*_: object) -> None:
         marker.unlink(missing_ok=True)
@@ -241,6 +275,8 @@ def connector(name: str) -> None:
     signal.signal(signal.SIGTERM, stopped)
     marker.write_text(name)
     note(f"connector {name} token {digest[:16]}")
+    if "connector-late-ready" in behaviours():
+        time.sleep(5)
     print("connector ready", flush=True)
     once = state_file.parent / f"connector-exited-{name}"
     exits = "connector-exits-once" in behaviours() and not once.exists()
@@ -346,6 +382,73 @@ def forward(local: str) -> None:
         connection.close()
 
 
+def gone(state: dict[str, Any], name: str) -> None:
+    """A sandbox the gateway confirms deleted: removed, its processes ended, its claim
+    released (to be attached again once ``detach_delay`` has passed)."""
+    sandbox = state["sandboxes"].pop(name)
+    claim = sandbox.get("claim")
+    if claim:
+        state.setdefault("released", {})[claim] = time.time()
+    for marker, pid in live(name):
+        os.kill(pid, signal.SIGKILL)
+        marker.unlink(missing_ok=True)
+    if name.startswith("ss-conn-"):  # what the connectors' claim check reads
+        note(f"sandbox gone {name}")
+
+
+def sweep(state: dict[str, Any]) -> None:
+    """The deletions whose delay has passed, made; saved when any was."""
+    due = [
+        name
+        for name, sandbox in state["sandboxes"].items()
+        if sandbox.get("deleting_until") is not None and time.time() >= sandbox["deleting_until"]
+    ]
+    for name in due:
+        gone(state, name)
+    if due:
+        save(state)
+
+
+def claim_busy(state: dict[str, Any], name: str, sandbox: dict[str, Any]) -> str | None:
+    """Why a sandbox's claim cannot be attached now: another sandbox holds it, or it is
+    still detaching from the node of one that went."""
+    claim = sandbox.get("claim")
+    if not claim:
+        return None
+    for other, found in state["sandboxes"].items():
+        if other != name and found.get("claim") == claim:
+            return f"Multi-Attach error for volume {claim}: {other} holds it"
+    released = state.get("released", {}).get(claim)
+    if released is not None and time.time() < released + float(state.get("detach_delay", 0)):
+        return f"Multi-Attach error for volume {claim}: it is still detaching"
+    return None
+
+
+def counted(state: dict[str, Any], key: str) -> bool:
+    """Whether one of the ``key`` failures the state asks for happens now, counted down."""
+    left = int(state.get(key, 0))
+    if left <= 0:
+        return False
+    state[key] = left - 1
+    save(state)
+    return True
+
+
+@contextlib.contextmanager
+def locked() -> Any:
+    """The state file to this process alone while it reads and writes it: the manager runs
+    the CLI for several sandboxes at once, and a gateway's deletions never undo another's."""
+    with (state_file.parent / ".openshell.lock").open("a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+
+
+if args[:2] != ["sandbox", "exec"] and args[:1] != ["forward"]:
+    # A short command holds the state for its whole run; a long one, an exec or a
+    # forward, only for each change it makes.
+    _held = contextlib.ExitStack()
+    _held.enter_context(locked())
+
 if calls := os.environ.get("FAKE_OPENSHELL_CALLS"):
     with Path(calls).open("a") as log:
         core = resource.getrlimit(resource.RLIMIT_CORE)
@@ -392,10 +495,15 @@ match args:
             print(f"\x1b[31mError:\x1b[0m   \u00d7 {said}", file=sys.stderr)
             sys.exit(1)
         state = load()
+        sweep(state)
         found = state["sandboxes"].get(name)
         if found is not None and found.pop("rolls_back", False):
             del state["sandboxes"][name]  # this answer is the last before the rollback
             save(state)
+        if found is not None and found.get("phase") == "Ready":
+            busy = claim_busy(state, name, found)
+            if busy is not None:
+                found = {**found, "phase": "Provisioning", "message": busy}
         if found is None:
             # As OpenShell 0.1.10 reports the gateway's NotFound (tonic 0.14's status).
             said = "status: 'Some requested entity was not found', self: \"sandbox not found\""
@@ -446,6 +554,10 @@ match args:
         if "create-silent" in behaviours():
             sys.exit(1)
         state = load()
+        sweep(state)
+        if name.startswith("ss-conn-") and counted(state, "fail_connector_create"):
+            print("error: the gateway refused the create", file=sys.stderr)
+            sys.exit(1)
         if record := state.get("record"):
             seen = Path(record).read_text() if Path(record).exists() else "none"
             note(f"record at create {seen.strip()}")
@@ -460,6 +572,9 @@ match args:
         if placement:
             made["driver_config"] = placement[-1]
             made["policy"] = Path(policy).read_text()
+            volumes = json.loads(placement[-1])["kubernetes"].get("volumes", [])
+            if volumes:
+                made["claim"] = volumes[0]["persistent_volume_claim"]["claim_name"]
         if labels:
             made["labels"] = labels
             made["policy"] = Path(policy).read_text()
@@ -476,6 +591,7 @@ match args:
                 "name": name,
                 "driver_config": placement[-1] if placement else None,
                 "labels": labels,
+                "claim": made.get("claim"),
             }
         )
         save(state)
@@ -498,16 +614,30 @@ match args:
     case ["sandbox", "upload", "--no-git-ignore", name, local, remote]:
         if not Path(local).is_file():
             sys.exit(2)
+        if name.startswith("ss-conn-") and counted(load(), "fail_connector_upload"):
+            print("error: the upload failed", file=sys.stderr)
+            sys.exit(1)
         uploads(name).mkdir(parents=True, exist_ok=True)
         shutil.copyfile(local, uploads(name) / Path(remote).name)
         note(f"upload {name} {Path(local).name} {remote}")
     case ["sandbox", "delete", name]:
         state = load()
-        if "delete-ignored" not in behaviours():
-            state["sandboxes"].pop(name, None)
-            for marker, pid in live(name):
-                os.kill(pid, signal.SIGKILL)
-                marker.unlink(missing_ok=True)
+        sweep(state)
+        if counted(state, "refuse_delete"):
+            print("error: the gateway refused the delete", file=sys.stderr)
+            sys.exit(1)
+        sandbox = state["sandboxes"].get(name)
+        if (
+            "delete-ignored" not in behaviours()
+            and name not in state.get("undeletable", [])
+            and sandbox is not None
+        ):
+            delay = float(state.get("delete_delay", 0))
+            if delay > 0:
+                sandbox["phase"] = "Deleting"
+                sandbox.setdefault("deleting_until", time.time() + delay)
+            else:
+                gone(state, name)
         save(state)
         note(f"sandbox delete {name}")
     case ["forward", "service", "--target-port", "8080", "--local", local, _]:

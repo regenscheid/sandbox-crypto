@@ -31,7 +31,8 @@ import ssl
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from concurrent.futures import Executor
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -69,12 +70,25 @@ class WorkerNotFoundError(LauncherError):
     """The worker answered 404: it has no such object for this client."""
 
 
+class WorkerUnreachableError(LauncherError):
+    """The worker did not answer, or its answer was cut short: it is away, not refusing."""
+
+
 class WorkerApi:
     """The worker's environment routes, with the launcher's own client token."""
 
-    def __init__(self, url: str, token_file: Path, ca_file: Path | None = None) -> None:
+    def __init__(
+        self,
+        url: str,
+        token_file: Path,
+        ca_file: Path | None = None,
+        *,
+        executor: Executor | None = None,
+    ) -> None:
         self.url = url
         self.token_file = token_file
+        self.executor = executor
+        """The threads its calls run in: the event loop's default ones unless given."""
         # The worker is on loopback, or a cluster Service: never through a proxy the
         # environment names. Over TLS it is verified against the deployment's own CA.
         handlers: list[urllib.request.BaseHandler] = [urllib.request.ProxyHandler({})]
@@ -116,28 +130,35 @@ class WorkerApi:
             raise refusal(f"the worker refused {method} {path}: {said}") from None
         except (OSError, ValueError) as error:
             reason = getattr(error, "reason", error)
-            raise LauncherError(f"the worker did not answer {method} {path}: {reason}") from None
+            raise WorkerUnreachableError(
+                f"the worker did not answer {method} {path}: {reason}"
+            ) from None
         except http.client.HTTPException as error:
             # An answer cut short, or none parsed (IncompleteRead, RemoteDisconnected...).
-            raise LauncherError(
+            raise WorkerUnreachableError(
                 f"the worker did not answer {method} {path}: {type(error).__name__}: {error}"
             ) from None
 
+    async def _run(self, call: Callable[..., dict[str, Any]], *args: Any) -> dict[str, Any]:
+        if self.executor is None:
+            return await asyncio.to_thread(call, *args)
+        return await asyncio.get_running_loop().run_in_executor(self.executor, call, *args)
+
     async def sandboxes(self) -> list[Sandbox]:
-        listed = await asyncio.to_thread(self._call, "GET", "/v1/environments", LIST_TIMEOUT)
+        listed = await self._run(self._call, "GET", "/v1/environments", LIST_TIMEOUT)
         return [_sandbox(item) for item in cast(list[dict[str, Any]], listed["environments"])]
 
     async def suspend(self, environment: str) -> tuple[bool, Sandbox]:
         """Whether the environment's sandbox is stopped now, and what the worker says of it."""
         path = f"/v1/environments/{environment}/suspend"
-        result = await asyncio.to_thread(self._call, "POST", path, SUSPEND_TIMEOUT)
+        result = await self._run(self._call, "POST", path, SUSPEND_TIMEOUT)
         return result["suspended"] is True, _sandbox(cast(dict[str, Any], result["environment"]))
 
     async def bind_connector(self, project: str, sandbox_id: str, policy: str) -> str:
         """Bind a project's connector sandbox to ``policy``, the revision its fence was
         compiled from, which the worker refuses (``conflict``) when it is no longer the
         project's revision in force (docs/specs/connector-sandboxes.md, CS-5)."""
-        bound = await asyncio.to_thread(
+        bound = await self._run(
             self._call,
             "POST",
             "/v1/runtime-sandboxes",
@@ -155,7 +176,7 @@ class WorkerApi:
 
     async def bind_runtime(self, project: str, sandbox_id: str) -> str:
         """Bind the agent runtime's sandbox to the project's policy revision; the revision."""
-        bound = await asyncio.to_thread(
+        bound = await self._run(
             self._call,
             "POST",
             "/v1/runtime-sandboxes",
@@ -170,7 +191,7 @@ class WorkerApi:
         """The project's classification revisions in force for ``servers``, each file as
         stored, which the runtime's fence is compiled with."""
         query = urllib.parse.urlencode([("project", project), *(("server", s) for s in servers)])
-        found = await asyncio.to_thread(
+        found = await self._run(
             self._call, "GET", f"/v1/runtime-classifications?{query}", BIND_TIMEOUT
         )
         try:
@@ -181,7 +202,7 @@ class WorkerApi:
     async def unbind_runtime(self, sandbox_id: str) -> bool:
         """Remove a deleted runtime sandbox's binding; whether it had one."""
         path = f"/v1/runtime-sandboxes/{sandbox_id}"
-        result = await asyncio.to_thread(self._call, "DELETE", path, BIND_TIMEOUT)
+        result = await self._run(self._call, "DELETE", path, BIND_TIMEOUT)
         return result["unbound"] is True
 
 

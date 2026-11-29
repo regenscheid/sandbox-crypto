@@ -188,6 +188,10 @@ no placeholder             record; mcp_request(relay)          revision) ─► 
   `orchestrator/confinement/host.py:109-111`) after the supersession, when control closes it.
   The runtime's own token, checked at every frame (`orchestrator/confinement/server.py:322-327`),
   keeps its rule.
+  In Kubernetes the manager marks each request used as soon as control answers it, before
+  anything is uploaded, so that no later attach is given the same token, and `request stop
+  --delete` has control register each project with no server; the route's byte bound fits a
+  project of 64 servers of 63 characters.
 - CS-11. **The handshake**, `ConnectorHello` (image revision, project, servers), is refused
   unless the project is the token's, the image revision is control's and the servers are the
   ones registered for the project.
@@ -369,6 +373,14 @@ no placeholder             record; mcp_request(relay)          revision) ─► 
   records are on its PVC under `connectors/<project>/`, and it
   holds connector tokens in memory only until they are uploaded, never on its volume
   (CS-35).
+  In Kubernetes the create is shielded from cancellation, as the deletion is, and a record
+  without an ID is looked up at the next adopt: absent, it is cleared; present, it takes the
+  gateway's ID. Only a name the gateway reports under another ID, or without one, blocks,
+  that project alone, which `request replace-connector --project` settles without a
+  teardown: it drops that record, leaving the sandbox alone, deletes the project's other
+  connector sandboxes, and has its connector made again. The sandboxes recorded for a project
+  the settings no longer name, or for every one without `[connectors]`, are deleted by
+  identity and unbound at each start and at `request stop --delete`.
 - CS-26. **Kubernetes.** The site file gets `[connectors]`, off by default, the connector
   sandboxes' Kata placement (`runtime_class_name`, `node_selector`, `requests`, `limits`; by
   default the runtime's class and selector and the sizes of CS-32) and their anchor claims
@@ -382,6 +394,11 @@ no placeholder             record; mcp_request(relay)          revision) ─► 
   projects get which servers (`launcher/kubernetes_site.py:571-583`). The manager compiles
   each connector's fence from the revision the worker answers (CS-28), so a new policy
   revision no longer needs the Secrets generated again for the connectors' sake.
+  With `[connectors]` the site also puts control's Service on the research sandboxes' hard
+  floor, beside the gateway's, makes no availability check token, which connectors do not use
+  yet, and recommends `[runtime_manager.volumes]` when it is off. Without `[connectors]` the
+  render and the Secrets are the direct path's as they were before connector sandboxes, the
+  provider updated at each start of the manager's Pod.
 - CS-27. **Adding a project.** A project gets its connector sandbox when the deployment lists
   it: on a host at the next `up` after `[[projects]]` names it, and in Kubernetes once the
   site is generated and deployed again, as every new project needs today, since control's
@@ -408,6 +425,13 @@ no placeholder             record; mcp_request(relay)          revision) ─► 
   (`launcher/direct_mcp.py:303-327`); worker protocol 28 (`contracts/worker.py:21`). On a
   host the launcher's operator client reads it, in Kubernetes the manager's `binding_only`
   one. A read that fails changes nothing.
+  In Kubernetes what a connector is made from is wider: the image, the servers the
+  deployment names for the project and their settings, the providers, the pool ceiling and
+  targets (the floor), control's URL, the placement and the revisions in force, and the anchor
+  claim it mounts. A connector is current only while all of it equals what the manager wants,
+  at the poll, at the adopt after a start and in its recovery; any difference is a change of
+  fence inputs, which fences first, and a connector is never attached again under inputs it
+  was not made from.
 - CS-29. **Replacement**, when a connector's fence inputs change; nothing is pushed into a
   running sandbox, as for the runtime's fence ([project
   revisions](../MCP-CONNECTORS.md#project-revisions)):
@@ -437,6 +461,12 @@ no placeholder             record; mcp_request(relay)          revision) ─► 
     the no-connectors notice; one that does not compile at all (two servers on one endpoint,
     say) retires it too, its runs see `connector_unavailable`, and the owner's log and
     `status` say why.
+  In Kubernetes the fence comes before anything that can fail, the compile and the policy
+  file included: the project's current record is unlinked and its directory synced, then
+  control registers the project with no server; the token of the new connector is asked for
+  only once its fence compiled. A fence that fails is tried again at every poll until it
+  succeeds, and the poll tries each new set of inputs once for a project with no connector
+  held, as on a host.
 - CS-30. **Calls in flight.** A replaced connector's calls finish on its old connection,
   whose replies and callbacks control takes until they end (CS-10). A permission request is
   keyed by project, caller, policy revision and call, not by sandbox, and no answer's scope
@@ -481,7 +511,15 @@ no placeholder             record; mcp_request(relay)          revision) ─► 
   is replaced. `down` on a host and
   `request stop --delete` in Kubernetes delete every connector sandbox by identity and unbind
   it (CS-25); replacing the runtime leaves the connectors alone.
-
+  In Kubernetes the recovery is the manager's own, per project: the worker, control or the
+  gateway being away is no attempt, nor does the time a replacement holds the project count
+  toward the minute of running that begins the count anew, and a teardown, `request
+  replace-connector` and new inputs begin it anew. A deletion the gateway does not confirm is
+  tried again with backoff for `DELETE_BOUND` (30 minutes), its claim held meanwhile, and an
+  unbind the worker could not make is journaled and tried at every poll. Status shows each
+  project as running in its sandbox; recovering, its attempt of ten and why; given up and
+  why; waiting for an anchor claim or for an old sandbox's deletion; blocked and why; or with
+  no connector, and why.
 ## Cost and failure
 
 - CS-32. **Resources.** In Kubernetes a connector sandbox is a workload Pod under Kata on the
@@ -588,7 +626,10 @@ no placeholder             record; mcp_request(relay)          revision) ─► 
   step of C5's rollout (a new image revision forces one, `orchestrator/confinement/server.py:330`),
   and C5's tests show the old sandbox's binding removed. C6 drops `--mcp-project` only after
   C5 (`launcher/kubernetes_bundle.py:597`).
-
+  In Kubernetes the manager replaces, at its first start with `[connectors]`, a runtime
+  sandbox the direct path made, one that holds providers, a project label or MCP endpoints as
+  the gateway reports them, or the direct path's record of its tools: it says so in its log
+  and status note, so the rollout needs no `request replace` of its own.
 ## The workspace claim in Kubernetes
 
 - CS-39. **A connector sandbox gets no workspace claim of its own.** OpenShell 0.1.10's
@@ -632,7 +673,11 @@ no placeholder             record; mcp_request(relay)          revision) ─► 
   workspace claim (`workspace-<workspace>--ss-conn-<10 hex>`) as an error, so that an
   OpenShell that stops honouring the mount is noticed; without the section the manager makes
   no Kubernetes call, as before.
-
+  The claims' names hash the bundle's namespace, the OpenShell workspace and the project
+  together (`<name>-anchor-<10 hex>-a` and `-b`), so that two instances sharing a sandbox
+  namespace never name the same claim, and two projects whose names would collide are
+  refused; they are labelled with their project and the bundle's namespace, from 16Mi to
+  1Gi, and of the workspace `[runtime_manager.volumes]` names, when it names one.
 ## Pieces reused
 
 | Piece | Where, at `3ce927c8` | In the design |

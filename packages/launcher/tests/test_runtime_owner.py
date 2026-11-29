@@ -507,3 +507,35 @@ async def test_a_project_id_that_cannot_label_the_sandbox_is_refused_before_anyt
         await create(store, cli, project="p" * 64)
     assert store.read() is None
     assert cli.calls == []
+
+
+class SlowCreateCli(FakeCli):
+    """A create that takes a moment, as a gateway's under load does."""
+
+    def __init__(self, store: FileOwnership) -> None:
+        super().__init__(store)
+        self.creating = asyncio.Event()
+
+    async def run(self, *args: str, timeout: float = 120.0) -> str:
+        if args[:2] == ("sandbox", "create"):
+            self.creating.set()
+            await asyncio.sleep(0.2)
+        return await super().run(*args, timeout=timeout)
+
+
+@pytest.mark.parametrize("shielded", [True, False])
+async def test_a_shielded_create_cancelled_midway_still_records_the_id(
+    store: FileOwnership, shielded: bool
+) -> None:
+    """A connector's create is shielded as a deletion is: a cancellation while the CLI
+    creates waits for the create and the first answer naming the sandbox's ID, which the
+    record then holds; an unshielded one leaves a record with no ID."""
+    cli = SlowCreateCli(store)
+    task = asyncio.ensure_future(create(store, cli, shielded=shielded))
+    await cli.creating.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    recorded = store.read()
+    assert recorded is not None
+    assert recorded.id == ("id-first" if shielded else None)

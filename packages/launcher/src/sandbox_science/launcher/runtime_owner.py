@@ -19,11 +19,12 @@ whose outcome was never seen) is cleared on that proof too where the owner asks 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import http.client
 import json
 import secrets
 import ssl
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, NamedTuple, Protocol, cast
 from urllib.parse import urlsplit
@@ -273,6 +274,7 @@ async def create_owned(
     project: str | None = None,
     prefix: str = ORCHESTRATOR_PREFIX,
     subject: str = "orchestrator",
+    shielded: bool = False,
 ) -> Owned:
     """Create a fresh ``<prefix><10 hex>`` sandbox running ``sleep infinity``, and wait
     until it is Ready; ``driver_config`` is OpenShell's ``--driver-config-json``, and
@@ -283,6 +285,8 @@ async def create_owned(
 
     Every failure leaves the record for ``delete_recorded`` to reconcile. A sandbox the
     gateway reports absent after the create returned raises ``CreateRolledBackError``.
+    ``shielded``, a cancellation waits for the create and the first answer naming its ID,
+    as a deletion's does, so that the record names what the gateway made.
     """
     problem = project_id_label_problem(project) if project is not None else None
     if problem is not None:
@@ -294,11 +298,15 @@ async def create_owned(
     placement = ("--driver-config-json", driver_config) if driver_config is not None else ()
     attached = [option for provider in providers for option in ("--provider", provider)]
     labelled = ("--label", f"{PROJECT_LABEL}={project}") if project is not None else ()
-    await cli.run(
+    create = cli.run(
         "sandbox", "create", "--name", name, "--from", image, "--policy", str(policy),
         *placement, *attached, *labelled, "--no-auto-providers", "--detach", "--",
         "sleep", "infinity", timeout=timeout,
     )  # fmt: skip
+    if shielded:
+        await _uncancelled(_identified(store, cli, name, create, timeout, clock, poll))
+    else:
+        await create
     deadline = clock.monotonic() + timeout
     seen: dict[str, Any] | None = None
     while True:
@@ -322,6 +330,46 @@ async def create_owned(
         if phase in DEAD_PHASES or clock.monotonic() >= deadline:
             raise LauncherError(f"{subject} sandbox did not become ready; ownership retained")
         await clock.sleep(poll)
+
+
+async def _identified(
+    store: OwnershipStore,
+    cli: SandboxCli,
+    name: str,
+    create: Awaitable[str],
+    timeout: float,
+    clock: Clock,
+    poll: float,
+) -> None:
+    """The create, then the gateway's answers until one names the sandbox's ID, which the
+    record then holds; any other outcome is the caller's to find."""
+    await create
+    deadline = clock.monotonic() + timeout
+    while clock.monotonic() < deadline:
+        found = await cli.sandbox(name)
+        identity = found.get("id") if found is not None else None
+        if found is None or (isinstance(identity, str) and identity):
+            if isinstance(identity, str) and identity:
+                store.write(Owned(name, identity))
+            return
+        await clock.sleep(poll)
+
+
+async def _uncancelled(work: Awaitable[None]) -> None:
+    """``work`` to its end even when the caller is cancelled, whose cancellation is then
+    raised; a failure of ``work``'s own is raised as it is."""
+    task = asyncio.ensure_future(work)
+    try:
+        await asyncio.shield(task)
+    except asyncio.CancelledError:
+        if task.cancelled():
+            raise
+        while not task.done():
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.wait({task})
+        if not task.cancelled():
+            task.exception()  # retrieved: the caller's cancellation is what is raised
+        raise
 
 
 def _shell(name: str) -> list[str]:

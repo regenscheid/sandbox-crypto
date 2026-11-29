@@ -49,15 +49,18 @@ from sandbox_science.launcher.runtime_owner import Owned
 from sandbox_science.launcher.state import write_private
 
 _RECORD_BYTES = 16 * 1024
+PROVIDER_DIRECTORY = "provider"
+"""The directory of the state directory that the manager Pod's registering init container
+mounts, and nothing else of it (``kubernetes_bundle.PROVIDER_SUBPATH``)."""
 PROVIDER_REFRESH = "provider-refresh.json"
-"""The operator's request to update the MCP provider (``request refresh-provider``), which
-the manager Pod's registering init container takes at its next start."""
+"""In it, the operator's request to update the MCP provider (``request refresh-provider``),
+which that init container takes at the Pod's next start."""
 PROVIDER_REFRESHED = REFRESHED
-"""What that init container leaves once it updated the provider."""
+"""In it, what that init container leaves once it updated the provider."""
 ROLLED_BACK = "create_rolled_back"
 """``sandbox.json``'s ``outcome`` for a create the gateway rolled back."""
 NoteKind = Literal[
-    "gateway_unreachable", "control_unreachable", "action_failed", "blocked", "volumes"
+    "gateway_unreachable", "control_unreachable", "action_failed", "blocked", "volumes", "replacing"
 ]
 """What a status note is about, so that it is cleared when that condition ends."""
 MAX_RUNTIMES = 256
@@ -237,8 +240,12 @@ class Status(Contract):
 class ManagerRequest(replacement.Request):
     """An operator's request to the serving manager, bound to its instance nonce."""
 
-    action: Literal["bootstrap", "replace", "stop", "forget", "refresh-provider"]
+    action: Literal[
+        "bootstrap", "replace", "stop", "forget", "refresh-provider", "replace-connector"
+    ]
     delete: bool = False
+    project: str | None = Field(default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+    """With ``replace-connector``, the connector project whose connector is replaced."""
 
     @model_validator(mode="after")
     def _manager(self) -> Self:
@@ -246,6 +253,8 @@ class ManagerRequest(replacement.Request):
             raise ValueError("a runtime manager request names the manager's instance")
         if (self.action == "stop") != self.delete:
             raise ValueError("stop is teardown: it needs delete, which nothing else takes")
+        if (self.action == "replace-connector") != (self.project is not None):
+            raise ValueError("replace-connector names a project, which nothing else takes")
         return self
 
 

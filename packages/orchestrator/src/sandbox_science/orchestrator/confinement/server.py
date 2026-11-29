@@ -80,6 +80,7 @@ from .connector_hub import (
 from .credentials import (
     CONNECTOR_JOURNAL,
     JOURNAL,
+    MAX_CONNECTOR_REQUEST_BYTES,
     MAX_REQUEST_BYTES,
     ConnectorCredentials,
     ConnectorCredentialsRequest,
@@ -392,14 +393,18 @@ def _manager_app(
 ) -> web.Application:
     """The runtime manager's listener: health and credential issue, the runtime's and, on
     connector sandboxes, each connector project's (CS-10), nothing else."""
-    app = web.Application(client_max_size=MAX_REQUEST_BYTES)
+    # A connector's request names its project's servers, so the listener reads more with
+    # connector sandboxes; each route keeps its own bound.
+    largest = MAX_CONNECTOR_REQUEST_BYTES if connectors is not None else MAX_REQUEST_BYTES
+    app = web.Application(client_max_size=largest)
 
     def refused(status: int, kind: RefusalKind, message: str) -> web.Response:
         body = Refused(error=kind, message=message)
         return web.json_response(body.model_dump(mode="json"), status=status)
 
-    async def body_of(request: web.Request) -> bytes | web.Response:
-        """The manager's request body, once its token checks; a refusal otherwise."""
+    async def body_of(request: web.Request, bound: int = MAX_REQUEST_BYTES) -> bytes | web.Response:
+        """The manager's request body, once its token checks, within ``bound`` bytes; a
+        refusal otherwise."""
         header = request.headers.get("Authorization", "")
         supplied = header.removeprefix("Bearer ") if header.startswith("Bearer ") else ""
         # Reread per request so the Secret can rotate; compare digests, never tokens.
@@ -407,9 +412,12 @@ def _manager_app(
         if not hmac.compare_digest(hashlib.sha256(supplied.encode()).hexdigest(), expected):
             raise web.HTTPNotFound()
         try:
-            return await request.read()
+            body = await request.read()
         except web.HTTPRequestEntityTooLarge:
+            body = None
+        if body is None or len(body) > bound:
             return refused(413, "invalid_request", "credentials request exceeds its byte bound")
+        return body
 
     async def issue(request: web.Request) -> web.Response:
         body = await body_of(request)
@@ -431,7 +439,7 @@ def _manager_app(
         """A project's connector token, never refused while a connector is connected or
         draining: it supersedes the project's last at once (CS-10)."""
         assert connectors is not None  # noqa: S101 - routed only with connectors
-        body = await body_of(request)
+        body = await body_of(request, MAX_CONNECTOR_REQUEST_BYTES)
         if isinstance(body, web.Response):
             return body
         try:
