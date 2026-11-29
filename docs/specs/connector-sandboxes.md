@@ -417,11 +417,13 @@ no placeholder             record; mcp_request(relay)          revision) ─► 
     wait, then fail `connector_unavailable`, until the recovery makes one, and the owner's
     log says the connector was not replaced. The poll tries each new set of revisions once:
     every further try is the recovery's, within its bound (re-check of C4);
-  - a new **classification revision** creates first and switches when the new connector is
-    connected: the old fence is never wider than the middleware's decision, which reads the
-    binding at every call (`policy_middleware/evaluator.py:877`), so the switch only adds what
-    an acceptance widened, now within `FENCE_POLL` rather than at the next runtime
-    replacement;
+  - a new **classification revision** fences first too, and so does any other change of
+    the inputs the fence compiles. *Built so since the re-check of C4 (2026-11-28); it first
+    created first, switching once the new connector was connected:* a classification change
+    can narrow what a connector may do (a tool taken out of the project's offer, or one that
+    now needs approval), and a change that only widens it cannot be told apart from its
+    inputs, so it is taken as narrowing: should no successor be made, the project's calls
+    see `connector_unavailable` until one runs, never the looser rules;
   - a classification revision that does not compile into a fence leaves its server on the
     checked-in classification, as now (`launcher/direct_mcp.py:183-196`); a policy revision
     that leaves every server out (CS-22) retires the project's connector, and its runs get
@@ -638,7 +640,7 @@ decides where a fixture names it, and every token is synthetic.
 | F7 | No connector of A connected | A run of A starts and calls a tool | The run waits once within `CONNECTOR_WAIT` (a fake clock); the index names A's servers `connector_unavailable`; the call is `connector_unavailable` and nothing is sent; once A's connector connects, `mcp_tools` lists them again |
 | F8 | Projects A and B, B's policy not declaring server S2 | `up` with a fake OpenShell CLI | Two connector sandboxes, each labelled for its project, bound with the revision its fence names, its middleware config naming its project, attaching only the providers its endpoints bind; B's has no S2 endpoint; the runtime's sandbox has no MCP endpoint, middleware, provider, label or binding |
 | F9 | F8's deployment, with connector processes over a fake proxy and the real middleware | A scripted run of A calls a tool | The request leaves A's connector sandbox: the `mcp-call` record names project A and A's sandbox, decided under A's revision, and B's proxy and middleware records see nothing; each sandbox attaches only the providers its endpoints bind. With a shared provider both hold one placeholder (CS-6), so no string tells them apart; with a provider of B's own, its placeholder is in no request of A's |
-| F10 | A's connector bound to R1 | R2 is granted to A; later a classification revision of A is accepted | Within `FENCE_POLL` A's connector is fenced, then one bound to R2 is created, and A's waiting call goes out under R2; the classification change creates first; B's connector is untouched |
+| F10 | A's connector bound to R1 | R2 is granted to A; later a classification revision of A is accepted | Within `FENCE_POLL` A's connector is fenced, then one bound to R2 is created, and A's waiting call goes out under R2; the classification change fences first too, and one that takes tools away while no successor can be made leaves A's calls no connector to go to; B's connector is untouched |
 | F11 | A sandbox bound for project B, or bound with no project, whose compiled config names A | It sends an MCP request | The middleware refuses it as `config_invalid` |
 | F12 | A `binding_only` client for A and B | It binds a connector with a revision other than A's in force, or with none, and reads C's fence inputs | The bind is `conflict`, or refused as invalid; C's read is refused; A's read answers A's revision with its file |
 | F14 | A held call waiting on request N under revision R1 | A's revision becomes R2 and its retry is refused naming request M | The call's `waiting` event names M, N is withdrawn and listed no more, and the call goes out once M is approved |
@@ -741,9 +743,10 @@ The re-check of C4 led to these: the operator's answers keep D76, as above, rath
 ending a request for good; a running connector whose successor cannot be made is tried by
 the poll once for each set of revisions, every further try being the recovery's, within its
 bound (CS-29), where each try had restarted that bound by keeping the project busy; a
-project not registered is offered its own servers (CS-34); and `status` says a connector
-that its recovery attached again runs, while the bound still counts the attempt until it has
-run a minute.
+project not registered is offered its own servers (CS-34); `status` says a connector that
+its recovery attached again runs, while the bound still counts the attempt until it has run
+a minute; and every change of a connector's fence inputs, a classification revision
+included, fences first, since any may narrow what it may do (CS-29).
 
 C1 to C3 had no production caller until C4 (working rule 1): they wait in stacked branches
 and merge with it. C4 follows the lab of CS-36, which has run; C5 follows C4; C6 follows C5; C7 follows C4
@@ -753,9 +756,11 @@ and C5; C8's babbage part follows C4, and its cluster part C5.
 
 Each is decided here as the safer option, to be confirmed:
 
-1. **A policy revision fences first** (CS-29): calls wait up to `CONNECTOR_WAIT` while the new
-   connector starts, and none goes out under the superseded revision; the alternative,
-   creating first, keeps calls going under the old revision for the start time.
+1. **Every change of a connector's fence inputs fences first** (CS-29): calls wait up to
+   `CONNECTOR_WAIT` while the new connector starts, and none goes out under superseded
+   inputs; the alternative, creating first, keeps calls going under the old revision for the
+   start time. Since the re-check of C4 this holds for classification revisions too, which
+   may narrow; a change shown to only widen could create first.
 2. **A connector follows the revision the worker binds runtime sandboxes to**, the store's
    project binding else the latest grant (`worker/environments.py:1398-1399`), as the runtime
    does now; research environments follow the project record's revision (`project revise`).

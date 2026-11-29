@@ -20,6 +20,7 @@ and the launcher's supervisor:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import http.client
 import itertools
@@ -300,13 +301,13 @@ async def keeping(site: Site, owner: connectors.ConnectorOwner) -> AsyncIterator
         await asyncio.wait_for(task, 30)
 
 
-async def test_a_policy_revision_fences_first_and_a_classification_creates_first(
+async def test_every_change_of_a_connectors_fence_inputs_fences_first(
     sites: Sites,
 ) -> None:
-    """F10: within the poll of a new policy revision of crypto, crypto's next token is
-    registered before its successor is bound to the new revision; a classification
-    revision binds and installs the successor before its token is switched. Each old one
-    goes after its drain; lattice's connector is untouched."""
+    """F10, and the re-check of C4's general rule: within the poll of a new policy
+    revision of crypto, and of a new classification revision, crypto's next token is
+    registered before its successor is bound, since either may narrow what the connector
+    may do. Each old one goes after its drain; lattice's connector is untouched."""
     site = sites()
     owner = site.owner(poll=0.05, drain=0.3)
     await owner.start()
@@ -330,7 +331,7 @@ async def test_a_policy_revision_fences_first_and_a_classification_creates_first
         site.worker.classifications["crypto"] = {SERVER: classification({READ_TOOL: "read"})}
         await eventually(lambda: replaced(second), timeout=60)
         crypto = [kind for kind, project, _ in site.worker.events if project == "crypto"]
-        assert crypto == ["bind", "register"]  # made first
+        assert crypto == ["register", "bind"]  # fenced first too
         assert any("classification revision" in line for line in site.said)
         # The other project's connector: the same sandbox and token, never bound again.
         assert owner.held["lattice"].owned == lattice
@@ -779,6 +780,66 @@ class Connectors:
         assert listed.failure is None, listed.failure
         params = {"name": READ_TOOL, "arguments": {"query": "lattice reduction"}}
         return await asked(method="tools/call", params=params, call="call-1")
+
+
+async def test_a_classification_that_takes_tools_away_fences_its_connector_first(
+    sites: Sites, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Re-check of C4: a change of fence inputs that could narrow what a connector may do
+    registers the next token before its successor is made. Here crypto's accepted
+    classification takes every tool but one away, and the gateway refuses creates: the
+    registered token changes at once, a call made then finds no connection of crypto's to
+    take it, and the old connector goes, never serving under the looser classification."""
+    store = PolicyStore(tmp_path / "middleware" / "state")
+    lattice = bound_to(SERVER)
+    site = sites(
+        lattice=lattice,
+        servers=dict(DIRECT["servers"]),
+        listen=free_port({18100, 18200, 18201}),
+        store=store,
+    )
+    store.add_policy((tmp_path / "site" / "policy.yaml").read_bytes())
+    store.add_policy(lattice.encode())
+    owner = site.owner(poll=0.05, drain=30)
+    async with real_connectors(site, store, tmp_path) as connected:
+        await owner.start()
+        assert all(connected.hub.available(project) for project in PROJECTS), site.said
+        first = owner.held["crypto"]
+        before = set(first.compiled.egress.servers[SERVER]["tools"]["allow"])
+        token = site.registered("crypto")["token_sha256"]
+        narrower = {SERVER: classification({READ_TOOL: "read"})}
+        site.worker.classifications["crypto"] = narrower
+        answer = await site.worker.read("crypto", [SERVER])
+        after = connectors.compile_fence(site.config, "crypto", answer)
+        assert set(after.egress.servers[SERVER]["tools"]["allow"]) < before  # it narrows
+        del site.worker.classifications["crypto"]
+        site.change(behaviour="create-fails")
+        async with keeping(site, owner):
+            site.worker.classifications["crypto"] = narrower
+            await eventually(lambda: site.registered("crypto")["token_sha256"] != token, timeout=30)
+            link = connected.hub._link
+            asked = asyncio.Event()
+
+            async def asking(project: str, deadline: float | None = None) -> Any:
+                if project == "crypto":
+                    asked.set()
+                return await link(project, deadline)
+
+            monkeypatch.setattr(connected.hub, "_link", asking)
+            waiting = asyncio.ensure_future(connected.run("crypto", "cap-" + "3" * 48))
+            await asyncio.wait_for(asked.wait(), 60)
+            assert connected.hub.current("crypto") is None  # nothing goes to the old one
+            assert not waiting.done()
+            assert connected.seen == []
+            waiting.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await waiting
+            await eventually(
+                lambda: any("crypto's connector was not replaced" in line for line in site.said),
+                timeout=30,
+            )
+            await eventually(lambda: first.owned.name not in site.sandboxes(), timeout=60)
+            assert connected.hub.available("lattice")
 
 
 def upstream(message: dict[str, Any]) -> tuple[int, dict[str, str], bytes]:

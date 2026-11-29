@@ -25,14 +25,14 @@ which has no MCP egress (orchestrator.py):
   (``connector-<project>``), which ends when its control connection does (CS-35).
 
 While ``up`` runs, the owner reads each project's fence inputs every ``FENCE_POLL``
-seconds, and a read that fails changes nothing; a project whose connector never started is
-made again by its recovery, and by the poll only once for each new set of inputs, which may
-mend it. A new policy revision fences the old
-connector first: the new sandbox is made and Ready, then the next token is registered, so
-control sends the old one nothing more, and only then is the new one bound and run. A new
-classification revision makes, binds and installs the new one first, and switches the
-token as it starts. The old one is deleted once its process ends, which control makes it
-do once its relays in flight end, and at most ``DRAIN`` seconds later (CS-29, CS-30). A
+seconds, and a read that fails changes nothing; the poll tries each new set of inputs once,
+and a connector that never started, or whose successor could not be made, is made again by
+its recovery. Any change of the inputs, a policy or a classification revision, fences the
+old connector first, since any may narrow what it may do: the next token is registered
+before the new sandbox is made, so control sends the old one nothing more whatever comes of
+the new one, which is bound and run once Ready. The old one is deleted once its process
+ends, which control makes it do once its relays in flight end, and at most ``DRAIN``
+seconds later (CS-29, CS-30). A
 connector whose process ends is attached again, and one whose sandbox is gone replaced,
 within ``InfrastructureRecovery``'s ten-attempt bound, whatever ``recover_infrastructure``
 says, since it holds no state (CS-31). The stop of ``up``, and ``down`` after a launcher
@@ -112,10 +112,11 @@ class Fence:
     classifications: Mapping[str, str | None]
 
     def change(self, now: Fence) -> Change | None:
-        """How ``now`` differs: a policy revision fences first, a classification revision
-        creates first (CS-29). A server the worker could not read now changes nothing; one
-        it could not read at the last compile, whose fence fell back on the checked-in file,
-        and whose revision it reads now, is a classification change."""
+        """How ``now`` differs, for what the owner says: a policy or a classification
+        revision, either of which fences first (CS-29). A server the worker could not read
+        now changes nothing; one it could not read at the last compile, whose fence fell
+        back on the checked-in file, and whose revision it reads now, is a classification
+        change."""
         if now.policy != self.policy:
             return "policy"
         moved = any(
@@ -408,7 +409,7 @@ class ConnectorOwner:
         async with self.locks[project]:
             self.busy.add(project)
             try:
-                await self._replace(project, "policy")
+                await self._replace(project)
             except StopRequested:
                 raise
             except Exception as exc:  # said, and never the end of another's start or up's
@@ -468,17 +469,13 @@ class ConnectorOwner:
                              "connector is replaced")  # fmt: skip
                 self.busy.add(project)
                 try:
-                    await self._replace(project, change, answer)
+                    await self._replace(project, answer)
                 except StopRequested:
                     raise
                 except Exception as exc:  # said; the poll tries again for new inputs only
-                    after = (
-                        "its recovery makes it again, within its bound"
-                        if change == "policy"
-                        else "it keeps its connector until its revisions change again"
-                    )
                     self.say(
-                        f"project {project}'s connector was not replaced: {_reason(exc)}; " + after
+                        f"project {project}'s connector was not replaced: {_reason(exc)}; its "
+                        "recovery makes it again, within its bound"
                     )
                 finally:
                     self.busy.discard(project)
@@ -536,18 +533,18 @@ class ConnectorOwner:
             ):
                 await self._attach(project, held)
                 return
-        await self._replace(project, "policy")
+        await self._replace(project)
 
-    async def _replace(
-        self, project: str, change: Change, answer: RuntimeClassifications | None = None
-    ) -> None:
-        """A new connector for ``project``, and the old one, if any, retired after it. A
-        policy revision fences the old one first: the next token is registered before the
-        new sandbox is made, so control sends the old one nothing more whatever comes of
-        it, and the new one is bound and run once Ready; a classification revision makes,
-        binds and installs the new one first, and switches the token as it starts (CS-29).
-        Should the new one fail after its token was registered, the old one is retired all
-        the same."""
+    async def _replace(self, project: str, answer: RuntimeClassifications | None = None) -> None:
+        """A new connector for ``project``, and the old one, if any, retired after it. Any
+        change of its fence inputs fences the old one first, a policy revision, a
+        classification revision or anything else the fence compiles, since any may narrow
+        what the connector may do and none can be told apart as only widening it: the next
+        token is registered before the new sandbox is made, so control sends the old one
+        nothing more whatever comes of it, and the new one is bound and run once Ready
+        (CS-29). Should the new one fail, the old one is retired all the same: the project's
+        calls wait for a connector, then fail ``connector_unavailable``, rather than going
+        out under looser rules."""
         if answer is None:
             answer = await self.read(project, sorted(self.config.connector_servers(project)))
         if (found := inputs(answer)) is not None:
@@ -575,11 +572,10 @@ class ConnectorOwner:
         record = private_dir(directory / "records") / f"{secrets.token_hex(6)}.json"
         fenced = False
         try:
-            if change == "policy":
-                # Fenced first, before anything is made: should no successor be made, the
-                # old connector takes no new relay under the superseded revision (CS-29).
-                self._next_token(project, compiled.egress)
-                fenced = True
+            # Fenced first, before anything is made, whatever changed: should no successor be
+            # made, the old connector takes no new relay under superseded inputs (CS-29).
+            self._next_token(project, compiled.egress)
+            fenced = True
             owned = await runtime_owner.create_owned(
                 runtime_owner.FileOwnership(record),
                 self.cli,
@@ -593,15 +589,8 @@ class ConnectorOwner:
             )
             fresh = Held(compiled, owned, record)
             try:
-                if change == "policy":
-                    await self._bind(project, owned, compiled)
-                    await self._install(project, owned, compiled, token=True)
-                else:
-                    await self._bind(project, owned, compiled)
-                    await self._install(project, owned, compiled, token=False)
-                    self._next_token(project, compiled.egress)
-                    fenced = True
-                    await self._install_token(project, owned)
+                await self._bind(project, owned, compiled)
+                await self._install(project, owned, compiled)
                 await self._run(project, fresh)
             except BaseException:
                 await self._delete(project, fresh)  # the half-made sandbox
@@ -647,20 +636,15 @@ class ConnectorOwner:
         binding = ConnectorBinding(self.api, project, compiled.fence.policy, self.say)
         await binding.bind(owned.id)
 
-    async def _install(
-        self, project: str, owned: runtime_owner.Owned, compiled: Compiled, *, token: bool
-    ) -> None:
-        """The connector's settings, and its token when it has one yet, into its sandbox."""
+    async def _install(self, project: str, owned: runtime_owner.Owned, compiled: Compiled) -> None:
+        """The connector's settings and its token, registered already, into its sandbox."""
         directory = self.directory(project)
         write_private(directory / SETTINGS, settings(self.config, project, compiled.egress) + "\n")
-        files = [(directory / SETTINGS, SETTINGS)]
-        if token:
-            files.append((self._token_file(project), TOKEN))
         await runtime_owner.install(
             self.cli,
             owned.name,
-            files,
-            private=(TOKEN,) if token else (),
+            [(directory / SETTINGS, SETTINGS), (self._token_file(project), TOKEN)],
+            private=(TOKEN,),
             remote=runtime_owner.CONNECTOR_REMOTE,
         )
 
