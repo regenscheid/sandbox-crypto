@@ -7,17 +7,21 @@ project lists every configured service."""
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from aiohttp.test_utils import TestClient
+import aiohttp
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer, unused_port
 
 from sandbox_science.contracts.classifications import ListedToolView, ReportedListing
+from sandbox_science.contracts.worker import PROTOCOL_HEADER, PROTOCOL_VERSION
 from sandbox_science.orchestrator.mcp_canaries import CanaryResult, CanaryStore
 from sandbox_science.orchestrator.projects import ProjectStore
-from sandbox_science.workspace.mcp_metadata import MAX_DRAINING
+from sandbox_science.workspace.mcp_metadata import MAX_DRAINING, AvailabilityClient
 from sandbox_science.workspace.mcp_services import UNREADABLE, McpInventory, ServiceConfig
 from sandbox_science.workspace.monitor import ProjectMonitor
 
@@ -764,6 +768,125 @@ async def test_a_connector_control_has_not_registered_is_down_never_out_of_polic
         ("papers", "connector_unavailable", away),
         ("web", "connector_unavailable", away),
     ]
+
+
+MANAGER = "test-secret-workspace-route-manager-0123456789"
+"""The runtime manager's token on control's manager listener, in the row over control."""
+
+
+def _private(path: Path, value: str) -> Path:
+    path.write_text(value + "\n")
+    path.chmod(0o600)
+    return path
+
+
+async def _worker_ready(request: web.Request) -> web.Response:
+    return web.json_response(
+        {"protocol": PROTOCOL_VERSION, "ready": True},
+        headers={PROTOCOL_HEADER: str(PROTOCOL_VERSION)},
+    )
+
+
+async def test_a_project_its_owner_fences_reads_down_on_its_page_never_no_connector(
+    aiohttp_client: ClientFactory, state_dir: Path, static_dir: Path, tmp_path: Path
+) -> None:
+    """The fence over control's own routes, as the Kubernetes runtime manager makes it: its
+    unregister leaves p1 with no registration, so control's status says each of p1's
+    services is ``connector_unavailable`` and p1's page says its connector is down, its
+    check going to control; registered with no server, as a revision that leaves every
+    server out has it, p1's page says it has no connector."""
+    from sandbox_science.orchestrator.confinement.server import (
+        ConnectorAccessSettings,
+        ConnectorProject,
+        ControlSettings,
+    )
+    from sandbox_science.orchestrator.confinement.server import (
+        create_app as control_app,
+    )
+
+    memory = tmp_path / "control-memory"
+    worker = web.Application()
+    worker.router.add_get("/v1/ready", _worker_ready)
+    backend = TestServer(worker)
+    await backend.start_server()
+    settings = ControlSettings.model_validate(
+        {
+            "state_dir": tmp_path / "control-state",
+            "worker": str(backend.make_url("")),
+            "worker_token_file": _private(tmp_path / "worker.token", "test-secret-worker-0" * 2),
+            "runtime_token_file": _private(tmp_path / "runtime.token", "test-secret-runtime" * 2),
+            "generation": "runtime-test",
+            "projects": ("p1",),
+            "main": "main",
+            "image_revision": "a" * 40,
+            "manager_listen": f"127.0.0.1:{unused_port()}",
+            "manager_token_sha256_file": _private(
+                tmp_path / "manager.sha256", hashlib.sha256(MANAGER.encode()).hexdigest()
+            ),
+            "generation_file": tmp_path / "control-state" / "generation",
+            "check_token_sha256_file": _private(
+                tmp_path / "check.sha256", hashlib.sha256(CHECK_TOKEN.encode()).hexdigest()
+            ),
+            "connectors": ConnectorAccessSettings(
+                listen=f"127.0.0.1:{unused_port()}",
+                servers=("papers", "web"),
+                projects={
+                    "p1": ConnectorProject(
+                        registration_file=memory / "connector-p1.json",
+                        token_file=memory / "connector-p1.token",
+                        servers=("papers", "web"),
+                    )
+                },
+            ),
+        }
+    )
+    try:
+        async with TestServer(control_app(settings)) as control, aiohttp.ClientSession() as http:
+            manager = f"http://{settings.manager_listen}"
+
+            async def ask(route: str, body: dict[str, object]) -> int:
+                async with http.post(
+                    manager + route, json=body, headers={"Authorization": "Bearer " + MANAGER}
+                ) as answered:
+                    return answered.status
+
+            url = str(control.make_url("")).rstrip("/")
+            checks = AvailabilityClient(url, CHECK_TOKEN, interval=0, status_interval=0)
+            client = await workspace(
+                aiohttp_client, state_dir, static_dir, mcp_inventory=DEPLOYMENT, mcp_checks=checks
+            )
+            issue = {"request": "a" * 32, "project": "p1", "servers": ["papers", "web"]}
+            assert await ask("/connectors/credentials", issue) == 200
+            assert (
+                await ask("/connectors/unregister", {"request": "b" * 32, "project": "p1"}) == 200
+            )
+            fenced, _ = await inventory_of(client, "p1")
+            assert fenced.path == "connectors"
+            assert [(item.name, item.state) for item in fenced.services] == [
+                ("papers", "connector_unavailable"),
+                ("web", "connector_unavailable"),
+            ]
+            assert all(item.since is not None for item in fenced.services)
+            checked = await client.post(
+                "/api/v0/projects/p1/mcp-services/papers/check", json={}, headers=origin(client)
+            )
+            assert checked.status == 200, await checked.text()  # control's to answer
+            left_out = {"request": "c" * 32, "project": "p1", "servers": []}
+            assert await ask("/connectors/credentials", left_out) == 200
+            none, _ = await inventory_of(client, "p1")
+            assert [(item.name, item.state) for item in none.services] == [
+                ("papers", "not_in_policy"),
+                ("web", "not_in_policy"),
+            ]
+            refused = await client.post(
+                "/api/v0/projects/p1/mcp-services/papers/check", json={}, headers=origin(client)
+            )
+            told = await error_of(refused, 404, "not_found")
+            assert told["message"] == (
+                "this project has no connector: its policy leaves every service out"
+            )
+    finally:
+        await backend.close()
 
 
 async def test_no_connector_and_a_connector_that_is_down_are_told_apart(
