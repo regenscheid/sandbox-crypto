@@ -175,18 +175,6 @@ GIVEN: Final[dict[str, tuple[object, str]]] = {
 }
 """The names the platform gives in results, notices and code's environment rather than in
 a schema, each with what gives it."""
-PENDING: Final[dict[str, str]] = {
-    "set_by": "who set the limit that stopped an attempt",
-    "other_methods": "the methods an item left undone was not tried with",
-    "why_not": "why such a method does not fit",
-    "step_ids": "the several plan steps one account of work given up covers",
-    "settled_by": "the user's message that already settles a limit they set",
-}
-"""Names of ``plan_finish``'s ``remaining_work`` and ``track_progress``'s account of work
-given up, which the texts word against lane K4's shapes (``giving_up.py`` on
-``fix/giving-up-and-tracks``) before that lane is merged: each must still be missing
-from today's schemas, so that the merge that brings them in fails here and removes its
-entry."""
 CONNECTOR: Final[dict[str, str]] = {
     "fetch_paper": "library-mcp_fetch_paper",
     "get_eprint": "e-print-mcp_get_eprint",
@@ -214,10 +202,6 @@ def test_each_name_the_platform_gives_outside_a_schema_is_still_given() -> None:
         assert _holds(source, name.removeprefix("$")), f"{name} ({why}) is no longer given"
         assert all(name.removeprefix("$") not in VOCABULARY[role] for role in ROLES_READING), (
             f"{name} is in a schema now: it needs no entry"
-        )
-    for name, why in PENDING.items():
-        assert all(name not in VOCABULARY[role] for role in ROLES_READING), (
-            f"{name} ({why}) is in a schema now: remove it from PENDING"
         )
     servers = " ".join(_fences(_body("literature-search"), "text"))
     for name, tool in CONNECTOR.items():
@@ -315,7 +299,7 @@ def unknown(text: Text) -> list[str]:
     described = " ".join(DESCRIBED[role] for role in text.roles)
     found: list[str] = []
     for name in dict.fromkeys(NAME.findall(text.text)):
-        if name not in offered and name not in GIVEN | PENDING and name not in CONNECTOR:
+        if name not in offered and name not in GIVEN and name not in CONNECTOR:
             found.append(name)
     for variable in dict.fromkeys(VARIABLE.findall(text.text)):
         bare = variable.removeprefix("$")
