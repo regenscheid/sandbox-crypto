@@ -64,9 +64,11 @@ from sandbox_science.orchestrator.consistency.models import ReviewConfig
 from sandbox_science.orchestrator.context import agent
 from sandbox_science.orchestrator.context.history import Archive, Entry, RunArchive, body
 from sandbox_science.orchestrator.context.history.operations import ToolJournal
+from sandbox_science.orchestrator.continuity import auto_recovery
 from sandbox_science.orchestrator.continuity.auto_recovery import interruption
 from sandbox_science.orchestrator.continuity.records import Work, WorkRecords
 from sandbox_science.orchestrator.continuity.resources import ResourceRequests
+from sandbox_science.orchestrator.continuity.transient import RetryPolicy
 from sandbox_science.orchestrator.delegation.environments import WALL_TIME
 from sandbox_science.orchestrator.delegation.hook import Child
 from sandbox_science.orchestrator.delegation.records import Delegation, DelegationRecords
@@ -2383,7 +2385,7 @@ async def test_roots_whose_runtime_connection_closes_end_interrupted(
                 "leased": service.runs.lease(PROJECT, session) is not None,
                 "resume_queued": session in queued,
             }
-    expected = {
+    expected: dict[str, object] = {
         "stopped": ["interrupted"],
         "record": False,
         "work": ("blocked", "interrupted"),
@@ -2394,6 +2396,120 @@ async def test_roots_whose_runtime_connection_closes_end_interrupted(
     assert not {session: report[session] for session in names if report[session] != expected}, (
         report
     )
+
+
+async def queued_after_a_lost_root(
+    service: RunService, harness: Harness, scratch: Path, works: WorkRecords
+) -> tuple[str, str]:
+    """A root, started by the user's message, in its model call as its runtime's
+    connection is lost; the Resume automatic recovery queues for it, and its work."""
+    gates = Gates()
+    async with runtime_of(service, harness, scratch) as (host_end, runtime_end):
+        harness.gateway.script = [Reply("Never.", before=gates)]
+        service.runs.post(PROJECT, SESSION, "m-1", TASK, author="user")
+        assert await service.start_selected(PROJECT, SESSION)
+        await eventually(lambda: gates.entered >= 1, timeout=30)
+        closing = await lose(host_end, runtime_end, service, poll=False)
+        gates.release.set()
+        with contextlib.suppress(Exception):
+            await closing
+    await service.maintenance_tick()
+    await service.auto_recovery_tick()
+    ((_, _, request, root),) = works.queued()
+    service.lost = None
+    return request, root
+
+
+async def branches_of(
+    service: RunService, request: str, until: Callable[[], bool]
+) -> list[asyncio.Task[bool]]:
+    """The Resume's branches, as the runtime's polls start them, until ``until``."""
+    branches: list[asyncio.Task[bool]] = []
+
+    async def dispatch() -> None:
+        while not until():
+            for work in await service.resume_next(PROJECT, SESSION, request):
+                branches.append(
+                    asyncio.create_task(service.resume_branch(PROJECT, SESSION, request, work))
+                )
+            await asyncio.sleep(0.02)
+
+    await asyncio.wait_for(dispatch(), 30)
+    return branches
+
+
+@pytest.mark.parametrize("poll", [False, True], ids=["closed", "poll_in_flight"])
+async def test_a_resumed_root_lost_with_a_poll_in_flight_is_resumed_again(
+    harness: Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, poll: bool
+) -> None:
+    """Automatic recovery's Resume of a root whose runtime was lost loses its next runtime
+    the same way, its branch in its model call: the Resume ends with its branch
+    interrupted, and automatic recovery queues another for the loss (D100), so it does
+    when a poll of the runtime, handled as the connection closed, let go of the Resume's
+    finished task before the service ended (``poll_in_flight``)."""
+    monkeypatch.setattr(auto_recovery, "RETRY_SECONDS", 0)
+    async with serving(harness, serve=False) as service:
+        service.auto_recovery.policy = RetryPolicy(base_seconds=0, max_no_progress=5)
+        works = WorkRecords(service.stores.projects.control)
+        request, _ = await queued_after_a_lost_root(service, harness, tmp_path / "scratch-0", works)
+        gates = Gates()
+        async with runtime_of(service, harness, tmp_path / "scratch-1") as (host_end, runtime_end):
+            harness.gateway.script = [Reply("Never.", before=gates)]
+            assert await service.start_selected(PROJECT, SESSION, request=request)
+            branches = await branches_of(service, request, lambda: gates.entered >= 1)
+            closing = await lose(host_end, runtime_end, service, poll=poll)
+            gates.release.set()
+            with contextlib.suppress(Exception):
+                await closing
+            await asyncio.gather(*branches, return_exceptions=True)
+        await service.maintenance_tick()  # as the next service's first poll looks
+        await service.waiting_work()  # and reconciles the inputs
+        await service.auto_recovery_tick()
+        again = [queued for _, _, queued, _ in works.queued() if queued != request]
+    assert again, "no Resume was queued for the second loss"
+
+
+@pytest.mark.parametrize("poll", [False, True], ids=["closed", "poll_in_flight"])
+async def test_a_resume_that_failed_of_itself_is_not_retried_for_a_later_loss(
+    harness: Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, poll: bool
+) -> None:
+    """Automatic recovery's Resume of a lost root fails of itself, its branch's model call
+    refused for good, and the runtime's connection is lost only then: the service records
+    the loss of its run, but automatic recovery reads the branch's own cause, a failure no
+    retry mends, and queues no Resume for the loss (D100)."""
+    monkeypatch.setattr(auto_recovery, "RETRY_SECONDS", 0)
+    async with serving(harness, serve=False) as service:
+        service.auto_recovery.policy = RetryPolicy(base_seconds=0, max_no_progress=5)
+        works = WorkRecords(service.stores.projects.control)
+        request, root = await queued_after_a_lost_root(
+            service, harness, tmp_path / "scratch-0", works
+        )
+        async with runtime_of(service, harness, tmp_path / "scratch-1") as (host_end, runtime_end):
+            harness.gateway.script = [Reply(status=400, error="a malformed request")]
+            assert await service.start_selected(PROJECT, SESSION, request=request)
+            active = service.active[PROJECT, SESSION]
+            branches = await branches_of(
+                service, request, lambda: active.task is not None and active.task.done()
+            )
+            await asyncio.gather(*branches, return_exceptions=True)
+            closing = await lose(host_end, runtime_end, service, poll=poll)
+            with contextlib.suppress(Exception):
+                await closing
+        await service.maintenance_tick()
+        await service.waiting_work()
+        await service.auto_recovery_tick()
+        again = [queued for _, _, queued, _ in works.queued() if queued != request]
+        with service.stores.projects.control.read() as tx:
+            left = tx.sql.execute(
+                "SELECT state,reason FROM research_work WHERE project=? AND session=? AND work=?",
+                (PROJECT, SESSION, root),
+            ).fetchone()
+        assert active.run is not None
+        lost = interruption(service.stores.projects.control, PROJECT, SESSION, active.run)
+    assert lost is not None, "the loss of the Resume's run was not recorded"
+    assert lost.get("kind") == "bridge_loss", lost
+    assert not again, "a Resume that failed of itself was retried for the loss"
+    assert tuple(left) == ("paused", "error"), left
 
 
 @dataclass
