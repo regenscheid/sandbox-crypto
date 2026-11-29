@@ -27,6 +27,7 @@ from sandbox_science.orchestrator.consistency.executions import execution_projec
 from sandbox_science.orchestrator.jobs import (
     LOST_WAKE,
     RESTART,
+    JobTools,
     lost_notice,
     start_job_spec,
     summary,
@@ -147,23 +148,33 @@ async def test_losing_an_attempt_wakes_a_wait_for_all_jobs(tmp_path: Path, loss:
     assert worker.cancelled == []
 
 
+async def tell(jobs: JobTools, how: str, notice: str) -> None:
+    """Tell the run of a loss by ``notice``: given to its model (attached or offered, as
+    the run's notice hook says, ``JobTools.notice_given``), acknowledged by a saved run's
+    record, or by the ``job_lost`` result of a wait of its own."""
+    if how == "given":
+        jobs.notice_given = lambda: {notice}
+    elif how == "acknowledged":
+        assert jobs.state is not None
+        jobs.state.acknowledge(CONTEXT, "saved-run", [notice])
+    else:
+        text, _ = await asyncio.wait_for(jobs.wait({"job_ids": ["exe-1"]}, "op-first"), 5)
+        assert json.loads(text)["reason"] == "job_lost"
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("told", ["made", "acknowledged"])
+@pytest.mark.parametrize("told", ["given", "acknowledged", "reported"])
 async def test_a_wait_begun_after_a_loss_the_run_was_told_of_is_not_woken_by_it(
     tmp_path: Path, told: str
 ) -> None:
-    """The run was told of the attempt's loss before the wait began, by its notice: made
-    in this run, or delivered by a saved run, which acknowledged it. The loss does not
-    wake the wait, which ends when the job does."""
+    """The run was told of the attempt's loss before the wait began: by its notice, given
+    to its model or acknowledged by a saved run, or by an earlier wait's ``job_lost``
+    result. The loss does not wake the wait, which ends when the job does."""
     worker = FakeWorker()
     worker.records["exe-1"] = restarted()
     clock = FakeClock(datetime.now(UTC))
     jobs = tools(worker, tmp_path, clock)
-    if told == "made":
-        assert [n["notice_id"] for n in await jobs.notices()] == ["exe-1.lost-1"]
-    else:
-        assert jobs.state is not None
-        jobs.state.acknowledge(CONTEXT, "saved-run", ["exe-1.lost-1"])
+    await tell(jobs, told, "exe-1.lost-1")
     waiting = asyncio.create_task(jobs.wait({"job_ids": ["exe-1"]}, "op"))
     await eventually(lambda: clock.sleepers == 1)
     clock.advance(POLL)
@@ -179,21 +190,24 @@ async def test_a_wait_begun_after_a_loss_the_run_was_told_of_is_not_woken_by_it(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("notice", ["unmade", "made"])
 async def test_a_wait_begun_after_a_loss_the_run_was_not_told_of_ends_at_once(
-    tmp_path: Path,
+    tmp_path: Path, notice: str
 ) -> None:
-    """The attempt was lost before the wait began, and the run was not told of it: the
-    wait ends at once with the loss, as one during it would, and the job as it stands.
-    Told of it then, by the notice on that result, the run's next wait goes on."""
+    """The attempt was lost before the wait began, and the run was not told of it: its
+    notice is not made yet, or made and not given (as when the result it was for had no
+    room for it). The wait ends at once with the loss, as one during it would, and the job
+    as it stands. Told of it by that result, the run's next wait goes on."""
     worker = FakeWorker()
     worker.records["exe-1"] = restarted()
     clock = FakeClock(datetime.now(UTC))
     jobs = tools(worker, tmp_path, clock)
+    if notice == "made":
+        assert [n["notice_id"] for n in await jobs.notices()] == ["exe-1.lost-1"]
     text, _ = await asyncio.wait_for(jobs.wait({"job_ids": ["exe-1"]}, "op"), 5)
     value = json.loads(text)
     assert (value["reason"], value["next"]) == ("job_lost", LOST_WAKE)
     assert [job["state"] for job in value["jobs"]] == ["queued"]
-    assert [n["notice_id"] for n in await jobs.notices()] == ["exe-1.lost-1"]
     waiting = asyncio.create_task(jobs.wait({"job_ids": ["exe-1"]}, "op"))
     try:
         await eventually(lambda: clock.sleepers == 1)
@@ -228,13 +242,14 @@ async def test_a_wait_begun_while_the_worker_is_away_starts_from_its_first_answe
     """The worker does not answer as the wait begins, as while it restarts, and the
     attempt's loss is in its record when it answers: the wait starts from that answer as
     from the losses the run was told of. One the run was not told of ends the wait at
-    once (``job_lost``); one it was told of, by the notice it made, does not wake it."""
+    once (``job_lost``); one it was told of, by the notice its model was given, does not
+    wake it."""
     worker = AwayWorker()
     worker.records["exe-1"] = restarted()
     clock = FakeClock(datetime.now(UTC))
     jobs = tools(worker, tmp_path, clock)
     if told:
-        assert [n["notice_id"] for n in await jobs.notices()] == ["exe-1.lost-1"]
+        await tell(jobs, "given", "exe-1.lost-1")
     worker.away = True
     waiting = asyncio.create_task(jobs.wait({"job_ids": ["exe-1"]}, "op"))
     try:
@@ -267,12 +282,41 @@ async def test_a_wait_for_a_job_that_ended_lost_says_whether_the_run_was_told(
     worker.records["exe-1"] = ended_lost()
     jobs = tools(worker, tmp_path)
     if told:
-        assert [n["notice_id"] for n in await jobs.notices()] == ["exe-1"]
+        await tell(jobs, "given", "exe-1")
     text, _ = await asyncio.wait_for(jobs.wait({"job_ids": ["exe-1"]}, "op"), 5)
     value = json.loads(text)
     assert value["reason"] == ("ended" if told else "job_lost")
     assert [job["state"] for job in value["jobs"]] == ["lost"]
     assert "next" not in value
+
+
+@pytest.mark.asyncio
+async def test_a_wait_on_another_live_runs_job_ends_for_a_loss_it_was_not_told_of(
+    tmp_path: Path,
+) -> None:
+    """Run-2, live, started the job, whose first attempt was lost, and run-1, in the same
+    environment, waits on it, as a child on its parent's job: the loss's notice is
+    run-2's to give, never run-1's, so run-1's wait ends at once with the loss. Told of it
+    by that result, run-1's next wait goes on, and is not woken by the loss again."""
+    worker = FakeWorker()
+    worker.records["exe-1"] = restarted()
+    clock = FakeClock(datetime.now(UTC))
+    jobs = tools(worker, tmp_path, clock)  # run-1's
+    assert jobs.state is not None
+    jobs.state.origin(CONTEXT, "exe-1", "run-2")
+    jobs.state.heartbeat(CONTEXT, "run-2")
+    assert jobs.state.pending(CONTEXT, "run-1", ["exe-1.lost-1"]) == []  # run-2's notice
+    text, _ = await asyncio.wait_for(jobs.wait({"job_ids": ["exe-1"]}, "op"), 5)
+    assert json.loads(text)["reason"] == "job_lost"
+    waiting = asyncio.create_task(jobs.wait({"job_ids": ["exe-1"]}, "op-2"))
+    try:
+        await eventually(lambda: clock.sleepers == 1)
+        clock.advance(POLL)
+        await eventually(lambda: clock.sleepers == 1 and clock.elapsed == POLL)
+        assert not waiting.done()
+    finally:
+        waiting.cancel()
+        await asyncio.gather(waiting, return_exceptions=True)
 
 
 @pytest.mark.asyncio

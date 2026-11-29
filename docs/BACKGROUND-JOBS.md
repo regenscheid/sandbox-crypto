@@ -252,8 +252,11 @@ the loss of an attempt of a job it waits on (`reason: job_lost`, whether the job
 restarted or ended `lost`, the wait's other jobs ended or not; while others run, `next`
 says to wait again), or a message the user sends in the session's chat ends the wait.
 A loss before the wait began ends it at once too, unless the run was told of it already:
-by the attempt's notice, made in this run or acknowledged by a saved run's record, or one
-another live run is to give. The wait starts from the attempts the run was told of, not
+by the loss's notice, given to its model (attached or offered) or acknowledged by a saved
+run's record, or by a `job_lost` result of a wait of its own. A notice made but not given,
+and one another live run is to give, as a parent's for its child waiting on the parent's
+job, tell it nothing; the `job_lost` result tells it, and its next wait goes on. The wait
+starts from the attempts the run was told of, not
 from those the worker lists, which would not change for a loss it already lists; a wait
 that begins while the worker does not answer, as while it restarts, starts so from the
 worker's first answer.

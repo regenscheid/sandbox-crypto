@@ -10,6 +10,7 @@ import json
 import logging
 import math
 from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Sequence
+from collections.abc import Set as AbstractSet
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from datetime import datetime
 from functools import partial
@@ -407,6 +408,19 @@ LOST_WAKE: Final = (
 """What a wait that the loss of a job's attempt woke says to do (job restarts)."""
 
 
+def _losses(status: JobStatus) -> list[str]:
+    """The notice IDs of the job's losses, one for each that ``_attempts`` counts: each
+    lost attempt's (``lost_notice_id``), and the job's own once it ended lost."""
+    execution = status.execution
+    found = [
+        lost_notice_id(execution.execution_id, attempt.attempt)
+        for attempt in (execution.job.attempts if execution.job is not None else ())
+    ]
+    if execution.state is ExecutionState.LOST:
+        found.append(execution.execution_id)
+    return found
+
+
 def _attempts(status: JobStatus) -> int:
     """How many of the job's attempts were lost and restarted, or 1 more if it ended lost."""
     job = status.execution.job
@@ -596,6 +610,12 @@ class JobTools:
         self.notice_wake: Callable[[], Coroutine[Any, Any, str]] | None = None
         """Ends a wait, with ``job_notice``, once the notices a tool result went on without
         are made (``JobNotices.made``): the run's notice hook sets it."""
+        self.notice_given: Callable[[], AbstractSet[str]] | None = None
+        """The job notice IDs the run gave its model, attached to a result or offered
+        (``RunView.offered``): the run's notice hook sets it."""
+        self.told: set[str] = set()
+        """The losses a wait of this run's told it of, by its ``job_lost`` result (their
+        notice IDs, ``_losses``), whoever's notice they are: a later wait goes on."""
         self.shown_ended: set[str] = set()
         """The jobs a result of this run's showed ended: a notice made before that, of one
         of their lost attempts, says they were running, which no longer holds."""
@@ -989,38 +1009,21 @@ class JobTools:
             await self.on_wait(payload)
 
     async def _told(self, statuses: Sequence[JobStatus]) -> dict[str, int]:
-        """How many of each job's losses, as ``_attempts`` counts them, the run was told of
-        by their notices (each lost attempt's, and a job that ended lost by its own): made
-        in this run, acknowledged by a saved run's record, or another live run's to give.
-        A loss before a wait began that the run was not told of ends the wait at once, as a
-        loss during it does: a wait for a change from a count that already holds the loss
-        would never end."""
-        keys = {
-            status.execution.execution_id: [
-                *(
-                    lost_notice_id(status.execution.execution_id, attempt.attempt)
-                    for attempt in (status.execution.job.attempts if status.execution.job else ())
-                ),
-                *(
-                    [status.execution.execution_id]
-                    if status.execution.state is ExecutionState.LOST
-                    else []
-                ),
-            ]
-            for status in statuses
-        }
-        flat = [key for found in keys.values() for key in found]
-        pending: set[str] = set()
-        if flat:
-            pending = set(
-                flat
-                if self.state is None
-                else await asyncio.to_thread(self.state.pending, self.context, self.run_id, flat)
-            )
-        return {
-            job: sum(key in self.seen or key not in pending for key in found)
-            for job, found in keys.items()
-        }
+        """How many of each job's losses, as ``_attempts`` counts them, the run was told of:
+        by their notices (each lost attempt's, and a job that ended lost by its own) given
+        to its model (``notice_given``) or acknowledged by a saved run's record, or by a
+        ``job_lost`` result of a wait of its own (``told``). A notice another live run is
+        to give tells this run nothing. A loss before a wait began that the run was not
+        told of ends the wait at once, as a loss during it does: a wait for a change from
+        a count that already holds the loss would never end."""
+        keys = {status.execution.execution_id: _losses(status) for status in statuses}
+        told = set(self.told)
+        if self.notice_given is not None:
+            told.update(self.notice_given())
+        rest = [key for found in keys.values() for key in found if key not in told]
+        if rest and self.state is not None:
+            told.update(await asyncio.to_thread(self.state.acknowledged, self.context, rest))
+        return {job: sum(key in told for key in found) for job, found in keys.items()}
 
     def _shown(self, jobs: Sequence[dict[str, object]]) -> None:
         """Note the jobs a result shows ended (``shown_ended``)."""
@@ -1058,6 +1061,8 @@ class JobTools:
                 }
                 if not done:
                     value["next"] = LOST_WAKE
+                # Told of them now, whoever's notice they are: a later wait goes on.
+                self.told.update(key for status in losses for key in _losses(status))
                 return value
             for status in statuses:
                 if status.execution.state in TERMINAL_STATES:
@@ -1233,6 +1238,8 @@ class JobNotices(TurnHook):
         that the run did not attach or offer, as when that point's notices together passed
         their bound (``loop.attach_notices``), is made again from here on, at the next
         point with room; those a making still holds wait for it."""
+        # What the run gave its model is what a job wait counts as told (``JobTools._told``).
+        self.jobs.notice_given = lambda: run.offered.get(self.name, frozenset[str]())
         seen: set[str] | None = getattr(self.jobs, "seen", None)
         if not seen:
             return

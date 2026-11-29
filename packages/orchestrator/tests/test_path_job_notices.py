@@ -557,6 +557,87 @@ async def test_a_job_notice_its_point_had_no_room_for_comes_at_the_next_point(
     assert "exe-1" in transcript.delivered_ids("jobs")
 
 
+async def test_a_wait_after_a_lost_attempts_notice_the_run_was_not_given_ends_at_once(
+    tmp_path: Path,
+) -> None:
+    """A restarted job's lost attempt makes its notice at the first tool result, which a
+    child's outcome leaves no room for: made but not given, it tells the run nothing, so
+    the model's wait for the job ends at once with the loss (``job_lost``), and the notice
+    rides on that result."""
+    worker = FakeWorker()
+    jobs = tools(worker, tmp_path, SYSTEM_CLOCK, notice_wait=WAIT)
+    ending: list[asyncio.Task[None]] = []
+
+    async def end_later() -> None:
+        # The wait's fallback: a wait the loss did not end ends when the job does.
+        await asyncio.sleep(6 * WAIT)
+        worker.records["exe-1"] = execution(state=ExecutionState.SUCCEEDED).model_copy(
+            update={"job": worker.records["exe-1"].job}
+        )
+
+    class Model(ScriptedModel):
+        async def complete(
+            self, messages: Sequence[Message], tools: Sequence[ToolSpec]
+        ) -> ModelTurn:
+            if not self.requests:
+                worker.records["exe-1"] = restarted_job()  # lost as the model makes its call
+            if len(self.requests) == 1:
+                ending.append(asyncio.create_task(end_later()))
+            return await super().complete(messages, tools)
+
+    wait = ModelTurn(None, (ToolCall("call-1", "wait_jobs", json.dumps({"job_ids": ["exe-1"]})),))
+    model = Model([status("exe-1", 0), wait, ModelTurn("Done.")])
+    toolbox, notices = box(jobs)
+    room = toolbox.output_chars // 2
+    try:
+        transcript = await run(model, toolbox, [Outcome(room - 100), notices], max_turns=4)
+    finally:
+        for task in ending:
+            task.cancel()
+        await asyncio.gather(*ending, return_exceptions=True)
+    assert transcript.stopped == "answered", transcript.stopped
+    given = [[("lost_attempt" in n) for n in job_notices(r)] for r in model.requests]
+    assert given == [[], [], [True]], given  # first left out, then on the wait's result
+    assert result_of(model.requests[2], "call-1")["reason"] == "job_lost"
+
+
+async def test_a_wait_after_a_lost_attempts_notice_the_run_was_given_goes_on(
+    tmp_path: Path,
+) -> None:
+    """The lost attempt's notice rides on the first tool result: the run was told of the
+    loss, so the model's wait for the job is not woken by it, and ends when the job does."""
+    worker = FakeWorker()
+    jobs = tools(worker, tmp_path, SYSTEM_CLOCK, notice_wait=WAIT)
+
+    class Model(ScriptedModel):
+        async def complete(
+            self, messages: Sequence[Message], tools: Sequence[ToolSpec]
+        ) -> ModelTurn:
+            if not self.requests:
+                worker.records["exe-1"] = restarted_job()  # lost as the model makes its call
+            return await super().complete(messages, tools)
+
+    async def end_once_waiting() -> None:
+        assert jobs.state is not None
+        await eventually(lambda: jobs.state is not None and jobs.state.waits(CONTEXT))
+        worker.records["exe-1"] = execution(state=ExecutionState.SUCCEEDED).model_copy(
+            update={"job": worker.records["exe-1"].job}
+        )
+
+    wait = ModelTurn(None, (ToolCall("call-1", "wait_jobs", json.dumps({"job_ids": ["exe-1"]})),))
+    model = Model([status("exe-1", 0), wait, ModelTurn("Done.")])
+    toolbox, notices = box(jobs)
+    ending = asyncio.create_task(end_once_waiting())
+    try:
+        transcript = await run(model, toolbox, [notices], max_turns=4)
+    finally:
+        ending.cancel()
+        await asyncio.gather(ending, return_exceptions=True)
+    assert transcript.stopped == "answered", transcript.stopped
+    assert [("lost_attempt" in n) for n in job_notices(model.requests[1])] == [True]
+    assert result_of(model.requests[2], "call-1")["reason"] == "ended"
+
+
 async def test_a_run_stopped_while_its_notices_are_made_leaves_them_for_the_next(
     tmp_path: Path,
 ) -> None:
