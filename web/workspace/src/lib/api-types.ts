@@ -233,11 +233,12 @@ export interface CapturedCalls {
   next_before: number | null;
 }
 
-/** A step an abandon carried into the plan that replaces it (``giving_up``, PD-10): its ID, a digest of its text as the abandoned version gave it (``text_digest``), and the outcome's remaining_work entry that carried it. */
+/** A step an abandon carried into the plan that replaces it (``giving_up``, PD-10): its ID, a digest of its text as the abandoned version gave it (``text_digest``), and the outcome's remaining_work entries that name it: the first (``entry``), and every one (``entries``, which a record kept before it lacks). */
 export interface CarriedStep {
   step_id: string;
   text_sha256: string;
   entry: number;
+  entries: number[];
 }
 
 /** The capability catalog an operation used (CP-3): its version and the file's SHA-256. */

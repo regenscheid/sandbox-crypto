@@ -2785,3 +2785,37 @@ def test_a_users_chat_message_settles_a_limit_only_as_a_run_received_it(fixture)
     assert settled("msg-0000000000000001")
     for not_the_users in ("m-refused", "m-held", "m-unread", "m-platform", "m-unknown"):
         assert not settled(not_the_users), not_the_users
+
+
+async def test_a_halted_runs_closing_neither_holds_nor_gives_up_carried_steps(fixture) -> None:
+    """A run a hook halted closes with no turn to take: the plans hook neither holds its
+    answer for the steps its abandoned plan carried, nor gives them up, which stay carried,
+    as after a crash, for the next main run's answer (the final re-check of K4)."""
+    f = fixture
+    ref, revision = await active(f)
+    await record(f, ref, revision, "step-0", 0, "blocked", "blocked")
+    abandoned, _ = await call(
+        f,
+        "plan_finish",
+        operation_id="abandon",
+        base=ref,
+        expected_status_revision=revision,
+        expected_progress_cursor=1,
+        status="abandoned",
+        reason="Replacing it.",
+        outcome={
+            "status": "not_achieved",
+            "summary": "Replaced by another plan.",
+            "evidence": [],
+            "remaining_work": [{"item": "Step 0", "step_id": "step-0", "carried": True}],
+        },
+    )
+    assert "error" not in abandoned, abandoned
+    halted = cast(RunView, SimpleNamespace(turns_left=5, halted="a hook stopped the run"))
+    closing = await Plans(f.adapter).closing(halted, "The answer.")
+    assert closing.action == "accept", closing
+    assert not any("carried_steps" in json.dumps(n.payload) for n in closing.notices)
+    current = f.core.compact_current(f.adapter.authority)
+    assert current is not None
+    assert [c.step_id for c in current.head.carried] == ["step-0"]
+    assert current.head.unaccounted == ()
