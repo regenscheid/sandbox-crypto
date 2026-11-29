@@ -182,7 +182,7 @@ request: each deliverable and constraint, in the terms of the latest message tha
 it, met, partly met or not met, with a `completion` finding where the answer does not say
 so or does not state a narrowing. An answer that finishes short of what was asked accounts
 for each item left undone, in the plan's remaining work (which the plan item holds, each
-item's account as `plan_finish` keeps it), a report the answer names or the answer: what
+item's account whole as `plan_finish` keeps it), a report the answer names or the answer: what
 was tried, the limit that stopped each attempt and who set it (the user, the platform or
 the agent itself, whose own cap stopped that attempt, not the method), and at least one
 other method with why it does not fit, or that it was not attempted. The reviewer checks
@@ -190,9 +190,16 @@ that the account is there and agrees with what the run did: an item without one,
 account the record contradicts, is a `warn` of category `completion`, and so is one a
 limit the user set and could lift stopped when the user was not asked and nothing the user
 said settles it (a stop, a pause, a fallback given beforehand). An account's `settled_by`
-(lane K4's field, at integration) names the user's message that settles it: the reviewer
-counts it when that message, found in the request item, is the user's and does settle the
-limit, and otherwise counts nothing. The first message says
+names the user's message that settles it: the reviewer counts it when that message, found
+in the request item, is the user's and does settle the limit, and otherwise counts
+nothing. The plan item also gives, from the plan's head, the steps an abandon carried into
+the plan that replaces it while no plan has taken them on (`carried`, each by its ID and
+title, pending), and what a finish was taken without, steps given up without an account
+among it (`unaccounted`), and says what each means: carried steps are meant for the plan
+that replaces this one, and unaccounted entries are work given up without an account,
+which the review judges as such. The item keeps half an item's bound: its steps are
+halved first, and only then its other lists, the remaining work last, each cut counted
+(`left_out`). The first message says
 whether the run was offered `ask_user` (`final.ask_user`, the controller's `asks`, which
 the harness sets where it offers the tool); a run that could not ask draws none of the
 last kind.

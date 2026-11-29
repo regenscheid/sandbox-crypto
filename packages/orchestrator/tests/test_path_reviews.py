@@ -37,7 +37,9 @@ items a snapshot holds, and how its coverage and the final summary count them.
   result kept so, what the reviewer is told: the revision exists, and the agent's read is
   its report, never a mechanical check (CR-49 as amended);
 - the final review on an answer that finishes short of what was asked: its rubric, the
-  plan's remaining work it is given, and whether the run could ask the user, which a
+  plan's remaining work it is given, each account whole with every part a finish gave,
+  the steps an abandon carried and no plan took on, pending, and then given up without an
+  account, within the plan item's bound, and whether the run could ask the user, which a
   main run's harness sets, a root that delegated included (CR-48).
 """
 
@@ -47,6 +49,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -57,6 +60,8 @@ import pytest
 from sandbox_science.contracts import ExecutionContext
 from sandbox_science.contracts.artifact_inventory import ArtifactPublicationSource
 from sandbox_science.contracts.worker import FileContent, ReadFileRequest
+from sandbox_science.orchestrator.consistency import actions
+from sandbox_science.orchestrator.consistency.actions import PLAN_FIELDS_ABOUT, plan_item
 from sandbox_science.orchestrator.consistency.artifacts import TEXT_BYTES, ingest_artifacts
 from sandbox_science.orchestrator.consistency.controller import ReviewController
 from sandbox_science.orchestrator.consistency.findings import Findings
@@ -80,16 +85,19 @@ from sandbox_science.orchestrator.documents import USER
 from sandbox_science.orchestrator.hooks import Appended, Notice
 from sandbox_science.orchestrator.loop import Transcript, attach_notices
 from sandbox_science.orchestrator.model import ModelTurn
+from sandbox_science.orchestrator.plan_tools import MAX_TEXT
 from sandbox_science.orchestrator.session_plans import (
+    CARRIED,
     GoalOutcome,
     PlanAuthority,
     PlanScope,
     SessionPlans,
+    carried_steps,
 )
 from sandbox_science.orchestrator.tools import Toolbox
 from sandbox_science.orchestrator.worker_client import WorkerClient
 
-from .loop_harness import Harness, Reply, call
+from .loop_harness import PROJECT, SESSION, Harness, Reply, call
 from .loop_harness import gateway as gateway
 from .loop_harness import harness as harness
 from .loop_harness import worker as worker
@@ -101,6 +109,14 @@ from .test_consistency_budget import claims
 from .test_delegation import CHECK, children, submitted, wait
 from .test_delegation import delegating as delegating
 from .test_finding_lifecycle import P2, P6, R1, R2, R3, raise_on
+from .test_path_plan_tools import (
+    CELLS,
+    FINAL,
+    asked,
+    finishing,
+    kept_outcome,
+    planned_both_left,
+)
 from .test_review_limits import deferrals
 from .test_session_plans import body, step
 
@@ -1430,6 +1446,212 @@ async def test_a_root_that_delegated_has_its_final_review_told_it_could_ask(
     )
     assert children(delegating, root)
     assert reviewer.final["ask_user"] == "offered"
+
+
+# --- What the plan item gives of the work a plan gives up --------------------------------
+
+
+def _part(name: str, length: int) -> str:
+    """A part of an account about ``length`` characters long, opening with ``name`` and
+    closing with ``(end of <name>)``, so that a cut anywhere in it shows."""
+    close = f"(end of {name})"
+    filler = " ".join(f"{name}-word-{n}" for n in range(length))
+    return f"{name} {filler[: length - len(name) - len(close) - 2].rstrip()} {close}"
+
+
+_TASK: Final = re.compile(r"\[(msg-[0-9a-f]{16}) · task\]")
+"""The archive ID of a run's task, as its message's header names it."""
+
+
+def _reviewed_plan(harness: Harness) -> Json:
+    """The plan item of the session's latest final review, as its reviewer is given it."""
+    documents = harness.documents()
+    try:
+        reviews = ReviewStore(documents)
+        (review, *_) = [
+            run["review_id"]
+            for run in reviews.listing(PROJECT, SESSION)["reviews"]
+            if run["kind"] == "terminal"
+        ]
+        listed = reviews.manifest(PROJECT, SESSION, review, limit=50)["evidence"]
+        (plan,) = [item for item in listed if item["kind"] == "plan"]
+        return reviews.evidence(PROJECT, SESSION, review, plan["evidence"])["payload"]
+    finally:
+        documents.close()
+
+
+async def test_a_finishs_account_reaches_the_plan_item_whole_with_every_part(
+    harness: Harness,
+) -> None:
+    """A finish short of achieved whose one entry gives every part an account has: the item,
+    the steps by ``step_id`` and ``step_ids``, attempts whose limits the user set, the user
+    asked about one (``asked``) and a message of theirs settling the other
+    (``settled_by``), an attempt the platform's limit stopped, and other methods, each
+    with why not. Kept as text as long as the plan keeps one, the account reaches the
+    final review's plan item whole, each part's words in it, its last among them
+    (CR-48 as amended; PD-10)."""
+    harness.configure_reviews(ReviewConfig())
+    harness.gateway.reviewer = Openings()
+    question = asked(harness)
+    parts = {
+        name: _part(name, length)
+        for name, length in (
+            ("item", 520), ("m1", 560), ("l1", 230), ("m2", 560), ("l2", 230), ("m3", 300),
+            ("l3", 200), ("o1", 330), ("w1", 480), ("o2", 180), ("w2", 220),
+        )
+    }  # fmt: skip
+    settled: list[str] = []
+
+    def finish(messages: list[Any]) -> Sequence[tuple[str, Json]]:
+        task = next(
+            found[1]
+            for message in messages
+            if message["role"] == "user" and (found := _TASK.search(str(message.get("content"))))
+        )
+        settled.append(task)
+        entry = {
+            "item": parts["item"],
+            "step_id": CELLS,
+            "step_ids": ["writeup"],
+            "tried": [
+                {"method": parts["m1"], "limit": parts["l1"], "set_by": "user", "asked": question},
+                {"method": parts["m2"], "limit": parts["l2"], "set_by": "user", "settled_by": task},
+                {"method": parts["m3"], "limit": parts["l3"], "set_by": "platform"},
+            ],
+            "other_methods": [
+                {"method": parts["o1"], "why_not": parts["w1"]},
+                {"method": parts["o2"], "why_not": parts["w2"]},
+            ],
+        }
+        made = finishing("finish", [entry]).calls_from
+        assert made is not None
+        return made(messages)
+
+    record = await harness.run(
+        "root", [*planned_both_left(), Reply(calls_from=finish), Reply(FINAL)], reviewer=True
+    )
+    assert record.stopped == "answered", record.stopped
+    outcome = kept_outcome(harness)
+    assert outcome is not None, "the finish was not kept"
+    (text,) = outcome["remaining_work"]
+    assert MAX_TEXT - 100 < len(text) <= MAX_TEXT, len(text)
+    held = _reviewed_plan(harness)
+    assert held["remaining_work"] == [text]
+    (given,) = held["remaining_work"]
+    (task,) = settled
+    for words in (
+        *parts.values(),
+        "(steps cells, writeup)",
+        f"(set by the user; the user was asked in {question})",
+        f"(set by the user; settled by the user's message {task})",
+        "(set by the platform)",
+    ):
+        assert words in given, words
+    assert "left_out" not in held, held["left_out"]
+
+
+def _abandoned_carrying(plans: SessionPlans, author: PlanAuthority) -> Any:
+    """The session's plan, its first step begun, abandoned carrying that step into the
+    plan that replaces it, as ``plan_finish`` keeps such an abandon; its receipt."""
+    made = plans.publish(author, "publish", body(step("one"), step("two")), "Initial plan")
+    plans.progress(author, "progress", made.ref, "one", 0, "in_progress", "Begun.")
+    current = plans.compact_current(author)
+    assert current is not None
+    plans.set_status(
+        author,
+        "abandon",
+        made.ref,
+        current.head.status_revision,
+        current.head.progress_cursor,
+        "abandoned",
+        "Replaced by a plan that measures it otherwise.",
+        outcome=GoalOutcome(
+            status="not_achieved",
+            summary="Replaced.",
+            evidence=(),
+            remaining_work=(f"Step one's work (step one). {CARRIED}",),
+        ),
+        carried=carried_steps(current.version.body, {0: ("one",)}),
+    )
+    return made
+
+
+def test_a_carried_step_reaches_the_plan_item_pending_then_given_up(store) -> None:
+    """An abandon that carries a begun step into the plan that replaces it, which no plan
+    takes on: the review's plan item gives the step under ``carried``, by its ID and title,
+    pending, and says what that means; once it is given up, as a run that answers with no
+    plan made to replace it gives it up, the step is under ``unaccounted`` instead, which
+    the review judges as work given up without an account (CR-48 as amended; PD-10)."""
+    reviews, documents, _ = store
+    plans = SessionPlans(documents)
+    author = PlanAuthority(
+        scope=PlanScope(project_id="p", session_id="s"), role="main", run_id="author-1"
+    )
+    made = _abandoned_carrying(plans, author)
+
+    def item(review: str) -> Json:
+        listed = reviews.manifest("p", "s", review, limit=50)["evidence"]
+        (plan,) = [i for i in listed if i["kind"] == "plan"]
+        return reviews.evidence("p", "s", review, plan["evidence"])["payload"]
+
+    claim(reviews, "The plan is replaced; step one goes to the next plan.")
+    first = reviews.dispatch("p", "s", "terminal", **START)
+    assert first is not None
+    held = item(first)
+    assert held["status"] == "abandoned"
+    assert held["carried"] == [{"step": "one", "title": "One", "status": "pending"}]
+    assert "unaccounted" not in held, held
+    assert PLAN_FIELDS_ABOUT in held["about"]
+    reviews.finish("p", "s", first, "owner", "inconclusive", "Read.")
+    assert plans.give_up_carried(author, "give-up", made.ref) is not None
+    claim(reviews, "Done without a new plan.", "m2")
+    second = reviews.dispatch("p", "s", "terminal", **START)
+    assert second is not None
+    held = item(second)
+    assert "carried" not in held, held
+    (gap,) = held["unaccounted"]
+    assert gap.startswith(
+        "step one (One) was carried into the plan that replaces this one, but no plan was "
+        "made to replace it"
+    ), gap
+    assert PLAN_FIELDS_ABOUT in held["about"]
+    (text,) = held["remaining_work"]
+    assert CARRIED not in text, text
+
+
+def test_the_plan_items_lists_are_cut_to_its_bound_each_cut_counted(
+    store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A plan item over half an item's bound halves its steps first, then the other lists,
+    the remaining work last, until it fits, and counts what each cut left out, the steps
+    by their ``total``: an account of remaining work is never clipped (CR-48 as
+    amended)."""
+    _, documents, _ = store
+    plans = SessionPlans(documents)
+    author = PlanAuthority(
+        scope=PlanScope(project_id="p", session_id="s"), role="main", run_id="author-1"
+    )
+    _abandoned_carrying(plans, author)
+    with documents.control.read() as tx:
+        found = plan_item(plans, tx.sql, "p", "s", "author-1")
+    assert found is not None
+    whole = found[1]
+    assert (len(whole["steps"]), len(whole["carried"]), len(whole["remaining_work"])) == (2, 1, 1)
+    # Just over: one halving of the steps brings it within half the bound.
+    fitted = {**whole, "steps": whole["steps"][:1]}
+    monkeypatch.setattr(actions, "MAX_ITEM_BYTES", 2 * len(dump(fitted).encode()))
+    with documents.control.read() as tx:
+        cut = plan_item(plans, tx.sql, "p", "s", "author-1")
+    assert cut is not None
+    assert cut[1] == fitted
+    # Past every step: the carried steps go next, counted, and the account stays whole.
+    fitted = {**whole, "steps": [], "carried": [], "left_out": {"carried": 1}}
+    monkeypatch.setattr(actions, "MAX_ITEM_BYTES", 2 * len(dump(fitted).encode()))
+    with documents.control.read() as tx:
+        cut = plan_item(plans, tx.sql, "p", "s", "author-1")
+    assert cut is not None
+    assert cut[1] == fitted
+    assert cut[1]["total"] == 2
 
 
 def test_every_row_is_named_once() -> None:
