@@ -40,7 +40,7 @@ These belong to other specs: Conda provisioning ([conda-provisioning](conda-prov
    - The harness then saves the stream, as the worker returned it, to `call-output/<execution ID>/stdout.txt` (or `stderr.txt`) in the session workspace.
    - The file is recorded like any file the call wrote ([research artifacts](research-artifacts.md), RA-27).
    - The result shows the stream's head and tail, says that what it shows is a sample that no count, identifier, row or claim about all or none may be taken from, and names the file.
-   - Up to the worker's limit (1 MiB a stream by default), the file is the whole stream. Past it, the worker kept only the head and tail, so the result says the file is a sample too and asks for output that large to be written to a file by the script.
+   - Up to the worker's limit (1 MiB a stream by default), the file is the whole stream. Past it, the worker kept only the head and tail, so the result says the file is a sample too and asks for output that large to be written to a file by the script. A stream the executor could not read to its end within 5 s of the command's end is cut too: its file is a sample.
    - A cell's printed output, and the text of its rich outputs, are saved the same way (`output-1.txt` for its first output).
    - When a file cannot be saved, the result says why, and still calls what it shows a sample. Saving never fails the call.
 6. **Ending.** The result carries the exit code or the terminating signal, the elapsed time, and whether the call timed out or was cancelled. Partial output is kept. A nonzero exit with no captured stdout or stderr includes a diagnostic to inspect redirected logs or rerun the failing step with visible output; the diagnostic does not reinterpret the exit status.
