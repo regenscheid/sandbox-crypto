@@ -581,9 +581,11 @@ path, as above. With it, each project `[mcp_direct] projects` names gets a conne
 of its own, which makes that project's MCP requests under that project's policy, and the
 agent runtime's sandbox makes none ([connector sandboxes](specs/connector-sandboxes.md),
 [MCP connectors](MCP-CONNECTORS.md#connectors-for-every-project-proposed)). It needs
-`[sandboxes]`. The workspace then shows each project its own services, in the states
-control's status gives them ([connector sandboxes](specs/connector-sandboxes.md), CS-20). The
-connector sandboxes the manager makes have not run on a cluster yet.
+`[sandboxes]`. Keep it off until the lab on a cluster has run: the connector sandboxes the
+manager makes have not run on one yet. Each project's page then shows its own services in
+the states control's status gives them, a project the manager fences being one whose
+connector is down, its services unavailable, never one whose policy leaves them out
+([connector sandboxes](specs/connector-sandboxes.md), CS-20, CS-34).
 
 ```toml
 [mcp_direct]
@@ -687,7 +689,10 @@ sandbox-science.io/connector-project=<project>,sandbox-science.io/connector-name
   the site's private CA (`--mcp-check`, `--mcp-check-token-file`, `--mcp-check-ca-file`), and
   no project: control's status (`GET /mcp-status`) names each project's servers and their
   states, and the user's check names its project and lists through that project's connector
-  ([workspace](WORKSPACE.md)).
+  ([workspace](WORKSPACE.md)). While the manager fences a project, at a new revision, `request
+  stop --delete` or `request replace-connector`, control has it unregistered, so its page
+  shows its connector down and its services unavailable since when, and its runs wait for
+  its next connector (CS-34).
 - **The runtime manager** owns the connector sandboxes, as it owns the runtime's, through the
   OpenShell gateway: no Kubernetes right is added, and without `[runtime_manager.volumes]` it
   makes no Kubernetes API call. It makes each project's connector without an operator command
