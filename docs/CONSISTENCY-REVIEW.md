@@ -12,7 +12,10 @@ with their output from the same records (lab 42's B3), and the result files its 
 pinned (as many as 8, copied whole as ledger pins are, `delegated` in the locator; one
 recorded by its hash and size only, when no transfer slot was free, comes by reference,
 saying its bytes were not kept, as the session's own review gives it, and leaves the
-review's coverage incomplete); none makes a review due. Each execution is one item for each state its calls saw it
+review's coverage incomplete); none makes a review due. A delegated run whose record could not be saved ended
+`persistence_error` and keeps the result it submitted (PD-19 as amended 2026-11-28): its
+record never comes, so it brings its outcome alone, incomplete and saying why
+(`run_record`), and its result files. Each execution is one item for each state its calls saw it
 in, bounded as the run's own are, naming the run, the delegation and the run its work
 was brought for (`for_run`). A busy run has more than a review holds: as many as 100
 come in, within 2 MiB. First, for each number the outcome's result and report state

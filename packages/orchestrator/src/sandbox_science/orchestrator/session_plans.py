@@ -15,7 +15,7 @@ import copy
 import hashlib
 import json
 import sqlite3
-from collections.abc import Generator
+from collections.abc import Collection, Generator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Annotated, Final, Literal, Self, TypeVar, cast
@@ -276,6 +276,87 @@ class PlanProgress(PlanModel):
     recorded_at: AwareDatetime
 
 
+MAX_UNACCOUNTED: Final = 24
+"""The gaps a finish taken as given keeps of its account (``giving_up``)."""
+MAX_REFUSED: Final = 128
+"""The gaps an account of work given up is refused for at most, a plan and research work
+(``refused_for``): past them, each is taken as given, so that no refusal loops."""
+CARRIED: Final = "Carried into the plan that replaces this one."
+"""What an abandoned plan's record says of an entry its abandon carries into the plan that
+replaces it (``giving_up.kept``), until a plan takes it on or it is given up."""
+CARRIED_GIVEN_UP: Final = (
+    "The steps its abandon carried into the plan that replaces it, which no plan took on, "
+    "are given up without an account."
+)
+"""The reason of the status change that records them so (``_carried_given_up``)."""
+
+
+class CarriedStep(PlanModel):
+    """A step an abandon carried into the plan that replaces it (``giving_up``, PD-10): its
+    ID, a digest of its text as the abandoned version gave it (``text_digest``), and the
+    outcome's remaining_work entry that carried it."""
+
+    step_id: Identifier
+    text_sha256: Digest
+    entry: Annotated[int, Field(strict=True, ge=0, lt=16)]
+
+
+def text_digest(step: PlanStep) -> str:
+    """A step's title, description and evidence standard as one digest: how a plan that
+    replaces an abandoned one holds a step it carried, under the same ID or another."""
+    return _digest(
+        {
+            "title": step.title,
+            "description": step.description,
+            "evidence_standard": step.evidence_standard,
+        }
+    )
+
+
+def carried_steps(body: PlanBody, entries: Mapping[int, Sequence[str]]) -> tuple[CarriedStep, ...]:
+    """The steps of ``body`` an abandon's remaining_work ``entries`` carry (each entry's
+    index, and the steps it names), by ID and text; a step ``body`` lacks is none."""
+    steps = {step.step_id: step for phase in body.phases for step in phase.steps}
+    found: dict[str, CarriedStep] = {}
+    for entry, named in sorted(entries.items()):
+        for step_id in named:
+            if step_id in steps and step_id not in found:
+                found[step_id] = CarriedStep(
+                    step_id=step_id, text_sha256=text_digest(steps[step_id]), entry=entry
+                )
+    return tuple(found.values())
+
+
+def _holds(body: PlanBody, carried: CarriedStep) -> bool:
+    """Whether ``body``, a plan replacing an abandoned one, takes on a step its abandon
+    carried: a step of the same ID, or of the same text."""
+    return any(
+        step.step_id == carried.step_id or text_digest(step) == carried.text_sha256
+        for phase in body.phases
+        for step in phase.steps
+    )
+
+
+def _only_abandons_carry(
+    status: PlanStatus, outcome: GoalOutcome | None, carried: tuple[CarriedStep, ...]
+) -> None:
+    if carried and (status != "abandoned" or outcome is None):
+        raise ValueError("only an abandon's outcome carries steps into another plan")
+
+
+def _finished_outcome(status: PlanStatus, outcome: GoalOutcome | None) -> None:
+    """A completed plan carries its goal outcome; an abandoned one may carry one, short of
+    achieved, for the work it leaves (PD-10); a plan not finished carries none."""
+    if status == "completed" and outcome is None:
+        raise ValueError("completed workflow needs its explicit goal outcome")
+    if status not in ("completed", "abandoned") and outcome is not None:
+        raise ValueError("only a completed or abandoned plan carries a goal outcome")
+    if status == "abandoned" and outcome is not None and outcome.status == "achieved":
+        raise ValueError(
+            "an abandoned plan's outcome is short of achieved: partially_achieved or not_achieved"
+        )
+
+
 class PlanStatusChange(PlanModel):
     scope: PlanScope
     ref: PlanRef
@@ -286,11 +367,18 @@ class PlanStatusChange(PlanModel):
     reason: Text
     author: PlanAuthority
     recorded_at: AwareDatetime
+    unaccounted: tuple[Text, ...] = Field(default=(), max_length=MAX_UNACCOUNTED)
+    """What a finish's account of the work it gave up lacked when it was taken as given
+    after one refusal (``giving_up``): the platform's words, never the author's."""
+    carried: tuple[CarriedStep, ...] = Field(default=(), max_length=128)
+    """For an abandon: the steps its outcome carried into the plan that replaces it, which
+    that plan takes on, or else are given up (``publish``, ``give_up_carried``); none in
+    the change that records the ones no plan took on as given up."""
 
     @model_validator(mode="after")
     def _outcome(self) -> Self:
-        if (self.status == "completed") != (self.outcome is not None):
-            raise ValueError("only completed workflow status carries an explicit goal outcome")
+        _finished_outcome(self.status, self.outcome)
+        _only_abandons_carry(self.status, self.outcome, self.carried)
         return self
 
 
@@ -301,11 +389,16 @@ class PlanHead(PlanModel):
     progress_cursor: Counter
     status: PlanStatus
     outcome: GoalOutcome | None = None
+    unaccounted: tuple[Text, ...] = Field(default=(), max_length=MAX_UNACCOUNTED)
+    """What the finish that set ``status`` was taken without (``PlanStatusChange``)."""
+    carried: tuple[CarriedStep, ...] = Field(default=(), max_length=128)
+    """The steps the abandon that set ``status`` carried, until a plan takes them on or
+    they are given up (``PlanStatusChange``)."""
 
     @model_validator(mode="after")
     def _outcome(self) -> Self:
-        if (self.status == "completed") != (self.outcome is not None):
-            raise ValueError("completed workflow needs its explicit goal outcome")
+        _finished_outcome(self.status, self.outcome)
+        _only_abandons_carry(self.status, self.outcome, self.carried)
         return self
 
 
@@ -781,6 +874,7 @@ class SessionPlans:
         if (
             status.status != head.status
             or status.outcome != head.outcome
+            or status.carried != head.carried
             or status.ref.plan_id != ref.plan_id
             or status.ref.version > ref.version
             or status.progress_cursor > head.progress_cursor
@@ -917,6 +1011,47 @@ class SessionPlans:
                 "written_by is the platform's, which states who recorded a revision it "
                 "verified; an author's evidence leaves it out",
             )
+
+    def refused_for(
+        self, scope: PlanScope, plan_id: str, work: str, keys: Collection[str]
+    ) -> frozenset[str]:
+        """Of ``keys``, the gaps an account of work given up on ``plan_id`` leaves
+        unaccounted, each by its key (a step's, by its ID and its text as the plan's version
+        gives it, ``giving_up.step_key``; a gap no step names by its own text,
+        ``giving_up.gap_key``), those it was not refused for before in ``work``, the run's
+        durable research work, which a Resume or a reopened task's next run continues;
+        each is kept as refused now (``giving_up``). An account none of whose gaps is new is
+        taken as given: a new version's changed step, or a follow-on run's new gap, is
+        refused once more. At most ``MAX_REFUSED`` gaps are kept a plan and work, which
+        bounds the refusals, so that none loops: past them, a gap is taken as given."""
+        scope = _checked(PlanScope, scope)
+        plan_id = _checked(PlanRef, PlanRef(plan_id=plan_id, version=1)).plan_id
+        if not 1 <= len(work.encode()) <= 256:
+            raise DocumentError(INVALID_REQUEST, "invalid research work name")
+        with self.documents.control.write() as tx:
+            row = tx.sql.execute(
+                "SELECT steps FROM giving_up_refusals WHERE project=? AND session=? "
+                "AND plan_id=? AND work=?",
+                (scope.project_id, scope.session_id, plan_id, work),
+            ).fetchone()
+            before = set(cast(list[str], json.loads(row[0]))) if row is not None else set[str]()
+            room = max(0, MAX_REFUSED - len(before))
+            new = frozenset(sorted(frozenset(keys) - before)[:room])
+            if new:
+                tx.sql.execute(
+                    "INSERT INTO giving_up_refusals (project,session,plan_id,work,refused_at,"
+                    "steps) VALUES (?,?,?,?,?,?) ON CONFLICT (project,session,plan_id,work) "
+                    "DO UPDATE SET steps=excluded.steps, refused_at=excluded.refused_at",
+                    (
+                        scope.project_id,
+                        scope.session_id,
+                        plan_id,
+                        work,
+                        datetime.now(UTC).isoformat(),
+                        json.dumps(sorted(before | new)),
+                    ),
+                )
+        return new
 
     def recorded(self, authority: PlanAuthority, operation: str) -> bool:
         """Whether ``authority`` already made a change under ``operation``: a call with it
@@ -1109,6 +1244,8 @@ class SessionPlans:
                     raise DocumentError(
                         CONFLICT, "finish or abandon the current plan before replacing it"
                     )
+                # The steps its abandon carried that this plan does not hold are given up.
+                self._carried_given_up(db, authority, previous, body, "which did not take it on")
             ref = PlanRef(plan_id=new_id("plan"), version=1)
             self._append(
                 db,
@@ -1147,6 +1284,130 @@ class SessionPlans:
                 ),
             )
             return self._finish(db, authority, operation, "publish", identifier, digest, head, 1)
+
+    def _carried_left(
+        self, db: sqlite3.Connection, scope: PlanScope, head: PlanHead, body: PlanBody | None
+    ) -> list[tuple[CarriedStep, str]]:
+        """The steps ``head``'s abandon carried that ``body``, the plan replacing it, does
+        not hold, or all of them with no plan; each with its title."""
+        if head.status != "abandoned" or not head.carried:
+            return []
+        version = self._record(
+            db, scope, "version", head.ref.plan_id, head.ref.version, PlanVersion
+        )
+        titles = {s.step_id: s.title for phase in version.body.phases for s in phase.steps}
+        return [
+            (c, titles.get(c.step_id, c.step_id))
+            for c in head.carried
+            if body is None or not _holds(body, c)
+        ]
+
+    def _carried_given_up(
+        self,
+        db: sqlite3.Connection,
+        authority: PlanAuthority,
+        head: PlanHead,
+        body: PlanBody | None,
+        why: str,
+    ) -> PlanHead | None:
+        """Record the steps ``head``'s abandon carried that ``body``, the plan replacing it,
+        does not hold (with ``None``, no plan was made: all of them) as given up without an
+        account: the abandoned plan's next status change, its status kept, each step in
+        ``unaccounted`` and its outcome's words for it corrected, so that the record never
+        says carried of a step no plan took on (PD-10, the final re-check of K4). The new
+        head, kept; ``None`` when no step is left so."""
+        left = self._carried_left(db, authority.scope, head, body)
+        if not left or head.outcome is None:
+            return None
+        missing = {c.step_id for c, _ in left}
+        remaining = list(head.outcome.remaining_work)
+        for entry in sorted({c.entry for c, _ in left}):
+            steps = [c.step_id for c in head.carried if c.entry == entry]
+            held = [s for s in steps if s not in missing]
+            lost = [s for s in steps if s in missing]
+            said = (
+                "Given up without an account: no plan took it on after this one was abandoned."
+                if not held
+                else f"Carried into the plan that replaced this one: {', '.join(held)}. Given "
+                f"up without an account, as no plan took them on: {', '.join(lost)}."
+            )
+            if entry < len(remaining):
+                remaining[entry] = remaining[entry].replace(CARRIED, said)[:4096]
+        gaps = tuple(
+            f"step {c.step_id} ({title}) was carried into the plan that replaces this one, "
+            f"{why}: it is given up without an account"
+            for c, title in left
+        )
+        outcome = head.outcome.model_copy(update={"remaining_work": tuple(remaining)})
+        revision = _increment(head.status_revision)
+        change = PlanStatusChange(
+            scope=authority.scope,
+            ref=head.ref,
+            revision=revision,
+            progress_cursor=head.progress_cursor,
+            status="abandoned",
+            outcome=outcome,
+            reason=CARRIED_GIVEN_UP,
+            author=authority,
+            recorded_at=datetime.now(UTC),
+            unaccounted=(head.unaccounted + gaps)[:MAX_UNACCOUNTED],
+        )
+        self._append(db, authority.scope, "status", head.ref.plan_id, revision, change)
+        given = head.model_copy(
+            update={
+                "status_revision": revision,
+                "outcome": outcome,
+                "unaccounted": change.unaccounted,
+                "carried": (),
+            }
+        )
+        self._put(db, authority.scope, "head", head.ref.plan_id, given)
+        return given
+
+    def carried_left(
+        self, authority: PlanAuthority, body: PlanBody | None = None
+    ) -> list[tuple[CarriedStep, str]]:
+        """The steps the session's current plan, abandoned, carried into the plan that
+        replaces it which ``body``, that plan, does not hold (with ``None``: all of them,
+        while no plan replaced it), each with its title; none for any other current plan."""
+        authority = _checked(PlanAuthority, authority)
+        if self.documents.control.missing:
+            return []
+        with self.documents.control.read() as tx:
+            db = tx.sql
+            pointer = self._current(db, authority.scope)
+            if pointer is None:
+                return []
+            head = self._head(db, authority.scope, pointer.ref)
+            return self._carried_left(db, authority.scope, head, body)
+
+    def give_up_carried(
+        self, authority: PlanAuthority, operation: str, ref: PlanRef
+    ) -> PlanReceipt | None:
+        """Record the steps the abandoned current plan ``ref`` carried into the plan that
+        replaces it as given up, no plan having been made to take them on
+        (``_carried_given_up``): a status change of its own, as the platform's record.
+        ``None`` when it carries none any more, or is not current."""
+        authority = _checked(PlanAuthority, authority)
+        ref = _checked(PlanRef, ref)
+        with self.documents.control.write() as tx:
+            db = tx.sql
+            payload = {"carried_given_up": ref.model_dump(mode="json")}
+            identifier, digest, replay = self._begin(db, authority, operation, "status", payload)
+            if replay:
+                return replay
+            pointer = self._current(db, authority.scope)
+            if pointer is None or pointer.ref != ref:
+                return None
+            head = self._head(db, authority.scope, ref)
+            given = self._carried_given_up(
+                db, authority, head, None, "but no plan was made to replace it"
+            )
+            if given is None:
+                return None
+            return self._finish(
+                db, authority, operation, "status", identifier, digest, given, given.status_revision
+            )
 
     def revise(
         self, authority: PlanAuthority, operation: str, base: PlanRef, body: PlanBody, reason: str
@@ -1339,36 +1600,17 @@ class SessionPlans:
             identifier, digest, replay = self._begin(db, authority, operation, "progress", payload)
             if replay:
                 return replay
-            head = self._head(db, authority.scope, base)
-            self._open(head)
-            if (
-                expected_status_revision is not None
-                and head.status_revision != expected_status_revision
-            ):
-                raise DocumentError(
-                    CONFLICT, "plan status changed; reread before asserting progress"
-                )
-            steps = _steps(self._version(db, authority.scope, base).body)
-            for index, (request, expected_step_cursor) in enumerate(entries):
+            head, steps = self._admitted_progress(
+                db,
+                authority,
+                base,
+                tuple((request.step_id, cursor) for request, cursor in entries),
+                expected_status_revision,
+                named=named,
+            )
+            for index, (request, _) in enumerate(entries):
                 step_id = request.step_id
-                with _named_entry(index, step_id) if named else contextlib.nullcontext():
-                    if step_id not in steps:
-                        raise DocumentError(
-                            NOT_FOUND, "step is absent from this current plan version"
-                        )
-                    step, fingerprint = steps[step_id]
-                    if authority.role == "delegated" and (
-                        authority.grant != base or authority.track_id != step.track_id
-                    ):
-                        raise DocumentError(
-                            POLICY_DENIED,
-                            "delegated grant does not match this current step/track/version",
-                        )
-                    latest = self._latest(db, authority.scope, base, step_id)
-                    if (latest.sequence if latest else 0) != expected_step_cursor:
-                        raise DocumentError(
-                            CONFLICT, "step progress changed; reread before asserting progress"
-                        )
+                _, fingerprint = steps[step_id]
                 sequence = _increment(head.progress_cursor)
                 entry = request.model_copy(
                     update={"sequence": sequence, "step_sha256": fingerprint}
@@ -1390,6 +1632,137 @@ class SessionPlans:
                 head.progress_cursor,
             )
 
+    def _admitted_progress(
+        self,
+        db: sqlite3.Connection,
+        authority: PlanAuthority,
+        base: PlanRef,
+        entries: tuple[tuple[str, int], ...],
+        expected_status_revision: int | None,
+        *,
+        named: bool,
+    ) -> tuple[PlanHead, dict[str, tuple[PlanStep, str]]]:
+        """The checks progress on ``base`` meets before it is appended, each its step ID
+        and expected cursor: the plan current and open at ``base``, its status revision
+        as expected, and each step there, the grant's, at its cursor; the head and the
+        version's steps."""
+        head = self._head(db, authority.scope, base)
+        self._open(head)
+        if (
+            expected_status_revision is not None
+            and head.status_revision != expected_status_revision
+        ):
+            raise DocumentError(CONFLICT, "plan status changed; reread before asserting progress")
+        steps = _steps(self._version(db, authority.scope, base).body)
+        for index, (step_id, expected_step_cursor) in enumerate(entries):
+            with _named_entry(index, step_id) if named else contextlib.nullcontext():
+                if step_id not in steps:
+                    raise DocumentError(NOT_FOUND, "step is absent from this current plan version")
+                step, _ = steps[step_id]
+                if authority.role == "delegated" and (
+                    authority.grant != base or authority.track_id != step.track_id
+                ):
+                    raise DocumentError(
+                        POLICY_DENIED,
+                        "delegated grant does not match this current step/track/version",
+                    )
+                latest = self._latest(db, authority.scope, base, step_id)
+                if (latest.sequence if latest else 0) != expected_step_cursor:
+                    raise DocumentError(
+                        CONFLICT, "step progress changed; reread before asserting progress"
+                    )
+        return head, steps
+
+    def admits_progress(
+        self,
+        authority: PlanAuthority,
+        base: PlanRef,
+        entries: tuple[tuple[str, int], ...],
+        expected_status_revision: int,
+        *,
+        named: bool = False,
+    ) -> None:
+        """Refuse, in a read, progress on ``base`` that ``progress`` or ``progress_steps``
+        would refuse for the plan's state, each entry its step ID and expected cursor, so
+        that a caller makes nothing for a change that cannot be recorded; what it accepts
+        may still be refused if the plan changes before the change is made."""
+        authority = _checked(PlanAuthority, authority)
+        base = _checked(PlanRef, base)
+        with self.documents.control.read() as tx:
+            self._admitted_progress(
+                tx.sql, authority, base, entries, _counter(expected_status_revision), named=named
+            )
+
+    def _admitted_status(
+        self,
+        db: sqlite3.Connection,
+        authority: PlanAuthority,
+        base: PlanRef,
+        status_revision: int,
+        cursor: int,
+        status: PlanStatus,
+        *,
+        achieved: bool,
+    ) -> PlanHead:
+        """The checks a status change on ``base`` meets before it is appended: the plan
+        current and open at ``base`` with its status revision and progress cursor as
+        expected, and, to complete it, each step finished as its current version has it,
+        completed for a goal ``achieved``; the head."""
+        head = self._head(db, authority.scope, base)
+        self._open(head)
+        if (head.status_revision, head.progress_cursor) != (status_revision, cursor):
+            raise DocumentError(
+                CONFLICT, "plan status/progress changed; reread before changing status"
+            )
+        if status == "completed":
+            opened: list[str] = []
+            held: dict[str, list[str]] = {"open": [], "changed": [], "not_completed": []}
+            body = self._version(db, authority.scope, base).body
+            for step_id, (_, fingerprint) in _steps(body).items():
+                latest = self._latest(db, authority.scope, base, step_id)
+                if latest is None or latest.status not in FINISHED:
+                    held["open"].append(step_id)
+                elif latest.step_sha256 != fingerprint:
+                    held["changed"].append(step_id)
+                elif achieved and latest.status != "completed":
+                    held["not_completed"].append(step_id)
+                else:
+                    continue
+                opened.append(step_id)
+            if opened:
+                raise DocumentError(
+                    CONFLICT, _unfinished(held, base), details={"steps": opened, **held}
+                )
+        return head
+
+    def admits_status(
+        self,
+        authority: PlanAuthority,
+        base: PlanRef,
+        expected_status_revision: int,
+        expected_progress_cursor: int,
+        status: PlanStatus,
+        *,
+        achieved: bool = False,
+    ) -> None:
+        """Refuse, in a read, a status change on ``base`` that ``set_status`` would refuse
+        for the plan's state, ``achieved`` for an outcome that says the goal was, so that a
+        caller makes nothing for a change that cannot be recorded; what it accepts may
+        still be refused if the plan changes before the change is made."""
+        authority = _checked(PlanAuthority, authority)
+        self._main(authority)
+        base = _checked(PlanRef, base)
+        with self.documents.control.read() as tx:
+            self._admitted_status(
+                tx.sql,
+                authority,
+                base,
+                _counter(expected_status_revision),
+                _counter(expected_progress_cursor),
+                status,
+                achieved=achieved,
+            )
+
     def set_status(
         self,
         authority: PlanAuthority,
@@ -1403,9 +1776,15 @@ class SessionPlans:
         outcome: GoalOutcome | None = None,
         given: object = None,
         attributed: bool = False,
+        unaccounted: tuple[str, ...] = (),
+        carried: tuple[CarriedStep, ...] = (),
     ) -> PlanReceipt:
         """Record workflow status; an active plan grants no execution. ``given`` and
-        ``attributed`` are as ``progress`` takes them, for an outcome's evidence."""
+        ``attributed`` are as ``progress`` takes them, for an outcome's evidence;
+        ``unaccounted`` is what a finish taken as given lacked (``giving_up``), the
+        platform's, kept with it but no part of the request a retry repeats; ``carried``,
+        an abandon's steps its outcome carries into the plan that replaces it
+        (``carried_steps``), which that plan takes on or else are given up."""
         authority = _checked(PlanAuthority, authority)
         self._main(authority)
         base = _checked(PlanRef, base)
@@ -1424,6 +1803,11 @@ class SessionPlans:
             reason=reason,
             author=authority,
             recorded_at=datetime.now(UTC),
+            unaccounted=tuple(
+                _kept_text(authority, gap, "the plan.unaccounted")
+                for gap in unaccounted[:MAX_UNACCOUNTED]
+            ),
+            carried=carried,
         )
         change = _checked(PlanStatusChange, change)
         if change.outcome:
@@ -1443,32 +1827,15 @@ class SessionPlans:
             identifier, digest, replay = self._begin(db, authority, operation, "status", payload)
             if replay:
                 return replay
-            head = self._head(db, authority.scope, base)
-            self._open(head)
-            if (head.status_revision, head.progress_cursor) != (status_revision, cursor):
-                raise DocumentError(
-                    CONFLICT, "plan status/progress changed; reread before changing status"
-                )
-            if status == "completed":
-                opened: list[str] = []
-                held: dict[str, list[str]] = {"open": [], "changed": [], "not_completed": []}
-                body = self._version(db, authority.scope, base).body
-                achieved = change.outcome is not None and change.outcome.status == "achieved"
-                for step_id, (_, fingerprint) in _steps(body).items():
-                    latest = self._latest(db, authority.scope, base, step_id)
-                    if latest is None or latest.status not in FINISHED:
-                        held["open"].append(step_id)
-                    elif latest.step_sha256 != fingerprint:
-                        held["changed"].append(step_id)
-                    elif achieved and latest.status != "completed":
-                        held["not_completed"].append(step_id)
-                    else:
-                        continue
-                    opened.append(step_id)
-                if opened:
-                    raise DocumentError(
-                        CONFLICT, _unfinished(held, base), details={"steps": opened, **held}
-                    )
+            head = self._admitted_status(
+                db,
+                authority,
+                base,
+                status_revision,
+                cursor,
+                status,
+                achieved=change.outcome is not None and change.outcome.status == "achieved",
+            )
             revision = _increment(head.status_revision)
             change = change.model_copy(update={"revision": revision})
             self._append(db, authority.scope, "status", base.plan_id, revision, change)
@@ -1479,6 +1846,8 @@ class SessionPlans:
                 progress_cursor=cursor,
                 status=status,
                 outcome=change.outcome,
+                unaccounted=change.unaccounted,
+                carried=change.carried,
             )
             return self._finish(
                 db, authority, operation, "status", identifier, digest, head, revision

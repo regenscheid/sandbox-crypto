@@ -4177,6 +4177,243 @@ BEGIN SELECT RAISE(ABORT, 'a transfer release is written once'); END""",
         schema.execute(f"UPDATE {table} SET created_at=?", (upgraded,))  # noqa: S608 - fixed names
 
 
+_REOPEN_ACCEPTED: Final = (
+    "coalesce(OLD.review = 'accepted' AND NEW.review IS NULL AND NEW.ended IS NULL "
+    "AND NEW.run IS NOT OLD.run AND NEW.results = OLD.results AND NEW.acknowledged IS NULL "
+    "AND NEW.environment IS NULL AND NEW.reviewed_at IS NULL AND NEW.reviewed_by IS NULL "
+    "AND NEW.review_reason IS NULL AND NEW.review_note IS NULL AND NEW.review_reads IS NULL "
+    "AND EXISTS (SELECT 1 FROM delegation_reviews AS r WHERE r.delegation_id = OLD.delegation_id "
+    "AND r.number = OLD.results AND r.review = 'accepted'), 0)"
+)
+"""A message reopening an accepted task for follow-on work (PD-46): a new run, its outcome
+and review cleared, its acceptance kept as its latest result's review; its run may work in
+a new child environment, the one acceptance released gone."""
+
+
+def _kept_results(schema: Schema) -> None:
+    """Version 96: a result a delegated run submitted is kept whatever ended the run after
+    it, a failure among them (plans-and-delegation spec, PD-19): the outcome's triggers and
+    ``delegation_results`` take a result with any ending but a cancel or an interruption,
+    which keep none. A task's acceptance is its
+    result's (PD-46): each acceptance or cancel of a returned task is kept in
+    ``delegation_reviews`` under that result's number, with what the parent had read, as
+    it is written, whoever writes it, and those written before are kept as their latest
+    result's. An accepted task is reopened by a message as an awaiting one is: a new run,
+    its row's outcome and review cleared, and the child environment its acceptance
+    released, if it had one, replaced by a new one. ``delegation_results`` is made again
+    with its wider CHECK, its rows, indexes and triggers as they were. The step copies
+    ``delegation_results`` whole, as version 93 copies ``run_events``: the store needs that
+    much free disk, and the first start of this version takes longer on a store with many
+    results. ``giving_up_refusals`` keeps, for each plan and run's research work, the gaps
+    an account of work given up was refused for there (``steps``: a step's by its ID and
+    its text, a gap no step names by its own text, ``giving_up.step_key`` and
+    ``gap_key``), so that a later finish is refused only for gaps it was not refused for
+    before, a Resume or a reopened task's next run among them, and is otherwise taken as
+    given (PD-10)."""
+    outcome = (
+        "(NEW.result IS NULL OR (NEW.ended IS NOT NULL "
+        "AND NEW.ended NOT IN ('cancelled', 'interrupted') "
+        "AND json_valid(NEW.result) AND json_type(NEW.result) = 'object' "
+        "AND length(CAST(NEW.result AS BLOB)) <= 32768)) "
+        "AND (NEW.errors IS NULL OR (json_valid(NEW.errors) AND json_type(NEW.errors) = "
+        "'array' AND length(CAST(NEW.errors AS BLOB)) <= 16384)) "
+        "AND (NEW.alias IS NULL OR length(CAST(NEW.alias AS BLOB)) BETWEEN 1 AND 256) "
+        "AND (NEW.models IS NULL OR (json_valid(NEW.models) AND json_type(NEW.models) = "
+        "'array' AND length(CAST(NEW.models AS BLOB)) <= 4096)) "
+        "AND (NEW.read_entry IS NULL OR NEW.read_entry IN (0, 1)) "
+        "AND (NEW.ended IS NOT NULL OR (NEW.result IS NULL AND NEW.errors IS NULL "
+        "AND NEW.alias IS NULL AND NEW.models IS NULL AND NEW.read_entry IS NULL))"
+    )
+    (create,) = schema.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='delegation_results'"
+    ).fetchone()
+    # Version 89's rebuild renamed the table into place, which quotes its name.
+    create = create.replace(
+        'CREATE TABLE "delegation_results" (', "CREATE TABLE delegation_results (", 1
+    )
+    old = (
+        "result TEXT CHECK (result IS NULL OR (ended IN ('returned', 'limit_reached') "
+        "AND json_valid(result)"
+    )
+    if create.count(old) != 1:
+        raise ControlError(INTERNAL, "delegation_results is not as version 89 made it")
+    rebuild(
+        schema,
+        "delegation_results",
+        create.replace(
+            old,
+            "result TEXT CHECK (result IS NULL OR (ended NOT IN ('cancelled', 'interrupted') "
+            "AND json_valid(result)",
+            1,
+        ),
+    )
+    kept = f"""CREATE TRIGGER delegations_kept BEFORE UPDATE ON delegations
+WHEN NEW.delegation_id IS NOT OLD.delegation_id OR NEW.project_id IS NOT OLD.project_id
+OR NEW.session_id IS NOT OLD.session_id OR NEW.parent IS NOT OLD.parent
+OR NEW.kind IS NOT OLD.kind OR NEW.brief IS NOT OLD.brief
+OR NEW.started_at IS NOT OLD.started_at
+OR (OLD.environment_id IS NOT NULL AND NEW.environment_id IS NOT OLD.environment_id
+    AND NOT {_REOPEN_ACCEPTED})
+OR (OLD.ended IS NOT NULL AND NEW.environment_id IS NOT OLD.environment_id
+    AND NOT {_REOPEN_ACCEPTED})
+OR (NEW.run IS NOT OLD.run AND NOT {_REOPEN} AND NOT {_REOPEN_ACCEPTED})
+OR (NEW.results IS NOT OLD.results AND NOT (OLD.ended IS NULL AND NEW.ended IS NOT NULL))
+OR (OLD.ended IS NULL AND NEW.ended IS NOT NULL AND NEW.results IS NOT OLD.results + 1)
+OR (OLD.ended IS NOT NULL AND NOT {_REOPEN} AND NOT {_REOPEN_ACCEPTED}
+    AND ({_OUTCOME_CHANGED}))
+OR (OLD.ended IS NOT NULL AND NOT {_REOPEN} AND NOT {_REOPEN_ACCEPTED} AND NOT {_CLOSING}
+    AND NOT {_CLOSED_ENVIRONMENT} AND NEW.environment IS NOT OLD.environment)
+OR (OLD.acknowledged IS NOT NULL AND NOT {_REOPEN} AND NOT {_REOPEN_ACCEPTED}
+    AND NEW.acknowledged IS NOT OLD.acknowledged)
+OR (OLD.review IS NULL AND NEW.review IS NOT NULL
+    AND NOT (OLD.ended IS NULL AND NEW.review = 'awaiting'))
+OR (OLD.review = 'awaiting' AND NEW.review IS NOT 'awaiting' AND NOT {_REOPEN} AND NOT {_CLOSE})
+OR (OLD.review IN ('accepted', 'cancelled') AND NEW.review IS NOT OLD.review
+    AND NOT {_REOPEN_ACCEPTED})
+OR (NOT {_CLOSE} AND NOT {_REOPEN_ACCEPTED} AND (NEW.reviewed_at IS NOT OLD.reviewed_at
+    OR NEW.reviewed_by IS NOT OLD.reviewed_by OR NEW.review_reason IS NOT OLD.review_reason
+    OR NEW.review_note IS NOT OLD.review_note))
+BEGIN SELECT RAISE(ABORT, 'a delegation''s outcome is written once'); END"""
+    for statement in (
+        "DROP TRIGGER delegations_outcome_insert",
+        "DROP TRIGGER delegations_outcome_update",
+        f"""CREATE TRIGGER delegations_outcome_insert BEFORE INSERT ON delegations
+WHEN NOT ({outcome}) BEGIN SELECT RAISE(ABORT, 'CHECK constraint failed: delegations'); END""",
+        f"""CREATE TRIGGER delegations_outcome_update BEFORE UPDATE ON delegations
+WHEN NOT ({outcome}) BEGIN SELECT RAISE(ABORT, 'CHECK constraint failed: delegations'); END""",
+        """CREATE TABLE delegation_reviews (
+    delegation_id TEXT NOT NULL,
+    number INTEGER NOT NULL CHECK (number >= 1),
+    project_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    review TEXT NOT NULL CHECK (review IN ('accepted', 'cancelled')),
+    reviewed_at TEXT NOT NULL CHECK (length(reviewed_at) BETWEEN 1 AND 64),
+    reviewed_by TEXT NOT NULL CHECK (length(CAST(reviewed_by AS BLOB)) BETWEEN 1 AND 256),
+    review_reason TEXT NOT NULL CHECK (review_reason IN
+        ('parent', 'parent_ended', 'session_closed', 'review_max')),
+    review_note TEXT CHECK (review_note IS NULL
+        OR length(CAST(review_note AS BLOB)) BETWEEN 1 AND 2048),
+    review_reads TEXT CHECK (review_reads IS NULL OR (json_valid(review_reads)
+        AND json_type(review_reads) = 'object' AND length(CAST(review_reads AS BLOB)) <= 65536)),
+    PRIMARY KEY (delegation_id, number),
+    FOREIGN KEY (delegation_id, number) REFERENCES delegation_results (delegation_id, number)
+) STRICT""",
+        """CREATE TRIGGER delegation_reviews_kept BEFORE UPDATE ON delegation_reviews
+BEGIN SELECT RAISE(ABORT, 'a delegation''s reviews are kept as written'); END""",
+        """CREATE TABLE giving_up_refusals (
+    project TEXT NOT NULL,
+    session TEXT NOT NULL,
+    plan_id TEXT NOT NULL CHECK (length(plan_id) BETWEEN 1 AND 128),
+    work TEXT NOT NULL CHECK (length(CAST(work AS BLOB)) BETWEEN 1 AND 256),
+    refused_at TEXT NOT NULL CHECK (length(refused_at) BETWEEN 1 AND 64),
+    steps TEXT NOT NULL CHECK (json_valid(steps) AND json_type(steps) = 'array'
+        AND length(CAST(steps AS BLOB)) <= 65536),
+    PRIMARY KEY (project, session, plan_id, work)
+) STRICT, WITHOUT ROWID""",
+        """CREATE TRIGGER giving_up_refusals_kept BEFORE UPDATE ON giving_up_refusals
+WHEN NEW.project IS NOT OLD.project OR NEW.session IS NOT OLD.session
+OR NEW.plan_id IS NOT OLD.plan_id OR NEW.work IS NOT OLD.work
+OR EXISTS (SELECT 1 FROM json_each(OLD.steps) AS o
+    WHERE o.value NOT IN (SELECT value FROM json_each(NEW.steps)))
+BEGIN SELECT RAISE(ABORT, 'a refusal is kept as written: its steps only grow'); END""",
+        """CREATE TRIGGER delegation_reviews_no_delete BEFORE DELETE ON delegation_reviews
+BEGIN SELECT RAISE(ABORT, 'a delegation''s reviews are kept as written'); END""",
+        # Each close written so far is its latest result's.
+        "INSERT INTO delegation_reviews SELECT delegation_id, results, project_id, session_id, "
+        "review, reviewed_at, reviewed_by, review_reason, review_note, review_reads "
+        "FROM delegations WHERE review IN ('accepted', 'cancelled') AND results >= 1",
+        # Every close is kept as its result's review as it is written, whoever writes it.
+        """CREATE TRIGGER delegations_reviewed AFTER UPDATE OF review ON delegations
+WHEN OLD.review = 'awaiting' AND NEW.review IN ('accepted', 'cancelled')
+BEGIN INSERT INTO delegation_reviews VALUES (NEW.delegation_id, NEW.results, NEW.project_id,
+    NEW.session_id, NEW.review, NEW.reviewed_at, NEW.reviewed_by, NEW.review_reason,
+    NEW.review_note, NEW.review_reads); END""",
+        "DROP TRIGGER delegations_kept",
+        kept,
+        "DROP TRIGGER delegations_review_reads",
+        f"""CREATE TRIGGER delegations_review_reads BEFORE UPDATE ON delegations
+WHEN NEW.review_reads IS NOT OLD.review_reads
+AND NOT ({_CLOSE} AND OLD.review_reads IS NULL AND NEW.review = 'accepted')
+AND NOT {_REOPEN_ACCEPTED}
+BEGIN SELECT RAISE(ABORT, 'a delegation''s outcome is written once'); END""",
+    ):
+        schema.execute(statement)
+
+
+_HANDED_OVER: Final = (
+    "coalesce((SELECT h.from_parent = OLD.parent AND h.to_parent = NEW.parent "
+    "FROM delegation_handovers AS h WHERE h.delegation_id = OLD.delegation_id "
+    "ORDER BY h.number DESC LIMIT 1), 0)"
+)
+"""A delegation's parent changed by its latest hand-over (PD-46 as built 2026-11-28): from
+the run that held it to the later main run that took it over."""
+_REROOTED: Final = (
+    "coalesce((SELECT h.work = NEW.work AND h.to_root = NEW.root AND h.to_work = NEW.parent "
+    "AND h.from_root = OLD.root FROM delegation_handovers AS h "
+    "WHERE h.project_id = NEW.project AND h.session_id = NEW.session AND h.work = NEW.work "
+    "ORDER BY h.rowid DESC LIMIT 1), 0)"
+)
+"""A task's research work moved under the tree that took it over, by its latest hand-over
+in the order hand-overs were written (their rowid, which the table's no-delete trigger
+keeps rising), whichever delegation of the work names it: a work's delegations, a Resume's
+continuation among them, each number their own hand-overs from 1, so a number does not
+order them (the second re-check of K4)."""
+
+
+def _handovers(schema: Schema) -> None:
+    """Version 97: a later main run of a session can take over a task an earlier tree of
+    it delegated, accepted or returned, for follow-on work (plans-and-delegation spec,
+    PD-46 as built 2026-11-28). Each hand-over is kept as written
+    (``delegation_handovers``): the task, its number, the result it was handed over after,
+    the run that held it and its tree's root, the run that took it over and its root, and
+    the task's research work. A hand-over is the one change that moves a delegation to
+    another parent, or its research work to another tree: ``delegations_kept`` lets the
+    parent change only as the delegation's latest hand-over names it, and
+    ``research_work_rooted`` lets a work's root and parent change only as its latest
+    hand-over names them."""
+    (kept,) = schema.execute(
+        "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='delegations_kept'"
+    ).fetchone()
+    parent = "OR NEW.parent IS NOT OLD.parent"
+    if kept.count(parent) != 1:
+        raise ControlError(INTERNAL, "delegations_kept is not as version 96 made it")
+    for statement in (
+        """CREATE TABLE delegation_handovers (
+    delegation_id TEXT NOT NULL REFERENCES delegations (delegation_id),
+    number INTEGER NOT NULL CHECK (number >= 1),
+    project_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    result INTEGER NOT NULL CHECK (result >= 1),
+    from_parent TEXT NOT NULL CHECK (length(CAST(from_parent AS BLOB)) BETWEEN 1 AND 256),
+    from_root TEXT NOT NULL CHECK (length(CAST(from_root AS BLOB)) BETWEEN 1 AND 256),
+    to_parent TEXT NOT NULL CHECK (length(CAST(to_parent AS BLOB)) BETWEEN 1 AND 256),
+    to_root TEXT NOT NULL CHECK (length(CAST(to_root AS BLOB)) BETWEEN 1 AND 256),
+    work TEXT NOT NULL CHECK (length(CAST(work AS BLOB)) BETWEEN 1 AND 256),
+    to_work TEXT NOT NULL CHECK (length(CAST(to_work AS BLOB)) BETWEEN 1 AND 256),
+    handed_at TEXT NOT NULL CHECK (length(handed_at) BETWEEN 1 AND 64),
+    PRIMARY KEY (delegation_id, number),
+    CHECK (from_parent <> to_parent AND from_root <> to_root)
+) STRICT""",
+        "CREATE INDEX delegation_handovers_work ON delegation_handovers "
+        "(project_id, session_id, work)",
+        """CREATE TRIGGER delegation_handovers_kept BEFORE UPDATE ON delegation_handovers
+BEGIN SELECT RAISE(ABORT, 'a hand-over is kept as written'); END""",
+        """CREATE TRIGGER delegation_handovers_no_delete BEFORE DELETE ON delegation_handovers
+BEGIN SELECT RAISE(ABORT, 'a hand-over is kept as written'); END""",
+        "DROP TRIGGER delegations_kept",
+        kept.replace(
+            parent,
+            f"OR (NEW.parent IS NOT OLD.parent AND NOT (OLD.ended IS NOT NULL "
+            f"AND OLD.review IN ('accepted', 'awaiting') AND {_HANDED_OVER}))",
+            1,
+        ),
+        f"""CREATE TRIGGER research_work_rooted BEFORE UPDATE ON research_work
+WHEN (NEW.root IS NOT OLD.root OR NEW.parent IS NOT OLD.parent) AND NOT {_REROOTED}
+BEGIN SELECT RAISE(ABORT, 'a research work moves to another tree only by a hand-over'); END""",
+    ):
+        schema.execute(statement)
+
+
 MIGRATIONS: Final[tuple[Migration, ...]] = (
     _baseline,
     _projects,
@@ -4272,6 +4509,8 @@ MIGRATIONS: Final[tuple[Migration, ...]] = (
     _model_profile_events,
     _track_grants,
     _held_reservations,
+    _kept_results,
+    _handovers,
 )
 """``MIGRATIONS[0]`` creates the baseline in an empty database, and ``MIGRATIONS[i]``
 takes a database in version ``BASELINE + i - 1`` to ``BASELINE + i``."""

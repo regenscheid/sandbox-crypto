@@ -7,11 +7,15 @@ dismissed and the obstructions it claims, recorded on its issue as work."""
 from __future__ import annotations
 
 import json
-from typing import Any
+from datetime import UTC, datetime
+from typing import Any, cast
 
+from sandbox_science.orchestrator.context.history import body
+from sandbox_science.orchestrator.delegation.records import DelegationRecords
 from sandbox_science.orchestrator.documents import USER
 from sandbox_science.orchestrator.ledger import Ledger
 from sandbox_science.orchestrator.ledger.models import WorkRecord
+from sandbox_science.orchestrator.projects import ProjectStore
 from sandbox_science.orchestrator.session_plans import PlanBody, PlanRef, SessionPlans
 
 from .loop_harness import PLAN, PROJECT, USER_PLANS, Harness, Reply, call, own
@@ -158,39 +162,76 @@ async def test_a_track_has_one_running_task(delegating: Harness) -> None:
     assert len(started(root)) == 1
 
 
-async def test_a_revised_plan_refuses_the_tasks_progress(delegating: Harness) -> None:
-    """The coordinator's decision: the grant is the plan version the task started under;
-    the outcome says the plan changed, so the parent delegates the track again."""
+async def test_a_revision_while_the_task_runs_keeps_its_track(delegating: Harness) -> None:
+    """PD-9: the user revises the plan while the task works, leaving its track's step; the
+    task's progress is recorded at the new version, its grant is written back, and its
+    next model call is told that its track was granted again."""
+    from sandbox_science.orchestrator.delegation.records import DelegationRecords
+    from sandbox_science.orchestrator.notices import TRACK
+    from sandbox_science.orchestrator.projects import ProjectStore
+
     ref = active_plan(delegating)
-
-    async def revise() -> None:
-        documents = delegating.documents()
-        try:
-            SessionPlans(documents).revise(
-                USER_PLANS, "p3", ref, PlanBody.model_validate(TRACKED), "Edited."
-            )
-        finally:
-            documents.close()
-
     root = await delegating.run(
         "root",
         [READ, Reply(calls=[on_track()]), wait(), READ, Reply("Done.")],
         delegated=[
             Reply(
                 calls=[call("track_progress", step_id="table", status="completed", note="x")],
-                before=revise,
+                before=_revising(delegating, ref, TRACKED),
+            ),
+            *submitted(DONE, "Done."),
+        ],
+    )
+    (child,) = children(delegating, root)
+    progressed, _ = results(child)
+    revised = {**ref.model_dump(mode="json"), "version": 2}
+    assert json.loads(progressed)["receipt"]["ref"] == revised
+    (delegation_id,) = started(root)
+    assert delegation(delegating, delegation_id).refused is None
+    store = ProjectStore(delegating.state)
+    try:
+        found = DelegationRecords(store.control).track_grant(PROJECT, "s", delegation_id)
+    finally:
+        store.close()
+    assert found == (ref.plan_id, 2, "tables")
+    (notice,) = [
+        json.loads(text[len(TRACK.text) :])
+        for m in delegating.gateway.children[1]
+        if m["role"] == "user" and (text := body(str(m["content"]))).startswith(TRACK.text)
+    ]
+    assert (notice["track"], notice["granted_again_at_version"]) == ("tables", 2)
+    assert notice["steps"] == ["table: Tabulate"]
+
+
+async def test_a_revision_that_takes_the_tracks_steps_refuses_the_tasks_progress(
+    delegating: Harness,
+) -> None:
+    """A revision that takes the track's only step off it: the task's progress is refused
+    with why, the outcome reports the refusal, and the task is told its track takes no
+    progress."""
+    ref = active_plan(delegating)
+    untracked = json.loads(json.dumps(TRACKED))
+    del untracked["phases"][0]["steps"][0]["track_id"]
+    root = await delegating.run(
+        "root",
+        [READ, Reply(calls=[on_track()]), wait(), READ, Reply("Done.")],
+        delegated=[
+            Reply(
+                calls=[call("track_progress", step_id="table", status="completed", note="x")],
+                before=_revising(delegating, ref, untracked),
             ),
             *submitted({**DONE, "status": "blocked", "obstacle": "The plan changed."}, "Done."),
         ],
     )
     (child,) = children(delegating, root)
     refused, _ = results(child)
-    assert json.loads(refused)["error"]["message"].startswith("plan_changed")
+    gone = "version 2 of the session's plan has none of your track's steps any more"
+    assert json.loads(refused)["error"]["message"].startswith(f"plan_changed: {gone}")
     (delegation_id,) = started(root)
     outcome = delegation(delegating, delegation_id)
     assert outcome.refused is not None
-    assert "plan_changed" in outcome.refused
-    assert "delegate the track again" in outcome.refused
+    assert gone in outcome.refused
+    assert "takes no progress any more" in json.dumps(delegating.gateway.children[1])
 
 
 async def test_a_track_must_be_of_the_active_plan(delegating: Harness) -> None:
@@ -455,3 +496,113 @@ async def test_a_reopened_tasks_new_grant_is_written_back_and_names_its_steps(
     finally:
         store.close()
     assert found == (ref.plan_id, 2, "tables")
+
+
+async def test_a_resumed_task_is_told_of_a_grant_its_predecessor_was_not_shown(
+    delegating: Harness,
+) -> None:
+    """A task's plan is revised while it runs, its track granted again at the new version
+    and written back; its run is interrupted before its fence's notice reaches its model.
+    The Resume's continuation starts from the request its blueprint kept, the grant its
+    brief gave: it is counted as shown that grant only, so it is told of the new one at
+    its first model call (the re-check of K4)."""
+    from types import SimpleNamespace
+
+    from sandbox_science.contracts import ExecutionContext
+    from sandbox_science.orchestrator.delegation.fence import ChildFence
+    from sandbox_science.orchestrator.delegation.records import Delegation
+    from sandbox_science.orchestrator.harness import _running_grant
+
+    ref = active_plan(delegating)
+    delegation_id = "dlg-" + "4" * 24
+    documents = delegating.documents()
+    store = ProjectStore(delegating.state)
+    try:
+        plans = SessionPlans(documents)
+        records = DelegationRecords(store.control)
+        records.start(
+            PROJECT,
+            "s",
+            Delegation(
+                delegation_id=delegation_id,
+                parent="20261128T100000000000Z-root",
+                run="20261128T100001000000Z-task",
+                kind="task",
+                brief={
+                    "task": "Tabulate a^16 mod 17.",
+                    "track": {"plan": ref.model_dump(mode="json"), "track_id": "tables"},
+                },
+                started_at=datetime(2026, 11, 28, 10, tzinfo=UTC),
+            ),
+        )
+        body = json.loads(json.dumps(TRACKED))
+        body["phases"][0]["steps"][0]["description"] = "Tabulate a^16 mod 17 in hexadecimal"
+        revised = plans.revise(
+            USER_PLANS, "revise", ref, PlanBody.model_validate_json(json.dumps(body)), "Hex."
+        )
+        records.grant_track(
+            PROJECT, "s", delegation_id, (revised.ref.plan_id, revised.ref.version), "tables"
+        )
+        snapshot = store.session_snapshot(PROJECT, "s")
+        context = ExecutionContext(
+            project_id=PROJECT, session_id="s", environment_id=snapshot.context.environment_id
+        )
+        admitted = SimpleNamespace(
+            request=SimpleNamespace(track=(ref, "tables"), delegation=delegation_id),
+            context=context,
+        )
+        stores = SimpleNamespace(projects=store, documents=documents)
+        grant = _running_grant(cast(Any, stores), cast(Any, admitted))
+        assert grant is not None
+        fence = ChildFence(
+            plans, store, context, run_id="20261128T110000000000Z-resumed", grant=grant
+        )
+        told = fence._track_notice()
+        assert told is not None, "the resumed task was not told of its track's new grant"
+        assert told.get("granted_again_at_version") == revised.ref.version, told
+        lines = cast(list[str], told.get("steps"))
+        assert any(line.startswith("table:") and "changed since" in line for line in lines), told
+    finally:
+        store.close()
+        documents.close()
+
+
+async def test_a_revision_that_changes_a_refused_track_step_asks_about_it_again(
+    delegating: Harness,
+) -> None:
+    """The task's blocked step is refused once for what it gave up; the user revises the
+    step's text, keeping its ID; the task, shown the change, records the step the same way
+    and is refused once more, for the step as it now is, and its next record is taken as
+    given (the second re-check of K4)."""
+    ref = active_plan(delegating)
+    changed = json.loads(json.dumps(TRACKED))
+    changed["phases"][0]["steps"][0]["description"] = "Tabulate a^16 mod 17 for a = 1..16"
+    blocked = call(
+        "track_progress",
+        step_id="table",
+        status="blocked",
+        note="The table was not made.",
+        tried=[
+            {
+                "method": "tabulating a = 1..16 in the kernel",
+                "limit": "the kernel's memory",
+                "set_by": "agent",
+            }
+        ],
+    )
+    root = await delegating.run(
+        "root",
+        [READ, Reply(calls=[on_track()]), wait(), READ, Reply("Done.")],
+        delegated=[
+            Reply(calls=[blocked]),
+            Reply(calls=[call("track_read")], before=_revising(delegating, ref, changed)),
+            Reply(calls=[blocked]),
+            Reply(calls=[blocked]),
+            *submitted(DONE, "Done."),
+        ],
+    )
+    (child,) = children(delegating, root)
+    first, again, last = answer(child, 0), answer(child, 2), answer(child, 3)
+    assert first["error"]["message"].startswith("left_undone:"), first
+    assert again.get("error", {}).get("message", "").startswith("left_undone:"), again
+    assert "error" not in last, last

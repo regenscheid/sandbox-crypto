@@ -185,7 +185,7 @@ def test_accept_delegation_returns_the_acceptance_not_the_outcome(store: Any) ->
     assert isinstance(files, list)
     assert [f["read"] for f in files] == [True, True, True]
     assert "unread" not in shown
-    assert "Accepted, which is final" in str(shown["closed"])
+    assert "Accepted: you took this result" in str(shown["closed"])
 
 
 def test_a_cancel_records_no_reads(store: Any) -> None:

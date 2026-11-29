@@ -1827,3 +1827,44 @@ async def test_a_resumed_tree_whose_sandbox_is_replaced_is_not_retried(
     assert "kind" not in transient, transient
     assert run != found["run"]
     assert starts != "recovery"
+
+
+async def test_a_finish_refused_once_is_taken_as_given_after_a_resume(
+    harness: Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A finish short of achieved that lacks its account of the work it gives up is
+    refused once for the plan and the run's research work (PD-10): the run is then
+    interrupted, the worker away past the window, and automatic recovery resumes it. The
+    Resume's attempt, the same work, finishes the same way and is taken as given, its
+    plan keeping what it lacked: a refusal is never given twice for one work, so a Resume
+    cannot hold a finish for good (the review of K4)."""
+    from .test_path_plan_tools import finishing, planned
+
+    async with arrangement(harness, tmp_path, "direct") as service:
+        case = Case(harness, service, monkeypatch)
+        await managed_claims(case)
+        await run_one(
+            case,
+            [
+                *planned(),
+                finishing("finish", ["The other cell."]),
+                Reply("Never.", before=lambda: worker_away(case)),
+            ],
+        )
+        claims = case.claims
+        assert claims is not None
+        claims.away = False
+        assert await what_starts_next(service) == "recovery"
+        await run_next(
+            case,
+            "recovery",
+            script=[finishing("finish-again", ["The other cell."]), Reply("Finished.")],
+        )
+        documents = harness.documents()
+        try:
+            current = SessionPlans(documents).current(USER_PLANS)
+        finally:
+            documents.close()
+    assert current is not None
+    assert current.head.status == "completed", current.head
+    assert any("step cells" in gap for gap in current.head.unaccounted), current.head

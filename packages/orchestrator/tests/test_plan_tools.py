@@ -1552,6 +1552,22 @@ async def test_a_plan_with_nothing_to_work_lets_the_answer_end_the_run(fixture, 
     else:
         ref, revision = await active(f)
         if finished == "abandoned":
+            # An abandon accounts for the work it leaves, as a finish short of achieved
+            # does (PD-10, the review of K4).
+            left = {
+                "item": "Step 0",
+                "step_id": "step-0",
+                "tried": [
+                    {
+                        "method": "none: it was not begun",
+                        "limit": "the plan was abandoned before the step began",
+                        "set_by": "agent",
+                    }
+                ],
+                "other_methods": [
+                    {"method": "step 0 as planned", "why_not": "not attempted: abandoned"}
+                ],
+            }
             await call(
                 f,
                 "plan_finish",
@@ -1561,6 +1577,12 @@ async def test_a_plan_with_nothing_to_work_lets_the_answer_end_the_run(fixture, 
                 expected_progress_cursor=0,
                 status="abandoned",
                 reason="The user changed course",
+                outcome={
+                    "status": "not_achieved",
+                    "summary": "The user changed course before the plan began.",
+                    "evidence": [],
+                    "remaining_work": [left],
+                },
             )
         else:
             done = "blocked" if finished == "blocked" else "completed"
@@ -1952,6 +1974,16 @@ def recorded(f, path="results/table.csv", data=b"n,t\n1,2\n", *, session="s", op
     return inventory, reference
 
 
+SKIPPED = {
+    "item": "Step 2",
+    "step_id": "step-2",
+    "tried": [{"method": "none: the step was not needed", "limit": "the request's scope",
+               "set_by": "agent"}],
+    "other_methods": [{"method": "running it anyway", "why_not": "not attempted: not needed"}],
+}  # fmt: skip
+"""An account of a skipped step, as a finish short of achieved gives it (``giving_up``)."""
+
+
 @pytest.mark.asyncio
 async def test_one_progress_call_finishes_a_step_and_starts_the_next(fixture):
     """Several steps in one call, and results that carry the next call's counters, so the
@@ -2024,10 +2056,11 @@ async def test_one_progress_call_finishes_a_step_and_starts_the_next(fixture):
         expected_status_revision=ended["plan"]["status_revision"],
         expected_progress_cursor=ended["plan"]["progress_cursor"],
         outcome={"status": "partially_achieved", "summary": "Two of three",
-                 "evidence": [], "remaining_work": ["Step 2"]},
+                 "evidence": [], "remaining_work": [SKIPPED]},
     )  # fmt: skip
     assert finished["plan"]["status"] == "completed"
     assert "open_steps" not in finished["plan"]
+    assert "remaining_work_incomplete" not in finished
 
 
 @pytest.mark.asyncio
@@ -2134,8 +2167,10 @@ async def test_evidence_by_path_pins_only_this_sessions_kept_revisions(fixture):
         return refused.value
 
     kept = await progress({"path": "results/meta.csv"}, "meta")
-    assert "keeps no bytes" in kept.message
-    assert "publish" in kept.message
+    # Its hash and size only, which nothing here can confirm: claimed by its ID, never
+    # advised to publish again, which would keep no more of it.
+    assert "keeps its hash and size only" in kept.message
+    assert "reference_id" in kept.message
     other = await progress({"path": "sessions/other/notes.csv"}, "other")
     assert "another session's area" in other.message
     shared = await progress({"path": "shared/common.csv"}, "shared")
@@ -2607,7 +2642,8 @@ async def test_only_the_platform_says_who_recorded_an_outcomes_evidence(fixture)
                 "expected_progress_cursor": cursor, "reason": "Done", "status": "abandoned",
                 "outcome": None} | ({"status": "completed", "outcome": {
                     "status": "not_achieved", "summary": "S", "evidence": evidence,
-                    "remaining_work": ["All"]}} if evidence is not None else {})  # fmt: skip
+                    "remaining_work": [{**SKIPPED, "step_id": "step-0"}]}}
+                    if evidence is not None else {})  # fmt: skip
 
     for op, evidence, match in (
         ("forged", [forged], "written_by is the platform's"),
@@ -2706,3 +2742,46 @@ async def test_changes_too_many_for_one_read_are_shown_in_parts_before_the_plan_
     assert sorted(seen) == sorted(f"step-{i}" for i in range(60))
     assert len(seen) == len(set(seen))
     await f.adapter.check_dispatch("effect")
+
+
+def test_a_users_chat_message_settles_a_limit_only_as_a_run_received_it(fixture) -> None:
+    """``settled_by`` by a chat message's ID names one the user wrote that a run of the
+    session received: delivered, never refused or held, and held by the run's archive as
+    the user's own words by the ledger's one rule, not merely by an author that is not the
+    platform's (the second re-check of K4)."""
+    from sandbox_science.orchestrator.notices import SUPERVISOR
+    from sandbox_science.orchestrator.runstate import RunState
+
+    f = fixture
+    run = "20261128T120000000000Z-run-settled"
+    state = RunState(f.projects.control)
+    for chat in ("m-user", "m-refused", "m-held", "m-unread"):
+        state.post("p", "s", chat, "Stop at the 16 GiB ceiling; do not go past it.", author="u")
+    state.post("p", "s", "m-platform", "Continue the research.", author=SUPERVISOR)
+    state.refuse("p", "s", ["m-refused"], "the session's budget is spent")
+    state.hold("p", "s", ["m-held"])
+    state.deliver("p", "s", ["m-user", "m-platform", "m-unread"], run)
+    # The run's archive holds two of those it received as its user messages.
+    with f.projects.control.write() as tx:
+        for position, chat in enumerate(("m-user", "m-platform"), start=1):
+            tx.sql.execute(
+                "INSERT INTO archive_messages (project, message_id, session, position, run, "
+                "created, role, kind, content, refs) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (
+                    "p",
+                    f"msg-{position:016x}",
+                    "s",
+                    position,
+                    run,
+                    "2026-11-28T12:00:00+00:00",
+                    "user",
+                    "user",
+                    "Stop at the 16 GiB ceiling; do not go past it.",
+                    json.dumps([chat]),
+                ),
+            )
+    settled = f.adapter._settled
+    assert settled("m-user")
+    assert settled("msg-0000000000000001")
+    for not_the_users in ("m-refused", "m-held", "m-unread", "m-platform", "m-unknown"):
+        assert not settled(not_the_users), not_the_users

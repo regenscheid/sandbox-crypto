@@ -264,7 +264,12 @@ async def test_hard_death_during_final_save_retains_truthful_delivery_and_outcom
         else:
             assert kept.ended == "failed"
             assert kept.stopped == "persistence_error"
-            assert kept.result is None
+            # Its submitted result is kept, marked as a failed run's (PD-19).
+            assert kept.result is not None
+            assert kept.result["verdict"] == "inconclusive"
+            marks = kept.result["set_by"]
+            assert isinstance(marks, dict), kept.result
+            assert marks.get("obstacle") == "platform", marks
             assert any("persistence not confirmed" in error for error in kept.errors)
         first = settlement.ledger.work("p", "C-1").records
         assert len(first) == 1

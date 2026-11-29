@@ -122,7 +122,10 @@ that the draft specification was previously approved with these exact fields.
 
 All current steps must have a matching current-intent assertion in a terminal
 status. `achieved` additionally requires every current step `completed` and no
-remaining work. Other outcomes require nonempty remaining work. `abandoned` is a
+remaining work. Other outcomes require nonempty remaining work, each item a text; the
+MAIN plan tools take each item an agent gives up as its account, what was tried with
+each attempt's limit and who set it and at least one other method, and keep it as that
+text (PD-10, [plan tools](ORCHESTRATOR-PROMPTS.md)). `abandoned` is a
 separate terminal workflow state with an attributed reason and retained progress;
 it carries no implicit success outcome. Terminal plans cannot receive further
 body/progress/status mutations; another plan is an explicit new publication.

@@ -117,8 +117,10 @@ LIMITS: Final = frozenset(
     {
         "turn_limit",
         "context_limit",
+        "memory_limit",
         "run_budget",
         "budget",
+        "gateway_budget",
         "runaway",
         "resource_pause",
         "resource_report",
@@ -128,9 +130,13 @@ LIMITS: Final = frozenset(
         "environment_time",
     }
 )
-"""The stops of a run at a limit, or by the runaway guard (PD-19): its delegation ends
+"""The stops of a run at a limit, its working memory's and the project's cost limit at the
+gateway among them, or by the runaway guard (PD-19): its delegation ends
 ``limit_reached``, and the answer of its report round, if it took one, is its report
 (RS-6f)."""
+UNKEPT: Final = frozenset({"cancelled", "interrupted", "pins_changed"})
+"""The stops whose delegation keeps no result: its parent's cancel, or an interruption a
+Resume continues (PD-39, PD-40)."""
 NO_SUBMISSION: Final = "the run ended without submitting a result"
 """The obstacle of the platform's result for a run that submitted none."""
 REPORT: Final = "report"
@@ -141,6 +147,9 @@ CAME: Final = {
 report at a limit, where no tool runs."""
 LIMIT_OBSTACLE: Final = "the run reached a limit ({limit}) before it ended"
 """The obstacle of a run's result at a limit, which the platform marks as its own."""
+FAILURE_OBSTACLE: Final = "the run failed ({stop}) after it submitted this result"
+"""The obstacle of a result its run submitted before it failed, which the platform marks
+as its own."""
 
 
 def _text(value: object, *, limit: int) -> object:
@@ -1697,18 +1706,22 @@ class Outcome(TurnHook):
 
     # --- The result the delegation keeps ------------------------------------------------
 
-    def kept(self, stopped: str = "answered") -> dict[str, JsonValue] | None:
+    def kept(self, stopped: str = "answered", failed: bool = False) -> dict[str, JsonValue] | None:
         """The result as the delegation keeps it, for a run that stopped as ``stopped``:
         the one that stands, a task's with the platform's mark over the child's status
         when deliverables were left out (PD-45), and its notes, when there are any
         (PD-18); at a limit, ``complete`` made ``partial`` with an obstacle naming the
         limit, both the platform's; without one, the platform's (``NO_SUBMISSION``). A run
-        that stopped otherwise, cancelled or interrupted, keeps none."""
-        if stopped != "answered" and stopped not in LIMITS:
+        that failed after it submitted a result, its model's error or refusal or the
+        harness's (``failed``), keeps it, marked as at a limit with an obstacle naming the
+        failure (PD-19, as amended 2026-11-28); one that failed without a result, or was
+        cancelled or interrupted (``UNKEPT``), keeps none."""
+        if stopped in UNKEPT:
             return None
-        limit = stopped if stopped in LIMITS else None
+        failure = failed or (stopped != "answered" and stopped not in LIMITS)
+        limit = stopped if stopped in LIMITS and not failure else None
         if self.result is None:
-            return self._platform(limit)
+            return None if failure else self._platform(limit)
         found: dict[str, JsonValue] = (
             cast(dict[str, JsonValue], self.result.model_dump(mode="json"))
             if isinstance(self.result, CheckResult)
@@ -1717,7 +1730,10 @@ class Outcome(TurnHook):
         marks = dict(self.marked or {})
         notes = list[JsonValue](self.notes)
         if limit is not None:
-            marks, noted = _limited(found, marks, limit)
+            marks, noted = _limited(found, marks, LIMIT_OBSTACLE.format(limit=limit))
+            notes.extend(noted)
+        elif failure:
+            marks, noted = _limited(found, marks, FAILURE_OBSTACLE.format(stop=stopped))
             notes.extend(noted)
         kept = {**found, **marks}
         if notes:
@@ -1883,16 +1899,17 @@ def _blocked(result: TaskResult, missing: Sequence[Asked]) -> dict[str, JsonValu
 
 
 def _limited(
-    found: Mapping[str, JsonValue], marks: dict[str, JsonValue], limit: str
+    found: Mapping[str, JsonValue], marks: dict[str, JsonValue], obstacle: str
 ) -> tuple[dict[str, JsonValue], list[JsonValue]]:
-    """The platform's mark over a result of a run stopped at ``limit``: ``complete`` made
-    ``partial`` (and a check's ``confirmed``, which only a complete check gives, made
-    ``inconclusive``), with an obstacle naming the limit, the child's own beside them; a
-    blocked result keeps its obstacle, and a note names the limit."""
+    """The platform's mark over a result of a run that did not end with its answer, at a
+    limit or by a failure after it submitted: ``complete`` made ``partial`` (and a check's
+    ``confirmed``, which only a complete check gives, made ``inconclusive``), with
+    ``obstacle`` naming the limit or the failure, the child's own beside them; a blocked
+    result keeps its obstacle, and a note gives ``obstacle``."""
     status = marks.get("status", found.get("status"))
     if status == "blocked":
-        return marks, [f"the run reached a limit ({limit}) before it ended"]
-    mark: dict[str, JsonValue] = {"obstacle": LIMIT_OBSTACLE.format(limit=limit)}
+        return marks, [obstacle]
+    mark: dict[str, JsonValue] = {"obstacle": obstacle}
     set_by: dict[str, JsonValue] = {"obstacle": "platform"}
     if status == "complete":
         mark |= {"status": "partial", "child_status": "complete"}
@@ -1905,6 +1922,23 @@ def _limited(
     return {**marks, **mark, "set_by": {**given, **set_by}}, []
 
 
+def failed_after(result: Mapping[str, JsonValue] | None, stop: str) -> dict[str, JsonValue] | None:
+    """A kept result as a run that then failed by ``stop`` keeps it (PD-19): the child's,
+    with the platform's marks of a failure over any it had (``_limited``); ``None`` for
+    none, or for the platform's result, since a run that failed submitted none."""
+    if result is None or by_platform(result):
+        return None
+    kept = dict(result)
+    obstacle = FAILURE_OBSTACLE.format(stop=stop)
+    marks, noted = _limited(kept, dict(kept), obstacle)
+    kept = {**kept, **marks}
+    if noted:
+        earlier = kept.get("platform_notes")
+        notes = list(cast(list[JsonValue], earlier)) if isinstance(earlier, list) else []
+        kept["platform_notes"] = [*notes, *(n for n in noted if n not in notes)]
+    return kept
+
+
 def by_platform(result: Mapping[str, JsonValue] | None) -> bool:
     """Whether a kept result is the platform's, written for a run that submitted none."""
     marked = result.get("set_by") if result is not None else None
@@ -1913,6 +1947,6 @@ def by_platform(result: Mapping[str, JsonValue] | None) -> bool:
 
 def result_of(outcome: Outcome, stopped: str, failed: bool) -> dict[str, JsonValue] | None:
     """The result a delegated run keeps (``Outcome.kept``): for a run that ended with its
-    answer, or at a limit, where a limit no longer discards a result; ``None`` for one
-    cancelled, interrupted or failed."""
-    return None if failed else outcome.kept(stopped)
+    answer, at a limit, or by a failure after it submitted one, which no longer discards
+    it; ``None`` for one cancelled or interrupted, or one that failed without a result."""
+    return outcome.kept(stopped, failed)
