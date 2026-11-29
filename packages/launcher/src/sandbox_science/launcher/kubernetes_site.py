@@ -492,6 +492,7 @@ def manager_settings(site: Site, bundle: BundleConfig) -> RuntimeManagerSettings
             keep=care.keep,
             size=care.size,
             longhorn_namespace=care.longhorn_namespace,
+            openshell_workspace=care.openshell_workspace,
         )
         if care is not None and sandboxes is not None
         else None

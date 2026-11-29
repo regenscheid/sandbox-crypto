@@ -126,6 +126,9 @@ class ManagerVolumes(Contract):
     longhorn_namespace: Label | None = "longhorn-system"
     """Where Longhorn's nodes and settings are, which room is counted from; None, room is
     not counted and only the retention runs first when the old volumes exceed ``keep``."""
+    openshell_workspace: Label | None = None
+    """The instance's OpenShell workspace: with it, only its claims are the runtime's, and the
+    volumes left before the history began are adopted; without it, none is."""
     api_url: Origin = "https://kubernetes.default.svc:443"
     token_file: Path = SERVICE_ACCOUNT / "token"
     ca_file: Path = SERVICE_ACCOUNT / "ca.crt"
@@ -134,6 +137,13 @@ class ManagerVolumes(Contract):
     @classmethod
     def _api(cls, value: str) -> str:
         return _origin(value)
+
+    @field_validator("openshell_workspace")
+    @classmethod
+    def _segment(cls, value: str | None) -> str | None:
+        if value is not None and "--" in value:
+            raise ValueError("an OpenShell workspace's name holds no '--'")
+        return value
 
 
 class ControlModels(BaseModel):

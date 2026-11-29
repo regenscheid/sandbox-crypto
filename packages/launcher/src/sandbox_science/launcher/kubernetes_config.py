@@ -608,10 +608,25 @@ class RuntimeVolumes(Model):
     longhorn_namespace: Name | None = "longhorn-system"
     """Where Longhorn's nodes and settings are, which room is counted from; None, room is not
     counted, and the retention runs first only when old runtime volumes are left."""
+    openshell_workspace: Name | None = None
+    """The instance's own OpenShell workspace, whose name OpenShell puts in the runtime's
+    claims (``workspace-<workspace>--<sandbox>``): with it, the admission policy and the
+    manager take only that workspace's claims, so another instance sharing the sandbox
+    namespace (D94) is out of reach, and the manager adopts the runtime volumes left before
+    it kept its history. Without it, any workspace's runtime claim is in the policy's reach,
+    and no leftover is adopted."""
     kubernetes_api: Annotated[tuple[Egress, ...], Field(min_length=1, max_length=8)]
     """The Kubernetes API server as the manager's Pod reaches it, each address on its own: its
     endpoints (the control plane's addresses, port 6443) and, for a CNI that matches before
     the Service's address is translated, the ``kubernetes`` Service's address (port 443)."""
+
+    @field_validator("openshell_workspace")
+    @classmethod
+    def one_segment(cls, workspace: str | None) -> str | None:
+        # OpenShell separates a routable name's segments with "--".
+        if workspace is not None and "--" in workspace:
+            raise ValueError("runtime_manager.volumes.openshell_workspace holds no '--'")
+        return workspace
 
     @field_validator("kubernetes_api")
     @classmethod

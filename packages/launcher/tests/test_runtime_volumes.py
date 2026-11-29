@@ -279,7 +279,7 @@ def test_volumes_that_are_not_the_runtimes_are_never_touched(tmp_path: Path) -> 
     other_instance = cluster.volume(runtime("f"), created=stamp(1), workspace="team-b")
     elsewhere = cluster.volume(runtime("a"), created=stamp(1))
     cluster.pvs[elsewhere]["spec"]["claimRef"]["namespace"] = "research"
-    volumes = Volumes(tmp_path, cluster, keep=0)
+    volumes = Volumes(tmp_path, cluster, keep=0, openshell_workspace=WORKSPACE)
     volumes.recorded(runtime("a"))
     report = volumes.make().run(CURRENT, delete=True)
     assert cluster.sent == []
@@ -366,7 +366,7 @@ def test_the_first_run_deletes_the_leftovers_of_before_the_history_on_another_no
     ]
     research = cluster.volume("ss-0123456789abcdef", created=stamp(2), on="node-b")
     foreign = cluster.volume(runtime("4"), created=stamp(3), on="node-b", workspace="team-b")
-    volumes = Volumes(tmp_path, cluster)
+    volumes = Volumes(tmp_path, cluster, openshell_workspace=WORKSPACE)
     volumes.history.start(CURRENT)  # a manager starting with the record made before
     report = volumes.make().run(CURRENT, delete=True)
     assert cluster.left() == {current, leftovers[2], research, foreign}
@@ -388,7 +388,7 @@ def test_a_leftover_made_after_the_history_began_is_not_adopted(tmp_path: Path) 
     cluster = FakeCluster()
     with_current(cluster)
     late = cluster.volume(runtime("9"), created=NOW.isoformat())
-    volumes = Volumes(tmp_path, cluster, keep=0)
+    volumes = Volumes(tmp_path, cluster, keep=0, openshell_workspace=WORKSPACE)
     volumes.history.start(CURRENT)
     volumes.make().run(CURRENT, delete=True)
     assert late in cluster.left()
@@ -989,3 +989,49 @@ def test_the_policy_admits_the_release_of_a_runtime_volume_and_nothing_else(
     status, said = cluster.dry_run(Change("PATCH", path, json.dumps([RELEASE, *extra]).encode()))
     assert status == 422
     assert POLICY_MESSAGE in said
+
+
+# The instance's OpenShell workspace, and the exact claims of its history (review S2)
+
+
+def test_a_runtime_volume_must_have_the_claim_its_history_recorded(tmp_path: Path) -> None:
+    """Another instance in the sandbox namespace (D94) has its own OpenShell workspace: a
+    volume of a recorded name under another workspace's claim is not this manager's."""
+    cluster = FakeCluster()
+    with_current(cluster)
+    ours = cluster.volume(runtime("a"), created=stamp(1))
+    theirs = cluster.volume(runtime("b"), created=stamp(2), workspace="team-b")
+    volumes = Volumes(tmp_path, cluster, keep=0)
+    volumes.recorded(runtime("a"), runtime("b"))
+    volumes.history.observed(runtime("b"), claim_of(runtime("b")), "pvc-earlier", "node-a")
+    report = volumes.make().run(CURRENT, delete=True)
+    assert cluster.patched() == [ours]
+    assert theirs in cluster.left()
+    assert [line.volume for line in report.deleted] == [ours]
+
+
+def test_with_a_workspace_only_its_claims_are_the_runtimes(tmp_path: Path) -> None:
+    cluster = FakeCluster()
+    with_current(cluster)
+    ours = cluster.volume(runtime("a"), created=stamp(1))
+    theirs = cluster.volume(runtime("b"), created=stamp(2), workspace="team-b")
+    volumes = Volumes(tmp_path, cluster, keep=0, openshell_workspace=WORKSPACE)
+    volumes.recorded(runtime("a"), runtime("b"))
+    volumes.make().run(CURRENT, delete=True)
+    assert cluster.patched() == [ours]
+    assert theirs in cluster.left()
+
+
+def test_without_the_workspace_setting_no_leftover_is_adopted(tmp_path: Path) -> None:
+    cluster = FakeCluster()
+    with_current(cluster)
+    leftovers = {
+        cluster.volume(runtime(letter), created=stamp(day)) for letter, day in (("1", 1), ("2", 5))
+    }
+    volumes = Volumes(tmp_path, cluster, keep=0)
+    volumes.history.start(CURRENT)
+    report = volumes.make().run(CURRENT, delete=True)
+    assert cluster.sent == []
+    assert leftovers <= cluster.left()
+    assert not report.deleted
+    assert not report.pending

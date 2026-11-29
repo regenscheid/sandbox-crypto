@@ -76,7 +76,8 @@ TOKEN_SECONDS = 3600
 VOLUMES = "runtime-volumes"
 """The suffix of the RBAC objects and the admission policy of the runtime's volumes."""
 RUNTIME_CLAIM = r"^workspace-[a-z0-9]([-a-z0-9]*[a-z0-9])?--ss-orch-[0-9a-f]{10}$"
-"""The workspace claim OpenShell makes for a runtime sandbox (``runtime_manager.volumes``)."""
+"""The workspace claim OpenShell makes for a runtime sandbox (``runtime_manager.volumes``), in
+any OpenShell workspace."""
 UNCHANGED_FIELDS = (
     "metadata.labels",
     "metadata.annotations",
@@ -955,7 +956,7 @@ def _volume_access(
     # The policy first: kubectl goes on past an object it cannot apply, so this order only
     # helps; the manager's dry run is what makes sure the policy is in force.
     items = [
-        *_volume_admission(config, sandboxes),
+        *_volume_admission(config, volumes, sandboxes),
         _object(config, "ServiceAccount", MANAGER, automountServiceAccountToken=False),
     ]
     role = {"apiGroup": RBAC, "kind": "Role", "name": f"{config.name}-{VOLUMES}"}
@@ -984,6 +985,14 @@ def _volume_access(
     return items
 
 
+def runtime_claim(workspace: str | None) -> str:
+    """The pattern of a runtime sandbox's workspace claim: in ``workspace`` alone, when the
+    instance names its own (``openshell_workspace``)."""
+    if workspace is None:
+        return RUNTIME_CLAIM
+    return rf"^workspace-{workspace}--ss-orch-[0-9a-f]{{10}}$"
+
+
 def volume_policy_rule(sandboxes: str, claim: str) -> tuple[str, ...]:
     """The admission policy's rule on the runtime manager's writes to PVs, one clause each: an
     update of a PV itself (never its status, never a deletion) that was Released with a
@@ -1009,7 +1018,9 @@ def volume_policy_rule(sandboxes: str, claim: str) -> tuple[str, ...]:
     )
 
 
-def _volume_admission(config: BundleConfig, sandboxes: str) -> list[dict[str, object]]:
+def _volume_admission(
+    config: BundleConfig, volumes: RuntimeVolumes, sandboxes: str
+) -> list[dict[str, object]]:
     """The admission policy on the manager's one write, which RBAC cannot narrow: of its
     writes to PVs, it admits only the release of a Released runtime workspace volume
     (``volume_policy_rule``). Without it a mistaken or compromised manager could set any
@@ -1017,7 +1028,8 @@ def _volume_admission(config: BundleConfig, sandboxes: str) -> list[dict[str, ob
     holds. It also matches status updates and deletions, so it holds if the rights grow; a
     field the rule reads that is missing is an error, which ``Fail`` makes a refusal."""
     account = f"system:serviceaccount:{config.namespace}:{config.name}-{MANAGER}"
-    released = " && ".join(f"({clause})" for clause in volume_policy_rule(sandboxes, RUNTIME_CLAIM))
+    rule = volume_policy_rule(sandboxes, runtime_claim(volumes.openshell_workspace))
+    released = " && ".join(f"({clause})" for clause in rule)
     policy = _cluster_object(
         config,
         "ValidatingAdmissionPolicy",

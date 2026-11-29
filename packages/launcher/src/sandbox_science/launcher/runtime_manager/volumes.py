@@ -22,10 +22,12 @@ settings the manager therefore looks at its runtime's volumes through the Kubern
   fewer than ``LOW_ROOM`` more, a look fails or old volumes are left.
 
 **A runtime volume** is a PV whose claim (``spec.claimRef``, in the sandbox namespace) is the
-one OpenShell makes for a runtime sandbox, ``workspace-<workspace>--<sandbox>``: of a sandbox
-the manager's own history records (``RuntimeHistory``), or, for a volume created before the
-manager began that history, of a runtime sandbox's name in the same OpenShell workspace as a
-claim of its own runtimes. A name pattern alone never makes one. The nodes the runtime may
+one OpenShell makes for a runtime sandbox, ``workspace-<workspace>--<sandbox>``, in the
+instance's OpenShell workspace when ``openshell_workspace`` names it: of a sandbox the
+manager's own history records (``RuntimeHistory``), under the very claim it recorded once it
+saw one; or, only with ``openshell_workspace``, a runtime claim of that workspace on a
+volume created before the manager began its history. A name pattern alone never makes one,
+and without the setting no volume left before the history is adopted. The nodes the runtime may
 land on are the Ready, schedulable nodes whose labels match its Kata profile's node selector
 and its RuntimeClass's, and whose taints the RuntimeClass tolerates; Longhorn's nodes say
 what room each has, counted as its replica scheduler counts it (``longhorn_fits``).
@@ -308,12 +310,25 @@ def _setting(api: Cluster, base: str, name: str) -> int:
     return value
 
 
-def current_volume(seen: Look, name: str) -> Current | None:
+def ours(claim: str | None, workspace: str | None) -> bool:
+    """Whether ``claim`` has the shape of OpenShell's workspace claim of a runtime sandbox, in
+    ``workspace`` when the instance names its own."""
+    sandbox = claim_sandbox(claim) if claim is not None else None
+    return (
+        claim is not None
+        and claim.startswith(CLAIM_PREFIX)
+        and sandbox is not None
+        and RUNTIME_SANDBOX.fullmatch(sandbox) is not None
+        and (workspace is None or workspace_of(claim) == workspace)
+    )
+
+
+def current_volume(seen: Look, name: str, workspace: str | None) -> Current | None:
     """The current runtime's claim, Bound, and its volume; None unless there is exactly one."""
     mine = [
         claim
         for claim in seen.claims
-        if _name(claim).startswith(CLAIM_PREFIX) and claim_sandbox(_name(claim)) == name
+        if ours(_name(claim), workspace) and claim_sandbox(_name(claim)) == name
     ]
     if len(mine) != 1:
         return None
@@ -332,32 +347,27 @@ def current_volume(seen: Look, name: str) -> Current | None:
 
 
 def runtime_rows(
-    seen: Look, history: History, current: str | None, workspaces: set[str]
+    seen: Look, history: History, current: str | None, workspace: str | None
 ) -> list[VolumeRow]:
     """The survey's leftover volumes that are previous runtime volumes: of a sandbox in the
-    history, or created before the history began and of a runtime sandbox's name in one of
-    ``workspaces``, the OpenShell workspaces of the runtime's own claims. A volume whose
-    reclaim policy is already Delete is going, and is left out."""
-    recorded = {entry.name for entry in history.runtimes}
+    history, under the very claim it recorded once it saw one; or, with the instance's
+    OpenShell ``workspace`` (and only with it), a runtime claim of that workspace on a volume
+    created before the history began. A volume whose reclaim policy is already Delete is
+    going, and is left out."""
+    recorded = {entry.name: entry for entry in history.runtimes}
     rows: list[VolumeRow] = []
     for row in seen.found.volumes:
-        sandbox = claim_sandbox(row.claim) if row.claim is not None else None
-        if (
-            row.claim is None
-            or sandbox is None
-            or sandbox == current
-            or not row.claim.startswith(CLAIM_PREFIX)
-            or not RUNTIME_SANDBOX.fullmatch(sandbox)
-        ):
+        if row.claim is None or not ours(row.claim, workspace):
             continue
+        sandbox = claim_sandbox(row.claim)
         spec = _dict(seen.pvs.get(row.volume, {}).get("spec"))
-        if spec.get("persistentVolumeReclaimPolicy") == "Delete":
+        if sandbox == current or spec.get("persistentVolumeReclaimPolicy") == "Delete":
             continue
-        if sandbox in recorded or (
-            row.created is not None
-            and row.created < history.since
-            and workspace_of(row.claim) in workspaces
-        ):
+        entry = recorded.get(sandbox or "")
+        if entry is not None:
+            if entry.claim is None or entry.claim == row.claim:
+                rows.append(row)
+        elif workspace is not None and row.created is not None and row.created < history.since:
             rows.append(row)
     return rows
 
@@ -682,7 +692,8 @@ class RuntimeVolumes:
         blocked: str | None,
         now: datetime,
     ) -> VolumeReport:
-        found = current_volume(seen, current.name) if current is not None else None
+        workspace = self.settings.openshell_workspace
+        found = current_volume(seen, current.name, workspace) if current is not None else None
         history = self.history.start(current)
         if current is not None and found is None:
             blocked = blocked or (
@@ -692,23 +703,13 @@ class RuntimeVolumes:
         if current is not None and found is not None:
             self.history.observed(current.name, found.claim, found.volume, found.node)
             history = self.history.start(current)
-        workspaces = {
-            name
-            for name in (
-                workspace_of(found.claim if found is not None else None),
-                *(workspace_of(entry.claim) for entry in history.runtimes),
-            )
-            if name is not None
-        }
-        rows = runtime_rows(
-            seen, history, current.name if current is not None else None, workspaces
-        )
+        rows = runtime_rows(seen, history, current.name if current is not None else None, workspace)
         decided = plan(rows, self.settings.keep)
         previous = {entry.name for entry in history.runtimes} - {current.name if current else ""}
         claimed = sorted(
             sandbox
             for claim in seen.claims
-            if _name(claim).startswith(CLAIM_PREFIX)
+            if ours(_name(claim), workspace)
             and (sandbox := claim_sandbox(_name(claim))) in previous
         )
         waiting = f"the claims of {', '.join(claimed)} still exist" if claimed else None

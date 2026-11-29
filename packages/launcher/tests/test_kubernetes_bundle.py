@@ -2779,3 +2779,20 @@ def test_the_admission_policy_also_matches_status_updates_and_deletions():
             "resources": ["persistentvolumes", "persistentvolumes/status"],
         }
     ]
+
+
+# The instance's OpenShell workspace (review S2)
+
+
+def test_the_policy_pins_the_instances_openshell_workspace():
+    rule = policy_rule(objects(configured(with_volumes(openshell_workspace="team-a"))))
+    pinned = 'oldObject.spec.claimRef.name.matches("^workspace-team-a--ss-orch-[0-9a-f]{10}$")'
+    assert rule == " && ".join(
+        f"({pinned if 'claimRef.name.matches' in clause else clause})" for clause in RULE
+    )
+
+
+@pytest.mark.parametrize("workspace", ["Team", "a--b", "-a", "a_b", "a" * 64])
+def test_an_openshell_workspace_that_is_no_dns_label_is_refused(workspace: str):
+    with pytest.raises(ValidationError):
+        configured(with_volumes(openshell_workspace=workspace))

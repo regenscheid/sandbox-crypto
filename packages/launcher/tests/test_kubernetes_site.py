@@ -1325,6 +1325,7 @@ def test_the_manager_looks_after_the_runtimes_volumes_only_when_the_bundle_says(
         bundle["runtime_manager"]["volumes"] = {
             "keep": 2,
             "size": "20Gi",
+            "openshell_workspace": "team-a",
             "kubernetes_api": [{"peer": {"cidr": "192.0.2.30/32"}, "ports": [6443]}],
         }
     (tmp_path / "inputs/bundle.toml").write_text(toml.dumps(bundle))
@@ -1337,6 +1338,7 @@ def test_the_manager_looks_after_the_runtimes_volumes_only_when_the_bundle_says(
     assert manager.volumes is not None
     assert manager.volumes.namespace == "research-runtimes"
     assert (manager.volumes.keep, manager.volumes.size) == (2, "20Gi")
+    assert manager.volumes.openshell_workspace == "team-a"
     assert manager.volumes.longhorn_namespace == "longhorn-system"
     # The client reads the token and the CA where the bundle mounts them.
     pod = next(
