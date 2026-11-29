@@ -234,7 +234,7 @@ class RuntimeManager:
         self.clock, self.poll = clock, poll
         self.health_interval, self.steady = health_interval, steady
         self.gateway_backoff, self.gateway_interval = gateway_backoff, gateway_interval
-        self.history = RuntimeHistory(self.root / "runtimes.json", clock)
+        self.history = RuntimeHistory(self.root / "runtimes.json", clock, warn=say)
         self.ownership = ManagerOwnership(self.root / "sandbox.json", self.history)
         self.instance = "instance-" + secrets.token_hex(16)
         configured = settings.volumes
@@ -337,7 +337,10 @@ class RuntimeManager:
     async def run(self) -> None:
         """Serve until ``stopping`` is set, then end the exec session; never delete."""
         self._wanted = self._attachable()
-        self.history.start(self.ownership.read())  # the record made before the history
+        try:
+            self.history.start(self.ownership.read())  # the record made before the history
+        except (LauncherError, ValueError) as exc:
+            say(f"warning: {error_text(exc)}; runtimes are not recorded until it is mended")
         (self.root / _CLAIMED).unlink(missing_ok=True)  # a dead process's request
         self._status("starting")  # names this process before the first reconcile
         serving = asyncio.create_task(self._serve())
@@ -907,7 +910,7 @@ class RuntimeManager:
             due = volumes.due(owned)
             blocked = (self._uncertain() or await self._confirmed(owned)) if due else None
             report = await asyncio.to_thread(volumes.run, owned, delete=due, blocked=blocked)
-        except (LauncherError, OSError, ValueError) as exc:
+        except (LauncherError, OSError, ValueError, TypeError, RecursionError) as exc:
             report = VolumeReport(at=self.clock.now(), error=error_text(exc)[:512])
         if report.waiting is not None:  # a replaced runtime's claim, most likely still going
             soon = self.clock.monotonic() + WAITING_RETRY

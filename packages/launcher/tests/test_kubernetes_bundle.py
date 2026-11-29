@@ -2645,10 +2645,23 @@ def test_without_runtime_volumes_no_pod_has_kubernetes_authority():
         item
         for item in items
         if item["kind"]
-        in ("ServiceAccount", "Role", "RoleBinding", "ClusterRole", "ClusterRoleBinding")
+        in (
+            "ServiceAccount",
+            "Role",
+            "RoleBinding",
+            "ClusterRole",
+            "ClusterRoleBinding",
+            "ValidatingAdmissionPolicy",
+            "ValidatingAdmissionPolicyBinding",
+        )
     ]
     for component in ("app", "pool", "runtime-manager"):
-        assert "serviceAccountName" not in pod(items, component)
+        spec = pod(items, component)
+        assert "serviceAccountName" not in spec
+        assert spec["automountServiceAccountToken"] is False
+        assert all("projected" not in volume for volume in spec["volumes"])
+        for container in spec["containers"]:
+            assert all(mount["name"] != "kubernetes-api" for mount in container["volumeMounts"])
     egress = _policy("research-runtime-manager")["egress"]
     assert all("ipBlock" not in peer for rule in egress for peer in rule["to"])
 
@@ -2816,3 +2829,10 @@ def test_the_policy_pins_the_instances_openshell_workspace():
 def test_an_openshell_workspace_that_is_no_dns_label_is_refused(workspace: str):
     with pytest.raises(ValidationError):
         configured(with_volumes(openshell_workspace=workspace))
+
+
+def test_the_runtime_volumes_section_is_noticed_with_what_it_grants():
+    (notice,) = [n for n in notices(configured(with_volumes())) if "runtime_manager.volumes" in n]
+    for said in ("cluster-wide", "patch", "PersistentVolumes", "admission policy", "1.30"):
+        assert said in notice
+    assert not [n for n in notices(configured()) if "runtime_manager.volumes" in n]

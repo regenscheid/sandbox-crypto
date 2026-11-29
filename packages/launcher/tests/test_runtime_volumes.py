@@ -703,6 +703,18 @@ class _Api(http.server.BaseHTTPRequestHandler):
             )
         elif self.path == "/api/v1/persistentvolumes?limit=500&continue=next%2F1":
             self._answer(200, {"items": [{"metadata": {"name": "pv-2"}}], "metadata": {}})
+        elif self.path == "/api/v1/deep":
+            body = b"[" * 100_000 + b"]" * 100_000
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif self.path == "/api/v1/deep-refusal":
+            body = b'{"message": ' + b"[" * 100_000 + b"]" * 100_000 + b"}"
+            self.send_response(403)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
         elif self.path == "/apis/longhorn.io":
             self._answer(
                 200,
@@ -1059,3 +1071,29 @@ def test_a_look_reads_no_pod_or_job(tmp_path: Path) -> None:
         "/settings/" not in path or path.rsplit("/", 1)[1] in LONGHORN_SETTINGS
         for path in cluster.calls
     )
+
+
+# What no answer or record may do: end the manager's serve loop (review N1)
+
+
+def test_a_deeply_nested_answer_is_a_failed_call(api: Any) -> None:
+    client, _ = api
+    with pytest.raises(ClusterError, match="nested"):
+        client.get("/api/v1/deep")
+    with pytest.raises(ClusterError, match="HTTP 403"):
+        client.get("/api/v1/deep-refusal")
+
+
+def test_a_creation_time_without_a_time_zone_is_a_failed_look(tmp_path: Path) -> None:
+    cluster = FakeCluster()
+    with_current(cluster)
+    naive = cluster.volume(runtime("a"), created="2026-11-01T00:00:00")
+    cluster.volume(runtime("b"), created=stamp(2))
+    volumes = Volumes(tmp_path, cluster, keep=0, openshell_workspace=WORKSPACE)
+    volumes.history.start(CURRENT)
+    volumes.history.recorded(Owned(runtime("b"), "id-b"), CURRENT)
+    report = volumes.make().run(CURRENT, delete=True)
+    assert report.error is not None
+    assert "time zone" in report.error
+    assert cluster.sent == []
+    assert naive in cluster.left()

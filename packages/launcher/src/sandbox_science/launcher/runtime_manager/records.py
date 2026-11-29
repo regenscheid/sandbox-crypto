@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Literal, NamedTuple, Self, cast
@@ -145,7 +146,11 @@ class ManagerOwnership:
         else:
             kept = self.creating.model_dump() if self.creating is not None else {}
         if self.history is not None:
-            self.history.recorded(owned, self.read())
+            try:
+                self.history.recorded(owned, self.read())
+            except (LauncherError, ValueError) as exc:
+                # Only the volume care decides with it, and it refuses to while it is unread.
+                self.history.warn(f"warning: {exc}; {owned.name} is not recorded in it")
         record = {"name": owned.name, "id": owned.id, **kept}
         write_private(self.path, json.dumps(record) + "\n")
 
@@ -258,12 +263,17 @@ class RuntimeHistory:
     """Every runtime sandbox name the manager has recorded, oldest first, beside
     ``sandbox.json``, which holds only the current one."""
 
-    def __init__(self, path: Path, clock: Clock = SYSTEM_CLOCK) -> None:
-        self.path, self.clock = path, clock
+    def __init__(
+        self, path: Path, clock: Clock = SYSTEM_CLOCK, warn: Callable[[str], None] = print
+    ) -> None:
+        self.path, self.clock, self.warn = path, clock, warn
 
     def read(self) -> History | None:
-        data = read_bounded(self.path, _LIST_BYTES)
-        return None if data is None else History.model_validate_json(data)
+        try:
+            data = read_bounded(self.path, _LIST_BYTES)
+            return None if data is None else History.model_validate_json(data)
+        except (LauncherError, ValueError) as exc:
+            raise LauncherError(f"runtimes.json cannot be read: {exc}") from None
 
     def _save(self, history: History) -> None:
         write_private(self.path, history.model_dump_json() + "\n")

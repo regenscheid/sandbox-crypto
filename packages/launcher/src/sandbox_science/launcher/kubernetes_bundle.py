@@ -1265,15 +1265,23 @@ def _alert_config_map(config: BundleConfig, alerts: Alerts) -> dict[str, object]
 
 
 def notices(config: BundleConfig) -> tuple[str, ...]:
-    """What ``render`` leaves out of a valid configuration, in plain words, for the operator
-    to read beside the rendered bundle."""
+    """What ``render`` leaves out of a valid configuration, or grants beyond the usual, in
+    plain words, for the operator to read beside the rendered bundle."""
+    found: list[str] = []
     if _trim_left_out(config):
-        return (
+        found.append(
             "the cache-trim job was left out: [maintenance] names no read-only "
             "storage_credentials, so the control cache is not trimmed until it does, and "
-            "never with control's writer key (docs/KUBERNETES-BUNDLE.md#cache-trimming-opt-in)",
+            "never with control's writer key (docs/KUBERNETES-BUNDLE.md#cache-trimming-opt-in)"
         )
-    return ()
+    if config.runtime_manager.volumes is not None:
+        found.append(
+            "[runtime_manager.volumes] grants the runtime manager a cluster-wide patch on "
+            "PersistentVolumes, which only its admission policy narrows: it needs Kubernetes "
+            "1.30 or later, and is applied and checked first "
+            "(docs/KUBERNETES-BUNDLE.md#the-runtimes-workspace-volumes)"
+        )
+    return tuple(found)
 
 
 def render(config: BundleConfig) -> dict[str, object]:

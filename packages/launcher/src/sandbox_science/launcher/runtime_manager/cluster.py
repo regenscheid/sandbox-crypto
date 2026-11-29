@@ -31,6 +31,8 @@ PAGE = 500
 """Items asked for in one page of a list."""
 MAX_ITEMS = 5000
 """The most items of one list the client reads; a longer list is refused."""
+MAX_DEPTH = 64
+"""The deepest an answer's JSON may nest; a Kubernetes object nests far less."""
 _TOKEN_BYTES = 16 * 1024
 _PATH = re.compile(r"/(?:api|apis)(?:/[A-Za-z0-9][A-Za-z0-9._-]{0,252})+")
 
@@ -80,11 +82,38 @@ def _token(path: Path) -> str:
     return token
 
 
+def _parse(data: bytes) -> object:
+    """``data`` as JSON, None when it is none. Refused when it nests deeper than ``MAX_DEPTH``:
+    the parser recurses, and an answer nested far enough would end the manager's serve loop."""
+    depth = 0
+    quoted = escaped = False
+    for byte in data:
+        if quoted:
+            if escaped:
+                escaped = False
+            elif byte == 0x5C:  # a backslash escapes the next byte
+                escaped = True
+            elif byte == 0x22:
+                quoted = False
+        elif byte == 0x22:
+            quoted = True
+        elif byte in (0x5B, 0x7B):
+            depth += 1
+            if depth > MAX_DEPTH:
+                raise ClusterError(f"the Kubernetes API's answer is nested over {MAX_DEPTH} deep")
+        elif byte in (0x5D, 0x7D):
+            depth -= 1
+    try:
+        return json.loads(data)
+    except (ValueError, RecursionError):
+        return None
+
+
 def _said(data: bytes) -> str:
     """The API's own message in a refusal (a ``Status`` object's), shortened."""
     try:
-        value: object = json.loads(data)
-    except ValueError:
+        value = _parse(data)
+    except ClusterError:
         return ""
     message = cast(dict[str, object], value).get("message") if isinstance(value, dict) else None
     return f": {' '.join(message.split())[:300]}" if isinstance(message, str) and message else ""
@@ -136,10 +165,7 @@ class KubernetesApi:
             return None
         if status != 200:
             raise ClusterError(f"GET {path[:200]} answered HTTP {status}{_said(data)}")
-        try:
-            value: object = json.loads(data)
-        except ValueError:
-            value = None
+        value = _parse(data)
         if not isinstance(value, dict):
             raise ClusterError(f"GET {path[:200]} answered no object")
         return cast(dict[str, object], value)

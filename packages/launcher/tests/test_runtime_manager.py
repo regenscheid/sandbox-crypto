@@ -1437,3 +1437,22 @@ async def test_a_cluster_without_the_admission_policy_has_no_runtime_volume_dele
         assert site.volumes()["retained"] is None
     assert cluster.sent == []
     assert claims_left(cluster) == {claim_of(name) for name in names}
+
+
+@pytest.mark.parametrize("section", [False, True])
+async def test_a_corrupt_history_never_stops_the_manager(site: Site, section: bool) -> None:
+    """Without the section the history only informs, so a corrupt one is a warning; with it,
+    every look fails and nothing is deleted until it is fixed."""
+    cluster = FakeCluster(follow=site.state)
+    private_dir(site.root)
+    (site.root / "runtimes.json").write_text("{not json")
+    (site.root / "runtimes.json").chmod(0o600)
+    changes: dict[str, Any] = {"volumes": VOLUMES} if section else {}
+    async with serving(site.manager(cluster=cluster, **changes)) as manager:
+        await runtimes(site, manager, 1)
+        await eventually(running(site))
+        if section:
+            await eventually(noted(site, "volumes"))
+            assert "runtimes.json" in site.status()["note"]
+    assert cluster.sent == []
+    assert (site.root / "runtimes.json").read_text() == "{not json"

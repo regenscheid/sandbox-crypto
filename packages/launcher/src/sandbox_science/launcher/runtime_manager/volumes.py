@@ -365,6 +365,8 @@ def runtime_rows(
         spec = _dict(seen.pvs.get(row.volume, {}).get("spec"))
         if sandbox == current or spec.get("persistentVolumeReclaimPolicy") == "Delete":
             continue
+        if row.created is not None and row.created.tzinfo is None:
+            raise ValueError(f"{row.volume}'s creation time carries no time zone")
         entry = recorded.get(sandbox or "")
         if entry is not None:
             if entry.claim is None or entry.claim == row.claim:
@@ -649,7 +651,8 @@ class RuntimeVolumes:
             seen = look(api, self.settings, self.profile, now)
             self.settle(seen, now)
             report = self._decide(api, seen, current, delete, blocked, now)
-        except (LauncherError, OperationError, ValueError) as exc:
+        except (LauncherError, OperationError, ValueError, TypeError, RecursionError) as exc:
+            # Whatever the cluster or a record holds, a look that cannot decide fails alone.
             report = VolumeReport(at=now, error=error_text(exc)[:512])
         if (
             delete
