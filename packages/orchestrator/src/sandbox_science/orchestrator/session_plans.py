@@ -328,7 +328,7 @@ def carried_steps(
     index, and the steps it names), by ID and text, each with every entry that names it;
     a step already completed (``done``) is carried nowhere. An entry that names no step,
     or a step ``body`` lacks, is refused, every time: its carrying could not be checked
-    where it lands (the final re-check of K4)."""
+    where it lands."""
     steps = {step.step_id: step for phase in body.phases for step in phase.steps}
     found: dict[str, CarriedStep] = {}
     for entry, named in sorted(entries.items()):
@@ -1347,7 +1347,7 @@ class SessionPlans:
         does not hold (with ``None``, no plan was made: all of them) as given up without an
         account: the abandoned plan's next status change, its status kept, each step in
         ``unaccounted`` and its outcome's words for it corrected, so that the record never
-        says carried of a step no plan took on (PD-10, the final re-check of K4). The new
+        says carried of a step no plan took on (PD-10). The new
         head, kept; ``None`` when no step is left so."""
         left = self._carried_left(db, authority.scope, head, body)
         if not left or head.outcome is None:

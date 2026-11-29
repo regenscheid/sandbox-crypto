@@ -289,7 +289,7 @@ class RunRecord(Contract):
     """Each answered model call's usage, in order; older records have none. Empty when
     the calls outgrew the record's inline bound: the run's stored history keeps every
     one, and ``stored_history`` says how many and where (``collections.usage``). Never
-    written ``None`` (the review of lane K5); a reader takes one as an empty list."""
+    written ``None``; a reader takes one as an empty list."""
     summaries: dict[Identifier, JsonValue] = Field(default_factory=dict[Identifier, JsonValue])
     """What a source reported at the run's end, such as the consistency review's outcome."""
     final_text: str | None = None

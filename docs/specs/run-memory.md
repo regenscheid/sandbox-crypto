@@ -18,7 +18,7 @@ calibration of a view's characters per token, and the workspace's run view, whic
 how many calls the stored history keeps. A record's `usage` is never `null`: SQLite's
 `json_each` reads a null as one call, which every usage count would add as a call of no
 model, and code before 2026-11-28 rejects the record; the readers still take a null as
-an empty list (the review of lane K5, 2026-11-28).
+an empty list.
 Saving validates and serializes bounded metadata, then acknowledges deliveries in
 bounded pages only after the final record commits. Recovery follows the same pages.
 No persistence failure permits further model/tool dispatch.

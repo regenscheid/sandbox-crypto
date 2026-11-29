@@ -505,7 +505,7 @@ async def test_a_resumed_task_is_told_of_a_grant_its_predecessor_was_not_shown(
     and written back; its run is interrupted before its fence's notice reaches its model.
     The Resume's continuation starts from the request its blueprint kept, the grant its
     brief gave: it is counted as shown that grant only, so it is told of the new one at
-    its first model call (the re-check of K4)."""
+    its first model call."""
     from types import SimpleNamespace
 
     from sandbox_science.contracts import ExecutionContext
@@ -573,7 +573,7 @@ async def test_a_revision_that_changes_a_refused_track_step_asks_about_it_again(
     """The task's blocked step is refused once for what it gave up; the user revises the
     step's text, keeping its ID; the task, shown the change, records the step the same way
     and is refused once more, for the step as it now is, and its next record is taken as
-    given (the second re-check of K4)."""
+    given."""
     ref = active_plan(delegating)
     changed = json.loads(json.dumps(TRACKED))
     changed["phases"][0]["steps"][0]["description"] = "Tabulate a^16 mod 17 for a = 1..16"

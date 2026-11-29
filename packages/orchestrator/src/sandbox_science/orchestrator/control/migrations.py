@@ -4357,7 +4357,7 @@ _REROOTED: Final = (
 in the order hand-overs were written (their rowid, which the table's no-delete trigger
 keeps rising), whichever delegation of the work names it: a work's delegations, a Resume's
 continuation among them, each number their own hand-overs from 1, so a number does not
-order them (the second re-check of K4)."""
+order them."""
 
 
 def _handovers(schema: Schema) -> None:

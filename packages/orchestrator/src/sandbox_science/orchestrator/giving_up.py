@@ -146,7 +146,7 @@ def step_key(step_id: str, *text: str) -> str:
     """The key a refusal of work given up keeps for plan step ``step_id``: its ID and a
     digest of its text as the plan's version gives it (``text``: its title, description
     and evidence standard), so that a revision that changes the step, keeping its ID, is
-    asked about once more (the second re-check of K4)."""
+    asked about once more."""
     digest = hashlib.sha256("\0".join(text).encode()).hexdigest()[:16]
     return f"step:{step_id}:{digest}"
 

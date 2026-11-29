@@ -1554,7 +1554,7 @@ async def test_a_plan_with_nothing_to_work_lets_the_answer_end_the_run(fixture, 
         ref, revision = await active(f)
         if finished == "abandoned":
             # An abandon accounts for the work it leaves, as a finish short of achieved
-            # does (PD-10, the review of K4).
+            # does (PD-10).
             left = {
                 "item": "Step 0",
                 "step_id": "step-0",
@@ -2707,7 +2707,7 @@ def test_a_users_chat_message_settles_a_limit_only_as_a_run_received_it(fixture)
     """``settled_by`` by a chat message's ID names one the user wrote that a run of the
     session received: delivered, never refused or held, and held by the run's archive as
     the user's own words by the ledger's one rule, not merely by an author that is not the
-    platform's (the second re-check of K4)."""
+    platform's."""
     from sandbox_science.orchestrator.notices import SUPERVISOR
     from sandbox_science.orchestrator.runstate import RunState
 
@@ -2749,7 +2749,7 @@ def test_a_users_chat_message_settles_a_limit_only_as_a_run_received_it(fixture)
 async def test_a_halted_runs_closing_neither_holds_nor_gives_up_carried_steps(fixture) -> None:
     """A run a hook halted closes with no turn to take: the plans hook neither holds its
     answer for the steps its abandoned plan carried, nor gives them up, which stay carried,
-    as after a crash, for the next main run's answer (the final re-check of K4)."""
+    as after a crash, for the next main run's answer."""
     f = fixture
     ref, revision = await active(f)
     await record(f, ref, revision, "step-0", 0, "blocked", "blocked")

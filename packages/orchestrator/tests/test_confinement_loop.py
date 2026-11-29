@@ -269,7 +269,7 @@ async def test_the_host_tells_its_hooks_of_each_committed_result_without_a_round
     """``TurnHook.tool_committed`` through a confined attempt: the host tells its hooks of
     each tool result as it commits what the runtime sends, a call that did not run among
     them, with the record it keeps; a hook that keeps its bookkeeping there, as the fold
-    lifecycle does, is asked nothing per result (the review of lane K5)."""
+    lifecycle does, is asked nothing per result."""
     script = [
         Reply(calls=[call("shell", script="printf one"), call("no_such_tool")]),
         Reply("Done."),

@@ -771,7 +771,7 @@ async def _ended_job(recording: Recording, script: str) -> tuple[JobTools, str]:
 async def test_a_jobs_file_its_background_recording_left_with_its_hash_keeps_its_bytes(
     recording: Recording, busy_at: str
 ) -> None:
-    """An ended job's files are recorded in the background (lane K7) and can meet slots
+    """An ended job's files are recorded in the background and can meet slots
     other transfers hold, at the room check or, taken meanwhile, at the reservation,
     whose refusal says retrying helps. The file is not left out: it is recorded by its
     hash and waits as a call's does, and the run's next recording point keeps its bytes,
@@ -811,7 +811,7 @@ async def test_a_recording_cancelled_mid_transfer_leaves_no_slot_held(
     recording: Recording, worker: tuple[str, Channel]
 ) -> None:
     """A run that is stopped cancels the background recording of an ended job's files at
-    its lease exit (lane K7), here while a file's transfer is under way. The cancel
+    its lease exit, here while a file's transfer is under way. The cancel
     detaches the recording, not the publisher's owned transfer, which the run's close
     waits for: once the transfer ends, failing here, its reservation is released, as
     nothing was installed, so no slot stays held."""
@@ -1125,7 +1125,7 @@ async def test_a_recording_point_keeps_a_bounded_number_of_bytes(
 async def test_two_recording_points_at_once_keep_a_waiting_file_once(
     recording: Recording,
 ) -> None:
-    """A job's files recorded in the background (lane K7) and a call's own recording can
+    """A job's files recorded in the background and a call's own recording can
     be two recording points at once: a file that waits is kept by one of them, once."""
     busy = _busy(recording)
     await recording.call("write_file", path="table.txt", content="8 8\n")

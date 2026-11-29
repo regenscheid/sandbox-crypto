@@ -683,7 +683,7 @@ def _awaiting(db: sqlite3.Connection, project: str, session: str, delegation: st
     refused, when its task returned to an earlier tree and awaits review there, and this
     run could take it over: that only a direct child takes a message, and both ways to
     continue its work from this run, the take-over (``take_over``) or a new ``delegate``
-    whose references name its result files (the second re-check of K4)."""
+    whose references name its result files."""
     return (
         f"only a direct child may receive a message: {delegation} is a task an earlier run "
         "of this session delegated, which returned and awaits review there, so nothing was "
@@ -884,7 +884,7 @@ class AgentMailbox(TurnHook):
             )
             reopener = self.reopener
             # What the message's own checks would refuse is refused before an environment
-            # is made for the reopening it may bring (the re-check of K4).
+            # is made for the reopening it may bring.
             await threaded(
                 self.store.check_child,
                 project,

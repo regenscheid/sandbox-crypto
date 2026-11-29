@@ -135,7 +135,7 @@ def test_a_result_is_kept_with_any_ending_but_a_cancel_or_an_interruption(
     """The store keeps the result its outcome is written with, whatever the ending but a
     cancel or an interruption, which keep none however they are written (control store
     version 96, PD-19): the outcome decides which keep one (``Outcome.kept``), and the
-    records and the store's checks hold to it (the review of K4). A result that is no
+    records and the store's checks hold to it. A result that is no
     JSON object is still refused."""
 
     async def unused(child: Child, stop: asyncio.Event) -> ChildEnd:

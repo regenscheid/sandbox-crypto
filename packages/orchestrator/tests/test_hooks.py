@@ -99,8 +99,8 @@ def test_the_notices_ride_beside_a_result_and_never_cut_it(toolbox_cut: bool) ->
     """The notices riding on a result go beside it, within half the output limit, and
     never cut it, however long the two are together: the model gets what the tool returned
     as the toolbox bounded it, and the record keeps the toolbox's own cut, if it made one,
-    as it was, so the read register counts what the result read (CM-12; the review of lane
-    K5). A notice past that half is not attached (above)."""
+    as it was, so the read register counts what the result read (CM-12). A notice past
+    that half is not attached (above)."""
     returned = "".join(chr(ord("a") + n % 26) for n in range(40_000))
     text, record = returned[:30_000], {}
     if toolbox_cut:

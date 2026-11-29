@@ -598,7 +598,7 @@ async def test_watcher_failure_and_cancellation_preserve_reserved_input(
 ) -> None:
     """A failed check writes its call's outcome once, the note's answer, and a cancelled
     one once, the failure marker; the service's log names the error's class, never its
-    text, which can quote the gateway (the review of lane K5)."""
+    text, which can quote the gateway."""
     entered = asyncio.Event()
 
     class Model:

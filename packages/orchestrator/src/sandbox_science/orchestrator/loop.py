@@ -701,9 +701,8 @@ def attach_notices(
     The tool groups the attached notices make relevant are loaded; a notice not attached
     loads none. The result is never cut to make room: the notices ride beside it, at most
     half of ``limit`` together, so the model gets what the tool returned as the toolbox
-    bounded it, and the read register and a check's reads count what it read (CM-12; the
-    review of lane K5). A notice past that half is not attached, and waits as its source
-    says (``_attach``)."""
+    bounded it, and the read register and a check's reads count what it read (CM-12). A
+    notice past that half is not attached, and waits as its source says (``_attach``)."""
     if outcome.whole:
         return
     extra: dict[str, object] = {}

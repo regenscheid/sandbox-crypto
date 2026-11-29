@@ -114,8 +114,8 @@ def ended_delegations(
     task's results each on their own (PD-46). A result is below the run when the parent
     it was returned to is the run or any run of a delegation below it: for a task a later
     main run took over, the run that held it when it returned each result up to the
-    hand-over's, and only the later ones to its parent now (PD-46 as built, the second
-    re-check of K4), so that each tree's review takes in its own task's work."""
+    hand-over's, and only the later ones to its parent now (PD-46 as built), so that each
+    tree's review takes in its own task's work."""
     with store.documents.control.read() as tx:
         rows = tx.sql.execute(
             "SELECT delegation_id,parent,run FROM delegations WHERE project_id=? "

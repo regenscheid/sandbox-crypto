@@ -1241,8 +1241,8 @@ class Judging:
 async def test_a_result_kept_by_its_hash_and_read_by_the_agent_is_neither_missing_nor_verified(
     tmp_path: Path,
 ) -> None:
-    """Lane K1's case (CR-49 as amended): the run's result file was kept by its hash only,
-    and the agent read all of it. The reviewer is told that the revision exists, that its
+    """CR-49 as amended: the run's result file was kept by its hash only, and the agent
+    read all of it. The reviewer is told that the revision exists, that its
     missing bytes are no sign it was faked or never written, so no finding, and that the
     agent's read is the agent's report, never a mechanical check, which its read says too;
     without a read the file is not verifiable from the record, a note at most. The review
@@ -1306,7 +1306,7 @@ def test_the_final_rubric_asks_an_answer_short_of_its_goal_for_its_account() -> 
     the run gave it, as ``plan_finish`` asks for it: what was tried, what stopped each
     attempt and who set that limit, another method or that it was not attempted; a limit
     of the user's needs the user's say only when the user could lift it, nothing the user
-    said settles it and the run could ask. An account's ``settled_by`` (lane K4) names
+    said settles it and the run could ask. An account's ``settled_by`` names
     the user's message that settles it: such a statement once the reviewer finds the
     message in the request item, and the user's, and it does settle the limit."""
     final = " ".join(RUBRIC[RUBRIC.index("A final review") :].split())

@@ -30,7 +30,7 @@ trigger and applied after ``plan_finish`` broke the final answer's cache (``fold
 applied a kept fold at any safe point, ``320-324`` began one), loaded skill bodies
 dropped without a word (``skills/tool.py:318-325``), a watcher failure with no cause
 (``jobs.py:1061-1080``), and ``usage: []`` for usage the stored history kept
-(``harness.py:730``); and one the reviews found: a read the riding notices cut, recorded
+(``harness.py:730``); and one more: a read the riding notices cut, recorded
 whole (``loop.py:716-723``, ``reads.py:97``).
 """
 
@@ -459,7 +459,7 @@ async def test_a_run_that_works_on_after_its_finish_folds_with_its_narrative(
     message does, or a child that submitted early, folds as a working run does: its
     first call that does work ends the finish's wait, so the fold that is then due begins
     with its narrative under the wall, rather than waiting at each safe point and folding
-    skeleton-only at the wall (the review of lane K5). The control has no finish."""
+    skeleton-only at the wall. The control has no finish."""
     harness.gateway.per_token = 4.0
     agent_plan(harness, active=True)
     seed(harness, UNDER)
@@ -622,7 +622,7 @@ async def test_the_engine_is_told_why_the_run_is_closing(row: Reasons) -> None:
 def test_the_lifecycle_hook_asks_a_confined_run_nothing_per_tool_result() -> None:
     """It reads the run's tool results as the host commits them (``tool_committed``), not
     over a round trip of its own: a confined run asks it only when a reply returns, as it
-    did before the closing rule (the review of lane K5)."""
+    did before the closing rule."""
     hook = FoldLifecycle(Recording())
     assert [name for name in HOOK_ASKS if overrides(hook, name)] == ["model_returned"]
 
@@ -758,10 +758,10 @@ async def test_a_fold_says_which_loaded_skills_it_took(
 ) -> None:
     """CM-29b, SK-12, SK-38: a body a fold or a stub takes out of the view is named in every
     state block from then on, with its revision, as loading whole again, until a load gives
-    it again: at a safe point that folds again and again, and at a later run's start (the
-    review of lane K5), and each fold's record lists it; loading it again gives it whole. A
-    body the system message gives stays loaded through the fold: it is not named, and
-    loading it again gives the short note."""
+    it again: at a safe point that folds again and again, and at a later run's start, and
+    each fold's record lists it; loading it again gives it whole. A body the system
+    message gives stays loaded through the fold: it is not named, and loading it again
+    gives the short note."""
     monkeypatch.setattr(builtin, "ROOT", SHIPPED)
     harness.gateway.per_token = 4.0
     given_at_start(harness, AT_START)
@@ -951,7 +951,7 @@ async def test_a_record_says_where_its_calls_usage_is(harness: Harness, row: Kep
     an empty list, its stored history counts the calls and says where they are, and the
     readers count them all from that count: the time reader (``tool-mix``), the record's
     own reader for calibration, and the accounts, each call once, by its model, with no
-    call of no model added (a null usage was read as one, the review of lane K5)."""
+    call of no model added (a null usage was read as one)."""
     harness.gateway.upstream, harness.gateway.version = dict(UPSTREAM), VERSION
     # Each call is a new search: a call repeated, or a run of calls with nothing new, is
     # one the runaway guard or the resource check-ins would stop.
@@ -1045,7 +1045,7 @@ async def test_a_read_a_notice_rides_on_is_whole_and_acceptance_says_so(
     """A ``read_file`` result a job's notice rides on stays whole, the notice beside it:
     the read register records the read whole, and the acceptance of the task whose file it
     was names the file read. Before, the notice cut the result to its head and tail, and
-    the read counted for nothing (the review of lane K5). The controls: the read alone,
+    the read counted for nothing. The controls: the read alone,
     and a read of a range, which the register records in part and the acceptance names as
     read in part."""
     harness = delegating
@@ -1209,7 +1209,7 @@ async def test_a_reading_result_a_notice_rides_on_stays_whole_and_counts(row: Re
     entry read whole (so the ledger's gate counts its independent check), the document's
     block seen, the PDF's page read. Before, the notice's frame escaped the result again,
     the two passed the bound together, and the result was cut to its head and tail and
-    counted for nothing (the review of lane K5)."""
+    counted for nothing."""
     assert len(row.text) < DEFAULT_OUTPUT_CHARS  # the result within its bound
     assert len(json.dumps({"tool_result": row.text, "job_notices": NOTICE})) > (
         DEFAULT_OUTPUT_CHARS

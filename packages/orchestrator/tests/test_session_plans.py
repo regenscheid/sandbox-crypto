@@ -1015,8 +1015,7 @@ def test_compact_summary_reads_one_plan_state(plans):
 
 def test_refusals_of_work_given_up_are_kept_and_bounded(plans) -> None:
     """A gap is refused once a plan and research work, by its key; past ``MAX_REFUSED``
-    keys kept, a gap is taken as given, so that no refusal loops (the second re-check of
-    K4)."""
+    keys kept, a gap is taken as given, so that no refusal loops."""
     from sandbox_science.orchestrator.session_plans import MAX_REFUSED
 
     scope = actor().scope
@@ -1038,7 +1037,7 @@ def test_a_replacing_plan_takes_on_carried_steps_by_id_or_text_and_gives_up_the_
     """An abandon carries two steps into the plan that replaces it; that plan holds one
     under another ID with the same text, and lacks the other: the store records the other
     as given up on the abandoned plan, its outcome's words saying which was carried and
-    which given up, and none carried any more (PD-10, the final re-check of K4)."""
+    which given up, and none carried any more (PD-10)."""
     from sandbox_science.orchestrator.session_plans import carried_steps
 
     first = body(step("one", description="Derive the bound"), step("two", description="Check it"))
@@ -1094,7 +1093,7 @@ def test_carried_entries_name_their_steps_skip_completed_ones_and_are_each_corre
     """A carried entry that names no step, or a step the plan lacks, is refused, every
     time: its carrying could not be checked; a completed step it names is carried nowhere;
     and when the steps are given up, every entry that names one is corrected, not only the
-    first (the final re-check of K4)."""
+    first."""
     from sandbox_science.orchestrator.session_plans import CARRIED, carried_steps
 
     first = body(

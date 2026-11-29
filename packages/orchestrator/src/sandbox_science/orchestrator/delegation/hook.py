@@ -1216,8 +1216,8 @@ class Delegations(TurnHook):
                 ),
             )
         # The reopening waits for its environment: one that never becomes ready fails the
-        # reopening, not the task, which stays accepted with its results (the re-check of
-        # K4); the worker, or the wait past its ready_by, has ended it.
+        # reopening, not the task, which stays accepted with its results; the worker, or the
+        # wait past its ready_by, has ended it.
         new = ReopenPlan(run, self.limits.cap, environment=made.environment_id, fresh=True)
         try:
             ready = (
@@ -1225,7 +1225,7 @@ class Delegations(TurnHook):
             )
             # A ready one on a node without the runtime the project needs is not ready for
             # it: the run's start would refuse it and end the task failed, which no message
-            # could reopen again (the second re-check of K4).
+            # could reopen again.
             below = (
                 await self.tier_refusal(made.environment_id)
                 if ready.phase == "ready" and self.tier_refusal is not None
@@ -1233,7 +1233,7 @@ class Delegations(TurnHook):
             )
         except asyncio.CancelledError:
             # The parent's run stopped while the reopening waited: what was made for it is
-            # ended first, not left up until the worker's sweep (the second re-check of K4).
+            # ended first, not left up until the worker's sweep.
             await owned(self.unused(new))
             raise
         except WorkerAPIError as error:
@@ -1251,7 +1251,7 @@ class Delegations(TurnHook):
             )
         except Exception:
             # Anything else: what was made for the reopening is ended first, then the error
-            # goes on, none left up until the worker's sweep (the final re-check of K4).
+            # goes on, none left up until the worker's sweep.
             await owned(self.unused(new))
             raise
         if below is not None:
@@ -2146,7 +2146,7 @@ BELOW_TIER: Final = (
     "without it refuses every retry"
 )
 """Why a reopening is refused whose new environment's isolation tier in effect is below
-the project's (CE-10): why, and when a retry can help (the final re-check of K4)."""
+the project's (CE-10): why, and when a retry can help."""
 REOPENED_SHARED: Final = (
     "Your kernels stopped when the task was accepted, so their state is gone; your files "
     "are where you left them."
@@ -2173,8 +2173,7 @@ REOPENED_TAKEN_ACCEPTED: Final = (
 )
 """A task's first message when a later main run took it over after its result was
 accepted for the run that held it, by that run or by the platform (PD-46 as built
-2026-11-28, worded by the second re-check of K4), before what its acceptance left of
-where it works."""
+2026-11-28), before what its acceptance left of where it works."""
 REOPENED_TAKEN_RETURNED: Final = (
     "Run {earlier}, which {held} this task, has ended with the result you returned "
     "unreviewed. A later run of this session, {parent}, took the task over for follow-on "

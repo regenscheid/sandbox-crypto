@@ -2742,7 +2742,7 @@ def _running_grant(stores: Stores, admitted: Admitted) -> TrackGrant | None:
         return None
     # The run was shown its request's grant, its brief's or its reopening's first
     # message's: a later one written back while a predecessor ran, which that predecessor
-    # may never have been told of, is told to this run (the re-check of K4).
+    # may never have been told of, is told to this run.
     requested = admitted.request.track
     return TrackGrant(
         SessionPlans(stores.documents),

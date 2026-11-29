@@ -1926,7 +1926,7 @@ async def test_a_reopenings_wait_ends_its_environment_when_the_run_stops(
 ) -> None:
     """The parent's run is stopped while its reopening of an accepted task waits for the
     new environment: the environment is ended before the stop goes on, not left up until
-    the worker's sweep (the second re-check of K4)."""
+    the worker's sweep."""
     made, _, projects, documents = _delegations(tmp_path, _never_run)
     try:
         made.placement = ChildPlacement(service, SESSION_CONTEXT, poll_seconds=0.01)
@@ -1956,7 +1956,7 @@ async def test_a_reopenings_wait_the_worker_fails_refuses_it_in_plain_words(
 ) -> None:
     """The worker fails while the reopening waits for the new environment: the reopening
     is refused, saying so and that the message can be sent again, and the environment is
-    ended, not left up until the worker's sweep (the second re-check of K4)."""
+    ended, not left up until the worker's sweep."""
     made, _, projects, documents = _delegations(tmp_path, _never_run)
     try:
         made.placement = ChildPlacement(service, SESSION_CONTEXT, poll_seconds=0.01)
@@ -1983,7 +1983,7 @@ async def test_a_reopenings_wait_ends_its_environment_on_any_other_error(
 ) -> None:
     """Any other error while the reopening waits for the new environment, here its isolation
     check's: the environment is ended, then the error goes on, none left up until the
-    worker's sweep (the final re-check of K4)."""
+    worker's sweep."""
     made, _, projects, documents = _delegations(tmp_path, _never_run)
     try:
         made.placement = ChildPlacement(service, SESSION_CONTEXT, poll_seconds=0.01)

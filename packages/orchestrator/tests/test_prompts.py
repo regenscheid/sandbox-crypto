@@ -528,7 +528,7 @@ def test_the_baseline_runs_faults_are_answered_where_the_prompts_speak_of_them()
 
 
 def test_the_main_prompt_says_how_a_returned_task_is_read_and_built_on() -> None:
-    """Lane B8, as the owner decided in wave K that an accepted task takes follow-on work:
+    """As the owner decided that an accepted task takes follow-on work (PD-46):
     a returned task's files are read where ``read_files`` says, before it is accepted or
     built on; acceptance hands an own environment's files back and releases it; follow-on
     work goes to the same task with ``message_child``, accepted or not, and no text says
@@ -599,7 +599,7 @@ def test_the_second_baseline_runs_wording_is_where_the_prompts_speak_of_it() -> 
         main
     )
     assert "progress on different plan steps" not in main
-    # Said once, in the planning guidance, which comes with the plan tools (wave K).
+    # Said once, in the planning guidance, which comes with the plan tools.
     assert "plan_progress" not in main
     plan = " ".join(GUIDANCE.split())
     for said in (
@@ -665,7 +665,7 @@ def test_the_wording_follow_up_is_where_the_prompts_speak_of_it() -> None:
     ):
         assert said in plan, said
     # The account of a partial finish, and asking before stopping at a limit the user set,
-    # are a standing rule, said once (wave K); the planning guidance points to it.
+    # are a standing rule, said once; the planning guidance points to it.
     assert "who set it" not in plan
     assert main.count("when a limit you could ask the user to lift stops an item and nothing") == 1
     assert "plan_read gives step details and the counters" not in plan
@@ -684,7 +684,7 @@ def test_the_wording_follow_up_is_where_the_prompts_speak_of_it() -> None:
 
 
 def test_every_role_states_the_standing_rules_once_and_names_the_platform() -> None:
-    """Lane K2, from the third baseline run, where a 162-skill pack pushed the built-in
+    """From the third baseline run, where a 162-skill pack pushed the built-in
     skills that held the platform's own rules out of the index: the main, task and check
     prompts state the standing research rules in a section of their own, right after who
     the agent is, naming the platform; each rule is said once across the main prompt and
@@ -724,7 +724,7 @@ def test_every_role_states_the_standing_rules_once_and_names_the_platform() -> N
 
 
 def test_the_third_baseline_runs_wording_is_where_the_texts_speak_of_it() -> None:
-    """Lane K2: the connector tool sends a paper named by its archive number to the
+    """The connector tool sends a paper named by its archive number to the
     library first; a platform fault that keeps results from being published or handed back
     is a refused resource to ask the user about; a file the platform kept only by its hash
     is not published again, is named by path and hash, and is read whole before it is
@@ -743,16 +743,16 @@ def test_the_third_baseline_runs_wording_is_where_the_texts_speak_of_it() -> Non
         "or a refused resource the work needs, a platform fault that keeps results from being "
         "published or handed back included; ask with ask_user"
     ) in main
-    # Lanes K1 and K3: a file the store could not keep is recorded by its hash alone.
+    # A file the store could not keep is recorded by its hash alone.
     assert (
         "When publish says retrying will not help, the file stays in the workspace and the "
         "record by its SHA-256 and size: do not publish it again; name it by path and hash, "
         "and read it whole with read_file before relying on it, as the review sees it only "
         "through such reads."
     ) in main
-    # Lane K5: a fold that took a loaded skill's text out, and a file accepted read in part.
-    # The coordinator, for version 28: a plan revision reaches a running child's track as a
-    # notice (lane K4's notices), and a pilot is recorded in the plan only where there is one.
+    # A fold that took a loaded skill's text out, and a file accepted read in part; and, as
+    # of version 28, a plan revision reaches a running child's track as a notice, and a
+    # pilot is recorded in the plan only where there is one.
     for said in (
         "and when it names a skill whose text a fold took out, load that skill again before "
         "you follow it",

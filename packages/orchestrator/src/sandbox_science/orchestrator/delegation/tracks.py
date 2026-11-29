@@ -290,7 +290,7 @@ class TrackGrant:
         ``shown`` is the grant whose track the run was shown as it started, its brief's or
         its reopening's first message's, ``granted`` itself without it: a Resume's
         continuation of a run that was granted its track again and lost before its notice
-        is told of the newer grant (the re-check of K4)."""
+        is told of the newer grant."""
         self.plans, self.records, self.context = plans, records, context
         self.delegation_id, self.granted, self.track = delegation_id, granted, track
         self.reader = _reader(context, "track-grant")

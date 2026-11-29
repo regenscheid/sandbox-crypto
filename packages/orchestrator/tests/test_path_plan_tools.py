@@ -99,16 +99,15 @@ GIVING_UP: Final[list[Row]] = [
     Row("a-compact-plan-read-shows-carried-steps-and-unaccounted-gaps"),
     Row("the-plans-notice-shows-carried-steps-and-unaccounted-gaps"),
 ]
-"""The review of K4 added the rows from ``a-delegated-runs-blocked-step`` on, with the
-plan's record of what a finish taken as given left unaccounted; its re-check those from
-``a-draft-plan-abandoned`` to ``a-delegated-runs-brief-settles``; its second re-check the
-last four, and narrowed the abandon's rule: once a step of the plan has begun, an abandon
-gives up each step not completed, a hard step never begun among them, while a plan none
-of whose steps has begun is abandoned at once; to replace a plan, an abandon's entry may
-say its steps are carried into the plan that replaces it. Its final re-check the last two,
-and the carried row's plan that holds the cells: a plan that does not take them on is
-refused once, and an answer with no plan made is held once, either then recording them as
-given up."""
+"""Beside a finish's account and a delegated run's blocked step, the rows walk the plan's
+record of what a finish taken as given left unaccounted, and an abandon: once a step of
+the plan has begun, it gives up each step not completed, a hard step never begun among
+them, while a plan none of whose steps has begun is abandoned at once. To replace a plan,
+an abandon's entry may say its steps are carried into the plan that replaces it, which
+holds them by their ID or their text: a plan that does not take them on is refused once,
+and an answer with no plan made is held once, either then recording them as given up; a
+last turn or a halt leaves them carried, and the plans notice and the compact plan_read
+show them and the gaps a finish was taken without."""
 PINS: Final[list[Row]] = [
     Row("a-path-pins-the-revision-of-its-file-as-it-is"),
     Row("a-path-whose-file-changed-is-recorded-again-and-pinned"),
@@ -514,7 +513,7 @@ async def walk_giving_up(row: Row, harness: Harness) -> None:
             outcome = kept_outcome(harness)
             assert outcome is not None
             assert outcome["remaining_work"] == ["The other cell."], outcome
-            # The plan's record keeps what it was taken without (the review of K4).
+            # The plan's record keeps what it was taken without.
             kept_gaps = kept_unaccounted(harness)
             assert any("step cells" in gap for gap in kept_gaps), kept_gaps
         case "an-entry-may-name-several-steps":
@@ -602,7 +601,7 @@ async def walk_giving_up(row: Row, harness: Harness) -> None:
             assert kept_unaccounted(harness) == (), kept_unaccounted(harness)
         case "an-abandon-with-a-step-begun-accounts-for-every-step-not-completed":
             # The cells were begun, the write-up never: with work under way, both are
-            # given up (the second re-check of K4).
+            # given up.
             begun = recording("begun", CELLS, "in_progress", "Started on the degree-six cell.")
             record = await harness.run(
                 "root", [*planned()[:2], begun, abandoning("abandon"), Reply(FINAL)]
@@ -615,7 +614,7 @@ async def walk_giving_up(row: Row, harness: Harness) -> None:
             assert plan_status(harness) == "active"
         case "an-active-plan-whose-hard-step-never-began-is-not-abandoned-without-an-account":
             # The write-up is done and the hard cells never began: the abandon gives the
-            # cells up, so it is refused for them (the second re-check of K4, reproduced).
+            # cells up, so it is refused for them.
             written = recording("written", "writeup", "completed", "Written.")
             record = await harness.run(
                 "root", [*planned()[:2], written, abandoning("abandon"), Reply(FINAL)]
@@ -675,8 +674,7 @@ async def walk_giving_up(row: Row, harness: Harness) -> None:
         case "an-abandon-that-carries-a-step-then-answers-is-held-once-and-gives-it-up":
             # The hard step blocked, the plan abandoned carrying it, and the run answers
             # with no plan made: the answer is held once, then taken, and the cells are
-            # recorded as given up, the record no longer saying they were carried (the
-            # final re-check of K4, reproduced).
+            # recorded as given up, the record no longer saying they were carried.
             record = await harness.run(
                 "root",
                 [*planned(), abandoning("abandon", CARRIED_CELLS), Reply(FINAL), Reply(FINAL)],
@@ -699,7 +697,7 @@ async def walk_giving_up(row: Row, harness: Harness) -> None:
         case "an-abandon-that-carries-a-step-then-a-plan-without-it-is-refused-once":
             # The plan that replaces the abandoned one lacks the cells it carried: refused
             # once, naming them; the same plan again is taken, and the cells are recorded
-            # as given up on the abandoned plan (the final re-check of K4).
+            # as given up on the abandoned plan.
             record = await harness.run(
                 "root",
                 [
@@ -731,7 +729,7 @@ async def walk_giving_up(row: Row, harness: Harness) -> None:
             # The plan abandoned carrying the cells, and the run answers on its last turn:
             # with no turn to hold the answer for, it stands and the cells stay carried, as
             # after a crash; the next main run's answer is held once for them, and its
-            # second answer gives them up (the final re-check of K4).
+            # second answer gives them up.
             first = await harness.run(
                 "root",
                 [*planned(), abandoning("abandon", CARRIED_CELLS), Reply(FINAL)],
@@ -752,7 +750,7 @@ async def walk_giving_up(row: Row, harness: Harness) -> None:
             ), head
         case "a-held-run-whose-second-answer-comes-on-its-last-turn-gives-the-steps-up":
             # Held once for the cells, the run answers again on its last turn: told, it
-            # gave them up, so they are recorded as given up (the final re-check of K4).
+            # gave them up, so they are recorded as given up.
             record = await harness.run(
                 "root",
                 [*planned(), abandoning("abandon", CARRIED_CELLS), Reply(FINAL), Reply(FINAL)],
@@ -844,7 +842,7 @@ async def walk_giving_up(row: Row, harness: Harness) -> None:
             # Refused for the cells; a revision changes the cells' text, keeping its ID,
             # and the step is recorded blocked again: the next finish is refused once more
             # for it, not for the text entry it was refused for before, and the one after
-            # is taken as given (the second re-check of K4).
+            # is taken as given.
             revised = json.loads(json.dumps(PLAN_BODY))
             revised["phases"][0]["steps"][0]["description"] = (
                 "Measure the rank of both high-degree cells by block Wiedemann"
@@ -888,7 +886,7 @@ async def walk_giving_up(row: Row, harness: Harness) -> None:
         case "each-gap-no-step-names-is-refused-once-on-its-own":
             # Refused for an entry given as text; the next finish names a step the plan
             # does not have, another gap no step names: it is refused once more for that
-            # gap alone, and the one after is taken as given (the second re-check of K4).
+            # gap alone, and the one after is taken as given.
             ghost = {**ENTRY, "item": "The ghost cell's rank", "step_id": "ghost"}
             record = await harness.run(
                 "root",
@@ -914,7 +912,7 @@ async def walk_giving_up(row: Row, harness: Harness) -> None:
         case "a-finish-is-refused-again-only-for-a-step-it-had-not-been-refused-for":
             # Refused at the first version for the cells; a revision adds a step, recorded
             # blocked: the next finish is refused once more, for that step alone, and the
-            # one after is taken as given, keeping both gaps (the re-check of K4).
+            # one after is taken as given, keeping both gaps.
             extra = {
                 "step_id": "extra",
                 "title": "Measure the third cell",
@@ -983,7 +981,7 @@ async def walk_giving_up(row: Row, harness: Harness) -> None:
             assert "tried[0]'s limit was set by the user" in message, message
             assert "ask the user first, with ask_user, whether they will lift it" in message
             assert "tried[0].asked" in message, message
-            # Or the user's own message that already settles it (K3's rubric).
+            # Or the user's own message that already settles it (the final review's rubric).
             assert "tried[0].settled_by" in message, message
             assert kept_outcome(harness) is None, "the finish was kept"
         case "a-user-set-limit-a-users-message-settles-is-accepted":
@@ -1067,7 +1065,7 @@ async def walk_delegated(harness: Harness) -> None:
     message = str(cast(Json, refused.get("error") or {}).get("message"))
     assert message.startswith("left_undone:"), refused
     assert "report it to your parent with message_parent" in message, message
-    # Or its brief, which settles it (K3's rubric).
+    # Or its brief, which settles it (the final review's rubric).
     assert "settled_by: brief" in message, message
     assert "other_methods names none" in message, message
     assert "error" not in taken, taken
@@ -1083,7 +1081,7 @@ async def walk_delegated(harness: Harness) -> None:
     assert "Tried: tabulating a = 9..16 in the kernel, stopped by the hour the user " in (
         latest.note
     ), latest.note
-    # The record keeps what it was taken without (the review of K4).
+    # The record keeps what it was taken without.
     assert "Taken as given without: " in latest.note, latest.note
     assert "other_methods names none" in latest.note, latest.note
 
@@ -1121,7 +1119,7 @@ def reported_progress(messages: Sequence[Message]) -> list[tuple[str, Json]]:
 async def walk_settled_by_brief(harness: Harness) -> None:
     """A task on a track stopped by a limit the user set, which its brief settles (the
     parent's brief says what to do at that limit), names the brief in place of a report
-    to its parent: taken the first time (K3's rubric, the review of K4)."""
+    to its parent: taken the first time (the final review's rubric)."""
     active_plan(harness)
     root = await harness.run(
         "root",
@@ -1158,7 +1156,7 @@ async def walk_settled_by_brief(harness: Harness) -> None:
 async def walk_reported(harness: Harness) -> None:
     """A task on a track stopped by a limit the user set reports it to its parent with
     message_parent, then records the step blocked naming that message in place of the
-    question a main run would have asked: taken the first time (the review of K4)."""
+    question a main run would have asked: taken the first time."""
     active_plan(harness)
     root = await harness.run(
         "root",
@@ -1192,7 +1190,7 @@ async def walk_reported(harness: Harness) -> None:
 async def walk_reopened(harness: Harness) -> None:
     """A task's blocked step is refused once for what it gave up; reopened, its next run,
     an attempt of the same research work, records it the same way and is taken as given:
-    the refusal is kept with the plan and the work, not with one run (the review of K4)."""
+    the refusal is kept with the plan and the work, not with one run."""
     active_plan(harness)
     blocked = call(
         "track_progress",
@@ -1353,7 +1351,7 @@ async def walk_pin(row: Row, harness: Harness) -> None:
             assert "recording it again was refused" in message, message
             assert "Nothing is pinned" in message, message
             # The recording's own reason says whether retrying helps; the refusal adds no
-            # advice of its own to give the path again (K1's slots, the review of K4).
+            # advice of its own to give the path again (the transfer slots, RA-31).
             assert "give the path again" not in message, message
             assert "artifact's kind, reference_id, revision and sha256" in message, message
         case "a-path-is-recorded-again-under-its-own-call-when-call-ids-repeat":
@@ -1421,7 +1419,7 @@ async def walk_pin(row: Row, harness: Harness) -> None:
         case "a-path-whose-latest-revision-keeps-only-its-hash-is-pinned-as-the-workspace-holds-it":
             # The file is too large to keep, so recording kept its hash and size only; the
             # workspace holds it as recorded, so that revision is pinned as it is, saying
-            # its bytes were not kept, and nothing is recorded again (K1, RA-31).
+            # its bytes were not kept, and nothing is recorded again (RA-31).
             hashed_only = behind(harness, TOO_LARGE)
             write_big = hashed_only.before
             assert write_big is not None

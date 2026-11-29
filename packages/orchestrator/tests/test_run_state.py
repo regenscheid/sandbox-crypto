@@ -441,7 +441,7 @@ def test_a_store_from_before_model_profile_events_keeps_its_events_and_takes_the
 def test_a_track_grant_is_written_only_for_a_newer_version(tmp_path: Path) -> None:
     """A task's track is granted again only at a newer version of its plan: a writer that
     read the plan before a later revision, a running task's fence or its parent's
-    revision, never writes the older grant over the newer (the review of K4)."""
+    revision, never writes the older grant over the newer."""
     from sandbox_science.orchestrator.delegation.records import Delegation, DelegationRecords
 
     projects, _ = store(tmp_path)
@@ -648,7 +648,7 @@ def test_a_works_latest_hand_over_is_the_last_written_whichever_delegation_names
     """Version 97: a research work's root and parent change only as its latest hand-over
     names them, latest by the order hand-overs were written: two delegations of one work
     (a Resume's continuation is a delegation of its own) number their hand-overs each from
-    1, so the latest is not found by its number (the second re-check of K4)."""
+    1, so the latest is not found by its number."""
     first, second, third, work = (
         "20261128T100000000000Z-first",
         "20261128T110000000000Z-second",

@@ -114,8 +114,7 @@ def test_a_record_whose_calls_its_stored_history_keeps_adds_no_call(projects, ke
     """Two answered calls, then the run's record saved with its usage as a run past its
     inline bound keeps it: an empty list, with or without the count its stored history
     keeps, or null, as no writer makes it now. Each call counts once, by its model, and
-    none of no model is added: SQLite's json_each reads a null as one row (the review of
-    lane K5)."""
+    none of no model is added: SQLite's json_each reads a null as one row."""
     setup(projects)
     answered(projects, RUN, 1, cost=2.0, tokens=1000, model="gpt-x")
     answered(projects, RUN, 2, cost=1.0, tokens=500, model="gpt-x")

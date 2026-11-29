@@ -404,7 +404,7 @@ async def test_seeds_are_copied_to_their_own_paths(pool: Pool) -> None:
     child environment at the same paths, where the child may change it, apart from its
     inputs; a seed that names nothing copies nothing (PD-46). The platform's hand-back
     folder in it (``.handback/``: the copies of each returned result and the manifest)
-    is not the task's work and is not copied (the review of K4)."""
+    is not the task's work and is not copied."""
     pool.port.files[SESSION, "work/dlg-1/table.txt"] = b"1 1\n"
     pool.port.files[SESSION, "work/dlg-1/out/x.csv"] = b"x\n"
     pool.port.files[SESSION, "work/dlg-1/.handback/returned/1/table.txt"] = b"1\n"
@@ -1827,7 +1827,7 @@ async def test_a_seeds_hand_back_folder_counts_in_no_bound(
 ) -> None:
     """The hand-back folder a seed leaves out counts in none of its bounds either: a
     write area with more hand-back copies than a seed may hold, and few files of its own,
-    is seeded (the re-check of K4)."""
+    is seeded."""
     from sandbox_science.worker import child_environments
 
     monkeypatch.setattr(child_environments, "MAX_MANIFEST_FILES", 3)

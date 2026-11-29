@@ -265,7 +265,7 @@ def test_the_skills_answer_the_second_baseline_runs_checks_and_long_computations
 
 
 def test_the_skills_point_to_the_standing_rules_and_say_them_nowhere_else() -> None:
-    """Lane K2, from the third baseline run: the computation skill no longer has a cell
+    """From the third baseline run: the computation skill no longer has a cell
     past a limit given up after one or two alternatives, nor modular methods for a field
     where they do not apply; it stops only when no method fits the user's limits or the
     user says so, and says what each would need. Its cross-check and sample lines, and

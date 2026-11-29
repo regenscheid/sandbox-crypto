@@ -240,7 +240,7 @@ def test_a_sibling_delegated_run_is_told_only_a_direct_child_takes_its_message(
     """A delegated run messaging another task of its tree, accepted, is told what any
     delegated run messaging a task that is not its child is: only a direct child may
     receive a message. The advice to continue the work by a new ``delegate``, which a
-    later main run of the session needs, is a main run's (the review of K4)."""
+    later main run of the session needs, is a main run's."""
     control, child_id, _ = tree
     records = DelegationRecords(control)
     records.end(

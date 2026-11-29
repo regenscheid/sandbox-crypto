@@ -1613,7 +1613,7 @@ def ids(messages: Sequence[Message]) -> list[str]:
 async def busy_track_reopening(harness: Harness, verdicts: Verdicts, service: ChildService) -> None:
     """An accepted task in an environment of its own, on a track another task now works
     on: its parent's message is refused for the busy track before an environment is made
-    for the reopening (the review of K4)."""
+    for the reopening."""
     configure(harness, depth=1, child_environments="tasks")
     active_plan(harness)
     other = "Tabulate a^16 mod 17 again, by Euler's criterion."
@@ -1670,7 +1670,7 @@ async def reopening_its_message_refuses(
     """A task in an environment of its own returns and its parent accepts it, which
     releases the environment; five messages its message's own checks refuse (a text of
     blanks) make no environment for its reopening and use up nothing, so the next message
-    reopens it (the re-check of K4)."""
+    reopens it."""
     configure(harness, depth=1, child_environments="tasks")
     blank = on_first("message_child", text="   ")
     _, root = await drive(
@@ -1703,7 +1703,7 @@ async def reopening_never_ready(
     releases the environment; the new one made for its reopening is never made ready, so
     the reopening fails, not the task, which stays accepted with its result, the
     environment released, and its parent told why and that it can try again; the message
-    sent again, once environments become ready, reopens it (the re-check of K4)."""
+    sent again, once environments become ready, reopens it."""
     configure(harness, depth=1, child_environments="tasks")
 
     async def not_ready() -> None:
@@ -1767,8 +1767,7 @@ async def reopening_below_tier(
     whose isolation tier in effect is below the project's, so the reopening fails, not the
     task, which stays accepted with its result, the environment released, and its parent
     told why and that sending it again helps only once a node with that runtime can have
-    the environment; the message sent again, once one can, reopens it (the second re-check
-    of K4, its words the final re-check's)."""
+    the environment; the message sent again, once one can, reopens it."""
     from sandbox_science.orchestrator import harness as running
 
     configure(harness, depth=1, child_environments="tasks")
@@ -1810,7 +1809,7 @@ async def reopening_below_tier(
     answers = tool_results(root)
     message = str(cast(Json, answers[3].get("error") or {}).get("message"))
     # Why, and that a retry helps only once the environment can get that runtime: a node
-    # pool without it refuses every retry (the final re-check of K4).
+    # pool without it refuses every retry.
     verdicts.check(
         "refused",
         f"cannot run the project's work: {BELOW}" in message
@@ -1842,7 +1841,7 @@ async def reopening_wait_fails(harness: Harness, verdicts: Verdicts, service: Ch
     releases the environment; while its reopening waits for the new one, the worker fails
     its reads, so the reopening is refused in plain words, not with the worker's error,
     the new environment ended, and the task stays accepted with its result; the message
-    sent again, once the worker answers, reopens it (the second re-check of K4)."""
+    sent again, once the worker answers, reopens it."""
     configure(harness, depth=1, child_environments="tasks")
 
     async def away() -> None:
@@ -1905,7 +1904,7 @@ async def reopening_refused_at_its_message(
     """An accepted task in an environment of its own, whose acceptance released it: the
     environment made for its reopening is ended when the message's own transaction
     refuses the reopening (a delegated run started meanwhile, past the cap); the message
-    sent again reopens it in a new one, never the ended one (the review of K4)."""
+    sent again reopens it in a new one, never the ended one."""
     from sandbox_science.orchestrator import agent_messages
     from sandbox_science.orchestrator.control import ControlError
     from sandbox_science.orchestrator.delegation.records import reopen_in as original
@@ -2266,7 +2265,7 @@ leaves the track a step it had grants it again at the new version, so the task's
 ``track_progress`` is taken and the task is told; only one that takes the track's steps
 fences its progress. A call on a step the revision changed, made before the task was
 shown it, is refused until the task is: by the notice before its next model call, or its
-own ``track_read`` (the review of K4)."""
+own ``track_read``."""
 CHANGED_STEP: Final = "Tabulate a^16 mod 17 in hexadecimal"
 ON_TRACK: Final = "Tabulate a^16 mod 17."
 REVISED: Final = "The user moved the write-up forward."
@@ -2733,8 +2732,7 @@ async def walk_handover(row: Walk, harness: Harness, verdicts: Verdicts) -> None
             )
         case "a-task-the-platform-accepted-is-told-so-when-taken-over":
             # The first tree ends with the task's result unreviewed, which the platform
-            # accepts for it; taken over, the task is told who accepted it (the second
-            # re-check of K4).
+            # accepts for it; taken over, the task is told who accepted it.
             configure(harness, depth=1)
             _, first = await drive(
                 harness,
@@ -3281,8 +3279,7 @@ async def review_intake_by_tree(
     """The first tree accepts the task in its last reply and ends before its review takes
     in the result (its review's intake of delegated work held off); the later run takes
     the task over and its next result returns. The later run's review takes in only the
-    result returned to it, and the first's, when it runs, the one returned to that run
-    (the second re-check of K4)."""
+    result returned to it, and the first's, when it runs, the one returned to that run."""
     from sandbox_science.orchestrator.consistency import controller
 
     def held_off(*_: object) -> int:

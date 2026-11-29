@@ -381,7 +381,7 @@ def _given_up(plan: CompactPlan) -> dict[str, object]:
     """What a plan's head says its finish left: each step its abandon carried into the plan
     that replaces it and no plan has taken on, by its ID and title, as pending
     (``CARRIED_PENDING``), and the gaps its finish was taken without (``unaccounted``),
-    at most ``MAX_SHOWN`` of each, cut short, the rest counted (the final re-check of K4)."""
+    at most ``MAX_SHOWN`` of each, cut short, the rest counted."""
     head, shown = plan.head, dict[str, object]()
     if head.carried:
         titles = {s.step_id: s.title for phase in plan.version.body.phases for s in phase.steps}
@@ -1537,7 +1537,7 @@ class PlanTools:
         ):
             return []
         # Work is under way once any step has begun: an abandon then gives up each step
-        # not completed, a hard step never begun among them (the second re-check of K4).
+        # not completed, a hard step never begun among them.
         under_way = any(
             step.latest is not None and step.latest.status in BEGUN for step in plan.steps
         )
@@ -1557,7 +1557,7 @@ class PlanTools:
         titles = {s.step_id: s.title for s in steps_now}
         # Each gap is keyed by the steps it is about, as their text now stands, so that a
         # revision that changes a step is asked about again; a gap no step of the plan
-        # names by its own text (``_accounted``, the second re-check of K4).
+        # names by its own text (``_accounted``).
         keys = {
             s.step_id: step_key(s.step_id, s.title, s.description, s.evidence_standard)
             for s in steps_now
@@ -1632,8 +1632,7 @@ class PlanTools:
         user's chat message or task; or a chat message's ID, of one delivered to a run of
         the session, never one refused or held, that the run's archive holds as the user's
         own words, a chat message or a task made of it, so that the user is known by the
-        record of what they said, not by its author's not being the platform's (the second
-        re-check of K4)."""
+        record of what they said, not by its author's not being the platform's."""
         # The ledger's provenance reads the archive, whose history imports this module.
         from .ledger.provenance import written_by
 
@@ -2255,7 +2254,7 @@ class Plans(TurnHook):
         if run.halted is None and (carried := await self.tools.carried_left()):
             # The plan was abandoned carrying steps into a plan never made: the answer is
             # held once, and the answer after it gives them up, the agent having been told
-            # (PD-10, the final re-check of K4). An answer on the last turn, unheld, and a
+            # (PD-10). An answer on the last turn, unheld, and a
             # halted run leave them carried, as a crash does: the next main run's answer
             # is held for them.
             if self.carried_held:
