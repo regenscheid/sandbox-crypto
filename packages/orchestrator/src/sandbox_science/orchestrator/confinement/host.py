@@ -1223,8 +1223,9 @@ class HostLoops:
         every message it committed (``Prepared.stopped``); one whose loop had not begun
         has no transcript. With no Stop, a connection that closes under the attempt
         interrupts it (``CancelledError``), as a runtime that answers it interrupted does,
-        whatever cancel comes as it closes: a delegated run's parent then records it
-        ``interrupted``, for a Resume."""
+        whatever cancel comes as it closes, once what the host holds of it drained: a
+        delegated run's parent then records it ``interrupted``, for a Resume. A Stop that
+        comes as it drains abandons what drains, and ends the run as the host keeps it."""
         if toolbox.context.project_id not in self.projects:
             raise TransportError("denied", "project is outside this control capability")
         hooks = tuple(cast(Sequence[TurnHook], options.get("hooks") or toolbox.turn_hooks()))
@@ -1306,12 +1307,18 @@ class HostLoops:
                     if not self.channel.closed:
                         raise
                     # Its runtime's connection closed under it: the attempt is interrupted,
-                    # as one its runtime answers interrupted is, whatever cancel comes next.
-                    raise asyncio.CancelledError from None
-                if result.interrupted:
-                    raise asyncio.CancelledError
-                if result.state is None:
-                    raise TransportError("conflict", "runtime returned no terminal receipt")
+                    # as one its runtime answers interrupted is, whatever cancel comes next,
+                    # once what the host holds of it drained; unless the run's Stop came by
+                    # then, which ends it as the host keeps it, as when no reply comes.
+                    if not await self._unwound(prepared, stop):
+                        raise asyncio.CancelledError from None
+                    stopped, result = True, None
+                    why = "the runtime's connection closed under the attempt"
+                else:
+                    if result.interrupted:
+                        raise asyncio.CancelledError
+                    if result.state is None:
+                        raise TransportError("conflict", "runtime returned no terminal receipt")
             if result is not None and result.attempt != identity:
                 raise TransportError("conflict", "runtime returned another attempt's receipt")
             found: Transcript | None = None
@@ -1368,6 +1375,18 @@ class HostLoops:
         # adds to its conversation.
         run.context.log = log
         return run
+
+    @staticmethod
+    async def _unwound(prepared: Prepared, stop: asyncio.Event | None) -> bool:
+        """An attempt whose runtime's connection closed under it: what the host holds of it
+        drains (``Prepared.close``), an effect such as a command to its end, through any
+        cancel; whether the run's Stop came by then. The Stop abandons what drains, as it
+        abandons what a loop waits on here (``Prepared.abandon``), and is taken back, for
+        the run to end as the host keeps it."""
+        if stop is not None and stop.is_set():
+            prepared.abandon()
+        await stopping(prepared.close(), stop, stopped=prepared.abandon)
+        return stop is not None and stop.is_set()
 
     async def _cancel(self, identity: str, *, explicit: bool) -> None:
         """Ask the runtime to end the attempt's loop: ``explicit`` for the run's Stop, which

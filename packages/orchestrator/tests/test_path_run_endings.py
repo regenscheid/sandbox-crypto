@@ -51,7 +51,7 @@ from sandbox_science.contracts.worker import TERMINAL_STATES
 from sandbox_science.orchestrator import environment_claim
 from sandbox_science.orchestrator.agent_messages import WAIT_MAX
 from sandbox_science.orchestrator.chat import salvage_of, session_lease
-from sandbox_science.orchestrator.confinement.host import REPLY_SECONDS, HostLoops
+from sandbox_science.orchestrator.confinement.host import REPLY_SECONDS, HostLoops, Prepared
 from sandbox_science.orchestrator.confinement.models import (
     CallbackGateway,
     CallbackModel,
@@ -2461,6 +2461,70 @@ async def test_a_child_whose_attempt_closes_as_its_wall_time_passes_is_interrupt
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(runner.run_child(parent, None, child, asyncio.Event()), 30)
     assert child.deadline.interrupted, "the parent would take the child as never begun"
+
+
+async def test_a_stop_as_a_lost_runtimes_attempt_drains_keeps_its_record(
+    harness: Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The runtime's connection closes while the run's command runs at the host, which
+    drains it, and the user's Stop comes then, as a poll in flight reads it: the Stop ends
+    the drain within ``STOP_WITHIN``, and the run ends ``cancelled`` with its record, as
+    the host keeps it, the command kept with a result that says the run was stopped while
+    it ran (RS-11)."""
+    connection: list[Channel] = []
+    draining = asyncio.Event()
+    original = Prepared.close
+
+    async def close(self: Prepared) -> None:
+        draining.set()
+        await original(self)
+
+    monkeypatch.setattr(Prepared, "close", close)
+    script = [Reply(calls=[call("shell", script=runs_until("drained"))])]
+    took: list[float] = []
+    closings: list[asyncio.Task[None]] = []
+
+    async def lost_then_stopped(case: Case) -> None:
+        await eventually(lambda: began(harness, "drained") is not None, timeout=30)
+        lease = case.service.runs.lease(PROJECT, SESSION)
+        assert lease is not None
+        active = case.service.active[PROJECT, SESSION]
+        host_end, runtime_end = connection
+        closings.append(asyncio.create_task(runtime_end.close()))
+        closings.append(asyncio.create_task(host_end.close()))
+        await eventually(draining.is_set, timeout=30, describe="the lost attempt's drain")
+        stopped_at = asyncio.get_running_loop().time()
+        case.service.runs.cancel(PROJECT, SESSION, lease.run)
+        await case.service.maintenance_tick()  # the poll in flight reads the user's cancel
+        try:
+            await eventually(
+                lambda: active.task is not None and active.task.done(),
+                timeout=2 * STOP_WITHIN,
+                describe="the stopped run's end",
+            )
+        except AssertionError:
+            pass  # the bound below says how long it took
+        finally:
+            took.append(asyncio.get_running_loop().time() - stopped_at)
+            if (marker := began(harness, "drained")) is not None:
+                marker.with_suffix(".go").touch()
+
+    async with arrangement(harness, tmp_path, "confined", connection=connection) as service:
+        try:
+            run = await run_one(
+                Case(harness, service, monkeypatch), script, during=lost_then_stopped
+            )
+            record = saved(harness, run)
+        finally:
+            for closing in closings:
+                with contextlib.suppress(Exception):
+                    await closing
+    assert took[0] < STOP_WITHIN, f"the Stop took {took[0]:.1f} s"
+    assert record is not None, "the stopped run kept no record"
+    assert record.stopped == "cancelled", record.stopped
+    assert record.summaries.get("ended_on_control"), record.summaries
+    said = stopped_in(record, "shell")
+    assert said is None, said
 
 
 def test_every_notice_id_a_hook_can_produce_is_an_identifier() -> None:

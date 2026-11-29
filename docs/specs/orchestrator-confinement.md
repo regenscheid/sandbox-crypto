@@ -72,7 +72,9 @@ Stop stands. The host waits as long as the runtime says it is ending the loop (t
 answer, its connection closed or silent past that patience, or answers with a state the
 host refuses, as one that missed a message the host committed as the Stop came, ends the
 run as the host keeps it, with every message it committed, and the record says why
-(`summaries.ended_on_control`); a Stop before the loop's first state leaves no record.
+(`summaries.ended_on_control`); a Stop before the loop's first state leaves no record. So
+does a Stop that comes as an attempt whose connection closed under it drains what the
+host holds of it, such as a command: the Stop abandons what drains.
 
 `/health` reports `runtime_connected=false` as soon as transport teardown starts.
 Its separate `runtime_draining=true` retains the exclusive owner until handlers,
