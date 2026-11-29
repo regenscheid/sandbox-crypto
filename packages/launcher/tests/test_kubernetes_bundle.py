@@ -3042,7 +3042,8 @@ def test_with_connectors_the_init_container_mounts_the_marker_directory_alone():
 def test_port_8445_is_admitted_from_the_runtimes_supervisors_alone():
     """CS-9: the connector listener's one ingress is from ``network.runtimes``, the peers
     that select one gateway's supervisor Pods, whose sandboxes' traffic it is; no other
-    policy or peer opens it, and the app Pod's own check of the direct path is not given."""
+    policy or peer opens it. The app Pod reaches its own 8443 as on the direct path, for the
+    workspace's reads of control's status and its checks (CS-20), and never 8445."""
     config = configured(with_connectors())
     items = objects(config)
     runtimes = [
@@ -3076,13 +3077,32 @@ def test_port_8445_is_admitted_from_the_runtimes_supervisors_alone():
             }
         }
     }
-    assert {"from": [own], "ports": [{"protocol": "TCP", "port": 8443}]} in plain["ingress"]
-    assert {"from": [own], "ports": [{"protocol": "TCP", "port": 8443}]} not in app["ingress"]
+    for policy in (plain, app):
+        assert {"from": [own], "ports": [{"protocol": "TCP", "port": 8443}]} in policy["ingress"]
+        assert {"to": [own], "ports": [{"protocol": "TCP", "port": 8443}]} in policy["egress"]
     assert not any(port["port"] == 8445 for rule in app["egress"] for port in rule.get("ports", []))
 
 
-def test_with_connectors_the_workspace_shows_the_first_projects_services_without_a_check():
-    command = workspace_command(objects(configured(with_connectors())))
-    tail = command[command.index("--mcp-project") :]
-    assert tail == ["--mcp-project", "crypto", "--mcp-service", "crypto-research-mcp="]
-    assert not any(flag.startswith("--mcp-check") for flag in command)
+def test_with_connectors_the_workspace_gets_every_server_and_controls_routes_no_project():
+    """CS-20: control's status names each project's services, so the workspace is given the
+    deployment's servers once each, one narrowed to a project included, and control's
+    routes with its own check token, and no project; the token reaches only the
+    workspace's projection, and control gets its digest."""
+    items = objects(configured(with_connectors()))
+    command = workspace_command(items)
+    assert "--mcp-project" not in command
+    assert command[command.index("--mcp-service") :] == [
+        "--mcp-service", "crypto-research-mcp=",
+        "--mcp-service", "papers=",
+        "--mcp-check", "https://research-control.research-test.svc:8443",
+        "--mcp-check-token-file", "/private/mcp-check-token",
+        "--mcp-check-ca-file", "/private/worker-ca.crt",
+    ]  # fmt: skip
+    projected = {
+        init["name"]: {pair[0] for pair in json.loads(init["args"][-1])}
+        for init in pod(items, "app")["initContainers"]
+        if init["name"].startswith("copy-")
+    }
+    assert "mcp-check-token" in projected["copy-workspace"]
+    assert "mcp-check-token" not in projected["copy-control"]
+    assert "mcp-check-token.sha256" in projected["copy-control"]

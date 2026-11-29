@@ -252,9 +252,9 @@ def _policies(config: BundleConfig) -> list[dict[str, object]]:
                     "ports": _ports(8100),
                 }
             )
-            if config.mcp_direct is not None and config.connectors is None:
+            if config.mcp_direct is not None:
                 # The workspace asks control, in its own Pod, by control's Service name
-                # for the user's availability check (D98).
+                # for the user's availability check (D98) and its status (CS-20).
                 own = {"podSelector": {"matchLabels": _labels(config, "app")}}
                 ingress.append({"from": [own], "ports": _ports(CONTROL_PORT)})
                 egress.append({"to": [own], "ports": _ports(CONTROL_PORT)})
@@ -737,22 +737,19 @@ def _command(config: BundleConfig, name: str) -> list[str]:
 
 
 def _mcp_services(config: BundleConfig) -> list[str]:
-    """With ``[mcp_direct]``, the workspace's MCP services view (D98): the project's
-    configured servers with their purposes, and the user's "Check availability", which
-    asks control (``POST /mcp-check``) with the workspace's own token, as ``sandbox-science
-    up`` wires it. Control is in the same Pod but reached by its Service name, which its
-    certificate names, signed by the site's private CA (the workspace's ``worker-ca.crt``).
-    With ``[connectors]``, the first connector project's services, with no availability
-    check and no connector's canary, until the workspace shows each project's own."""
+    """With ``[mcp_direct]``, the workspace's MCP services view (D98): the servers with
+    their purposes, and control's routes, the user's "Check availability" (``POST
+    /mcp-check``) and with ``[connectors]`` control's status (``GET /mcp-status``), which
+    names each project's services (CS-20), asked with the workspace's own token, as
+    ``sandbox-science up`` wires them. Control is in the same Pod but reached by its Service
+    name, which its certificate names, signed by the site's private CA (the workspace's
+    ``worker-ca.crt``). The direct path's one project is named (``--mcp-project``)."""
     direct, shown = config.mcp_direct, config.mcp_project()
     if direct is None or shown is None:
         return []
-    arguments = ["--mcp-project", shown]
-    named = config.connector_servers(shown) if config.connectors is not None else direct.servers
-    for server in named:
+    arguments = ["--mcp-project", shown] if config.connectors is None else []
+    for server in direct.servers:
         arguments += ["--mcp-service", f"{server}={direct.about.get(server, '')}"]
-    if config.connectors is not None:
-        return arguments
     return [
         *arguments,
         "--mcp-check", f"https://{config.name}-control.{config.namespace}.svc:{CONTROL_PORT}",
