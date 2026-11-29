@@ -163,11 +163,17 @@ async def test_attempt_drains_before_its_publisher_closes(projects: ProjectStore
         assert not closed.is_set()
         assert effects == []
         release.set()
-    await asyncio.wait_for(asyncio.gather(active, cleanup), 3)
-    assert closed.is_set()
-    assert sorted(effects) == ["children settled", "recorded"]
-    if operation in {"shell", "delegate"}:
+        await asyncio.wait_for(asyncio.gather(active, cleanup), 3)
+        assert closed.is_set()
         assert effects == ["recorded", "children settled"]
+    else:
+        # A wait for children owns none of them: close ends it, as it ends the other
+        # waits, and their delegation lease, closed first, settles them.
+        await asyncio.wait_for(cleanup, 3)
+        with pytest.raises(asyncio.CancelledError):
+            await active
+        assert closed.is_set()
+        assert effects == ["children settled"]
     with pytest.raises(TransportError, match="closing"):
         await prepared.call(
             Capability.HOOK_ENTER, payload(HookRequest(attempt=given.attempt, slot=0))

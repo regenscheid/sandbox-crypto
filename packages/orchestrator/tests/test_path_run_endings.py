@@ -692,13 +692,16 @@ async def arrangement(
     *,
     max_turns: int = MAX_TURNS,
     runtime_forge: Forge | None = None,
+    lease_seconds: float = 60.0,
     received: list[tuple[Capability, JsonValue]] | None = None,
 ) -> AsyncIterator[RunService]:
     """The run service on the harness, its loop in its own process (``direct``) or in a
     confined runtime whose hooks and tools reach the host over the in-memory channel, as
     ``test_confinement_loop.confined`` wires them; ``runtime_forge`` answers the host in
     the runtime's place, and ``received`` collects each request the host is given."""
-    async with serving(harness, serve=False, max_turns=max_turns) as service:
+    async with serving(
+        harness, serve=False, max_turns=max_turns, lease_seconds=lease_seconds
+    ) as service:
         if way == "direct":
             yield service
             return
@@ -1033,10 +1036,7 @@ def test_the_listed_endings_are_the_ones_a_run_can_reach() -> None:
 # --- The cross cases the audit's violations name ----------------------------------------------
 
 
-# Direct only: a confined run waiting in ask_user never ends when the service shuts down
-# (its runtime's lease exit waits on the host's ask_user call, which nothing cancels),
-# and the arrangement's teardown then hangs with it; see the lane's report.
-@pytest.mark.parametrize("way", ["direct"])
+@pytest.mark.parametrize("way", WAYS)
 @pytest.mark.xfail(
     strict=True,
     raises=KnownViolationError,
@@ -1791,6 +1791,142 @@ async def test_a_run_stopped_wherever_it_waits_keeps_its_record(
     if waits == "runtime_gone":
         said = record.summaries.get("stop_unanswered") if record is not None else None
         found["said"] = None if said else "said: the record does not say the runtime gave no reply"
+    verdict(found, {})
+
+
+# --- A run interrupted while it waits ----------------------------------------------------------
+
+INTERRUPTIONS: Final = ("drain", "bridge_loss", "lease_lost", "child")
+"""How a root waiting for a job is interrupted: the service ends, as control's drain ends
+it; it ends for its runtime's lost connection, a transient loss (D100); another holder
+takes the session's lease; or, waiting for its child while the child runs a command, the
+service ends."""
+
+
+@pytest.mark.parametrize("way", WAYS)
+@pytest.mark.parametrize("ends", INTERRUPTIONS)
+async def test_a_run_interrupted_while_it_waits_is_left_for_its_resume(
+    delegating: Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ends: str, way: Way
+) -> None:
+    """A root interrupted while it waits ends ``interrupted`` within ``STOP_WITHIN``, with no
+    record, nothing it saw acknowledged (RS-16, fixture 7): its work is blocked for the
+    user's Resume, and the call it was in is left open, with no result, for the Resume to
+    reconcile by its original identity (RS-12); what the call waited for goes on. A child
+    its parent's cleanup ends is ``interrupted`` too, its own record saved with its call
+    left open as its parent's is (PD-39)."""
+    harness = delegating
+    script: list[Reply] = [
+        Reply(calls=[start_job("go")]),
+        Reply(calls_from=lambda seen: [call("wait_jobs", job_ids=[_job_of(seen)])]),
+    ]
+    received: list[tuple[Capability, JsonValue]] = []
+
+    def given(tool: str) -> int:
+        """The run's calls of ``tool`` under way: on the confined path, those its host was
+        given to run; on the direct path, those whose intent was saved."""
+        return intents(harness, tool) if way == "direct" else given_to_host(received, tool)
+
+    waiting = lambda: given("wait_jobs") >= 1  # noqa: E731
+    if ends == "child":
+        child = call("shell", script=runs_until("child"))
+        harness.gateway.routed = {CHILD_TASK: [Reply(calls=[child])]}
+        script = [Reply(calls=[call("delegate", task=CHILD_TASK)]), wait()]
+        waiting = lambda: (  # noqa: E731
+            began(harness, "child") is not None and given("wait_delegations") >= 1
+        )
+    took: list[float] = []
+
+    async def interrupt(case: Case) -> None:
+        await eventually(waiting, timeout=30, describe=f"the run waiting ({ends})")
+        active = case.service.active[PROJECT, SESSION]
+        began_at = asyncio.get_running_loop().time()
+        if ends == "lease_lost":
+            # Another holder took the session: the run's next renewal finds it lost (RS-5).
+            with case.service.stores.projects.control.write() as tx:
+                tx.sql.execute(
+                    "UPDATE run_leases SET holder='another-holder' WHERE project_id=? "
+                    "AND session_id=?",
+                    (PROJECT, SESSION),
+                )
+        else:
+            if ends == "bridge_loss":
+                case.service.lost = "bridge_loss"
+            await case.service.close()
+        try:
+            await eventually(
+                lambda: active.task is not None and active.task.done(),
+                timeout=4 * STOP_WITHIN,
+                describe="the interrupted run's end",
+            )
+        finally:
+            took.append(asyncio.get_running_loop().time() - began_at)
+            if active.task is None or not active.task.done():
+                await release()
+
+    async def release() -> None:
+        if (marker := began(harness, "child")) is not None:
+            marker.with_suffix(".go").touch()
+        if await running_jobs(harness):
+            await harness.end_job("go")
+
+    found: dict[str, str | None] = {}
+    async with arrangement(
+        harness,
+        tmp_path,
+        way,
+        lease_seconds=4.0 if ends == "lease_lost" else 60.0,
+        received=received,
+    ) as service:
+        case = Case(harness, service, monkeypatch)
+        try:
+            run = await run_one(case, script, during=interrupt)
+            left = await left_of(case, run, then=False)
+            with service.stores.projects.control.read() as tx:
+                rows = tx.sql.execute(
+                    "SELECT tool FROM tool_intents i WHERE run=? AND NOT EXISTS (SELECT 1 FROM "
+                    "archive_tool_records r WHERE r.project=i.project AND r.session=i.session "
+                    "AND r.run=i.run AND r.operation_id=i.operation_id)",
+                    (run,),
+                ).fetchall()
+            open_calls = [str(row[0]) for row in rows]
+            if ends != "child":
+                jobs = await running_jobs(harness)
+                found["job"] = None if jobs else "job: the run's job ended with its interruption"
+        finally:
+            await release()
+    stopped = left.stopped or {}
+    calls = ["wait_delegations" if ends == "child" else "wait_jobs"]
+    found["bound"] = None if took[0] < STOP_WITHIN else f"bound: {took[0]:.1f} s"
+    found["record"] = None if left.record is None else f"record: {left.record.stopped}"
+    found["event"] = (
+        None
+        if (stopped.get("stopped"), stopped.get("record")) == ("interrupted", None)
+        else f"event: {stopped}"
+    )
+    found["open"] = None if open_calls == calls else f"open: {open_calls}"
+    found["work"] = (
+        None
+        if left.work is not None
+        and (left.work.state, left.work.reason) == ("blocked", "interrupted")
+        else f"work: {left.work}"
+    )
+    found["messages"] = (
+        None if left.messages.get("m-1") == "delivered" else f"messages: {left.messages}"
+    )
+    if ends == "child":
+        delegation = delegation_of(harness, harness.gateway.main)
+        child_record = saved(harness, delegation.run) if delegation is not None else None
+        found["child"] = (
+            None
+            if delegation is not None
+            and delegation.ended == "interrupted"
+            and child_record is not None
+            and child_record.stopped == "interrupted"
+            else f"child: {delegation}, "
+            f"{child_record.stopped if child_record is not None else None}"
+        )
+        kept = last_calls(child_record) if child_record is not None else []
+        found["child_open"] = None if kept == [("shell", None)] else f"child_open: {kept}"
     verdict(found, {})
 
 

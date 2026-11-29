@@ -797,6 +797,10 @@ class Prepared:
                 # The job notices' wait for notices being made, or for the worker's
                 # listing, owns no effect: a recording is the artifact publisher's own.
                 self._passive_wait = asyncio.current_task()
+            if self._child_wait:
+                # A wait for children owns none of them: the delegation lease does, whose
+                # exit stops them, and which the runtime's loop leaves through this lock.
+                self._passive_wait = asyncio.current_task()
             try:
                 yield
             finally:
@@ -812,12 +816,14 @@ class Prepared:
 
     def interrupt(self) -> None:
         """End a call that only waits (``PASSIVE``), one still waiting at the job notices'
-        gate, which has had no effect yet, or the job notices' own wait for their notices
-        at a point or a closing: as the run stops or its runtime goes, nothing waits for
-        its result. Neither owns an effect that must finish: what a job
-        wait records is the artifact publisher's own work, which goes on, and a watcher's
-        call keeps its reservation. Otherwise such a call holds the attempt's lock, and
-        the run's end, for as long as its wait lasts."""
+        gate, which has had no effect yet, the job notices' own wait for their notices at
+        a point or a closing, or a wait for children (``wait_delegations``, or the
+        delegations' closing or finishing): as the run stops or its runtime goes, nothing
+        waits for its result. None owns an effect that must finish: what a job wait
+        records is the artifact publisher's own work, which goes on, a watcher's call keeps
+        its reservation, and the children are their delegation lease's, whose exit stops
+        them. Otherwise such a call holds the attempt's lock, and the run's end, for as long
+        as its wait lasts."""
         for waiting in (self._passive_wait, self.gating):
             if waiting is not None:
                 waiting.cancel()
