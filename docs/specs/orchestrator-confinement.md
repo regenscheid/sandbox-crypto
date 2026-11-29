@@ -40,8 +40,9 @@ remains occupied throughout this drain; a replacement deadline can expire while 
 long worker call is still settling, and replacement can be retried afterward.
 A call that only waits, for an agent message (`wait_agent_message`), a job (`wait_jobs`)
 or the user's answer (`ask_user`), is interrupted at cleanup, as a Stop or a disconnect
-begins it, without consuming messages, as is a call still waiting at the job notices'
-gate: none holds cleanup until it ends. A job's files a wait was recording are the artifact
+begins it, without consuming messages, as are a call still waiting at the job notices'
+gate and the job notices' own wait for their notices at a point or a closing: none holds
+cleanup until it ends. A job's files a wait was recording are the artifact
 publisher's own work, which finishes, and a watcher's call keeps its reservation.
 Effectful operations still drain. Every entered hook lease
 is closed even when another lease's exit fails, and repeated cancellation joins
