@@ -25,10 +25,8 @@ import asyncio
 import dataclasses
 import logging
 import secrets
-import sqlite3
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
 from typing import Final, Literal
 
 from pydantic import JsonValue
@@ -47,7 +45,7 @@ from .continuity.records import WorkRecords
 from .continuity.recovery import Recovery
 from .continuity.transient import Transient
 from .control import ControlError
-from .control.errors import BUSY, UNAVAILABLE
+from .control.errors import BUSY, LAPSED
 from .delegation.records import DelegationRecords
 from .documents.annotations import Annotations
 from .documents.tool import REQUESTS_TASK, WorkRequests
@@ -56,6 +54,7 @@ from .figurechecks import FigureChecks
 from .harness import Harness, RunRequest, admit, save
 from .hooks import TurnHook
 from .ledger import Ledger
+from .looks import LOOK_FAILING_MAX, LOOK_RETRY, LOOK_RETRY_MAX, Looks
 from .model import GATEWAY_BUDGET
 from .projects import ProjectError, run_name
 from .questions import INTERRUPTED, Questions
@@ -74,16 +73,6 @@ MAX_WAIT: Final = 900.0
 """The longest wait between a session's failing runs."""
 MAX_FAILURES: Final = 5
 """Failed runs in a row after which a session's messages are held."""
-LOOK_RETRY: Final = 1.0
-"""Seconds before a look that failed is tried again; the wait doubles with each failure in
-a row, up to ``LOOK_RETRY_MAX``."""
-LOOK_RETRY_MAX: Final = 60.0
-"""The longest wait between two looks that fail."""
-LOOK_FAILING_MAX: Final = 600.0
-"""Seconds of looks failing in a row after which the service ends. A store's stalls (a
-backup, a large archive append, a slow disk) last minutes, and one look waits up to the
-store's own 10 s for each change it makes, so a count of failures says little of how long
-the store has been out: the bound is a time."""
 RESEARCH_STATE: Final = "research_state"
 """Why a session's messages are held when its decisions do not fit its view (CM-45)."""
 
@@ -99,45 +88,6 @@ class LogSink:
 
     async def tool(self, name: str, arguments: str, outcome: ToolOutcome) -> None:
         return None
-
-
-@dataclass
-class Failing:
-    """The service's looks failing in a row (``RunService.health``)."""
-
-    since: datetime
-    """When the first of them failed, by the wall clock."""
-    began: float
-    """The same moment by the monotonic clock, which the bound is measured by."""
-    failures: int = 0
-    error: str = ""
-    """The last failure's class, with a control store error's kind."""
-    store: bool = False
-    """Whether the last failure was the control store's trouble (``store_trouble``)."""
-
-
-def store_trouble(error: BaseException) -> bool:
-    """Whether ``error``, or one of its causes, is the control store's passing trouble:
-    SQLite's busy or locked file, or the store's own ``busy`` or ``unavailable``."""
-    current: BaseException | None = error
-    for _ in range(8):
-        if current is None:
-            break
-        if isinstance(current, ControlError) and current.kind in (BUSY, UNAVAILABLE):
-            return True
-        if isinstance(current, sqlite3.OperationalError) and any(
-            word in str(current).lower() for word in ("locked", "busy")
-        ):
-            return True
-        current = current.__cause__ or current.__context__
-    return False
-
-
-def _described(error: BaseException) -> str:
-    """An error's class, and a control store error's kind: what the service's status and
-    log say of a failed look."""
-    name = type(error).__name__
-    return f"{name}({error.kind})" if isinstance(error, ControlError) else name
 
 
 @dataclass
@@ -175,12 +125,11 @@ class RunService:
             raise ValueError("the run service needs the state directory's stores")
         self.harness, self.stores = harness, harness.stores
         self.poll, self.retry, self.clock = poll, retry, clock
-        self.look_retry, self.look_retry_max = look_retry, look_retry_max
-        self.failing_max = failing_max
-        """How long its looks may fail in a row before the service ends
-        (``LOOK_FAILING_MAX``)."""
-        self.failing: Failing | None = None
-        """Its looks failing in a row, if they are: what ``health`` says."""
+        self.looks = Looks(
+            clock, retry=look_retry, retry_max=look_retry_max, failing_max=failing_max
+        )
+        """Its looks failing in a row, if they are (RS-3a): ``serve``'s, or in the confined
+        deployment the runtime's polls, which control counts; what ``health`` says."""
         self.runs: RunState = harness.stores.runs
         self.active: dict[tuple[str, str], _Active] = {}
         self.waiting_until: dict[tuple[str, str], float] = {}
@@ -246,23 +195,17 @@ class RunService:
     def _failed(self, error: Exception) -> float:
         """Count a look that failed and log it: the wait before the next. Raises ``error``
         once looks have failed for ``failing_max``, a store's trouble set as the loss."""
-        now = self.clock.monotonic()
-        failing = self.failing
-        if failing is None:
-            failing = self.failing = Failing(self.clock.now(), now)
-        failing.failures += 1
-        failing.error, failing.store = _described(error), store_trouble(error)
+        failing, wait = self.looks.failed(error)
         since = failing.since.isoformat()
-        if now - failing.began >= self.failing_max:
+        if wait is None:
             _log.error(
                 "the run service's looks have failed for %.0f s, %d in a row since %s, the "
                 "last %s: it stops",
-                now - failing.began, failing.failures, since, failing.error,
+                self.clock.monotonic() - failing.began, failing.failures, since, failing.error,
             )  # fmt: skip
             if failing.store:
                 self.lost = "persistence"
             raise error
-        wait = min(self.look_retry * 2 ** (failing.failures - 1), self.look_retry_max)
         _log.warning(
             "a look of the run service failed (%s: %s), %d in a row since %s; it looks "
             "again in %g s, its runs going on",
@@ -273,7 +216,7 @@ class RunService:
 
     def _looked(self) -> None:
         """A look went through: any failures in a row are over."""
-        failing, self.failing = self.failing, None
+        failing = self.looks.went_through()
         if failing is not None:
             _log.info(
                 "the run service's looks work again, after %d failures since %s",
@@ -281,19 +224,10 @@ class RunService:
             )  # fmt: skip
 
     def health(self) -> dict[str, JsonValue]:
-        """How the service's looks go, for its status: ``failing``, since when, how many
-        in a row and the last one's error, so that an operator sees a store's trouble
+        """How the service's looks go, for its status (RS-3a): ``failing``, since when, how
+        many in a row and the last one's error, so that an operator sees a store's trouble
         before the runs it holds up do."""
-        failing = self.failing
-        if failing is None:
-            return {"looks": "ok"}
-        return {
-            "looks": "failing",
-            "failing_since": failing.since.isoformat(),
-            "failures": failing.failures,
-            "error": failing.error,
-            "store": failing.store,
-        }
+        return self.looks.health()
 
     async def close(self) -> None:
         """Join admitted work and reconcile inputs before another runtime may select it."""
@@ -635,6 +569,23 @@ class RunService:
                 return
             _log.warning("a run of session %s stopped: %s", session, error.message)
             failed = True
+            if error.kind == LAPSED and active.run is not None:
+                # The store refused its lease's renewals: a transient loss that automatic
+                # recovery retries (D100), where a session another run took is not. The
+                # mark comes first, so that the run's ``stopped`` event says why.
+                try:
+                    await threaded(
+                        mark_transient,
+                        self.stores.projects.control,
+                        project,
+                        session,
+                        active.run,
+                        "persistence",
+                        clock=self.clock,
+                        why=error.message,
+                    )
+                except Exception:  # the store may refuse this too: the run still ends
+                    _log.exception("the persistence loss of run %s was not recorded", active.run)
         except Exception:
             _log.exception("a run of session %s could not run", session)
             failed = True

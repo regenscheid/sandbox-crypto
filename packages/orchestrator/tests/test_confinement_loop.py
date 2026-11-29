@@ -12,6 +12,7 @@ from typing import Any, cast
 import pytest
 from pydantic import JsonValue
 
+from sandbox_science.contracts import SYSTEM_CLOCK
 from sandbox_science.orchestrator.confinement.host import (
     MAX_RUNTIME_SUMMARIES,
     HostLoops,
@@ -24,23 +25,29 @@ from sandbox_science.orchestrator.confinement.models import (
     RuntimeModels,
 )
 from sandbox_science.orchestrator.confinement.runtime_loop import RuntimeLoops
+from sandbox_science.orchestrator.confinement.scheduling import Scheduling
+from sandbox_science.orchestrator.confinement.selection import SELECTION, Selection
 from sandbox_science.orchestrator.confinement.transport import Capability, Channel, TransportError
 from sandbox_science.orchestrator.context.agent import AgentContext
 from sandbox_science.orchestrator.context.history.limits import WorkingMemoryLimitError
 from sandbox_science.orchestrator.harness import Role
 from sandbox_science.orchestrator.hooks import RunView, TurnHook
+from sandbox_science.orchestrator.looks import Looks
 from sandbox_science.orchestrator.loop import MAX_TURNS, Transcript
 from sandbox_science.orchestrator.model import ChatModel, ModelGateway
 from sandbox_science.orchestrator.model_profiles import ApiKind, ModelProfile, requested
 from sandbox_science.orchestrator.notices import CONTINUE, ERROR_STREAK
 from sandbox_science.orchestrator.projects import ProjectStore, RunRecord
+from sandbox_science.orchestrator.runstate import RunState
+from sandbox_science.orchestrator.service import RunService
 from sandbox_science.orchestrator.tools import Toolbox
+from sandbox_science.testing import eventually
 
 from .loop_harness import API_KEY, PROJECT, SESSION, Harness, Reply, call
 from .loop_harness import gateway as gateway
 from .loop_harness import harness as harness
 from .loop_harness import worker as worker
-from .test_run_service import records, serving
+from .test_run_service import ended, records, serving
 
 pytestmark = pytest.mark.slow
 
@@ -488,6 +495,104 @@ async def confined(
             await host_channel.close()
             await vm_channel.close()
             await gateway_models.close()
+
+
+async def test_a_run_an_admission_claimed_past_the_runtimes_wait_runs_once(
+    harness: Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """RS-3b: the runtime's polls drive control's queue (``Selection``), and an admission
+    that control handles past the runtime's wait for its answer claims the run all the
+    same. The run is control's to run: its loop reaches the runtime as control's own run
+    request, the next poll, which waited for the admission's turn, no longer lists the
+    session, and the run runs exactly once, its message delivered once."""
+    held, release = asyncio.Event(), asyncio.Event()
+    claims: list[bool] = []
+    admit = RunService.start_selected
+
+    async def slow(
+        service: RunService, project: str, session: str, *, request: str | None = None
+    ) -> bool:
+        if not held.is_set():  # the first admission: past the runtime's wait
+            held.set()
+            await release.wait()
+        claims.append(await admit(service, project, session, request=request))
+        return claims[-1]
+
+    monkeypatch.setattr(RunService, "start_selected", slow)
+    async with serving(harness, Reply("Answered once."), serve=False) as service:
+        gateway_models = ModelGateway(harness.gateway.url, API_KEY, apis={"main": "chat"})
+        selection = Selection(service, {PROJECT})
+
+        async def host_handle(kind: Capability, value: JsonValue) -> JsonValue:
+            if kind in SELECTION:
+                return await selection.handle(kind, value)
+            return await host.capability(kind, value)
+
+        async def vm_handle(kind: Capability, value: JsonValue) -> JsonValue:
+            if kind is Capability.RUN:
+                return await runtime.run(value)
+            if kind is Capability.CANCEL:
+                return await runtime.cancel(value)
+            if kind is Capability.MODEL:
+                return await vm_models.complete(value)
+            if kind is Capability.MODEL_INFO:
+                return await vm_models.info(value)
+            raise TransportError("denied", "fixture refused capability")
+
+        host_channel = Channel(lambda text: vm_channel.receive(text), host_handle)
+        vm_channel = Channel(lambda text: host_channel.receive(text), vm_handle)
+        vm_models = RuntimeModels(gateway_models, frozenset({"main"}), vm_channel)
+        host = HostLoops(host_channel, frozenset({PROJECT}))
+        runtime = RuntimeLoops(vm_channel, gateway_models, tmp_path / "scratch")
+        runtime.scratch.mkdir()
+        profile = requested(alias="main", api="chat")
+        service.harness.main = Role(
+            CallbackModel(host_channel, "main", role="main", profile=profile), "main"
+        )
+        service.harness.gateway = CallbackGateway(host_channel, apis={"main": "chat"})
+
+        async def runner(
+            model: ChatModel, toolbox: Toolbox, task: str | None, **options: Any
+        ) -> Transcript:
+            return await host.run(model, toolbox, task, **options)
+
+        service.harness.loop_runner = runner
+        service.harness.prepare_attempt = lambda admitted: host.model_scope()
+        scheduling = Scheduling(vm_channel, frozenset({PROJECT}), lambda: True, timeout=0.5)
+        looks, closed = Looks(SYSTEM_CLOCK), asyncio.Event()
+        polls = asyncio.create_task(scheduling.serve(closed, SYSTEM_CLOCK, looks))
+        try:
+            service.runs.post(PROJECT, SESSION, "msg-runtime", "Go on", author="user")
+            await asyncio.wait_for(held.wait(), 30)  # the runtime admits; control holds it
+            await eventually(
+                lambda: polls.done() or looks.failing is not None,
+                describe="the runtime's wait for the admission's answer running out",
+            )
+            assert not polls.done(), polls
+            assert looks.failing is not None
+            assert looks.failing.error == "TransportError(unavailable)"  # its outcome unknown
+            release.set()  # the admission goes on, and claims the run
+            (record,) = await ended(harness, timeout=60)
+            await eventually(
+                lambda: polls.done() or looks.failing is None,
+                describe="a poll through after the claimed run",
+            )
+            assert not polls.done(), polls
+        finally:
+            release.set()
+            closed.set()
+            await asyncio.gather(polls, return_exceptions=True)
+            await scheduling.close()
+            await runtime.close()
+            await host_channel.close()
+            await vm_channel.close()
+            await gateway_models.close()
+    assert claims == [True]  # the held admission claimed it; no poll admitted it again
+    assert (record.stopped, record.final_text) == ("answered", "Answered once.")
+    assert len(records(harness)) == 1
+    assert len(harness.gateway.main) == 1  # its model asked once
+    messages = RunState(ProjectStore(harness.state).control).messages(PROJECT, SESSION)
+    assert [(m.message_id, m.state) for m in messages] == [("msg-runtime", "delivered")]
 
 
 async def test_the_host_takes_only_the_loops_own_summaries_from_the_runtime(

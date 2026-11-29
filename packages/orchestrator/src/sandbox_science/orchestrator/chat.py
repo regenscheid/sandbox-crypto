@@ -45,7 +45,7 @@ from sandbox_science.contracts import SYSTEM_CLOCK, Clock, ExecutionContext, wai
 from .aio import owned, threaded
 from .context.history.archive import body
 from .control import ControlError
-from .control.errors import CONFLICT
+from .control.errors import CONFLICT, LAPSED, store_trouble
 from .hooks import SALVAGED, Closing, Effect, Notice, Point, Refusal, RunView, TurnHook
 from .notices import PLANS, PLATFORM_INPUT, REDELIVERED, REVIEW_COUNTS, Framing
 from .plan_tools import Plans
@@ -661,13 +661,17 @@ async def session_lease(
     A lease is lost when another holder took the session, or when no renewal succeeded
     for half the lease's time, by the monotonic clock or by wall time (a suspend stops
     the one, not the lease's expiry). The run then stops: the task that holds the lease
-    is cancelled, and leaving raises ``conflict``.
+    is cancelled, and leaving raises ``conflict``, or ``lapsed`` when the store refused
+    the renewals since the last that went through (``store_trouble``): a transient loss,
+    which the run service marks for automatic recovery to retry (D100).
     """
     holder = secrets.token_hex(16)
     project, session = context.project_id, context.session_id
     await threaded(state.acquire, project, session, run, holder)
     owner = asyncio.current_task()
     stopping, lost = asyncio.Event(), asyncio.Event()
+    lapsed: list[BaseException] = []
+    """The store's refusal of the last renewal, when the lease ended for want of one."""
 
     def overdue(renewed: float, wall: datetime) -> bool:
         # Wall time too: a suspend stops the monotonic clock, not the lease's expiry.
@@ -676,25 +680,41 @@ async def session_lease(
 
     async def renewals() -> None:
         renewed, wall = clock.monotonic(), clock.now()
+        refused: BaseException | None = None  # the last renewal's failure, since one went through
         while not await wait_or_sleep(clock, stopping, state.lease_seconds / 4):
-            taken = overdue(renewed, wall)
-            if not taken:
+            if not overdue(renewed, wall):
                 try:
                     await threaded(state.renew, project, session, holder)
-                    renewed, wall = clock.monotonic(), clock.now()
+                    renewed, wall, refused = clock.monotonic(), clock.now(), None
                     continue
                 except ControlError as error:
-                    taken = error.kind == CONFLICT
                     _log.warning("the lease of run %s was not renewed: %s", run, error.message)
-                except Exception:
+                    if error.kind == CONFLICT:  # another holder took the session
+                        lose()
+                        return
+                    refused = error
+                except Exception as error:
+                    refused = error
                     _log.exception("the lease of run %s was not renewed", run)
-            if taken or overdue(renewed, wall):
-                lose()
+            if overdue(renewed, wall):
+                # The store's refusals since the last renewal lapsed it; anything else, or
+                # no renewal tried (a suspend), lost it.
+                lose(refused if refused is not None and store_trouble(refused) else None)
                 return
 
-    def lose() -> None:
+    def lose(refusal: BaseException | None = None) -> None:
+        """Stop the run: its session was taken, or, with the store's ``refusal`` of its
+        renewals, its lease lapsed."""
         if not lost.is_set():
-            _log.error("run %s lost the lease of session %s; it stops", run, session)
+            if refusal is None:
+                _log.error("run %s lost the lease of session %s; it stops", run, session)
+            else:
+                lapsed.append(refusal)
+                _log.error(
+                    "the control store refused the lease renewals of run %s of session %s: "
+                    "it stops, for automatic recovery to retry",
+                    run, session,
+                )  # fmt: skip
             lost.set()
             if owner is not None:
                 owner.cancel()
@@ -707,6 +727,12 @@ async def session_lease(
         if not lost.is_set() or owner is None:
             raise
         owner.uncancel()
+        if lapsed:
+            raise ControlError(
+                LAPSED,
+                f"run {run} stopped: the control store refused the renewals of its lease of "
+                f"session {session!r} ({lapsed[0]})",
+            ) from None
         raise ControlError(
             CONFLICT, f"run {run} lost the lease of session {session!r} and stopped"
         ) from None
