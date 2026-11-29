@@ -306,6 +306,9 @@ class Prepared:
         self._abandonable: asyncio.Task[Any] | None = None
         """The request the runtime's loop waits on here, of a kind its Stop abandons
         (``ABANDONED``)."""
+        self._abandoned = False
+        """Whether the run's Stop came (``abandon``): a request of a kind it abandons that
+        crosses it, sent before the runtime heard of it, ends at once as it comes."""
         self.gating: asyncio.Task[Any] | None = None
         """The tool call waiting at the job notices' gate, which has had no effect yet."""
         self._close_task: asyncio.Task[None] | None = None
@@ -785,6 +788,8 @@ class Prepared:
             if self._closing:
                 raise TransportError("denied", "attempt capability is closing")
             if kind in ABANDONED:
+                if self._abandoned:
+                    raise asyncio.CancelledError  # the Stop came first: nothing new starts
                 self._abandonable = asyncio.current_task()
             if kind is Capability.TOOL:
                 name = typed(ToolRequest, value).call.name
@@ -836,7 +841,9 @@ class Prepared:
         local loop abandons what it awaits, whatever it does (``ABANDONED``): a command, a
         cell, a wait for children or for the user. What a call started goes on (a job, a
         command the worker runs to its end), and its intent is left without a result, for
-        the run's end to close (``loop.close_stopped``)."""
+        the run's end to close (``loop.close_stopped``). A request of such a kind that
+        comes after it, crossing the Stop on its way, ends at once (``_abandoned``)."""
+        self._abandoned = True
         self.interrupt()
         if self._abandonable is not None:
             self._abandonable.cancel()

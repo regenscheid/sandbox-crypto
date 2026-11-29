@@ -1822,6 +1822,61 @@ async def test_a_run_stopped_wherever_it_waits_keeps_its_record(
     verdict(found, {})
 
 
+async def test_a_stop_crossing_the_runtimes_next_command_ends_within_the_bound(
+    harness: Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The model answers with a command just as the user's Stop is read: the Stop finds
+    nothing to abandon at the host, and the runtime's request for the command crosses the
+    Stop on its way. The command does not start after the Stop: the run ends within
+    ``STOP_WITHIN``, ``cancelled``, its record keeping the call with a stopped result."""
+    thinking = Gate()
+    received: list[tuple[Capability, JsonValue]] = []
+
+    async def forged(kind: Capability, value: JsonValue, runtime: Relay) -> JsonValue:
+        """The runtime hears of the Stop only once its next command's request crossed it,
+        and that command had its chance to start."""
+        if kind is Capability.CANCEL:
+            thinking.release.set()
+            await eventually(lambda: given_to_host(received, "shell") >= 1, timeout=30)
+            with contextlib.suppress(AssertionError):
+                await eventually(lambda: began(harness, "shell") is not None, timeout=2)
+        return await runtime(kind, value)
+
+    script = [Reply(calls=[call("shell", script=runs_until("shell"))], before=thinking)]
+    took: list[float] = []
+
+    async def stop(case: Case) -> None:
+        await eventually(thinking.entered.is_set, timeout=30)
+        lease = case.service.runs.lease(PROJECT, SESSION)
+        assert lease is not None
+        active = case.service.active[PROJECT, SESSION]
+        stopped_at = asyncio.get_running_loop().time()
+        case.service.runs.cancel(PROJECT, SESSION, lease.run)
+        await case.service.maintenance_tick()  # the service reads the user's cancel
+        try:
+            await eventually(
+                lambda: active.task is not None and active.task.done(),
+                timeout=2 * STOP_WITHIN,
+                describe="the stopped run's end",
+            )
+        except AssertionError:
+            pass  # the bound below says how long it took
+        finally:
+            took.append(asyncio.get_running_loop().time() - stopped_at)
+            if (marker := began(harness, "shell")) is not None:
+                marker.with_suffix(".go").touch()
+
+    async with arrangement(
+        harness, tmp_path, "confined", runtime_forge=forged, received=received
+    ) as service:
+        run = await run_one(Case(harness, service, monkeypatch), script, during=stop)
+        record = saved(harness, run)
+    assert took[0] < STOP_WITHIN, f"the Stop took {took[0]:.1f} s"
+    assert record is not None
+    assert record.stopped == "cancelled", record.stopped
+    assert stopped_in(record, "shell") is None, stopped_in(record, "shell")
+
+
 # --- A run interrupted while it waits ----------------------------------------------------------
 
 INTERRUPTIONS: Final = ("drain", "bridge_loss", "lease_lost", "child")
