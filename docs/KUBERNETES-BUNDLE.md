@@ -1592,22 +1592,30 @@ only at the addresses `kubernetes_api` names.
    ```
 4. Server dry runs as the account (they change nothing): the release is denied for a
    research PV and for the current runtime's Bound PV, admitted for a Released runtime PV, and
-   denied there too with a label or a keep mark added; and the manager's own check, a patch
+   denied there too with a label, a keep mark or a different capacity added; and the manager's own check, a patch
    that changes nothing on its data volume, is denied.
    ```sh
    R='[{"op":"replace","path":"/spec/persistentVolumeReclaimPolicy","value":"Delete"}]'
    kubectl patch pv <PV> --type=json -p "$R" --dry-run=server --as="$AS"
    kubectl patch pv <released runtime PV> --type=json --dry-run=server --as="$AS" \
      -p '[{"op":"replace","path":"/spec/persistentVolumeReclaimPolicy","value":"Delete"},{"op":"add","path":"/metadata/labels","value":{"x":"y"}}]'
+   kubectl patch pv <released runtime PV> --type=json --dry-run=server --as="$AS" \
+     -p '[{"op":"replace","path":"/spec/persistentVolumeReclaimPolicy","value":"Delete"},{"op":"replace","path":"/spec/capacity/storage","value":"1Ki"}]'
    OWN=$(kubectl -n <namespace> get pvc <name>-runtime-manager-data -o jsonpath='{.spec.volumeName}')
    P=$(kubectl get pv "$OWN" -o jsonpath='{.spec.persistentVolumeReclaimPolicy}')
    U=$(jq -cn --arg p "$P" '[{op: "test", path: "/spec/persistentVolumeReclaimPolicy", value: $p}, {op: "replace", path: "/spec/persistentVolumeReclaimPolicy", value: $p}]')
    kubectl patch pv "$OWN" --type=json -p "$U" --dry-run=server --as="$AS" -v=9 2>&1 \
-     | sed -n 's/.*"Response Body" .*body=//p; s/.*Response Body: //p' \
+     | awk '/"Response Body" body=<$/ {getline; print; next} /Response Body: / {sub(/.*Response Body: /, ""); print}' \
      | jq -rR 'fromjson? | if type == "string" then fromjson? else . end | select(.kind? == "Status") | .message' \
      | tee own-denial.txt
    [ "$(cat own-denial.txt)" = "persistentvolumes \"$OWN\" is forbidden: ValidatingAdmissionPolicy '$N' with binding '$N' denied request: the runtime manager may only set a Released runtime workspace volume's reclaim policy to Delete, changing nothing else" ] && echo "the manager's match recognises it"
    ```
+   - **The capacity.** The rule reads `spec.capacity` through `dyn`, because the API
+     server's schema types it as a map of quantities (each a string or a number), which
+     CEL's type checker does not resolve; every other field is read typed, which is what
+     catches a misspelt name. The checker cannot catch one in the capacity clause, so the
+     release that also changes only the capacity (the `1Ki` above, which must differ from
+     the volume's size) being denied is what shows that the clause enforces.
    - **The whole denial.** Keep each Bound PV's denial as the API server gives it: the
      `message` of the `Status` it answers, which `-v=9` prints as the `Response Body`
      (kubectl's own error line rewords it), as the pipeline above keeps the manager's own
@@ -1711,7 +1719,7 @@ The first deployment collects every service's logs into Loki through Alloy (D103
 
 ## Alert rules
 
-The first alerts over the structured logs (D103), eight rules, are rendered only with an `[alerts]` section: one ConfigMap, `<name>-alert-rules`, whose key `sandbox-science-alerts.yaml` is a rule file in the Prometheus rule format that Loki's ruler reads, with LogQL expressions. Without the section, nothing is rendered. How to load it into the ruler is [preparation, step 11](KUBERNETES-PREP.md#11-log-collection).
+The first alerts over the structured logs (D103), nine rules, are rendered only with an `[alerts]` section: one ConfigMap, `<name>-alert-rules`, whose key `sandbox-science-alerts.yaml` is a rule file in the Prometheus rule format that Loki's ruler reads, with LogQL expressions. Without the section, nothing is rendered. How to load it into the ruler is [preparation, step 11](KUBERNETES-PREP.md#11-log-collection).
 
 ```toml
 [alerts]
