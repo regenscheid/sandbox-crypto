@@ -8,7 +8,6 @@ import asyncio
 import contextlib
 import hashlib
 import hmac
-import logging
 import secrets
 import stat
 from collections.abc import AsyncGenerator, Awaitable, Callable
@@ -26,7 +25,6 @@ from sandbox_science.orchestrator import deployment_scope
 from sandbox_science.orchestrator.consistency.models import REVIEWER_MAX_RESPONSE_BYTES
 from sandbox_science.orchestrator.control import ControlStore
 from sandbox_science.orchestrator.control import store_path as control_path
-from sandbox_science.orchestrator.control.errors import store_trouble
 from sandbox_science.orchestrator.control.migrations import VERSION
 from sandbox_science.orchestrator.documents import DocumentStore, store_path
 from sandbox_science.orchestrator.figurecheck import FigureChecker
@@ -39,7 +37,6 @@ from sandbox_science.orchestrator.harness import (
     Stores,
 )
 from sandbox_science.orchestrator.jobstate import JobState
-from sandbox_science.orchestrator.looks import described
 from sandbox_science.orchestrator.mathcheck import MathChecker
 from sandbox_science.orchestrator.mcp_canaries import INTERVAL, CanaryRunner, CanaryStore
 from sandbox_science.orchestrator.mcp_direct import WorkerRequestCheck
@@ -72,6 +69,7 @@ from .lifecycle import ControlLifecycle
 from .listings import ControlGrants, WorkerListings, WorkerToolClasses, report
 from .metadata import Metadata
 from .models import CallbackGateway, CallbackModel
+from .selection import SELECTION, Selection
 from .transport import (
     CONTROL_HEADER,
     CONTROL_PROTOCOL,
@@ -85,52 +83,15 @@ from .wire import (
     Hello,
     ListingReportRequest,
     ModelAlias,
-    Queue,
     Ready,
-    ResumeBranch,
-    ResumeReady,
     ToolListing,
     ToolsListed,
-    Waiting,
     payload,
     typed,
 )
 
-_log = logging.getLogger(__name__)
-
 REVIEWER_MAX_OUTPUT = 4096
 """Reviewer output tokens, kept in sync with the host-mode reviewer."""
-STORE_BUSY = "the control store is busy: poll again"
-"""What control answers, ``unavailable``, to a poll its store's trouble failed (RS-3b)."""
-
-
-@asynccontextmanager
-async def store_unavailable(service: RunService, *, look: bool = False) -> AsyncGenerator[None]:
-    """The control store's trouble (``store_trouble``) as ``unavailable``, after which the
-    runtime polls again (RS-3b); any other failure goes on, to be answered ``internal``. A
-    ``look``, the queue's, is counted as the run service's (``RunService.health``)."""
-    try:
-        yield
-    except TransportError:
-        raise
-    except Exception as error:
-        failing = service.looks.failed(error)[0] if look else None
-        if not store_trouble(error):
-            raise
-        if failing is not None:
-            _log.warning(
-                "a look of the run service failed (%s: %s), %d in a row since %s; the runtime "
-                "polls again, its runs going on",
-                failing.error, error, failing.failures, failing.since.isoformat(),
-            )  # fmt: skip
-        else:
-            _log.warning("a poll met the control store's trouble (%s: %s)", described(error), error)
-        raise TransportError("unavailable", STORE_BUSY) from None
-    if look and (failing := service.looks.went_through()) is not None:
-        _log.info(
-            "the run service's looks work again, after %d failures since %s",
-            failing.failures, failing.since.isoformat(),
-        )  # fmt: skip
 
 
 class DirectAccessSettings(Contract):
@@ -355,6 +316,7 @@ def create_app(settings: ControlSettings) -> web.Application:
         documents: DocumentStore | None = None
         loops: HostLoops | None = None
         service: RunService | None = None
+        selection: Selection | None = None
         hello = False
         try:
             projects = ProjectStore(settings.state_dir)
@@ -394,50 +356,11 @@ def create_app(settings: ControlSettings) -> web.Application:
                                 control_schema=VERSION,
                             )
                         )
-                    if not hello or service is None or loops is None:
+                    if not hello or service is None or loops is None or selection is None:
                         raise TransportError("denied", "runtime handshake required")
-                    if kind is Capability.QUEUE:
-                        if value is not None:
-                            raise TransportError("invalid_request", "queue accepts no caller scope")
-                        # The runtime's poll is the service's look (RS-3a, RS-3b).
-                        async with store_unavailable(service, look=True):
-                            await service.maintenance_tick()
-                            waiting = [
-                                Waiting(project=project, session=session, request=request)
-                                for project, session, request in await service.waiting_resumes()
-                                if project in settings.projects
-                            ]
-                            waiting.extend(
-                                Waiting(project=project, session=session)
-                                for project, session in await service.waiting_work()
-                                if project in settings.projects
-                            )
-                        return payload(Queue(entries=tuple(waiting[:128]), more=len(waiting) > 128))
-                    if kind in (Capability.ADMIT, Capability.RESUME_NEXT, Capability.RESUME_BRANCH):
-                        selected = typed(
-                            ResumeBranch if kind is Capability.RESUME_BRANCH else Waiting, value
-                        )
-                        if selected.project not in settings.projects:
-                            raise TransportError("denied", "project is outside this capability")
-                        if kind is Capability.ADMIT:
-                            async with store_unavailable(service):
-                                return await service.start_selected(
-                                    selected.project, selected.session, request=selected.request
-                                )
-                        if selected.request is None:
-                            raise TransportError(
-                                "invalid_request", "Resume requires its explicit request"
-                            )
-                        if kind is Capability.RESUME_NEXT:
-                            async with store_unavailable(service):
-                                ready = await service.resume_next(
-                                    selected.project, selected.session, selected.request
-                                )
-                            return payload(ResumeReady(work=ready))
-                        branch = typed(ResumeBranch, value)
-                        return await service.resume_branch(
-                            branch.project, branch.session, branch.request, branch.work
-                        )
+                    if kind in SELECTION:
+                        # The runtime's polls, one at a time (RS-3b).
+                        return await selection.handle(kind, value)
                     if (
                         kind is Capability.REPORT_MCP_LISTING
                         and isinstance(value, dict)
@@ -612,6 +535,7 @@ def create_app(settings: ControlSettings) -> web.Application:
                     else None,
                 )
                 service = lifecycle.service = RunService(harness, figures=figures)
+                selection = Selection(service, settings.projects)
                 if lifecycle.draining:
                     raise web.HTTPServiceUnavailable(text="control service is draining")
                 await socket.prepare(request)

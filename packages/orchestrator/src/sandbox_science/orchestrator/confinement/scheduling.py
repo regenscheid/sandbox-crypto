@@ -18,6 +18,10 @@ _log = logging.getLogger(__name__)
 
 POLL_SECONDS: Final = 2.0
 """The wait between two polls that went through."""
+REQUEST_SECONDS: Final = 30.0
+"""How long the runtime waits for control's answer to a poll's request; past it, the
+answer is ``unavailable``, its outcome unknown. A run that control admitted all the same
+is control's to run, and a Resume's branches are offered again (``selection``)."""
 RETRIED: Final = frozenset({"unavailable", "internal"})
 """The answers of control after which a poll is made again (RS-3b): its store's trouble,
 a request whose outcome is unknown, or a failure of control's own."""
@@ -25,9 +29,16 @@ a request whose outcome is unknown, or a failure of control's own."""
 
 class Scheduling:
     def __init__(
-        self, channel: Channel, projects: frozenset[str], capacity: Callable[[], bool]
+        self,
+        channel: Channel,
+        projects: frozenset[str],
+        capacity: Callable[[], bool],
+        *,
+        timeout: float = REQUEST_SECONDS,
     ) -> None:
         self.channel, self.projects, self.capacity = channel, projects, capacity
+        self.timeout = timeout
+        """How long each of a poll's requests waits for its answer (``REQUEST_SECONDS``)."""
         self.active: dict[tuple[str, str, str, str], asyncio.Task[JsonValue]] = {}
 
     async def serve(self, ended: asyncio.Event, clock: Clock, looks: Looks) -> None:
@@ -71,13 +82,15 @@ class Scheduling:
             if task.done():
                 self.active.pop(key)
                 TypeAdapter(bool).validate_python(await task)
-        queue = typed(Queue, await self.channel.request(Capability.QUEUE, None, timeout=30))
+        queue = typed(
+            Queue, await self.channel.request(Capability.QUEUE, None, timeout=self.timeout)
+        )
         for entry in queue.entries:
             if entry.project not in self.projects:
                 raise TransportError("denied", "control returned work outside its scope")
             if not self.capacity():
                 break
-            await self.channel.request(Capability.ADMIT, payload(entry), timeout=30)
+            await self.channel.request(Capability.ADMIT, payload(entry), timeout=self.timeout)
             if entry.request is not None:
                 await self.resume(entry)
 
@@ -87,7 +100,9 @@ class Scheduling:
             raise TransportError("invalid_request", "Resume scheduling requires a request")
         ready = typed(
             ResumeReady,
-            await self.channel.request(Capability.RESUME_NEXT, payload(entry), timeout=30),
+            await self.channel.request(
+                Capability.RESUME_NEXT, payload(entry), timeout=self.timeout
+            ),
         )
         for work in ready.work:
             key = entry.project, entry.session, request, work

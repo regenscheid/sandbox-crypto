@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 import pytest
 from pydantic import JsonValue
 
+from sandbox_science.contracts import SYSTEM_CLOCK
 from sandbox_science.orchestrator.confinement.scheduling import POLL_SECONDS, Scheduling
 from sandbox_science.orchestrator.confinement.transport import Capability, Channel, TransportError
 from sandbox_science.orchestrator.confinement.wire import (
@@ -78,17 +79,23 @@ async def test_vm_schedules_each_offered_branch_once_while_root_queue_remains_li
 class Control:
     """Control's side of the channel: each poll of its queue is answered by the next of
     ``script``, an error kind (``crash``: a failure of control's own, which the channel
-    answers ``internal``), or else with an empty queue."""
+    answers ``internal``; ``hang``: no answer until the test ends), or else with an empty
+    queue."""
 
     def __init__(self, *script: str) -> None:
         self.script, self.polls = list(script), 0
         self.always: str | None = None
         """The answer once the script has ended, ``None`` for an empty queue."""
+        self.released = asyncio.Event()
+        """Set as the test ends: a hung answer ends then, so the channel can close."""
 
     async def handle(self, kind: Capability, value: JsonValue) -> JsonValue:
         assert kind is Capability.QUEUE
         self.polls += 1
         answer = self.script.pop(0) if self.script else self.always
+        if answer == "hang":
+            await self.released.wait()
+            answer = "unavailable"
         if answer == "crash":
             raise RuntimeError("synthetic: control's own failure")
         if answer is not None:
@@ -97,21 +104,26 @@ class Control:
 
 
 @contextlib.asynccontextmanager
-async def polling(control: Control) -> AsyncIterator[tuple[asyncio.Task[None], FakeClock, Looks]]:
-    """The runtime's polls of ``control``, on a clock the test moves; the connection
-    ends when the test does."""
+async def polling(
+    control: Control, *, timed: bool = False
+) -> AsyncIterator[tuple[asyncio.Task[None], FakeClock, Looks]]:
+    """The runtime's polls of ``control``, on a clock the test moves (``timed``: their
+    requests' timeouts too); the connection ends when the test does."""
 
     async def vm_handler(kind: Capability, value: JsonValue) -> JsonValue:
         raise TransportError("denied", "fixture has no agent loops")
 
     clock, ended = FakeClock(datetime.now(UTC)), asyncio.Event()
     host = Channel(lambda frame: vm.receive(frame), control.handle)
-    vm = Channel(lambda frame: host.receive(frame), vm_handler)
+    vm = Channel(
+        lambda frame: host.receive(frame), vm_handler, clock=clock if timed else SYSTEM_CLOCK
+    )
     scheduler, looks = Scheduling(vm, frozenset({"p"}), lambda: True), Looks(clock)
     task = asyncio.create_task(scheduler.serve(ended, clock, looks))
     try:
         yield task, clock, looks
     finally:
+        control.released.set()
         ended.set()
         await asyncio.gather(task, return_exceptions=True)
         await scheduler.close()
@@ -166,6 +178,25 @@ async def test_the_runtime_ends_once_its_polls_have_failed_for_the_bound() -> No
             await task
     assert ended.value.kind == "unavailable"
     assert control.polls == 1 + int(LOOK_FAILING_MAX // LOOK_RETRY_MAX)  # at 0 s, 60 s ... 600 s
+
+
+async def test_polls_that_control_does_not_answer_end_the_runtime_after_the_bound() -> None:
+    """RS-3b: behind a hung handler control answers a poll only once its turn's wait has
+    run out, or not at all: each poll's request times out after the runtime's 30 s and
+    counts as failed, and once polls have failed for 600 s the runtime ends, as before."""
+    control = Control()
+    control.always = "hang"
+    async with polling(control, timed=True) as (task, clock, looks):
+        while not task.done():  # each wait in turn: a request's timeout, then the backoff
+            await eventually(lambda: task.done() or clock.sleepers == 1)
+            if not task.done():
+                clock.advance(LOOK_RETRY_MAX)
+        with pytest.raises(TransportError, match="outcome is unknown") as ended:
+            await task
+        assert looks.failing is not None
+        assert clock.monotonic() - looks.failing.began >= LOOK_FAILING_MAX
+    assert ended.value.kind == "unavailable"
+    assert control.polls == looks.failing.failures  # each poll hung, and timed out
 
 
 @pytest.mark.parametrize("answer", ["denied", "conflict", "invalid_request"])
