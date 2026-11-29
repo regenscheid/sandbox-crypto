@@ -144,6 +144,8 @@ for their notices (``Prepared.interrupt``)."""
 ABANDONED: Final = frozenset(
     {
         Capability.TOOL,
+        Capability.FOLD_BEFORE,
+        Capability.FOLD_OVERFLOW,
         Capability.NOTICES,
         Capability.GATE,
         Capability.HALT,
@@ -152,10 +154,11 @@ ABANDONED: Final = frozenset(
     }
 )
 """The requests the run's Stop abandons at the host, as a local loop abandons what it
-awaits (RS-11): a tool call, whatever it does, and a hook's work at a safe point, a gate,
-a halt, a closing or its finishing, such as a wait for children (``Prepared.abandon``).
-The host's bookkeeping of what the loop committed (its archive, leases, intents and folds)
-always finishes."""
+awaits (RS-11): a tool call, whatever it does, a fold's work before a model call or after
+a context error, such as its wait at the wall for a fold still running, whose lifecycle's
+lease exit then settles it, and a hook's work at a safe point, a gate, a halt, a closing or
+its finishing, such as a wait for children (``Prepared.abandon``). The host's bookkeeping
+of what the loop committed (its archive, leases and intents) always finishes."""
 REPLY_SECONDS: Final = 60.0
 """How long the host waits for a stopped attempt's terminal reply once the runtime said its
 loop had ended: the reply follows at once."""

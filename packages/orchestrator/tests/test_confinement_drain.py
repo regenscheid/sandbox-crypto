@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from collections.abc import Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
@@ -18,6 +19,7 @@ from sandbox_science.orchestrator.confinement.host import Prepared
 from sandbox_science.orchestrator.confinement.runtime_loop import state
 from sandbox_science.orchestrator.confinement.transport import Capability, TransportError
 from sandbox_science.orchestrator.confinement.wire import (
+    FoldRequest,
     HookRequest,
     LogTool,
     RunGiven,
@@ -27,6 +29,7 @@ from sandbox_science.orchestrator.confinement.wire import (
 from sandbox_science.orchestrator.consistency.controller import ReviewController, Reviews
 from sandbox_science.orchestrator.consistency.store import ReviewStore
 from sandbox_science.orchestrator.context.agent import AgentContext
+from sandbox_science.orchestrator.context.folding import FoldPoint, Folds
 from sandbox_science.orchestrator.context.history import Archive, RunArchive
 from sandbox_science.orchestrator.continuity.records import WorkRecords
 from sandbox_science.orchestrator.delegation.records import Delegation, DelegationRecords
@@ -46,7 +49,12 @@ from .test_tool_journal import projects as projects
 
 
 def prepared_attempt(
-    projects: ProjectStore, toolbox: Toolbox, hooks: Sequence[TurnHook], *, child: bool = False
+    projects: ProjectStore,
+    toolbox: Toolbox,
+    hooks: Sequence[TurnHook],
+    *,
+    child: bool = False,
+    folds: Folds | None = None,
 ) -> Prepared:
     records = WorkRecords(projects.control)
     records.admit("p", "s", RUN)
@@ -73,7 +81,7 @@ def prepared_attempt(
         if child
         else logger(projects)
     )
-    return Prepared(given, owner, toolbox, hooks, log, None, None)
+    return Prepared(given, owner, toolbox, hooks, log, folds, None)
 
 
 @pytest.mark.parametrize(
@@ -178,6 +186,52 @@ async def test_attempt_drains_before_its_publisher_closes(projects: ProjectStore
         await prepared.call(
             Capability.HOOK_ENTER, payload(HookRequest(attempt=given.attempt, slot=0))
         )
+
+
+async def test_a_stop_ends_a_folds_wait_at_the_wall(projects: ProjectStore) -> None:
+    """The user's Stop while the host folds before the runtime's next model call, the fold
+    waiting at the wall for one still running: the fold's work is abandoned, as a local
+    loop's would be, so the runtime's cancelled loop leaves its hooks' leases at once,
+    rather than after the fold's wait of up to ten minutes."""
+    waiting, never = asyncio.Event(), asyncio.Event()
+
+    class Waiting:
+        async def before_call(self, point: FoldPoint) -> bool:
+            waiting.set()
+            await never.wait()
+            return True
+
+        async def overflow(self, point: FoldPoint) -> bool:
+            return await self.before_call(point)
+
+    class Plain(TurnHook):
+        name = "plain"
+
+    prepared = prepared_attempt(projects, cast(Toolbox, object()), (Plain(),), folds=Waiting())
+    given = prepared.given
+    await prepared.call(Capability.HOOK_ENTER, payload(HookRequest(attempt=given.attempt, slot=0)))
+    transcript = Transcript(
+        context=AgentContext(
+            messages=[{"role": "system", "content": "system"}], max_input_chars=100000
+        ),
+        max_turns=3,
+    )
+    first = FoldRequest(attempt=given.attempt, state=state(transcript, system=True))
+    folding = asyncio.create_task(prepared.call(Capability.FOLD_BEFORE, payload(first)))
+    await asyncio.wait_for(waiting.wait(), 10)
+    prepared.abandon()
+    leaving = asyncio.create_task(
+        prepared.call(Capability.HOOK_EXIT, payload(HookRequest(attempt=given.attempt, slot=0)))
+    )
+    try:
+        await asyncio.wait_for(asyncio.shield(leaving), 3)
+    finally:
+        never.set()
+        with contextlib.suppress(asyncio.CancelledError):
+            await folding
+        await leaving
+        await prepared.close()
+    assert folding.cancelled()
 
 
 @pytest.mark.parametrize("child", [False, True])

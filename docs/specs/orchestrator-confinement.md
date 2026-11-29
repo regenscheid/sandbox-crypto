@@ -54,12 +54,14 @@ the same cleanup instead of abandoning its handlers or resources.
 A Stop, the user's or a parent's for its child, ends a confined run as it ends a local
 one: through the run's own end, its record saved ([run service](run-service.md), RS-11).
 The host abandons the request the runtime's loop waits on, as a local loop abandons what
-it awaits: a tool call, whatever it does, or a hook's work at a safe point, a gate, a
-halt, a closing or its finishing; such a request that crosses the Stop on its way, sent
-before the runtime heard of it, ends as it comes, so that no command starts after a Stop.
-What a call started goes on (a job, a command the worker runs to its end), and the host's
-bookkeeping of what the loop committed (its archive, leases, intents and folds) always
-finishes. The host then asks the runtime to
+it awaits: a tool call, whatever it does, a fold's work before a model call or after a
+context error, such as its wait at the wall for a fold still running, which the fold
+lifecycle's lease exit then settles as a local run's does, or a hook's work at a safe
+point, a gate, a halt, a closing or its finishing; such a request that crosses the Stop on
+its way, sent before the runtime heard of it, ends as it comes, so that no command starts
+after a Stop. What a call started goes on (a job, a command the worker runs to its end),
+and the host's bookkeeping of what the loop committed (its archive, leases and intents)
+always finishes. The host then asks the runtime to
 stop the loop (an explicit `cancel`), and the runtime's reply to `run`, the loop's state
 as it stopped, ends the run as any other reply does; a reply the runtime gave before the
 Stop stands. The host waits as long as the runtime says it is ending the loop (the
