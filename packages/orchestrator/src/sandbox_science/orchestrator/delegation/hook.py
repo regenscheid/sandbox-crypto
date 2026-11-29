@@ -362,6 +362,11 @@ class Delegations(TurnHook):
         self.work = work
         self.blueprint = blueprint
         self.wake, self.clock = wake, clock
+        self.call_wake: Callable[[], Awaitable[str | None]] | None = None
+        """A ``wait_delegations`` call's wake in place of ``wake``, which also ends it for
+        what ends a job wait, as the run's job notices (``jobs.with_notices``); the
+        closing's own wait for the children keeps ``wake``, so it takes no turn for them
+        while its children run (PD-36)."""
         self.waiting = waiting
         self.limits = limits or DelegationSettings()
         """The project's cap and a check's tokens and turns (PD-38)."""
@@ -907,7 +912,7 @@ class Delegations(TurnHook):
         reason = "ended"
         if pending:
             when = asyncio.FIRST_COMPLETED if request.mode == "first" else asyncio.ALL_COMPLETED
-            reason = await self._wait_for(pending, when)
+            reason = await self._wait_for(pending, when, self.call_wake or self.wake)
             found = {i: await self._read(i) for i in ids}
         left = await self._unreceived(found.values())
         shown: list[dict[str, object]] = []
@@ -927,13 +932,19 @@ class Delegations(TurnHook):
         await asyncio.wait(running, return_when=asyncio.FIRST_COMPLETED)
         return "delegation_ended"
 
-    async def _wait_for(self, pending: set[asyncio.Task[None]], when: str) -> str:
+    async def _wait_for(
+        self,
+        pending: set[asyncio.Task[None]],
+        when: str,
+        wake: Callable[[], Awaitable[str | None]] | None = None,
+    ) -> str:
         """Wait without spending model turns; cancelling this wait leaves cleanup
         of the children's tasks to the owning lease."""
         ending: asyncio.Future[None] = asyncio.ensure_future(_ended(pending, when))
         waiting: list[asyncio.Future[None] | asyncio.Task[str | None]] = [ending]
-        if self.wake is not None:
-            waiting.append(asyncio.ensure_future(self.wake()))
+        wake = wake or self.wake
+        if wake is not None:
+            waiting.append(asyncio.ensure_future(wake()))
         try:
             done, _ = await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
             if ending in done:

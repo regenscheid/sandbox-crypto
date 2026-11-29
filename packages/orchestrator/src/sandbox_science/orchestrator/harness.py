@@ -1194,9 +1194,10 @@ class Harness:
                         if work is not None:
                             work.wake = child_wake
                     if delegations is not None and toolbox.jobs is not None:
-                        # Job notices a tool result went on without end a wait on children
-                        # too, as they end a wait on jobs (``JobTools.wait``).
-                        delegations.wake = with_notices(toolbox.jobs, delegations.wake)
+                        # Job notices a tool result went on without end a wait_delegations
+                        # call too, as they end a wait on jobs (``JobTools.wait``); the
+                        # closing's wait for the children goes on (PD-36).
+                        delegations.call_wake = with_notices(toolbox.jobs, delegations.wake)
                     hooks = toolbox.turn_hooks()
                     if (
                         self.stores is not None
