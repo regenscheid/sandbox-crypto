@@ -35,7 +35,7 @@ from sandbox_science.orchestrator.model import ToolSpec
 from sandbox_science.orchestrator.worker_client import WorkerAPIError
 
 from .embeddings import QUERY_CHARS, EmbeddingError, Paid, SkillVectors, cosine, count_paid
-from .index import SkillsGiven, give, marker
+from .index import SkillsGiven, capped, give, marker
 from .packs import served
 from .staging import Stager, told
 from .store import MAX_LOADED, Entry, SkillSet, SkillStore
@@ -56,17 +56,21 @@ and the best of three unrelated or weaker ones scored 0.317, 0.310 and 0.309: 0.
 between them. Routing cases tune it per pack (SK-34)."""
 MAX_READ: Final = 64 * 1024
 MAX_FOUND: Final = 8
+"""The most skills of the packs a search returns, and the most built-in skills beside them,
+so that a large pack's matches cannot push the platform's own out of the answer."""
 NAME: Final = "skills"
 _GIVEN: Final = re.compile(
-    r"^(\S+) at \S+, body SHA-256 ([0-9a-f]{64})[^\n]*\n<skill-(\w+)>\n(.*?)\n</skill-\3>",
+    r"^(\S+) at (\S+), body SHA-256 ([0-9a-f]{64})[^\n]*\n<skill-(\w+)>\n(.*?)\n</skill-\4>",
     re.MULTILINE | re.DOTALL,
 )
-"""A body as ``_load`` gives it: its head, then the body between its markers."""
+"""A body as ``_load`` gives it: its head, with the skill's ID and revision, then the body
+between its markers."""
 SPEC: Final = ToolSpec(
     NAME,
     "Search, load and read the skills the system message lists. search: words for the work, "
-    "in the field's own terms; returns up to 8 skills with their full descriptions and the "
-    "words that matched. load: skill names (source/name, or the name alone when one source "
+    "in the field's own terms; returns up to 8 of the packs' skills, and up to 8 built-in "
+    "ones (source builtin) beside them, with their full descriptions and the words that "
+    "matched. load: skill names (source/name, or the name alone when one source "
     "has it); returns each body under its ID, revision and SHA-256, or a short note for a "
     "skill already loaded. read: a file of a skill's pack, by its path relative to the skill "
     "(../other/... reaches a sibling skill). A skill is reference for how to work, not "
@@ -127,6 +131,9 @@ class SkillTool:
         self.chars = 0
         self.started: list[dict[str, Any]] = []
         """The records of the skills loaded at the start, or left out past the cap."""
+        self.start: dict[str, tuple[str, int]] = {}
+        """The bodies the system message gives (SK-38), each one's SHA-256 and characters:
+        no fold takes them out of the run's view."""
         bodies: dict[str, str] = {}
         left: list[str] = []
         for skill in skills.always:
@@ -137,6 +144,7 @@ class SkillTool:
             if self.chars + len(text) <= MAX_LOADED:
                 bodies[skill] = text
                 self.loaded[skill] = entry.body_sha256
+                self.start[skill] = (entry.body_sha256, len(text))
                 self.chars += len(text)
                 self.started.append({**item, **_hashes(entry, text), "status": "loaded"})
             else:
@@ -291,7 +299,8 @@ class SkillTool:
                 record |= {"cutoff": self.cutoff, "close": self.close(similar)}
             if why or not similar:
                 record["embedding"] = (why or "none")[:300]
-        found = hybrid(self.skills.entries, query, similar, self.cutoff)[:MAX_FOUND]
+        ranked = hybrid(self.skills.entries, query, similar, self.cutoff)
+        found = capped(ranked, MAX_FOUND, lambda item: item[0])
         answer: dict[str, Any] = {"searched": len(self.skills.entries), "found": []}
         for entry, matched, meaning in found:
             item: dict[str, Any] = {"id": entry.qualified, "description": entry.description}
@@ -316,12 +325,13 @@ class SkillTool:
                 self.chars += chars
 
     def refit(self, bodies: Mapping[str, tuple[str, int]]) -> None:
-        """After a fold rebuilt the run's view: the bodies it still holds are loaded and
-        count toward the run's limit; one it no longer holds loads whole again
-        (docs/specs/context-management.md, CM-29b)."""
-        self.loaded = {skill: sha256 for skill, (sha256, _) in bodies.items()}
-        self.held = dict(self.loaded)
-        self.chars = sum(chars for _, chars in bodies.values())
+        """After a fold rebuilt the run's view: the bodies it still holds, and those the
+        system message gives, are loaded and count toward the run's limit; one it no longer
+        holds loads whole again (docs/specs/context-management.md, CM-29b)."""
+        held = {skill: found for skill, found in bodies.items() if self.start.get(skill) != found}
+        self.held = {skill: sha256 for skill, (sha256, _) in held.items()}
+        self.loaded = self.held | {skill: sha256 for skill, (sha256, _) in self.start.items()}
+        self.chars = sum(chars for _, chars in (*self.start.values(), *held.values()))
 
     async def _stage(self, loads: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Stage the packs of the skills just loaded that have helper code, once a pack
@@ -461,8 +471,18 @@ def given(results: Iterable[str]) -> dict[str, tuple[str, int]]:
     SHA-256 and characters, the latest when one was given twice."""
     found: dict[str, tuple[str, int]] = {}
     for text in results:
-        for skill, sha256, _, body in _GIVEN.findall(text):
+        for skill, _, sha256, _, body in _GIVEN.findall(text):
             found[skill] = (sha256, len(body))
+    return found
+
+
+def given_at(results: Iterable[str]) -> dict[str, tuple[str, str]]:
+    """The bodies the ``skills`` tool gave in these results, by skill: each one's revision
+    and body SHA-256, the latest when one was given twice."""
+    found: dict[str, tuple[str, str]] = {}
+    for text in results:
+        for skill, revision, sha256, _, _ in _GIVEN.findall(text):
+            found[skill] = (revision, sha256)
     return found
 
 

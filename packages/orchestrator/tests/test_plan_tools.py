@@ -61,6 +61,7 @@ from sandbox_science.orchestrator.session_plans import (
 from sandbox_science.orchestrator.tools import Toolbox, ToolEntry, ToolOutcome
 from sandbox_science.orchestrator.worker_client import WorkerAPIError, WorkerClient
 
+from .schema_check import problems
 from .scripted import ScriptedModel, ToolCall
 from .test_tool_journal import RUN
 
@@ -1552,6 +1553,22 @@ async def test_a_plan_with_nothing_to_work_lets_the_answer_end_the_run(fixture, 
     else:
         ref, revision = await active(f)
         if finished == "abandoned":
+            # An abandon accounts for the work it leaves, as a finish short of achieved
+            # does (PD-10).
+            left = {
+                "item": "Step 0",
+                "step_id": "step-0",
+                "tried": [
+                    {
+                        "method": "none: it was not begun",
+                        "limit": "the plan was abandoned before the step began",
+                        "set_by": "agent",
+                    }
+                ],
+                "other_methods": [
+                    {"method": "step 0 as planned", "why_not": "not attempted: abandoned"}
+                ],
+            }
             await call(
                 f,
                 "plan_finish",
@@ -1561,6 +1578,12 @@ async def test_a_plan_with_nothing_to_work_lets_the_answer_end_the_run(fixture, 
                 expected_progress_cursor=0,
                 status="abandoned",
                 reason="The user changed course",
+                outcome={
+                    "status": "not_achieved",
+                    "summary": "The user changed course before the plan began.",
+                    "evidence": [],
+                    "remaining_work": [left],
+                },
             )
         else:
             done = "blocked" if finished == "blocked" else "completed"
@@ -1952,6 +1975,16 @@ def recorded(f, path="results/table.csv", data=b"n,t\n1,2\n", *, session="s", op
     return inventory, reference
 
 
+SKIPPED = {
+    "item": "Step 2",
+    "step_id": "step-2",
+    "tried": [{"method": "none: the step was not needed", "limit": "the request's scope",
+               "set_by": "agent"}],
+    "other_methods": [{"method": "running it anyway", "why_not": "not attempted: not needed"}],
+}  # fmt: skip
+"""An account of a skipped step, as a finish short of achieved gives it (``giving_up``)."""
+
+
 @pytest.mark.asyncio
 async def test_one_progress_call_finishes_a_step_and_starts_the_next(fixture):
     """Several steps in one call, and results that carry the next call's counters, so the
@@ -2024,10 +2057,11 @@ async def test_one_progress_call_finishes_a_step_and_starts_the_next(fixture):
         expected_status_revision=ended["plan"]["status_revision"],
         expected_progress_cursor=ended["plan"]["progress_cursor"],
         outcome={"status": "partially_achieved", "summary": "Two of three",
-                 "evidence": [], "remaining_work": ["Step 2"]},
+                 "evidence": [], "remaining_work": [SKIPPED]},
     )  # fmt: skip
     assert finished["plan"]["status"] == "completed"
     assert "open_steps" not in finished["plan"]
+    assert "remaining_work_incomplete" not in finished
 
 
 @pytest.mark.asyncio
@@ -2134,8 +2168,10 @@ async def test_evidence_by_path_pins_only_this_sessions_kept_revisions(fixture):
         return refused.value
 
     kept = await progress({"path": "results/meta.csv"}, "meta")
-    assert "keeps no bytes" in kept.message
-    assert "publish" in kept.message
+    # Its hash and size only, which nothing here can confirm: claimed by its ID, never
+    # advised to publish again, which would keep no more of it.
+    assert "keeps its hash and size only" in kept.message
+    assert "reference_id" in kept.message
     other = await progress({"path": "sessions/other/notes.csv"}, "other")
     assert "another session's area" in other.message
     shared = await progress({"path": "shared/common.csv"}, "shared")
@@ -2416,58 +2452,16 @@ def _summary_at(f, state):
     return summary
 
 
-def _conforms(value, schema, defs) -> list[str]:
-    """Where ``value`` departs from the JSON schema ``schema``: the subset the plan tools'
-    schemas use (object properties, required, additionalProperties, arrays, anyOf, $ref,
-    enums and scalar types)."""
-    if "$ref" in schema:
-        return _conforms(value, defs[schema["$ref"].rsplit("/", 1)[-1]], defs)
-    if "anyOf" in schema:
-        if any(not _conforms(value, option, defs) for option in schema["anyOf"]):
-            return []
-        return [f"{value!r} matches no option"]
-    if "enum" in schema and value not in schema["enum"]:
-        return [f"{value!r} not in {schema['enum']}"]
-    if "const" in schema and value != schema["const"]:
-        return [f"{value!r} is not {schema['const']!r}"]
-    kind = schema.get("type")
-    if kind == "object":
-        if not isinstance(value, dict):
-            return [f"{value!r} is not an object"]
-        problems = [f"missing {key}" for key in schema.get("required", ()) if key not in value]
-        properties = schema.get("properties", {})
-        for key, item in value.items():
-            if key not in properties:
-                if schema.get("additionalProperties") is False:
-                    problems.append(f"unknown {key}")
-                continue
-            problems += [f"{key}: {p}" for p in _conforms(item, properties[key], defs)]
-        return problems
-    if kind == "array":
-        if not isinstance(value, list):
-            return [f"{value!r} is not an array"]
-        return [p for item in value for p in _conforms(item, schema.get("items", {}), defs)]
-    if kind == "null":
-        return [] if value is None else [f"{value!r} is not null"]
-    scalar = {"string": str, "integer": int, "boolean": bool}.get(kind or "")
-    if scalar is not None and not isinstance(value, scalar):
-        return [f"{value!r} is not {kind}"]
-    return []
-
-
 @pytest.mark.asyncio
 async def test_the_prompts_progress_call_is_one_the_tool_takes(fixture):
-    """The main prompt and the planning guidance word one plan_progress call: in the reply
-    whose call makes or reads the evidence, named by its path, finishing one step and
-    starting the next, with the counters the previous change's result gave. That call, as
-    the model would make it, fits the offered schema and is recorded."""
-    from sandbox_science.orchestrator.loop import SYSTEM_PROMPT
-
-    prompt = " ".join(SYSTEM_PROMPT.split())
-    assert "named by its path, finishing one step and starting the next in one plan_progress" in (
-        prompt
-    )
+    """The planning guidance words one plan_progress call: in the reply whose call makes
+    or reads the evidence, named by its path, finishing one step and starting the next,
+    with the counters the previous change's result gave. That call, as the model would
+    make it, fits the offered schema and is recorded."""
     guidance = " ".join(GUIDANCE.split())
+    assert "named by its path, finishing one step and starting the next in one plan_progress" in (
+        guidance
+    )
     assert "Each plan change's result gives the counters and open steps the next change" in (
         guidance
     )
@@ -2502,7 +2496,7 @@ async def test_the_prompts_progress_call_is_one_the_tool_takes(fixture):
     }
     (spec,) = (s for s in tools(f).specs if s.name == "plan_progress")
     schema = spec.parameters
-    assert _conforms(arguments, schema, schema.get("$defs", {})) == []
+    assert problems(arguments, schema) == []
     del arguments["purpose_note"]  # the toolbox takes it before the plan tools see the call
     result, _ = await call(f, "plan_progress", **arguments)
     (resolved,) = result["evidence_resolved"]
@@ -2607,7 +2601,8 @@ async def test_only_the_platform_says_who_recorded_an_outcomes_evidence(fixture)
                 "expected_progress_cursor": cursor, "reason": "Done", "status": "abandoned",
                 "outcome": None} | ({"status": "completed", "outcome": {
                     "status": "not_achieved", "summary": "S", "evidence": evidence,
-                    "remaining_work": ["All"]}} if evidence is not None else {})  # fmt: skip
+                    "remaining_work": [{**SKIPPED, "step_id": "step-0"}]}}
+                    if evidence is not None else {})  # fmt: skip
 
     for op, evidence, match in (
         ("forged", [forged], "written_by is the platform's"),
@@ -2706,3 +2701,80 @@ async def test_changes_too_many_for_one_read_are_shown_in_parts_before_the_plan_
     assert sorted(seen) == sorted(f"step-{i}" for i in range(60))
     assert len(seen) == len(set(seen))
     await f.adapter.check_dispatch("effect")
+
+
+def test_a_users_chat_message_settles_a_limit_only_as_a_run_received_it(fixture) -> None:
+    """``settled_by`` by a chat message's ID names one the user wrote that a run of the
+    session received: delivered, never refused or held, and held by the run's archive as
+    the user's own words by the ledger's one rule, not merely by an author that is not the
+    platform's."""
+    from sandbox_science.orchestrator.notices import SUPERVISOR
+    from sandbox_science.orchestrator.runstate import RunState
+
+    f = fixture
+    run = "20261128T120000000000Z-run-settled"
+    state = RunState(f.projects.control)
+    for chat in ("m-user", "m-refused", "m-held", "m-unread"):
+        state.post("p", "s", chat, "Stop at the 16 GiB ceiling; do not go past it.", author="u")
+    state.post("p", "s", "m-platform", "Continue the research.", author=SUPERVISOR)
+    state.refuse("p", "s", ["m-refused"], "the session's budget is spent")
+    state.hold("p", "s", ["m-held"])
+    state.deliver("p", "s", ["m-user", "m-platform", "m-unread"], run)
+    # The run's archive holds two of those it received as its user messages.
+    with f.projects.control.write() as tx:
+        for position, chat in enumerate(("m-user", "m-platform"), start=1):
+            tx.sql.execute(
+                "INSERT INTO archive_messages (project, message_id, session, position, run, "
+                "created, role, kind, content, refs) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (
+                    "p",
+                    f"msg-{position:016x}",
+                    "s",
+                    position,
+                    run,
+                    "2026-11-28T12:00:00+00:00",
+                    "user",
+                    "user",
+                    "Stop at the 16 GiB ceiling; do not go past it.",
+                    json.dumps([chat]),
+                ),
+            )
+    settled = f.adapter._settled
+    assert settled("m-user")
+    assert settled("msg-0000000000000001")
+    for not_the_users in ("m-refused", "m-held", "m-unread", "m-platform", "m-unknown"):
+        assert not settled(not_the_users), not_the_users
+
+
+async def test_a_halted_runs_closing_neither_holds_nor_gives_up_carried_steps(fixture) -> None:
+    """A run a hook halted closes with no turn to take: the plans hook neither holds its
+    answer for the steps its abandoned plan carried, nor gives them up, which stay carried,
+    as after a crash, for the next main run's answer."""
+    f = fixture
+    ref, revision = await active(f)
+    await record(f, ref, revision, "step-0", 0, "blocked", "blocked")
+    abandoned, _ = await call(
+        f,
+        "plan_finish",
+        operation_id="abandon",
+        base=ref,
+        expected_status_revision=revision,
+        expected_progress_cursor=1,
+        status="abandoned",
+        reason="Replacing it.",
+        outcome={
+            "status": "not_achieved",
+            "summary": "Replaced by another plan.",
+            "evidence": [],
+            "remaining_work": [{"item": "Step 0", "step_id": "step-0", "carried": True}],
+        },
+    )
+    assert "error" not in abandoned, abandoned
+    halted = cast(RunView, SimpleNamespace(turns_left=5, halted="a hook stopped the run"))
+    closing = await Plans(f.adapter).closing(halted, "The answer.")
+    assert closing.action == "accept", closing
+    assert not any("carried_steps" in json.dumps(n.payload) for n in closing.notices)
+    current = f.core.compact_current(f.adapter.authority)
+    assert current is not None
+    assert [c.step_id for c in current.head.carried] == ["step-0"]
+    assert current.head.unaccounted == ()

@@ -136,7 +136,10 @@ async def test_attempt_drains_before_its_publisher_closes(projects: ProjectStore
             max_turns=3,
         )
         request = HookRequest(
-            attempt=given.attempt, slot=0, state=state(transcript), stopped="turn_limit"
+            attempt=given.attempt,
+            slot=0,
+            state=state(transcript, system=True),  # the attempt's first
+            stopped="turn_limit",
         )
         kind = Capability.CLOSING if operation == "closing" else Capability.FINISHING
     else:

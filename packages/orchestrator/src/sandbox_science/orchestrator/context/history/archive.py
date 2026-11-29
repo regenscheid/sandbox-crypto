@@ -671,15 +671,18 @@ class Archive:
         limit: int = PAGE,
         kinds: Sequence[str] = (),
         main_only: bool = False,
+        source: str | None = None,
         max_bytes: int = METADATA_BYTES,
     ) -> list[Archived]:
         """The session's messages from position ``start`` to ``end``, in order, at most
-        ``limit`` of them; with ``run``, that run's alone. Kind/parent filters apply
-        before loading payloads, including native provider messages."""
+        ``limit`` of them; with ``run``, that run's alone; with ``source``, those of that
+        tool or notice source alone. Kind/parent/source filters apply before loading
+        payloads, including native provider messages."""
         if run is not None and runs is not None:
             raise ValueError("choose one run scope")
         kinds_sql = f" AND kind IN ({','.join('?' for _ in kinds)})" if kinds else ""
         runs_sql = " AND run IN (SELECT value FROM json_each(?))" if runs is not None else ""
+        kinds_sql += " AND source = ?" if source is not None else ""
         with self.control.read() as tx:
             rows = tx.sql.execute(
                 "SELECT message_id FROM archive_messages "  # noqa: S608 - fixed kind placeholders
@@ -702,6 +705,7 @@ class Archive:
                     main_only,
                     *((json.dumps(runs),) if runs is not None else ()),
                     *kinds,
+                    *((source,) if source is not None else ()),
                     max(1, min(limit, PAGE)),
                 ),
             ).fetchall()
@@ -784,6 +788,7 @@ class Archive:
         end: int | None = None,
         kinds: Sequence[str] = (),
         main_only: bool = False,
+        source: str | None = None,
         max_message_bytes: int = METADATA_BYTES,
     ) -> Iterator[Archived]:
         """Scan scoped evidence one payload at a time, without a held read transaction."""
@@ -795,6 +800,7 @@ class Archive:
             end=end,
             kinds=kinds,
             main_only=main_only,
+            source=source,
             limit=1,
             max_bytes=max_message_bytes,
         ):

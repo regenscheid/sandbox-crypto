@@ -38,9 +38,13 @@ closes their owning delegation lease, so that draining does not form a lock cycl
 An in-progress child admission must settle before that lease closes. The connection
 remains occupied throughout this drain; a replacement deadline can expire while a
 long worker call is still settling, and replacement can be retried afterward.
-Mailbox observation waits are interrupted on disconnect without consuming messages;
-they do not hold cleanup until their requested timeout. Effectful operations and
-job waits that may own watcher/recording work still drain. Every entered hook lease
+A call that only waits, for an agent message (`wait_agent_message`), a job (`wait_jobs`)
+or the user's answer (`ask_user`), is interrupted at cleanup, as a Stop or a disconnect
+begins it, without consuming messages, as are a call still waiting at the job notices'
+gate and the job notices' own wait for their notices at a point or a closing: none holds
+cleanup until it ends. A job's files a wait was recording are the artifact
+publisher's own work, which finishes, and a watcher's call keeps its reservation.
+Effectful operations still drain. Every entered hook lease
 is closed even when another lease's exit fails, and repeated cancellation joins
 the same cleanup instead of abandoning its handlers or resources.
 
@@ -339,21 +343,43 @@ host's hook decides, recording the plan state's continuation, and only then are 
 notices admitted. Both refuse unless the last committed message is an answer with no
 tool call. The loop's state carries that answer (`carried`), which is the run's answer
 if the run ends before another stands. The plan's state, and the record that its state
-had its continuation, stay in control. Private control protocol 12 adds a second kind of
-peer, each project's connector sandbox ([connector sandboxes](connector-sandboxes.md),
-CS-9 to CS-14), on a listener of its own whose one route is `/connector`: a connection
-names its project and presents that project's registered token, and its `handshake`
-(`ConnectorHello`) names the project, control's image revision and the servers registered
-for it. Control sends a connector `mcp_request`, `list_mcp_tools`, and `mcp_release` when
-an attempt's relay ends; a connector sends `confirm_request`, `report_mcp_listing` and
-`publish_mcp_binary`, each naming a relay (`relay-` and 48 hex digits) the hub gave an
-attempt on that very connection, and taken only while a request of that relay is in
-flight there, or a listing report naming none, bound to the connection's project. A
-connector's channel refuses every other capability, and a control service with
-connectors (`control.json`'s `connectors`, never with `direct`) refuses those three on the
-runtime's channel, whatever they name. An identifier an attempt-scoped request names is
-the runtime's `cap-` capability or a connector's `relay-`, and each channel finds only its
-own. Older control/runtime peers are refused.
+had its continuation, stay in control. Older control/runtime peers are refused.
+
+Private control protocol 12 sends what a model call's preparation needs once per
+attempt, not once per call. The loop's state carries the system message only in the
+attempt's first state (`log_init`), from which the host keeps it, and in its last, the
+run's reply, so that an attempt whose first request failed before the host kept it still
+ends with its transcript. A fold's reply
+carries the view the fold rebuilt only when it differs from the one the host sent last
+(`FoldReply.kept`). A model intent's capture carries each part's text once: a later
+intent names a part that an earlier admitted intent of the attempt carried whole by
+its SHA-256 alone (`CapturedPart.sha256`), and the host stores the same part rows,
+pointing at the body it already holds ([context inspector](context-inspector.md)).
+The host returns an appended answer in the form the next requests send it
+(`AssistantMessage.replay`), without what the gateway's answer repeats of the
+request, such as the Responses API's instructions and tools; the archive keeps the
+answer whole. The runtime keeps its view as it is sent: each message of its scratch
+history is read once, with those added since, in reads of at most 64 messages, and
+replayed once, and the messages from the view's start on stay in memory with their
+capture parts, so a call prepares only what was added since the last. What the model is
+sent is the same as before, byte for byte, but for job notices whose making outlasts a
+tool result's wait for them, which reach it on a later request
+([background jobs](../BACKGROUND-JOBS.md#notices-and-persistence)).
+
+Private control protocol 13 adds a second kind of peer, each project's connector sandbox
+([connector sandboxes](connector-sandboxes.md), CS-9 to CS-14), on a listener of its own
+whose one route is `/connector`: a connection names its project and presents that
+project's registered token, and its `handshake` (`ConnectorHello`) names the project,
+control's image revision and the servers registered for it. Control sends a connector
+`mcp_request`, `list_mcp_tools`, and `mcp_release` when an attempt's relay ends; a
+connector sends `confirm_request`, `report_mcp_listing` and `publish_mcp_binary`, each
+naming a relay (`relay-` and 48 hex digits) the hub gave an attempt on that very
+connection, and taken only while a request of that relay is in flight there, or a
+listing report naming none, bound to the connection's project. A connector's channel
+refuses every other capability, and a control service with connectors (`control.json`'s
+`connectors`, never with `direct`) refuses those three on the runtime's channel,
+whatever they name. An identifier an attempt-scoped request names is the runtime's
+`cap-` capability or a connector's `relay-`, and each channel finds only its own.
 
 How long each request may wait:
 

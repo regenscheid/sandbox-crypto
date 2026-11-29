@@ -73,8 +73,11 @@ paths must be relative, bounded and free of empty, dot, parent or control-charac
 segments. The control ID starts with `artifact-`, distinct from the worker's
 `art-` snapshot ID. Publishing changed bytes at the same scoped path appends a
 revision with a parent, SHA-256, exact size, media type and timestamp. Publishing
-the same hash/size as the current head retains that revision and appends an
-attributed `artifact.reproduced` event. Its original revision metadata stays intact.
+the same hash, size and media type as the current head retains that revision and
+appends an attributed `artifact.reproduced` event. Its original revision metadata stays
+intact. The same bytes published with another media type are a new revision, so a
+receipt and its worker snapshot always agree on the media type the worker's
+acknowledgement repeats.
 The publication still makes the artifact a result (RA-9, RA-37): its receipt pins that
 revision, so a file a call recorded and the agent then published unchanged is listed
 under results.
@@ -166,8 +169,14 @@ guest-clean but never releases it before host completion. Corrupt state fails cl
 One worker owns a state directory, under an exclusive lock (decision 9), so an
 `active` row left by a stopped worker has no host work left: at startup one never
 dispatched goes, and a dispatched one becomes `held` until its executor confirms the
-cleanup. There is no lease expiry or new-incarnation reset; with the worker stopped,
-`sandbox-science-worker captures --clear` forgets a lease on the operator's word.
+cleanup. A running worker settles the same way an `active` row of its own whose
+publication has ended but whose completion the store failed to record, when a
+publication finds admission full. Each lease records when it was reserved
+(`reserved_at`, worker store version 15). There is no lease expiry or new-incarnation
+reset; with the worker stopped, `sandbox-science-worker captures` lists the leases with
+how long each has held admission, and `--clear` forgets one on the operator's word. The
+worker reports the leases it holds for the operator's alert
+([held reservations](#held-reservations)).
 Unknown legacy/local-backend bindings cannot borrow a managed VM's deletion proof.
 
 The bounded client publication request has a 300-second deadline; the server's
@@ -315,7 +324,9 @@ refusal, which the publisher keeps beside the held receipt
 (`ArtifactPublicationOutcome.refused`), so a path with no file is `not_found` and a
 directory `invalid_request`, as a path outside the workspace is; `internal` for a
 `failed` receipt; otherwise `unavailable`, for a worker or store that could not finish
-it, whose message says the call may be made again. A replay of the same operation
+it, whose message says the call may be made again, unless the store refused the bytes
+for a cause it names with whether retrying helps ([held reservations](#held-reservations)).
+A replay of the same operation
 after a refusal finds the held intent, which is never published again under that
 operation, and answers `unavailable`. For
 `path` the entry is the result's `published`, or the call's `error`; for `paths`,
@@ -363,11 +374,131 @@ artifact content reads stay bounded by the caller's limit. Logical budgets do no
 usage or total process RSS; operation retries, receipts and revision bytes consume
 their documented retention budgets. Durable transfer reservations count against
 retained headroom. Logical bytes charge every retained revision; a reproduction
-adds none, even when hashes deduplicate physically. Failed metadata commits after
-blob installation leave the blob and reservation charged. Crashes can leave staged
-files and reservations; there is no automatic GC, purge or retention UI. Explicit
-operator recovery must prove inactivity and lack of references before removal.
+adds none, even when hashes deduplicate physically. A failure before a commit, after
+its blob was installed, keeps the blob and, unless a committed revision references the
+blob, its reservation charged ([held reservations](#held-reservations)). Crashes can
+leave staged files and reservations; there is no automatic GC, purge or retention UI.
 See [durable artifact blobs](specs/durable-artifact-blobs.md).
+
+### Held reservations
+
+A transfer slot is a scarce resource: a project may hold two transfers at once and the
+store four (`artifact_transfers`), and the same for original uploads
+(`user_upload_transfers`); the worker admits two captures per environment and four in
+all (capture leases, above). A reservation that outlives its owner refuses the
+project's transfers for good, so each one names its owner and when it was made, and
+the code gives it back on its own failures:
+
+- A publication's reservation records its session and operation, its time, and the
+  run that held its session's run lease when it was made (its `holder`: a delegated
+  run's publication names the run whose process does its work), whose lease says
+  whether it still lives (control store version 95; one made before keeps no owner and
+  the time of the upgrade). It is `active` while its transfer runs. After a failure
+  the code raised itself before the commit, the publisher releases it when no blob was
+  installed, or when a committed revision or upload already references the blob, which
+  charges its bytes; otherwise it is `orphaned`: its bytes stay charged against the
+  retention quota until it is released, but it takes no slot. A blob is charged once: a failure whose
+  bytes an orphan of the project already charges releases its reservation, and a
+  transfer of those bytes is not refused for the orphan's charge, since its commit,
+  whose revision references the blob, releases the project's orphaned reservations of
+  them. A run that is stopped while a transfer is under way, a job's files recorded in
+  the background included, cancels the call or recording that waits on it, not the
+  transfer: the publisher owns it, the run's close waits for it, and its reservation is
+  given back as after any failure. A crash, or a store that fails at that moment, leaves
+  the reservation `active`.
+- An upload's reservation records its time the same way. A failure once its bytes are
+  pinned releases it when a committed upload or revision references them, and orphans
+  it otherwise; a retry of the same upload ID takes it over again, taking a slot, and
+  a retry that fails after taking it over leaves it orphaned again.
+- A publication made on request (`publish`, and a delegated run's result files, which
+  `submit_result` keeps first) that meets the slots or the quota held by transfers in
+  progress, such as a job's files recorded in the background, waits for one to finish,
+  trying again every half second for up to two minutes in all for one call
+  (`TRANSFER_WAIT_SECONDS`), while its worker snapshot stays pinned; recording does not
+  wait, so that a call's result is not held, and keeps the bytes later (below).
+- A refusal names its cause and says whether retrying helps: `2 transfers of project p
+  held since 2026-11-28 04:32:57 UTC by operations …; retrying will not help until they
+  are released` when the slots are held by stale reservations, which will not free by
+  themselves, and `…; they are in progress: retry when they finish` otherwise. A
+  publication's reservation is stale once its holder no longer holds its session's
+  lease, however long a transfer takes; one with no recorded owner is stale, and one
+  made with no run holding the lease is stale once held past `HELD_SECONDS` (600 s). A
+  quota refusal says retrying will not help until an operator frees space or raises
+  the quota, unless the transfer would fit once the transfers in progress have
+  finished, when it says retrying may help once they finish (they may commit new bytes
+  rather than free any). `publish` then omits its usual "the call may be made again".
+- `room()` counts the slots too, so recording records a file whose transfer no slot
+  would admit by its hash and size (`content_note: admission`) rather than capture it
+  in the worker for nothing.
+
+The control service logs `event: scarce_slot_held` every minute while its store holds
+any reservation, one record per kind (`artifact_transfer`, `upload_transfer`): how many
+take a slot (`held`), how many of those are `stale`, how many are `orphaned`, and the
+oldest stale one's age and identity (`oldest_seconds`, `oldest`). An upload's
+reservation is stale once held past `HELD_SECONDS`, longer than an upload request may
+take. The worker logs the same for its capture leases (`capture_lease`): a `held` lease,
+whose guest cleanup is unknown, or one older than `HELD_SECONDS` is stale, and a lease
+is never orphaned, since it holds its slot until it goes. A stale reservation held past
+`HELD_SECONDS` is logged at warning, and the bundle's `SandboxScienceSlotHeld` alert
+fires on it ([alert rules](KUBERNETES-BUNDLE.md#alert-rules)). Orphans hold bytes, not
+slots: they are counted in the record and listed by the command below, and charged
+until a commit of their bytes or an operator releases them, but not alerted on.
+
+Every transfer has a deadline: a publication's holds its slot from its reservation to
+its commit for at most 30 minutes (`TRANSFER_DEADLINE_SECONDS`, the publisher's
+`transfer_deadline`), past which it fails, gives its reservation back (released, or
+orphaned once its bytes may be installed) and says that retrying may help. The worker's
+stream is stopped at it, and what is left of it bounds the S3 upload and its read-back
+together, an upload that trickles included, as its body is read no further ([S3
+backing](ARTIFACT-S3.md); without a transfer's deadline, as for `archive` or a release's
+completion, each has the backing's timeout plus the time the file's size takes at
+1 MiB/s). A write or fsync the kernel never finishes cannot be stopped: its run
+renews its lease, so the reservation is never stale, the release command refuses, and
+closing the run waits for the transfer. The record therefore also names the oldest
+reservation whose run still lives (`oldest_live_seconds`, `oldest_live`), and the
+bundle's `SandboxScienceSlotHung` alert fires once one is held past two hours
+(`LIVE_HELD_SECONDS`), longer than any transfer's deadline. The operator's last resort
+is to restart the control service (on Kubernetes, the app Pod), which stops every run of
+every project it serves: once their leases have lapsed, a minute later, the reservation
+is stale and the command below releases it. A write stuck in the kernel can keep the
+process, and the Pod, from ending; then its storage must recover, or its node be
+drained or rebooted ([the runbook](KUBERNETES-BUNDLE.md#alert-rules)).
+
+The operator lists and releases the transfer reservations with the control store's own
+command (in the app Pod's control container on Kubernetes):
+
+```bash
+sandbox-science-artifacts transfers --database /srv/research/control.sqlite3 --list
+sandbox-science-artifacts transfers --database /srv/research/control.sqlite3 \
+  --release transfer-... --apply --reason "left by a crash of the control service"
+```
+
+`--list` prints one JSON line per reservation: kind, identity, project, bytes, hash,
+owner, a publication's holder and whether it still lives, state, when it was made and
+its age, whether a committed revision or upload references its blob, and the
+publications still pinned to its bytes, each with its latest hold observation and
+whether a run of its session holds a live lease (`live`). `--release` without `--apply`
+says what a release would do and changes nothing; an upload's preview takes no lock, so
+it never gets in a request's way and works on a store opened only to read, and only the
+release learns whether a request owns the upload ID. With `--apply` and a `--reason`, it
+works in one write and refuses, exiting 1, while the reservation's transfer may still be
+in progress: its holder still holds its session's lease (a later run of the session does
+not stop a release of a crashed run's reservation), one made with no run holding the
+lease is held less than `HELD_SECONDS`, or, for an upload, a request owns its upload ID.
+It completes the publication the reservation was made for when it still can (that
+operation is still a pinned transfer of the reservation's bytes, the installed blob
+verifies, with S3 backing its remote copy is uploaded and read back first, as for any
+publication, and the quota admits the revision); its worker acknowledgement is then
+pending, for the next run or `acknowledge`. Otherwise it deletes only the reservation,
+never the bytes, and marks failed (`released by an operator: <reason>`) the
+publications still pinned to its bytes whose session no run holds a live lease of, so
+that a retry of one starts fresh. A live run's publication of the same bytes, waiting
+for a slot or under way, the recorder's keeping of a file's bytes, and the
+reservation's own publication, which its live run may be resuming, go on: releasing the
+cluster's stuck rows while a new run publishes the same file fails only the stuck ones'
+publications. An upload's reservation is deleted only. Each
+release is kept in `transfer_releases`, written once, with its reason (at most 400
+bytes) and the operations it completed or failed, each with its session.
 
 ## Revisions without bytes, tombstones and recorded files
 
@@ -375,11 +506,14 @@ Besides published revisions, the inventory records (research artifacts, RA-31 to
 RA-34):
 
 - a file's SHA-256 and size without its bytes, with `content_retained: false` and
-  `content_note` `too_large` or `quota` (`record_metadata`). Its hash came from the file
-  read in the sandbox (`hash_source: sandbox`), which the platform cannot check, unlike a
-  captured revision's (`capture`). Its content read refuses, saying the bytes were not
-  kept; the same hash and size as the head adds only a reproduction, but bytes kept
-  later after a hash-only head are a new revision;
+  `content_note` `too_large` (larger than a revision may keep), `quota` (the project's
+  retention quota was full) or `admission` (no transfer of its bytes was admitted: the
+  transfer slots were held) (`record_metadata`, `finish_unretained`). Its hash came from
+  the file read in the sandbox (`hash_source: sandbox`), which the platform cannot check,
+  unlike a captured revision's (`capture`). Its content read refuses, saying the bytes
+  were not kept and why; the same hash and size as the head adds only a reproduction,
+  whatever media type the observation guessed, but bytes kept later after a hash-only
+  head are a new revision;
 - a tombstone for a deleted file (`record_deletion`): a revision with `deleted: true`,
   no bytes, and an `artifact.deleted` event, checked against the budget like any
   revision; nothing when the path has no live artifact. Earlier revisions stay readable, and content written again later is a new
@@ -389,8 +523,10 @@ Their source can be `execution_record` (the worker reported the file written or
 deleted during an execution, which it names with the attempt's end) or
 `declared_result` beside `agent_publication`, with the run's role, its parent run and
 delegation for a delegated run. None claims the execution wrote the file. The
-consistency review sees a revision without bytes, or a tombstone, as `unavailable`
-evidence with that reason, and counts it as a change.
+consistency review sees a revision without bytes as `hash_only` evidence, read by
+reference (the file exists, with its SHA-256 and size, but its bytes were not kept, and
+why: [consistency review](CONSISTENCY-REVIEW.md)), and a tombstone as `unavailable`
+evidence with that reason, and counts each as a change.
 
 ## Recording the files calls write
 
@@ -410,7 +546,44 @@ before the result goes back to the model, it records the files the worker report
   per answer), so a replay finds the first receipt; a
   larger file, or one the budget has no room for, is recorded with its hash and size
   (read through the worker, which hashes the whole file) and `content_retained: false`.
+  So is one whose transfer no slot would admit (`admission`), and one whose transfer the
+  store refused anyway, by the hash and size of its worker snapshot: the file stays in
+  the record, which the result check, `view_image` and the review read.
   When the project's revision count is full, recording stops.
+- A file recorded by its hash and size for want of a transfer slot or quota (its
+  revision's note `admission` or `quota`, whether the room check or the transfer's
+  refusal said so) waits for its bytes. The files that wait are the store's: a session's
+  latest revisions with such a note, which `artifact_revisions_waiting` (control store
+  version 95) finds. At each later recording point of any run of the session (the next
+  call that runs in the worker, one that writes nothing included, a job's files recorded
+  in the background, a later run, a Resume or a run after a crash), the recorder reads
+  up to 200 of them in turn and, as `room()` says there is room, keeps the bytes of up
+  to 20, and of at most 256 MiB (`MAX_KEPT_BYTES`; one larger file alone), before its
+  call's result goes back to the model: it publishes the file again, under an operation of its own and the attribution
+  of the call that wrote it, while that revision is still its path's head and the file
+  still holds those bytes (the snapshot must have the recorded hash and size, and the
+  commit refuses once another revision has followed it): a new revision of the same
+  bytes, with them, since bytes kept now are no reproduction of a revision that kept
+  only a hash. There is no cap on how many wait: a burst of files is kept twenty at a
+  point. That point's record names them under `kept_later_files`, with `kept_for` the
+  revision that kept only the hash, and its model result counts them (`kept_later`). A
+  run claims a file in the store (`artifact_keeping`) before it keeps it, so that the
+  session's other runs, a parent and its delegated children, skip it while the claim
+  lives (an hour at most, `KEEP_CLAIM_SECONDS`, which only a run that stopped while
+  keeping outlives). A keeping that cannot finish is ended, failed, never left pinned,
+  and one that finds another run kept the bytes first ends as a reproduction of that
+  revision, its worker copy acknowledged; a run tries one file at most 3 times, then
+  leaves it to a later run. A file whose bytes can never be kept, gone or rewritten
+  without a new record (a file request's write), is said so in `artifact_keeping`, with
+  why, by the first point that finds it, and waits no more, so that no run hashes it
+  again; its revision stays hash-only. A file written in another environment, a
+  delegated child's own, is tried only by a run in that environment. A delegated run's `submit_result` first keeps the bytes of
+  the files that wait, each publication waiting for a slot or quota as `publish` does,
+  all of it within two minutes (`TRANSFER_WAIT_SECONDS`), a keeping in the background it
+  waits for included, though not a file the quota left by its hash while no transfer in
+  progress can free room, which only an operator can; a file not kept by then stays hash-only, named with its hash in
+  the result. Its result check takes every revision the run kept such bytes in, at any
+  point, a job's recording included, unless a later revision of the path came since.
 - A deleted file that is a live artifact gets a tombstone.
 - One call tries at most 100 files, tombstones and failures included, and keeps at most
   2 GiB of bytes: each transfer is bounded by what is left, so a file that grew after
@@ -419,8 +592,11 @@ before the result goes back to the model, it records the files the worker report
   recorded, and one the inventory refused are counted as left out, by reason. The source is `execution_record`, with the run's role, parent run and
   delegation, the tool call, the model the gateway named, and the execution with its
   attempt's end; it says the worker reported the file, not that the call wrote it.
-- The call's record keeps `recorded_files` (counts, the files left out by reason, and
-  up to 100 entries), the model's result carries the counts, and the run's record
+- The call's record keeps `recorded_files` (counts, the files left out by reason, up to
+  100 entries, and under `unrecorded` up to 100 of the files it wrote that were left out,
+  each with its reason and what the store said; a deletion left out is counted, never
+  named there, since it is no file written but not recorded), the model's result carries
+  the counts, and the run's record
   keeps up to 200 of its recorded files with their total in `summaries["files"]`.
   Recording never fails a call: if it stops part way, the files recorded before stay,
   and the report says it stopped.
@@ -432,7 +608,9 @@ the job and its execution; the notice carries the counts. A notice made again, a
 a run that failed, records them again, which keeps the first revisions. A delegated
 run's calls record files the same way. Its delegation's outcome lists them (RA-36) and,
 for a task, pins the result files it declared, each one a revision its own calls made
-(RA-38; [research artifacts](specs/research-artifacts.md)). The GUI's artifact list shows
+(RA-38; [research artifacts](specs/research-artifacts.md)); a result file its calls wrote
+that recording left out is refused as written but not recorded, with the reason, not as
+a file they did not write. The GUI's artifact list shows
 results first and every other recorded file under **All files**, the most recently
 changed first, with who made each latest revision; it filters by session, run and a
 path's text ([workspace](WORKSPACE.md); RA-37).

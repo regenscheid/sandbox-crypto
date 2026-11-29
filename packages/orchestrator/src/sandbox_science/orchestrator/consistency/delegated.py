@@ -42,7 +42,7 @@ from sandbox_science.orchestrator.projects import ProjectStore, run_id_of
 
 from .actions import action_from
 from .archived import results
-from .artifacts import pinned_artifact
+from .artifacts import revision_evidence
 from .executions import execution_projection
 from .ledger import delegation_outcome
 from .numbers import distance, numbers
@@ -73,6 +73,12 @@ CHOSEN: Final = (
     "for each number this outcome states and its brief does not, the latest whose output "
     "holds it, or nearly; then the latest"
 )
+UNSAVED: Final = (
+    "the delegated run's record could not be saved, so its actions and executions are not "
+    "here; its kept result and result files are"
+)
+"""An outcome's note when its run ended ``persistence_error`` with no record (PD-19): the
+record never comes, so the review takes what was kept."""
 
 
 @dataclass(frozen=True)
@@ -86,32 +92,96 @@ class Delegated:
     complete: bool = True
 
 
+def result_key(delegation: str, number: int) -> str:
+    """The key of a delegation's result in the feed, as its notices key it (PD-46): its ID
+    for its first, ``<id>.<n>`` for its nth, so that each result of a reopened task is fed
+    on its own."""
+    return delegation if number <= 1 else f"{delegation}.{number}"
+
+
+def _parsed(key: str) -> tuple[str, int]:
+    """A result key's delegation and result number (``result_key``)."""
+    found, _, number = key.partition(".")
+    return found, int(number) if number.isdigit() else 1
+
+
 def ended_delegations(
     store: ReviewStore, project: str, session: str, run_id: str
 ) -> list[tuple[str, str, str]]:
-    """The ended delegations below run ``run_id`` in the session, to ``MAX_DEPTH`` levels,
-    whose outcome the session's feed does not hold yet: each its ID, its run's record
-    name and the run's ID."""
+    """Each result of the delegations below run ``run_id`` in the session, to
+    ``MAX_DEPTH`` levels, whose outcome the session's feed does not hold yet: each its
+    result's key (``result_key``), its run's record name and the run's ID, a reopened
+    task's results each on their own (PD-46). A result is below the run when the parent
+    it was returned to is the run or any run of a delegation below it: for a task a later
+    main run took over, the run that held it when it returned each result up to the
+    hand-over's, and only the later ones to its parent now (PD-46 as built), so that each
+    tree's review takes in its own task's work."""
     with store.documents.control.read() as tx:
         rows = tx.sql.execute(
-            "SELECT delegation_id,parent,run,ended,EXISTS(SELECT 1 FROM review_feed f "
-            "WHERE f.project=d.project_id AND f.session=d.session_id "
-            "AND f.source_key='delegated:'||d.delegation_id AND f.kind='delegation') "
-            "FROM delegations d WHERE project_id=? "
+            "SELECT delegation_id,parent,run FROM delegations WHERE project_id=? "
             "AND session_id=? ORDER BY started_at,delegation_id LIMIT 1000",
             (project, session),
         ).fetchall()
+        ended = tx.sql.execute(
+            "SELECT r.delegation_id,r.number,r.run,EXISTS(SELECT 1 FROM review_feed f "
+            "WHERE f.project=r.project_id AND f.session=r.session_id AND f.kind='delegation' "
+            "AND f.source_key='delegated:'||(CASE WHEN r.number>1 THEN "
+            "r.delegation_id||'.'||r.number ELSE r.delegation_id END)) "
+            "FROM delegation_results r WHERE r.project_id=? AND r.session_id=? "
+            "ORDER BY r.delegation_id,r.number LIMIT 4000",
+            (project, session),
+        ).fetchall()
+        handed = tx.sql.execute(
+            "SELECT delegation_id,result,from_parent FROM delegation_handovers "
+            "WHERE project_id=? AND session_id=? ORDER BY delegation_id,number LIMIT 4000",
+            (project, session),
+        ).fetchall()
+    results: dict[str, list[tuple[int, str, bool]]] = {}
+    for delegation, number, run, held in ended:
+        results.setdefault(delegation, []).append((int(number), str(run), bool(held)))
+    earlier: dict[str, list[tuple[int, str]]] = {}
+    for delegation, upto, holder in handed:
+        earlier.setdefault(str(delegation), []).append((int(upto), str(holder)))
+
+    def returned_to(delegation: str, parent: str, number: int) -> str:
+        """The run result ``number`` of ``delegation`` was returned to: the parent of its
+        time, the first hand-over's earlier parent at or past the result, else today's."""
+        for upto, holder in earlier.get(delegation, []):
+            if number <= upto:
+                return holder
+        return parent
+
     below: set[str] = set()
-    found: list[tuple[str, str, str]] = []
+    inside: list[str] = []
+    taken: set[tuple[str, int]] = set()
+    current: set[str] = set()
+
+    def mine(holder: str) -> bool:
+        return run_id_of(holder) == run_id or holder in below
+
     for _ in range(MAX_DEPTH):
-        for delegation, parent, run, ended, held in rows:
-            if run in below:
-                continue
-            if run_id_of(parent) == run_id or parent in below:
+        for delegation, parent, run in rows:
+            if delegation not in current and mine(parent):
+                # Its run now, whose own delegations are below it too.
+                current.add(delegation)
                 below.add(run)
-                child = run_id_of(run)
-                if ended is not None and child and not held:
-                    found.append((delegation, run, child))
+                if delegation not in inside:
+                    inside.append(delegation)
+            for number, made, _ in results.get(delegation, []):
+                if (delegation, number) in taken or not mine(
+                    returned_to(delegation, parent, number)
+                ):
+                    continue
+                taken.add((delegation, number))
+                below.add(made)
+                if delegation not in inside:
+                    inside.append(delegation)
+    found: list[tuple[str, str, str]] = []
+    for delegation in inside:
+        for number, run, held in results.get(delegation, []):
+            child = run_id_of(run)
+            if child and not held and (delegation, number) in taken:
+                found.append((result_key(delegation, number), run, child))
     return found
 
 
@@ -119,21 +189,25 @@ def delegated_work(
     store: ReviewStore,
     project: str,
     session: str,
-    delegation: str,
+    key: str,
     name: str,
     run_id: str,
     reviewed: str,
 ) -> list[Delegated] | None:
-    """What delegation ``delegation``'s run (record ``name``, ID ``run_id``) did, as
-    observations of the review of run ``reviewed``, in the order they are recorded: its
-    outcome, then its actions, its chosen executions with the saved outputs of those cut
-    short, and its result files; None while its run record is not kept yet."""
+    """What the run (record ``name``, ID ``run_id``) of the delegation's result ``key``
+    (``result_key``) did, as observations of the review of run ``reviewed``, in the
+    order they are recorded: that result's outcome, then the run's actions, its chosen
+    executions with the saved outputs of those cut short, and the result files it
+    pinned; None while its run record is not kept yet. A run whose record could not be
+    saved (``persistence_error``) brings its outcome alone, incomplete, and its result
+    files, since its record never comes and its result is kept (PD-19)."""
+    delegation, result = _parsed(key)
     projects = ProjectStore(store.documents.path.parent)
     try:
         record = projects.run(project, session, name)
     except Exception:
         projects.close()
-        return None
+        return _unsaved(store, project, key, name, run_id, reviewed)
     projects.close()
     tools: Sequence[Json | None]
     if record.stored_history is not None:
@@ -142,11 +216,14 @@ def delegated_work(
         tools = record.tools
     with store.documents.control.read() as tx:
         files = tx.sql.execute(
-            "SELECT files FROM delegations WHERE delegation_id=? AND project_id=?",
-            (delegation, project),
+            "SELECT files FROM delegation_results WHERE delegation_id=? AND project_id=? "
+            "AND number=?",
+            (delegation, project, result),
         ).fetchone()
-    located = {"run": run_id, "delegation": delegation, "for_run": reviewed}
-    outcome = delegation_outcome(store, project, delegation)
+    located: Json = {"run": run_id, "delegation": delegation, "for_run": reviewed}
+    if result > 1:
+        located["result"] = result  # a reopened task's later result (PD-46)
+    outcome = delegation_outcome(store, project, delegation, result)
     unavailable = sum(1 for call in tools if call and "_evidence_unavailable" in call)
     if outcome is not None and unavailable:
         outcome = {
@@ -161,7 +238,7 @@ def delegated_work(
         held = {"held": count, "left_out": left_out, "chosen": CHOSEN}
         found.append(
             Delegated(
-                f"delegated:{delegation}",
+                f"delegated:{key}",
                 "delegation",
                 {**located, "name": name},
                 {**outcome, "executions": held},
@@ -178,7 +255,7 @@ def delegated_work(
             actions += 1
             found.append(
                 Delegated(
-                    f"delegated:{delegation}:action:{number}",
+                    f"delegated:{key}:action:{number}",
                     "action",
                     {**located, **at},
                     action,
@@ -188,7 +265,7 @@ def delegated_work(
             identity = f"{execution['execution_id']}:{execution.get('state')}"
             found.append(
                 Delegated(
-                    f"delegated:{delegation}:execution:{identity}",
+                    f"delegated:{key}:execution:{identity}",
                     "execution",
                     {
                         "execution": execution["execution_id"],
@@ -200,23 +277,57 @@ def delegated_work(
                     complete,
                 )
             )
-            for stream, (locator, output) in saved.items():
+            for stream, (locator, output, whole) in saved.items():
                 output_of = {"execution": execution["execution_id"], "stream": stream}
                 found.append(
                     Delegated(
-                        f"delegated:{delegation}:output:{identity}:{stream}",
+                        f"delegated:{key}:output:{identity}:{stream}",
                         "artifact",
                         {**locator, "delegated": located, "output_of": output_of},
                         output,
+                        whole,
                     )
                 )
-    found += _results(store, project, delegation, files[0] if files else None, located)
+    found += _results(store, project, key, files[0] if files else None, located)
     return found
 
 
-Chosen = tuple[Json, Json, bool, dict[str, tuple[Json, Json]]]
+def _unsaved(
+    store: ReviewStore, project: str, key: str, name: str, run_id: str, reviewed: str
+) -> list[Delegated] | None:
+    """The outcome alone, incomplete, and the result files of result ``key`` whose run
+    ended ``persistence_error`` with no record; None for any other, whose record is still
+    to come."""
+    delegation, result = _parsed(key)
+    outcome = delegation_outcome(store, project, delegation, result)
+    if outcome is None or outcome.get("stopped") != "persistence_error":
+        return None
+    with store.documents.control.read() as tx:
+        files = tx.sql.execute(
+            "SELECT files FROM delegation_results WHERE delegation_id=? AND project_id=? "
+            "AND number=?",
+            (delegation, project, result),
+        ).fetchone()
+    located: Json = {"run": run_id, "delegation": delegation, "for_run": reviewed}
+    if result > 1:
+        located["result"] = result
+    return [
+        Delegated(
+            f"delegated:{key}",
+            "delegation",
+            {**located, "name": name},
+            {**outcome, "run_record": UNSAVED},
+            complete=False,
+        ),
+        *_results(store, project, key, files[0] if files else None, located),
+    ]
+
+
+Saved = tuple[Json, Json, bool]
+"""A saved output's locator, its copy, and whether that holds its text whole."""
+Chosen = tuple[Json, Json, bool, dict[str, Saved]]
 """An execution chosen for a review: its record, its projection, whether that is complete,
-and the saved outputs of its streams cut short, each its locator and copy."""
+and the saved outputs of its streams cut short."""
 
 
 def _chosen(
@@ -250,7 +361,7 @@ def _pick(
     taken = set(first)
     rest = (index for index in reversed(range(len(every))) if index not in taken)
     order = chain(first, rest)
-    picked: dict[int, tuple[Json, bool, dict[str, tuple[Json, Json]]]] = {}
+    picked: dict[int, tuple[Json, bool, dict[str, Saved]]] = {}
     size = saved = 0
     for index in order:
         if len(picked) >= MAX_DELEGATED_EXECUTIONS:
@@ -261,7 +372,7 @@ def _pick(
         if size + cost > MAX_DELEGATED_BYTES:
             continue
         size += cost
-        outputs: dict[str, tuple[Json, Json]] = {}
+        outputs: dict[str, Saved] = {}
         for stream in ("stdout", "stderr"):
             if saved >= MAX_SAVED or not payload.get(f"{stream}_truncated"):
                 continue
@@ -350,12 +461,11 @@ def _held(execution: Json) -> dict[int, set[str]]:
     return lengths
 
 
-def _saved_output(
-    store: ReviewStore, project: str, call: Json | None, stream: str
-) -> tuple[Json, Json] | None:
+def _saved_output(store: ReviewStore, project: str, call: Json | None, stream: str) -> Saved | None:
     """The file the harness saved ``stream``'s whole output of ``call`` to (tools spec
     Shell 5), as the run recorded it, copied as a ledger entry's pins are, so at most
-    64 KiB of text; None when there is none, it was not recorded with its content, or it
+    64 KiB of text, or, recorded by its hash and size only, by reference, saying its bytes
+    were not kept (``revision_evidence``); None when there is none, or its kept bytes
     cannot be copied whole."""
     if call is None:
         return None
@@ -370,21 +480,30 @@ def _saved_output(
             continue
         artifact, revision, sha256 = (entry.get(k) for k in ("artifact_id", "revision", "sha256"))
         if (
-            entry.get("content_retained") is not True
+            entry.get("deleted") is True
             or not isinstance(artifact, str)
             or not isinstance(revision, int)
             or not isinstance(sha256, str)
         ):
             return None
-        return pinned_artifact(store, project, artifact, revision, sha256)
+        found = revision_evidence(store, project, artifact, revision, sha256)
+        return None if found is None or not _given(found, entry) else found
     return None
 
 
+def _given(found: Saved, entry: Json) -> bool:
+    """Whether a recorded file's copy goes to the review: kept bytes only whole, as a
+    ledger entry's pins are; bytes not kept by reference, saying so."""
+    return found[2] or entry.get("content_retained") is not True
+
+
 def _results(
-    store: ReviewStore, project: str, delegation: str, files: str | None, located: Json
+    store: ReviewStore, project: str, key: str, files: str | None, located: Json
 ) -> list[Delegated]:
-    """The result files a delegation's outcome pinned (``files``, as its record keeps
-    them), as many as ``MAX_RESULTS``, copied as a ledger entry's pins are."""
+    """The result files a delegation's result ``key`` pinned (``files``, as its record
+    keeps them), as many as ``MAX_RESULTS``, copied as a ledger entry's pins are, or, kept
+    by their hash and size only, by reference, saying their bytes were not kept, which
+    leaves the review's coverage incomplete (``revision_evidence``)."""
     recorded = cast(Json, json.loads(files)) if files else {}
     results = [
         cast(Json, item)
@@ -400,21 +519,22 @@ def _results(
         artifact, revision = item.get("artifact_id"), item.get("revision")
         if not isinstance(artifact, str) or not isinstance(revision, int):
             continue
-        if (artifact, revision) in seen or item.get("content_retained") is not True:
+        if (artifact, revision) in seen or item.get("deleted") is True:
             continue
         seen.add((artifact, revision))
         sha256 = item.get("sha256")
-        copied = pinned_artifact(
+        copied = revision_evidence(
             store, project, artifact, revision, sha256 if isinstance(sha256, str) else None
         )
-        if copied is not None:
-            locator, payload = copied
+        if copied is not None and _given(copied, item):
+            locator, payload, whole = copied
             found.append(
                 Delegated(
-                    f"delegated:{delegation}:file:{artifact}:{revision}",
+                    f"delegated:{key}:file:{artifact}:{revision}",
                     "artifact",
                     {**locator, "delegated": located},
                     payload,
+                    whole,
                 )
             )
     return found

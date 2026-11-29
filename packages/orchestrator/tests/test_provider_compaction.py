@@ -404,6 +404,7 @@ async def test_a_run_in_the_compaction_mode_compacts_and_never_folds(harness: Ha
     assert summary["compactions_total"] == 1
     (made,) = summary["compactions"]
     assert made["iterations"][0]["cache_1h_input_tokens"] == 60_000
+    assert record.usage is not None
     usage = record.usage[1]
     assert usage.cache_creation_input_tokens == 60_000
     assert usage.output_tokens == 201

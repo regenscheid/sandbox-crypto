@@ -6,16 +6,21 @@ from __future__ import annotations
 import json
 import sqlite3
 from collections.abc import Sequence
+from typing import Any
 
 import pytest
 from pydantic import JsonValue
 
 from sandbox_science.orchestrator.confinement.paid import PaidModel
-from sandbox_science.orchestrator.confinement.transport import Capability, Channel
+from sandbox_science.orchestrator.confinement.transport import Capability, Channel, TransportError
 from sandbox_science.orchestrator.confinement.wire import ModelIntent, WireMessage
 from sandbox_science.orchestrator.context.history.capture import (
+    UNHELD,
+    CapturedPart,
+    CapturedRequest,
     ContextMessage,
     Origin,
+    carried,
     prompt_pins,
     request,
 )
@@ -25,6 +30,7 @@ from sandbox_science.orchestrator.continuity.records import WorkRecords
 from sandbox_science.orchestrator.control import ControlError
 from sandbox_science.orchestrator.model import (
     AssistantMessage,
+    GatewayBudgetError,
     Message,
     ModelTurn,
     ScriptedModel,
@@ -258,3 +264,118 @@ def test_large_capture_pages_do_not_materialize_the_full_sqlite_value(projects, 
     assert tail.next_offset is None
     assert tail.total == len(original)
     assert tail.sha256 == first.sha256
+
+
+def stored(projects, identity: str) -> tuple[object, list[tuple[str, str]]]:
+    """A capture as the host keeps it: why it was left out, and each part's digest and
+    metadata, in order."""
+    with projects.control.read() as tx:
+        (omitted,) = tx.sql.execute(
+            "SELECT omitted FROM context_captures WHERE identity=?", (identity,)
+        ).fetchone()
+        parts = tx.sql.execute(
+            "SELECT sha256,metadata FROM context_parts WHERE identity=? ORDER BY ordinal",
+            (identity,),
+        ).fetchall()
+    return omitted, [(digest, metadata) for digest, metadata in parts]
+
+
+async def test_a_part_carried_once_is_named_by_its_digest_and_kept_as_the_same_rows(projects):
+    """A request carries each part's text once a run: a later one names the parts an
+    earlier admitted one carried whole by their digests, and the host keeps the same
+    rows for it as for the request carried whole."""
+    owner = WorkRecords(projects.control).admit("p", "s", RUN)
+    sent: list[CapturedRequest] = []
+
+    class Seen(ModelIntents):
+        def begin(self, *args: Any, captured: CapturedRequest | None = None, **kwargs: Any) -> str:
+            assert captured is not None
+            sent.append(captured)
+            return super().begin(*args, captured=captured, **kwargs)
+
+    intents = Seen(projects.control)
+    tools = [ToolSpec("example", "description", {"type": "object"})]
+    first = [{"role": "system", "content": "system"}, {"role": "user", "content": "a" * 500}]
+    second = [*first, AssistantMessage("an answer"), {"role": "tool", "content": "result"}]
+    model = IntentModel(
+        ScriptedModel([ModelTurn("one"), ModelTurn("two")]), intents, owner, "fixture"
+    )
+    await model.complete(first, tools)
+    reply = await model.complete(second, tools)
+    assert reply.intent_id is not None
+    assert [part.sha256 is not None for part in sent[0].parts] == [False] * 3
+    assert [(part.sha256 is not None, part.text == "") for part in sent[1].parts] == [
+        (True, True), (True, True), (False, False), (False, False), (True, True)
+    ]  # fmt: skip
+    whole = ModelIntents(projects.control).begin(
+        owner, kind="main", alias="fixture", captured=request(second, tools)
+    )
+    assert stored(projects, reply.intent_id) == stored(projects, whole)
+    assert stored(projects, whole)[0] is None
+
+
+def test_a_part_naming_a_body_no_capture_holds_leaves_the_capture_without_parts(projects):
+    """The dispatch is admitted all the same, with the receipt that says why; the bodies
+    that capture carried whole are kept, so later captures that name them resolve."""
+    owner = WorkRecords(projects.control).admit("p", "s", RUN)
+    held = CapturedPart(role="user", kind="message", text="held")
+    fresh = CapturedPart(role="user", kind="message", text="fresh")
+    unheld = CapturedPart(role="user", kind="message", text="", sha256="0" * 64)
+    intents = ModelIntents(projects.control)
+
+    def begin(*parts: CapturedPart) -> str:
+        return intents.begin(
+            owner, kind="main", alias="fixture", captured=CapturedRequest(parts=parts)
+        )
+
+    first = begin(held)
+    named = held.model_copy(update={"text": "", "sha256": stored(projects, first)[1][0][0]})
+    assert stored(projects, begin(named, unheld, fresh)) == (UNHELD, [])
+    renamed = fresh.model_copy(
+        update={"text": "", "sha256": next(iter(carried(CapturedRequest(parts=(fresh,)))))}
+    )
+    assert stored(projects, begin(named, renamed)) == stored(projects, begin(held, fresh))
+    with pytest.raises(ValueError, match="carries no text"):
+        CapturedPart(role="user", kind="message", text="both", sha256="0" * 64)
+
+
+async def test_the_runtime_carries_a_part_whole_once_its_intent_is_admitted():
+    """The confined model names by digest only the parts an admitted intent carried: an
+    intent the host refused carried nothing, and the next carries its parts whole."""
+    seen: list[ModelIntent] = []
+    refuse = [False, True, False]
+
+    async def host_handle(kind: Capability, value: JsonValue) -> JsonValue:
+        item = ModelIntent.model_validate(value)
+        assert item.captured is not None
+        seen.append(item)
+        if refuse[len(seen) - 1]:
+            raise TransportError("denied", "model_budget: the fixture's limit")
+        return {"identity": f"model-fixture{len(seen)}"}
+
+    async def runtime_handle(kind: Capability, value: JsonValue) -> JsonValue:
+        raise AssertionError("no reverse capability expected")
+
+    host = Channel(lambda frame: runtime.receive(frame), host_handle)
+    runtime = Channel(lambda frame: host.receive(frame), runtime_handle)
+    model = PaidModel(
+        runtime, ScriptedModel([ModelTurn("Done")] * 2), "cap-" + "a" * 48, "fixture", "main"
+    )
+    one = [{"role": "user", "content": "first"}]
+    two = [*one, {"role": "user", "content": "second"}]
+    try:
+        await model.complete(one, [])
+        with pytest.raises(GatewayBudgetError):
+            await model.complete(two, [])
+        await model.complete(two, [])
+    finally:
+        await host.close()
+        await runtime.close()
+
+    def named(item: ModelIntent) -> list[bool]:
+        assert item.captured is not None
+        return [part.sha256 is not None for part in item.captured.parts]
+
+    assert [named(item) for item in seen] == [
+        [False, False], [True, False, True], [True, False, True]
+    ]  # fmt: skip

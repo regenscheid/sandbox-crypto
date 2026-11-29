@@ -42,6 +42,7 @@ from pydantic import TypeAdapter, ValidationError
 from sandbox_science.contracts import SYSTEM_CLOCK, ErrorKind, Identifier
 from sandbox_science.contracts.child_environments import ChildPhase
 from sandbox_science.contracts.logs import configure_logging
+from sandbox_science.contracts.slots import since
 from sandbox_science.policy.openshell import CompileError, compile_sandbox
 from sandbox_science.policy.store import FreshRead, StoreError
 
@@ -54,6 +55,7 @@ from .build import build_environments, build_worker
 from .child_environments import ChildEnvironments
 from .environments import EnvironmentRecords, Environments, printable
 from .errors import WorkerError
+from .lease_report import LeaseReport
 from .settings import MIN_TOKEN, Settings, SettingsError, load_settings, token_digest
 from .state_lock import StateLock
 from .store import Store
@@ -100,6 +102,8 @@ async def serve(settings: Settings) -> None:
         )
         await site.start()
         _log.info("worker API on %s (%s backend)", settings.listen, manager.backend.name)
+        # The capture leases it holds, for the operator's alert (lease_report.py).
+        background.append(asyncio.create_task(LeaseReport(manager.store, clock=clock).run()))
         if environments is not None and environments.settings.admission:
             interval = environments.settings.admission_interval
             background.append(asyncio.create_task(DraftWatcher(environments, interval).run()))
@@ -471,16 +475,27 @@ def show_captures(settings: Settings, clear: Sequence[str]) -> int:
             leases = store.capture_leases()
             if not leases:
                 print("no capture leases")
+            now = datetime.now(UTC)
             for lease in leases:
                 sandbox = f"{lease.sandbox} ({lease.sandbox_id})" if lease.sandbox else "unknown"
                 print(
                     f"{lease.publication_id} {lease.environment_id} {lease.phase}"
                     f" capture {lease.capture_id or 'none'}"
                     f" executor {lease.incarnation or 'none'} sandbox {sandbox}"
+                    f" {_held_since(lease.reserved_at, now)}"
                 )
         finally:
             store.close()
     return status
+
+
+def _held_since(reserved_at: str, now: datetime) -> str:
+    """How long a capture lease has held admission, as ``captures`` prints it."""
+    try:
+        at = datetime.fromisoformat(reserved_at)
+    except ValueError:
+        return "held since an unknown time"
+    return f"held {max(0, int((now - at).total_seconds()))} s since {since(at)}"
 
 
 _IDENTIFIER = TypeAdapter[str](Identifier)

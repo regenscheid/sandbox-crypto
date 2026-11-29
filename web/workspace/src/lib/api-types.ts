@@ -233,6 +233,14 @@ export interface CapturedCalls {
   next_before: number | null;
 }
 
+/** A step an abandon carried into the plan that replaces it (``giving_up``, PD-10): its ID, a digest of its text as the abandoned version gave it (``text_digest``), and the outcome's remaining_work entries that name it: the first (``entry``), and every one (``entries``, which a record kept before it lacks). */
+export interface CarriedStep {
+  step_id: string;
+  text_sha256: string;
+  entry: number;
+  entries: number[];
+}
+
 /** The capability catalog an operation used (CP-3): its version and the file's SHA-256. */
 export interface CatalogRef {
   version: number;
@@ -779,6 +787,16 @@ export interface Delegation {
   review_reason: "parent" | "parent_ended" | "session_closed" | "review_max" | null;
   review_note: string | null;
   review_reads: Record<string, JsonValue> | null;
+}
+
+/** A task a later main run of its session took over for follow-on work (PD-46): which result it was handed over after, the run that held it, the run that took it over, and when. */
+export interface DelegationHandover {
+  delegation_id: string;
+  number: number;
+  result: number;
+  from_parent: string;
+  to_parent: string;
+  handed_at: string;
 }
 
 /** One of a delegation's outcomes, as its run ended, numbered from 1 (PD-46). */
@@ -2169,6 +2187,8 @@ export interface PlanHead {
   progress_cursor: number;
   status: "draft" | "active" | "completed" | "abandoned";
   outcome: GoalOutcome | null;
+  unaccounted: string[];
+  carried: CarriedStep[];
 }
 
 export interface PlanOutput {
@@ -2763,6 +2783,7 @@ export interface RunTree {
   delegations: Delegation[];
   delegations_total: number;
   earlier: DelegationResult[];
+  handovers: DelegationHandover[];
 }
 
 /** One scope's recorded usage: the whole project, a session or a run. */

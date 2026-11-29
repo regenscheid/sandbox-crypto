@@ -399,6 +399,37 @@ async def test_a_child_environment_is_made_from_the_session_environment(pool: Po
     assert (again.environment_id, created) == (made.environment_id, False)
 
 
+async def test_seeds_are_copied_to_their_own_paths(pool: Pool) -> None:
+    """A reopened task's write area, as the session holds it now, is copied into its new
+    child environment at the same paths, where the child may change it, apart from its
+    inputs; a seed that names nothing copies nothing (PD-46). The platform's hand-back
+    folder in it (``.handback/``: the copies of each returned result and the manifest)
+    is not the task's work and is not copied."""
+    pool.port.files[SESSION, "work/dlg-1/table.txt"] = b"1 1\n"
+    pool.port.files[SESSION, "work/dlg-1/out/x.csv"] = b"x\n"
+    pool.port.files[SESSION, "work/dlg-1/.handback/returned/1/table.txt"] = b"1\n"
+    pool.port.files[SESSION, "work/dlg-1/.handback/manifest.json"] = b"{}"
+    made = await pool.ready("dlg-1.2", seeds=("work/dlg-1", "work/nothing-here"))
+    assert made.phase == "ready"
+    assert pool.port.files[made.environment_id, "work/dlg-1/table.txt"] == b"1 1\n"
+    assert pool.port.files[made.environment_id, "work/dlg-1/out/x.csv"] == b"x\n"
+    copied = [path for (where, path) in pool.port.files if where == made.environment_id]
+    assert not [path for path in copied if "/.handback/" in path], copied
+    assert made.inputs == ()
+    assert made.inputs_missing == ()
+
+
+async def test_seeds_count_in_the_staging_bound(tmp_path: Path) -> None:
+    pool = Pool(tmp_path, child_profiles={"standard": child_profile(stage_max_bytes=100)})
+    try:
+        await pool.session()
+        pool.port.files[SESSION, "work/dlg-1/big.bin"] = b"b" * 101
+        with pytest.raises(WorkerError, match="inputs_too_large"):
+            await pool.children.admit(pool.request("dlg-1.2", seeds=("work/dlg-1",)))
+    finally:
+        await pool.close()
+
+
 def retained(path: str, data: bytes, revision: int = 1) -> RetainedInput:
     return RetainedInput(
         path=path,
@@ -1789,3 +1820,20 @@ def _manager(pool: Pool) -> ExecutionManager:
         max_artifact_size=1 << 20,
         state_dir=pool.tmp / "worker",
     )
+
+
+async def test_a_seeds_hand_back_folder_counts_in_no_bound(
+    pool: Pool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The hand-back folder a seed leaves out counts in none of its bounds either: a
+    write area with more hand-back copies than a seed may hold, and few files of its own,
+    is seeded."""
+    from sandbox_science.worker import child_environments
+
+    monkeypatch.setattr(child_environments, "MAX_MANIFEST_FILES", 3)
+    pool.port.files[SESSION, "work/dlg-1/table.txt"] = b"1 1\n"
+    for n in range(6):
+        pool.port.files[SESSION, f"work/dlg-1/.handback/returned/{n}/table.txt"] = b"1\n"
+    made = await pool.ready("dlg-1.2", seeds=("work/dlg-1",))
+    assert made.phase == "ready"
+    assert pool.port.files[made.environment_id, "work/dlg-1/table.txt"] == b"1 1\n"

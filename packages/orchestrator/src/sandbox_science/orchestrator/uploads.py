@@ -18,12 +18,14 @@ from typing import BinaryIO, Final
 
 from pydantic import Field, TypeAdapter
 
-from sandbox_science.contracts import Identifier, new_id
+from sandbox_science.contracts import SYSTEM_CLOCK, Clock, Identifier, new_id
 from sandbox_science.contracts.context import upload_area
 from sandbox_science.contracts.model import Contract
+from sandbox_science.contracts.slots import HELD_SECONDS, since
 from sandbox_science.contracts.worker import MAX_FILE_WRITE_BYTES
 
 from .artifact_blobs import CHUNK_BYTES, ArtifactBlobs, Blob
+from .artifact_references import referenced
 from .control.migrations import Schema
 from .documents import DocumentError, DocumentStore
 from .upload_streams import UploadAdmission, UploadWriter, acquire, storage_errors
@@ -106,9 +108,11 @@ def expand_limit(schema: Schema) -> None:
 class UserUploads:
     """Scoped metadata and verified originals, with unchanged inline legacy reads."""
 
-    def __init__(self, documents: DocumentStore) -> None:
+    def __init__(self, documents: DocumentStore, *, clock: Clock = SYSTEM_CLOCK) -> None:
         self.control = documents.control
         self.blobs = ArtifactBlobs(self.control.path)
+        self.clock = clock
+        """When a transfer reservation is made or taken over."""
 
     @staticmethod
     def _metadata(project: str, session: str, upload_id: str, filename: str, media: str) -> None:
@@ -140,18 +144,21 @@ class UserUploads:
         return None if row is None else (row[0], UserUpload.model_validate_json(row[1]))
 
     def _admit(self, db: sqlite3.Connection, project: str, size: int, retained: bool) -> None:
+        """A slot and the quotas for a new transfer. An orphaned reservation takes no slot
+        and stages nothing, but its bytes and its upload still count against the quotas."""
         for scope, limit, count_limit, transfers in (
             (None, MAX_TOTAL_BYTES, MAX_TOTAL_UPLOADS, 4),
             (project, MAX_PROJECT_BYTES, MAX_PROJECT_UPLOADS, 2),
         ):
             active, staged, pending, charged = db.execute(
-                "SELECT count(*),coalesce(sum(bytes),0),coalesce(sum(retained),0),"
-                "coalesce(sum(bytes*retained),0) FROM user_upload_transfers "
-                "WHERE ? IS NULL OR project=?",
+                "SELECT coalesce(sum(state='active'),0),"
+                "coalesce(sum(CASE WHEN state='active' THEN bytes ELSE 0 END),0),"
+                "coalesce(sum(retained),0),coalesce(sum(bytes*retained),0) "
+                "FROM user_upload_transfers WHERE ? IS NULL OR project=?",
                 (scope, scope),
             ).fetchone()
             if active >= transfers or staged + size > transfers * MAX_UPLOAD_BYTES:
-                raise DocumentError("unavailable", "upload transfer admission is full")
+                raise DocumentError("unavailable", self._full(db, scope, transfers))
             count, total = db.execute(
                 "SELECT count(*),coalesce(sum(size),0) FROM user_upload_records "
                 "WHERE ? IS NULL OR project=?",
@@ -159,6 +166,30 @@ class UserUploads:
             ).fetchone()
             if retained and (count + pending >= count_limit or total + charged + size > limit):
                 raise DocumentError("invalid_request", "upload retention quota is full")
+
+    def _full(self, db: sqlite3.Connection, project: str | None, transfers: int) -> str:
+        """Why transfer admission refuses: which uploads hold the slots, since when, and
+        whether retrying helps, which it does only once those in progress have finished."""
+        rows = db.execute(
+            "SELECT session,upload_id,created_at FROM user_upload_transfers "
+            "WHERE state='active' AND (? IS NULL OR project=?) ORDER BY created_at,identity",
+            (project, project),
+        ).fetchall()
+        now = self.clock.now()
+        times = [datetime.fromisoformat(row[2]) if row[2] else None for row in rows]
+        stale = sum(at is None or (now - at).total_seconds() >= HELD_SECONDS for at in times)
+        known = [at for at in times if at is not None]
+        holders = ", ".join(f"{session}/{upload}" for session, upload, _ in rows[:2])
+        whose = f"of project {project}" if project else "of all projects"
+        found = f"{len(rows)} uploads {whose} held" + (
+            f" since {since(min(known))}" if known else ""
+        )
+        advice = (
+            "they are in progress: retry when they finish"
+            if stale < transfers
+            else "retrying will not help until they are released"
+        )
+        return f"upload transfer admission is full: {found} by {holders}; {advice}"
 
     def begin(
         self,
@@ -207,7 +238,7 @@ class UserUploads:
                 ):
                     raise DocumentError("conflict", "upload ID already names different content")
                 row = db.execute(
-                    "SELECT identity,filename,media,bytes,sha256 FROM user_upload_transfers "
+                    "SELECT identity,filename,media,bytes,sha256,state FROM user_upload_transfers "
                     "WHERE project=? AND session=? AND upload_id=?",
                     (project, session, upload_id),
                 ).fetchone()
@@ -225,6 +256,9 @@ class UserUploads:
                         raise DocumentError(
                             "conflict", "upload ID has a different pending original"
                         )
+                    if row[5] == "orphaned":
+                        # Its bytes are charged already; taking it over takes a slot.
+                        self._admit(db, project, row[3], False)
                     admission = UploadAdmission(project, session, upload_id, row[0], row[3], row[4])
                 else:
                     self._admit(db, project, capacity, previous is None)
@@ -232,9 +266,12 @@ class UserUploads:
                         project, session, upload_id, new_id("upload"), capacity, None
                     )
                 lease = acquire(self.blobs.root, project, session, upload_id)
+                now = self.clock.now().isoformat()
                 if row is None:
                     db.execute(
-                        "INSERT INTO user_upload_transfers VALUES (?,?,?,?,?,?,?,?,?)",
+                        "INSERT INTO user_upload_transfers (identity,project,session,upload_id,"
+                        "filename,media,bytes,sha256,retained,created_at,state) "
+                        "VALUES (?,?,?,?,?,?,?,?,?,?,'active')",
                         (
                             admission.identity,
                             project,
@@ -245,7 +282,16 @@ class UserUploads:
                             capacity,
                             None,
                             int(previous is None),
+                            now,
                         ),
+                    )
+                else:
+                    # A retry takes the reservation over, an orphaned one too: it holds
+                    # it now.
+                    db.execute(
+                        "UPDATE user_upload_transfers SET state='active',created_at=? "
+                        "WHERE identity=?",
+                        (now, admission.identity),
                     )
             return UploadWriter(self, admission, lease, filename, media, expected_size)
         except BaseException:
@@ -253,6 +299,10 @@ class UserUploads:
                 try:
                     if admission is not None and admission.sha256 is None:
                         self.release(admission)
+                    elif admission is not None and admission.sha256 is not None:
+                        # A takeover of pinned bytes that failed once it held them: back
+                        # to orphaned (or released), never active with no owner.
+                        self.settle(admission, Blob(admission.sha256, admission.capacity))
                 finally:
                     lease.close()
             raise
@@ -364,6 +414,26 @@ class UserUploads:
                 "AND session=? AND upload_id=?",
                 (admission.identity, admission.project, admission.session, admission.upload_id),
             )
+
+    def settle(self, admission: UploadAdmission, blob: Blob) -> None:
+        """A drained caller's reservation after a failure once its bytes were pinned:
+        released when ``blob`` is referenced by a committed upload or revision, which
+        charges its bytes; otherwise ``orphaned``, its bytes still charged but taking no
+        slot, until a retry of the same upload ID takes it over or an operator releases it."""
+        key = (admission.identity, admission.project, admission.session, admission.upload_id)
+        with self.control.write() as tx:
+            if referenced(tx.sql, blob):
+                tx.sql.execute(
+                    "DELETE FROM user_upload_transfers WHERE identity=? AND project=? "
+                    "AND session=? AND upload_id=?",
+                    key,
+                )
+            else:
+                tx.sql.execute(
+                    "UPDATE user_upload_transfers SET state='orphaned' WHERE identity=? "
+                    "AND project=? AND session=? AND upload_id=?",
+                    key,
+                )
 
     def get(self, project: str, session: str, upload_id: str) -> UserUpload:
         with self.control.read() as tx:

@@ -7,7 +7,7 @@ import hashlib
 import importlib
 from collections.abc import Callable, Generator
 from contextlib import closing, contextmanager
-from typing import BinaryIO, NotRequired, Protocol, TypedDict, Unpack, cast
+from typing import BinaryIO, Final, NotRequired, Protocol, TypedDict, Unpack, cast
 
 from sandbox_science.contracts.clock import SYSTEM_CLOCK, Clock
 
@@ -31,8 +31,16 @@ class Location(TypedDict):
     Key: str
 
 
+class Upload(Protocol):
+    """What an upload's body offers the SDK: reads, and rewinding for a retry."""
+
+    def read(self, amt: int = -1) -> bytes: ...
+    def seek(self, offset: int, whence: int = 0) -> int: ...
+    def tell(self) -> int: ...
+
+
 class Put(Location):
-    Body: BinaryIO
+    Body: Upload
     ContentLength: int
     IfNoneMatch: str
 
@@ -93,6 +101,12 @@ def _precondition(error: Exception) -> bool:
     )
 
 
+S3_FLOOR_RATE: Final = 1 << 20
+"""The slowest rate, in bytes a second, an upload or a read of an artifact's bytes is given
+time for beside the backing's ``timeout`` when no deadline of its own bounds it: a 1 GiB
+file has 300 s and 1024 s more for each."""
+
+
 class S3Backing:
     """Immutable conditional writes and independently verified, bounded reads."""
 
@@ -117,26 +131,40 @@ class S3Backing:
         finally:
             client.close()
 
-    def retain(self, blob: Blob, source: BinaryIO) -> None:
-        """Never replace an existing key; identical retries verify the existing bytes."""
+    def bound(self, blob: Blob) -> float:
+        """How long one upload or read of ``blob`` may take when nothing else bounds it:
+        the backing's ``timeout``, and the time its size takes at ``S3_FLOOR_RATE``."""
+        return self.timeout + blob.size / S3_FLOOR_RATE
+
+    def retain(self, blob: Blob, source: BinaryIO, *, within: float | None = None) -> None:
+        """Never replace an existing key; identical retries verify the existing bytes.
+        Within a publication's deadline, ``within`` seconds bound the upload and its
+        read-back together; without one, each has ``bound``. An upload that trickles
+        stops, as its body is read no further past its deadline."""
+        deadline = self.clock.monotonic() + (self.bound(blob) if within is None else within)
         with self._client() as (client, errors):
             source.seek(0)
             try:
                 client.put_object(
                     Bucket=self.settings.bucket,
                     Key=self.settings.key(blob.sha256),
-                    Body=source,
+                    Body=_Bounded(source, deadline, self.clock),
                     ContentLength=blob.size,
                     IfNoneMatch="*",
                 )
             except errors as error:
                 if not _precondition(error):
                     raise
-        self.copy(blob)
+        self.copy(
+            blob, within=None if within is None else max(0.0, deadline - self.clock.monotonic())
+        )
 
-    def copy(self, blob: Blob, target: BinaryIO | None = None) -> None:
-        """Verify a complete read, optionally spooling it to a caller-owned file."""
-        deadline = self.clock.monotonic() + self.timeout
+    def copy(
+        self, blob: Blob, target: BinaryIO | None = None, *, within: float | None = None
+    ) -> None:
+        """Verify a complete read, optionally spooling it to a caller-owned file, within
+        ``within`` seconds when given, else within ``bound``."""
+        deadline = self.clock.monotonic() + (self.bound(blob) if within is None else within)
         with self._client() as (client, _):
             response = client.get_object(
                 Bucket=self.settings.bucket, Key=self.settings.key(blob.sha256)
@@ -194,3 +222,22 @@ class S3Backing:
                 if len(data) != amount:
                     raise ValueError("artifact object-store prefix length differs")
                 return data
+
+
+class _Bounded:
+    """An upload's body that is read no further once its deadline has passed, so that an
+    upload that trickles ends: its read raises, and the request with it."""
+
+    def __init__(self, source: BinaryIO, deadline: float, clock: Clock) -> None:
+        self.source, self.deadline, self.clock = source, deadline, clock
+
+    def read(self, amt: int = -1) -> bytes:
+        if self.clock.monotonic() >= self.deadline:
+            raise TimeoutError("artifact object-store write exceeded its deadline")
+        return self.source.read(amt)
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        return self.source.seek(offset, whence)
+
+    def tell(self) -> int:
+        return self.source.tell()

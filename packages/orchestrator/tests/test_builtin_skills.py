@@ -32,6 +32,7 @@ from sandbox_science.orchestrator.plan_tools import NAMES as PLAN_NAMES
 from sandbox_science.orchestrator.question_tool import SPECS as QUESTION_SPECS
 from sandbox_science.orchestrator.skills import from_archive, snapshot
 from sandbox_science.orchestrator.skills.builtin import ROLES as BUILTIN_ROLES
+from sandbox_science.orchestrator.standing import MAIN as STANDING
 from sandbox_science.orchestrator.tools import HARNESS_TOOL_NAMES, SHARED_IN_CODE
 
 PACK: Final = Path(__file__).resolve().parents[3] / "skills" / "builtin"
@@ -206,8 +207,8 @@ def test_the_skills_answer_the_second_baseline_runs_sources_and_measurements() -
     """Lane G4: a held paper is read through the library, its PDF downloaded only for
     what a page read cannot show; ``search_in_paper``'s context is a count of lines; a
     measurement carries its code's hash; independent cells run side by side; the
-    assumption a source's count rests on is tested; a cell past a limit gets one or two
-    other methods before it is called out of reach; a parent works while a task runs.
+    assumption a source's count rests on is tested; a cell past a limit is measured where it
+    fails, and one not tried is reported as not attempted; a parent works while a task runs.
     The single-page quoting rules stay."""
     literature = " ".join(body("literature-search").split())
     for said in (
@@ -226,13 +227,9 @@ def test_the_skills_answer_the_second_baseline_runs_sources_and_measurements() -
         "keeps the old hash on the results it reuses, or runs them again",
         "Run independent cells (parameter sets, seeds, rows of a table) side by side",
         "within the limit the user stated, or the sandbox's where they stated none",
-        "A cell past that limit is not yet out of reach",
-        "try one or two other methods that could fit within the limit",
-        "rather than estimate the failure from a bound on one construction",
+        "rather than estimate it from a worst-case bound",
         "report a cell you did not try as not attempted, which is different from attempted "
         "and failed",
-        "Never exceed a limit the user set to do so, and after one or two serious "
-        "alternatives, report rather than keep trying.",
         "test it on each instance you measure and record the test beside the result",
     ):
         assert said in computation, said
@@ -256,9 +253,6 @@ def test_the_skills_answer_the_second_baseline_runs_checks_and_long_computations
         "started again",
         "only when its command is safe to run again and resumes from its checkpoints",
         "read the job's attempts and wait again rather than start the job anew",
-        "A cross-check rebuilds every reported number from the raw outputs",
-        "It hard-codes no value it expects and asserts no outcome the source predicts",
-        "a genuine disagreement with the source is a result, not a failed check",
         "measure more than one and say how many; where one must do, say so beside the result",
     ):
         assert said in computation, said
@@ -268,3 +262,60 @@ def test_the_skills_answer_the_second_baseline_runs_checks_and_long_computations
         "of its values yourself from its code or outputs, and say which: reading its files "
         "is not a check."
     ) in delegating
+
+
+def test_the_skills_point_to_the_standing_rules_and_say_them_nowhere_else() -> None:
+    """From the third baseline run: the computation skill no longer has a cell
+    past a limit given up after one or two alternatives, nor modular methods for a field
+    where they do not apply; it stops only when no method fits the user's limits or the
+    user says so, and says what each would need. Its cross-check and sample lines, and
+    the literature skill's library line, point to the standing rules the system message
+    states (``standing.py``) rather than say them again. Delegating work says how
+    follow-on work reaches a task, accepted or not, and nowhere that acceptance closes
+    it."""
+    computation = " ".join(body("computation").split())
+    for said in (
+        "A cell past that limit is not out of reach while some method fits it, as the "
+        "standing rule on limits in your system message says.",
+        "and its memory from how the library actually stores the objects; run it under the limit",
+        "a sparse, packed or out-of-core representation; a subsystem or a smaller instance "
+        "that settles the same question; and reusing earlier or smaller computations",
+        "Stop only when no method fits the user's limits or the user says so, and then "
+        "report what each method would need.",
+        "Never exceed a limit the user set.",
+        "A cross-check follows the standing rule in your system message: its raw outputs are "
+        "the job logs and per-cell result records",
+        "it hard-codes no value it expects",
+        "comes under the standing rule on samples: report the quantity measured with that "
+        "kind and without it",
+    ):
+        assert said in computation, said
+    for gone in (
+        *("modular", "one or two", "report rather than keep trying", "not yet out of"),
+        *("byte per entry", "fewer rows", "lower degree", "one construction"),
+    ):
+        assert gone not in computation, gone
+    for rule in ("A cross-check rebuilds every number", "the value the source predicts"):
+        assert rule in STANDING, rule
+        assert rule not in computation, rule
+    literature = " ".join(body("literature-search").split())
+    assert (
+        "even one the request names by its ePrint or arXiv number, as the standing rules in "
+        "your system message say"
+    ) in literature
+    delegating = " ".join(body("delegating-work").split())
+    assert (
+        "Give a task follow-on work with `message_child` rather than delegating a new one, "
+        "even once it is accepted"
+    ) in delegating
+    assert "an accepted task finds its files where it left them, though its kernels' state" in (
+        delegating
+    )
+    assert (
+        "When the user's follow-up is about work an earlier run of this session delegated, find "
+        "the task with `delegation_status` scope session and send it the follow-up with "
+        "`message_child` take_over: true; if it cannot be taken over, the refusal says why and "
+        "how to go on."
+    ) in delegating
+    for closed in ("Acceptance is final", "unaccepted", "is refused, so to build on it"):
+        assert closed not in delegating, closed

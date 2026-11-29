@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Annotated, Literal, Self
+from typing import Annotated, Final, Literal, Self
 
 from pydantic import AwareDatetime, Field, field_validator, model_validator
 
@@ -15,6 +15,15 @@ from .worker import MediaType
 
 MAX_ARTIFACT_BYTES = 1024**3
 ShortText = Annotated[str, Field(max_length=256)]
+
+ContentNote = Literal["too_large", "quota", "admission"]
+"""Why a revision's bytes were not kept."""
+NOT_KEPT: Final[dict[str, str]] = {
+    "too_large": "the file is larger than a revision may keep",
+    "quota": "the project's artifact retention quota was full",
+    "admission": "the store admitted no transfer of its bytes: its transfer slots were held",
+}
+"""Each ``ContentNote`` in words, as a refusal or a reviewer's evidence says it."""
 
 
 def artifact_path(value: str) -> str:
@@ -118,9 +127,8 @@ class ArtifactRevision(Contract):
     content_retained: bool = True
     """Whether the control store keeps the bytes. A revision without them keeps its hash
     and size (RA-31, RA-32); the bytes stay only where the file is."""
-    content_note: Literal["too_large", "quota"] | None = None
-    """Why the bytes were not kept: larger than a revision may be, or the project's
-    retention budget was full."""
+    content_note: ContentNote | None = None
+    """Why the bytes were not kept (``NOT_KEPT`` says it in words)."""
     deleted: bool = False
     """A tombstone: the file was deleted (RA-3, RA-33). Its reference names no content."""
     hash_source: Literal["capture", "sandbox"] | None = "capture"

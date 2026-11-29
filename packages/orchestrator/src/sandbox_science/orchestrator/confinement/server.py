@@ -63,6 +63,7 @@ from sandbox_science.orchestrator.service import RunService
 from sandbox_science.orchestrator.skills.derive import ANSWER_TOKENS
 from sandbox_science.orchestrator.skills.embeddings import SkillVectors
 from sandbox_science.orchestrator.skills.store import SkillStore
+from sandbox_science.orchestrator.slot_report import SlotReport
 from sandbox_science.orchestrator.worker_client import WorkerClient
 
 from . import connector_hub
@@ -92,6 +93,7 @@ from .lifecycle import ControlLifecycle
 from .listings import ControlGrants, WorkerListings, WorkerToolClasses, report
 from .metadata import Metadata
 from .models import CallbackGateway, CallbackModel
+from .selection import SELECTION, Selection
 from .transport import (
     CONTROL_HEADER,
     CONTROL_PROTOCOL,
@@ -105,12 +107,8 @@ from .wire import (
     Hello,
     ListingReportRequest,
     ModelAlias,
-    Queue,
     Ready,
-    ResumeBranch,
-    ResumeReady,
     ToolsListed,
-    Waiting,
     payload,
     typed,
 )
@@ -424,14 +422,26 @@ def create_app(settings: ControlSettings) -> web.Application:
         else None
     )
 
-    async def health(request: web.Request) -> web.Response:
-        status: dict[str, bool | int | str] = dict(lifecycle.health())
+    def status() -> dict[str, JsonValue]:
+        found: dict[str, JsonValue] = dict(lifecycle.health())
         if instance is not None:
-            status["control_instance"] = instance
-        return web.json_response(status, headers={CONTROL_HEADER: str(CONTROL_PROTOCOL)})
+            found["control_instance"] = instance
+        return found
+
+    async def health(request: web.Request) -> web.Response:
+        """The connection's health, which the runtime manager reads by its contract."""
+        return web.json_response(status(), headers={CONTROL_HEADER: str(CONTROL_PROTOCOL)})
+
+    async def service_health(request: web.Request) -> web.Response:
+        """``health``, and the run service's looks while a runtime is connected (RS-3a,
+        RS-3b): whether they fail, since when, how many in a row and the last error."""
+        found = status()
+        if lifecycle.service is not None:
+            found["run_service"] = lifecycle.service.health()
+        return web.json_response(found, headers={CONTROL_HEADER: str(CONTROL_PROTOCOL)})
 
     async def ready(request: web.Request) -> web.Response:
-        response = await health(request)
+        response = await service_health(request)
         response.set_status(503 if lifecycle.draining else 200)
         return response
 
@@ -459,6 +469,7 @@ def create_app(settings: ControlSettings) -> web.Application:
         documents: DocumentStore | None = None
         loops: HostLoops | None = None
         service: RunService | None = None
+        selection: Selection | None = None
         hello = False
         try:
             projects = ProjectStore(settings.state_dir)
@@ -498,49 +509,11 @@ def create_app(settings: ControlSettings) -> web.Application:
                                 control_schema=VERSION,
                             )
                         )
-                    if not hello or service is None or loops is None:
+                    if not hello or service is None or loops is None or selection is None:
                         raise TransportError("denied", "runtime handshake required")
-                    if kind is Capability.QUEUE:
-                        if value is not None:
-                            raise TransportError("invalid_request", "queue accepts no caller scope")
-                        await service.maintenance_tick()
-                        waiting = [
-                            Waiting(project=project, session=session, request=request)
-                            for project, session, request in await service.waiting_resumes()
-                            if project in settings.projects
-                        ]
-                        waiting.extend(
-                            Waiting(project=project, session=session)
-                            for project, session in await service.waiting_work()
-                            if project in settings.projects
-                        )
-                        return payload(Queue(entries=tuple(waiting[:128]), more=len(waiting) > 128))
-                    if kind in (Capability.ADMIT, Capability.RESUME_NEXT, Capability.RESUME_BRANCH):
-                        selected = typed(
-                            ResumeBranch if kind is Capability.RESUME_BRANCH else Waiting, value
-                        )
-                        if selected.project not in settings.projects:
-                            raise TransportError("denied", "project is outside this capability")
-                        if kind is Capability.ADMIT:
-                            return await service.start_selected(
-                                selected.project, selected.session, request=selected.request
-                            )
-                        if selected.request is None:
-                            raise TransportError(
-                                "invalid_request", "Resume requires its explicit request"
-                            )
-                        if kind is Capability.RESUME_NEXT:
-                            return payload(
-                                ResumeReady(
-                                    work=await service.resume_next(
-                                        selected.project, selected.session, selected.request
-                                    )
-                                )
-                            )
-                        branch = typed(ResumeBranch, value)
-                        return await service.resume_branch(
-                            branch.project, branch.session, branch.request, branch.work
-                        )
+                    if kind in SELECTION:
+                        # The runtime's polls, one at a time (RS-3b).
+                        return await selection.handle(kind, value)
                     if (
                         kind is Capability.REPORT_MCP_LISTING
                         and isinstance(value, dict)
@@ -732,7 +705,8 @@ def create_app(settings: ControlSettings) -> web.Application:
                     if checks
                     else None,
                 )
-                service = RunService(harness, figures=figures)
+                service = lifecycle.service = RunService(harness, figures=figures)
+                selection = Selection(service, settings.projects)
                 if lifecycle.draining:
                     raise web.HTTPServiceUnavailable(text="control service is draining")
                 await socket.prepare(request)
@@ -756,8 +730,12 @@ def create_app(settings: ControlSettings) -> web.Application:
                 if service is not None:
                     if not lifecycle.draining:
                         # The runtime's connection ended while this service still runs:
-                        # a bridge loss, which automatic recovery retries (D100).
-                        service.lost = "bridge_loss"
+                        # a bridge loss, or, while its looks failed on the store's trouble,
+                        # a loss of the store, which the runtime ended for after its bound
+                        # (RS-3b). Automatic recovery retries either (D100).
+                        failing = service.looks.failing
+                        stored = failing is not None and failing.store
+                        service.lost = "persistence" if stored else "bridge_loss"
                     cleanup.push_async_callback(service.close)
         return socket
 
@@ -835,7 +813,7 @@ def create_app(settings: ControlSettings) -> web.Application:
         status = _mcp_status(found, registrations, connectors.servers, latest)
         return web.json_response(status.model_dump(mode="json"))
 
-    app.router.add_get("/health", health)
+    app.router.add_get("/health", service_health)
     app.router.add_get("/live", live)
     app.router.add_get("/ready", ready)
     app.router.add_get("/control", control)
@@ -843,6 +821,7 @@ def create_app(settings: ControlSettings) -> web.Application:
     app.router.add_get("/mcp-status", mcp_status)
     if settings.canaries is not None:
         _canaries(app, settings, settings.canaries, lifecycle, runtime_seen)
+    _slot_reports(app, settings)
     app.on_shutdown.append(lifecycle.shutdown)
 
     async def record_scope(app: web.Application) -> None:
@@ -1041,6 +1020,29 @@ def _canaries(
         nonlocal task
         await asyncio.to_thread(control.initialize)
         task = asyncio.create_task(run())
+
+    async def halt(app: web.Application) -> None:
+        stop.set()
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        control.close()
+
+    app.on_startup.append(start)
+    app.on_shutdown.append(halt)
+
+
+def _slot_reports(app: web.Application, settings: ControlSettings) -> None:
+    """Report the transfer reservations the control store holds, for the operator's
+    alert (``SlotReport``), from start until shutdown."""
+    stop = asyncio.Event()
+    task: asyncio.Task[None] | None = None
+    control = ControlStore(control_path(settings.state_dir), readonly=True)
+
+    async def start(app: web.Application) -> None:
+        nonlocal task
+        task = asyncio.create_task(SlotReport(control).run(stop))
 
     async def halt(app: web.Application) -> None:
         stop.set()

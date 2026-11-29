@@ -17,7 +17,7 @@ from pydantic import AfterValidator, AwareDatetime, Field, StringConstraints, mo
 from .context import ExecutionContext
 from .model import Contract, Counter, Identifier, Sha256
 
-PROTOCOL_VERSION: Final = 27
+PROTOCOL_VERSION: Final = 28
 """The worker API's version. Releases are lockstep (docs/COMPATIBILITY.md): it changes with
 any change to what the worker or its clients send, and each side refuses another version."""
 PROTOCOL_HEADER: Final = "X-Worker-Protocol"
@@ -511,7 +511,8 @@ class Result(Contract):
     running_kernels: tuple[KernelInfo, ...] = Field(default=(), max_length=MAX_SESSION_KERNELS)
     """This session's running kernels as observed at completion; no live broadcast."""
     state_lost: bool = False
-    """The kernel restarted before this cell, so earlier state is gone."""
+    """The kernel's earlier state is gone: it was started afresh before this cell, or it
+    was stopped while this cell ran, as when it ignored a timed-out cell's interrupt."""
     elapsed_seconds: Annotated[float, Field(ge=0, allow_inf_nan=False)] = 0.0
     sandbox_started_at: datetime | None = None
     sandbox_ended_at: datetime | None = None

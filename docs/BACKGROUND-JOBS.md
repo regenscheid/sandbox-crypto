@@ -251,6 +251,15 @@ model is never called to poll. Completion, timeout, a watcher attention note,
 the loss of an attempt of a job it waits on (`reason: job_lost`, whether the job is being
 restarted or ended `lost`, the wait's other jobs ended or not; while others run, `next`
 says to wait again), or a message the user sends in the session's chat ends the wait.
+A loss before the wait began ends it at once too, unless the run was told of it already:
+by the loss's notice, given to its model (attached or offered) or acknowledged by a saved
+run's record, or by a `job_lost` result of a wait of its own. A notice made but not given,
+and one another live run is to give, as a parent's for its child waiting on the parent's
+job, tell it nothing; the `job_lost` result tells it, and its next wait goes on. The wait
+starts from the attempts the run was told of, not
+from those the worker lists, which would not change for a loss it already lists; a wait
+that begins while the worker does not answer, as while it restarts, starts so from the
+worker's first answer.
 The result's view of a job that ended is its whole record's, as `job_status` gives it,
 its written files among it. A worker that does not answer while the wait reads its jobs,
 as while its Pod restarts, is waited for, the jobs going on, for the outage window
@@ -264,7 +273,10 @@ wait also ends when an agent message reaches the run or a delegated run it start
 (PD-44): the result's `reason` is `agent_message` or `delegation_ended`, it lists the
 jobs as they stand, which keep running, and says to call `wait_jobs` again; the message
 or the outcome follows as its notice. The run's capabilities give its job tools these
-wakes (`capabilities.main` and `task`, `JobTools.wakes`).
+wakes (`capabilities.main` and `task`, `JobTools.wakes`). A wait also ends at once for
+job notices that an earlier tool result went on without and that are made by the time it
+begins (`reason: job_notice`, [notices](#notices-and-persistence)): they ride on its
+result, which lists the waited jobs as they stand and says to call `wait_jobs` again.
 
 A job belongs to the run that started it (`job_origins`), and the worker's close of a
 run stops its kernels but cancels no job, since a job names no run. So when a delegated
@@ -300,10 +312,17 @@ The watcher receives purpose, expected progress, elapsed time, available CPU
 and memory measurements, and bounded output head and tail as untrusted data.
 It gets no tools. The only accepted response is
 `{"state":"fine"|"needs_attention","note":"one short line"}`; unknown fields,
-tool calls, large answers and multiline notes are refused and wake the agent
-with a check-failed notice. A job completing during the check takes precedence
-when evaluating the wait's completion condition. Only the main agent decides
-what to do next.
+tool calls, large answers and multiline notes are refused. A refused answer, a model
+call that fails and one with no answer within 60 seconds wake the agent as a check
+that needs attention, whose note says why and that the job is not affected: such as
+`The watcher could not check this job (its model call failed: the gateway answered HTTP
+400); the job itself is not affected.` The note names the kind of failure, with the HTTP
+status when the gateway answered one, never an error's text, which can quote the
+gateway's answer, and so does the service's log, which keeps the error's class and the
+gateway's status (`jobs.check_failure`). The wait's result, the
+job's check-in in the jobs view and the watcher call's record all carry that note. A
+job completing during the check takes precedence when evaluating the wait's
+completion condition. Only the main agent decides what to do next.
 
 Watcher calls reserve their budget before contacting the model. The default
 is 60 calls per project in a rolling hour (`--watcher-calls-per-hour`), shared
@@ -340,8 +359,34 @@ last attempt left, which files may be its (`survived`: those changed since it st
 its workspace survived). A restarted job's lost attempt has a notice of its own while the
 job goes on, `<ID>.lost-<attempt>` (an identifier, as a run record keeps notice IDs) in the delivered and acknowledged notices, with what was
 lost, the attempt that follows and the lost attempt's logs. After a tool call,
-the notices ride on its result; a long result keeps its head and tail. Fetch failures
-do not mark any undelivered notice seen. Notices a successful model call saw enter the run's
+the notices ride on its result, beside it and never cutting it: together they take at
+most half the output limit, and one that does not fit waits for a later safe point, so
+what the result read counts as the toolbox bounded it (context management, CM-12). The
+result waits for them at most `NOTICE_WAIT_SECONDS` (5 s) of the job tools' clock:
+notices that take longer to make (the worker's job listing, then each ended job's status
+and its files' record) go on being made while the model answers (`JobNotices.making`).
+The run's next tool call waits for them at most as long again (`JobNotices.gate`), so
+that the ended jobs' files are recorded before it can read or publish them, and they
+ride on its result; a making that takes longer still holds no later call, and its
+notices ride on a later result once made. A `wait_jobs` or `wait_delegations` call
+begun after they are made ends at once for them (`job_notice`), while a long shell or
+cell call carries them only on its own result. The turn's own check follows the result
+at once, so it gives them, as a message of their own, only when they were made by then.
+A closing answer waits for them; a making that failed is logged, and its notices are
+made again with the rest, all within the 10,000 characters one point gives
+(`NOTICE_CHARS`). The run's end waits for them as long as a result does, then stops
+their making, and the next run makes them again; a recording under way is the artifact
+publisher's own work, which finishes and frees its transfer. Notices made after the
+bound reach the model on a later request than the result's, so the requests of a run
+whose notices took that long differ from those of a run whose notices were made in time.
+The notice of a lost attempt of a job that a later result showed ended is not given: it
+says the job runs on, and the job's completion notice says how it ended, with its
+attempts. A listing slower than the bound is logged with how long it took. One making of
+the notices is under way at a time. Fetch failures
+do not mark any undelivered notice seen, and a notice counts as given only once the run
+attached it to a result or offered it: one a point had no room for, as when the notices
+riding on a result together passed half the output limit, comes at the run's next point
+with room. Notices a successful model call saw enter the run's
 `delivered["jobs"]`, and are acknowledged only after `harness.save` keeps that
 run's record in the control store. A failed turn or save can
 repeat a notice; it cannot consume it silently. Jobs completed while the

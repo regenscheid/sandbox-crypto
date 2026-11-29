@@ -1261,6 +1261,7 @@ async def test_a_run_on_an_alias_the_setting_names_goes_through_messages(
     assert answer[1]["type"] == "tool_use"
     assert thoughts(second) == []
     assert record.final_text == "Done."
+    assert record.usage is not None
     assert {u.thinking_replay for u in record.usage} == {"off: no thinking replay setting"}
     projects = ProjectStore(harness.state)
     try:
@@ -1302,6 +1303,7 @@ async def test_a_view_rebuilt_from_the_archive_sends_the_request_the_run_sent(
     )
     found = harness.gateway
     assert record.final_text == "Done."
+    assert record.usage is not None
     assert {u.thinking_replay for u in record.usage} == {"on"}
     made = [json.loads(text)["content"] for text in found.claude_answers]
     assert found.claude[1]["messages"][1]["content"] == made[0]  # thinking went back

@@ -438,6 +438,47 @@ def test_a_store_from_before_model_profile_events_keeps_its_events_and_takes_the
             db.execute("UPDATE run_events SET at='x'")
 
 
+def test_a_track_grant_is_written_only_for_a_newer_version(tmp_path: Path) -> None:
+    """A task's track is granted again only at a newer version of its plan: a writer that
+    read the plan before a later revision, a running task's fence or its parent's
+    revision, never writes the older grant over the newer."""
+    from sandbox_science.orchestrator.delegation.records import Delegation, DelegationRecords
+
+    projects, _ = store(tmp_path)
+    try:
+        records = DelegationRecords(projects.control)
+        records.start(
+            "p",
+            "s",
+            Delegation.model_validate(
+                {
+                    "delegation_id": "dlg-" + "0" * 24,
+                    "parent": "20261128T100000000000Z-root",
+                    "run": "20261128T100001000000Z-child",
+                    "kind": "task",
+                    "brief": {
+                        "task": "Tabulate.",
+                        "track": {"plan": {"plan_id": "plan-1", "version": 1}, "track_id": "t"},
+                    },
+                    "started_at": "2026-11-28T10:00:01+00:00",
+                }
+            ),
+        )
+        delegation = "dlg-" + "0" * 24
+        records.grant_track("p", "s", delegation, ("plan-1", 3), "t")
+        records.grant_track("p", "s", delegation, ("plan-1", 2), "t")  # read before v3
+        assert records.track_grant("p", "s", delegation) == ("plan-1", 3, "t")
+        records.grant_track("p", "s", delegation, ("plan-1", 3), "t")  # the same again
+        assert records.track_grant("p", "s", delegation) == ("plan-1", 3, "t")
+        with projects.control.read() as tx:
+            (count,) = tx.sql.execute("SELECT count(*) FROM delegation_track_grants").fetchone()
+        assert count == 1
+        records.grant_track("p", "s", delegation, ("plan-1", 4), "t")
+        assert records.track_grant("p", "s", delegation) == ("plan-1", 4, "t")
+    finally:
+        projects.close()
+
+
 def test_a_track_grant_is_written_once(tmp_path: Path) -> None:
     """Version 94: a task's track grants are kept, the latest the one its runs take."""
     path = store_path(tmp_path)
@@ -453,3 +494,395 @@ def test_a_track_grant_is_written_once(tmp_path: Path) -> None:
         ):
             with pytest.raises(sqlite3.DatabaseError, match="written once"):
                 db.execute(statement)
+
+
+def test_a_delegation_moves_to_another_tree_only_by_its_hand_over(tmp_path: Path) -> None:
+    """Version 97: a delegation's parent, and its research work's root and parent, change
+    only as the delegation's latest hand-over names them, which a later main run's
+    take-over writes in the same transaction (PD-46); a hand-over is kept as written."""
+    from sandbox_science.orchestrator.delegation.records import (
+        Delegation,
+        DelegationRecords,
+        Ending,
+    )
+
+    first, task, second = (
+        "20261128T100000000000Z-first",
+        "20261128T100001000000Z-task",
+        "20261128T110000000000Z-second",
+    )
+    path = store_path(tmp_path)
+    projects, _ = store(tmp_path)
+    delegation = "dlg-" + "1" * 24
+    try:
+        records = DelegationRecords(projects.control)
+        records.start(
+            "p",
+            "s",
+            Delegation(
+                delegation_id=delegation,
+                parent=first,
+                run=task,
+                kind="task",
+                brief={"task": "Tabulate."},
+                started_at=datetime(2026, 11, 28, 10, tzinfo=UTC),
+            ),
+        )
+        records.end(
+            "p",
+            "s",
+            delegation,
+            Ending("returned", "answered", result={"status": "complete", "summary": "Done."}),
+        )
+        records.accept("p", "s", delegation, by=first, reason="parent")
+    finally:
+        projects.close()
+    with sqlite3.connect(path) as db:
+        db.execute("PRAGMA foreign_keys=OFF")
+        db.execute("INSERT OR REPLACE INTO research_sessions VALUES ('p','s',?,2)", (second,))
+        db.execute(
+            "INSERT INTO research_work VALUES ('p','s',?,?,?,?,'delegated',NULL,'completed',NULL)",
+            (task, first, first, task),
+        )
+        moved = "UPDATE delegations SET parent=? WHERE delegation_id=?"
+        rerooted = "UPDATE research_work SET root=?, parent=? WHERE work=?"
+        with pytest.raises(sqlite3.DatabaseError, match="written once"):
+            db.execute(moved, (second, delegation))
+        with pytest.raises(sqlite3.DatabaseError, match="only by a hand-over"):
+            db.execute(rerooted, (second, second, task))
+        db.execute(
+            "INSERT INTO delegation_handovers VALUES (?,1,'p','s',1,?,?,?,?,?,?,?)",
+            (delegation, first, first, second, second, task, second, "2026-11-28T11:00:00+00:00"),
+        )
+        db.execute(moved, (second, delegation))
+        db.execute(rerooted, (second, second, task))
+        assert db.execute(
+            "SELECT parent FROM delegations WHERE delegation_id=?", (delegation,)
+        ).fetchone() == (second,)
+        # Not back again without a hand-over that says so.
+        with pytest.raises(sqlite3.DatabaseError, match="written once"):
+            db.execute(moved, (first, delegation))
+        for statement in (
+            "UPDATE delegation_handovers SET result=2",
+            "DELETE FROM delegation_handovers",
+        ):
+            with pytest.raises(sqlite3.DatabaseError, match="kept as written"):
+                db.execute(statement)
+
+
+def test_a_take_over_waits_for_a_tasks_own_tasks_and_a_depth_that_delegates(
+    tmp_path: Path,
+) -> None:
+    """A task of an earlier tree whose own tasks are still open stays with that tree, its
+    refusal naming them; once they are closed it can be taken over, unless the project's
+    delegation depth is 0, where a main run takes no task over (PD-46 as built)."""
+    from sandbox_science.orchestrator.delegation.records import (
+        Delegation,
+        DelegationRecords,
+        Ending,
+        handover_refusal,
+    )
+
+    first, task_run, own_run, second = (
+        "20261128T100000000000Z-first",
+        "20261128T100001000000Z-task",
+        "20261128T100002000000Z-own",
+        "20261128T110000000000Z-second",
+    )
+    task, own = "dlg-" + "2" * 24, "dlg-" + "3" * 24
+    projects, _ = store(tmp_path)
+    try:
+        records = DelegationRecords(projects.control)
+        records.configure("p", depth=2)
+        for delegation_id, parent, run in ((task, first, task_run), (own, task_run, own_run)):
+            records.start(
+                "p",
+                "s",
+                Delegation(
+                    delegation_id=delegation_id,
+                    parent=parent,
+                    run=run,
+                    kind="task",
+                    brief={"task": "Tabulate."},
+                    started_at=datetime(2026, 11, 28, 10, tzinfo=UTC),
+                ),
+            )
+        done = Ending("returned", "answered", result={"status": "complete", "summary": "Done."})
+        records.end("p", "s", task, done)
+        records.accept("p", "s", task, by=first, reason="parent")
+        with projects.control.write() as tx:
+            db = tx.sql
+            db.execute("INSERT OR REPLACE INTO research_sessions VALUES ('p','s',?,2)", (second,))
+            for work, root, parent, role, state in (
+                (first, first, None, "main", "completed"),
+                (task_run, first, first, "delegated", "completed"),
+                (second, second, None, "main", "running"),
+            ):
+                db.execute(
+                    "INSERT INTO research_work VALUES ('p','s',?,?,?,?,?,NULL,?,NULL)",
+                    (work, root, parent, work, role, state),
+                )
+                db.execute(
+                    "INSERT INTO research_attempts VALUES ('p','s',?,?,NULL,1,NULL)", (work, work)
+                )
+        with projects.control.read() as tx:
+            refused = handover_refusal(tx.sql, "p", "s", task)
+        assert refused is not None
+        assert f"own tasks {own} are still open in its earlier tree" in refused[1], refused
+        records.end("p", "s", own, done)
+        records.accept("p", "s", own, by=task_run, reason="parent")
+        with projects.control.read() as tx:
+            assert handover_refusal(tx.sql, "p", "s", task) is None
+        records.configure("p", depth=0)
+        with projects.control.read() as tx:
+            refused = handover_refusal(tx.sql, "p", "s", task)
+        assert refused is not None
+        assert "delegation depth is 0" in refused[1], refused
+    finally:
+        projects.close()
+
+
+def test_a_works_latest_hand_over_is_the_last_written_whichever_delegation_names_it(
+    tmp_path: Path,
+) -> None:
+    """Version 97: a research work's root and parent change only as its latest hand-over
+    names them, latest by the order hand-overs were written: two delegations of one work
+    (a Resume's continuation is a delegation of its own) number their hand-overs each from
+    1, so the latest is not found by its number."""
+    first, second, third, work = (
+        "20261128T100000000000Z-first",
+        "20261128T110000000000Z-second",
+        "20261128T120000000000Z-third",
+        "20261128T100001000000Z-task",
+    )
+    path = store_path(tmp_path)
+    projects, _ = store(tmp_path)
+    projects.close()
+    with sqlite3.connect(path) as db:
+        db.execute("PRAGMA foreign_keys=OFF")
+        db.execute(
+            "INSERT INTO research_work VALUES ('p','s',?,?,?,?,'delegated',NULL,'completed',NULL)",
+            (work, second, second, work),
+        )
+        # The first delegation of the work handed over to the second tree, then the
+        # second delegation, its continuation, to the third: both are hand-over 1.
+        for delegation, earlier, later in (
+            ("dlg-" + "4" * 24, first, second),
+            ("dlg-" + "5" * 24, second, third),
+        ):
+            db.execute(
+                "INSERT INTO delegation_handovers VALUES (?,1,'p','s',1,?,?,?,?,?,?,?)",
+                (delegation, earlier, earlier, later, later, work, later, "2026-11-28T12:00:00"),
+            )
+        db.execute("UPDATE research_work SET root=?, parent=? WHERE work=?", (third, third, work))
+        assert db.execute(
+            "SELECT root, parent FROM research_work WHERE work=?", (work,)
+        ).fetchone() == (third, third)
+
+
+FIRST_ROOT, TASK_RUN, SECOND_ROOT = (
+    "20261128T100000000000Z-first",
+    "20261128T100001000000Z-task",
+    "20261128T110000000000Z-second",
+)
+
+
+def earlier_task(
+    tmp_path: Path, *, accepted: bool = True, environment_id: str | None = None
+) -> tuple[ProjectStore, str]:
+    """A session whose first tree delegated a task, which returned and, with ``accepted``,
+    was accepted by its parent, and ended for good; its second tree's main run holds the
+    session. The store and the task (PD-46 as built)."""
+    from sandbox_science.orchestrator.delegation.records import (
+        Delegation,
+        DelegationRecords,
+        Ending,
+    )
+
+    projects, state = store(tmp_path)
+    records = DelegationRecords(projects.control)
+    records.configure("p", depth=1)
+    task = "dlg-" + "6" * 24
+    records.start(
+        "p",
+        "s",
+        Delegation(
+            delegation_id=task,
+            parent=FIRST_ROOT,
+            run=TASK_RUN,
+            kind="task",
+            brief={"task": "Tabulate."},
+            started_at=datetime(2026, 11, 28, 10, tzinfo=UTC),
+            environment_id=environment_id,
+        ),
+    )
+    records.end(
+        "p",
+        "s",
+        task,
+        Ending("returned", "answered", result={"status": "complete", "summary": "Done."}),
+    )
+    if accepted:
+        records.accept("p", "s", task, by=FIRST_ROOT, reason="parent")
+    with projects.control.write() as tx:
+        db = tx.sql
+        db.execute("INSERT OR REPLACE INTO research_sessions VALUES ('p','s',?,2)", (SECOND_ROOT,))
+        for work, root, parent, role, status in (
+            (FIRST_ROOT, FIRST_ROOT, None, "main", "completed"),
+            (TASK_RUN, FIRST_ROOT, FIRST_ROOT, "delegated", "completed"),
+            (SECOND_ROOT, SECOND_ROOT, None, "main", "running"),
+        ):
+            db.execute(
+                "INSERT INTO research_work VALUES ('p','s',?,?,?,?,?,NULL,?,NULL)",
+                (work, root, parent, work, role, status),
+            )
+            db.execute(
+                "INSERT INTO research_attempts VALUES ('p','s',?,?,NULL,1,NULL)", (work, work)
+            )
+    state.acquire("p", "s", SECOND_ROOT, "holder")
+    return projects, task
+
+
+def test_two_take_overs_racing_hand_the_task_over_once(tmp_path: Path) -> None:
+    """Two take-overs of one task, both planned before either is sent, as two calls in one
+    reply are: the first hands it over and reopens it, in the message's own transaction;
+    the second finds it this run's own running child and reaches it as a plain message,
+    with no second hand-over or reopening (PD-46 as built)."""
+    from sandbox_science.orchestrator.agent_messages import AgentMessageStore
+    from sandbox_science.orchestrator.delegation.records import DelegationRecords, ReopenPlan
+
+    projects, task = earlier_task(tmp_path)
+    try:
+        mailbox = AgentMessageStore(projects.control)
+        plans = [
+            ReopenPlan(f"20261128T11000{n}000000Z-again", 10, SECOND_ROOT, fenced=True)
+            for n in (1, 2)
+        ]
+        first, second = (
+            mailbox.deliver_child(
+                "p", "s", SECOND_ROOT, None, task, text, operation, reopen=plan, take_over=True
+            )
+            for text, operation, plan in (
+                ("Go on to a = 9..16.", "op-1", plans[0]),
+                ("And check a = 17.", "op-2", plans[1]),
+            )
+        )
+        assert first.reopened is not None
+        assert (first.reopened.handed_over, first.reopened.handover) == (FIRST_ROOT, 1)
+        assert second.reopened is None
+        records = DelegationRecords(projects.control)
+        kept = records.handovers("p", "s", task)
+        assert [(h.from_parent, h.to_parent) for h in kept] == [(FIRST_ROOT, SECOND_ROOT)]
+        found = records.get("p", "s", task)
+        assert (found.parent, found.run, found.ended) == (SECOND_ROOT, plans[0].run, None)
+        assert [m.message_id for m in mailbox.pending("p", "s", task)] == [
+            first.message.message_id,
+            second.message.message_id,
+        ]
+    finally:
+        projects.close()
+
+
+def test_a_take_over_racing_a_close_of_a_task_in_its_own_environment_takes_nothing(
+    tmp_path: Path,
+) -> None:
+    """A take-over planned while the task awaited review in its own environment, which it
+    would keep, sent after the platform's close accepted the task and released it: the
+    message's transaction refuses it, saying to send it again, and nothing is handed over,
+    reopened or sent (PD-46 as built)."""
+    from sandbox_science.orchestrator.agent_messages import AgentMessageStore
+    from sandbox_science.orchestrator.delegation.records import DelegationRecords, ReopenPlan
+
+    projects, task = earlier_task(tmp_path, accepted=False, environment_id="p-child-1")
+    try:
+        mailbox = AgentMessageStore(projects.control)
+        plan = ReopenPlan("20261128T110001000000Z-again", 10, SECOND_ROOT, fenced=True)
+        records = DelegationRecords(projects.control)
+        records.accept("p", "s", task, by="platform", reason="session_closed")
+        with pytest.raises(ControlError, match="send the message again"):
+            mailbox.deliver_child(
+                "p", "s", SECOND_ROOT, None, task, "Go on.", "op-1", reopen=plan, take_over=True
+            )
+        assert records.handovers("p", "s", task) == []
+        found = records.get("p", "s", task)
+        assert (found.parent, found.review, found.run) == (FIRST_ROOT, "accepted", TASK_RUN)
+        assert mailbox.pending("p", "s", task) == []
+    finally:
+        projects.close()
+
+
+def test_a_take_over_racing_a_close_in_the_sessions_environment_takes_the_accepted_task(
+    tmp_path: Path,
+) -> None:
+    """A take-over planned while the task awaited review in the session's environment,
+    sent after the platform's close accepted it: the close and the take-over are each one
+    transaction, so the take-over finds the task accepted, takes it over and reopens it
+    from its acceptance, which stays its result's (PD-46 as built)."""
+    from sandbox_science.orchestrator.agent_messages import AgentMessageStore
+    from sandbox_science.orchestrator.delegation.records import DelegationRecords, ReopenPlan
+
+    projects, task = earlier_task(tmp_path, accepted=False)
+    try:
+        mailbox = AgentMessageStore(projects.control)
+        plan = ReopenPlan("20261128T110001000000Z-again", 10, SECOND_ROOT, fenced=True)
+        records = DelegationRecords(projects.control)
+        records.accept("p", "s", task, by="platform", reason="parent_ended")
+        sent = mailbox.deliver_child(
+            "p", "s", SECOND_ROOT, None, task, "Go on.", "op-1", reopen=plan, take_over=True
+        )
+        assert sent.reopened is not None
+        assert (sent.reopened.accepted, sent.reopened.handed_over) == (True, FIRST_ROOT)
+        found = records.get("p", "s", task)
+        assert (found.parent, found.run) == (SECOND_ROOT, plan.run)
+        assert [(r.number, r.review_reason) for r in records.reviews("p", "s", task)] == [
+            (1, "parent_ended")
+        ]
+    finally:
+        projects.close()
+
+
+def test_discovery_lists_the_earlier_tasks_of_its_own_session_and_project_only(
+    tmp_path: Path,
+) -> None:
+    """``delegation_status`` scope session lists the tasks the session's earlier trees
+    delegated: none of another session's, nor of another project's session of the same
+    name (PD-46 as built)."""
+    from sandbox_science.orchestrator.delegation.records import (
+        Delegation,
+        DelegationRecords,
+        Ending,
+    )
+
+    projects, task = earlier_task(tmp_path)
+    try:
+        records = DelegationRecords(projects.control)
+        projects.open_session("p", "s2", dedicated=False)
+        projects.create("q", "minimal", "sha256:" + "b" * 64)
+        projects.open_session("q", "s", dedicated=False)
+        others = {("p", "s2"): "dlg-" + "7" * 24, ("q", "s"): "dlg-" + "8" * 24}
+        for number, ((project, session), delegation_id) in enumerate(others.items(), start=1):
+            records.start(
+                project,
+                session,
+                Delegation(
+                    delegation_id=delegation_id,
+                    parent=f"20261128T0900{number:02d}000000Z-other",
+                    run=f"20261128T0901{number:02d}000000Z-other-task",
+                    kind="task",
+                    brief={"task": "Another table."},
+                    started_at=datetime(2026, 11, 28, 9, tzinfo=UTC),
+                ),
+            )
+            records.end(
+                project,
+                session,
+                delegation_id,
+                Ending("returned", "answered", result={"status": "complete", "summary": "Done."}),
+            )
+        listed, more = records.earlier_tasks("p", "s")
+        assert ([d.delegation_id for d, _ in listed], more) == ([task], 0)
+        for (project, session), delegation_id in others.items():
+            found, _ = records.earlier_tasks(project, session)
+            assert [d.delegation_id for d, _ in found] == [delegation_id], (project, session)
+    finally:
+        projects.close()

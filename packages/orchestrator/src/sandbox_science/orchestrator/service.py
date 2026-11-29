@@ -45,7 +45,7 @@ from .continuity.records import WorkRecords
 from .continuity.recovery import Recovery
 from .continuity.transient import Transient
 from .control import ControlError
-from .control.errors import BUSY
+from .control.errors import BUSY, LAPSED
 from .delegation.records import DelegationRecords
 from .documents.annotations import Annotations
 from .documents.tool import REQUESTS_TASK, WorkRequests
@@ -54,6 +54,7 @@ from .figurechecks import FigureChecks
 from .harness import Harness, RunRequest, admit, save
 from .hooks import TurnHook
 from .ledger import Ledger
+from .looks import LOOK_FAILING_MAX, LOOK_RETRY, LOOK_RETRY_MAX, Looks
 from .model import GATEWAY_BUDGET
 from .projects import ProjectError, run_name
 from .questions import INTERRUPTED, Questions
@@ -116,11 +117,19 @@ class RunService:
         retry: float = RETRY_SECONDS,
         clock: Clock = SYSTEM_CLOCK,
         figures: FigureChecker | None = None,
+        look_retry: float = LOOK_RETRY,
+        look_retry_max: float = LOOK_RETRY_MAX,
+        failing_max: float = LOOK_FAILING_MAX,
     ) -> None:
         if harness.stores is None:
             raise ValueError("the run service needs the state directory's stores")
         self.harness, self.stores = harness, harness.stores
         self.poll, self.retry, self.clock = poll, retry, clock
+        self.looks = Looks(
+            clock, retry=look_retry, retry_max=look_retry_max, failing_max=failing_max
+        )
+        """Its looks failing in a row, if they are (RS-3a): ``serve``'s, or in the confined
+        deployment the runtime's polls, which control counts; what ``health`` says."""
         self.runs: RunState = harness.stores.runs
         self.active: dict[tuple[str, str], _Active] = {}
         self.waiting_until: dict[tuple[str, str], float] = {}
@@ -157,15 +166,68 @@ class RunService:
         mark, and the session's current decisions, whose change queues them again."""
 
     async def serve(self) -> None:
-        """Run until cancelled. The runs in progress then end ``interrupted``."""
-        # Texts saved before figure checks were built are checked once now.
-        await threaded(self.figures.backfill)
+        """Run until cancelled. The runs in progress then end ``interrupted``.
+
+        A look that fails is tried again after a wait that grows with each failure in a
+        row, the runs in progress going on meanwhile; only once looks have failed for
+        ``failing_max`` does the service end. When that is the control store's trouble,
+        the runs' interruption is a transient loss (``persistence``), so that automatic
+        recovery retries their trees once the store is back (D100). The service's start
+        is its first look: a store that is busy as it starts holds it up, as later."""
+        backfilled = False
         try:
             while True:
-                await self.tick()
-                await self.clock.sleep(self.poll)
+                try:
+                    if not backfilled:
+                        # Texts saved before figure checks were built are checked once now.
+                        await threaded(self.figures.backfill)
+                        backfilled = True
+                    await self.tick()
+                except Exception as error:  # a cancel is a shutdown: it goes on
+                    wait = self._failed(error)
+                else:
+                    self._looked()
+                    wait = self.poll
+                await self.clock.sleep(wait)
         finally:
             await self.close()
+
+    def _failed(self, error: Exception) -> float:
+        """Count a look that failed and log it: the wait before the next. Raises ``error``
+        once looks have failed for ``failing_max``, a store's trouble set as the loss."""
+        failing, wait = self.looks.failed(error)
+        since = failing.since.isoformat()
+        if wait is None:
+            _log.error(
+                "the run service's looks have failed for %.0f s, %d in a row since %s, the "
+                "last %s: it stops",
+                self.clock.monotonic() - failing.began, failing.failures, since, failing.error,
+            )  # fmt: skip
+            if failing.store:
+                self.lost = "persistence"
+            raise error
+        _log.warning(
+            "a look of the run service failed (%s: %s), %d in a row since %s; it looks "
+            "again in %g s, its runs going on",
+            failing.error, error, failing.failures, since, wait,
+            exc_info=None if failing.store else error,
+        )  # fmt: skip
+        return wait
+
+    def _looked(self) -> None:
+        """A look went through: any failures in a row are over."""
+        failing = self.looks.went_through()
+        if failing is not None:
+            _log.info(
+                "the run service's looks work again, after %d failures since %s",
+                failing.failures, failing.since.isoformat(),
+            )  # fmt: skip
+
+    def health(self) -> dict[str, JsonValue]:
+        """How the service's looks go, for its status (RS-3a): ``failing``, since when, how
+        many in a row and the last one's error, so that an operator sees a store's trouble
+        before the runs it holds up do."""
+        return self.looks.health()
 
     async def close(self) -> None:
         """Join admitted work and reconcile inputs before another runtime may select it."""
@@ -183,7 +245,10 @@ class RunService:
         await asyncio.gather(*tasks, return_exceptions=True)
         for (project, session), value in active:
             if value.run is not None:
-                await self._ended(project, session, value.run)
+                try:
+                    await self._ended(project, session, value.run)
+                except Exception:  # as on a store still in trouble: the others go on
+                    _log.exception("run %s of session %s was not ended here", value.run, session)
                 if self.lost is not None:
                     try:
                         await threaded(
@@ -504,6 +569,23 @@ class RunService:
                 return
             _log.warning("a run of session %s stopped: %s", session, error.message)
             failed = True
+            if error.kind == LAPSED and active.run is not None:
+                # The store refused its lease's renewals: a transient loss that automatic
+                # recovery retries (D100), where a session another run took is not. The
+                # mark comes first, so that the run's ``stopped`` event says why.
+                try:
+                    await threaded(
+                        mark_transient,
+                        self.stores.projects.control,
+                        project,
+                        session,
+                        active.run,
+                        "persistence",
+                        clock=self.clock,
+                        why=error.message,
+                    )
+                except Exception:  # the store may refuse this too: the run still ends
+                    _log.exception("the persistence loss of run %s was not recorded", active.run)
         except Exception:
             _log.exception("a run of session %s could not run", session)
             failed = True

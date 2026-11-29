@@ -28,8 +28,10 @@ replica and Recreate strategy,
 retain PVCs independently of Deployment ownership, and rely on the existing service
 state locks. All containers run as UID/GID 1000 with fsGroup 1000, no added Linux
 capabilities, no privilege escalation, a read-only root filesystem and default
-seccomp. No application service account token, RBAC, privileged Pod, host path,
-runtime agent loop or research process is generated. Install and qualify OpenShell
+seccomp. No service account token or RBAC is generated but the runtime manager's, and its
+only with the opt-in `[runtime_manager.volumes]` ([the runtime's workspace
+volumes](#the-runtimes-workspace-volumes)); no privileged Pod, host path, runtime agent loop
+or research process is generated. Install and qualify OpenShell
 separately with its own required gateway authority and isolation tier. The gateway
 needs `allow_driver_config = true` with resource admission on, and each RuntimeClass
 and PVC a profile names must carry the `openshell.ai/sandbox-attachable` labels
@@ -1468,6 +1470,204 @@ lifecycle rule, which Garage supports (`Expiration` only) but which needs an own
 expires by age alone: a chunk a recent checkpoint reused keeps its old time and would go
 before that checkpoint is promoted.
 
+## The runtime's workspace volumes
+
+The agent runtime's sandbox, like every sandbox, gets its workspace claim from the gateway's
+one storage class, so with a class that retains volumes each `request replace` leaves the
+replaced runtime's volume Released on the node it ran on, until Longhorn cannot place the
+next runtime's volume there and its create hangs. With `[runtime_manager.volumes]` (opt-in;
+it needs `[sandboxes]` and Kubernetes 1.30 or later) the runtime manager looks after them
+itself, through the Kubernetes API (D106):
+
+```toml
+[runtime_manager.volumes]
+# The API server as the manager's Pod reaches it, one address each: its endpoints, and for
+# a CNI that matches before the Service's address is translated, the Service's own.
+kubernetes_api = [{ peer = { cidr = "192.0.2.10/32" }, ports = [6443] }]
+openshell_workspace = "default"        # the instance's OpenShell workspace (in its claims)
+# keep = 1                             # previous runtime volumes kept, newest first (0 to 16)
+# size = "20Gi"                        # the gateway's workspace size; by default the current one's
+# longhorn_namespace = "longhorn-system"   # where room is counted from
+```
+
+- **After each runtime it creates** is running and Ready, the manager deletes every
+  previous runtime volume but the newest `keep`, for rollback and inspection, and looks
+  again every 10 minutes (30 s while a replaced runtime's claim is still there) until a look
+  has done so. Its first look after it starts with the section does the same. With
+  `openshell_workspace` set, that look takes in the runtime volumes left behind before the
+  manager's history began, so those go then too; without it, it adopts none of them, and
+  they stay the operator's (`cleanup`, below).
+- **Before each create** (`request bootstrap`, `request replace`, an automatic replace) it
+  counts room for one more runtime volume on every node the runtime may land on: the Ready,
+  schedulable nodes that the runtime's node selector and its RuntimeClass's select and
+  whose taints the RuntimeClass tolerates, counted as Longhorn's replica scheduler counts it
+  (available storage above `storage-minimal-available-percentage` of the maximum, scheduled
+  storage plus the volume within the maximum less the reserved, times
+  `storage-over-provisioning-percentage`). Where a node has no room the old runtime volumes
+  go first and the create waits up to 60 s for Longhorn to free their space; where one still
+  has none, the request is refused at once, before anything is stopped or deleted, naming
+  the node, what it can still schedule, the runtime volumes kept there and what to do. Room
+  it cannot count never refuses a create; without Longhorn, the old volumes go first
+  whenever any are left.
+- **A runtime volume** is a PV whose claim, in the sandbox namespace, is OpenShell's claim of
+  a runtime sandbox, `workspace-<workspace>--ss-orch-<10 hex>`, in `openshell_workspace`
+  when it is set: of a sandbox in the manager's own history (`runtimes.json` on its PVC,
+  each name recorded before its create), under the claim it recorded; or, only with
+  `openshell_workspace`, one made before the manager began that history. Without the
+  setting no volume left from before is adopted, and the admission policy below takes any
+  workspace's runtime claims: set it where instances share the sandbox namespace (D94).
+- **Never deleted:** a volume that is not Released; one a claim or Sandbox still names;
+  one marked `sandbox-science.io/keep`; any volume that is not a runtime volume, research
+  environments' among them; the current runtime's and the kept ones; and anything while the
+  record of the runtime is uncertain (a create whose outcome is unknown or that the gateway
+  rolled back), while the gateway does not confirm the recorded sandbox Ready under its ID,
+  or while the admission policy is not confirmed (below).
+- **No checkpoint first.** A runtime volume holds only replaceable scratch and
+  configuration ([orchestrator confinement](specs/orchestrator-confinement.md#authority-and-storage)):
+  the four files each attach uploads from the manager's PVC and Secret (`runtime.token`,
+  revoked at the next issue, `model.key`, `control-ca.crt` and `runtime.json`) and each
+  attempt's paged cache under `/sandbox/runtime/scratch`, deleted when its attempt ends.
+  Control holds every durable record.
+- **Each deletion** is the [cleanup](#cleanup)'s own change, the PV's reclaim policy set to
+  Delete after a JSON-patch test of its claim UID and phase, journaled on the manager's PVC
+  (`volume-journal.json`): its intent first, then done or failed. The next look settles an
+  intent a crash left open: done when the volume is gone or its reclaim policy is Delete,
+  else failed and decided again.
+- **The policy, confirmed.** Before each look that deletes, with a runtime or before a
+  bootstrap, the manager sends a patch that changes nothing (the reclaim policy, tested and
+  replaced by its current value) as a dry run (`dryRun=All`) on its own data volume, the PV
+  of `<name>-runtime-manager-data`: always Bound and never a runtime volume, so the policy
+  refuses every update of it. It deletes only if this instance's admission policy refuses
+  it: HTTP 422 with the API server's message, whole, `persistentvolumes "<PV>" is forbidden:
+  ValidatingAdmissionPolicy '<N>' with binding '<N>' denied request: <the policy's
+  message>` (`N` below). Admitted (an API server without the policy, or a deleted binding),
+  refused in other words or by another policy, or not answered, it deletes nothing, and says
+  why under `volumes` in `blocked`; an API server that made the dry run for real would
+  change nothing. Confirmed, it logs `runtime volumes: the admission policy <N> is in
+  force`, and `confirmed` under `volumes` is that look's time.
+- **What it reports:** its log names each volume deleted and kept and why, and each node's
+  room when it changes; `request status` shows the last look under `volumes`; and
+  `status.json` notes `volumes` (logged as `runtime_manager_note` with kind `volumes`, every
+  5 minutes while it holds) while a node the runtime may run on has room for fewer than two
+  more runtime volumes, a look fails, old volumes are left by a block, or a replaced
+  runtime's claim is still there.
+
+**Authority.** The section gives the manager's Pod a service account,
+`<name>-runtime-manager`, whose token is projected into the manager's container alone (the
+Pod still mounts none by default), and these, each named `<namespace>.<name>.runtime-volumes`
+so that no two instances share one:
+
+| Object | Grants |
+| --- | --- |
+| `ValidatingAdmissionPolicy` and its binding (cluster-wide) | Refuse each of the account's writes to a PV (updates, status updates and deletions) but one: the update of a Released PV whose claim is a runtime claim of the sandbox namespace (and of `openshell_workspace`), whose reclaim policy was Retain and becomes Delete, that is not marked to keep, and that changes nothing else (labels, annotations, finalizers, owners, access modes, class, mount options, node affinity, CSI source, attributes class, claim and capacity, absent included) |
+| `Role` and `RoleBinding` in the sandbox namespace | `get`, `list` on PVCs and Sandboxes |
+| `Role` and `RoleBinding` in `longhorn_namespace` | `get`, `list` on Longhorn's nodes; `get` on its two settings above, by name |
+| `ClusterRole` and `ClusterRoleBinding` | `get`, `list` and `patch` on PVs; `get`, `list` on nodes; `get` on RuntimeClasses |
+
+RBAC cannot narrow a patch of PVs to some of them; the policy does, which is why the manager
+confirms it before it deletes. It reads no Pod or Job: one names a volume only through its
+claim, and their specs carry literal values. Applying these needs the right to create
+cluster-wide RBAC and admission policies. The manager's NetworkPolicy reaches the API server
+only at the addresses `kubernetes_api` names.
+
+**Before the manager runs with the section**, since its first look deletes (`B=new-bundle.json`,
+`AS=system:serviceaccount:<namespace>:<name>-runtime-manager`, `N=<namespace>.<name>.runtime-volumes`):
+
+1. The server is 1.30 or later and serves both policy kinds at v1: `kubectl version`, and
+   `kubectl api-resources --api-group=admissionregistration.k8s.io` lists
+   `validatingadmissionpolicies` and `validatingadmissionpolicybindings` as `v1`.
+2. Apply the policy and its binding alone, and check them: `observedGeneration` equals the
+   generation and type checking found nothing.
+   ```sh
+   jq '.items |= map(select(.kind | startswith("ValidatingAdmissionPolicy")))' "$B" | kubectl apply -f -
+   kubectl get validatingadmissionpolicy "$N" -o jsonpath='{.metadata.generation} {.status.observedGeneration} {.status.typeChecking}'
+   ```
+3. Apply the account and its rights, and check that they are only those above:
+   `kubectl auth can-i --list --as="$AS"` (and with `-n` for the sandbox and Longhorn
+   namespaces) lists only those verbs, and every other one answers no, such as
+   `kubectl auth can-i delete persistentvolumes --as="$AS"`, `kubectl -n <sandbox namespace>
+   auth can-i list pods --as="$AS"` and `kubectl -n <sandbox namespace> auth can-i get secrets --as="$AS"`.
+   ```sh
+   jq '.items |= map(select(.kind | IN("ServiceAccount", "Role", "RoleBinding", "ClusterRole", "ClusterRoleBinding")))' "$B" | kubectl apply -f -
+   ```
+4. Server dry runs as the account (they change nothing): the release is denied for a
+   research PV and for the current runtime's Bound PV, admitted for a Released runtime PV, and
+   denied there too with a label or a keep mark added; and the manager's own check, a patch
+   that changes nothing on its data volume, is denied.
+   ```sh
+   R='[{"op":"replace","path":"/spec/persistentVolumeReclaimPolicy","value":"Delete"}]'
+   kubectl patch pv <PV> --type=json -p "$R" --dry-run=server --as="$AS"
+   kubectl patch pv <released runtime PV> --type=json --dry-run=server --as="$AS" \
+     -p '[{"op":"replace","path":"/spec/persistentVolumeReclaimPolicy","value":"Delete"},{"op":"add","path":"/metadata/labels","value":{"x":"y"}}]'
+   OWN=$(kubectl -n <namespace> get pvc <name>-runtime-manager-data -o jsonpath='{.spec.volumeName}')
+   P=$(kubectl get pv "$OWN" -o jsonpath='{.spec.persistentVolumeReclaimPolicy}')
+   U=$(jq -cn --arg p "$P" '[{op: "test", path: "/spec/persistentVolumeReclaimPolicy", value: $p}, {op: "replace", path: "/spec/persistentVolumeReclaimPolicy", value: $p}]')
+   kubectl patch pv "$OWN" --type=json -p "$U" --dry-run=server --as="$AS" -v=9 2>&1 \
+     | sed -n 's/.*"Response Body" .*body=//p; s/.*Response Body: //p' \
+     | jq -rR 'fromjson? | if type == "string" then fromjson? else . end | select(.kind? == "Status") | .message' \
+     | tee own-denial.txt
+   [ "$(cat own-denial.txt)" = "persistentvolumes \"$OWN\" is forbidden: ValidatingAdmissionPolicy '$N' with binding '$N' denied request: the runtime manager may only set a Released runtime workspace volume's reclaim policy to Delete, changing nothing else" ] && echo "the manager's match recognises it"
+   ```
+   - **The whole denial.** Keep each Bound PV's denial as the API server gives it: the
+     `message` of the `Status` it answers, which `-v=9` prints as the `Response Body`
+     (kubectl's own error line rewords it), as the pipeline above keeps the manager's own
+     volume's. The manager takes nothing short of that message, whole, as the policy's
+     refusal, so the comparison above must say that its match recognises it. Once it runs
+     with the section (step 7), its log line `runtime volumes: the admission policy <N> is
+     in force` and `confirmed` under `volumes` in `request status` say that it did; if it
+     did not, `blocked` there quotes the answer it got, to set beside the kept one.
+   - **The keep mark.** As yourself, mark a Released runtime PV to keep (a real change);
+     the account's plain release of it is then denied; then remove the mark:
+     ```sh
+     kubectl annotate pv <released runtime PV> sandbox-science.io/keep="pre-enable check"
+     kubectl patch pv <released runtime PV> --type=json -p "$R" --dry-run=server --as="$AS"
+     kubectl annotate pv <released runtime PV> sandbox-science.io/keep-
+     ```
+   - **The runtime's claim.** `kubectl -n <sandbox namespace> get pvc -o name | grep -- '--ss-orch-'`
+     shows the current runtime's claim as `workspace-<openshell_workspace>--ss-orch-<10 hex>`,
+     with the workspace `openshell_workspace` names. A wrong setting leaves the current
+     runtime's volume unfound, which blocks every look, and pins the policy to claims that
+     are not the runtime's.
+   - **No webhook with side effects.** A dry run goes through every admission webhook that
+     matches it, and the API server refuses it if one of them may have side effects: no
+     webhook that matches PV updates declares `sideEffects` other than `None` or
+     `NoneOnDryRun`, so this prints nothing.
+     ```sh
+     kubectl get mutatingwebhookconfigurations,validatingwebhookconfigurations -o json | jq -r '.items[] | .metadata.name as $c | .webhooks[]? | select(.sideEffects | IN("None", "NoneOnDryRun") | not) | select(any(.rules[]?; any(.apiGroups[]?; IN("", "*")) and any(.resources[]?; IN("persistentvolumes", "*", "*/*")) and any(.operations[]?; IN("UPDATE", "*")))) | "\($c) \(.name) \(.sideEffects)"'
+     ```
+5. No literal credential sits in the environment of any Sandbox, Pod or Job of the sandbox
+   namespace:
+   `kubectl -n <sandbox namespace> get sandboxes,pods,jobs -o json | jq '[.. | .env? // empty | .[] | select(.value) | .name] | unique'`
+   lists no secret's name.
+6. `kubernetes_api` names what the CNI sees: the endpoints
+   (`kubectl get endpointslices -n default -l kubernetes.io/service-name=kubernetes -o wide`)
+   and, for a CNI that matches before translation, the Service's address
+   (`kubectl get service kubernetes -n default`).
+7. Apply the whole bundle and the site's Secrets. Then `request status` shows under
+   `volumes` a `confirmed` time and neither `error` nor `blocked`, and under `manager` no
+   `volumes` note (`note_kind`); the manager's log has `runtime volumes: the admission
+   policy <N> is in force`; and `kubectl get pv -o custom-columns=NAME:.metadata.name,CLAIM:.spec.claimRef.name,PHASE:.status.phase,POLICY:.spec.persistentVolumeReclaimPolicy`
+   shows the runtime's current volume Bound and the kept one Released with Retain, and no
+   other runtime volume.
+
+**Turning the section off** stops the manager's care and its API use at its next start, but
+leaves the nine objects above in the cluster (seven without Longhorn). Delete them by hand,
+the rights first and the policy last:
+
+```sh
+kubectl delete clusterrolebinding,clusterrole "$N"
+kubectl -n <sandbox namespace> delete rolebinding,role "$N"
+kubectl -n <longhorn namespace> delete rolebinding,role "$N"
+kubectl -n <namespace> delete serviceaccount <name>-runtime-manager
+kubectl delete validatingadmissionpolicybinding,validatingadmissionpolicy "$N"
+```
+
+**Without the section**, and whenever the manager refuses a create for want of room, the
+runtime's old volumes are the operator's: `sandbox-science-kubernetes cleanup --config
+private.toml` lists them (claim `workspace-<workspace>--ss-orch-…`, owner unknown, no verified
+checkpoint), and `cleanup --volume PV --without-checkpoint PV --apply` deletes one, journaled
+by the worker.
+
 ## Two instances on one cluster
 
 D94 gives each trust group a complete instance: its own bundle, normally its own namespace.
@@ -1511,7 +1711,7 @@ The first deployment collects every service's logs into Loki through Alloy (D103
 
 ## Alert rules
 
-The first alerts over the structured logs (D103), seven rules, are rendered only with an `[alerts]` section: one ConfigMap, `<name>-alert-rules`, whose key `sandbox-science-alerts.yaml` is a rule file in the Prometheus rule format that Loki's ruler reads, with LogQL expressions. Without the section, nothing is rendered. How to load it into the ruler is [preparation, step 11](KUBERNETES-PREP.md#11-log-collection).
+The first alerts over the structured logs (D103), eight rules, are rendered only with an `[alerts]` section: one ConfigMap, `<name>-alert-rules`, whose key `sandbox-science-alerts.yaml` is a rule file in the Prometheus rule format that Loki's ruler reads, with LogQL expressions. Without the section, nothing is rendered. How to load it into the ruler is [preparation, step 11](KUBERNETES-PREP.md#11-log-collection).
 
 ```toml
 [alerts]
@@ -1532,7 +1732,31 @@ The ConfigMap carries `configmap_labels` and the annotation `k8s-sidecar-target-
 | `SandboxScienceMcpCanaryChanged` | A scheduled [MCP canary](MCP-CONNECTORS.md#canaries) changed from `listed` (or no earlier result) to `unavailable`, `denied` or `timeout` (`event: mcp_canary_changed`): the notification. It resolves 20 minutes after the change | `service`, `server`, `status` |
 | `SandboxScienceMcpCanaryFailing` | Every canary of a server within `canary_window_minutes` (20) failed (`event: mcp_canary`, `status` not `listed`, and no listed one): it holds while the server keeps failing and resolves at its first listed result. The window must exceed the canaries' interval (15 minutes by default). With `[mcp_direct]` the bundle's control runs the canaries (`[mcp_direct.canaries]`): both canary rules fire from their logs where Alloy collects them | `service`, `server` |
 | `SandboxSciencePolicyHold` | A detect-and-hold rule opened a hold: the middleware's `event: detect_finding` with `outcome` `hold` (a session's outward calls held, [detect and hold](POLICY-MIDDLEWARE.md#detect-and-hold-d103)) or `hold_call` (one call held for approval). Not grouped by project: a held call's record, and an HTTP detection's, carry none | `service`, `rule`, `outcome` |
+| `SandboxScienceSlotHeld` | A scarce slot has been held for over 10 minutes (`HELD_SECONDS`) by a reservation that will not free by itself: an artifact transfer whose run no longer holds its session's lease (however long a live one's transfer takes, it does not alert), an upload transfer, or a capture lease whose guest cleanup is unknown. Control logs `event: scarce_slot_held` for its transfers and the worker for its capture leases, each every minute while it holds any, with the oldest stale one's age in `oldest_seconds`. The rule takes the largest `oldest_seconds` within 3 minutes from each service's own container (`max_over_time … \| unwrap oldest_seconds`), so it needs no `for`, and resolves up to 3 minutes after the reservation goes. Orphaned reservations hold bytes, not slots: the records count them, and they do not alert. Release a transfer with `sandbox-science-artifacts transfers` in the app Pod's control container, a capture lease with `sandbox-science-worker captures --clear` with the pool stopped ([held reservations](ARTIFACTS.md#held-reservations)) | `service`, `kind` |
+| `SandboxScienceSlotHung` | A run whose lease still renews has held a transfer slot for over 2 hours (`LIVE_HELD_SECONDS`), longer than any transfer's deadline (30 minutes, `TRANSFER_DEADLINE_SECONDS`), so its transfer is stuck: a write or fsync the kernel never finishes, or a stuck run. Such a reservation is never stale, so `SandboxScienceSlotHeld` does not fire on it, the release command refuses, and closing the run waits for its transfer. The rule takes the largest `oldest_live_seconds` of control's `event: scarce_slot_held` records within 3 minutes. Restart the app Pod; once the run's lease has lapsed, a minute later, release the reservation as for `SandboxScienceSlotHeld` ([held reservations](ARTIFACTS.md#held-reservations)) | `service`, `kind` |
 | `SandboxScienceRuntimeBlocked` (critical) | No agent runtime, and the runtime manager will not bring one up: it has noted `blocked` for over 10 minutes (its automatic actions exhausted or refused, or the runtime exited with `recover_infrastructure` off), until an operator requests `replace` or `bootstrap`. The manager logs a held note's `runtime_manager_note` every 5 minutes, whether or not it noted it again, and the rule asks for a `blocked` record within each 8 minutes, held for 10 (`for: 10m`). It resolves up to 8 minutes after the block clears; `request status` says why it holds | `service`, `kind` |
+
+**When `SandboxScienceSlotHeld` fires** for a transfer, list the reservations and release the one it names (`oldest`), first as a preview, in the control container, where the store is:
+
+```sh
+kubectl -n research exec deploy/<name>-app -c control -- sandbox-science-artifacts transfers \
+  --database /var/lib/sandbox-science/control/control.sqlite3 --list
+kubectl -n research exec deploy/<name>-app -c control -- sandbox-science-artifacts transfers \
+  --database /var/lib/sandbox-science/control/control.sqlite3 --release transfer-...
+kubectl -n research exec deploy/<name>-app -c control -- sandbox-science-artifacts transfers \
+  --database /var/lib/sandbox-science/control/control.sqlite3 --release transfer-... \
+  --apply --reason "<why>"
+```
+
+The release refuses while the reservation's transfer may still be in progress, its run still holding its session's lease; it completes the reservation's publication when it still can, and otherwise deletes only the reservation and marks failed the publications pinned to its bytes whose session has no live run, leaving a live run's publication of the same bytes, its own included, to go on ([held reservations](ARTIFACTS.md#held-reservations)). A capture lease is the worker's: `sandbox-science-worker captures` lists the leases with how long each has held admission, and `--clear` forgets one, with the pool stopped, since it takes the worker's state lock; the bundle renders no Job for it, unlike the [offline worker commands](#offline-worker-commands).
+
+**When `SandboxScienceSlotHung` fires**, the reservation it names (`oldest_live`) belongs to a run that still renews its lease, so the release refuses it, and closing that run waits for its transfer. Restarting the app Pod is the last resort: it stops every run of every project in the deployment at once, not only the stuck one. First list the reservations, as above, and check that the one named is still held and its age still growing. Then restart:
+
+```sh
+kubectl -n research rollout restart deploy/<name>-app
+```
+
+Once the old Pod is gone and the run's lease has lapsed, a minute later, list and release the reservation as above. The case the alert names, a write or fsync stuck in the kernel, can keep the old Pod from terminating: a process in uninterruptible sleep outlives even the kill that follows the Pod's 120 s grace period, so the Pod stays `Terminating`, and as the app Deployment recreates its Pod only once the old one is gone (its volume is ReadWriteOnce), the app stays down meanwhile. Then the storage under the app volume must recover: look at the node (its kernel log, the volume's mount, the storage behind the PersistentVolumeClaim); if it does not, cordon and drain the node, or reboot it. Do not force-delete the Pod: `kubectl delete pod --force` removes only its record, while its process may still hold the volume.
 
 **Network-policy drops are not alerted on.** The services' logs do not carry them: a Kubernetes NetworkPolicy drop is the CNI's to report, and OpenShell's sandbox network denials reach Loki only as OCSF events through the sample's optional OCSF pipeline, whose `class_uid` and `action` values have not been seen on a cluster. The rule file ends with that rule commented out, for once they have. None of the rules has run in a Loki ruler yet.
 

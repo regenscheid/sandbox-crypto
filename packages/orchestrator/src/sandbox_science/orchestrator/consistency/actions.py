@@ -183,13 +183,25 @@ def _plan_made(call: Json, given: Json) -> list[str]:
     return [plan + (" (draft)" if action == "publish" else "")]
 
 
+PLAN_FIELDS_ABOUT: Final = (
+    "Its carried steps are pending, meant for the plan that replaces this one, which has "
+    "not taken them on yet; its unaccounted entries are work given up without an account, "
+    "which the review judges as such."
+)
+"""What a plan item says of its ``carried`` and ``unaccounted``, when it has either."""
+
+
 def plan_item(
     plans: SessionPlans, db: sqlite3.Connection, project: str, session: str, run: str
 ) -> tuple[Json, Json] | None:
     """The session plan as recorded in the open read ``db``, as a review's ``plan`` item
-    (lab 42's B2): its locator, and its payload, which gives the plan's status and goal
-    outcome and each current step's title, track and latest recorded status, with who
-    recorded it and when; None when the session has no plan, or it cannot be read."""
+    (lab 42's B2): its locator, and its payload, which gives the plan's status, its goal
+    outcome with each item of the remaining work it names whole, its account as the plan
+    keeps it, the steps an abandon carried into the plan that replaces it while none has
+    taken them on (``carried``, each pending), what a finish was taken without, steps
+    given up without an account among it (``unaccounted``), and each current step's
+    title, track and latest recorded status, with who recorded it and when; None when the
+    session has no plan, or it cannot be read."""
     try:
         reader = PlanAuthority(
             scope=PlanScope(project_id=project, session_id=session), role="main", run_id=run
@@ -221,23 +233,51 @@ def plan_item(
                 ),
             }
         )
+    remaining = head.outcome.remaining_work if head.outcome is not None else ()
+    carried: list[Json] = [
+        {
+            "step": c.step_id,
+            "title": body[c.step_id].title if c.step_id in body else None,
+            "status": "pending",
+        }
+        for c in head.carried
+    ]
+    about = (
+        "The session plan as the platform recorded it when this review was "
+        "dispatched, as context: its status, its goal outcome with the remaining work "
+        "it names, each item's account, and each step's latest recorded status. A plan "
+        "change an answer narrates is checked against it and the actions item; an "
+        "earlier plan_read in the transcript shows the plan as it was then."
+    )
     payload: Json = {
-        "about": (
-            "The session plan as the platform recorded it when this review was "
-            "dispatched, as context: its status, its goal outcome, and each step's latest "
-            "recorded status. A plan change an answer narrates is checked against it and "
-            "the actions item; an earlier plan_read in the transcript shows the plan as "
-            "it was then."
-        ),
+        "about": f"{about} {PLAN_FIELDS_ABOUT}" if carried or head.unaccounted else about,
         "plan": head.ref.plan_id,
         "version": head.ref.version,
         "status": head.status,
         "goal": head.outcome.status if head.outcome is not None else None,
+        **({"remaining_work": list(remaining)} if remaining else {}),
+        **({"carried": carried} if carried else {}),
+        **({"unaccounted": list(head.unaccounted)} if head.unaccounted else {}),
         "steps": steps,
         "total": len(steps),
     }
     while len(dump(payload).encode()) > MAX_ITEM_BYTES // 2 and payload["steps"]:
         payload["steps"] = payload["steps"][: len(payload["steps"]) // 2]
+    # Each account is given whole, as the plan keeps it (CR-48 as amended): only past
+    # every step are its lists halved, the remaining work last, each cut counted.
+    left_out: dict[str, int] = {}
+    lists: dict[str, list[Any]] = {
+        "carried": carried,
+        "unaccounted": list(head.unaccounted),
+        "remaining_work": list(remaining),
+    }
+    for name, given in lists.items():
+        kept = len(given)
+        while len(dump(payload).encode()) > MAX_ITEM_BYTES // 2 and kept:
+            kept //= 2
+            payload[name] = given[:kept]
+            left_out[name] = len(given) - kept
+            payload["left_out"] = left_out
     locator: Json = {
         "plan": head.ref.plan_id,
         "version": head.ref.version,

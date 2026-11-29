@@ -16,12 +16,14 @@ from .notices import NOTICES_MAY_REPEAT
 
 
 def repeated_after(control: ControlStore, project: str, session: str) -> str | None:
-    """The session's latest saved run, when its record was kept without its deliveries;
-    ``None`` otherwise."""
+    """The session's latest saved root run, when its record was kept without its
+    deliveries; ``None`` otherwise. A delegated run's record is not it: a root that
+    delegated keeps its record after its children's, whose names, by their later starts,
+    sort after its own."""
     with control.read() as tx:
         row = tx.sql.execute(
             "SELECT name, json_extract(record, ?) FROM runs WHERE project_id=? AND "
-            "session_id=? ORDER BY name DESC LIMIT 1",
+            "session_id=? AND parent IS NULL ORDER BY name DESC LIMIT 1",
             (f"$.summaries.{SALVAGED}.notices_may_repeat", project, session),
         ).fetchone()
     return str(row[0]) if row is not None and row[1] else None

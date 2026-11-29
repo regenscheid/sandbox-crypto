@@ -243,9 +243,21 @@ class Lineage:
 
 
 @dataclass
+class Held:
+    """The worker's job listing (``GET /v1/jobs``) held, as a worker that does not answer
+    it: while ``until`` is an event not set yet, each listing waits for it."""
+
+    until: asyncio.Event | None = None
+    held: int = 0
+    """The listings it held."""
+
+
+@dataclass
 class Worker:
     url: str
     lineage: Lineage
+    listing: Held = field(default_factory=Held, kw_only=True)
+    """Holds the worker's job listing while the test says (``Held``)."""
 
 
 @pytest_asyncio.fixture
@@ -261,12 +273,17 @@ async def worker(tmp_path: Path) -> AsyncIterator[Worker]:
         max_artifact_size=1 << 20,
         state_dir=root,
     )
-    lineage = Lineage()
+    lineage, listing = Lineage(), Held()
 
     @web.middleware
     async def synthetic_kernels(
         request: web.Request, handler: Callable[[web.Request], Awaitable[web.StreamResponse]]
     ) -> web.StreamResponse:
+        if request.path == "/v1/jobs" and request.method == "GET":
+            until = listing.until
+            if until is not None and not until.is_set():
+                listing.held += 1
+                await until.wait()
         if request.path == "/v1/kernels/observe" and lineage.fail:
             return web.json_response(
                 {"error": {"kind": "unavailable", "message": "synthetic failure"}}, status=503
@@ -284,7 +301,7 @@ async def worker(tmp_path: Path) -> AsyncIterator[Worker]:
     await manager.start()
     try:
         async with TestServer(app) as server:
-            yield Worker(str(server.make_url("/")).rstrip("/"), lineage)
+            yield Worker(str(server.make_url("/")).rstrip("/"), lineage, listing=listing)
     finally:
         await manager.close()
         store.close()
@@ -488,12 +505,29 @@ class Gateway:
     """Each ``/responses`` request's body, as it arrived."""
     enriching: list[int] = field(default_factory=list[int])
     """Which of the ``/responses`` requests (by index) were fold enrichments."""
+    gate_errors: list[str] = field(default_factory=list[str])
+    """Why a reply's gate (``Reply.before``) failed, such as a bounded wait that timed
+    out: the run then fails at that call, and ``Harness.run`` says why first."""
+    echoed: bool = False
+    """Whether each ``/responses`` answer is the whole response object OpenAI's API
+    returns, which repeats the request's instructions, tools and settings beside its
+    output, rather than only its output and usage: an answer the size a real one is."""
+    reasoning: int = 0
+    """The characters of each answer's synthetic encrypted reasoning beyond its label."""
+
+    async def gated(self, before: Callable[[], Awaitable[object]]) -> None:
+        """A reply's gate, whose failure is kept to say why the run failed."""
+        try:
+            await before()
+        except Exception as error:
+            self.gate_errors.append(f"{type(error).__name__}: {error}")
+            raise
 
     async def respond(self, request: web.Request) -> web.Response:
         """The main alias's script, and delegated runs' (told apart by their instructions),
         through OpenAI's Responses API, as LiteLLM serves it:
         each answer a reasoning item with synthetic encrypted content, then its text and
-        calls."""
+        calls; with ``echoed``, inside the whole response object."""
         assert request.headers.get("Authorization") == f"Bearer {API_KEY}"
         self.raw.append(await request.read())
         body = cast(Json, json.loads(self.raw[-1]))
@@ -509,11 +543,11 @@ class Gateway:
         else:
             reply = self.script.pop(0) if self.script else Reply("(the script has ended)")
         if reply.before is not None:
-            await reply.before()
+            await self.gated(reply.before)
         turn = len(self.responses)
         output: list[Json] = [
             {"id": f"rs_litellm_{turn}", "type": "reasoning", "summary": [],
-             "encrypted_content": f"gAAAA-test-reasoning-{turn}"},
+             "encrypted_content": f"gAAAA-test-reasoning-{turn}" + "r" * self.reasoning},
         ]  # fmt: skip
         if reply.text is not None:
             output.append(
@@ -528,12 +562,27 @@ class Gateway:
                  "status": "completed", "call_id": f"call-{self.numbered}", "name": name,
                  "arguments": json.dumps(purposed(arguments))}
             )  # fmt: skip
-        text = json.dumps(
-            {"id": f"resp_litellm_{turn}", "object": "response", "status": "completed",
-             "model": "scripted-main", "output": output,
-             "usage": {"input_tokens": len(body["input"]) if self.per_token is None
-                       else int(len(json.dumps(body)) / self.per_token), "output_tokens": 1}}
-        )  # fmt: skip
+        response: Json = {
+            "id": f"resp_litellm_{turn}", "object": "response", "status": "completed",
+            "model": "scripted-main", "output": output,
+            "usage": {"input_tokens": len(body["input"]) if self.per_token is None
+                      else int(len(json.dumps(body)) / self.per_token), "output_tokens": 1},
+        }  # fmt: skip
+        if self.echoed:
+            response = {
+                "created_at": 1_764_300_000 + turn, "error": None, "incomplete_details": None,
+                "instructions": body.get("instructions"),
+                "max_output_tokens": body.get("max_output_tokens"),
+                "parallel_tool_calls": True, "previous_response_id": None,
+                "reasoning": {"effort": None, "summary": None, **body.get("reasoning", {})},
+                "store": body.get("store"), "temperature": 1.0,
+                "text": {"format": {"type": "text"}, "verbosity": "medium"},
+                "tool_choice": body.get("tool_choice", "auto"), "tools": body.get("tools", []),
+                "top_p": 1.0, "truncation": "disabled", "user": None, "metadata": {},
+                "prompt_cache_key": body.get("prompt_cache_key"),
+                **response,
+            }  # fmt: skip
+        text = json.dumps(response)
         self.responded.append(text)
         headers = {"x-litellm-version": self.version}
         if body.get("stream") is True:
@@ -710,7 +759,7 @@ class Gateway:
             assert self.reviewer is not None, alias
             reply = self.reviewer(messages)
         if reply.before is not None:
-            await reply.before()
+            await self.gated(reply.before)
         if reply.status != 200:
             headers = {} if reply.retry_after is None else {"Retry-After": reply.retry_after}
             return web.Response(status=reply.status, text=reply.error, headers=headers)
@@ -918,7 +967,9 @@ class Harness:
         if reviewer:
             argv += ["--reviewer-model", "reviewer"]
         argv += list(options)
-        assert await asyncio.to_thread(cli.main, [*argv, task]) == status
+        ended = await asyncio.to_thread(cli.main, [*argv, task])
+        assert not self.gateway.gate_errors, f"a reply's gate failed: {self.gateway.gate_errors}"
+        assert ended == status
         assert not self.gateway.script, "the run ended before the script did"
         assert not self.gateway.delegated, "the delegated runs ended before their script did"
         assert not any(self.gateway.routed.values()), "a routed script was not used up"

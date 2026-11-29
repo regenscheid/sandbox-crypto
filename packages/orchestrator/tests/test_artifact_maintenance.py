@@ -61,7 +61,7 @@ def test_preview_and_apply_preserve_pinned_reads_metadata_orphans_and_transfers(
     orphan = write(inventory.blobs, b"unreferenced")
     staging = inventory.blobs.root / "staging" / "unsettled"
     staging.write_bytes(b"keep")
-    held = inventory.reserve_transfer("p1", 1, "a" * 64)
+    held = inventory.reserve_transfer("p1", 1, "a" * 64, actor="s1", operation="held")
     database = inventory.documents.path
     with inventory.documents.control.read() as tx:
         before = tx.sql.execute("SELECT * FROM artifact_usage ORDER BY project").fetchall()

@@ -267,9 +267,10 @@ class RunRecord(Contract):
     stopped: str
     """``answered``, ``turn_limit``, ``context_limit``, ``user_message`` (a message came
     while the run's review held its answer), ``plan_unread`` (the session plan held the
-    answer back: it has open steps the run did not read after they changed), ``cancelled``
-    (by the user), ``budget`` (the project spent its model budget during the run),
-    ``run_budget`` (the run used its share of it, or a delegated run its tokens),
+    answer back: it has open steps the run did not read after they changed), ``plan_carried``
+    (an abandoned plan's carried steps held the answer: no plan was made to take them on),
+    ``cancelled`` (by the user), ``budget`` (the project spent its model budget during the
+    run), ``run_budget`` (the run used its share of it, or a delegated run its tokens),
     ``gateway_budget`` (the model gateway refused a call because its spending budget is
     exhausted), ``model_refused`` (the model declined a call and no fallback answered for
     it, ``summaries["refusal"]``, context-management CM-42a), ``runaway`` (the runaway
@@ -284,8 +285,11 @@ class RunRecord(Contract):
     )
     """Each notice source's IDs that a successful model call saw, such as ``jobs`` or
     ``requests``. The source's hook acknowledges them only after this record is saved."""
-    usage: list[ModelUsage] = Field(default_factory=list[ModelUsage])
-    """Each answered model call's usage, in order; older records have none."""
+    usage: list[ModelUsage] | None = Field(default_factory=list[ModelUsage])
+    """Each answered model call's usage, in order; older records have none. Empty when
+    the calls outgrew the record's inline bound: the run's stored history keeps every
+    one, and ``stored_history`` says how many and where (``collections.usage``). Never
+    written ``None``; a reader takes one as an empty list."""
     summaries: dict[Identifier, JsonValue] = Field(default_factory=dict[Identifier, JsonValue])
     """What a source reported at the run's end, such as the consistency review's outcome."""
     final_text: str | None = None
@@ -804,7 +808,7 @@ class ProjectStore:
                     ).fetchall()
                 values = (json.loads(text) for (text,) in reversed(calls))
             else:
-                values = (call.model_dump(mode="json") for call in record.usage)
+                values = (call.model_dump(mode="json") for call in record.usage or ())
             for value in values:
                 try:
                     call = ModelUsage.model_validate(value)

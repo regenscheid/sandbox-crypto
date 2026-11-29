@@ -42,6 +42,8 @@ function observed(): PlanObservation {
         progress_cursor: 1,
         status: 'active',
         outcome: null,
+        unaccounted: [],
+        carried: [],
       },
       version: {
         scope: { project_id: 'p', session_id: 's' },

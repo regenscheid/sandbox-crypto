@@ -543,7 +543,7 @@ async def test_a_connection_needs_its_projects_current_token(control: Control) -
     assert await control.refused("crypto", header="lattice") == 404
     assert await control.refused("crypto", header="unknown") == 404
     assert await control.refused("crypto", token="test-secret-not-registered-" + "0" * 24) == 404
-    assert await control.refused("crypto", protocol=11) == 422
+    assert await control.refused("crypto", protocol=12) == 422
     first = await control.connect("crypto")
     assert await control.refused("crypto") == 409
     # A project that gets no server is registered with no token: nothing connects for it.

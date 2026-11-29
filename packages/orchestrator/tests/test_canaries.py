@@ -357,7 +357,7 @@ async def test_each_projects_canaries_are_its_own(
 
 
 def test_a_store_from_before_canary_projects_keeps_its_results(tmp_path: Path) -> None:
-    """Version 95: ``mcp_canaries`` gains the result's project; a result recorded before
+    """Version 98: ``mcp_canaries`` gains the result's project; a result recorded before
     has none, and reads as the direct path's."""
     path = store_path(tmp_path)
     before = migrations.BASELINE + migrations.MIGRATIONS.index(migrations._mcp_canary_projects) - 1

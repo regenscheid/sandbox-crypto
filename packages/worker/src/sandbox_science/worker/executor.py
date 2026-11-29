@@ -30,6 +30,7 @@ import functools
 import hashlib
 import importlib
 import importlib.util
+import itertools
 import json
 import math
 import os
@@ -152,6 +153,12 @@ MAX_OUTPUTS = 10_000
 """Rich outputs a cell returns; one note stands for any beyond them or the limit."""
 STREAM_CHUNK = 64 * 1024
 """Characters of output per stream event."""
+STREAM_LIMIT = 64 * 1024
+"""The buffer bound of a command's pipe readers, asyncio's own default."""
+OUTPUT_GRACE = 5.0
+"""Seconds a command's streams get to be read to their end once it and what it left running
+have ended, as a process that escaped them can hold one open, or a job's log not take its
+writes. A stream not read to its end by then is kept as far as it was read, marked as cut."""
 MAX_ERROR_TEXT = 64 * 1024
 MAX_TRACEBACK_LINES = 100
 MAX_TRACEBACK_LINE = 8 * 1024
@@ -253,6 +260,8 @@ class Capture:
         self.head = bytearray()
         self.tail = bytearray()
         self.total = 0
+        self.unread: str | None = None
+        """When reading stopped short of the stream's end, if it did: what it holds is a part."""
         self._decoder = codecs.getincrementaldecoder("utf-8")("replace")
 
     def feed(self, data: bytes) -> str:
@@ -278,12 +287,101 @@ class Capture:
             text = f"{head}\n[… {dropped} bytes omitted …]\n{tail}"
         else:
             text = (bytes(self.head) + bytes(self.tail)).decode("utf-8", "replace")
+        if self.unread is not None:
+            text += f"\n[… not read to its end {self.unread} …]\n"
         return {
             "name": self.name,
             "text": text,
             "total_bytes": self.total,
-            "truncated": dropped > 0,
+            "truncated": dropped > 0 or self.unread is not None,
         }
+
+
+class LiveOutput:
+    """A command's live output, sent in the order it was read but apart from the reading,
+    so a worker that takes it slowly cannot cut what the result keeps (Shell 5). What
+    waits is at most each stream's head, which its capture holds anyway."""
+
+    def __init__(self, execution: str, send: Callable[[str, str, str], Awaitable[None]]) -> None:
+        self._execution = execution
+        self._send = send
+        self._waiting: asyncio.Queue[tuple[str, str] | None] = asyncio.Queue()
+        self._task = asyncio.ensure_future(self._forward())
+        self._closed = False
+
+    def put(self, name: str, text: str) -> None:
+        self._waiting.put_nowait((name, text))
+
+    async def close(self, *, send: bool = True) -> None:
+        """Send what waits, then stop; unless ``send``, stop at once. Closed, it does nothing."""
+        if self._closed:
+            return
+        self._closed = True
+        caller = asyncio.current_task()
+        asked = caller.cancelling() if caller is not None else 0
+        if send:
+            self._waiting.put_nowait(None)
+        else:
+            self._task.cancel()
+        try:
+            await self._task
+        except asyncio.CancelledError:
+            # Only a cancel of the caller since it began closing goes on: a caller already
+            # cancelled, as at shutdown, still finishes what follows.
+            if caller is not None and caller.cancelling() > asked:
+                raise
+        except Exception as exc:  # the end still goes, and its result keeps the output
+            print(f"executor: live output of {self._execution} not sent: {exc}", file=sys.stderr)
+
+    async def _forward(self) -> None:
+        while True:
+            waiting = [await self._waiting.get()]
+            while not self._waiting.empty():
+                waiting.append(self._waiting.get_nowait())
+            # What came while the last was sent goes in as few events as it fits in.
+            texts = (item for item in waiting if item is not None)
+            for name, run in itertools.groupby(texts, key=lambda item: item[0]):
+                await self._send(self._execution, name, "".join(text for _, text in run))
+            if waiting[-1] is None:
+                return
+
+
+class CommandProtocol(asyncio.subprocess.SubprocessStreamProtocol):
+    """A command's pipes and its exit, told apart: ``Process.wait`` returns only once the
+    pipes have closed too, and a process the command left running holds them open for as
+    long as it runs (Shell 8 ends it when the command ends)."""
+
+    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+        super().__init__(limit=STREAM_LIMIT, loop=loop)
+        self.exited: asyncio.Future[None] = loop.create_future()
+        """Done once the command itself has exited, whoever still holds its pipes."""
+        self._pipes: asyncio.BaseTransport | None = None
+
+    def connection_made(self, transport: asyncio.BaseTransport) -> None:
+        super().connection_made(transport)
+        self._pipes = transport
+
+    def process_exited(self) -> None:
+        super().process_exited()
+        if not self.exited.done():
+            self.exited.set_result(None)
+
+    def close(self) -> None:
+        """Let the pipes go, whoever holds their other ends; once the command has exited,
+        this ends nothing. Again, nothing."""
+        if self._pipes is not None:
+            self._pipes.close()
+
+
+async def start_command(
+    *argv: str, **options: Any
+) -> tuple[asyncio.subprocess.Process, CommandProtocol]:
+    """``asyncio.create_subprocess_exec``, with the protocol that says when it exits."""
+    loop = asyncio.get_running_loop()
+    transport, protocol = await loop.subprocess_exec(
+        lambda: CommandProtocol(loop), *argv, **options
+    )
+    return asyncio.subprocess.Process(transport, protocol, loop), protocol
 
 
 def write_log(descriptor: int, data: bytes) -> None:
@@ -347,6 +445,8 @@ class Running:
     closing: bool = False
     """Its session was closed under it, which stops the kernel."""
     process: asyncio.subprocess.Process | None = None
+    exited: asyncio.Future[None] | None = None
+    """Done once its command has exited, its pipes held open or not (``CommandProtocol``)."""
     leader: sandbox_processes.Leader | None = None
     kernel: Kernel | None = None
     session: str = ""
@@ -812,6 +912,7 @@ class Executor:
         kernel_idle: float | None = None,
         require_workspace_prefix: bool = False,
         clock: Clock | None = None,
+        output_grace: float = OUTPUT_GRACE,
     ) -> None:
         self.root = root
         self.require_workspace_prefix = require_workspace_prefix
@@ -822,6 +923,8 @@ class Executor:
         self.owner_prefix = ""
         self.kernel_idle = kernel_idle
         """Stop a kernel nobody has used for this many seconds; None keeps them."""
+        self.output_grace = output_grace
+        """``OUTPUT_GRACE``, unless a test gives a shorter one."""
         self.send = send
         self.subreaper = subreaper
         self.protected = protected
@@ -1587,6 +1690,8 @@ class Executor:
         running.captures = captures
         logs: dict[str, int] = {}
         readers: list[asyncio.Task[None]] = []
+        live: LiveOutput | None = None
+        command: CommandProtocol | None = None
         state, error, exit_code, signal_number = "failed", None, None, None
         written: Message = {}
         session = env["SESSION_WORKSPACE"].rsplit("/", 1)[-1]
@@ -1622,9 +1727,9 @@ class Executor:
                         self.admission.launch(running, timeout),
                         self.binding_guard(set(running.bindings), running.binding_inventory),
                     ):
-                        process = await self.own_launch(
+                        process, command = await self.own_launch(
                             running,
-                            asyncio.create_subprocess_exec(
+                            start_command(
                                 *argv,
                                 cwd=cwd,
                                 env={**env, sandbox_processes.OWNER: running.owner},
@@ -1634,7 +1739,7 @@ class Executor:
                                 start_new_session=True,
                             ),
                         )
-                        running.process = process
+                        running.process, running.exited = process, command.exited
                         running.started = True
                 except OSError as exc:
                     error = {"kind": "invalid_request", "message": f"cannot run {argv[0]!r}: {exc}"}
@@ -1647,12 +1752,13 @@ class Executor:
             running.process = process
             running.started = True
             await self.event(execution, "state", **_running(start), **survived)
+            live = LiveOutput(execution, self.stream)
             readers = [
                 asyncio.ensure_future(
-                    self.pump(execution, process.stdout, captures["stdout"], logs.get("stdout"))
+                    self.pump(process.stdout, captures["stdout"], logs.get("stdout"), live)
                 ),
                 asyncio.ensure_future(
-                    self.pump(execution, process.stderr, captures["stderr"], logs.get("stderr"))
+                    self.pump(process.stderr, captures["stderr"], logs.get("stderr"), live)
                 ),
             ]
             for reader in readers:
@@ -1663,16 +1769,20 @@ class Executor:
             remaining = max(0.0, timeout - running.waited)
             running.deadline = self.clock.monotonic() + remaining
             try:
-                await asyncio.wait_for(process.wait(), remaining)
+                # The command's own exit, not its pipes' close, which waits for its leftovers.
+                await asyncio.wait_for(asyncio.shield(command.exited), remaining)
             except TimeoutError:
                 timed_out = True
                 await self.terminate(running)
-            # What the command left running may not outlive it, and would hold its pipes.
+            # What the command left running ends with it (Shell 8), and its pipes with that.
             await end_and_collect(running.owner, running.leader)
-            _, pending = await asyncio.wait(readers, timeout=5)
-            for reader in pending:
-                reader.cancel()
+            _, pending = await asyncio.wait(readers, timeout=self.output_grace)
+            for capture, reader in zip(captures.values(), readers, strict=True):
+                if reader in pending:
+                    reader.cancel()
+                    capture.unread = f"within {self.output_grace:g} s of the command's end"
             await asyncio.gather(*readers, return_exceptions=True)
+            await live.close()  # its live output goes before what follows
             written = await self.written(session, before)
             written.update(await self.settle(running))
             code = process.returncode
@@ -1710,6 +1820,8 @@ class Executor:
                     reader.cancel()
             if readers:
                 await asyncio.gather(*readers, return_exceptions=True)
+            if command is not None:
+                command.close()  # pipes that a process which escaped the ending still holds
             for descriptor in logs.values():
                 os.close(descriptor)
             if running.process is not None:
@@ -1717,6 +1829,8 @@ class Executor:
             if running.kind == "job" and running.leader is not None:
                 # Its processes were ended with it: no later daemon need look for them.
                 sandbox_processes.forget_job_session(self.root / ".executor", running.leader)
+            if live is not None:
+                await live.close(send=not self.lifecycle.closing)
             self.lifecycle.finish(execution)
             observations = written.pop("output_observations", None)
             result = {
@@ -1740,11 +1854,13 @@ class Executor:
 
     async def pump(
         self,
-        execution: str,
         stream: asyncio.StreamReader | None,
         capture: Capture,
         log: int | None = None,
+        live: LiveOutput | None = None,
     ) -> None:
+        """Read ``stream`` to its end into ``capture`` and a job's ``log``, handing its live
+        text to ``live``: the reading never waits for that text to be sent."""
         if stream is None:
             return
         while chunk := await stream.read(65536):
@@ -1756,8 +1872,8 @@ class Executor:
                 except asyncio.CancelledError:
                     await write
                     raise
-            if text:
-                await self.stream(execution, capture.name, text)
+            if text and live is not None:
+                live.put(capture.name, text)
 
     def survived(
         self, session: str, before: dict[str, tuple[int, int, int]], since: float

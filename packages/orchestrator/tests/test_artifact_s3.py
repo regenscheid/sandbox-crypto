@@ -273,8 +273,11 @@ async def test_unknown_put_keeps_reservation_and_retry_uses_original_worker_snap
         remote.put_failure = True
         first = await publisher.publish(request, "op1", tool_call="call1")
         assert first.receipt.state == "held"
+        # Installed with no committed reference: still charged, but taking no slot.
         with documents.control.read() as tx:
-            assert tx.sql.execute("SELECT count(*) FROM artifact_transfers").fetchone()[0] == 1
+            assert tx.sql.execute("SELECT state FROM artifact_transfers").fetchall() == [
+                ("orphaned",)
+            ]
         assert inventory.list("p1").entries == ()
         worker.data = b"changed mutable path"
         remote.put_failure = False
@@ -283,9 +286,9 @@ async def test_unknown_put_keeps_reservation_and_retry_uses_original_worker_snap
         assert second.receipt.revision is not None
         assert inventory.content("p1", second.receipt.revision) == b"original"
         assert worker.publishes == 1
-        # The earlier uncertain transfer stays charged until explicit recovery.
+        # The revision now references the blob, which releases the earlier reservation.
         with documents.control.read() as tx:
-            assert tx.sql.execute("SELECT count(*) FROM artifact_transfers").fetchone()[0] == 1
+            assert tx.sql.execute("SELECT count(*) FROM artifact_transfers").fetchone()[0] == 0
     finally:
         await publisher.aclose()
         documents.close()
@@ -371,7 +374,7 @@ def test_cli_archives_references_only_then_evicts_and_reopens_pins(tmp_path, rem
     orphan = write(inventory.blobs, b"unreferenced orphan")
     staging = inventory.blobs.root / "staging" / "owned-partial"
     staging.write_bytes(b"do not sweep")
-    held = inventory.reserve_transfer("p1", 10, "a" * 64)
+    held = inventory.reserve_transfer("p1", 10, "a" * 64, actor="s1", operation="held")
     base = ["--database", str(database)]
     try:
         assert (
@@ -505,6 +508,75 @@ def test_prefix_refuses_ignored_range_and_full_read_has_total_deadline(tmp_path,
     with pytest.raises(TimeoutError):
         backing.copy(blob)
     assert all(body.closed for body in remote.bodies)
+
+
+def test_an_upload_that_outlasts_its_deadline_stops(tmp_path, remote):
+    """An upload that keeps trickling, here one that takes past the backing's timeout
+    before its body is read, has an overall deadline as the read-back has: its body is
+    read no further, the upload stops, and no object is kept."""
+    import io
+
+    clock = FakeClock()
+    backing = artifact_s3.S3Backing(SETTINGS, clock=clock, timeout=1)
+    data = b"bytes uploaded too slowly"
+    remote.on_put = lambda: clock.advance(2)
+    with pytest.raises(TimeoutError, match="write exceeded its deadline"):
+        backing.retain(expected(data), io.BytesIO(data))
+    assert SETTINGS.key(expected(data).sha256) not in remote.objects
+    # Within a publication's own deadline, shorter than the backing's.
+    remote.on_put = lambda: clock.advance(0.5)
+    with pytest.raises(TimeoutError):
+        backing.retain(expected(data), io.BytesIO(data), within=0.25)
+
+
+def _once(action):
+    """``action`` at the first call only, as a slow first read of a body."""
+    done = []
+
+    def run():
+        if not done:
+            done.append(True)
+            action()
+
+    return run
+
+
+def test_an_upload_and_its_read_back_each_have_their_own_time(tmp_path, remote):
+    """The reviewer's probe: a 200 s upload, then a 150 s read-back, of an object the
+    backing's 300 s timeout allows each of. They do not share one 300 s budget: the
+    upload succeeds, its read-back too, alone or within a publication's 30 minutes."""
+    import io
+
+    clock = FakeClock()
+    backing = artifact_s3.S3Backing(SETTINGS, clock=clock, timeout=300)
+    data = b"bytes uploaded, then read back"
+    remote.on_put = lambda: clock.advance(200)
+    remote.on_read = _once(lambda: clock.advance(150))
+    backing.retain(expected(data), io.BytesIO(data))
+    assert remote.objects[SETTINGS.key(expected(data).sha256)] == data
+    remote.objects.clear()
+    remote.on_read = _once(lambda: clock.advance(150))
+    backing.retain(expected(data), io.BytesIO(data), within=1800)
+    assert remote.objects[SETTINGS.key(expected(data).sha256)] == data
+
+
+def test_a_large_slow_upload_succeeds_within_its_transfers_deadline(tmp_path, remote):
+    """A large file sent slowly takes longer than the backing's timeout to upload and to
+    read back. Within a publication's deadline, what is left of it bounds both, so it
+    succeeds in one attempt; without one, the bound grows with the file's size."""
+    import io
+
+    clock = FakeClock()
+    backing = artifact_s3.S3Backing(SETTINGS, clock=clock, timeout=300)
+    data = b"a large file, slowly"
+    remote.on_put = lambda: clock.advance(1000)
+    remote.on_read = _once(lambda: clock.advance(700))
+    backing.retain(expected(data), io.BytesIO(data), within=1800)
+    assert remote.objects[SETTINGS.key(expected(data).sha256)] == data
+    # A command's archive has no transfer deadline: its bound grows with the size, at
+    # the floor rate, beyond the backing's timeout.
+    big = Blob(expected(data).sha256, 600 * artifact_s3.S3_FLOOR_RATE)
+    assert backing.bound(big) == 300 + 600
 
 
 def test_sdk_contract_uses_standard_chain_finite_timeouts_and_compatible_checksums(

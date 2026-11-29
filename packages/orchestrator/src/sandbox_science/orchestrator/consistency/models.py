@@ -49,6 +49,10 @@ to when work has piled up after the watermark, its calls, time, context and byte
 growing with it (CR-49): by default 32 items, what one review reads and judges whole."""
 REVIEW_CALLS_CEILING: Final = 48
 """The most calls a grown checkpoint window is given."""
+DISPATCH_CALLS: Final = 12
+"""The fewest of the project's hourly calls a review but a final one needs left to start
+(CR-31 as amended): its manifest, the request, the findings, a few items and its verdict.
+A window that needs more, by its own budget's scaling, waits for those."""
 REVIEW_SECONDS_CEILING: Final = 600.0
 """The longest a grown checkpoint window may take."""
 REVIEW_CHARS_CEILING: Final = 500_000
@@ -90,7 +94,9 @@ RecheckAnswer = Literal["resolved", "unresolved", "inconclusive"]
 """A re-check's answer (CR-42): the reviewer's ``resolved`` or ``unresolved``, or the
 platform's ``inconclusive`` when the re-check could not decide."""
 RECHECK_ATTEMPTS: Final = 3
-"""The dispatches a queued re-check is tried at before it waits for the user (CR-42)."""
+"""The tries that reached a verdict a queued re-check is given in each session before it
+waits for the user, and as many that a limit, a failure or a restart ended (CR-42 as
+amended); a try the project's hourly calls capped is neither."""
 DISMISSAL_CHARACTERS: Final = 2000
 """The longest reason the main agent may give for a dismissal (CR-43)."""
 Category = Literal[
