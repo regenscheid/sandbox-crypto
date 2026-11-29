@@ -113,7 +113,7 @@ def test_offered_schemas_effects_and_entry_flags(role: str) -> None:
         sort_keys=True,
     )
     expected = {
-        "main": "dc3606c66f63617769b9a119a90c299c36491422bdd318fdbcfbe34a0b86b584",
+        "main": "8a15e6033b59634ff6d69b10232d9634d1c6a204d516cef66ddb46c04061364f",
         "task": "2ae2b51293cbb59105f0ccaa38d50eb720a0c6b301b43c89ef987ee6eef032b5",
         "check": "5cc2a7c5294f406af0e5c3be6e60d5de1525909ee78d74eaba59da48d9a1e873",
     }

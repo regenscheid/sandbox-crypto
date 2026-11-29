@@ -29,7 +29,7 @@ from pydantic import Field
 
 from sandbox_science.contracts import Identifier
 
-from .session_plans import MAX_UNACCOUNTED, PlanModel
+from .session_plans import CARRIED, MAX_UNACCOUNTED, PlanModel
 
 MAX_PARTS: Final = 6
 """The attempts, and the other methods, one item's account names at most."""
@@ -127,7 +127,9 @@ class GivenUp(PlanModel):
         default=False,
         description="For an abandon that replaces the plan: true when the plan that "
         "replaces it takes this work on, so that it is carried, not given up; such an entry "
-        "needs its item and steps only, no tried or other_methods",
+        "needs its item and steps only, no tried or other_methods. The plan that replaces "
+        "it must hold these steps, by ID or text; no plan holding them gives them up "
+        "without an account",
     )
 
     def steps(self) -> tuple[str, ...]:
@@ -245,10 +247,6 @@ def gaps(
         if lacks:
             found.append(f"other_methods[{index}] has no {' or '.join(lacks)}")
     return found
-
-
-CARRIED: Final = "Carried into the plan that replaces this one."
-"""What the plan's record says of an abandoned plan's entry its successor takes on."""
 
 
 def kept(

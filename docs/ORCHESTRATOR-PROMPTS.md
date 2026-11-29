@@ -258,7 +258,9 @@ outcome short of `achieved` with an entry for each step not completed once any s
 the plan has begun, a step never begun among them, while a plan none of whose steps has
 begun is abandoned with none; one with none is refused once the same way. To replace a
 plan, an abandon's entry naming the steps the plan that replaces it takes on, with
-`carried: true`, needs no other account. The checks are of presence only. The outcome keeps each entry
+`carried: true`, needs no other account; that plan must hold them, by ID or text, or
+`plan_create` is refused once (`carried_not_taken_on`) and the next records them as given
+up, as does an answer with no plan made, after one hold. The checks are of presence only. The outcome keeps each entry
 as one text: the item, each attempt with its limit and who set it, then the other methods. A progress call that
 records a step `blocked` or `skipped` says in its result what a finish will need
 (`left_undone`). A revision the run makes with `plan_revise` grants the track of each of

@@ -1976,3 +1976,27 @@ async def test_a_reopenings_wait_the_worker_fails_refuses_it_in_plain_words(
     finally:
         documents.close()
         projects.close()
+
+
+async def test_a_reopenings_wait_ends_its_environment_on_any_other_error(
+    tmp_path: Path, service: ChildService
+) -> None:
+    """Any other error while the reopening waits for the new environment, here its isolation
+    check's: the environment is ended, then the error goes on, none left up until the
+    worker's sweep (the final re-check of K4)."""
+    made, _, projects, documents = _delegations(tmp_path, _never_run)
+    try:
+        made.placement = ChildPlacement(service, SESSION_CONTEXT, poll_seconds=0.01)
+        accepted = await _released_task(service, made.placement, made.parent)
+
+        async def broken(environment_id: str) -> str | None:
+            raise RuntimeError(f"the probe of {environment_id} broke")
+
+        made.tier_refusal = broken
+        with pytest.raises(RuntimeError, match=r"the probe of .* broke"):
+            await made._environment_again(accepted, "20261015T120002000000Z-again")
+        (new,) = [e for e in service.made.values() if e.environment_id != accepted.environment_id]
+        assert (service.ended[-1], service.reasons[-1]) == (new.environment_id, "abandoned")
+    finally:
+        documents.close()
+        projects.close()

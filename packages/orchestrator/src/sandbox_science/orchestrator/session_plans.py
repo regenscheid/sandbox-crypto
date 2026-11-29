@@ -15,7 +15,7 @@ import copy
 import hashlib
 import json
 import sqlite3
-from collections.abc import Collection, Generator
+from collections.abc import Collection, Generator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Annotated, Final, Literal, Self, TypeVar, cast
@@ -281,6 +281,67 @@ MAX_UNACCOUNTED: Final = 24
 MAX_REFUSED: Final = 128
 """The gaps an account of work given up is refused for at most, a plan and research work
 (``refused_for``): past them, each is taken as given, so that no refusal loops."""
+CARRIED: Final = "Carried into the plan that replaces this one."
+"""What an abandoned plan's record says of an entry its abandon carries into the plan that
+replaces it (``giving_up.kept``), until a plan takes it on or it is given up."""
+CARRIED_GIVEN_UP: Final = (
+    "The steps its abandon carried into the plan that replaces it, which no plan took on, "
+    "are given up without an account."
+)
+"""The reason of the status change that records them so (``_carried_given_up``)."""
+
+
+class CarriedStep(PlanModel):
+    """A step an abandon carried into the plan that replaces it (``giving_up``, PD-10): its
+    ID, a digest of its text as the abandoned version gave it (``text_digest``), and the
+    outcome's remaining_work entry that carried it."""
+
+    step_id: Identifier
+    text_sha256: Digest
+    entry: Annotated[int, Field(strict=True, ge=0, lt=16)]
+
+
+def text_digest(step: PlanStep) -> str:
+    """A step's title, description and evidence standard as one digest: how a plan that
+    replaces an abandoned one holds a step it carried, under the same ID or another."""
+    return _digest(
+        {
+            "title": step.title,
+            "description": step.description,
+            "evidence_standard": step.evidence_standard,
+        }
+    )
+
+
+def carried_steps(body: PlanBody, entries: Mapping[int, Sequence[str]]) -> tuple[CarriedStep, ...]:
+    """The steps of ``body`` an abandon's remaining_work ``entries`` carry (each entry's
+    index, and the steps it names), by ID and text; a step ``body`` lacks is none."""
+    steps = {step.step_id: step for phase in body.phases for step in phase.steps}
+    found: dict[str, CarriedStep] = {}
+    for entry, named in sorted(entries.items()):
+        for step_id in named:
+            if step_id in steps and step_id not in found:
+                found[step_id] = CarriedStep(
+                    step_id=step_id, text_sha256=text_digest(steps[step_id]), entry=entry
+                )
+    return tuple(found.values())
+
+
+def _holds(body: PlanBody, carried: CarriedStep) -> bool:
+    """Whether ``body``, a plan replacing an abandoned one, takes on a step its abandon
+    carried: a step of the same ID, or of the same text."""
+    return any(
+        step.step_id == carried.step_id or text_digest(step) == carried.text_sha256
+        for phase in body.phases
+        for step in phase.steps
+    )
+
+
+def _only_abandons_carry(
+    status: PlanStatus, outcome: GoalOutcome | None, carried: tuple[CarriedStep, ...]
+) -> None:
+    if carried and (status != "abandoned" or outcome is None):
+        raise ValueError("only an abandon's outcome carries steps into another plan")
 
 
 def _finished_outcome(status: PlanStatus, outcome: GoalOutcome | None) -> None:
@@ -309,10 +370,15 @@ class PlanStatusChange(PlanModel):
     unaccounted: tuple[Text, ...] = Field(default=(), max_length=MAX_UNACCOUNTED)
     """What a finish's account of the work it gave up lacked when it was taken as given
     after one refusal (``giving_up``): the platform's words, never the author's."""
+    carried: tuple[CarriedStep, ...] = Field(default=(), max_length=128)
+    """For an abandon: the steps its outcome carried into the plan that replaces it, which
+    that plan takes on, or else are given up (``publish``, ``give_up_carried``); none in
+    the change that records the ones no plan took on as given up."""
 
     @model_validator(mode="after")
     def _outcome(self) -> Self:
         _finished_outcome(self.status, self.outcome)
+        _only_abandons_carry(self.status, self.outcome, self.carried)
         return self
 
 
@@ -325,10 +391,14 @@ class PlanHead(PlanModel):
     outcome: GoalOutcome | None = None
     unaccounted: tuple[Text, ...] = Field(default=(), max_length=MAX_UNACCOUNTED)
     """What the finish that set ``status`` was taken without (``PlanStatusChange``)."""
+    carried: tuple[CarriedStep, ...] = Field(default=(), max_length=128)
+    """The steps the abandon that set ``status`` carried, until a plan takes them on or
+    they are given up (``PlanStatusChange``)."""
 
     @model_validator(mode="after")
     def _outcome(self) -> Self:
         _finished_outcome(self.status, self.outcome)
+        _only_abandons_carry(self.status, self.outcome, self.carried)
         return self
 
 
@@ -804,6 +874,7 @@ class SessionPlans:
         if (
             status.status != head.status
             or status.outcome != head.outcome
+            or status.carried != head.carried
             or status.ref.plan_id != ref.plan_id
             or status.ref.version > ref.version
             or status.progress_cursor > head.progress_cursor
@@ -1173,6 +1244,8 @@ class SessionPlans:
                     raise DocumentError(
                         CONFLICT, "finish or abandon the current plan before replacing it"
                     )
+                # The steps its abandon carried that this plan does not hold are given up.
+                self._carried_given_up(db, authority, previous, body, "which did not take it on")
             ref = PlanRef(plan_id=new_id("plan"), version=1)
             self._append(
                 db,
@@ -1211,6 +1284,130 @@ class SessionPlans:
                 ),
             )
             return self._finish(db, authority, operation, "publish", identifier, digest, head, 1)
+
+    def _carried_left(
+        self, db: sqlite3.Connection, scope: PlanScope, head: PlanHead, body: PlanBody | None
+    ) -> list[tuple[CarriedStep, str]]:
+        """The steps ``head``'s abandon carried that ``body``, the plan replacing it, does
+        not hold, or all of them with no plan; each with its title."""
+        if head.status != "abandoned" or not head.carried:
+            return []
+        version = self._record(
+            db, scope, "version", head.ref.plan_id, head.ref.version, PlanVersion
+        )
+        titles = {s.step_id: s.title for phase in version.body.phases for s in phase.steps}
+        return [
+            (c, titles.get(c.step_id, c.step_id))
+            for c in head.carried
+            if body is None or not _holds(body, c)
+        ]
+
+    def _carried_given_up(
+        self,
+        db: sqlite3.Connection,
+        authority: PlanAuthority,
+        head: PlanHead,
+        body: PlanBody | None,
+        why: str,
+    ) -> PlanHead | None:
+        """Record the steps ``head``'s abandon carried that ``body``, the plan replacing it,
+        does not hold (with ``None``, no plan was made: all of them) as given up without an
+        account: the abandoned plan's next status change, its status kept, each step in
+        ``unaccounted`` and its outcome's words for it corrected, so that the record never
+        says carried of a step no plan took on (PD-10, the final re-check of K4). The new
+        head, kept; ``None`` when no step is left so."""
+        left = self._carried_left(db, authority.scope, head, body)
+        if not left or head.outcome is None:
+            return None
+        missing = {c.step_id for c, _ in left}
+        remaining = list(head.outcome.remaining_work)
+        for entry in sorted({c.entry for c, _ in left}):
+            steps = [c.step_id for c in head.carried if c.entry == entry]
+            held = [s for s in steps if s not in missing]
+            lost = [s for s in steps if s in missing]
+            said = (
+                "Given up without an account: no plan took it on after this one was abandoned."
+                if not held
+                else f"Carried into the plan that replaced this one: {', '.join(held)}. Given "
+                f"up without an account, as no plan took them on: {', '.join(lost)}."
+            )
+            if entry < len(remaining):
+                remaining[entry] = remaining[entry].replace(CARRIED, said)[:4096]
+        gaps = tuple(
+            f"step {c.step_id} ({title}) was carried into the plan that replaces this one, "
+            f"{why}: it is given up without an account"
+            for c, title in left
+        )
+        outcome = head.outcome.model_copy(update={"remaining_work": tuple(remaining)})
+        revision = _increment(head.status_revision)
+        change = PlanStatusChange(
+            scope=authority.scope,
+            ref=head.ref,
+            revision=revision,
+            progress_cursor=head.progress_cursor,
+            status="abandoned",
+            outcome=outcome,
+            reason=CARRIED_GIVEN_UP,
+            author=authority,
+            recorded_at=datetime.now(UTC),
+            unaccounted=(head.unaccounted + gaps)[:MAX_UNACCOUNTED],
+        )
+        self._append(db, authority.scope, "status", head.ref.plan_id, revision, change)
+        given = head.model_copy(
+            update={
+                "status_revision": revision,
+                "outcome": outcome,
+                "unaccounted": change.unaccounted,
+                "carried": (),
+            }
+        )
+        self._put(db, authority.scope, "head", head.ref.plan_id, given)
+        return given
+
+    def carried_left(
+        self, authority: PlanAuthority, body: PlanBody | None = None
+    ) -> list[tuple[CarriedStep, str]]:
+        """The steps the session's current plan, abandoned, carried into the plan that
+        replaces it which ``body``, that plan, does not hold (with ``None``: all of them,
+        while no plan replaced it), each with its title; none for any other current plan."""
+        authority = _checked(PlanAuthority, authority)
+        if self.documents.control.missing:
+            return []
+        with self.documents.control.read() as tx:
+            db = tx.sql
+            pointer = self._current(db, authority.scope)
+            if pointer is None:
+                return []
+            head = self._head(db, authority.scope, pointer.ref)
+            return self._carried_left(db, authority.scope, head, body)
+
+    def give_up_carried(
+        self, authority: PlanAuthority, operation: str, ref: PlanRef
+    ) -> PlanReceipt | None:
+        """Record the steps the abandoned current plan ``ref`` carried into the plan that
+        replaces it as given up, no plan having been made to take them on
+        (``_carried_given_up``): a status change of its own, as the platform's record.
+        ``None`` when it carries none any more, or is not current."""
+        authority = _checked(PlanAuthority, authority)
+        ref = _checked(PlanRef, ref)
+        with self.documents.control.write() as tx:
+            db = tx.sql
+            payload = {"carried_given_up": ref.model_dump(mode="json")}
+            identifier, digest, replay = self._begin(db, authority, operation, "status", payload)
+            if replay:
+                return replay
+            pointer = self._current(db, authority.scope)
+            if pointer is None or pointer.ref != ref:
+                return None
+            head = self._head(db, authority.scope, ref)
+            given = self._carried_given_up(
+                db, authority, head, None, "but no plan was made to replace it"
+            )
+            if given is None:
+                return None
+            return self._finish(
+                db, authority, operation, "status", identifier, digest, given, given.status_revision
+            )
 
     def revise(
         self, authority: PlanAuthority, operation: str, base: PlanRef, body: PlanBody, reason: str
@@ -1580,11 +1777,14 @@ class SessionPlans:
         given: object = None,
         attributed: bool = False,
         unaccounted: tuple[str, ...] = (),
+        carried: tuple[CarriedStep, ...] = (),
     ) -> PlanReceipt:
         """Record workflow status; an active plan grants no execution. ``given`` and
         ``attributed`` are as ``progress`` takes them, for an outcome's evidence;
         ``unaccounted`` is what a finish taken as given lacked (``giving_up``), the
-        platform's, kept with it but no part of the request a retry repeats."""
+        platform's, kept with it but no part of the request a retry repeats; ``carried``,
+        an abandon's steps its outcome carries into the plan that replaces it
+        (``carried_steps``), which that plan takes on or else are given up."""
         authority = _checked(PlanAuthority, authority)
         self._main(authority)
         base = _checked(PlanRef, base)
@@ -1607,6 +1807,7 @@ class SessionPlans:
                 _kept_text(authority, gap, "the plan.unaccounted")
                 for gap in unaccounted[:MAX_UNACCOUNTED]
             ),
+            carried=carried,
         )
         change = _checked(PlanStatusChange, change)
         if change.outcome:
@@ -1646,6 +1847,7 @@ class SessionPlans:
                 status=status,
                 outcome=change.outcome,
                 unaccounted=change.unaccounted,
+                carried=change.carried,
             )
             return self._finish(
                 db, authority, operation, "status", identifier, digest, head, revision

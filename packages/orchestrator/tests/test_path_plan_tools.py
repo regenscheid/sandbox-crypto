@@ -87,10 +87,12 @@ GIVING_UP: Final[list[Row]] = [
     Row("a-delegated-runs-brief-settles-a-users-limit"),
     Row("an-active-plan-whose-hard-step-never-began-is-not-abandoned-without-an-account"),
     Row("an-active-plan-abandoned-before-any-step-began-is-abandoned-at-once"),
-    Row("an-abandon-that-carries-its-steps-into-the-next-plan-needs-no-other-account"),
+    Row("an-abandon-that-carries-a-step-then-a-plan-with-it-passes"),
     Row("a-finish-that-completes-its-plan-carries-nothing"),
     Row("a-revision-that-changes-a-refused-steps-text-is-asked-about-again"),
     Row("each-gap-no-step-names-is-refused-once-on-its-own"),
+    Row("an-abandon-that-carries-a-step-then-answers-is-held-once-and-gives-it-up"),
+    Row("an-abandon-that-carries-a-step-then-a-plan-without-it-is-refused-once"),
 ]
 """The review of K4 added the rows from ``a-delegated-runs-blocked-step`` on, with the
 plan's record of what a finish taken as given left unaccounted; its re-check those from
@@ -98,7 +100,10 @@ plan's record of what a finish taken as given left unaccounted; its re-check tho
 last four, and narrowed the abandon's rule: once a step of the plan has begun, an abandon
 gives up each step not completed, a hard step never begun among them, while a plan none
 of whose steps has begun is abandoned at once; to replace a plan, an abandon's entry may
-say its steps are carried into the plan that replaces it."""
+say its steps are carried into the plan that replaces it. Its final re-check the last two,
+and the carried row's plan that holds the cells: a plan that does not take them on is
+refused once, and an answer with no plan made is held once, either then recording them as
+given up."""
 PINS: Final[list[Row]] = [
     Row("a-path-pins-the-revision-of-its-file-as-it-is"),
     Row("a-path-whose-file-changed-is-recorded-again-and-pinned"),
@@ -327,6 +332,64 @@ def abandoning(operation: str, outcome: Json | None = None) -> Reply:
             )
         ]
     )
+
+
+CARRIED_CELLS: Final[Json] = {
+    "status": "not_achieved",
+    "summary": "Replaced by a plan that measures the cells by block Wiedemann.",
+    "evidence": [],
+    "remaining_work": [{"item": "Both cells' ranks", "step_ids": [CELLS], "carried": True}],
+}
+"""An abandon's outcome that carries the cells into the plan that replaces it."""
+WITHOUT_CELLS: Final[Json] = {
+    **PLAN_BODY,
+    "phases": [
+        {
+            "phase_id": "work",
+            "title": "Work",
+            "steps": [
+                {
+                    "step_id": "writeup",
+                    "title": "Write up",
+                    "description": "Write the report",
+                    "evidence_standard": "The report",
+                }
+            ],
+        }
+    ],
+}
+"""A plan that replaces the abandoned one without the cells."""
+
+
+def creating(operation: str, body: Json) -> Reply:
+    """A plan that replaces the current one, finished or abandoned."""
+    return Reply(
+        calls_from=lambda m: [
+            call(
+                "plan_create",
+                operation_id=operation,
+                body=body,
+                reason="Replaced.",
+                expected_current=standing(m)["ref"],
+            )
+        ]
+    )
+
+
+def head_of(harness: Harness, record: RunRecord) -> Json:
+    """The head of the plan the run created first, as the store keeps it."""
+    plan_id = cast(Json, tool_results(record)[0]["receipt"])["ref"]["plan_id"]
+    store = ProjectStore(harness.state)
+    try:
+        with store.control.read() as tx:
+            (found,) = tx.sql.execute(
+                "SELECT record FROM session_plan_projections WHERE project=? AND session=? "
+                "AND kind='head' AND id=?",
+                (PROJECT, SESSION, plan_id),
+            ).fetchone()
+    finally:
+        store.close()
+    return cast(Json, json.loads(found))
 
 
 def plan_status(harness: Harness) -> str:
@@ -559,37 +622,91 @@ async def walk_giving_up(row: Row, harness: Harness) -> None:
             assert "remaining_work_incomplete" not in taken, taken
             assert plan_status(harness) == "abandoned"
             assert kept_unaccounted(harness) == (), kept_unaccounted(harness)
-        case "an-abandon-that-carries-its-steps-into-the-next-plan-needs-no-other-account":
+        case "an-abandon-that-carries-a-step-then-a-plan-with-it-passes":
             # Replaced with work under way: the cells, begun, go to the plan that replaces
-            # this one, an entry that needs no other account; the write-up is done.
-            replaced = {
-                "status": "not_achieved",
-                "summary": "Replaced by a plan that measures the cells by block Wiedemann.",
-                "evidence": [],
-                "remaining_work": [
-                    {"item": "Both cells' ranks", "step_ids": [CELLS], "carried": True}
-                ],
-            }
+            # this one, an entry that needs no other account, and that plan holds them,
+            # changed but by their ID; the write-up is done.
+            again = json.loads(json.dumps(PLAN_BODY))
+            again["phases"][0]["steps"][0]["description"] = "Measure both ranks by Wiedemann"
             record = await harness.run(
                 "root",
                 [
                     *planned()[:2],
                     recording("begun", CELLS, "in_progress", "Started on the degree-six cell."),
                     recording("written", "writeup", "completed", "Written."),
-                    abandoning("abandon", replaced),
+                    abandoning("abandon", CARRIED_CELLS),
+                    creating("replace", again),
                     Reply(FINAL),
                 ],
             )
-            taken = tool_results(record)[-1]
-            assert "error" not in taken, taken
-            assert "remaining_work_incomplete" not in taken, taken
-            assert plan_status(harness) == "abandoned"
-            assert kept_unaccounted(harness) == (), kept_unaccounted(harness)
-            outcome = kept_outcome(harness)
-            assert outcome is not None
-            assert outcome["remaining_work"] == [
+            abandoned, created = tool_results(record)[-2:]
+            assert "error" not in abandoned, abandoned
+            assert "remaining_work_incomplete" not in abandoned, abandoned
+            assert "error" not in created, created
+            assert record.stopped == "answered", record.stopped
+            head = head_of(harness, record)
+            assert head["status"] == "abandoned"
+            assert head["unaccounted"] == [], head
+            assert [c["step_id"] for c in head["carried"]] == [CELLS], head
+            assert head["outcome"]["remaining_work"] == [
                 "Both cells' ranks (step cells). Carried into the plan that replaces this one."
-            ], outcome
+            ], head
+            assert plan_status(harness) == "draft"
+        case "an-abandon-that-carries-a-step-then-answers-is-held-once-and-gives-it-up":
+            # The hard step blocked, the plan abandoned carrying it, and the run answers
+            # with no plan made: the answer is held once, then taken, and the cells are
+            # recorded as given up, the record no longer saying they were carried (the
+            # final re-check of K4, reproduced).
+            record = await harness.run(
+                "root",
+                [*planned(), abandoning("abandon", CARRIED_CELLS), Reply(FINAL), Reply(FINAL)],
+            )
+            assert record.stopped == "answered", record.stopped
+            seen = json.dumps(own(record))
+            assert "carried_steps" in seen, seen[-2000:]
+            assert "Your answer was held once" in seen, seen[-2000:]
+            head = head_of(harness, record)
+            assert head["status"] == "abandoned", head
+            assert head["carried"] == [], head
+            assert any(
+                "step cells (Measure both cells) was carried into the plan that replaces this "
+                "one, but no plan was made to replace it: it is given up" in gap
+                for gap in head["unaccounted"]
+            ), head
+            (text,) = head["outcome"]["remaining_work"]
+            assert "Carried into" not in text, text
+            assert "Given up without an account" in text, text
+        case "an-abandon-that-carries-a-step-then-a-plan-without-it-is-refused-once":
+            # The plan that replaces the abandoned one lacks the cells it carried: refused
+            # once, naming them; the same plan again is taken, and the cells are recorded
+            # as given up on the abandoned plan (the final re-check of K4).
+            record = await harness.run(
+                "root",
+                [
+                    *planned(),
+                    abandoning("abandon", CARRIED_CELLS),
+                    creating("replace", WITHOUT_CELLS),
+                    creating("replace-again", WITHOUT_CELLS),
+                    Reply(FINAL),
+                ],
+            )
+            refused, taken = tool_results(record)[-2:]
+            message = str(cast(Json, refused.get("error") or {}).get("message"))
+            assert message.startswith("carried_not_taken_on:"), refused
+            assert "step cells (Measure both cells)" in message, message
+            assert "error" not in taken, taken
+            assert record.stopped == "answered", record.stopped
+            head = head_of(harness, record)
+            assert head["carried"] == [], head
+            assert any(
+                "step cells (Measure both cells) was carried into the plan that replaces this "
+                "one, which did not take it on" in gap
+                for gap in head["unaccounted"]
+            ), head
+            (text,) = head["outcome"]["remaining_work"]
+            assert "Carried into" not in text, text
+            assert "Given up without an account" in text, text
+            assert plan_status(harness) == "draft"
         case "a-finish-that-completes-its-plan-carries-nothing":
             entry = {"item": "The degree-six cell's rank", "step_id": CELLS, "carried": True}
             record = await harness.run(

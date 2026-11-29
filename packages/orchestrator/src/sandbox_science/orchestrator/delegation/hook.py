@@ -1199,22 +1199,27 @@ class Delegations(TurnHook):
                     "message again to try again",
                 ),
             )
-        if ready.phase != "ready" or below is not None:
+        except Exception:
+            # Anything else: what was made for the reopening is ended first, then the error
+            # goes on, none left up until the worker's sweep (the final re-check of K4).
+            await owned(self.unused(new))
+            raise
+        if below is not None:
+            await self.unused(new)
+            return None, False, (UNAVAILABLE, BELOW_TIER.format(why=below))
+        if ready.phase != "ready":
             if ready.phase in LIVE_PHASES:
                 await self.unused(new)
-            why = (
-                f"cannot run the project's work ({below})"
-                if below is not None
-                else f"did not become ready ({ready.message or ready.failure or ready.phase})"
-            )
             return (
                 None,
                 False,
                 (
                     UNAVAILABLE,
                     "its environment was released when it was accepted, and the new one made "
-                    f"for its reopening {why}, so it was released; the task stays accepted "
-                    "with its results: send the message again to try again",
+                    "for its reopening did not become ready "
+                    f"({ready.message or ready.failure or ready.phase}), so it was released; "
+                    "the task stays accepted with its results: send the message again to try "
+                    "again",
                 ),
             )
         return made.environment_id, True, None
@@ -1968,6 +1973,15 @@ REOPENED_ACCEPTED: Final = (
 )
 """An accepted task's first message when its parent reopens it for follow-on work (PD-46),
 before what its acceptance left of where it works."""
+BELOW_TIER: Final = (
+    "its environment was released when it was accepted, and the new one made for its "
+    "reopening cannot run the project's work: {why}. It was released, and the task stays "
+    "accepted with its results. Sending the message again helps only once the worker can "
+    "make the new environment where the runtime that isolation needs is: a node pool "
+    "without it refuses every retry"
+)
+"""Why a reopening is refused whose new environment's isolation tier in effect is below
+the project's (CE-10): why, and when a retry can help (the final re-check of K4)."""
 REOPENED_SHARED: Final = (
     "Your kernels stopped when the task was accepted, so their state is gone; your files "
     "are where you left them."

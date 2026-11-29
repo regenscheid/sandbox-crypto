@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -47,6 +48,7 @@ from .questions import Questions
 from .session_plans import (
     FINISHED,
     MAX_PROGRESS_STEPS,
+    CarriedStep,
     CompactPlan,
     CompactStep,
     Counter,
@@ -67,10 +69,33 @@ from .session_plans import (
     StepAssertion,
     StepStatus,
     Text,
+    carried_steps,
     step_changes,
 )
 from .worker_client import WorkerAPIError
 
+_log = logging.getLogger(__name__)
+
+PLAN_CARRIED = "plan_carried"
+"""How a run stops whose answer was held, for steps its abandoned plan carried into a plan
+it never made, in a turn the conversation had no room for (as ``PLAN_UNREAD``)."""
+CARRIED_HELD = (
+    "Your answer was held once: the session plan was abandoned carrying these steps into the "
+    "plan that replaces it (carried_steps), and no plan replaced it. Create that plan "
+    "(plan_create with expected_current) holding them, by their IDs or their text, then "
+    "answer; or answer again, which gives them up: the abandoned plan's record then keeps "
+    "them as given up without an account."
+)
+"""Why the plans hook held a closing answer whose abandoned plan carried steps that no plan
+took on (``Plans.closing``, PD-10)."""
+CARRIED_NOT_TAKEN = (
+    "carried_not_taken_on: the abandon of the plan this one replaces carried {steps} into "
+    "it, which this plan does not hold: add each, by its ID or its text as it was, or "
+    "create the plan again as it is to give them up, which the abandoned plan's record "
+    "keeps as given up without an account."
+)
+"""Why ``plan_create`` is refused, once, a plan that does not take on the steps the plan
+it replaces carried into it (PD-10)."""
 PLAN_UNREAD = "plan_unread"
 """How a run stops whose answer the plan held for a turn the conversation had no room
 for: the loop stops a retry it cannot fit (``loop._ask``), and a hook cannot see the
@@ -401,7 +426,10 @@ DESCRIPTIONS = {
     "a current reread. A plan change's result already carries the counters and open steps "
     "the next change needs.",
     "plan_create": "Create this session's draft research plan, or replace its exact terminal "
-    "predecessor. Use stable step IDs and an explicit operation_id for exact retries.",
+    "predecessor. Use stable step IDs and an explicit operation_id for exact retries. A plan "
+    "that replaces an abandoned one holds each step that abandon carried into it, by its ID "
+    "or its text; one that does not is refused once, naming them, and the next is taken "
+    "with them given up.",
     "plan_revise": "Append a current-base plan version with stable IDs and an attributed reason. "
     "Reread USER changes; never overwrite a stale version.",
     "plan_activate": "Record a draft as active under existing task authorization. This is not "
@@ -427,7 +455,8 @@ DESCRIPTIONS = {
     "the same account in an outcome short of achieved, an entry for each step not "
     "completed, begun or not; a plan none of whose steps has begun is abandoned with none. "
     "To replace a plan, an entry naming the steps the plan that replaces it takes on, with "
-    "carried: true, needs no tried or other_methods. A finish that "
+    "carried: true, needs no tried or other_methods; that plan must then hold them, or "
+    "they are given up without an account. A finish that "
     "lacks these is refused once, naming what is missing for which item.",
 }
 SPECS = tuple(
@@ -1054,6 +1083,8 @@ class PlanTools:
             # Evidence the tool resolves is digested as given, so a retry is found by it.
             given = request.model_dump(mode="json") if _resolves(request) else None
             if isinstance(request, Create):
+                if not retry:
+                    self._takes_on(request)
                 receipt = self.plans.publish(
                     authority,
                     request.operation_id,
@@ -1139,6 +1170,7 @@ class PlanTools:
                     given=given,
                     attributed=True,
                     unaccounted=tuple(_cut(gap, MAX_TEXT) for gap in unaccounted[:MAX_GAPS]),
+                    carried=self._carried(request) if isinstance(request, Finish) else (),
                 )
             value = receipt.model_dump(mode="json")
             result: dict[str, object] = {
@@ -1329,6 +1361,66 @@ class PlanTools:
                 f"{LEFT_UNDONE}{named(fresh)}. Give them, then call plan_finish again.",
             )
         return [gap for _, gap in found]
+
+    def _carried(self, request: Finish) -> tuple[CarriedStep, ...]:
+        """The steps an abandon's outcome carries into the plan that replaces it
+        (``GivenUp.carried``), by their ID and text as the plan's version gives them."""
+        outcome = request.outcome
+        if request.status != "abandoned" or outcome is None:
+            return ()
+        entries = {
+            index: entry.steps()
+            for index, entry in enumerate(outcome.remaining_work)
+            if isinstance(entry, GivenUp) and entry.carried
+        }
+        plan = self.plans.compact_current(self.authority) if entries else None
+        return carried_steps(plan.version.body, entries) if plan is not None else ()
+
+    def _takes_on(self, request: Create) -> None:
+        """Refuse a plan that replaces an abandoned one without the steps its abandon
+        carried into it, naming them, once a plan and research work (``refused_for``): the
+        next is taken as it is given, and the store records those steps as given up
+        (``SessionPlans.publish``), so that carrying never gives work up unaccounted."""
+        if request.expected_current is None:
+            return
+        left = self.plans.carried_left(self.authority, request.body)
+        if not left:
+            return
+        keys = frozenset(f"carried:{c.step_id}:{c.text_sha256}" for c, _ in left)
+        plan_id = request.expected_current.plan_id
+        if self.plans.refused_for(self.authority.scope, plan_id, self.work, keys):
+            steps = "; ".join(f"step {c.step_id} ({_cut(title, MAX_LABEL)})" for c, title in left)
+            raise DocumentError(INVALID_REQUEST, CARRIED_NOT_TAKEN.format(steps=steps))
+
+    async def carried_left(self) -> list[str]:
+        """The steps the session's current plan, abandoned, carried into the plan that
+        replaces it while none has: each ``step <id> (<title>)``. None when the plan
+        cannot be read."""
+        try:
+            left = await threaded(
+                lambda: self._owned(lambda: self.plans.carried_left(self.authority))
+            )
+        except DocumentError:
+            return []
+        return [f"step {c.step_id} ({_cut(title, MAX_LABEL)})" for c, title in left]
+
+    async def give_up_carried(self) -> None:
+        """Record the steps the session's abandoned current plan carried as given up, no
+        plan having been made to take them on (``SessionPlans.give_up_carried``)."""
+
+        def give_up() -> None:
+            plan = self.plans.compact_current(self.authority)
+            if plan is None or not plan.head.carried:
+                return
+            head = plan.head
+            key = f"{self.authority.run_id}\0{head.ref.plan_id}\0{head.status_revision}"
+            operation = "carried-" + hashlib.sha256(key.encode()).hexdigest()[:24]
+            self.plans.give_up_carried(self.authority, operation, head.ref)
+
+        try:
+            await threaded(lambda: self._owned(give_up))
+        except DocumentError as error:
+            _log.warning("the carried steps were not recorded as given up: %s", error.message)
 
     def _admissible(self, request: PlanModel) -> bool:
         """Whether ``request`` is an exact retry, whose receipt stands however its paths
@@ -2064,6 +2156,9 @@ class Plans(TurnHook):
         self.tools = tools
         self.retried = False
         """Whether this run's answer was held once already."""
+        self.carried_held = False
+        """Whether this run's answer was held once already for steps its abandoned plan
+        carried into a plan never made."""
 
     async def notices(self, point: Point, run: RunView) -> Sequence[Notice]:
         return await self._state() if point == "turn" else ()
@@ -2106,6 +2201,18 @@ class Plans(TurnHook):
 
     async def closing(self, run: RunView, answer: str | None) -> Closing:
         found = await self._state()
+        if carried := await self.tools.carried_left():
+            # The plan was abandoned carrying steps into a plan never made: the answer is
+            # held once, then they are given up, so that carrying gives no work up
+            # silently (PD-10, the final re-check of K4).
+            if not self.carried_held and run.turns_left > 0 and run.halted is None:
+                self.carried_held = True
+                shown = found or await self._state(force=True)
+                plan = cast(dict[str, Any], shown[0].payload) if shown else {}
+                state = {**plan, "carried_steps": carried, "answer_held": CARRIED_HELD}
+                held = Notice(self.name, (), PLANS_HELD.text, state)
+                return Closing("retry", (held,), stopped=PLAN_CARRIED)
+            await self.tools.give_up_carried()
         if not (self.tools.requires_read or self.tools.held):
             return Closing("accept", found)
         steps = await self.tools.open_steps()

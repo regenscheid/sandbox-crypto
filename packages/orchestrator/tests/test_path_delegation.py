@@ -1757,8 +1757,9 @@ async def reopening_below_tier(
     releases the environment; the new one made for its reopening becomes ready on a node
     whose isolation tier in effect is below the project's, so the reopening fails, not the
     task, which stays accepted with its result, the environment released, and its parent
-    told why and that it can try again; the message sent again, once a node with the tier
-    has it, reopens it (the second re-check of K4)."""
+    told why and that sending it again helps only once a node with that runtime can have
+    the environment; the message sent again, once one can, reopens it (the second re-check
+    of K4, its words the final re-check's)."""
     from sandbox_science.orchestrator import harness as running
 
     configure(harness, depth=1, child_environments="tasks")
@@ -1799,11 +1800,13 @@ async def reopening_below_tier(
     (task,) = started(root)
     answers = tool_results(root)
     message = str(cast(Json, answers[3].get("error") or {}).get("message"))
+    # Why, and that a retry helps only once the environment can get that runtime: a node
+    # pool without it refuses every retry (the final re-check of K4).
     verdicts.check(
         "refused",
-        "cannot run the project's work" in message
-        and "isolation_insufficient" in message
-        and "send the message again" in message,
+        f"cannot run the project's work: {BELOW}" in message
+        and "helps only once the worker can make the new environment where the runtime" in message
+        and "refuses every retry" in message,
         answers[3:4],
     )
     seeded = [r for r in service.requests if r.seeds]

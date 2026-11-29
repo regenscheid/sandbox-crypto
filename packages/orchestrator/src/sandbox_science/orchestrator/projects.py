@@ -267,9 +267,10 @@ class RunRecord(Contract):
     stopped: str
     """``answered``, ``turn_limit``, ``context_limit``, ``user_message`` (a message came
     while the run's review held its answer), ``plan_unread`` (the session plan held the
-    answer back: it has open steps the run did not read after they changed), ``cancelled``
-    (by the user), ``budget`` (the project spent its model budget during the run),
-    ``run_budget`` (the run used its share of it, or a delegated run its tokens),
+    answer back: it has open steps the run did not read after they changed), ``plan_carried``
+    (an abandoned plan's carried steps held the answer: no plan was made to take them on),
+    ``cancelled`` (by the user), ``budget`` (the project spent its model budget during the
+    run), ``run_budget`` (the run used its share of it, or a delegated run its tokens),
     ``gateway_budget`` (the model gateway refused a call because its spending budget is
     exhausted), ``model_refused`` (the model declined a call and no fallback answered for
     it, ``summaries["refusal"]``, context-management CM-42a), ``runaway`` (the runaway

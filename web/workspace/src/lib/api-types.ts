@@ -233,6 +233,13 @@ export interface CapturedCalls {
   next_before: number | null;
 }
 
+/** A step an abandon carried into the plan that replaces it (``giving_up``, PD-10): its ID, a digest of its text as the abandoned version gave it (``text_digest``), and the outcome's remaining_work entry that carried it. */
+export interface CarriedStep {
+  step_id: string;
+  text_sha256: string;
+  entry: number;
+}
+
 /** The capability catalog an operation used (CP-3): its version and the file's SHA-256. */
 export interface CatalogRef {
   version: number;
@@ -2170,6 +2177,7 @@ export interface PlanHead {
   status: "draft" | "active" | "completed" | "abandoned";
   outcome: GoalOutcome | null;
   unaccounted: string[];
+  carried: CarriedStep[];
 }
 
 export interface PlanOutput {

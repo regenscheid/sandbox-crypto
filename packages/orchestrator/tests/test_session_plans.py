@@ -1030,3 +1030,59 @@ def test_refusals_of_work_given_up_are_kept_and_bounded(plans) -> None:
     kept = plans.refused_for(scope, plan_id, "work-1", many)
     assert len(kept) == MAX_REFUSED - 2
     assert plans.refused_for(scope, plan_id, "work-1", {"gap:new"}) == frozenset()
+
+
+def test_a_replacing_plan_takes_on_carried_steps_by_id_or_text_and_gives_up_the_rest(
+    plans,
+) -> None:
+    """An abandon carries two steps into the plan that replaces it; that plan holds one
+    under another ID with the same text, and lacks the other: the store records the other
+    as given up on the abandoned plan, its outcome's words saying which was carried and
+    which given up, and none carried any more (PD-10, the final re-check of K4)."""
+    from sandbox_science.orchestrator.session_plans import carried_steps
+
+    first = body(step("one", description="Derive the bound"), step("two", description="Check it"))
+    ref = made(plans, value=first).ref
+    head = plans.current(actor())
+    assert head is not None
+    carried = carried_steps(first, {0: ("one", "two")})
+    plans.set_status(
+        actor(),
+        "abandon",
+        ref,
+        head.head.status_revision,
+        head.head.progress_cursor,
+        "abandoned",
+        "Replaced.",
+        outcome=GoalOutcome(
+            status="not_achieved",
+            summary="Replaced by a plan that derives the bound another way.",
+            evidence=(),
+            remaining_work=(
+                "Both (steps one, two). Carried into the plan that replaces this one.",
+            ),
+        ),
+        carried=carried,
+    )
+    assert [(c.step_id, c.entry) for c in carried] == [
+        ("one", 0),
+        ("two", 0),
+    ]
+    left = plans.carried_left(
+        actor(), body(step("again", title="One", description="Derive the bound"))
+    )
+    assert [c.step_id for c, _ in left] == ["two"]
+    replacing = body(step("again", title="One", description="Derive the bound"))
+    plans.publish(actor(), "replace", replacing, "Replaced.", expected_current=ref)
+    with plans.documents.control.read() as tx:
+        (record,) = tx.sql.execute(
+            "SELECT record FROM session_plan_projections WHERE project='p' AND session='s' "
+            "AND kind='head' AND id=?",
+            (ref.plan_id,),
+        ).fetchone()
+    abandoned = json.loads(record)
+    assert abandoned["carried"] == []
+    (text,) = abandoned["outcome"]["remaining_work"]
+    assert "Carried into the plan that replaced this one: one." in text, text
+    assert "Given up without an account, as no plan took them on: two." in text, text
+    assert any("step two (Two)" in gap for gap in abandoned["unaccounted"]), abandoned
