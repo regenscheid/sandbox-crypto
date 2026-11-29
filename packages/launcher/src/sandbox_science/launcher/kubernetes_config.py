@@ -582,6 +582,8 @@ class Alerts(Model):
         return labels
 
 
+KEEP_ANNOTATION = "sandbox-science.io/keep"
+"""On a workspace's PV or PVC: part of a recovery set, never a cleanup candidate."""
 RUNTIME_VOLUME_POLICY_MESSAGE = (
     "the runtime manager may only set a Released runtime workspace volume's reclaim policy "
     "to Delete, changing nothing else"

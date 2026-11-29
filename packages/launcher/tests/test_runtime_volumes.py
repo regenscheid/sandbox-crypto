@@ -52,6 +52,7 @@ from sandbox_science.testing import FakeClock
 from .cluster_support import (
     GIB,
     NAMESPACE,
+    POLICY_MESSAGE,
     SIZE,
     WORKSPACE,
     FakeCluster,
@@ -929,3 +930,62 @@ def test_the_api_client_dry_runs_a_change_and_returns_the_answer(api: Any) -> No
     assert headers["Content-Type"] == "application/json-patch+json"
     assert (status, said) == (422, "the server rejected our request: test failed")
     assert client.dry_run(Change("PATCH", "/api/v1/persistentvolumes/pv-1", body)) == (200, "")
+
+
+# What the policy admits on a runtime volume, as the fake cluster mirrors it (review S1)
+
+RELEASE = {"op": "replace", "path": "/spec/persistentVolumeReclaimPolicy", "value": "Delete"}
+
+
+@pytest.mark.parametrize(
+    ("setup", "extra"),
+    [
+        ("plain", [{"op": "add", "path": "/metadata/labels", "value": {"x": "y"}}]),
+        ("plain", [{"op": "add", "path": "/metadata/annotations/note", "value": "x"}]),
+        (
+            "plain",
+            [
+                {
+                    "op": "add",
+                    "path": "/metadata/annotations/volume.kubernetes.io"
+                    "~1provisioner-deletion-secret-name",
+                    "value": "stolen",
+                }
+            ],
+        ),
+        ("finalized", [{"op": "remove", "path": "/metadata/finalizers/0"}]),
+        ("plain", [{"op": "add", "path": "/metadata/ownerReferences", "value": [{"kind": "X"}]}]),
+        ("plain", [{"op": "replace", "path": "/spec/storageClassName", "value": "other"}]),
+        ("plain", [{"op": "add", "path": "/spec/accessModes", "value": ["ReadWriteMany"]}]),
+        ("plain", [{"op": "add", "path": "/spec/mountOptions", "value": ["ro"]}]),
+        ("plain", [{"op": "add", "path": "/spec/nodeAffinity", "value": {"required": {}}}]),
+        ("plain", [{"op": "add", "path": "/spec/csi", "value": {"driver": "x"}}]),
+        ("plain", [{"op": "add", "path": "/spec/volumeAttributesClassName", "value": "fast"}]),
+        ("plain", [{"op": "replace", "path": "/spec/claimRef/name", "value": "other"}]),
+        ("plain", [{"op": "replace", "path": "/spec/capacity/storage", "value": "1Ti"}]),
+        ("kept", []),  # marked to keep: even the release alone
+        ("kept", [{"op": "remove", "path": "/metadata/annotations/sandbox-science.io~1keep"}]),
+        ("deleting", []),  # already at Delete
+        ("bound", []),
+        ("research", []),
+    ],
+)
+def test_the_policy_admits_the_release_of_a_runtime_volume_and_nothing_else(
+    setup: str, extra: list[dict[str, Any]]
+) -> None:
+    cluster = FakeCluster()
+    sandbox = "ss-0123456789abcdef" if setup == "research" else runtime("a")
+    volume = cluster.volume(sandbox, claimed=setup == "bound")
+    pv = cluster.pvs[volume]
+    if setup == "finalized":
+        pv["metadata"]["finalizers"] = ["kubernetes.io/pv-protection"]
+    if setup == "kept":
+        pv["metadata"]["annotations"]["sandbox-science.io/keep"] = "a recovery set"
+    if setup == "deleting":
+        pv["spec"]["persistentVolumeReclaimPolicy"] = "Delete"
+    path = "/api/v1/persistentvolumes/" + volume
+    if setup in ("plain", "finalized"):
+        assert cluster.dry_run(Change("PATCH", path, json.dumps([RELEASE]).encode())) == (200, "")
+    status, said = cluster.dry_run(Change("PATCH", path, json.dumps([RELEASE, *extra]).encode()))
+    assert status == 422
+    assert POLICY_MESSAGE in said

@@ -16,6 +16,7 @@ from .kubernetes_config import (
     CHECK_TOKEN,
     FORWARD_AUTH_SECRET,
     GATEWAY_PROFILE,
+    KEEP_ANNOTATION,
     RUNTIME_VOLUME_POLICY_MESSAGE,
     Alerts,
     BundleConfig,
@@ -74,8 +75,24 @@ TOKEN_SECONDS = 3600
 """How long the manager's projected token lasts; the kubelet renews it before then."""
 VOLUMES = "runtime-volumes"
 """The suffix of the RBAC objects and the admission policy of the runtime's volumes."""
-RUNTIME_CLAIM = r"^workspace-.+--ss-orch-[0-9a-f]{10}$"
+RUNTIME_CLAIM = r"^workspace-[a-z0-9]([-a-z0-9]*[a-z0-9])?--ss-orch-[0-9a-f]{10}$"
 """The workspace claim OpenShell makes for a runtime sandbox (``runtime_manager.volumes``)."""
+UNCHANGED_FIELDS = (
+    "metadata.labels",
+    "metadata.annotations",
+    "metadata.finalizers",
+    "metadata.ownerReferences",
+    "spec.accessModes",
+    "spec.storageClassName",
+    "spec.mountOptions",
+    "spec.nodeAffinity",
+    "spec.csi",
+    "spec.volumeAttributesClassName",
+    "spec.claimRef",
+    "spec.capacity",
+)
+"""The PV's fields that the runtime manager's release may not change, absent included: what
+else an update of a Released PV could change."""
 PROVIDER_KEYS = ("CF_ACCESS_CLIENT_ID", "CF_ACCESS_CLIENT_SECRET")
 """The provider Secret's keys the registering init container gets (``access_provider.KEYS``)."""
 REGISTER_PROVIDER = "register-mcp-provider"
@@ -967,26 +984,40 @@ def _volume_access(
     return items
 
 
-def _volume_admission(config: BundleConfig, sandboxes: str) -> list[dict[str, object]]:
-    """The admission policy on the manager's one write: its update of a PV is admitted only
-    when the PV was Released with a runtime workspace claim of the sandbox namespace, keeps
-    that claim and its capacity, and has its reclaim policy set to Delete. RBAC cannot
-    narrow a patch of PVs to these; a mistaken or compromised manager otherwise could set
-    any volume's to Delete, research volumes included. A field the expression reads that is
-    missing is an error, which ``Fail`` turns into a refusal."""
-    account = f"system:serviceaccount:{config.namespace}:{config.name}-{MANAGER}"
-    released = " && ".join(
-        (
-            'oldObject.status.phase == "Released"',
-            "has(oldObject.spec.claimRef)",
-            "has(object.spec.claimRef)",
-            f'oldObject.spec.claimRef.namespace == "{sandboxes}"',
-            f'oldObject.spec.claimRef.name.matches("{RUNTIME_CLAIM}")',
-            "object.spec.claimRef == oldObject.spec.claimRef",
-            "object.spec.capacity == oldObject.spec.capacity",
-            'object.spec.persistentVolumeReclaimPolicy == "Delete"',
-        )
+def volume_policy_rule(sandboxes: str, claim: str) -> tuple[str, ...]:
+    """The admission policy's rule on the runtime manager's writes to PVs, one clause each: an
+    update of a PV itself (never its status, never a deletion) that was Released with a
+    runtime workspace claim of the sandbox namespace (``claim``, a pattern), whose reclaim
+    policy was Retain and becomes Delete, that is not marked to keep, and of which every
+    other field it could change stays as it was (``UNCHANGED_FIELDS``)."""
+    return (
+        'request.operation == "UPDATE"',
+        '!has(request.subResource) || request.subResource == ""',
+        'oldObject.status.phase == "Released"',
+        "has(oldObject.spec.claimRef) && has(object.spec.claimRef)",
+        f'oldObject.spec.claimRef.namespace == "{sandboxes}"',
+        f'oldObject.spec.claimRef.name.matches("{claim}")',
+        'oldObject.spec.persistentVolumeReclaimPolicy == "Retain"',
+        'object.spec.persistentVolumeReclaimPolicy == "Delete"',
+        "!has(oldObject.metadata.annotations)"
+        f' || !("{KEEP_ANNOTATION}" in oldObject.metadata.annotations)',
+        *(
+            f"has(object.{field}) == has(oldObject.{field})"
+            f" && (!has(object.{field}) || object.{field} == oldObject.{field})"
+            for field in UNCHANGED_FIELDS
+        ),
     )
+
+
+def _volume_admission(config: BundleConfig, sandboxes: str) -> list[dict[str, object]]:
+    """The admission policy on the manager's one write, which RBAC cannot narrow: of its
+    writes to PVs, it admits only the release of a Released runtime workspace volume
+    (``volume_policy_rule``). Without it a mistaken or compromised manager could set any
+    volume's reclaim policy to Delete, research volumes included, or change what else a PV
+    holds. It also matches status updates and deletions, so it holds if the rights grow; a
+    field the rule reads that is missing is an error, which ``Fail`` makes a refusal."""
+    account = f"system:serviceaccount:{config.namespace}:{config.name}-{MANAGER}"
+    released = " && ".join(f"({clause})" for clause in volume_policy_rule(sandboxes, RUNTIME_CLAIM))
     policy = _cluster_object(
         config,
         "ValidatingAdmissionPolicy",
@@ -997,8 +1028,8 @@ def _volume_admission(config: BundleConfig, sandboxes: str) -> list[dict[str, ob
                     {
                         "apiGroups": [""],
                         "apiVersions": ["v1"],
-                        "operations": ["UPDATE"],
-                        "resources": ["persistentvolumes"],
+                        "operations": ["UPDATE", "DELETE"],
+                        "resources": ["persistentvolumes", "persistentvolumes/status"],
                     }
                 ]
             },

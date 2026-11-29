@@ -9,6 +9,7 @@ import re
 import stat
 import tomllib
 from pathlib import Path
+from typing import Any
 
 import pytest
 from pydantic import ValidationError
@@ -2594,21 +2595,14 @@ def test_runtime_volumes_give_the_manager_alone_a_narrow_kubernetes_authority():
     } in egress
 
 
-def test_the_admission_policy_admits_only_a_released_runtime_volumes_release():
+def test_the_admission_policy_binds_the_managers_account_and_denies():
+    """Its rule is checked whole below (``test_the_admission_policy_is_exactly_its_rule``)."""
     items = objects(configured(with_volumes()))
     (policy,) = kinds(items, "ValidatingAdmissionPolicy")
     (binding,) = kinds(items, "ValidatingAdmissionPolicyBinding")
     assert policy["apiVersion"] == binding["apiVersion"] == "admissionregistration.k8s.io/v1"
     spec = policy["spec"]
     assert spec["failurePolicy"] == "Fail"
-    assert spec["matchConstraints"]["resourceRules"] == [
-        {
-            "apiGroups": [""],
-            "apiVersions": ["v1"],
-            "operations": ["UPDATE"],
-            "resources": ["persistentvolumes"],
-        }
-    ]
     assert spec["matchConditions"] == [
         {
             "name": "runtime-manager",
@@ -2616,23 +2610,13 @@ def test_the_admission_policy_admits_only_a_released_runtime_volumes_release():
             '"system:serviceaccount:research-test:research-runtime-manager"',
         }
     ]
-    (validation,) = spec["validations"]
-    rule = validation["expression"]
-    for clause in (
-        'oldObject.status.phase == "Released"',
-        'oldObject.spec.claimRef.namespace == "research-runtimes"',
-        'oldObject.spec.claimRef.name.matches("^workspace-.+--ss-orch-[0-9a-f]{10}$")',
-        "object.spec.claimRef == oldObject.spec.claimRef",
-        'object.spec.persistentVolumeReclaimPolicy == "Delete"',
-    ):
-        assert clause in rule
-    assert rule.count(" || ") == 0
     assert binding["spec"] == {
         "policyName": policy["metadata"]["name"],
         "validationActions": ["Deny"],
     }
     assert re.fullmatch(RUNTIME_CLAIM, "workspace-default--ss-orch-0123456789")
     assert not re.fullmatch(RUNTIME_CLAIM, "workspace-default--ss-0123456789abcdef")
+    assert not re.fullmatch(RUNTIME_CLAIM, "workspace-a/b--ss-orch-0123456789")
 
 
 def test_without_runtime_volumes_no_pod_has_kubernetes_authority():
@@ -2709,3 +2693,89 @@ def test_the_manager_looks_for_the_refusal_the_policy_gives():
     (policy,) = kinds(objects(configured(with_volumes())), "ValidatingAdmissionPolicy")
     (validation,) = policy["spec"]["validations"]
     assert validation["message"] == RUNTIME_VOLUME_POLICY_MESSAGE == FAKE_POLICY_MESSAGE
+
+
+# The admission policy's rule, whole (review S1, N2)
+
+UNCHANGED_FIELDS = (
+    "metadata.labels",
+    "metadata.annotations",
+    "metadata.finalizers",
+    "metadata.ownerReferences",
+    "spec.accessModes",
+    "spec.storageClassName",
+    "spec.mountOptions",
+    "spec.nodeAffinity",
+    "spec.csi",
+    "spec.volumeAttributesClassName",
+    "spec.claimRef",
+    "spec.capacity",
+)
+RULE = (
+    'request.operation == "UPDATE"',
+    '!has(request.subResource) || request.subResource == ""',
+    'oldObject.status.phase == "Released"',
+    "has(oldObject.spec.claimRef) && has(object.spec.claimRef)",
+    'oldObject.spec.claimRef.namespace == "research-runtimes"',
+    "oldObject.spec.claimRef.name.matches("
+    '"^workspace-[a-z0-9]([-a-z0-9]*[a-z0-9])?--ss-orch-[0-9a-f]{10}$")',
+    'oldObject.spec.persistentVolumeReclaimPolicy == "Retain"',
+    'object.spec.persistentVolumeReclaimPolicy == "Delete"',
+    "!has(oldObject.metadata.annotations)"
+    ' || !("sandbox-science.io/keep" in oldObject.metadata.annotations)',
+    *(
+        f"has(object.{field}) == has(oldObject.{field})"
+        f" && (!has(object.{field}) || object.{field} == oldObject.{field})"
+        for field in UNCHANGED_FIELDS
+    ),
+)
+"""The rule as the bundle without ``openshell_workspace`` renders it, clause by clause."""
+
+
+def policy_rule(items: list[dict]) -> str:
+    (policy,) = kinds(items, "ValidatingAdmissionPolicy")
+    (validation,) = policy["spec"]["validations"]
+    return validation["expression"]
+
+
+def test_the_admission_policy_is_exactly_its_rule():
+    assert policy_rule(objects(configured(with_volumes()))) == " && ".join(
+        f"({clause})" for clause in RULE
+    )
+
+
+@pytest.mark.parametrize("dropped", range(len(RULE)))
+def test_a_weakened_rule_fails_the_exact_check(monkeypatch: pytest.MonkeyPatch, dropped: int):
+    """Each clause is the exact check's: a rule without any one of them is not the rule."""
+    from sandbox_science.launcher import kubernetes_bundle
+
+    whole = kubernetes_bundle.volume_policy_rule
+
+    def weakened(*arguments: Any) -> tuple[str, ...]:
+        rule = whole(*arguments)
+        return rule[:dropped] + rule[dropped + 1 :]
+
+    monkeypatch.setattr(kubernetes_bundle, "volume_policy_rule", weakened)
+    assert policy_rule(objects(configured(with_volumes()))) != " && ".join(
+        f"({clause})" for clause in RULE
+    )
+
+
+def test_the_fakes_admission_keeps_the_same_fields_as_the_policy():
+    """The fake cluster's mirror of the rule, which the manager's tests run against, keeps the
+    fields the rendered rule keeps."""
+    from .cluster_support import UNCHANGED
+
+    assert tuple(f"{part}.{field}" for part, field in UNCHANGED) == UNCHANGED_FIELDS
+
+
+def test_the_admission_policy_also_matches_status_updates_and_deletions():
+    (policy,) = kinds(objects(configured(with_volumes())), "ValidatingAdmissionPolicy")
+    assert policy["spec"]["matchConstraints"]["resourceRules"] == [
+        {
+            "apiGroups": [""],
+            "apiVersions": ["v1"],
+            "operations": ["UPDATE", "DELETE"],
+            "resources": ["persistentvolumes", "persistentvolumes/status"],
+        }
+    ]

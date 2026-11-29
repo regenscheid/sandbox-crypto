@@ -36,12 +36,10 @@ from sandbox_science.contracts.workspace_checkpoint import (
 
 from .kubernetes_bundle import PRIVATE
 from .kubernetes_checkpoint import CHECKPOINT, CHECKPOINT_LABEL, checkpoint_job, restore_job
-from .kubernetes_config import BundleConfig, Checkpoint
+from .kubernetes_config import KEEP_ANNOTATION, BundleConfig, Checkpoint
 
 Runner = Callable[[Sequence[str], bytes | None], bytes]
 """Runs one command with optional standard input; its standard output, or OperationError."""
-KEEP_ANNOTATION = "sandbox-science.io/keep"
-"""On a workspace's PV or PVC: part of a recovery set, never a cleanup candidate."""
 SELECTED_NODE = "volume.kubernetes.io/selected-node"
 OPENSHELL_SEPARATOR = "--"
 """Between the segments of OpenShell's routable names: a sandbox's Kubernetes objects are
