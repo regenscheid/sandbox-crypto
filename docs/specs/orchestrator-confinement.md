@@ -317,8 +317,9 @@ holds unconsumed original chat input before admitting a replacement connection. 
 attempt whose connection closed under it is interrupted once what the host holds of it
 drained, and a root's own task ends its run, `interrupted`, its input held, whatever the
 service's looks let go of meanwhile; a connection lost rather than closed by control's
-drain is recorded as the loss of each run that ended with it, for automatic recovery
-(D100). Only the control service tells the two apart: its drain closes the channel too.
+drain is recorded as the loss of each run the service ends then and of each root its own
+task ended so as the connection closed, for automatic recovery (D100). Only the control
+service tells the two apart: its drain closes the channel too.
 Queue admission independently reconciles committed message and annotation receipts;
 a consumed input cannot start another root if its transient lease has disappeared.
 Unconsumed annotation offers remain associated with their unfinished durable work,
