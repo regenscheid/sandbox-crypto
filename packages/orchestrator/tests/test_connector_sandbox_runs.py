@@ -785,7 +785,10 @@ async def test_control_checks_and_reports_each_projects_connector(tmp_path: Path
 async def test_controls_status_lists_the_servers_named_for_each_project(tmp_path: Path) -> None:
     """CS-20, CS-21: each project's status lists the servers the deployment names for it.
     One its policy leaves out is ``not_in_policy``; one named for another project only is
-    not the project's at all, so it is not listed, registered or not."""
+    not the project's at all, so it is not listed, registered or not. A project control has
+    no registration of, never registered or unregistered since, is one whose connector is
+    down (CS-34): each of its servers is ``connector_unavailable`` since its connector went,
+    never ``not_in_policy``."""
     digest = tmp_path / "check.sha256"
     digest.write_text(hashlib.sha256(CHECK.encode()).hexdigest() + "\n")
     digest.chmod(0o600)
@@ -837,6 +840,24 @@ async def test_controls_status_lists_the_servers_named_for_each_project(tmp_path
                     "crypto": {SERVER: "served", "papers": "not_in_policy"},
                     "lattice": {SERVER: "connector_unavailable"},
                 }
+                lattice = found["lattice"]
+                assert lattice["connector"]["connected"] is False
+                assert lattice["connector"]["since"] is not None
+                assert lattice["servers"][SERVER]["since"] == lattice["connector"]["since"]
+                # Unregistered, as an owner's fence leaves it: down since then, its
+                # connection draining, and none of its servers out of its policy.
+                crypto_file.unlink()
+                response = await client.get(
+                    "/mcp-status", headers={"Authorization": "Bearer " + CHECK}
+                )
+                fenced = (await response.json())["projects"]["crypto"]
+                assert {name: item["state"] for name, item in fenced["servers"].items()} == {
+                    SERVER: "connector_unavailable",
+                    "papers": "connector_unavailable",
+                }
+                assert fenced["connector"]["connected"] is False
+                assert fenced["connector"]["since"] is not None
+                assert fenced["servers"][SERVER]["since"] == fenced["connector"]["since"]
             finally:
                 await crypto.close()
                 await session.close()

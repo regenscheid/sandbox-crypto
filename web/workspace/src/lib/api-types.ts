@@ -208,6 +208,8 @@ export interface CallRow {
 export interface CanaryRow {
   server: string;
   canary: McpCanary | null;
+  state: "served" | "not_in_policy" | "connector_unavailable" | null;
+  since: string | null;
 }
 
 /** One soft cap of one work and what it has used, cumulative across its attempts. */
@@ -1844,6 +1846,7 @@ export interface McpConnector {
   connected: boolean;
   since: string | null;
   draining: McpDraining[];
+  more_draining: number;
 }
 
 /** A superseded connection of the project's connector, still in use. */
@@ -1885,6 +1888,7 @@ export interface McpServiceView {
   canary: McpCanary | null;
   state: "served" | "not_in_policy" | "connector_unavailable" | null;
   since: string | null;
+  unlisted: boolean;
 }
 
 /** A project's memory as the Memory page shows it: the accepted entries in order. */

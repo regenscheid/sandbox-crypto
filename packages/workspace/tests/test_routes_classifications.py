@@ -495,8 +495,9 @@ async def test_on_connector_sandboxes_each_project_reviews_its_own_services(
     aiohttp_client: ClientFactory, aiohttp_server: ServerFactory, state_dir: Path, static_dir: Path
 ) -> None:
     """The review stays per project, over the services control's status names for it: p1
-    reviews papers and web, p2 papers alone, though the worker classifies web for it too;
-    while control cannot be asked, no service is reviewed."""
+    reviews papers and web, p2 papers alone, though the worker classifies web for it too.
+    While control cannot be asked, the list and each service's routes say so (503), as the
+    check and the settings do, never that the project has no service."""
     fake = FakeClassifications()
     control, checks = await fake_control(aiohttp_server)
     client = await workspace(
@@ -524,5 +525,19 @@ async def test_on_connector_sandboxes_each_project_reviews_its_own_services(
     assert ("classifications", "p2") in fake.calls
     control.down = True
     calls = len(fake.calls)
-    assert await reviewed("p1") == []
-    assert len(fake.calls) == calls  # nothing to ask the worker for
+    said = await error_of(
+        await client.get("/api/v0/projects/p1/classifications"), 503, "unavailable"
+    )
+    assert said["message"] == "control cannot be asked which services this project gets"
+    for path in (
+        "/mcp-services/papers/classification",
+        "/mcp-services/papers/classification/drafts",
+    ):
+        await error_of(await client.get("/api/v0/projects/p1" + path), 503, "unavailable")
+    accept = await client.post(
+        "/api/v0/projects/p1/mcp-services/papers/drift/accept",
+        json={"reason": "Reviewed", "operation_id": "op-d", "listings": []},
+        headers=origin(client),
+    )
+    await error_of(accept, 503, "unavailable")
+    assert len(fake.calls) == calls  # nothing asked of the worker meanwhile

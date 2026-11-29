@@ -151,12 +151,15 @@ function figures(window: '24h' | '7d'): ProjectMonitor {
       ],
     },
     model_cost: COST,
+    // The direct path's: no state of control's beside them.
     canaries: [
       {
         server: 'papers',
         canary: { at: '2026-10-25T11:48:00Z', status: 'listed', tool_count: 12, elapsed_ms: 340 },
+        state: null,
+        since: null,
       },
-      { server: 'web', canary: null },
+      { server: 'web', canary: null, state: null, since: null },
     ],
     canaries_unavailable: null,
     network_drops: "Network-policy drops are not available: the sandboxes' logs carry none yet.",
@@ -316,15 +319,19 @@ it("counts the child environments' seeding beside the spend", async () => {
 
 it("lists each project's own canaries by service, and says why when there are none", async () => {
   // Two connector projects in different states, one no connector serves, and one whose
-  // services control cannot be asked for (CS-20).
+  // services control cannot be asked for (CS-20). Each row says the service's state:
+  // p1's papers served and its web out of its policy, with no canary; p2's connector down,
+  // as while control has it unregistered.
   const canaries: Record<string, Pick<ProjectMonitor, 'canaries' | 'canaries_unavailable'>> = {
     p1: {
       canaries: [
         {
           server: 'papers',
           canary: { at: '2026-10-25T11:48:00Z', status: 'listed', tool_count: 12, elapsed_ms: 340 },
+          state: 'served',
+          since: '2026-10-25T10:00:00Z',
         },
-        { server: 'web', canary: null },
+        { server: 'web', canary: null, state: 'not_in_policy', since: null },
       ],
       canaries_unavailable: null,
     },
@@ -338,6 +345,8 @@ it("lists each project's own canaries by service, and says why when there are no
             tool_count: null,
             elapsed_ms: 8,
           },
+          state: 'connector_unavailable',
+          since: '2026-10-25T11:30:00Z',
         },
       ],
       canaries_unavailable: null,
@@ -363,11 +372,12 @@ it("lists each project's own canaries by service, and says why when there are no
   await settle();
   const listed = texts(first, '.canaries li');
   expect(listed).toHaveLength(2);
-  expect(listed[0]).toContain('papers: listed 12 minutes ago');
-  expect(listed[1]).toContain('web: none recorded');
+  expect(listed[0]).toContain('papers: served · listed 12 minutes ago');
+  expect(listed[1]).toContain("web: not in this project's policy · no canary");
   const away = texts(second, '.canaries li');
   expect(away).toHaveLength(1);
-  expect(away[0]).toContain('papers: unavailable 2 minutes ago · 8 ms');
+  expect(away[0]).toContain('papers: connector down since');
+  expect(away[0]).toContain('· unavailable 2 minutes ago · 8 ms');
   expect(none.querySelector('.canaries')).toBeNull();
   expect(none.querySelector('[aria-labelledby="monitor-canaries"]')!.textContent).toContain(
     'No MCP services are configured for this project.',

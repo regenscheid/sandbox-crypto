@@ -21,6 +21,9 @@ runs'). Each project's checks run one at a time, as control runs them.
 for it, each ``served``, ``not_in_policy`` or ``connector_unavailable``, and the project's
 connection. The views share one read of it for ``STATUS_INTERVAL`` seconds, each shown
 with the time it was read; a read that fails says why, and nothing older stands in for it.
+Each project's entry is read apart, so that one the workspace cannot read leaves the
+others' readable, and of a project's superseded connections at most ``MAX_DRAINING`` are
+listed, the rest counted.
 
 The MCP proxy, through which this check listed until it retired (2026-10-26), also served
 each server's tools and policy summary (``/metadata/{server}``); the view now reads the
@@ -30,23 +33,39 @@ latest listing reported, from the worker (``mcp_services``).
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Final, Literal
+from typing import Final, Literal, cast
 from urllib.parse import urlsplit
 
 import aiohttp
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    ValidationError,
+    model_validator,
+)
 
 from sandbox_science.contracts import Contract, Identifier
+from sandbox_science.orchestrator.confinement.canaries import MARGIN
+from sandbox_science.orchestrator.mcp_canaries import LIST_SECONDS
 from sandbox_science.orchestrator.transport_tls import client_tls
 
-CHECK_SECONDS: Final = 25.0
-"""The control service's bound on one check (20 s) and a margin for the connection."""
+CONNECTION_SECONDS: Final = 5.0
+"""The margin the workspace allows beyond control's own bounds, for the connection."""
+CHECK_SECONDS: Final = 2 * LIST_SECONDS + MARGIN + CONNECTION_SECONDS
+"""The bound on one check, longer than control's longest, so that the workspace never
+gives up before control answers: on connector sandboxes control waits up to
+``LIST_SECONDS`` for a slot of the project's connector, then the listing's
+``LIST_SECONDS`` and its ``MARGIN`` (on the direct path the listing alone)."""
 CHECK_INTERVAL: Final = 30.0
 """Seconds before a server may be checked again; a check asked sooner answers the last."""
 STATUS_SECONDS: Final = 5.0
@@ -63,9 +82,19 @@ MAX_PROJECTS: Final = 128
 MAX_SERVERS: Final = 64
 """Servers a status may name for one project: control's bound on a connector's."""
 MAX_DRAINING: Final = 64
-"""Superseded connections of one project a status may name."""
+"""Superseded connections of one project a status lists; any more are counted."""
 _TOKEN: Final = re.compile(r"[\x21-\x7e]{32,256}")
-_LOOPBACK: Final = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _loopback(host: str) -> bool:
+    """Whether ``host`` is this computer: ``localhost`` or a loopback address (127.0.0.0/8,
+    ``::1``), any of which a host's control may listen on."""
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 class AvailabilityCheck(Contract):
@@ -103,6 +132,27 @@ class ConnectorConnection(_Answer):
     connected: bool
     since: AwareDatetime | None = None
     draining: tuple[DrainingConnection, ...] = Field(default=(), max_length=MAX_DRAINING)
+    """The first ``MAX_DRAINING`` of them, as control lists them."""
+    more_draining: int = Field(default=0, ge=0)
+    """How many more control named: counted, not listed."""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _bounded(cls, value: object) -> object:
+        """Past ``MAX_DRAINING`` superseded connections, the rest are counted, so that a
+        project with many still has its page."""
+        if not isinstance(value, dict):
+            return value
+        found = cast(dict[str, object], value)
+        draining = found.get("draining")
+        if not isinstance(draining, list) or len(cast(list[object], draining)) <= MAX_DRAINING:
+            return found
+        listed = cast(list[object], draining)
+        return {
+            **found,
+            "draining": listed[:MAX_DRAINING],
+            "more_draining": len(listed) - MAX_DRAINING,
+        }
 
 
 class ServerState(_Answer):
@@ -121,10 +171,19 @@ class ProjectStatus(_Answer):
     servers: dict[Identifier, ServerState] = Field(max_length=MAX_SERVERS)
 
 
-class ConnectorsStatus(_Answer):
-    """``GET /mcp-status``: each connector project's connector and servers."""
+class _Projects(_Answer):
+    """``GET /mcp-status`` as first read: each project's entry, read apart afterwards."""
 
-    projects: dict[Identifier, ProjectStatus] = Field(max_length=MAX_PROJECTS)
+    projects: dict[Identifier, JsonValue] = Field(max_length=MAX_PROJECTS)
+
+
+@dataclass(frozen=True)
+class ConnectorsStatus:
+    """``GET /mcp-status``: each connector project's connector and servers, and the
+    projects whose entries the workspace could not read."""
+
+    projects: Mapping[str, ProjectStatus]
+    unreadable: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -164,13 +223,15 @@ class AvailabilityClient:
         *,
         interval: float = CHECK_INTERVAL,
         status_interval: float = STATUS_INTERVAL,
+        check_seconds: float = CHECK_SECONDS,
+        status_seconds: float = STATUS_SECONDS,
         clock: Callable[[], float] = time.monotonic,
         ca_file: Path | None = None,
     ) -> None:
         parts = urlsplit(url)
         if parts.scheme not in ("http", "https") or not parts.hostname:
             raise ValueError("the control service's address is an http or https URL")
-        if parts.scheme == "http" and parts.hostname not in _LOOPBACK:
+        if parts.scheme == "http" and not _loopback(parts.hostname):
             raise ValueError("the control service is reached over https, or http on loopback")
         if parts.username is not None or parts.query or parts.fragment:
             raise ValueError("the control service's address has no credentials or query")
@@ -183,6 +244,7 @@ class AvailabilityClient:
         self.checks: dict[tuple[str, str], AvailabilityCheck] = {}
         """Each project's servers' last check, by project and server."""
         self._interval, self._status_interval, self._clock = interval, status_interval, clock
+        self._check_seconds, self._status_seconds = check_seconds, status_seconds
         self._asked: dict[tuple[str, str], float] = {}
         self._checking: dict[str, asyncio.Lock] = {}
         self._reading = asyncio.Lock()
@@ -223,7 +285,7 @@ class AvailabilityClient:
     async def _ask(self, project: str, server: str) -> _Checked:
         try:
             async with (
-                self._session(CHECK_SECONDS) as http,
+                self._session(self._check_seconds) as http,
                 http.post(
                     self.url + "/mcp-check",
                     json={"server": server, "project": project},
@@ -244,7 +306,7 @@ class AvailabilityClient:
         at = datetime.now(UTC)
         try:
             async with (
-                self._session(STATUS_SECONDS) as http,
+                self._session(self._status_seconds) as http,
                 http.get(
                     self.url + "/mcp-status",
                     headers={"Authorization": "Bearer " + self._token},
@@ -261,8 +323,17 @@ class AvailabilityClient:
         if raw is None:
             return StatusRead(at, unavailable="control's answer exceeds its bound")
         try:
-            return StatusRead(at, ConnectorsStatus.model_validate_json(raw))
+            listed = _Projects.model_validate_json(raw)
         except ValidationError:
             return StatusRead(
                 at, unavailable="control's answer is not a status the workspace reads"
             )
+        # Each project's entry apart: one the workspace cannot read is that project's alone.
+        projects: dict[str, ProjectStatus] = {}
+        unreadable: set[str] = set()
+        for project, entry in listed.projects.items():
+            try:
+                projects[project] = ProjectStatus.model_validate(entry)
+            except ValidationError:
+                unreadable.add(project)
+        return StatusRead(at, ConnectorsStatus(projects, frozenset(unreadable)))

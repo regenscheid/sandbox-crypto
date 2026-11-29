@@ -415,7 +415,12 @@ it('keeps two projects in different states apart, and a check names its own proj
   const second = await show('p2');
   expect(rows(first)).toEqual(['papers Served', 'web Not in policy']);
   expect(rows(second)).toEqual(['papers Connector unavailable']);
-  expect(text(second, '.mcp-connection')).toContain('not connected since');
+  expect(text(second, '.mcp-connection')).toContain("This project's connector is down since");
+  expect(text(second, '.mcp-connection')).toContain('its runs wait for it');
+  // A connector that is down is control's to answer for: the check is offered, and says so.
+  expect(second.textContent).toContain(
+    "This project's connector is down: a check asks control, which answers unavailable",
+  );
   expect(text(second, '.mcp-state')).toContain('State: connector unavailable since');
   expect(second.querySelector('.mcp-draining')).toBeNull();
   expect(second.textContent).not.toContain('web');
@@ -450,9 +455,9 @@ it('says when control cannot be asked, and shows nothing in place of its word', 
     },
   });
   const target = await show('p1');
-  expect(text(target, '.mcp-connection')).toContain(
-    'Control cannot be asked which services this project gets: control cannot be reached.',
-  );
+  const said = text(target, '.mcp-connection')!;
+  expect(said).toContain('Control cannot be asked which services this project gets (');
+  expect(said).toContain('): control cannot be reached.'); // when it was asked, and why not
   expect(target.querySelector('.mcp-connection')?.getAttribute('role')).toBe('status');
   expect(rows(target)).toEqual([]);
   expect(text(target, '.mcp-list')).toContain(
@@ -476,7 +481,7 @@ it('says a project whose policy leaves every service out has no connector', asyn
   const target = await show('p4');
   expect(rows(target)).toEqual(['papers Not in policy']);
   expect(text(target, '.mcp-connection')).toContain(
-    "This project's connector: none, since its policy leaves every service out",
+    'This project has no connector: its policy leaves every service out',
   );
   expect(
     [...target.querySelectorAll<HTMLButtonElement>('button')].find(
@@ -492,7 +497,7 @@ it('says when the deployment names no service for a project', async () => {
   expect(rows(target)).toEqual([]);
   expect(target.querySelector('.mcp-connection')).toBeNull();
   expect(text(target, '.mcp-list')).toContain(
-    'No MCP services are configured for this project: its runs are offered none.',
+    'This project has no connector: the deployment names no MCP service for it, so its runs are offered none.',
   );
 });
 
@@ -535,4 +540,123 @@ it("shows a direct-path site's services as before, with no state of control's", 
   ]);
   const other = await show('p2');
   expect(text(other, '.mcp-list')).toContain('No MCP services are configured for this project');
+});
+
+it('after a check that control cannot be asked for, no older state stays shown', async () => {
+  // Control's word, or none: a refused check reads the state again (CS-20).
+  vi.stubGlobal('innerWidth', 1400);
+  let reachable = true;
+  const UNKNOWN = {
+    ...BASE,
+    project_id: 'p1',
+    checks: false,
+    path: 'unknown',
+    status_at: STATUS_AT,
+    status_unavailable: 'control cannot be reached',
+    connector: null,
+    services: [],
+  };
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (url: string, options?: RequestInit) => {
+      if (options?.method === 'POST') {
+        reachable = false;
+        return new Response(
+          JSON.stringify({
+            error: {
+              kind: 'unavailable',
+              message: 'control cannot be asked which services this project gets',
+            },
+          }),
+          { status: 503 },
+        );
+      }
+      if (/\/mcp-services$/.test(url))
+        return new Response(JSON.stringify(reachable ? PROJECTS.p1 : UNKNOWN));
+      return new Response(JSON.stringify({}));
+    }),
+  );
+  const target = await show('p1');
+  expect(target.querySelector('.mcp-row .state')?.textContent).toBe('Served');
+  [...target.querySelectorAll<HTMLButtonElement>('button')]
+    .find((item) => item.textContent === 'Check availability')!
+    .click();
+  await settle();
+  expect(target.textContent).toContain('control cannot be asked');
+  // The state read before control went away is not shown.
+  expect(target.querySelector('.mcp-row .state')?.textContent).toBeUndefined();
+  expect(target.textContent).not.toContain('connected since');
+});
+
+it('lists a service the workspace was not given by its name, and counts the draining', async () => {
+  vi.stubGlobal('innerWidth', 1400);
+  serve({
+    p1: {
+      ...BASE,
+      project_id: 'p1',
+      path: 'connectors',
+      status_at: STATUS_AT,
+      connector: {
+        connected: true,
+        since: '2026-11-29T10:00:00Z',
+        draining: [{ since: '2026-11-29T09:58:00Z', requests: 1 }],
+        more_draining: 3,
+      },
+      services: [
+        {
+          ...SERVICE,
+          name: 'notes',
+          purpose: '',
+          state: 'served',
+          since: '2026-11-29T10:00:00Z',
+          unlisted: true,
+        },
+      ],
+    },
+  });
+  const target = await show('p1');
+  expect(rows(target)).toEqual(['notes Served']);
+  expect(text(target, '.mcp-row')).toContain(
+    "Not given to this workspace: control's status names it",
+  );
+  expect(text(target, '.mcp-detail')).toContain(
+    'this workspace was not given it, so no purpose is known',
+  );
+  expect(text(target, '.mcp-draining')).toContain('draining: 1 request in flight.');
+  expect(text(target, '.mcp-draining')).toContain('And 3 more superseded connections draining.');
+});
+
+it("reads control's state again every 30 seconds while shown, and marks it stale meanwhile", async () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
+  vi.setSystemTime(new Date('2026-11-29T10:05:10Z'));
+  try {
+    vi.stubGlobal('innerWidth', 1400);
+    let up = true;
+    const asked: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        asked.push(url);
+        if (!/\/mcp-services$/.test(url)) return new Response(JSON.stringify({}));
+        if (!up) return new Response('', { status: 502 });
+        return new Response(JSON.stringify(PROJECTS.p1));
+      }),
+    );
+    const target = await show('p1');
+    const reads = () => asked.filter((url) => url.endsWith('/mcp-services')).length;
+    expect(reads()).toBe(1);
+    expect(text(target, '.mcp-connection')).not.toContain('stale');
+    up = false; // the workspace server is away: what it read last stays, marked stale
+    vi.advanceTimersByTime(30_000);
+    await settle();
+    expect(reads()).toBe(2);
+    expect(text(target, '.mcp-connection')).not.toContain('stale');
+    vi.advanceTimersByTime(30_000);
+    await settle();
+    expect(reads()).toBe(3);
+    expect(text(target, '.mcp-connection')).toContain(', stale: it could not be read again since');
+    expect(target.textContent).toContain('Inventory refresh failed');
+  } finally {
+    vi.useRealTimers();
+  }
 });

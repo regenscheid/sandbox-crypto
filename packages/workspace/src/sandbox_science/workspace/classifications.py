@@ -23,7 +23,9 @@ Routes (``…`` is ``/api/v0/projects/{project}``):
   worker's ``X-Classification-*`` headers, to check in.
 
 Accepting a draft and re-accepting after drift are admin-only actions (identity.py, D104):
-with an admin group configured, only its members may take them.
+with an admin group configured, only its members may take them. While control cannot be
+asked which services the project gets, every route answers that it cannot (503), as the
+check and the settings do, rather than that the project has none.
 
 A write's ``operation_id`` goes to the worker, which keeps the receipt: the same request
 again answers the first result; another request under that ID is a conflict, which the
@@ -54,7 +56,7 @@ from sandbox_science.orchestrator.worker_client import ClassificationExport, Wor
 
 from .context import CONTEXT, identifier, json_answer, json_body, no_query
 from .identity import require_admin
-from .mcp_services import service_names
+from .mcp_services import UNKNOWN, project_services
 from .requests import dumps
 
 PROJECT: Final = "/api/v0/projects/{project}"
@@ -163,8 +165,12 @@ def _source(request: web.Request) -> ClassificationSource:
 
 
 async def _configured(request: web.Request, project: str) -> frozenset[str]:
-    """The services named for the project (``mcp_services.project_services``)."""
-    return frozenset(await service_names(request, project))
+    """The services named for the project (``mcp_services.project_services``); 503 while
+    control cannot be asked which they are."""
+    found = await project_services(request, project)
+    if found.path == "unknown":
+        raise ProjectError(ErrorKind.UNAVAILABLE, UNKNOWN)
+    return frozenset(item.name for item in found.services)
 
 
 async def _service(request: web.Request) -> tuple[str, str]:

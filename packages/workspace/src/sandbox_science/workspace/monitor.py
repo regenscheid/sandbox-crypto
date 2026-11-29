@@ -12,8 +12,10 @@
   and the project's cost figures as its page shows them (``model_cost``);
 - the latest scheduled canary of each MCP service named for the project, as the MCP
   services view reads it: the project's own, listed through its connector, on connector
-  sandboxes (``canaries_unavailable`` says why none is listed while control cannot be
-  asked which services the project gets), and the direct path's for its project.
+  sandboxes, each beside the service's state as control's status gives it
+  (``canaries_unavailable`` says why none is listed while control cannot be asked which
+  services the project gets), and the direct path's for its project. A service out of the
+  project's policy has none.
 
 Network-policy drops are not available: the sandboxes' logs carry none yet. Everything is
 platform data, counted by code; the route reads and never writes.
@@ -23,7 +25,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, datetime
-from typing import Final, Protocol, cast
+from typing import Final, Literal, Protocol, cast
 
 from aiohttp import web
 from pydantic import Field
@@ -86,7 +88,13 @@ class MonitorSpend(Contract):
 class CanaryRow(Contract):
     server: Identifier
     canary: McpCanary | None
-    """Null when the deployment recorded none of the project's for the service."""
+    """Null when the deployment recorded none of the project's for the service, or the
+    project's policy leaves it out."""
+    state: Literal["served", "not_in_policy", "connector_unavailable"] | None = None
+    """On connector sandboxes, the service's state for the project as control's status
+    says it; null on the direct path."""
+    since: datetime | None = None
+    """With ``state``: since when the project's connector has been connected, or none has."""
 
 
 class ProjectMonitor(Contract):
@@ -170,10 +178,17 @@ def _records(
     context = request.app[CONTEXT]
     context.projects.get(project)
     latest = latest_canaries(CanaryStore.of(context.documents), project, found)
-    canaries = [
-        CanaryRow(server=item.name, canary=canary_view(latest.get(item.name)))
-        for item in found.services
-    ]
+    canaries: list[CanaryRow] = []
+    for item in found.services:
+        state = found.state(item.name)
+        canaries.append(
+            CanaryRow(
+                server=item.name,
+                canary=canary_view(latest.get(item.name)),
+                state=state.state if state is not None else None,
+                since=state.since if state is not None else None,
+            )
+        )
     return (
         _spend(RunState(context.projects), project, since),
         model_cost(context.projects, project),
@@ -220,8 +235,6 @@ async def monitor(request: web.Request) -> web.Response:
         spend=spend,
         model_cost=cost,
         canaries=canaries,
-        canaries_unavailable=found.read.unavailable
-        if found.path == "unknown" and found.read is not None
-        else None,
+        canaries_unavailable=found.unavailable,
     )
     return json_answer(dumps(answer.model_dump(mode="json")))

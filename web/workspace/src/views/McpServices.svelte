@@ -1,9 +1,11 @@
 <!-- SPDX-License-Identifier: MIT -->
 <!-- The services named for the project: on connector sandboxes those control's status
-     names, each in control's state, with the project's connection (CS-20); on the direct
-     path its one project's. Viewing reads the project's client's latest reported listing,
-     kept by the worker (D98); only an explicit check lists a service, through that client,
-     in the project's name. -->
+     names, each in control's state, with the project's connection (CS-20), read again
+     every 30 seconds while the page is shown; on the direct path its one project's.
+     Viewing reads the project's client's latest reported listing, kept by the worker
+     (D98); only an explicit check lists a service, through that client, in the project's
+     name. A project with no connector (none named for it, or its policy leaving every
+     service out) is told apart from one whose connector is down. -->
 <script lang="ts">
   import { untrack, onMount } from 'svelte';
   import { browserState } from '../lib/browserState';
@@ -38,12 +40,21 @@
     Math.min(Number(kept.width) || 460, Math.max(320, Math.floor(window.innerWidth / 2))),
   );
   let toolSearch = $state(kept.toolSearch ?? '');
+  /** Longer than the workspace's bound on a check (``CHECK_SECONDS``, 40 s), itself longer
+   *  than control's, so that the page waits for control's answer. */
+  const CHECK_DEADLINE_MS = 45_000;
+  /** How often control's state is read again while the page is shown. */
+  const REFRESH_MS = 30_000;
   let checking = $state(false);
+  let checkError = $state<unknown>(null);
   let now = $state(Date.now());
   onMount(() => {
     const timer = setInterval(() => {
       now = Date.now();
-    }, 30_000);
+      // Control's word changes: its state is read again, unless a check will read it.
+      const controls = shown?.path === 'connectors' || shown?.path === 'unknown';
+      if (controls && !checking && document.visibilityState !== 'hidden') void load();
+    }, REFRESH_MS);
     return () => clearInterval(timer);
   });
   $effect(() => {
@@ -57,20 +68,26 @@
     });
   });
   const stale = (at: string | null | undefined) => !at || now - Date.parse(at) > 300_000;
+  /** Control's state shown was read more than two refreshes ago: the reads since failed. */
+  const statusStale = $derived(
+    shown?.status_at != null && now - Date.parse(shown.status_at) > 2 * REFRESH_MS,
+  );
   async function check() {
     if (!current || checking) return;
     checking = true;
+    checkError = null;
     try {
       await post(
         `/projects/${encodeURIComponent(projectId)}/mcp-services/${encodeURIComponent(current.name)}/check`,
         {},
-        { deadlineMs: 30_000 },
+        { deadlineMs: CHECK_DEADLINE_MS },
       );
-      await load();
     } catch (caught) {
-      error = caught;
+      checkError = caught;
     } finally {
       checking = false;
+      // Control's word, or none: whatever the check answered, the state is read again.
+      await load();
     }
   }
   let viewportWidth = $state(window.innerWidth);
@@ -94,7 +111,8 @@
    *  states are control's; on the direct path the agent runtime's own client does. */
   const connectors = $derived(shown?.path === 'connectors');
   const client = $derived(connectors ? "this project's connector" : "the agent runtime's client");
-  /** Every service named for the project is out of its policy: it has no connector. */
+  /** Every service named for the project is out of its policy: it has no connector, which
+   *  is not the same as a connector that is down. */
   const noneServed = $derived(
     connectors && services.every((service) => service.state === 'not_in_policy'),
   );
@@ -190,17 +208,21 @@
   <p role="status">Inventory refresh failed; any retained observation is previous data.</p>
   <button type="button" onclick={() => void load()}>Retry inventory</button>
 {/if}
+{#if checkError}<p class="check-refused">The availability check was refused:</p>
+  <ErrorMessage error={checkError} />{/if}
 {#if shown === null}<p class="muted">Loading…</p>
 {:else}
   {#if shown.path === 'connectors' && shown.connector}
     {@const connector = shown.connector}
     <p class="mcp-connection">
-      This project's connector: {noneServed
-        ? 'none, since its policy leaves every service out: its runs are offered none'
+      {noneServed
+        ? 'This project has no connector: its policy leaves every service out, so its runs are offered none'
         : connector.connected
-          ? `connected since ${formatTime(connector.since)}`
-          : `not connected${connector.since ? ` since ${formatTime(connector.since)}` : ''}: its services are unavailable until it connects`}
-      · control's status at {formatTime(shown.status_at)}.
+          ? `This project's connector: connected since ${formatTime(connector.since)}`
+          : `This project's connector is down${connector.since ? ` since ${formatTime(connector.since)}` : ''}: its runs wait for it, and its services are unavailable until it connects`}
+      · control's status at {formatTime(shown.status_at)}{statusStale
+        ? ', stale: it could not be read again since'
+        : ''}.
     </p>
     {#if connector.draining.length}
       <ul class="mcp-draining">
@@ -210,11 +232,14 @@
             {item.requests === 1 ? 'request' : 'requests'} in flight.
           </li>
         {/each}
+        {#if connector.more_draining}<li>
+            And {connector.more_draining} more superseded connections draining.
+          </li>{/if}
       </ul>
     {/if}
   {:else if shown.path === 'unknown'}
     <p class="problem mcp-connection" role="status">
-      Control cannot be asked which services this project gets: {shown.status_unavailable ??
+      Control cannot be asked which services this project gets ({formatTime(shown.status_at)}): {shown.status_unavailable ??
         'it did not say why'}. Their states are unknown, and nothing older is shown in their place.
     </p>
   {/if}
@@ -255,7 +280,13 @@
                 >Off</span
               >{/if}<span class="state">{stateText(service)}</span></span
           >
-          <span>{service.purpose ? visible(service.purpose) : 'No purpose configured'}</span>
+          <span
+            >{service.unlisted
+              ? "Not given to this workspace: control's status names it for this project"
+              : service.purpose
+                ? visible(service.purpose)
+                : 'No purpose configured'}</span
+          >
           {#if service.observation}<small class="muted"
               >Observed {formatTime(service.observation.at)}</small
             >{/if}
@@ -265,7 +296,9 @@
             ? 'No services match these filters.'
             : shown.path === 'unknown'
               ? 'The services named for this project are unknown while control cannot be asked.'
-              : 'No MCP services are configured for this project: its runs are offered none.'}
+              : shown.status_at
+                ? 'This project has no connector: the deployment names no MCP service for it, so its runs are offered none.'
+                : 'No MCP services are configured for this project: its runs are offered none.'}
         </p>{/each}
     </section>
     <PaneResizer bind:width {maxWidth} label="Resize MCP service details" />
@@ -273,7 +306,13 @@
       {#if current}
         <span class="eyebrow">Configured service</span>
         <h2>{visible(current.name)}</h2>
-        <p>{current.purpose ? visible(current.purpose) : 'No purpose configured.'}</p>
+        <p>
+          {current.unlisted
+            ? "Control's status names this service for the project, but this workspace was not given it, so no purpose is known."
+            : current.purpose
+              ? visible(current.purpose)
+              : 'No purpose configured.'}
+        </p>
         {#if settings}
           <div class="connector-switch">
             <span
@@ -305,7 +344,7 @@
               ? `served by this project's connector${current.since ? `, connected since ${formatTime(current.since)}` : ''}`
               : current.state === 'not_in_policy'
                 ? "not in this project's policy: its policy revision in force does not declare it, or the floor or the pool ceiling rules it out, so its connector does not serve it"
-                : `connector unavailable${current.since ? ` since ${formatTime(current.since)}` : ''}: this project's connector sandbox is not connected`}
+                : `connector unavailable${current.since ? ` since ${formatTime(current.since)}` : ''}: this project's connector is down`}
             · control's status at {formatTime(shown.status_at)}.
           </p>
         {/if}
@@ -334,10 +373,14 @@
           {!shown.checks
             ? 'The availability check is not configured in this workspace.'
             : current.state === 'not_in_policy'
-              ? "This project's connector does not serve the service: there is nothing to check."
-              : connectors
-                ? "A check asks this project's connector sandbox to initialize and list the service's tools, never to call one; it needs the connector connected."
-                : "A check asks the agent runtime's client to initialize and list the service's tools, never to call one; it needs the runtime connected."}
+              ? noneServed
+                ? 'This project has no connector: there is nothing to check.'
+                : "This project's connector does not serve the service: there is nothing to check."
+              : current.state === 'connector_unavailable'
+                ? "This project's connector is down: a check asks control, which answers unavailable until the connector connects."
+                : connectors
+                  ? "A check asks this project's connector sandbox to initialize and list the service's tools, never to call one; it needs the connector connected."
+                  : "A check asks the agent runtime's client to initialize and list the service's tools, never to call one; it needs the runtime connected."}
           A listing does not prove a particular tool call will succeed. Observations become stale after
           five minutes. The canary is the deployment's scheduled listing of the same kind, when it runs
           canaries.

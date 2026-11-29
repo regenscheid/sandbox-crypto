@@ -15,12 +15,17 @@ from typing import Any
 from aiohttp.test_utils import TestClient
 
 from sandbox_science.contracts.classifications import ListedToolView, ReportedListing
+from sandbox_science.orchestrator.mcp_canaries import CanaryResult, CanaryStore
 from sandbox_science.orchestrator.projects import ProjectStore
-from sandbox_science.workspace.mcp_services import McpInventory, ServiceConfig
+from sandbox_science.workspace.mcp_metadata import MAX_DRAINING
+from sandbox_science.workspace.mcp_services import UNREADABLE, McpInventory, ServiceConfig
+from sandbox_science.workspace.monitor import ProjectMonitor
 
 from .authentik_support import ADMINS, USERS, Authentik, as_user
 from .route_support import (
+    AWAY_SINCE,
     CHECK_TOKEN,
+    CONNECTOR_STATUS,
     FakeControl,
     ServerFactory,
     error_of,
@@ -678,3 +683,187 @@ async def test_each_projects_settings_name_its_own_services(
     )
     assert (await changed.json())["disabled"] == ["web"]
     assert (await (await client.get(path.format("p2"))).json())["disabled"] == []
+
+
+async def test_a_service_out_of_the_projects_policy_shows_no_canary(
+    aiohttp_client: ClientFactory, aiohttp_server: ServerFactory, state_dir: Path, static_dir: Path
+) -> None:
+    """p1's web was served and its canaries listed it; its policy then left it out, so
+    control's status says ``not_in_policy`` and gives it no canary. Neither its page nor
+    the Monitor shows its last ``listed`` canary beside that state, which would read as
+    its health."""
+    store = ProjectStore(state_dir)
+    when = datetime.now(UTC) - timedelta(hours=3)
+    CanaryStore(store.control).record(
+        CanaryResult("web", when, "listed", 12, "d" * 64, 340, None, "p1")
+    )
+    store.close()
+    _, checks = await fake_control(aiohttp_server)
+    client = await workspace(
+        aiohttp_client, state_dir, static_dir, mcp_inventory=DEPLOYMENT, mcp_checks=checks
+    )
+    inventory, _ = await inventory_of(client, "p1")
+    web_service = next(item for item in inventory.services if item.name == "web")
+    monitor = ProjectMonitor.model_validate(
+        await (await client.get("/api/v0/projects/p1/monitor")).json()
+    )
+    row = next(item for item in monitor.canaries if item.server == "web")
+    assert web_service.state == "not_in_policy"
+    assert (web_service.canary, row.canary) == (None, None)
+    assert row.state == "not_in_policy"
+
+
+async def test_a_connector_control_has_not_registered_is_down_never_out_of_policy(
+    aiohttp_client: ClientFactory, aiohttp_server: ServerFactory, state_dir: Path, static_dir: Path
+) -> None:
+    """A connector project control has no registration of, as while its owner fences it or
+    before its first connector registers, is one whose connector is down (CS-34): control's
+    own status says each of its services is ``connector_unavailable`` since its connector
+    went. Its page says so, with since when, and so does each of the Monitor's rows; its
+    check is control's to answer, never refused as a project with no connector."""
+    from sandbox_science.orchestrator.confinement.server import (
+        ConnectorStatus,
+        McpStatus,
+        ProjectStatus,
+        ServerStatus,
+    )
+
+    away = datetime(2026, 11, 29, 9, tzinfo=UTC)
+    down = ServerStatus(state="connector_unavailable", since=away)
+    status = McpStatus(
+        projects={
+            "p1": ProjectStatus(
+                connector=ConnectorStatus(connected=False, since=away),
+                servers={"papers": down, "web": down},
+            )
+        }
+    )
+    control, checks = await fake_control(aiohttp_server, status.model_dump(mode="json"))
+    control.unregistered.add("p1")
+    client = await workspace(
+        aiohttp_client, state_dir, static_dir, mcp_inventory=DEPLOYMENT, mcp_checks=checks
+    )
+    found, _ = await inventory_of(client, "p1")
+    assert found.path == "connectors"
+    assert [(item.name, item.state, item.since) for item in found.services] == [
+        ("papers", "connector_unavailable", away),
+        ("web", "connector_unavailable", away),
+    ]
+    assert found.connector is not None
+    assert (found.connector.connected, found.connector.since) == (False, away)
+    checked = await client.post(
+        "/api/v0/projects/p1/mcp-services/papers/check", json={}, headers=origin(client)
+    )
+    assert checked.status == 200, await checked.text()
+    assert (await checked.json())["status"] == "unavailable"  # control's answer, shown
+    assert control.checked == [("p1", "papers")]
+    monitor = ProjectMonitor.model_validate(
+        await (await client.get("/api/v0/projects/p1/monitor")).json()
+    )
+    assert [(row.server, row.state, row.since) for row in monitor.canaries] == [
+        ("papers", "connector_unavailable", away),
+        ("web", "connector_unavailable", away),
+    ]
+
+
+async def test_no_connector_and_a_connector_that_is_down_are_told_apart(
+    aiohttp_client: ClientFactory, aiohttp_server: ServerFactory, state_dir: Path, static_dir: Path
+) -> None:
+    """A project with no connector, none being named for it or its policy leaving every
+    service out, is refused a check before control is asked, saying it has none; a project
+    whose connector is down is not: its check goes to control."""
+    other_projects(state_dir)
+    store = ProjectStore(state_dir)
+    store.create("p4", "minimal", POLICY)
+    store.close()
+    status = {
+        "projects": {
+            **CONNECTOR_STATUS["projects"],
+            "p4": {
+                "connector": {"connected": False, "since": AWAY_SINCE, "draining": []},
+                "servers": {"papers": {"state": "not_in_policy", "since": None}},
+            },
+        }
+    }
+    control, checks = await fake_control(aiohttp_server, status)
+    client = await workspace(
+        aiohttp_client, state_dir, static_dir, mcp_inventory=DEPLOYMENT, mcp_checks=checks
+    )
+
+    async def check(project: str) -> Any:
+        return await client.post(
+            f"/api/v0/projects/{project}/mcp-services/papers/check",
+            json={},
+            headers=origin(client),
+        )
+
+    none = await error_of(await check("p3"), 404, "not_found")
+    assert none["message"] == "no MCP service is configured for this project: it has no connector"
+    left_out = await error_of(await check("p4"), 404, "not_found")
+    assert (
+        left_out["message"] == "this project has no connector: its policy leaves every service out"
+    )
+    assert control.checked == []
+    assert (await check("p2")).status == 200  # down, not none: control answers for it
+    assert control.checked == [("p2", "papers")]
+
+
+async def test_a_service_control_names_that_the_workspace_was_not_given_is_listed(
+    aiohttp_client: ClientFactory, aiohttp_server: ServerFactory, state_dir: Path, static_dir: Path
+) -> None:
+    """A server control's status names for the project that the workspace was not given,
+    as under a configuration older than control's, is listed by its name, with no purpose
+    and marked so, never dropped: its runs are offered it."""
+    status = {
+        "projects": {
+            "p1": {
+                "connector": {"connected": True, "since": AWAY_SINCE, "draining": []},
+                "servers": {
+                    "notes": {"state": "served", "since": AWAY_SINCE},
+                    "papers": {"state": "served", "since": AWAY_SINCE},
+                },
+            }
+        }
+    }
+    _, checks = await fake_control(aiohttp_server, status)
+    client = await workspace(
+        aiohttp_client, state_dir, static_dir, mcp_inventory=DEPLOYMENT, mcp_checks=checks
+    )
+    found, _ = await inventory_of(client, "p1")
+    assert [(item.name, item.purpose, item.unlisted) for item in found.services] == [
+        ("papers", "Retrieve research papers", False),
+        ("notes", "", True),
+    ]
+    settings = await (await client.get("/api/v0/projects/p1/mcp-services/settings")).json()
+    assert settings["configured"] == ["notes", "papers"]
+
+
+async def test_one_projects_unreadable_entry_leaves_the_others_pages_alone(
+    aiohttp_client: ClientFactory, aiohttp_server: ServerFactory, state_dir: Path, static_dir: Path
+) -> None:
+    """Control's answer for one project that the workspace cannot read leaves that
+    project's page saying so, and the others' as they are; one with more superseded
+    connections than are listed counts the rest."""
+    many = [{"since": AWAY_SINCE, "requests": 1}] * (MAX_DRAINING + 2)
+    p1 = CONNECTOR_STATUS["projects"]["p1"]
+    status = {
+        "projects": {
+            "p1": {**p1, "connector": {**p1["connector"], "draining": many}},
+            "p2": {"servers": {}},
+        }
+    }
+    _, checks = await fake_control(aiohttp_server, status)
+    client = await workspace(
+        aiohttp_client, state_dir, static_dir, mcp_inventory=DEPLOYMENT, mcp_checks=checks
+    )
+    p1_found, _ = await inventory_of(client, "p1")
+    assert p1_found.path == "connectors"
+    assert p1_found.connector is not None
+    assert (len(p1_found.connector.draining), p1_found.connector.more_draining) == (
+        MAX_DRAINING,
+        2,
+    )
+    p2_found, text = await inventory_of(client, "p2")
+    assert (p2_found.path, p2_found.services) == ("unknown", [])
+    assert p2_found.status_unavailable == UNREADABLE
+    assert "served" not in text

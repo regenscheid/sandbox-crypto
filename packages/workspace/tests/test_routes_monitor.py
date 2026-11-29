@@ -230,9 +230,10 @@ async def test_each_projects_monitor_lists_its_own_canaries_by_service(
     aiohttp_client: ClientFactory, aiohttp_server: ServerFactory, state_dir: Path, static_dir: Path
 ) -> None:
     """On connector sandboxes the Monitor lists, for each project, the canaries of the
-    services control's status names for it, its own rows alone: p1's papers is p1's canary
-    and web, out of its policy, has none; p2's papers is p2's. A project no connector
-    serves lists none, and while control cannot be asked none is listed, saying why."""
+    services control's status names for it, its own rows alone, each beside the service's
+    state: p1's papers is p1's canary and web, out of its policy, has none; p2's papers is
+    p2's, its connector down since 09:00. A project no connector serves lists none, and
+    while control cannot be asked none is listed, saying why."""
     seed(state_dir)
     store = ProjectStore(state_dir)
     store.create("p3", "minimal", "sha256:" + "a" * 64)
@@ -255,10 +256,15 @@ async def test_each_projects_monitor_lists_its_own_canaries_by_service(
         ("papers", "timeout"),  # p1's own, not the direct path's newer listed one
         ("web", None),
     ]
+    # Each row beside the service's state, as control's status gives it.
+    assert [row.state for row in p1.canaries] == ["served", "not_in_policy"]
     assert p1.canaries_unavailable is None
     p2 = await monitor("p2")
     assert [(row.server, row.canary and row.canary.status) for row in p2.canaries] == [
         ("papers", "unavailable")
+    ]
+    assert [(row.state, row.since) for row in p2.canaries] == [
+        ("connector_unavailable", datetime(2026, 11, 29, 9, tzinfo=UTC))
     ]
     p3 = await monitor("p3")
     assert (p3.canaries, p3.canaries_unavailable) == ([], None)

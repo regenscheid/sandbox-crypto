@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import datetime
 import ssl
+import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -23,6 +24,8 @@ from cryptography.x509.oid import NameOID
 
 from sandbox_science.workspace.mcp_metadata import (
     CHECK_INTERVAL,
+    CHECK_SECONDS,
+    MAX_DRAINING,
     MAX_STATUS_BYTES,
     STATUS_INTERVAL,
     AvailabilityClient,
@@ -162,6 +165,31 @@ def test_an_address_or_token_the_client_should_not_use_is_refused(url: str, toke
     assert "test-secret" not in str(refused.value)
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://127.0.0.1:8202",
+        "http://127.0.0.2:8202",
+        "http://127.9.9.9:8202",
+        "http://[::1]:8202",
+    ],
+)
+def test_plain_http_reaches_control_on_any_loopback_address(url: str) -> None:
+    """The launcher lets control listen on any loopback address (127.0.0.0/8), so the
+    workspace starts with any of them."""
+    assert AvailabilityClient(url, TOKEN).url == url
+
+
+def test_a_check_outlasts_controls_longest():
+    """On connector sandboxes control waits up to ``LIST_SECONDS`` for a slot of the
+    project's connector, then the listing's ``LIST_SECONDS`` and ``MARGIN``: the
+    workspace's bound on a check is longer, so it never gives up before control answers."""
+    from sandbox_science.orchestrator.confinement.canaries import MARGIN
+    from sandbox_science.orchestrator.mcp_canaries import LIST_SECONDS
+
+    assert CHECK_SECONDS > LIST_SECONDS + LIST_SECONDS + MARGIN
+
+
 def _private_ca(directory: Path) -> tuple[ssl.SSLContext, Path]:
     """A test-only self-signed certificate for localhost, and the server context with it."""
     key = ec.generate_private_key(ec.SECP256R1())
@@ -288,20 +316,7 @@ async def test_controls_status_is_read_with_the_token_and_shared_within_its_inte
         (web.Response(status=404), "control refused it (HTTP 404)"),
         (web.Response(status=503), "control refused it (HTTP 503)"),
         (web.Response(body=b"not json"), "not a status"),
-        (web.json_response({"projects": {"crypto": {"servers": {}}}}), "not a status"),
-        (
-            web.json_response(
-                {
-                    "projects": {
-                        "crypto": {
-                            "connector": {"connected": True},
-                            "servers": {"papers": {"state": "served-ish"}},
-                        }
-                    }
-                }
-            ),
-            "not a status",
-        ),
+        (web.json_response({"projects": ["crypto"]}), "not a status"),
         (
             web.Response(
                 body=b"{" + b" " * MAX_STATUS_BYTES + b"}", content_type="application/json"
@@ -330,3 +345,63 @@ async def test_an_absent_control_services_status_cannot_be_reached() -> None:
     read = await client.status()
     assert (read.status, read.unavailable) == (None, "control cannot be reached")
     assert await client.status() is read  # a failed read answers its interval too
+
+
+async def test_one_projects_unreadable_entry_leaves_the_others_readable(
+    aiohttp_client: ClientFactory,
+) -> None:
+    """Each project's entry is read apart: one the workspace cannot read is that project's
+    alone, and one with more superseded connections than it lists still reads, the rest
+    counted, so that no project blanks another's page."""
+    many = [{"since": "2026-11-29T09:00:00Z", "requests": 1}] * (MAX_DRAINING + 3)
+    answer = {
+        "projects": {
+            "crypto": STATUS["projects"]["crypto"],
+            "lattice": {"connector": {"connected": True}, "servers": {"papers": {"state": "?"}}},
+            "quantum": {"servers": {}},
+            "busy": {
+                "connector": {"connected": True, "since": "2026-11-29T10:00:00Z", "draining": many},
+                "servers": {"papers": {"state": "served", "since": "2026-11-29T10:00:00Z"}},
+            },
+        }
+    }
+
+    async def status(request: web.Request) -> web.Response:
+        return web.json_response(answer)
+
+    app = web.Application()
+    app.router.add_get("/mcp-status", status)
+    control = await aiohttp_client(app)
+    read = await AvailabilityClient(str(control.make_url("")), TOKEN).status()
+    assert read.unavailable is None
+    assert read.status is not None
+    assert set(read.status.projects) == {"crypto", "busy"}
+    assert read.status.unreadable == {"lattice", "quantum"}
+    busy = read.status.projects["busy"].connector
+    assert (len(busy.draining), busy.more_draining) == (MAX_DRAINING, 3)
+    assert read.status.projects["crypto"].connector.more_draining == 0
+
+
+async def test_status_reads_are_shared_and_bounded(aiohttp_server: Any) -> None:
+    """Ten views at once share one read; a control that never answers is said to be
+    unreachable once the read's bound has passed."""
+    reads = 0
+    release = asyncio.Event()
+
+    async def status(request: web.Request) -> web.Response:
+        nonlocal reads
+        reads += 1
+        await release.wait()
+        return web.json_response({"projects": {}})
+
+    app = web.Application()
+    app.router.add_get("/mcp-status", status)
+    server = await aiohttp_server(app)
+    client = AvailabilityClient(str(server.make_url("")).rstrip("/"), TOKEN, status_seconds=0.5)
+    started = time.monotonic()
+    found = await asyncio.gather(*(client.status() for _ in range(10)))
+    elapsed = time.monotonic() - started
+    release.set()
+    assert reads == 1
+    assert {item.unavailable for item in found} == {"control cannot be reached"}
+    assert 0.4 <= elapsed < 4

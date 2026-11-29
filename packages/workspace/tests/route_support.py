@@ -568,13 +568,15 @@ its policy; p2's away, with papers alone named for it. p3 has no connector."""
 class FakeControl:
     """Control's MCP routes as the workspace reaches them, with the workspace's check token:
     ``GET /mcp-status`` answers ``status``, or 503 while ``down``, and ``POST /mcp-check``
-    records each check's project and server and answers a listing."""
+    records each check's project and server and answers a listing, or 404 for a project in
+    ``unregistered``, as control does for one it has no registration of."""
 
     def __init__(self, status: Json) -> None:
         self.status = status
         self.down = False
         self.reads = 0
         self.checked: list[tuple[str | None, str]] = []
+        self.unregistered: set[str] = set()
 
     def application(self) -> web.Application:
         app = web.Application()
@@ -593,6 +595,8 @@ class FakeControl:
         assert request.headers["Authorization"] == f"Bearer {CHECK_TOKEN}"
         body = await request.json()
         self.checked.append((body.get("project"), body["server"]))
+        if body.get("project") in self.unregistered:
+            raise web.HTTPNotFound(text="not a server of that project's connector")
         return web.json_response(
             {"status": "listed", "tool_count": len(self.checked), "digest": PIN, "error_kind": None}
         )

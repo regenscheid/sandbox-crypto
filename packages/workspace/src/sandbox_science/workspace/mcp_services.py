@@ -8,12 +8,17 @@ calls take (``path`` in the inventory):
 
 - ``connectors``: control's status (``GET /mcp-status``, read through ``mcp_metadata``)
   names the services the deployment names for each project with a connector sandbox, each
-  in its state, ``served``, ``not_in_policy`` (the project's revision in force, the floor
-  or the ceiling leaves it out) or ``connector_unavailable`` since when, and the project's
-  connection: connected since when, and the superseded connections still draining with
-  their requests in flight. A project the status names no service for gets none
-  (``none``). Where control cannot be asked, the view lists no service and says why
-  (``unknown``): no older answer, and no other project's, stands in for control's.
+  in its state, and the project's connection: connected since when, and the superseded
+  connections still draining with their requests in flight. A service is ``served``;
+  ``not_in_policy`` when the project's revision in force, the floor or the ceiling leaves
+  it out, as every one is for a project whose policy leaves them all out, which has no
+  connector; or ``connector_unavailable`` since when, while the project's connector is
+  down: not connected, or not registered at control, as while its owner fences it. A
+  project the status names no service for has no connector, and gets none (``none``). A
+  service the status names that the workspace was not given is listed by its name alone
+  (``unlisted``). Where control cannot be asked, or its answer for the project cannot be
+  read, the view lists no service and says why (``unknown``): no older answer, and no
+  other project's, stands in for control's.
 - ``direct``: on the direct path, which the launcher names by its one project
   (``--mcp-project``), the agent runtime's own client serves every configured service for
   that project, and no other project gets one; control gives no state there.
@@ -42,7 +47,9 @@ offer a service turned off, and a running run's calls to it are refused.
 Each service also shows its latest scheduled canary (``canary``), read from the control
 store, where control records one bounded listing per project and server every interval
 (docs/MCP-CONNECTORS.md, "Canaries"): the project's own on connector sandboxes, the direct
-path's for its project; reading it calls nothing.
+path's for its project; reading it calls nothing. A service out of the project's policy
+has none, as control's status gives it none: its connector does not list it, and an
+older canary would read as its health.
 """
 
 from __future__ import annotations
@@ -67,7 +74,13 @@ from sandbox_science.orchestrator.worker_client import WorkerAPIError
 
 from .context import CONTEXT, identifier, json_answer, json_body, no_query
 from .identity import author, identity
-from .mcp_metadata import AvailabilityCheck, AvailabilityClient, ProjectStatus, StatusRead
+from .mcp_metadata import (
+    AvailabilityCheck,
+    AvailabilityClient,
+    ProjectStatus,
+    ServerState,
+    StatusRead,
+)
 from .requests import document_answer, dumps
 
 _log = logging.getLogger(__name__)
@@ -122,6 +135,35 @@ class ProjectServices:
     """Control's word on the project's connector and services, on connector sandboxes."""
     read: StatusRead | None = None
     """Control's status as the workspace read it, on connector sandboxes."""
+    unlisted: frozenset[str] = frozenset()
+    """The services control names for the project that the workspace was not given (a
+    configuration older than control's): listed by name, with no purpose."""
+    unavailable: str | None = None
+    """Why the project's services are unknown (``path`` ``unknown``)."""
+
+    def state(self, name: str) -> ServerState | None:
+        """Control's state of the project's service ``name``, on connector sandboxes."""
+        return self.status.servers.get(name) if self.status is not None else None
+
+    def out_of_policy(self, name: str) -> bool:
+        """Whether control says the project's policy leaves the service ``name`` out."""
+        found = self.state(name)
+        return found is not None and found.state == "not_in_policy"
+
+    @property
+    def no_connector(self) -> bool:
+        """The project gets no connector: no service is named for it, or its policy leaves
+        every one out. A connector that is down is not this."""
+        return self.path == "none" or (
+            self.path == "connectors"
+            and all(self.out_of_policy(item.name) for item in self.services)
+        )
+
+
+UNREADABLE: Final = "control's answer for this project is not one the workspace reads"
+"""Why a project's services are unknown when its entry in control's status is unreadable."""
+UNKNOWN: Final = "control cannot be asked which services this project gets"
+"""Every route's refusal while the project's services are unknown (``path`` ``unknown``)."""
 
 
 async def project_services(request: web.Request, project: str) -> ProjectServices:
@@ -138,16 +180,18 @@ async def project_services(request: web.Request, project: str) -> ProjectService
         return ProjectServices("none")
     read = await config.checks.status()
     if read.status is None:
-        return ProjectServices("unknown", read=read)
+        return ProjectServices("unknown", read=read, unavailable=read.unavailable)
+    if project in read.status.unreadable:
+        return ProjectServices("unknown", read=read, unavailable=UNREADABLE)
     found = read.status.projects.get(project)
-    named = (
-        ()
-        if found is None
-        else tuple(item for item in config.services if item.name in found.servers)
-    )
-    if found is None or not named:
+    if found is None:
         return ProjectServices("none", read=read)
-    return ProjectServices("connectors", named, found, read)
+    given = tuple(item for item in config.services if item.name in found.servers)
+    unlisted = sorted(set(found.servers) - {item.name for item in config.services})
+    named = given + tuple(ServiceConfig(name=name, purpose="") for name in unlisted)
+    if not named:
+        return ProjectServices("none", read=read)
+    return ProjectServices("connectors", named, found, read, frozenset(unlisted))
 
 
 async def service_names(request: web.Request, project: str) -> tuple[str, ...]:
@@ -191,6 +235,8 @@ class McpConnector(Contract):
     connected: bool
     since: datetime | None
     draining: list[McpDraining]
+    more_draining: int = Field(default=0, ge=0)
+    """Superseded connections past those listed in ``draining``: counted, not listed."""
 
 
 class McpServiceView(Contract):
@@ -213,6 +259,9 @@ class McpServiceView(Contract):
     the direct path, where control gives no state."""
     since: datetime | None = None
     """With ``state``: since when the project's connector has been connected, or none has."""
+    unlisted: bool = False
+    """Control's status names the service for the project, but the workspace was not given
+    it, so no purpose is known: a configuration older than control's."""
 
 
 class McpInventory(Contract):
@@ -260,9 +309,7 @@ async def change_settings(request: web.Request) -> web.Response:
     project = identifier(request, "project")
     found = await project_services(request, project)
     if found.path == "unknown":
-        raise ProjectError(
-            ErrorKind.UNAVAILABLE, "control cannot be asked which services this project gets"
-        )
+        raise ProjectError(ErrorKind.UNAVAILABLE, UNKNOWN)
     configured = tuple(item.name for item in found.services)
     value = await json_body(request, "connector settings")
     by, admin = author(request), identity(request).admin
@@ -347,8 +394,9 @@ def latest_canaries(
     canaries: CanaryStore, project: str, found: ProjectServices
 ) -> dict[str, CanaryResult]:
     """The latest canary of each of the project's services: its own, listed through its
-    connector, or on the direct path the runtime's, which name no project. Blocking."""
-    names = [item.name for item in found.services]
+    connector, or on the direct path the runtime's, which name no project. A service out of
+    the project's policy has none, as control's status gives it none. Blocking."""
+    names = [item.name for item in found.services if not found.out_of_policy(item.name)]
     if not names:
         return {}
     return canaries.latest_of(project if found.path == "connectors" else None, names)
@@ -373,6 +421,7 @@ def _inventory(
                 canary=canary_view(canaries.get(item.name)),
                 state=status.servers[item.name].state if status is not None else None,
                 since=status.servers[item.name].since if status is not None else None,
+                unlisted=item.name in found.unlisted,
             )
             for item in found.services
         ],
@@ -386,11 +435,12 @@ def _inventory(
                 McpDraining(since=item.since, requests=item.requests)
                 for item in status.connector.draining
             ],
+            more_draining=status.connector.more_draining,
         )
         if status is not None
         else None,
         status_at=read.at if read is not None else None,
-        status_unavailable=read.unavailable if read is not None else None,
+        status_unavailable=found.unavailable,
         observation_scope=(
             "At most 24 main runs sampled from 8 recently opened sessions, "
             "examining no more than 64 recent run entries and 8 main runs per "
@@ -453,14 +503,25 @@ async def check_service(request: web.Request) -> web.Response:
     config = request.app.get(CONFIGURATION, Configuration())
     found = await project_services(request, project)
     if found.path == "unknown":
+        raise ProjectError(ErrorKind.UNAVAILABLE, UNKNOWN)
+    # Refused before control is asked: a project with no connector, or a service its
+    # connector does not serve. A connector that is down is control's to answer for.
+    if found.path == "none":
+        connector = ": it has no connector" if found.read is not None else ""
         raise ProjectError(
-            ErrorKind.UNAVAILABLE, "control cannot be asked which services this project gets"
+            ErrorKind.NOT_FOUND, "no MCP service is configured for this project" + connector
         )
     if server not in {item.name for item in found.services}:
         raise ProjectError(ErrorKind.NOT_FOUND, "configured MCP service was not found")
-    if found.status is not None and found.status.servers[server].state == "not_in_policy":
+    if found.no_connector:
         raise ProjectError(
-            ErrorKind.NOT_FOUND, "the project's policy leaves this service out: nothing lists it"
+            ErrorKind.NOT_FOUND,
+            "this project has no connector: its policy leaves every service out",
+        )
+    if found.out_of_policy(server):
+        raise ProjectError(
+            ErrorKind.NOT_FOUND,
+            "the project's policy leaves this service out: its connector does not serve it",
         )
     if config.checks is None:
         raise ProjectError(ErrorKind.UNAVAILABLE, "the MCP availability check is not configured")

@@ -9,7 +9,7 @@
 <script lang="ts">
   import { untrack } from 'svelte';
   import { api } from '../lib/api';
-  import type { CallRow, ProjectMonitor, SpendRow } from '../lib/api-types';
+  import type { CallRow, CanaryRow, ProjectMonitor, SpendRow } from '../lib/api-types';
   import { browserState } from '../lib/browserState';
   import { formatCost, formatTime } from '../lib/format';
   import { costByRole, costSource, roleName } from '../lib/modelCost';
@@ -85,6 +85,12 @@
   }
   function modelName(row: SpendRow): string {
     return row.model ? visible(row.model) : 'unknown';
+  }
+  /** A service's state beside its canary, as control's status gives it (CS-20). */
+  function stateText(row: CanaryRow): string {
+    if (row.state === 'served') return 'served';
+    if (row.state === 'not_in_policy') return "not in this project's policy";
+    return `connector down${row.since ? ` since ${formatTime(row.since)}` : ''}`;
   }
   /** Open the service's Classification tab on the Connectors page. */
   function classify(server: string) {
@@ -419,10 +425,13 @@
         {#each data.canaries as item (item.server)}
           <li>
             <code>{visible(item.server)}</code>:
+            {#if item.state}<span class="canary-state">{stateText(item)}</span> ·{/if}
             {#if item.canary}
               {item.canary.status}
               {ageText(item.canary.at, Date.parse(data.at))}{#if item.canary.tool_count !== null}
                 · {item.canary.tool_count} tools{/if} · {item.canary.elapsed_ms} ms
+            {:else if item.state === 'not_in_policy'}
+              no canary: its connector does not list it
             {:else}
               none recorded
             {/if}
