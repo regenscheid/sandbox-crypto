@@ -156,8 +156,8 @@ crypto-base = "sandbox-science/crypto-base:02f85b3"
 # tool, the others by their count, found with a query; and what each server is for, which
 # it marks as the operator's. A key is SERVER/BEHIND: the portal, and the server behind it.
 # [canaries] lists each server on a schedule through each project's connector, never
-# calling a tool, for control's alerts (docs/MCP-CONNECTORS.md#canaries); the workspace's
-# MCP services view does not show them until its connector views are built (C6).
+# calling a tool, for control's alerts (docs/MCP-CONNECTORS.md#canaries); each project's
+# MCP services view and Monitor show its own.
 # [mcp_direct]
 # projects = ["crypto"]
 # providers = ["crypto-research-mcp"]

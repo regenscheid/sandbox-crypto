@@ -158,6 +158,7 @@ function figures(window: '24h' | '7d'): ProjectMonitor {
       },
       { server: 'web', canary: null },
     ],
+    canaries_unavailable: null,
     network_drops: "Network-policy drops are not available: the sandboxes' logs carry none yet.",
   };
 }
@@ -175,10 +176,10 @@ function serve(answer: (window: string) => ProjectMonitor): string[] {
   return asked;
 }
 
-function show(): HTMLElement {
+function show(projectId = 'p1'): HTMLElement {
   const target = document.createElement('div');
   document.body.append(target);
-  mounted.push(mount(MonitorPage, { target, props: { projectId: 'p1' } }));
+  mounted.push(mount(MonitorPage, { target, props: { projectId } }));
   return target;
 }
 
@@ -311,4 +312,76 @@ it("counts the child environments' seeding beside the spend", async () => {
   expect(line).toContain('median 70 s, longest 2 min');
   expect(line).toContain('Alive now: 1, and 1 kept stopped.');
   expect(target.querySelector('.child-counted')!.textContent).toContain('Counted from');
+});
+
+it("lists each project's own canaries by service, and says why when there are none", async () => {
+  // Two connector projects in different states, one no connector serves, and one whose
+  // services control cannot be asked for (CS-20).
+  const canaries: Record<string, Pick<ProjectMonitor, 'canaries' | 'canaries_unavailable'>> = {
+    p1: {
+      canaries: [
+        {
+          server: 'papers',
+          canary: { at: '2026-10-25T11:48:00Z', status: 'listed', tool_count: 12, elapsed_ms: 340 },
+        },
+        { server: 'web', canary: null },
+      ],
+      canaries_unavailable: null,
+    },
+    p2: {
+      canaries: [
+        {
+          server: 'papers',
+          canary: {
+            at: '2026-10-25T11:58:00Z',
+            status: 'unavailable',
+            tool_count: null,
+            elapsed_ms: 8,
+          },
+        },
+      ],
+      canaries_unavailable: null,
+    },
+    p3: { canaries: [], canaries_unavailable: null },
+    p4: { canaries: [], canaries_unavailable: 'control cannot be reached' },
+  };
+  const asked: string[] = [];
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (url: string) => {
+      asked.push(url);
+      const project = /\/projects\/([^/]+)\/monitor/.exec(url)![1]!;
+      return new Response(
+        JSON.stringify({ ...figures('24h'), project_id: project, ...canaries[project] }),
+      );
+    }),
+  );
+  const first = show('p1');
+  const second = show('p2');
+  const none = show('p3');
+  const unknown = show('p4');
+  await settle();
+  const listed = texts(first, '.canaries li');
+  expect(listed).toHaveLength(2);
+  expect(listed[0]).toContain('papers: listed 12 minutes ago');
+  expect(listed[1]).toContain('web: none recorded');
+  const away = texts(second, '.canaries li');
+  expect(away).toHaveLength(1);
+  expect(away[0]).toContain('papers: unavailable 2 minutes ago · 8 ms');
+  expect(none.querySelector('.canaries')).toBeNull();
+  expect(none.querySelector('[aria-labelledby="monitor-canaries"]')!.textContent).toContain(
+    'No MCP services are configured for this project.',
+  );
+  const said = unknown.querySelector('.canaries-unavailable')!;
+  expect(said.getAttribute('role')).toBe('status');
+  expect(said.textContent?.replace(/\s+/g, ' ')).toContain(
+    'Control cannot be asked which services this project gets: control cannot be reached.',
+  );
+  expect(unknown.querySelector('.canaries')).toBeNull();
+  expect(asked.map((url) => /\/projects\/([^/]+)\//.exec(url)![1])).toEqual([
+    'p1',
+    'p2',
+    'p3',
+    'p4',
+  ]);
 });

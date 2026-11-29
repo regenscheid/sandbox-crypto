@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: MIT
 """The Monitor view's route (D103): the worker's figures, the control store's spend and
-tokens for the window by role and model, and each service's latest canary; the worker's
-part is null with a reason when it cannot answer, and its error text stays out."""
+tokens for the window by role and model, and the latest canary of each service named for
+the project, its own on connector sandboxes (CS-20); the worker's part is null with a
+reason when it cannot answer, and its error text stays out."""
 
 from __future__ import annotations
 
@@ -28,7 +29,13 @@ from sandbox_science.testing import fake_worker_app
 from sandbox_science.workspace.mcp_services import ServiceConfig
 from sandbox_science.workspace.monitor import NETWORK_DROPS, ProjectMonitor
 
-from .route_support import WORKER_SECRET, error_of, refusing_port, workspace
+from .route_support import (
+    WORKER_SECRET,
+    error_of,
+    fake_control,
+    refusing_port,
+    workspace,
+)
 
 ClientFactory = Callable[..., Awaitable[TestClient[Any, Any]]]
 ServerFactory = Callable[..., Awaitable[TestServer]]
@@ -119,7 +126,8 @@ def seed(state_dir: Path) -> None:
     canaries = CanaryStore(store.control)
     canaries.record(CanaryResult("papers", now, "listed", 12, "d" * 64, 340, None))
     canaries.record(CanaryResult("other", now, "listed", 1, "e" * 64, 5, None))
-    # A connector project's canary is not shown until lane C6 (connector-sandboxes.md).
+    # On the direct path its canaries, which name no project, are shown; a connector
+    # project's of the same server is not.
     canaries.record(CanaryResult("papers", now, "timeout", None, None, 9, "timeout", "p1"))
     store.close()
 
@@ -216,3 +224,44 @@ async def test_the_monitor_refuses_bad_windows_and_unknown_projects(
     await error_of(await client.get("/api/v0/projects/nope/monitor"), 404, "not_found")
     anonymous = await workspace(aiohttp_client, state_dir, static_dir, login=False)
     assert (await anonymous.get("/api/v0/projects/p1/monitor")).status == 401
+
+
+async def test_each_projects_monitor_lists_its_own_canaries_by_service(
+    aiohttp_client: ClientFactory, aiohttp_server: ServerFactory, state_dir: Path, static_dir: Path
+) -> None:
+    """On connector sandboxes the Monitor lists, for each project, the canaries of the
+    services control's status names for it, its own rows alone: p1's papers is p1's canary
+    and web, out of its policy, has none; p2's papers is p2's. A project no connector
+    serves lists none, and while control cannot be asked none is listed, saying why."""
+    seed(state_dir)
+    store = ProjectStore(state_dir)
+    store.create("p3", "minimal", "sha256:" + "a" * 64)
+    canaries = CanaryStore(store.control)
+    now = datetime.now(UTC)
+    canaries.record(CanaryResult("papers", now, "unavailable", None, None, 4, "x", "p2"))
+    store.close()
+    control, checks = await fake_control(aiohttp_server)
+    client = await workspace(
+        aiohttp_client, state_dir, static_dir, mcp_inventory=SERVICES, mcp_checks=checks
+    )
+
+    async def monitor(project: str) -> ProjectMonitor:
+        response = await client.get(f"/api/v0/projects/{project}/monitor")
+        assert response.status == 200, await response.text()
+        return ProjectMonitor.model_validate(await response.json())
+
+    p1 = await monitor("p1")
+    assert [(row.server, row.canary and row.canary.status) for row in p1.canaries] == [
+        ("papers", "timeout"),  # p1's own, not the direct path's newer listed one
+        ("web", None),
+    ]
+    assert p1.canaries_unavailable is None
+    p2 = await monitor("p2")
+    assert [(row.server, row.canary and row.canary.status) for row in p2.canaries] == [
+        ("papers", "unavailable")
+    ]
+    p3 = await monitor("p3")
+    assert (p3.canaries, p3.canaries_unavailable) == ([], None)
+    control.down = True
+    gone = await monitor("p1")
+    assert (gone.canaries, gone.canaries_unavailable) == ([], "control refused it (HTTP 503)")

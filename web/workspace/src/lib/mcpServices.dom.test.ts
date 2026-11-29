@@ -2,6 +2,7 @@
 import { flushSync, mount, unmount } from 'svelte';
 import { afterEach, expect, it, vi } from 'vitest';
 import McpServices from '../views/McpServices.svelte';
+import { browserState } from './browserState';
 import { mcpHref, parseRoute } from './router';
 
 const mounted: ReturnType<typeof mount>[] = [];
@@ -275,35 +276,263 @@ it("shows the runtime's latest reported listing, each tool with its class and de
   }
 });
 
-it("says when the deployment's services serve another project", async () => {
-  const inventory = (elsewhere: boolean) =>
-    new Response(
-      JSON.stringify({
-        project_id: 'p2',
-        policy_revision: 'sha256:' + 'a'.repeat(64),
-        inspected_runs: 0,
-        skipped_runs: 0,
-        observation_scope: 'Bounded sample',
-        checks: false,
-        elsewhere,
-        services: [],
-      }),
-    );
+const BASE = {
+  policy_revision: 'sha256:' + 'a'.repeat(64),
+  inspected_runs: 0,
+  skipped_runs: 0,
+  observation_scope: 'Bounded sample',
+  checks: true,
+  connector: null,
+  status_at: null,
+  status_unavailable: null,
+};
+const SERVICE = {
+  observation: null,
+  listing: null,
+  listing_state: 'none',
+  availability: null,
+  canary: null,
+  state: null,
+  since: null,
+};
+const STATUS_AT = '2026-11-29T10:05:00Z';
+
+/** Two connector projects in different states (CS-20): p1's connector connected, with one
+ *  superseded connection draining, papers served with its canary and web out of its
+ *  policy; p2's away since 09:00, papers unavailable; p3 has no connector. */
+const PROJECTS: Record<string, object> = {
+  p1: {
+    ...BASE,
+    project_id: 'p1',
+    path: 'connectors',
+    status_at: STATUS_AT,
+    connector: {
+      connected: true,
+      since: '2026-11-29T10:00:00Z',
+      draining: [{ since: '2026-11-29T09:58:00Z', requests: 2 }],
+    },
+    services: [
+      {
+        ...SERVICE,
+        name: 'papers',
+        purpose: 'Find papers',
+        state: 'served',
+        since: '2026-11-29T10:00:00Z',
+        canary: { at: '2026-11-29T10:04:00Z', status: 'listed', tool_count: 12, elapsed_ms: 340 },
+      },
+      { ...SERVICE, name: 'web', purpose: 'Fetch pages', state: 'not_in_policy' },
+    ],
+  },
+  p2: {
+    ...BASE,
+    project_id: 'p2',
+    path: 'connectors',
+    status_at: STATUS_AT,
+    connector: { connected: false, since: '2026-11-29T09:00:00Z', draining: [] },
+    services: [
+      {
+        ...SERVICE,
+        name: 'papers',
+        purpose: 'Find papers',
+        state: 'connector_unavailable',
+        since: '2026-11-29T09:00:00Z',
+      },
+    ],
+  },
+  p3: {
+    ...BASE,
+    project_id: 'p3',
+    path: 'none',
+    checks: false,
+    status_at: STATUS_AT,
+    services: [],
+  },
+};
+
+/** Answer each project's inventory; record every request, and answer a check. */
+function serve(projects: Record<string, object>): string[] {
+  const asked: string[] = [];
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (url: string, options?: RequestInit) => {
+      asked.push(`${options?.method ?? 'GET'} ${url}`);
+      if (options?.method === 'POST')
+        return new Response(
+          JSON.stringify({ checked_at: STATUS_AT, status: 'listed', tool_count: 4 }),
+        );
+      const project = /\/projects\/([^/]+)\/mcp-services$/.exec(url)?.[1];
+      if (project === undefined) return new Response(JSON.stringify({}));
+      return new Response(JSON.stringify(projects[project]));
+    }),
+  );
+  return asked;
+}
+
+async function show(projectId: string): Promise<HTMLElement> {
+  browserState.clear(`mcp:${projectId}`); // an earlier test's filter or selection
+  const target = document.createElement('div');
+  document.body.append(target);
+  mounted.push(mount(McpServices, { target, props: { projectId } }));
+  await settle();
+  return target;
+}
+
+const text = (target: HTMLElement, selector: string) =>
+  target.querySelector(selector)?.textContent?.replace(/\s+/g, ' ').trim();
+const rows = (target: HTMLElement) =>
+  [...target.querySelectorAll('.mcp-row .row-top')].map(
+    (row) =>
+      `${row.querySelector('strong')?.textContent} ${row.querySelector('.state')?.textContent}`,
+  );
+
+it("shows each of a project's services in control's state, with its connection", async () => {
   vi.stubGlobal('innerWidth', 1400);
-  for (const [elsewhere, said] of [
-    [true, 'serve another project'],
-    [false, 'No MCP services are configured for this project'],
-  ] as const) {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async () => inventory(elsewhere)),
-    );
-    const target = document.createElement('div');
-    document.body.append(target);
-    mounted.push(mount(McpServices, { target, props: { projectId: 'p2' } }));
-    await settle();
-    expect(target.querySelector('.mcp-list')?.textContent).toContain(said);
-    await unmount(mounted.pop()!);
-    target.remove();
-  }
+  serve(PROJECTS);
+  const target = await show('p1');
+  expect(rows(target)).toEqual(['papers Served', 'web Not in policy']);
+  expect(text(target, '.mcp-connection')).toContain("This project's connector: connected since");
+  expect(text(target, '.mcp-connection')).toContain("control's status at");
+  expect(text(target, '.mcp-draining')).toContain('draining: 2 requests in flight.');
+  expect(text(target, '.mcp-state')).toContain("State: served by this project's connector");
+  expect(text(target, '.mcp-canary')).toContain('Canary: listed');
+  expect(target.textContent).toContain("bounded listing through this project's connector sandbox");
+  const button = () =>
+    [...target.querySelectorAll<HTMLButtonElement>('button')].find(
+      (item) => item.textContent === 'Check availability',
+    )!;
+  expect(button().disabled).toBe(false);
+  target.querySelectorAll<HTMLButtonElement>('.mcp-row')[1]!.click();
+  flushSync();
+  expect(text(target, '.mcp-state')).toContain("State: not in this project's policy");
+  expect(button().disabled).toBe(true);
+  expect(target.textContent).toContain("This project's connector does not serve the service");
+});
+
+it('keeps two projects in different states apart, and a check names its own project', async () => {
+  vi.stubGlobal('innerWidth', 1400);
+  const asked = serve(PROJECTS);
+  const first = await show('p1');
+  const second = await show('p2');
+  expect(rows(first)).toEqual(['papers Served', 'web Not in policy']);
+  expect(rows(second)).toEqual(['papers Connector unavailable']);
+  expect(text(second, '.mcp-connection')).toContain('not connected since');
+  expect(text(second, '.mcp-state')).toContain('State: connector unavailable since');
+  expect(second.querySelector('.mcp-draining')).toBeNull();
+  expect(second.textContent).not.toContain('web');
+  expect(text(second, '.mcp-canary')).toContain('Canary: none recorded.');
+  [...second.querySelectorAll<HTMLButtonElement>('button')]
+    .find((item) => item.textContent === 'Check availability')!
+    .click();
+  await settle();
+  expect(asked.filter((item) => item.startsWith('POST'))).toEqual([
+    'POST /api/v0/projects/p2/mcp-services/papers/check',
+  ]);
+  // Each page asked for its own project's inventory, p2's again after its check.
+  expect(asked.filter((item) => item.endsWith('/mcp-services'))).toEqual([
+    'GET /api/v0/projects/p1/mcp-services',
+    'GET /api/v0/projects/p2/mcp-services',
+    'GET /api/v0/projects/p2/mcp-services',
+  ]);
+  expect(text(first, '.mcp-detail')).not.toContain('Availability: listed');
+});
+
+it('says when control cannot be asked, and shows nothing in place of its word', async () => {
+  vi.stubGlobal('innerWidth', 1400);
+  serve({
+    p1: {
+      ...BASE,
+      project_id: 'p1',
+      path: 'unknown',
+      checks: false,
+      status_at: STATUS_AT,
+      status_unavailable: 'control cannot be reached',
+      services: [],
+    },
+  });
+  const target = await show('p1');
+  expect(text(target, '.mcp-connection')).toContain(
+    'Control cannot be asked which services this project gets: control cannot be reached.',
+  );
+  expect(target.querySelector('.mcp-connection')?.getAttribute('role')).toBe('status');
+  expect(rows(target)).toEqual([]);
+  expect(text(target, '.mcp-list')).toContain(
+    'The services named for this project are unknown while control cannot be asked.',
+  );
+  expect(target.textContent).not.toContain('Served');
+});
+
+it('says a project whose policy leaves every service out has no connector', async () => {
+  vi.stubGlobal('innerWidth', 1400);
+  serve({
+    p4: {
+      ...BASE,
+      project_id: 'p4',
+      path: 'connectors',
+      status_at: STATUS_AT,
+      connector: { connected: false, since: '2026-11-29T08:00:00Z', draining: [] },
+      services: [{ ...SERVICE, name: 'papers', purpose: 'Find papers', state: 'not_in_policy' }],
+    },
+  });
+  const target = await show('p4');
+  expect(rows(target)).toEqual(['papers Not in policy']);
+  expect(text(target, '.mcp-connection')).toContain(
+    "This project's connector: none, since its policy leaves every service out",
+  );
+  expect(
+    [...target.querySelectorAll<HTMLButtonElement>('button')].find(
+      (item) => item.textContent === 'Check availability',
+    )!.disabled,
+  ).toBe(true);
+});
+
+it('says when the deployment names no service for a project', async () => {
+  vi.stubGlobal('innerWidth', 1400);
+  serve(PROJECTS);
+  const target = await show('p3');
+  expect(rows(target)).toEqual([]);
+  expect(target.querySelector('.mcp-connection')).toBeNull();
+  expect(text(target, '.mcp-list')).toContain(
+    'No MCP services are configured for this project: its runs are offered none.',
+  );
+});
+
+it("shows a direct-path site's services as before, with no state of control's", async () => {
+  vi.stubGlobal('innerWidth', 1400);
+  const asked = serve({
+    p1: {
+      ...BASE,
+      project_id: 'p1',
+      path: 'direct',
+      services: [
+        {
+          ...SERVICE,
+          name: 'papers',
+          purpose: 'Find papers',
+          observation: {
+            session: 's1',
+            run: 'r1',
+            at: '2026-10-18T12:00:00Z',
+            status: 'listed',
+            listed_tools: 3,
+          },
+        },
+      ],
+    },
+    p2: { ...BASE, project_id: 'p2', path: 'none', checks: false, services: [] },
+  });
+  const target = await show('p1');
+  expect(rows(target)).toEqual(['papers Listed before']);
+  expect(target.querySelector('.mcp-connection')).toBeNull();
+  expect(target.querySelector('.mcp-state')).toBeNull();
+  expect(target.textContent).toContain("bounded listing through the agent runtime's own client");
+  expect(target.textContent).toContain('it needs the runtime connected');
+  [...target.querySelectorAll<HTMLButtonElement>('button')]
+    .find((item) => item.textContent === 'Check availability')!
+    .click();
+  await settle();
+  expect(asked.filter((item) => item.startsWith('POST'))).toEqual([
+    'POST /api/v0/projects/p1/mcp-services/papers/check',
+  ]);
+  const other = await show('p2');
+  expect(text(other, '.mcp-list')).toContain('No MCP services are configured for this project');
 });

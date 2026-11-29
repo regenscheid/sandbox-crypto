@@ -10,8 +10,10 @@
   error text is not passed on;
 - the control store's recorded spend and tokens within the window, by role and by model,
   and the project's cost figures as its page shows them (``model_cost``);
-- each configured MCP service's latest scheduled canary, as the MCP services view reads
-  it.
+- the latest scheduled canary of each MCP service named for the project, as the MCP
+  services view reads it: the project's own, listed through its connector, on connector
+  sandboxes (``canaries_unavailable`` says why none is listed while control cannot be
+  asked which services the project gets), and the direct path's for its project.
 
 Network-policy drops are not available: the sandboxes' logs carry none yet. Everything is
 platform data, counted by code; the route reads and never writes.
@@ -35,7 +37,13 @@ from sandbox_science.orchestrator.worker_client import WorkerAPIError, WorkerCli
 
 from .api import ModelCost, model_cost
 from .context import CONTEXT, identifier, json_answer
-from .mcp_services import CONFIGURATION, Configuration, McpCanary, canary_view
+from .mcp_services import (
+    McpCanary,
+    ProjectServices,
+    canary_view,
+    latest_canaries,
+    project_services,
+)
 from .requests import dumps
 
 ROUTE: Final = "/api/v0/projects/{project}/monitor"
@@ -78,7 +86,7 @@ class MonitorSpend(Contract):
 class CanaryRow(Contract):
     server: Identifier
     canary: McpCanary | None
-    """Null when the deployment recorded none for the service."""
+    """Null when the deployment recorded none of the project's for the service."""
 
 
 class ProjectMonitor(Contract):
@@ -94,6 +102,10 @@ class ProjectMonitor(Contract):
     spend: MonitorSpend
     model_cost: ModelCost
     canaries: list[CanaryRow]
+    """The project's own, by service."""
+    canaries_unavailable: str | None = None
+    """Why ``canaries`` lists none on connector sandboxes: control could not be asked which
+    services the project gets."""
     network_drops: str = NETWORK_DROPS
 
 
@@ -152,16 +164,16 @@ def _spend(runs: RunState, project: str, since: datetime) -> MonitorSpend:
 
 
 def _records(
-    request: web.Request, project: str, since: datetime
+    request: web.Request, project: str, since: datetime, found: ProjectServices
 ) -> tuple[MonitorSpend, ModelCost, list[CanaryRow]]:
     """The control store's part. Blocking."""
     context = request.app[CONTEXT]
     context.projects.get(project)
-    config = request.app.get(CONFIGURATION, Configuration())
-    names = [item.name for item in config.services] if config.project == project else []
-    # The direct path's canaries alone, until the view of each project's own (lane C6).
-    latest = CanaryStore.of(context.documents).latest_of(None, names) if names else {}
-    canaries = [CanaryRow(server=name, canary=canary_view(latest.get(name))) for name in names]
+    latest = latest_canaries(CanaryStore.of(context.documents), project, found)
+    canaries = [
+        CanaryRow(server=item.name, canary=canary_view(latest.get(item.name)))
+        for item in found.services
+    ]
     return (
         _spend(RunState(context.projects), project, since),
         model_cost(context.projects, project),
@@ -195,7 +207,8 @@ async def monitor(request: web.Request) -> web.Response:
     window = _window(request)
     at = datetime.now(UTC)
     since = at - WINDOWS[window]
-    spend, cost, canaries = await asyncio.to_thread(_records, request, project, since)
+    found = await project_services(request, project)
+    spend, cost, canaries = await asyncio.to_thread(_records, request, project, since, found)
     worker, unavailable = await _worker(request, project, window)
     answer = ProjectMonitor(
         project_id=project,
@@ -207,5 +220,8 @@ async def monitor(request: web.Request) -> web.Response:
         spend=spend,
         model_cost=cost,
         canaries=canaries,
+        canaries_unavailable=found.read.unavailable
+        if found.path == "unknown" and found.read is not None
+        else None,
     )
     return json_answer(dumps(answer.model_dump(mode="json")))

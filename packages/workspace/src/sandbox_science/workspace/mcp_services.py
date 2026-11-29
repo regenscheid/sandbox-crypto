@@ -1,37 +1,48 @@
 # SPDX-License-Identifier: MIT
-"""A bounded, project-scoped view of configured MCP services and past listings.
+"""A bounded, project-scoped view of the MCP services named for each project, their states
+and past listings (docs/specs/connector-sandboxes.md, CS-20).
 
 Only safe service identity and operator-written purpose enter this process from the
-launcher. The latest run observation is historical evidence, not a live health check.
-No address, credential, server response body or untrusted failure message is sent to
-the browser.
+launcher: the deployment's services. Which of them a project gets depends on the path its
+calls take (``path`` in the inventory):
 
-Each service's tools are those of the latest complete listing the agent runtime's client
+- ``connectors``: control's status (``GET /mcp-status``, read through ``mcp_metadata``)
+  names the services the deployment names for each project with a connector sandbox, each
+  in its state, ``served``, ``not_in_policy`` (the project's revision in force, the floor
+  or the ceiling leaves it out) or ``connector_unavailable`` since when, and the project's
+  connection: connected since when, and the superseded connections still draining with
+  their requests in flight. A project the status names no service for gets none
+  (``none``). Where control cannot be asked, the view lists no service and says why
+  (``unknown``): no older answer, and no other project's, stands in for control's.
+- ``direct``: on the direct path, which the launcher names by its one project
+  (``--mcp-project``), the agent runtime's own client serves every configured service for
+  that project, and no other project gets one; control gives no state there.
+
+The latest run observation is historical evidence, not a live health check. No address,
+credential, server response body or untrusted failure message is sent to the browser.
+
+Each service's tools are those of the latest complete listing the project's client
 reported (``report_mcp_listing``, D98), which the worker keeps, each tool with its hint,
 its class in force and what a call of it by name is decided as under the project's policy
 and classification in force (``GET /v1/mcp-listings`` with the workspace's operator
 client). ``listing_state`` says when no listing was reported yet (``none``: no run or
 canary has listed the server since the worker started) or the worker could not be asked
-(``unavailable``). The user's "Check availability" is one listing by the runtime's client,
-asked of the control service (``mcp_metadata``). The MCP proxy, whose metadata route the
-view read until it retired (2026-10-26), is no source.
+(``unavailable``). The user's "Check availability" is one listing by the project's own
+client, its connector's or the runtime's, asked of the control service in the project's
+name (``mcp_metadata``). The MCP proxy, whose metadata route the view read until it
+retired (2026-10-26), is no source.
 
 ``GET …/mcp-services/settings`` and ``POST …/mcp-services/settings`` with ``{"expected",
-"disabled", "operation_id"}`` read and change which configured services the project's
-user turned off (``connector_settings.py``): narrowing only, since a name the launcher
-does not configure is refused. Turning a service back on widens what agents may reach,
-and is an admin-only action (identity.py, D104); turning one off is every user's. A run
-does not offer a service turned off, and a running run's calls to it are refused.
+"disabled", "operation_id"}`` read and change which of the project's services its user
+turned off (``connector_settings.py``): narrowing only, since a name not named for the
+project is refused. Turning a service back on widens what agents may reach, and is an
+admin-only action (identity.py, D104); turning one off is every user's. A run does not
+offer a service turned off, and a running run's calls to it are refused.
 
 Each service also shows its latest scheduled canary (``canary``), read from the control
-store, where the launcher's canary runner records one bounded listing per server every
-interval (docs/MCP-CONNECTORS.md, "Canaries"); reading it calls nothing. Only the direct
-path's canaries are shown: a connector project's, which name their project, wait for the
-view of each project's own services (docs/specs/connector-sandboxes.md, lane C6), as does
-the check, which the launcher configures only on the direct path.
-
-A project the launcher's connectors are not bound to lists no service, and ``elsewhere``
-says that they serve another project, without naming it.
+store, where control records one bounded listing per project and server every interval
+(docs/MCP-CONNECTORS.md, "Canaries"): the project's own on connector sandboxes, the direct
+path's for its project; reading it calls nothing.
 """
 
 from __future__ import annotations
@@ -56,7 +67,7 @@ from sandbox_science.orchestrator.worker_client import WorkerAPIError
 
 from .context import CONTEXT, identifier, json_answer, json_body, no_query
 from .identity import author, identity
-from .mcp_metadata import AvailabilityCheck, AvailabilityClient
+from .mcp_metadata import AvailabilityCheck, AvailabilityClient, ProjectStatus, StatusRead
 from .requests import document_answer, dumps
 
 _log = logging.getLogger(__name__)
@@ -67,6 +78,8 @@ MAX_RUNS_PER_SESSION: Final = 8
 MAX_ENTRIES_PER_SESSION: Final = 64
 MAX_RECORDS: Final = 24
 MAX_RUN_BYTES: Final = 4 * 1024 * 1024
+
+McpPath = Literal["connectors", "direct", "none", "unknown"]
 
 
 class ServiceConfig(Contract):
@@ -85,15 +98,61 @@ class ListingSource(Protocol):
 @dataclass(frozen=True)
 class Configuration:
     project: str | None = None
+    """The direct path's one project, whose runs alone get ``services``; None on connector
+    sandboxes, where control's status names each project's."""
     services: tuple[ServiceConfig, ...] = ()
+    """The deployment's services."""
     checks: AvailabilityClient | None = None
-    """The user's availability check, through the control service; none configured, the
-    check answers that it is unavailable."""
+    """Control's check and status routes; none configured, the check answers that it is
+    unavailable."""
     listings: ListingSource | None = None
     """The worker's reported listings; none configured, the view shows none."""
 
 
 CONFIGURATION: Final = web.AppKey("mcp_service_configuration", Configuration)
+
+
+@dataclass(frozen=True)
+class ProjectServices:
+    """The services named for one project, and the path its runs reach them by."""
+
+    path: McpPath
+    services: tuple[ServiceConfig, ...] = ()
+    status: ProjectStatus | None = None
+    """Control's word on the project's connector and services, on connector sandboxes."""
+    read: StatusRead | None = None
+    """Control's status as the workspace read it, on connector sandboxes."""
+
+
+async def project_services(request: web.Request, project: str) -> ProjectServices:
+    """The deployment's services named for ``project``: on connector sandboxes those
+    control's status names for it (CS-20), on the direct path every configured service, for
+    its one project alone."""
+    config = request.app.get(CONFIGURATION, Configuration())
+    if not config.services:
+        return ProjectServices("none")
+    if config.project is not None:
+        named = config.services if config.project == project else ()
+        return ProjectServices("direct" if named else "none", named)
+    if config.checks is None:
+        return ProjectServices("none")
+    read = await config.checks.status()
+    if read.status is None:
+        return ProjectServices("unknown", read=read)
+    found = read.status.projects.get(project)
+    named = (
+        ()
+        if found is None
+        else tuple(item for item in config.services if item.name in found.servers)
+    )
+    if found is None or not named:
+        return ProjectServices("none", read=read)
+    return ProjectServices("connectors", named, found, read)
+
+
+async def service_names(request: web.Request, project: str) -> tuple[str, ...]:
+    """The names of the services named for ``project``; none while control cannot say."""
+    return tuple(item.name for item in (await project_services(request, project)).services)
 
 
 class McpObservation(Contract):
@@ -116,18 +175,44 @@ class McpCanary(Contract):
     elapsed_ms: int = Field(ge=0)
 
 
+class McpDraining(Contract):
+    """A superseded connection of the project's connector, still in use."""
+
+    since: datetime
+    requests: int = Field(ge=0)
+    """Its requests in flight."""
+
+
+class McpConnector(Contract):
+    """The project's connector as control's status says it: whether one is connected and
+    current, since when it is, or since when none has been, and the superseded connections
+    that still drain."""
+
+    connected: bool
+    since: datetime | None
+    draining: list[McpDraining]
+
+
 class McpServiceView(Contract):
     name: Identifier
     purpose: str
     observation: McpObservation | None
     listing: ReportedListing | None = None
-    """The latest listing the agent runtime's client reported, as the worker keeps it."""
+    """The latest listing the project's client reported, as the worker keeps it."""
     listing_state: Literal["reported", "none", "unavailable"] = "unavailable"
     """``reported``: ``listing`` is the worker's; ``none``: the worker has none yet, since
     no run or canary listed the server since it started; ``unavailable``: the worker could
     not be asked, or the workspace has no worker."""
     availability: AvailabilityCheck | None = None
     canary: McpCanary | None = None
+    state: Literal["served", "not_in_policy", "connector_unavailable"] | None = None
+    """On connector sandboxes, the service's state for the project as control's status
+    says it (``McpInventory.status_at``): ``served`` by its connector, ``not_in_policy``
+    when the project's revision in force does not declare it or the floor or the ceiling
+    rules it out, ``connector_unavailable`` while its connector is not connected. None on
+    the direct path, where control gives no state."""
+    since: datetime | None = None
+    """With ``state``: since when the project's connector has been connected, or none has."""
 
 
 class McpInventory(Contract):
@@ -138,10 +223,19 @@ class McpInventory(Contract):
     skipped_runs: int
     observation_scope: str
     checks: bool = False
-    """Whether the user's availability check is configured."""
-    elsewhere: bool = False
-    """Whether the deployment's connectors serve another project, which the view does not
-    name: this project's runs are offered none, and told so."""
+    """Whether the user's availability check is configured for the project's services."""
+    path: McpPath = "none"
+    """How the project's runs reach the deployment's services: ``connectors``, through its
+    connector sandbox, in the states control's status gives; ``direct``, through the agent
+    runtime's own client; ``none``, when the deployment names no service for the project,
+    so its runs are offered none; ``unknown``, when control could not be asked which the
+    project gets (``status_unavailable``), so none is listed."""
+    connector: McpConnector | None = None
+    """On connector sandboxes, the project's connector as control's status says it."""
+    status_at: datetime | None = None
+    """When the workspace read control's status, on connector sandboxes."""
+    status_unavailable: str | None = None
+    """Why control's status could not be read: the workspace's words, never control's."""
 
 
 def add_routes(app: web.Application) -> None:
@@ -151,15 +245,10 @@ def add_routes(app: web.Application) -> None:
     app.router.add_post(PATH + "/settings", change_settings)
 
 
-def _configured(request: web.Request, project: str) -> tuple[str, ...]:
-    config = request.app.get(CONFIGURATION, Configuration())
-    return tuple(item.name for item in config.services) if config.project == project else ()
-
-
 async def settings(request: web.Request) -> web.Response:
-    """Which configured services the project's user turned off."""
+    """Which of the project's services its user turned off."""
     project = identifier(request, "project")
-    configured = _configured(request, project)
+    configured = await service_names(request, project)
     return await document_answer(
         request,
         lambda store: ProjectConnectors(store).get(project, configured).model_dump(mode="json"),
@@ -167,9 +256,14 @@ async def settings(request: web.Request) -> web.Response:
 
 
 async def change_settings(request: web.Request) -> web.Response:
-    """The user turns configured services off, or back on, at the revision read."""
+    """The user turns the project's services off, or back on, at the revision read."""
     project = identifier(request, "project")
-    configured = _configured(request, project)
+    found = await project_services(request, project)
+    if found.path == "unknown":
+        raise ProjectError(
+            ErrorKind.UNAVAILABLE, "control cannot be asked which services this project gets"
+        )
+    configured = tuple(item.name for item in found.services)
     value = await json_body(request, "connector settings")
     by, admin = author(request), identity(request).admin
 
@@ -249,16 +343,25 @@ def canary_view(found: CanaryResult | None) -> McpCanary | None:
     )
 
 
+def latest_canaries(
+    canaries: CanaryStore, project: str, found: ProjectServices
+) -> dict[str, CanaryResult]:
+    """The latest canary of each of the project's services: its own, listed through its
+    connector, or on the direct path the runtime's, which name no project. Blocking."""
+    names = [item.name for item in found.services]
+    if not names:
+        return {}
+    return canaries.latest_of(project if found.path == "connectors" else None, names)
+
+
 def _inventory(
-    store: ProjectStore, project: str, config: Configuration, canary_store: CanaryStore
+    store: ProjectStore, project: str, found: ProjectServices, canary_store: CanaryStore
 ) -> McpInventory:
     record = store.get(project)
-    configured = config.services if config.project == project else ()
-    names = {item.name for item in configured}
+    names = {item.name for item in found.services}
     observations, inspected, skipped = _observations(store, project, names) if names else ({}, 0, 0)
-    # The direct path's canaries alone: a connector project's (C4) wait for the view of
-    # each project's own services (docs/specs/connector-sandboxes.md, lane C6).
-    canaries = canary_store.latest_of(None, names) if names else {}
+    canaries = latest_canaries(canary_store, project, found)
+    status, read = found.status, found.read
     return McpInventory(
         project_id=project,
         policy_revision=record.policy,
@@ -268,12 +371,26 @@ def _inventory(
                 purpose=item.purpose,
                 observation=observations.get(item.name),
                 canary=canary_view(canaries.get(item.name)),
+                state=status.servers[item.name].state if status is not None else None,
+                since=status.servers[item.name].since if status is not None else None,
             )
-            for item in configured
+            for item in found.services
         ],
         inspected_runs=inspected,
         skipped_runs=skipped,
-        elsewhere=config.project not in (None, project) and bool(config.services),
+        path=found.path,
+        connector=McpConnector(
+            connected=status.connector.connected,
+            since=status.connector.since,
+            draining=[
+                McpDraining(since=item.since, requests=item.requests)
+                for item in status.connector.draining
+            ],
+        )
+        if status is not None
+        else None,
+        status_at=read.at if read is not None else None,
+        status_unavailable=read.unavailable if read is not None else None,
         observation_scope=(
             "At most 24 main runs sampled from 8 recently opened sessions, "
             "examining no more than 64 recent run entries and 8 main runs per "
@@ -284,21 +401,22 @@ def _inventory(
 
 
 async def services(request: web.Request) -> web.Response:
-    """Read one project's safe configuration and bounded historical observations."""
+    """Read one project's services, their states and bounded historical observations."""
     no_query(request, "MCP service inventory")
     project = identifier(request, "project")
     config = request.app.get(CONFIGURATION, Configuration())
     context = request.app[CONTEXT]
+    found = await project_services(request, project)
     # The read-only store, as every GET route reads it.
     canaries = CanaryStore.of(context.documents)
-    answer = await asyncio.to_thread(_inventory, context.projects, project, config, canaries)
-    if config.project != project or not answer.services:
+    answer = await asyncio.to_thread(_inventory, context.projects, project, found, canaries)
+    if not answer.services:
         return json_answer(dumps(answer.model_dump(mode="json")))
     reported: dict[str, ReportedListing] | None = None
     if config.listings is not None:
         try:
-            found = await config.listings.mcp_listings(project)
-            reported = {listing.server: listing for listing in found}
+            listed = await config.listings.mcp_listings(project)
+            reported = {listing.server: listing for listing in listed}
         except (WorkerAPIError, OSError, TimeoutError):
             _log.warning("the worker's reported MCP listings are unavailable", exc_info=True)
     checks = config.checks.checks if config.checks is not None else {}
@@ -314,7 +432,7 @@ async def services(request: web.Request) -> web.Response:
                         else "reported"
                         if item.name in reported
                         else "none",
-                        "availability": checks.get(item.name),
+                        "availability": checks.get((project, item.name)),
                     }
                 )
                 for item in answer.services
@@ -325,16 +443,26 @@ async def services(request: web.Request) -> web.Response:
 
 
 async def check_service(request: web.Request) -> web.Response:
-    """An explicit same-origin USER check: one listing by the agent runtime's client, asked
-    of the control service; it never calls a tool."""
+    """An explicit same-origin USER check: one listing by the project's own client, its
+    connector's or the runtime's, asked of the control service in the project's name; it
+    never calls a tool."""
     project, server = identifier(request, "project"), identifier(request, "server")
     if request.query or await json_body(request, "MCP availability check") != {}:
         raise ProjectError(ErrorKind.INVALID_REQUEST, "an availability check is an empty object")
     request.app[CONTEXT].projects.get(project)
     config = request.app.get(CONFIGURATION, Configuration())
-    if config.project != project or server not in {item.name for item in config.services}:
+    found = await project_services(request, project)
+    if found.path == "unknown":
+        raise ProjectError(
+            ErrorKind.UNAVAILABLE, "control cannot be asked which services this project gets"
+        )
+    if server not in {item.name for item in found.services}:
         raise ProjectError(ErrorKind.NOT_FOUND, "configured MCP service was not found")
+    if found.status is not None and found.status.servers[server].state == "not_in_policy":
+        raise ProjectError(
+            ErrorKind.NOT_FOUND, "the project's policy leaves this service out: nothing lists it"
+        )
     if config.checks is None:
         raise ProjectError(ErrorKind.UNAVAILABLE, "the MCP availability check is not configured")
-    answer = await config.checks.check(server)
+    answer = await config.checks.check(project, server)
     return json_answer(answer.model_dump_json())

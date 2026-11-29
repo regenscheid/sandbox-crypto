@@ -806,8 +806,10 @@ class LauncherConfig(_Strict):
         }
 
     def mcp_project(self) -> str:
-        """The project the workspace's MCP services view shows, the first connector project,
-        until it shows each project's (lane C6); by default the only project."""
+        """The one MCP project of the direct path the launcher took before connector
+        sandboxes, whose runtime sandbox it bound to that project's revision: the first
+        connector project, by default the only project (``orchestrator._binding``, which
+        unbinds such a sandbox as it goes)."""
         named = self.connector_projects()
         return named[0] if named else self.projects[0].id
 

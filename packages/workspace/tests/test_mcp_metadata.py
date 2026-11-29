@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: MIT
 """The user's availability check asks the control service, with the workspace's token, for
-one listing by the agent runtime's client (D98), and keeps nothing but the status."""
+one listing by the project's own client, in the project's name (D98, CS-20), and keeps
+nothing but the status; control's status of each project's connector is read with the
+same token, shared within its interval, and says why when it cannot be read."""
 
 from __future__ import annotations
 
@@ -19,7 +21,12 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 
-from sandbox_science.workspace.mcp_metadata import CHECK_INTERVAL, AvailabilityClient
+from sandbox_science.workspace.mcp_metadata import (
+    CHECK_INTERVAL,
+    MAX_STATUS_BYTES,
+    STATUS_INTERVAL,
+    AvailabilityClient,
+)
 
 ClientFactory = Callable[..., Awaitable[TestClient[Any, Any]]]
 TOKEN = "test-secret-workspace-check-0123456789abcdef"
@@ -45,13 +52,13 @@ async def test_a_check_asks_the_control_service_and_keeps_the_status(
     app.router.add_post("/mcp-check", check)
     control = await aiohttp_client(app)
     client = AvailabilityClient(str(control.make_url("")), TOKEN)
-    found = await client.check("papers")
+    found = await client.check("p1", "papers")
     assert (found.status, found.tool_count) == ("listed", 12)
-    assert asked == [{"server": "papers"}]
-    assert client.checks["papers"] == found
+    assert asked == [{"server": "papers", "project": "p1"}]  # the check names its project
+    assert client.checks == {("p1", "papers"): found}
     assert "digest" not in found.model_dump()  # only the status and the count are kept
     answer = {"status": "timeout", "tool_count": None, "digest": None, "error_kind": "timeout"}
-    assert (await client.check("papers")).status == "listed"  # within 30 s: the kept outcome
+    assert (await client.check("p1", "papers")).status == "listed"  # within 30 s: the kept one
     assert len(asked) == 1
 
 
@@ -61,7 +68,8 @@ async def test_a_server_is_checked_at_most_once_in_the_interval(
     asked: list[str] = []
 
     async def check(request: web.Request) -> web.Response:
-        asked.append((await request.json())["server"])
+        body = await request.json()
+        asked.append(f"{body['project']}/{body['server']}")
         return web.json_response({"status": "listed", "tool_count": len(asked)})
 
     app = web.Application()
@@ -69,13 +77,16 @@ async def test_a_server_is_checked_at_most_once_in_the_interval(
     control = await aiohttp_client(app)
     now = [1000.0]
     client = AvailabilityClient(str(control.make_url("")), TOKEN, clock=lambda: now[0])
-    first = await client.check("papers")
+    first = await client.check("p1", "papers")
     now[0] += CHECK_INTERVAL - 1
-    assert await client.check("papers") == first  # too soon: nothing is asked
-    assert (await client.check("notes")).tool_count == 2  # another server is its own
+    assert await client.check("p1", "papers") == first  # too soon: nothing is asked
+    assert (await client.check("p1", "notes")).tool_count == 2  # another server is its own
+    # Another project's check of the same server is its own, and never answers p1's.
+    assert (await client.check("p2", "papers")).tool_count == 3
     now[0] += 1
-    assert (await client.check("papers")).tool_count == 3
-    assert asked == ["papers", "notes", "papers"]
+    assert (await client.check("p1", "papers")).tool_count == 4
+    assert asked == ["p1/papers", "p1/notes", "p2/papers", "p1/papers"]
+    assert client.checks[("p2", "papers")].tool_count == 3
 
 
 @pytest.mark.parametrize(
@@ -97,32 +108,42 @@ async def test_anything_but_a_listing_outcome_is_unavailable(
     app = web.Application()
     app.router.add_post("/mcp-check", check)
     control = await aiohttp_client(app)
-    found = await AvailabilityClient(str(control.make_url("")), TOKEN).check("papers")
+    found = await AvailabilityClient(str(control.make_url("")), TOKEN).check("p1", "papers")
     assert found.status == "unavailable"
 
 
 async def test_an_absent_control_service_is_unavailable() -> None:
-    found = await AvailabilityClient("http://127.0.0.1:9", TOKEN).check("papers")
+    found = await AvailabilityClient("http://127.0.0.1:9", TOKEN).check("p1", "papers")
     assert found.status == "unavailable"
 
 
-async def test_one_check_at_a_time(aiohttp_client: ClientFactory) -> None:
-    running, most = 0, 0
+async def test_one_check_at_a_time_for_each_project(aiohttp_client: ClientFactory) -> None:
+    """As control runs them: a project's checks one after another, while another project's
+    slow connector holds up none of its."""
+    running: dict[str, int] = {}
+    most: dict[str, int] = {}
+    both = asyncio.Event()
 
     async def check(request: web.Request) -> web.Response:
-        nonlocal running, most
-        running += 1
-        most = max(most, running)
-        await asyncio.sleep(0.05)
-        running -= 1
+        project = (await request.json())["project"]
+        running[project] = running.get(project, 0) + 1
+        most[project] = max(most.get(project, 0), running[project])
+        if set(running) == {"p1", "p2"}:
+            both.set()
+        await asyncio.wait_for(both.wait(), 5)  # each project's first waits for the other's
+        running[project] -= 1
         return web.json_response({"status": "listed", "tool_count": 1})
 
     app = web.Application()
     app.router.add_post("/mcp-check", check)
     control = await aiohttp_client(app)
     client = AvailabilityClient(str(control.make_url("")), TOKEN)
-    await asyncio.gather(client.check("a"), client.check("b"), client.check("c"))
-    assert most == 1
+    found = await asyncio.gather(
+        client.check("p1", "a"), client.check("p1", "b"), client.check("p2", "a")
+    )
+    # One lock for every project would leave p1's first waiting for p2's, which it holds up.
+    assert [item.status for item in found] == ["listed"] * 3
+    assert most == {"p1": 1, "p2": 1}
 
 
 @pytest.mark.parametrize(
@@ -185,11 +206,127 @@ async def test_an_https_control_service_is_checked_with_its_private_ca(tmp_path:
     await server.start_server(ssl=context)
     try:
         url = f"https://localhost:{server.port}"
-        found = await AvailabilityClient(url, TOKEN, ca_file=ca).check("papers")
+        found = await AvailabilityClient(url, TOKEN, ca_file=ca).check("p1", "papers")
         assert (found.status, found.tool_count) == ("listed", 2)
         # Without the CA the certificate is not trusted: unavailable, never an error.
-        assert (await AvailabilityClient(url, TOKEN).check("papers")).status == "unavailable"
+        assert (await AvailabilityClient(url, TOKEN).check("p1", "papers")).status == (
+            "unavailable"
+        )
     finally:
         await server.close()
     with pytest.raises(ValueError, match="https"):
         AvailabilityClient("http://127.0.0.1:8202", TOKEN, ca_file=ca)
+
+
+STATUS: dict[str, Any] = {
+    "projects": {
+        "crypto": {
+            "connector": {
+                "connected": True,
+                "since": "2026-11-29T10:00:00Z",
+                "draining": [{"since": "2026-11-29T09:59:00Z", "requests": 2}],
+            },
+            "servers": {
+                "papers": {"state": "served", "since": "2026-11-29T10:00:00Z", "canary": None},
+                "web": {"state": "not_in_policy", "since": None, "canary": None},
+            },
+        },
+        "lattice": {
+            "connector": {"connected": False, "since": "2026-11-29T09:00:00Z", "draining": []},
+            "servers": {
+                "papers": {"state": "connector_unavailable", "since": "2026-11-29T09:00:00Z"}
+            },
+        },
+    }
+}
+"""Control's ``GET /mcp-status`` for two projects in different states."""
+
+
+async def test_controls_status_is_read_with_the_token_and_shared_within_its_interval(
+    aiohttp_client: ClientFactory,
+) -> None:
+    asked: list[str] = []
+
+    async def status(request: web.Request) -> web.Response:
+        assert request.headers["Authorization"] == f"Bearer {TOKEN}"
+        asked.append(request.path)
+        return web.json_response(STATUS)
+
+    app = web.Application()
+    app.router.add_get("/mcp-status", status)
+    control = await aiohttp_client(app)
+    now = [1000.0]
+    client = AvailabilityClient(str(control.make_url("")), TOKEN, clock=lambda: now[0])
+    read = await client.status()
+    assert read.unavailable is None
+    assert read.status is not None
+    crypto = read.status.projects["crypto"]
+    assert crypto.connector.connected
+    assert [item.requests for item in crypto.connector.draining] == [2]
+    assert {name: server.state for name, server in crypto.servers.items()} == {
+        "papers": "served",
+        "web": "not_in_policy",
+    }
+    lattice = read.status.projects["lattice"]
+    assert (lattice.connector.connected, lattice.servers["papers"].state) == (
+        False,
+        "connector_unavailable",
+    )
+    now[0] += STATUS_INTERVAL - 0.5
+    assert await client.status() is read  # within the interval: the same read, and its time
+    assert asked == ["/mcp-status"]
+    now[0] += 0.5
+    again = await client.status()
+    assert again is not read
+    assert again.at >= read.at
+    assert asked == ["/mcp-status"] * 2
+
+
+@pytest.mark.parametrize(
+    ("reply", "said"),
+    [
+        (web.Response(status=404), "control refused it (HTTP 404)"),
+        (web.Response(status=503), "control refused it (HTTP 503)"),
+        (web.Response(body=b"not json"), "not a status"),
+        (web.json_response({"projects": {"crypto": {"servers": {}}}}), "not a status"),
+        (
+            web.json_response(
+                {
+                    "projects": {
+                        "crypto": {
+                            "connector": {"connected": True},
+                            "servers": {"papers": {"state": "served-ish"}},
+                        }
+                    }
+                }
+            ),
+            "not a status",
+        ),
+        (
+            web.Response(
+                body=b"{" + b" " * MAX_STATUS_BYTES + b"}", content_type="application/json"
+            ),
+            "exceeds its bound",
+        ),
+    ],
+)
+async def test_a_status_control_does_not_give_is_none_and_says_why(
+    aiohttp_client: ClientFactory, reply: web.Response, said: str
+) -> None:
+    async def status(request: web.Request) -> web.Response:
+        return reply
+
+    app = web.Application()
+    app.router.add_get("/mcp-status", status)
+    control = await aiohttp_client(app)
+    read = await AvailabilityClient(str(control.make_url("")), TOKEN).status()
+    assert read.status is None
+    assert read.unavailable is not None
+    assert said in read.unavailable
+
+
+async def test_an_absent_control_services_status_cannot_be_reached() -> None:
+    client = AvailabilityClient("http://127.0.0.1:9", TOKEN)
+    read = await client.status()
+    assert (read.status, read.unavailable) == (None, "control cannot be reached")
+    assert await client.status() is read  # a failed read answers its interval too

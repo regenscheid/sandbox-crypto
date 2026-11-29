@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: MIT
 """MCP inventory is read-only, project-scoped and never a live availability claim; its
-tools are the agent runtime's latest reported listing, which the worker keeps (D98)."""
+tools are the project's client's latest reported listing, which the worker keeps (D98).
+On connector sandboxes each project lists the services control's status names for it, in
+control's states (docs/specs/connector-sandboxes.md, CS-20); on the direct path its one
+project lists every configured service."""
 
 from __future__ import annotations
 
@@ -16,7 +19,16 @@ from sandbox_science.orchestrator.projects import ProjectStore
 from sandbox_science.workspace.mcp_services import McpInventory, ServiceConfig
 
 from .authentik_support import ADMINS, USERS, Authentik, as_user
-from .route_support import workspace
+from .route_support import (
+    CHECK_TOKEN,
+    FakeControl,
+    ServerFactory,
+    error_of,
+    fake_control,
+    origin,
+    refusing_port,
+    workspace,
+)
 
 ClientFactory = Callable[..., Awaitable[TestClient[Any, Any]]]
 
@@ -87,14 +99,15 @@ async def test_unconfigured_mcp_inventory_does_not_infer_services_from_runs(
     )
     assert found.services == []
     assert found.inspected_runs == 0
-    assert not found.elsewhere  # no connectors at all: nothing serves another project
+    assert (found.path, found.connector, found.status_at) == ("none", None, None)
 
 
-async def test_a_project_the_connectors_do_not_serve_is_told_they_serve_another(
+async def test_on_the_direct_path_only_its_project_lists_the_services(
     aiohttp_client: ClientFactory, state_dir: Path, static_dir: Path
 ) -> None:
-    """Lane B4: the deployment's connectors are bound to p1, so p2's view lists none and
-    says they serve another project, without naming it; p1's view does not say so."""
+    """The direct path serves its one project: p2's view lists no service and names no
+    other project, so it never shows services its runs cannot use; p1's lists them, with
+    no state of control's, which gives none there."""
     client = await workspace(
         aiohttp_client,
         state_dir,
@@ -104,13 +117,14 @@ async def test_a_project_the_connectors_do_not_serve_is_told_they_serve_another(
     )
     body = await (await client.get("/api/v0/projects/p2/mcp-services")).text()
     other = McpInventory.model_validate_json(body)
-    assert (other.services, other.elsewhere) == ([], True)
+    assert (other.services, other.path) == ([], "none")
     assert "p1" not in body
     bound = McpInventory.model_validate_json(
         await (await client.get("/api/v0/projects/p1/mcp-services")).text()
     )
     assert [service.name for service in bound.services] == ["papers"]
-    assert not bound.elsewhere
+    assert bound.path == "direct"
+    assert (bound.services[0].state, bound.connector, bound.status_at) == (None, None, None)
 
 
 async def test_recent_delegated_runs_do_not_hide_main_service_observation(
@@ -172,8 +186,8 @@ async def test_each_service_shows_its_latest_canary_beside_the_users_check(
     later = when + timedelta(minutes=15)
     canaries.record(CanaryResult("papers", later, "timeout", None, None, 15000, "timeout"))
     canaries.record(CanaryResult("unconfigured", later, "listed", 1, "e" * 64, 5, None))
-    # A connector project's canary waits for the view of each project's own services
-    # (docs/specs/connector-sandboxes.md, lane C6): the direct path's is shown, not it.
+    # On the direct path its canaries, which name no project, are shown; a connector
+    # project's of the same server is not.
     newest = later + timedelta(minutes=1)
     canaries.record(CanaryResult("papers", newest, "listed", 3, "f" * 64, 9, None, "p1"))
     client = await workspace(
@@ -225,7 +239,9 @@ async def test_the_users_check_is_same_origin_and_asks_the_control_service(
 
     async def check(request: web.Request) -> web.Response:
         assert request.headers["Authorization"] == f"Bearer {token}"
-        asked.append((await request.json())["server"])
+        body = await request.json()
+        assert body["project"] == "p1"  # the direct path's check names its project too
+        asked.append(body["server"])
         if not healthy:
             return web.Response(status=503)
         return web.json_response(
@@ -456,3 +472,209 @@ async def test_with_an_admin_group_turning_a_connector_back_on_is_the_admins(
     assert same["revision"] == 1
     on = await change({"expected": 1, "disabled": ["web"], "operation_id": "r"}, admin)
     assert (on["revision"], on["disabled"]) == (2, ["web"])
+
+
+DEPLOYMENT = (
+    ServiceConfig(name="papers", purpose="Retrieve research papers"),
+    ServiceConfig(name="web", purpose="Fetch web pages"),
+    ServiceConfig(name="archive", purpose="Named for no project"),
+)
+"""The deployment's services, as the launcher gives them on connector sandboxes."""
+POLICY = "sha256:" + "a" * 64
+
+
+def other_projects(state_dir: Path) -> None:
+    """p3, which no connector serves, beside p1 and p2; and a canary of each connector
+    project and of the direct path, of the same server at different times."""
+    from sandbox_science.orchestrator.mcp_canaries import CanaryResult, CanaryStore
+
+    projects = ProjectStore(state_dir)
+    projects.create("p3", "minimal", POLICY)
+    canaries = CanaryStore(projects.control)
+    when = datetime(2026, 11, 29, 10, 5, tzinfo=UTC)
+    canaries.record(CanaryResult("papers", when, "listed", 12, "d" * 64, 340, None, "p1"))
+    later = when + timedelta(minutes=1)
+    canaries.record(CanaryResult("papers", later, "unavailable", None, None, 8, "x", "p2"))
+    newest = later + timedelta(minutes=1)
+    canaries.record(CanaryResult("papers", newest, "listed", 7, "e" * 64, 21, None))
+    projects.close()
+
+
+async def connector_workspace(
+    aiohttp_client: ClientFactory,
+    aiohttp_server: ServerFactory,
+    state_dir: Path,
+    static_dir: Path,
+    **options: Any,
+) -> tuple[TestClient[Any, Any], FakeControl]:
+    """The workspace on connector sandboxes: the deployment's services and control's
+    routes, no project of the launcher's."""
+    control, checks = await fake_control(aiohttp_server)
+    client = await workspace(
+        aiohttp_client,
+        state_dir,
+        static_dir,
+        mcp_inventory=DEPLOYMENT,
+        mcp_checks=checks,
+        **options,
+    )
+    return client, control
+
+
+async def inventory_of(client: TestClient[Any, Any], project: str) -> tuple[McpInventory, str]:
+    response = await client.get(f"/api/v0/projects/{project}/mcp-services")
+    assert response.status == 200, await response.text()
+    text = await response.text()
+    return McpInventory.model_validate_json(text), text
+
+
+async def test_each_project_lists_its_own_services_in_controls_states(
+    aiohttp_client: ClientFactory, aiohttp_server: ServerFactory, state_dir: Path, static_dir: Path
+) -> None:
+    """CS-20: p1's services are those control's status names for it, papers served with
+    p1's own canary and web out of its policy, with its connection and the one draining;
+    p2's papers is unavailable since its connector went, with p2's canary; p3, which no
+    connector serves, lists none. A service control names for no project is never
+    listed, and no project's view shows another's canary or state."""
+    other_projects(state_dir)
+    client, control = await connector_workspace(
+        aiohttp_client, aiohttp_server, state_dir, static_dir
+    )
+    p1, text = await inventory_of(client, "p1")
+    assert (p1.path, p1.checks, p1.status_unavailable) == ("connectors", True, None)
+    assert p1.status_at is not None
+    assert [(item.name, item.state) for item in p1.services] == [
+        ("papers", "served"),
+        ("web", "not_in_policy"),
+    ]
+    papers, web_service = p1.services
+    assert papers.since == datetime(2026, 11, 29, 10, tzinfo=UTC)
+    assert papers.canary is not None
+    assert (papers.canary.status, papers.canary.tool_count) == ("listed", 12)  # p1's own
+    assert (web_service.since, web_service.canary) == (None, None)
+    assert p1.connector is not None
+    assert (p1.connector.connected, p1.connector.since) == (True, papers.since)
+    assert [(item.since.minute, item.requests) for item in p1.connector.draining] == [(58, 2)]
+    assert "archive" not in text
+    p2, text = await inventory_of(client, "p2")
+    assert p2.path == "connectors"
+    (away,) = p2.services
+    assert (away.name, away.state) == ("papers", "connector_unavailable")
+    assert away.since == datetime(2026, 11, 29, 9, tzinfo=UTC)
+    assert away.canary is not None
+    assert (away.canary.status, away.canary.tool_count) == ("unavailable", None)  # p2's
+    assert p2.connector is not None
+    assert (p2.connector.connected, p2.connector.draining) == (False, [])
+    assert "served" not in text
+    assert "web" not in text
+    p3, _ = await inventory_of(client, "p3")
+    assert (p3.path, p3.services, p3.connector) == ("none", [], None)
+    assert p3.status_at is not None  # control said so, then
+    assert control.checked == []  # viewing checks nothing
+
+
+async def test_where_control_cannot_be_asked_no_service_or_older_state_is_shown(
+    aiohttp_client: ClientFactory, aiohttp_server: ServerFactory, state_dir: Path, static_dir: Path
+) -> None:
+    """Control's word, or none: once control refuses its status, p1's view lists no
+    service, says why and keeps nothing of its earlier read; the Monitor and the settings
+    say the same. An unreachable control is said to be so."""
+    client, control = await connector_workspace(
+        aiohttp_client, aiohttp_server, state_dir, static_dir
+    )
+    first, _ = await inventory_of(client, "p1")
+    assert first.services[0].state == "served"
+    control.down = True
+    later, text = await inventory_of(client, "p1")
+    assert (later.path, later.services, later.connector) == ("unknown", [], None)
+    assert later.status_unavailable == "control refused it (HTTP 503)"
+    assert later.status_at is not None
+    assert "served" not in text
+    assert "papers" not in text
+    settings = await (await client.get("/api/v0/projects/p1/mcp-services/settings")).json()
+    assert settings["configured"] == []
+    refused = await client.post(
+        "/api/v0/projects/p1/mcp-services/settings",
+        json={"expected": 0, "disabled": ["papers"], "operation_id": "off-1"},
+        headers=origin(client),
+    )
+    await error_of(refused, 503, "unavailable")
+    with refusing_port() as url:
+        from sandbox_science.workspace.mcp_metadata import AvailabilityClient
+
+        gone = await workspace(
+            aiohttp_client,
+            state_dir,
+            static_dir,
+            mcp_inventory=DEPLOYMENT,
+            mcp_checks=AvailabilityClient(url, CHECK_TOKEN, status_interval=0),
+        )
+        unreachable, _ = await inventory_of(gone, "p1")
+    assert (unreachable.path, unreachable.services) == ("unknown", [])
+    assert unreachable.status_unavailable == "control cannot be reached"
+
+
+async def test_a_check_names_its_project_and_lists_through_its_connector_alone(
+    aiohttp_client: ClientFactory, aiohttp_server: ServerFactory, state_dir: Path, static_dir: Path
+) -> None:
+    """A check names the project whose page asked, and control lists through that
+    project's connector; a service its connector does not serve, out of its policy or
+    named for another project only, is refused without asking control, as is every
+    service of a project with no connector. Each project's view shows its own checks."""
+    other_projects(state_dir)
+    client, control = await connector_workspace(
+        aiohttp_client, aiohttp_server, state_dir, static_dir
+    )
+
+    async def check(project: str, server: str) -> Any:
+        return await client.post(
+            f"/api/v0/projects/{project}/mcp-services/{server}/check",
+            json={},
+            headers=origin(client),
+        )
+
+    first = await check("p1", "papers")
+    assert first.status == 200, await first.text()
+    assert (await first.json())["tool_count"] == 1
+    assert (await check("p2", "papers")).status == 200
+    assert control.checked == [("p1", "papers"), ("p2", "papers")]
+    for project, server in (("p1", "web"), ("p2", "web"), ("p3", "papers"), ("p1", "archive")):
+        await error_of(await check(project, server), 404, "not_found")
+    assert control.checked == [("p1", "papers"), ("p2", "papers")]
+    p1, _ = await inventory_of(client, "p1")
+    p2, _ = await inventory_of(client, "p2")
+    assert p1.services[0].availability is not None
+    assert p1.services[0].availability.tool_count == 1
+    assert p2.services[0].availability is not None
+    assert p2.services[0].availability.tool_count == 2  # its own, never p1's
+    assert p1.services[1].availability is None
+    control.down = True
+    await error_of(await check("p1", "papers"), 503, "unavailable")
+    assert len(control.checked) == 2
+
+
+async def test_each_projects_settings_name_its_own_services(
+    aiohttp_client: ClientFactory, aiohttp_server: ServerFactory, state_dir: Path, static_dir: Path
+) -> None:
+    """A project's user turns off only the services named for it: p2 cannot name web,
+    which the deployment names for p1 alone, and p1's change leaves p2's settings alone."""
+    client, _ = await connector_workspace(aiohttp_client, aiohttp_server, state_dir, static_dir)
+    path = "/api/v0/projects/{}/mcp-services/settings"
+    p1 = await (await client.get(path.format("p1"))).json()
+    p2 = await (await client.get(path.format("p2"))).json()
+    assert (p1["configured"], p2["configured"]) == (["papers", "web"], ["papers"])
+    refused = await client.post(
+        path.format("p2"),
+        json={"expected": 0, "disabled": ["web"], "operation_id": "off-web"},
+        headers=origin(client),
+    )
+    assert (
+        "not a configured connector" in (await error_of(refused, 400, "invalid_request"))["message"]
+    )
+    changed = await client.post(
+        path.format("p1"),
+        json={"expected": 0, "disabled": ["web"], "operation_id": "off-web"},
+        headers=origin(client),
+    )
+    assert (await changed.json())["disabled"] == ["web"]
+    assert (await (await client.get(path.format("p2"))).json())["disabled"] == []

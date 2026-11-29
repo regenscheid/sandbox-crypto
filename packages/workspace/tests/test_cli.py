@@ -23,6 +23,7 @@ from sandbox_science.orchestrator.control import migrations
 from sandbox_science.orchestrator.documents import DocumentStore, store_path
 from sandbox_science.workspace import app, cli
 from sandbox_science.workspace.forward_auth import ForwardAuthSettings, Verifier
+from sandbox_science.workspace.mcp_services import CONFIGURATION, Configuration
 from sandbox_science.workspace.project_settings import MODEL_CONFIGURATION, ModelConfiguration
 from sandbox_science.workspace.proxy import Exposure, PublicOrigin
 
@@ -155,6 +156,42 @@ def test_an_mcp_service_leaves_the_preview_origin_localhost(
     args += ["--mcp-project", "p1", "--mcp-service", "crypto-research-mcp=research papers"]
     assert cli.main(args) == 0
     assert given == ["localhost"]
+
+
+def test_without_the_direct_paths_project_controls_status_names_each_projects_services(
+    state_dir: Path,
+    static_dir: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """On connector sandboxes the services are the deployment's and control's status names
+    each project's (CS-20): --mcp-service then needs --mcp-check with its token, and the
+    workspace serves no one project."""
+    served: list[Configuration] = []
+
+    async def serve(given: web.Application, *_: object, **__: object) -> None:
+        served.append(given[CONFIGURATION])
+
+    monkeypatch.setattr(cli, "serve", serve)
+    token = tmp_path / "check.token"
+    token.write_text("test-secret-workspace-check-0123456789abcdef\n")
+    base = ["serve", "--state-dir", str(state_dir), "--static", str(static_dir)]
+    base += ["--mcp-service", "papers=Find papers", "--mcp-service", "web=Fetch pages"]
+    check = ["--mcp-check", "http://127.0.0.1:8202", "--mcp-check-token-file", str(token)]
+    assert cli.main([*base, *check]) == 0
+    (configured,) = served
+    assert configured.project is None
+    assert [item.name for item in configured.services] == ["papers", "web"]
+    assert configured.checks is not None
+    for wrong, said in (
+        ([], "--mcp-service needs --mcp-project (the direct path) or --mcp-check"),
+        (check[:2], "--mcp-check and --mcp-check-token-file must be given together"),
+    ):
+        with pytest.raises(SystemExit) as refused:
+            cli.main([*base, *wrong])
+        assert refused.value.code == 2
+        assert said in capsys.readouterr().err
 
 
 def test_every_agent_alias_takes_an_effort_whatever_its_api(

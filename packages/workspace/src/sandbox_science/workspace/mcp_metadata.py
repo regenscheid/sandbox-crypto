@@ -1,22 +1,30 @@
 # SPDX-License-Identifier: MIT
-"""The user's "Check availability" of an MCP service: one bounded listing by the agent
-runtime's own client, asked of the control service (D98).
+"""The control service's MCP routes, which the workspace asks with a token of its own: the
+user's "Check availability" of a service (D98) and, on connector sandboxes, the status of
+each project's connector and services (docs/specs/connector-sandboxes.md, CS-20).
 
 No trusted service can reach an MCP server: the client, OpenShell's proxy and the
-provider's placeholders are in the agent runtime's sandbox. So the workspace asks the
-control service, which holds the runtime's connection, with a token of its own
-(``POST /mcp-check``); the control service asks the runtime to list the one server, as a
+provider's placeholders are in each project's connector sandbox, or on the direct path in
+the agent runtime's sandbox. So the workspace asks the control service, which holds their
+connections (``POST /mcp-check``, naming the project whose page asked); control asks that
+project's connector, or on the direct path the runtime, to list the one server, as a
 scheduled canary does (``list_mcp_tools``: ``tools/list`` only, never a tool call), and
 answers the outcome, never the tools. The result is kept in this process's memory only,
-beside the scheduled canaries' rows, which the control store keeps. Neither the token nor
-anything the control service says but the status enters a browser response. A server is
-checked at most once in ``CHECK_INTERVAL`` seconds: a check asked sooner answers the kept
-outcome, so that clicking cannot spend the runtime's listings (the worker counts a check's
-listing against the canaries' report budget, not the runs').
+by project and server, beside the scheduled canaries' rows, which the control store keeps.
+Neither the token nor anything the control service says but the status enters a browser
+response. A project's server is checked at most once in ``CHECK_INTERVAL`` seconds: a
+check asked sooner answers the kept outcome, so that clicking cannot spend a connector's
+listings (the worker counts a check's listing against the canaries' report budget, not the
+runs'). Each project's checks run one at a time, as control runs them.
+
+``GET /mcp-status`` names, for each connector project, the servers the deployment names
+for it, each ``served``, ``not_in_policy`` or ``connector_unavailable``, and the project's
+connection. The views share one read of it for ``STATUS_INTERVAL`` seconds, each shown
+with the time it was read; a read that fails says why, and nothing older stands in for it.
 
 The MCP proxy, through which this check listed until it retired (2026-10-26), also served
 each server's tools and policy summary (``/metadata/{server}``); the view now reads the
-latest listing the runtime reported, from the worker (``mcp_services``).
+latest listing reported, from the worker (``mcp_services``).
 """
 
 from __future__ import annotations
@@ -25,21 +33,37 @@ import asyncio
 import re
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Final, Literal
 from urllib.parse import urlsplit
 
 import aiohttp
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
 
-from sandbox_science.contracts import Contract
+from sandbox_science.contracts import Contract, Identifier
 from sandbox_science.orchestrator.transport_tls import client_tls
 
 CHECK_SECONDS: Final = 25.0
 """The control service's bound on one check (20 s) and a margin for the connection."""
 CHECK_INTERVAL: Final = 30.0
 """Seconds before a server may be checked again; a check asked sooner answers the last."""
+STATUS_SECONDS: Final = 5.0
+"""The bound on one read of control's status, connection included."""
+STATUS_INTERVAL: Final = 2.0
+"""Seconds a read of control's status answers the views for, so that polling pages share
+one."""
+MAX_CHECK_BYTES: Final = 64 * 1024
+"""A check's answer: one outcome."""
+MAX_STATUS_BYTES: Final = 1024 * 1024
+"""Control's status: 32 connector projects of 64 servers each fit well within."""
+MAX_PROJECTS: Final = 128
+"""Projects a status may name: control's own bound on the projects it serves."""
+MAX_SERVERS: Final = 64
+"""Servers a status may name for one project: control's bound on a connector's."""
+MAX_DRAINING: Final = 64
+"""Superseded connections of one project a status may name."""
 _TOKEN: Final = re.compile(r"[\x21-\x7e]{32,256}")
 _LOOPBACK: Final = frozenset({"127.0.0.1", "localhost", "::1"})
 
@@ -48,22 +72,90 @@ class AvailabilityCheck(Contract):
     checked_at: datetime
     status: Literal["listed", "unavailable", "denied", "timeout"]
     tool_count: int | None = Field(default=None, ge=0)
-    """The tools the runtime's client shows of the listing, those the native rules admit."""
+    """The tools the client shows of the listing, those the native rules admit."""
 
 
-class _Checked(BaseModel):
-    """The control service's answer (``ToolsListed``), of which only these are read."""
+class _Answer(BaseModel):
+    """Control's word, of which only the fields named are read."""
 
     model_config = ConfigDict(extra="ignore", frozen=True)
+
+
+class _Checked(_Answer):
+    """The control service's answer to a check (``ToolsListed``)."""
+
     status: Literal["listed", "unavailable", "denied", "timeout"]
     tool_count: int | None = Field(default=None, ge=0)
 
 
+class DrainingConnection(_Answer):
+    """A superseded connection of a project's connector, still in use."""
+
+    since: AwareDatetime
+    requests: int = Field(ge=0)
+    """Its relays' requests in flight."""
+
+
+class ConnectorConnection(_Answer):
+    """A project's connector as control sees it: whether one is connected and current,
+    since when, or since when none has been, and the superseded ones that still drain."""
+
+    connected: bool
+    since: AwareDatetime | None = None
+    draining: tuple[DrainingConnection, ...] = Field(default=(), max_length=MAX_DRAINING)
+
+
+class ServerState(_Answer):
+    """A server the deployment names for a project, as control finds it: ``served`` by its
+    connector, ``not_in_policy`` when the project's revision in force, the floor or the
+    ceiling leaves it out, or ``connector_unavailable`` since ``since``."""
+
+    state: Literal["served", "not_in_policy", "connector_unavailable"]
+    since: AwareDatetime | None = None
+
+
+class ProjectStatus(_Answer):
+    """A connector project's connector and the servers the deployment names for it."""
+
+    connector: ConnectorConnection
+    servers: dict[Identifier, ServerState] = Field(max_length=MAX_SERVERS)
+
+
+class ConnectorsStatus(_Answer):
+    """``GET /mcp-status``: each connector project's connector and servers."""
+
+    projects: dict[Identifier, ProjectStatus] = Field(max_length=MAX_PROJECTS)
+
+
+@dataclass(frozen=True)
+class StatusRead:
+    """Control's status as the workspace read it at ``at``, or why it could not, in the
+    workspace's own words (``unavailable``)."""
+
+    at: datetime
+    status: ConnectorsStatus | None = None
+    unavailable: str | None = None
+
+
+async def _body(response: aiohttp.ClientResponse, limit: int) -> bytes | None:
+    """The answer's body, read to its end, or None past ``limit`` bytes: one read returns
+    only what has arrived."""
+    chunks: list[bytes] = []
+    size = 0
+    async for chunk in response.content.iter_chunked(64 * 1024):
+        size += len(chunk)
+        if size > limit:
+            return None
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 class AvailabilityClient:
-    """The control service's check route, with the workspace's own token. One check at a
-    time, and one per server in ``interval`` seconds; a failure to reach the control service
-    is ``unavailable``. ``ca_file`` is the private CA that signed an https control service's
-    certificate (the Kubernetes bundle's)."""
+    """The control service's check and status routes, with the workspace's own token. One
+    check at a time for each project, and of each project's server one in ``interval``
+    seconds; a failure to reach the control service is ``unavailable``. ``ca_file`` is the
+    private CA that signed an https control service's certificate (the Kubernetes
+    bundle's)."""
 
     def __init__(
         self,
@@ -71,6 +163,7 @@ class AvailabilityClient:
         token: str,
         *,
         interval: float = CHECK_INTERVAL,
+        status_interval: float = STATUS_INTERVAL,
         clock: Callable[[], float] = time.monotonic,
         ca_file: Path | None = None,
     ) -> None:
@@ -87,44 +180,89 @@ class AvailabilityClient:
             raise ValueError("a CA file is for a control service reached over https")
         self._tls = client_tls(ca_file) if ca_file is not None else None
         self.url, self._token = url.rstrip("/"), token
-        self.checks: dict[str, AvailabilityCheck] = {}
-        self.lock = asyncio.Lock()
-        self._interval, self._clock = interval, clock
-        self._asked: dict[str, float] = {}
+        self.checks: dict[tuple[str, str], AvailabilityCheck] = {}
+        """Each project's servers' last check, by project and server."""
+        self._interval, self._status_interval, self._clock = interval, status_interval, clock
+        self._asked: dict[tuple[str, str], float] = {}
+        self._checking: dict[str, asyncio.Lock] = {}
+        self._reading = asyncio.Lock()
+        self._status: tuple[float, StatusRead] | None = None
 
-    async def check(self, server: str) -> AvailabilityCheck:
-        """List ``server`` once through the runtime's client; the outcome, also kept. Within
-        the interval of the last check of ``server``, that check's outcome."""
-        async with self.lock:
-            last, kept = self._asked.get(server), self.checks.get(server)
+    async def check(self, project: str, server: str) -> AvailabilityCheck:
+        """List ``project``'s ``server`` once through that project's client; the outcome,
+        also kept. Within the interval of the last check of it, that check's outcome."""
+        key = (project, server)
+        async with self._checking.setdefault(project, asyncio.Lock()):
+            last, kept = self._asked.get(key), self.checks.get(key)
             if last is not None and kept is not None and self._clock() - last < self._interval:
                 return kept
-            answer = await self._ask(server)
-            self._asked[server] = self._clock()
+            answer = await self._ask(project, server)
+            self._asked[key] = self._clock()
             checked = AvailabilityCheck(checked_at=datetime.now(UTC), **answer.model_dump())
-            self.checks[server] = checked
+            self.checks[key] = checked
             return checked
 
-    async def _ask(self, server: str) -> _Checked:
+    async def status(self) -> StatusRead:
+        """Control's status of each project's connector and services: read anew at most
+        once in the status interval, a read within it answering the last."""
+        async with self._reading:
+            last = self._status
+            if last is not None and self._clock() - last[0] < self._status_interval:
+                return last[1]
+            read = await self._read_status()
+            self._status = (self._clock(), read)
+            return read
+
+    def _session(self, seconds: float) -> aiohttp.ClientSession:
+        return aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=seconds),
+            trust_env=False,
+            connector=aiohttp.TCPConnector(ssl=self._tls) if self._tls else None,
+        )
+
+    async def _ask(self, project: str, server: str) -> _Checked:
         try:
             async with (
-                aiohttp.ClientSession(
-                    timeout=aiohttp.ClientTimeout(total=CHECK_SECONDS),
-                    trust_env=False,
-                    connector=aiohttp.TCPConnector(ssl=self._tls) if self._tls else None,
-                ) as http,
+                self._session(CHECK_SECONDS) as http,
                 http.post(
                     self.url + "/mcp-check",
-                    json={"server": server},
+                    json={"server": server, "project": project},
                     headers={"Authorization": "Bearer " + self._token},
                     allow_redirects=False,
                 ) as response,
             ):
                 if response.status != 200:
                     return _Checked(status="unavailable")
-                raw = await response.content.read(64 * 1024 + 1)
-                if len(raw) > 64 * 1024:
+                raw = await _body(response, MAX_CHECK_BYTES)
+                if raw is None:
                     return _Checked(status="unavailable")
                 return _Checked.model_validate_json(raw)
         except (aiohttp.ClientError, TimeoutError, ValidationError, ValueError):
             return _Checked(status="unavailable")
+
+    async def _read_status(self) -> StatusRead:
+        at = datetime.now(UTC)
+        try:
+            async with (
+                self._session(STATUS_SECONDS) as http,
+                http.get(
+                    self.url + "/mcp-status",
+                    headers={"Authorization": "Bearer " + self._token},
+                    allow_redirects=False,
+                ) as response,
+            ):
+                if response.status != 200:
+                    return StatusRead(
+                        at, unavailable=f"control refused it (HTTP {response.status})"
+                    )
+                raw = await _body(response, MAX_STATUS_BYTES)
+        except (aiohttp.ClientError, TimeoutError):
+            return StatusRead(at, unavailable="control cannot be reached")
+        if raw is None:
+            return StatusRead(at, unavailable="control's answer exceeds its bound")
+        try:
+            return StatusRead(at, ConnectorsStatus.model_validate_json(raw))
+        except ValidationError:
+            return StatusRead(
+                at, unavailable="control's answer is not a status the workspace reads"
+            )

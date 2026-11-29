@@ -2,9 +2,10 @@
 <!-- The project's Monitor view (D103, built into the GUI since Grafana is avoided): calls
      by effect class and destination, approvals, holds and drift, inspected MCP answers'
      alerts and blocks by server, spend and tokens with the child environments' seeding
-     (CE-13), sandbox tiers and MCP canaries for the last 24 hours or 7 days. Every figure is the platform's
-     count; names from records are shown through visible(). It polls while the page is
-     visible, at the chat's cadence, and says which part is unavailable. -->
+     (CE-13), sandbox tiers and the project's own MCP canaries, by service, for the last 24
+     hours or 7 days. Every figure is the platform's count; names from records are shown
+     through visible(). It polls while the page is visible, at the chat's cadence, and says
+     which part is unavailable. -->
 <script lang="ts">
   import { untrack } from 'svelte';
   import { api } from '../lib/api';
@@ -406,7 +407,12 @@
 
   <section aria-labelledby="monitor-canaries">
     <h2 id="monitor-canaries">Canaries</h2>
-    {#if data.canaries.length === 0}
+    {#if data.canaries_unavailable}
+      <p class="problem canaries-unavailable" role="status">
+        Control cannot be asked which services this project gets: {data.canaries_unavailable}. No
+        canary is shown in their place.
+      </p>
+    {:else if data.canaries.length === 0}
       <p class="muted">No MCP services are configured for this project.</p>
     {:else}
       <ul class="canaries">

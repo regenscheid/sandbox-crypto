@@ -29,7 +29,14 @@ from sandbox_science.workspace.classifications import (
 from sandbox_science.workspace.mcp_services import ServiceConfig
 
 from .authentik_support import ADMINS, USERS, Authentik, as_user
-from .route_support import WORKER_SECRET, error_of, origin, workspace
+from .route_support import (
+    WORKER_SECRET,
+    ServerFactory,
+    error_of,
+    fake_control,
+    origin,
+    workspace,
+)
 
 ClientFactory = Callable[..., Awaitable[TestClient[Any, Any]]]
 DIGEST = "sha256:" + "d" * 64
@@ -482,3 +489,40 @@ async def test_without_an_admin_group_every_user_accepts(
     body = {"yaml": "server: papers\n", "reason": "Reviewed", "operation_id": "op-b"}
     response = await client.post(path, json=body, headers={**member, **origin(client)})
     assert response.status == 200, await response.text()
+
+
+async def test_on_connector_sandboxes_each_project_reviews_its_own_services(
+    aiohttp_client: ClientFactory, aiohttp_server: ServerFactory, state_dir: Path, static_dir: Path
+) -> None:
+    """The review stays per project, over the services control's status names for it: p1
+    reviews papers and web, p2 papers alone, though the worker classifies web for it too;
+    while control cannot be asked, no service is reviewed."""
+    fake = FakeClassifications()
+    control, checks = await fake_control(aiohttp_server)
+    client = await workspace(
+        aiohttp_client,
+        state_dir,
+        static_dir,
+        mcp_inventory=(
+            ServiceConfig(name="papers", purpose="Papers"),
+            ServiceConfig(name="web", purpose="Web pages"),
+        ),
+        mcp_checks=checks,
+        mcp_classifications=fake,
+    )
+
+    async def reviewed(project: str) -> list[object]:
+        listing = await (await client.get(f"/api/v0/projects/{project}/classifications")).json()
+        assert listing["project"] == project
+        return [item["server"] for item in listing["classifications"]]
+
+    assert await reviewed("p1") == ["papers", "web"]
+    assert await reviewed("p2") == ["papers"]
+    await error_of(
+        await client.get("/api/v0/projects/p2/mcp-services/web/classification"), 404, "not_found"
+    )
+    assert ("classifications", "p2") in fake.calls
+    control.down = True
+    calls = len(fake.calls)
+    assert await reviewed("p1") == []
+    assert len(fake.calls) == calls  # nothing to ask the worker for

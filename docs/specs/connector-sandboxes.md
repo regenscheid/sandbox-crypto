@@ -10,8 +10,9 @@ requests and re-issued reads; C4, after the lab of OpenShell behaviours it relie
 caller on a host, where the runtime's sandbox has no MCP egress. In Kubernetes the runtime
 manager owns them too, off by default (`[connectors]`), each with one of its project's two
 anchor claims of CS-39, which the cluster lab of 2026-11-29 showed a sandbox can mount; the
-connectors the manager makes have not run on a cluster yet. It proposes an amendment to D98
-([decisions](../DECISIONS.md)) and the amendments to other specs [listed
+connectors the manager makes have not run on a cluster yet. The workspace shows each
+project its own services, in the states control's status gives them (CS-20). It proposes an
+amendment to D98 ([decisions](../DECISIONS.md)) and the amendments to other specs [listed
 below](#amendments-to-other-specs). Requirements are numbered CS-n. A reference such as
 `orchestrator/harness.py:2279` names a file under `packages/<member>/src/sandbox_science/`
 and a line at `3ce927c8`.
@@ -300,20 +301,36 @@ no placeholder             record; mcp_request(relay)          revision) ─► 
 | Grants, and services a user turned off | Already per project in the control store | `orchestrator/project_grants.py:158`, `orchestrator/connector_settings.py:47-59` |
 
 - CS-20. **The workspace's views.** An instance's users see every project, as now (D94).
-  Each project's Connectors page lists the services named for it (CS-21), each in its state
-  from control (`GET /mcp-status`, with the workspace's check token): `served`, with its
-  latest canary; `not_in_policy`, when the project's
-  revision in force does not declare it or the floor or ceiling rules it out; or
-  `connector_unavailable`, with since when. The same status gives each project's current
+  The workspace is given the deployment's services with their purposes and control's
+  address with its check token (`--mcp-service`, `--mcp-check`), no project. Each project's
+  Connectors page lists the services the deployment names for it (CS-21), each in its
+  state from control (`GET /mcp-status`, with the workspace's check token,
+  `workspace/mcp_metadata.py`): `served`, with its latest canary; `not_in_policy`, when the
+  project's revision in force does not declare it or the floor or ceiling rules it out; or
+  `connector_unavailable`, with since when. Control's status names, for each connector
+  project, the servers the deployment names for it and no other, so a server narrowed to
+  other projects is not the project's at all. The same status gives each project's current
   connection, since when, and its draining ones with their requests in flight, which the
-  owners read too (on a host with the check token, in Kubernetes over the manager listener,
-  lane C5). The latest reported listing stays the worker's (`GET /v1/mcp-listings`), and a
-  check's outcome is stored nowhere, as now, so the workspace shows them beside the status.
-  The user's check names the project and lists through that project's connector
-  (`POST /mcp-check` gains `project`, which connector sandboxes require). Approvals, grants and
-  the classification review stay per project. The Monitor view lists canaries by project and
-  service. `elsewhere` and `--mcp-project` go (`workspace/mcp_services.py:139-141`,
-  `:151-153`, `:249-278`, `workspace/cli.py:567`).
+  page shows. The views share one read of the status for `STATUS_INTERVAL` (2 s), each
+  state shown with the time it was read. Where control cannot be asked, a project's page
+  lists no service and says why, and nothing older, nor another project's, stands in for
+  control's word (`path: unknown`); a project the status names no service for lists none,
+  and its runs are offered none (`path: none`). The latest reported listing stays the
+  worker's (`GET /v1/mcp-listings`), and a check's outcome is kept nowhere but in the
+  workspace's memory, by project and server, so the workspace shows them beside the
+  status. The user's check names its project and lists through that project's connector
+  (`POST /mcp-check` with `project`, which connector sandboxes require); a service the
+  project's connector does not serve, out of its policy or named for other projects, is
+  refused without asking control, and each project's checks run one at a time, as control
+  runs them. Approvals, grants, the classification review and the services a user turns
+  off stay per project, over the services the status names for it. The Monitor view lists
+  the project's own canaries by service, its rows of `mcp_canaries`, and says why it lists
+  none while control cannot be asked. The direct path keeps `--mcp-project`, its one
+  project, until it retires (CS-38): control answers its status on connector sandboxes
+  alone, and nothing else the workspace reads names that project (its canaries name none,
+  and `control.json` is another container's in Kubernetes). So on the direct path that
+  project's page shows every configured service, its observations, its canaries and its
+  check, with no state of control's, and another project's lists none.
 
 ## Configuration
 
@@ -624,8 +641,9 @@ no placeholder             record; mcp_request(relay)          revision) ─► 
   recorded runtime sandbox, which keeps its MCP egress, providers and binding until it is
   replaced (`launcher/runtime_manager/manager.py:629-664`): `request replace` is an explicit
   step of C5's rollout (a new image revision forces one, `orchestrator/confinement/server.py:330`),
-  and C5's tests show the old sandbox's binding removed. C6 drops `--mcp-project` only after
-  C5 (`launcher/kubernetes_bundle.py:597`).
+  and C5's tests show the old sandbox's binding removed. With connectors the workspace takes
+  each project's services from control's status, and the direct path keeps `--mcp-project`,
+  its one project, until it retires (CS-20).
   In Kubernetes the manager replaces, at its first start with `[connectors]`, a runtime
   sandbox the direct path made, one that holds providers, a project label or MCP endpoints as
   the gateway reports them, or the direct path's record of its tools: it says so in its log

@@ -394,15 +394,21 @@ def create_app(
     that pass derived, as runs are given it. ``exposure`` names a public origin and the
     proxies trusted to forward the scheme and host (proxy.py); without it a request is seen
     as it arrives. ``mcp_classifications`` reads and accepts the configured services'
-    classifications, and ``mcp_listings`` reads the listings the agent runtime reported;
-    without them, ``job_worker`` does when its client has those routes. ``mcp_checks``
-    asks the control service for the user's availability check of a service.
+    classifications, and ``mcp_listings`` reads the listings the projects' clients reported;
+    without them, ``job_worker`` does when its client has those routes. ``mcp_inventory``
+    is the deployment's MCP services; ``mcp_project`` names the direct path's one project,
+    whose runs alone get them, and without it ``mcp_checks`` reads control's status, which
+    names each project's (connector sandboxes, mcp_services.py). ``mcp_checks`` also asks
+    the control service for the user's availability check of a project's service.
     ``forward_auth`` believes Authentik's forward-auth token and opens sessions from it
     (forward_auth.py); without it only the login link does."""
     if not store.readonly:
         raise ValueError("the workspace's project store must be read-only")
-    if mcp_inventory and mcp_project is None:
-        raise ValueError("MCP inventory needs an explicit project scope")
+    if mcp_inventory and mcp_project is None and mcp_checks is None:
+        raise ValueError(
+            "MCP services need the direct path's project, or control's status to name each "
+            "project's"
+        )
     if document_store is not None and not document_store.readonly:
         raise ValueError("the workspace's document_store must be read-only")
     sessions = Sessions(login_token)

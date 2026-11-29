@@ -14,11 +14,9 @@ settings hold the digests of the two clients' tokens:
 
 The run service and the workspace share the control store and need no token between
 them; the browser logs in to the workspace with the address the workspace makes at
-each start. With ``[mcp_direct]`` the workspace's MCP services view shows the first
-connector project's services, with no availability check and no connector's canary, until
-it shows each project's own (lane C6 of docs/specs/connector-sandboxes.md); the control
-service holds the digest of a token of the workspace's own, ``workspace-control``, for its
-check routes (orchestrator.py).
+each start. With ``[mcp_direct]`` the workspace asks the control service which services
+each project gets and in what state, and to check a project's service, with a token of its
+own, ``workspace-control``, whose digest the control service holds (orchestrator.py).
 """
 
 from __future__ import annotations
@@ -401,12 +399,15 @@ def workspace_argv(config: LauncherConfig, layout: Layout) -> list[str]:
     services: list[str] = []
     direct = config.mcp_direct
     if direct is not None and config.orchestrator is not None:
-        shown = config.mcp_project()
-        services = ["--mcp-project", shown]
-        for server in config.connector_servers(shown):
+        for server in direct.servers:
             services += ["--mcp-service", f"{server}={direct.about.get(server, '')}"]
-        # No "Check availability", and no connector project's canary, until the workspace
-        # shows each project's own services (docs/specs/connector-sandboxes.md, lane C6).
+        # Control's status names each project's services, in their states, and its check
+        # lists one through the project's connector, with the workspace's own token
+        # (docs/specs/connector-sandboxes.md, CS-20, CS-24).
+        services += [
+            "--mcp-check", f"http://{config.orchestrator.control_listen}",
+            "--mcp-check-token-file", str(layout.token(CHECK_CALLER)),
+        ]  # fmt: skip
     named = workspace.preview_name
     viewer = [] if named is None else ["--preview-name", named]
     return [
