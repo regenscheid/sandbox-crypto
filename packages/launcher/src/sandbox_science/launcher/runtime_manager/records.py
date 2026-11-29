@@ -38,7 +38,7 @@ from pydantic import AwareDatetime, Field, StringConstraints, ValidationError, m
 from sandbox_science.contracts import SYSTEM_CLOCK, Clock
 from sandbox_science.contracts.model import Contract
 from sandbox_science.launcher import replacement
-from sandbox_science.launcher.config import LauncherError
+from sandbox_science.launcher.config import LauncherError, error_text
 from sandbox_science.launcher.runtime_owner import Owned
 from sandbox_science.launcher.state import write_private
 
@@ -150,7 +150,7 @@ class ManagerOwnership:
                 self.history.recorded(owned, self.read())
             except (LauncherError, ValueError) as exc:
                 # Only the volume care decides with it, and it refuses to while it is unread.
-                self.history.warn(f"warning: {exc}; {owned.name} is not recorded in it")
+                self.history.warn(f"warning: {error_text(exc)}; {owned.name} is not recorded in it")
         record = {"name": owned.name, "id": owned.id, **kept}
         write_private(self.path, json.dumps(record) + "\n")
 
@@ -273,7 +273,7 @@ class RuntimeHistory:
             data = read_bounded(self.path, _LIST_BYTES)
             return None if data is None else History.model_validate_json(data)
         except (LauncherError, ValueError) as exc:
-            raise LauncherError(f"runtimes.json cannot be read: {exc}") from None
+            raise LauncherError(f"runtimes.json cannot be read: {error_text(exc, 300)}") from None
 
     def _save(self, history: History) -> None:
         write_private(self.path, history.model_dump_json() + "\n")
