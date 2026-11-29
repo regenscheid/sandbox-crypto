@@ -91,7 +91,7 @@ from .loop_harness import harness as harness
 from .loop_harness import worker as worker
 from .scripted import ScriptedModel
 from .test_delegation import delegating as delegating
-from .test_history_folds import PRINT, ROOMY, ROOMY_ENRICHED, folds, name, seed
+from .test_history_folds import PRINT, ROOMIER, ROOMY, ROOMY_ENRICHED, folds, name, seed
 from .test_path_closing import AGENT, agent_plan, plan_calls, plans
 from .test_run_service import post
 
@@ -635,6 +635,21 @@ LOADED: Final = "builtin/computation"
 """A built-in skill a run loads with the skills tool; its body is about 11,000 characters."""
 AT_START: Final = "builtin/literature-search"
 """A built-in skill the project's settings give at every run's start (SK-38)."""
+SKILLS_TRIGGER, SKILLS_WALL = 120_000, 144_000
+"""``ROOMIER``'s fold trigger and hard wall (C = 160,000, CM-27), which the skills rows
+run under: their start, the system message and tools with the shipped skills' index and
+``AT_START``'s body, takes about 27,200 tokens, past 20% of ``ROOMY``'s 130,000."""
+SKILLS_OVER: Final = 19
+"""Seeded earlier calls of 20,000 characters (``seed``) that put a skills row's first
+call past ``SKILLS_TRIGGER`` and under ``SKILLS_WALL``: about 131,000 tokens."""
+SKILLS_UNDER: Final = 16
+"""Seeded earlier calls that keep a skills row's first two calls under
+``SKILLS_TRIGGER``, at about 107,000 and 112,000 tokens, until six of ``PRINT``'s results
+take its view past it, to about 128,000."""
+SKILLS_FAR: Final = (125, 4_000)
+"""Seeded earlier calls, and their results' characters, that put a skills row's first
+call far past ``SKILLS_WALL``, about 172,000 tokens, in results too small to stub: each
+fold frees about a chunk, so that its safe point folds again and again."""
 
 
 def load(skill: str) -> tuple[str, Json]:
@@ -645,10 +660,10 @@ async def loaded_by_an_earlier_run(harness: Harness, skill: str) -> RunRecord:
     """An earlier run loaded ``LOADED``; this run's first call folds the oldest span, which
     holds that load, and the run then loads ``skill``."""
     await harness.run("run-0", [Reply(calls=[load(LOADED)]), Reply("Loaded.")])
-    seed(harness, OVER)
+    seed(harness, SKILLS_OVER)
     script = [Reply(calls=[load(skill)]), Reply("Done.")]
-    record = await harness.run("run-1", script, options=ROOMY)
-    assert TRIGGER < estimates(record)[0] < WALL, estimates(record)
+    record = await harness.run("run-1", script, options=ROOMIER)
+    assert SKILLS_TRIGGER < estimates(record)[0] < SKILLS_WALL, estimates(record)
     return record
 
 
@@ -656,23 +671,17 @@ async def stubbed_in_this_run(harness: Harness, skill: str) -> RunRecord:
     """The run loaded ``LOADED``, then made results that take its view past the trigger:
     the fold's span is older work, and the load's result, past the floor and older than
     the newest five, becomes a stub. The run then loads ``skill``."""
-    seed(harness, UNDER - 3)  # the shipped skills' index and start body take the rest
+    seed(harness, SKILLS_UNDER)
     script = [
         Reply(calls=[load(LOADED)]),
         Reply(calls=printing(6)),
         Reply(calls=[load(skill)]),
         Reply("Done."),
     ]
-    record = await harness.run("run-1", script, options=ROOMY)
+    record = await harness.run("run-1", script, options=ROOMIER)
     measured = estimates(record)
-    assert max(measured[:2]) < TRIGGER < measured[2] < WALL, measured
+    assert max(measured[:2]) < SKILLS_TRIGGER < measured[2] < SKILLS_WALL, measured
     return record
-
-
-FAR: Final = (100, 4_000)
-"""Seeded earlier calls, and their results' characters, that put a main run's first call
-far past ``ROOMY``'s wall, about 141,000 tokens, in results too small to stub: each fold
-frees about a chunk, so that its safe point folds again and again."""
 
 
 async def folded_again_at_one_safe_point(harness: Harness, skill: str) -> RunRecord:
@@ -681,9 +690,10 @@ async def folded_again_at_one_safe_point(harness: Harness, skill: str) -> RunRec
     load: the state block the call is sent, the last rebuild's, names it all the same. The
     run then loads ``skill``."""
     await harness.run("run-0", [Reply(calls=[load(LOADED)]), Reply("Loaded.")])
-    seed(harness, *FAR)
-    record = await harness.run("run-1", [Reply(calls=[load(skill)]), Reply("Done.")], options=ROOMY)
-    assert estimates(record)[0] > WALL, estimates(record)
+    seed(harness, *SKILLS_FAR)
+    script = [Reply(calls=[load(skill)]), Reply("Done.")]
+    record = await harness.run("run-1", script, options=ROOMIER)
+    assert estimates(record)[0] > SKILLS_WALL, estimates(record)
     assert len(folds(record)["folds"]) >= 2, folds(record)["folds"]
     return record
 
@@ -694,10 +704,11 @@ async def named_in_the_next_run(harness: Harness, skill: str) -> RunRecord:
     from the folded view, and its start's state block names the skill. It then loads
     ``skill``."""
     await harness.run("run-0", [Reply(calls=[load(LOADED)]), Reply("Loaded.")])
-    seed(harness, OVER)
-    first = await harness.run("run-1", [Reply("Noted.")], options=ROOMY)
+    seed(harness, SKILLS_OVER)
+    first = await harness.run("run-1", [Reply("Noted.")], options=ROOMIER)
     assert folds(first)["folds"]
-    return await harness.run("run-2", [Reply(calls=[load(skill)]), Reply("Done.")], options=ROOMY)
+    script = [Reply(calls=[load(skill)]), Reply("Done.")]
+    return await harness.run("run-2", script, options=ROOMIER)
 
 
 @dataclass(frozen=True)

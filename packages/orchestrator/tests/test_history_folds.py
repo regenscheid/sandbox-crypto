@@ -80,9 +80,16 @@ trigger, with room before its wall for two of ``PRINT``'s results: the run is of
 core tools, its groups not loaded (docs/specs/tools.md, tool groups)."""
 ROOMY_ENRICHED = ["--context-ceiling", "130000", "--fold-chunk", "10000"]
 """``ENRICHED`` with room for a system message and tools past 24,000 tokens, up to 26,000,
-20% of 130,000 (CM-27), as the MAIN prompt, the delegate tools and every tool's
-purpose_note have grown (about 24,700 tokens with all four B9 lanes)."""
+20% of 130,000 (CM-27): a main run's, every tool with its purpose_note, take about
+21,600 tokens."""
 ROOMY = [*ROOMY_ENRICHED, "--skeleton-only-folds"]
+ROOMIER_ENRICHED = ["--context-ceiling", "160000", "--fold-chunk", "10000"]
+"""``ROOMY_ENRICHED`` with room for a start past 26,000 tokens, up to 32,000, 20% of
+160,000 (CM-27), so that a run whose start is near ``ROOMY``'s limit keeps 2,000 tokens
+clear of it: a main run that may delegate starts at about 24,800 tokens, and one given
+the shipped built-in skills' index and a body at its start at about 27,200. Trigger
+120,000, wall 144,000."""
+ROOMIER = [*ROOMIER_ENRICHED, "--skeleton-only-folds"]
 
 
 @pytest.fixture
