@@ -235,7 +235,7 @@ def test_a_version_19_store_gains_its_retention_figures(tmp_path: Path) -> None:
     assert usage_rows(tmp_path / "control.sqlite3") == recomputed(tmp_path / "control.sqlite3")
 
 
-def test_the_review_sees_a_record_without_its_bytes_as_unavailable(tmp_path: Path) -> None:
+def test_the_review_sees_a_record_without_its_bytes_as_recorded_by_hash(tmp_path: Path) -> None:
     inventory = busy_inventory(tmp_path)
     reviews = ReviewStore(inventory.documents, artifacts=inventory)
     events = [e for e in inventory.events("p1").entries if e.worker_snapshot is None]
@@ -247,9 +247,8 @@ def test_the_review_sees_a_record_without_its_bytes_as_unavailable(tmp_path: Pat
         reasons.append((payload["availability"], payload["reason"]))
     assert reasons == [
         (
-            "unavailable",
-            "the file exists, with its SHA-256 and size, but its bytes were not kept: "
-            "the file is larger than a revision may keep",
+            "hash_only",
+            "recorded by hash, bytes not kept: the file is larger than a revision may keep",
         ),
         ("unavailable", "the file was deleted"),
     ]

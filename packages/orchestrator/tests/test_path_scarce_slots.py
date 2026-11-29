@@ -637,8 +637,8 @@ async def test_held_slots_leave_a_written_file_in_the_record_without_its_bytes(
     reviews = ReviewStore(recording.documents, artifacts=recording.inventory)
     _, payload, complete = project_artifact(reviews, "p1", head.reference, head.publication)
     assert not complete
-    assert payload["availability"] == "unavailable"
-    assert payload["reason"].startswith("the file exists, with its SHA-256 and size")
+    assert payload["availability"] == "hash_only"
+    assert payload["reason"].startswith("recorded by hash, bytes not kept: ")
     assert "transfer slots were held" in payload["reason"]
     published = await recording.call("publish", path="table.txt")
     error = json.loads(published.text)["error"]

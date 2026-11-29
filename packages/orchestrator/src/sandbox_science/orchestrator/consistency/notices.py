@@ -3,7 +3,8 @@
 
 from __future__ import annotations
 
-from typing import Any, Final
+import json
+from typing import Any, Final, cast
 
 from sandbox_science.orchestrator.control.notices import (
     MAX_PER_RUN,
@@ -11,6 +12,7 @@ from sandbox_science.orchestrator.control.notices import (
     NoticeTable,
 )
 
+from .findings import ended_text
 from .store import Json, ReviewStore, clipped
 
 FINDINGS: Final = NoticeTable(
@@ -44,14 +46,18 @@ class FindingNotices:
         """The notices to lease to ``run``: open findings not at their re-flag bound.
         With ``raised_for``, a run's ID, only those the reviews of that run's work raised
         or decided: the others reach it as counts (the owner, 2026-10-16; CR-16, CR-21 as
-        amended). A dismissed, stale or bounded finding is not injected (CR-43, CR-44)."""
+        amended). A dismissed, stale or bounded finding is not injected (CR-43, CR-44).
+        One exception: the notice that a finding's re-check tries ran out, at the revision
+        they ended at, goes to whichever run of the session where it was re-checked asks
+        next, once, an open or a stale finding's alike, since the run whose review made
+        the last try may have ended (CR-42 as amended)."""
         if len(seen) >= MAX_PER_RUN:
             return []
         self.store.scope(project, session)
 
         def notice(row: tuple[Any, ...]) -> Json:
-            finding, revision, severity, statement, review, status = row
-            return {
+            finding, revision, severity, statement, review, status, ended = row
+            found: Json = {
                 "notice_id": f"{finding}-r{revision}",
                 "finding": finding,
                 "revision": revision,
@@ -61,6 +67,11 @@ class FindingNotices:
                 "statement": clipped(statement, 2048),
                 "detail": "Read review_finding_read for the full finding and evidence.",
             }
+            if ended is not None:
+                # Its re-check's tries ran out: no re-check of it follows (CR-42 as amended).
+                tries = cast(Json, json.loads(ended))
+                found["recheck_ended"] = {**tries, "said": ended_text(tries)}
+            return found
 
         # The latest state is authoritative. A response made before delivery
         # makes the older open notice unnecessary, without hiding its history.
@@ -74,16 +85,19 @@ class FindingNotices:
             batch=20,
             max_chars=max_chars,
             select="""SELECT n.finding_id,n.revision,f.severity,f.statement,f.review_id,
-                f.status
+                f.status,CASE WHEN json_valid(f.recheck) THEN
+                json_extract(f.recheck,'$.ended') END
                 FROM review_notices n JOIN review_findings f USING(finding_id)
                 JOIN review_transitions t ON t.finding_id=n.finding_id
                 AND t.revision=n.revision
                 WHERE n.project=? AND n.session=?
-                AND n.revision=f.revision AND f.status='open' AND f.at_bound=0
+                AND n.revision=f.revision AND f.at_bound=0
                 AND f.category NOT IN ('math','handle_citation')
-                AND (? IS NULL OR EXISTS(SELECT 1 FROM
+                AND ((f.status IN ('open','stale') AND CASE WHEN json_valid(f.recheck)
+                THEN json_extract(f.recheck,'$.ended.revision') END=n.revision)
+                OR (f.status='open' AND (? IS NULL OR EXISTS(SELECT 1 FROM
                 review_runs r WHERE (t.actor='review:'||r.review_id OR r.review_id=f.review_id)
-                AND r.author_run=?))
+                AND r.author_run=?))))
                 AND {leased} ORDER BY n.rowid LIMIT ?""",
             parameters=(project, session, raised_for, raised_for),
             project=notice,

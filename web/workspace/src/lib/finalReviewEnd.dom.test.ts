@@ -71,6 +71,27 @@ describe("how a run's review ended", () => {
     expect(lines.join(' ')).not.toMatch(/rev-|fnd-|ev-|artifact-|op-1/);
   });
 
+  it("names files recorded by their hash, given the agent's reads or read by reference", () => {
+    const items = { total: 10, reviewed: 6, agent_reads_given: 2, read_by_reference: 1 };
+    const why = "recorded by hash, bytes not kept: the project's artifact retention quota was full";
+    const lines = finalReviewEnd({
+      final_review: {
+        open: {},
+        items: { ...items, unreviewed: 1, not_recorded: 0 },
+        by_hash: [
+          { path: 'sessions/s/ranks.csv', why, agent_reads_given: true },
+          { path: 'sessions/s/raw.h5', why, agent_reads_given: false },
+        ],
+      },
+    });
+    expect(lines.slice(0, 3)).toEqual([
+      `sessions/s/ranks.csv: ${why}; given the agent's own reads of it, as it reported them.`,
+      `sessions/s/raw.h5: ${why}; read by reference.`,
+      "Reviewed whole: 6 of 10 items of the session's work; 2 given the agent's own reads, as" +
+        ' it reported them, 1 recorded by hash only, read by reference, 1 not reviewed.',
+    ]);
+  });
+
   it('names a skipped backlog and an inconclusive final review in plain words', () => {
     expect(
       finalReviewEnd({
@@ -87,6 +108,36 @@ describe("how a run's review ended", () => {
         ' the newest work; 1 because the final review could not decide it).',
       'No open findings.',
     ]);
+  });
+
+  it('says which re-checks are no longer tried, why, and what the owner can do', () => {
+    // CR-42 as amended: the end of a finding's tries is never silent.
+    const lines = shown({
+      final_review: {
+        open: { fail: 2 },
+        fixes_claimed: 0,
+        rechecks_ended: [
+          {
+            finding: 'fnd-1',
+            severity: 'fail',
+            statement: 'Paragraph b3 does not agree with the output.',
+            ended: ['hour', 'hour', 'failure'],
+            limits: [],
+          },
+        ],
+        rechecks_ended_count: 3,
+      },
+    });
+    expect(lines).toEqual([
+      'Open findings: 2 fail.',
+      'The re-check of the fail finding "Paragraph b3 does not agree with the output." is no ' +
+        "longer tried: its 3 tries ran out (2 cut short by the project's hourly reviewer " +
+        'calls, 1 failed). Decide it yourself: set it fixed if the fix holds, or dismiss it ' +
+        "with a reason. For later re-checks, raise the project's hourly reviewer calls; read " +
+        "the failed reviews' summaries for why the reviewer failed.",
+      '2 more re-checks are no longer tried.',
+    ]);
+    expect(lines.join(' ')).not.toMatch(/fnd-/);
   });
 
   it('gives the reason when no final review ran', () => {

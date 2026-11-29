@@ -75,7 +75,7 @@ from sandbox_science.orchestrator.notices import (
     SUPERVISOR,
 )
 from sandbox_science.orchestrator.plan_tools import went_on
-from sandbox_science.orchestrator.projects import ProjectError, ProjectStore, RunRecord
+from sandbox_science.orchestrator.projects import ProjectError, ProjectStore, RunRecord, run_name
 from sandbox_science.orchestrator.questions import Questions
 from sandbox_science.orchestrator.repeated_notices import NoticesMayRepeat, repeated_after
 from sandbox_science.orchestrator.runstate import RunEvent, RunState
@@ -1709,6 +1709,66 @@ async def test_a_record_that_does_not_validate_is_kept_without_what_failed(
         (told,) = await hook.notices("start", run)
         assert told.framing == NOTICES_MAY_REPEAT.text
         assert await hook.notices("start", run) == ()
+
+
+def _fields(environment: str, run_id: str, started: str, **extra: object) -> dict[str, object]:
+    """A run's record as ``record_and_acknowledge`` takes it: answered, with an answer, no
+    messages and no tools, ended a second after ``started``; ``extra`` its other fields."""
+    ended = (datetime.fromisoformat(started) + timedelta(seconds=1)).isoformat()
+    return {
+        "run_id": run_id,
+        "context": {"project_id": PROJECT, "session_id": SESSION, "environment_id": environment},
+        "task": TASK,
+        "started_at": started,
+        "ended_at": ended,
+        "stopped": "answered",
+        "answer": "Done.",
+        "final_text": "Done.",
+        "messages": [],
+        "tools": [],
+        **extra,
+    }
+
+
+async def test_a_salvaged_root_with_a_child_still_warns_the_next_run(tmp_path: Path) -> None:
+    """A root that delegated keeps its record after its child's, whose name sorts after
+    the root's since the child started later: the session's latest root record, not its
+    latest record, says whether the next root run is told its notices may repeat (the
+    last review's C1)."""
+    projects = ProjectStore(tmp_path / "state")
+    try:
+        projects.create(PROJECT, "minimal", POLICY)
+        projects.open_session(PROJECT, SESSION, dedicated=False)
+        env = projects.get(PROJECT).sessions[SESSION].environment_id
+        root_start = "2026-11-27T12:00:00+00:00"
+        root = run_name(datetime.fromisoformat(root_start), "run-root")
+        errors: list[str] = []
+        with projects.control.write() as tx:  # the root is running: its started event
+            tx.sql.execute(
+                "INSERT INTO run_events VALUES (?,?,?,1,?,'started','{}')",
+                (PROJECT, SESSION, root, root_start),
+            )
+        child = _fields(
+            env, "run-child", "2026-11-27T12:10:00+00:00",
+            role="delegated", parent=root, delegation="dlg-1",
+        )  # fmt: skip
+        assert (
+            await record_and_acknowledge(child, 0, (), projects=projects, error=errors.append)
+        ).recorded, errors
+        r = await record_and_acknowledge(
+            _fields(env, "run-root", root_start, delivered={"jobs": ["exe-1", "exe-1#1"]}),
+            0,
+            (),
+            projects=projects,
+            error=errors.append,
+        )
+        assert r.recorded
+        assert r.salvaged
+        assert r.salvaged.get("notices_may_repeat")
+        found = repeated_after(projects.control, PROJECT, SESSION)
+        assert found == root, f"the next root run is not told: latest record is {found}"
+    finally:
+        projects.close()
 
 
 def test_a_summary_that_is_not_json_is_kept_without_what_is_not() -> None:

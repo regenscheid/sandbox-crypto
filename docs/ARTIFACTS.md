@@ -523,9 +523,10 @@ Their source can be `execution_record` (the worker reported the file written or
 deleted during an execution, which it names with the attempt's end) or
 `declared_result` beside `agent_publication`, with the run's role, its parent run and
 delegation for a delegated run. None claims the execution wrote the file. The
-consistency review sees a revision without bytes, or a tombstone, as `unavailable`
-evidence with that reason (for one without bytes: the file exists, with its SHA-256 and
-size, but its bytes were not kept, and why), and counts it as a change.
+consistency review sees a revision without bytes as `hash_only` evidence, read by
+reference (the file exists, with its SHA-256 and size, but its bytes were not kept, and
+why: [consistency review](CONSISTENCY-REVIEW.md)), and a tombstone as `unavailable`
+evidence with that reason, and counts each as a change.
 
 ## Recording the files calls write
 

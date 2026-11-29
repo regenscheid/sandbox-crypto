@@ -933,8 +933,8 @@ async def test_a_delegations_files_kept_by_their_hash_reach_the_review_by_refere
     for item, entry in ((saved, output), (kept, result)):
         assert item["locator"]["artifact"]["sha256"] == entry["sha256"]
         payload = reviews.evidence("p", "s", review, item["evidence"])["payload"]
-        assert payload["availability"] == "unavailable"
-        assert payload["reason"].startswith("the file exists, with its SHA-256 and size, but")
+        assert payload["availability"] == "hash_only"
+        assert payload["reason"].startswith("recorded by hash, bytes not kept: ")
         assert "transfer slots were held" in payload["reason"]
     assert not reviews.run("p", "s", review)["coverage_complete"]
 

@@ -193,19 +193,27 @@ export interface FinalReviewSummary {
   answered?: boolean;
   /** Open findings by severity. */
   open?: Record<string, number>;
+  /** Open findings whose queued re-check is still to be tried. */
   fixes_claimed?: number;
+  /** Open findings whose re-check is no longer tried, its tries run out (CR-42), the
+   * first 16, and how many there are. */
+  rechecks_ended?: FinalReviewRecheckEnded[];
+  rechecks_ended_count?: number;
   reviewed_through?: number;
   feed_end?: number;
   /** The ranges left unreviewed, the first 16, each with its new items and why. */
   unreviewed?: { start: number; end: number; items?: number; reasons?: string[] }[];
   /** The session's new items by how the reviews read them: whole, in part, or with
-   * nothing to read; how many no review covered; how many predate recorded coverage.
+   * nothing to read; files recorded by their hash, read through the agent's own reads or
+   * by reference; how many no review covered; how many predate recorded coverage.
    * The position reviewed up to is no measure. */
   items?: {
     total: number;
     reviewed: number;
     read_in_part?: number;
     not_read?: number;
+    agent_reads_given?: number;
+    read_by_reference?: number;
     unreviewed: number;
     not_recorded: number;
     working_files_deleted?: number;
@@ -221,6 +229,8 @@ export interface FinalReviewSummary {
   unreviewed_reasons?: Record<string, number>;
   /** The items its coverage names unread, the first 16. */
   unread?: FinalReviewUnread[];
+  /** The files it held that were recorded by their hash, the first 16. */
+  by_hash?: FinalReviewByHash[];
   /** Each of its findings, with how it ended. */
   findings?: FinalReviewFinding[];
   /** Whether the one re-check after the answering turn ran, and how it ended. */
@@ -236,6 +246,24 @@ export interface FinalReviewUnread {
   /** An artifact's path in the project, when the item is an artifact. */
   path?: string | null;
   why: string;
+}
+
+/** A file a final review held that the store recorded by its hash, its bytes not kept:
+ * why, and whether the review was given the agent's own reads of it (CR-49). */
+export interface FinalReviewByHash {
+  path: string | null;
+  why: string;
+  agent_reads_given: boolean;
+}
+
+/** An open finding whose re-check is no longer tried in the session, its tries run out
+ * (CR-42 as amended): how each try that ran them out ended, and the limits named. */
+export interface FinalReviewRecheckEnded {
+  finding: string;
+  severity: string;
+  statement: string;
+  ended: string[];
+  limits?: string[];
 }
 
 /** A final review's finding and how it ended (CR-48). */

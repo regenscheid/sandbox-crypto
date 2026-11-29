@@ -56,6 +56,10 @@ UTF-8 with no control characters: data and scripts, and the type a file whose na
 worker does not know gets (a ``.sage`` or ``.gp`` script, say)."""
 _NOT_TEXT: Final = frozenset(("text/html",))
 """``text/*`` types never copied as text: markup a viewer would render."""
+Availability = Literal["text", "binary", "oversize", "non_utf8", "hash_only", "unavailable"]
+"""What a review is given of an artifact revision: its text, or why not. ``hash_only``: the
+store recorded it by its hash, its bytes not kept, which the review reads by reference
+(CR-49 as amended)."""
 
 
 def text_media(media_type: str) -> bool:
@@ -76,7 +80,7 @@ class ArtifactProjection(Contract):
     projection: Literal[1] = 1
     reference: ArtifactRevisionRef
     source: ArtifactPublicationSource
-    availability: Literal["text", "binary", "oversize", "non_utf8", "unavailable"]
+    availability: Availability
     text: str | None = Field(default=None, max_length=TEXT_BYTES)
     reason: str = Field(default="", max_length=256)
 
@@ -138,16 +142,13 @@ def project_artifact(
         )
         if revision.path != expected_path:
             raise DocumentError(CONFLICT, "artifact event path/session grant differs")
-    available: Literal["text", "binary", "oversize", "non_utf8", "unavailable"] = "text"
+    available: Availability = "text"
     reason, copied = "", None
     if revision.deleted:
         available, reason = "unavailable", "the file was deleted"
     elif not revision.content_retained:
         why = NOT_KEPT.get(revision.content_note or "", "the store did not keep them")
-        available, reason = (
-            "unavailable",
-            f"the file exists, with its SHA-256 and size, but its bytes were not kept: {why}",
-        )
+        available, reason = "hash_only", f"recorded by hash, bytes not kept: {why}"
     elif not text_media(reference.media_type):
         available, reason = "binary", "media type is outside the raw text evidence allowlist"
     elif reference.size > TEXT_BYTES:

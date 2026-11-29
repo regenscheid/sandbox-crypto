@@ -183,13 +183,19 @@ def _plan_made(call: Json, given: Json) -> list[str]:
     return [plan + (" (draft)" if action == "publish" else "")]
 
 
+PLAN_WORK_CHARS: Final = 4000
+"""The most characters a plan item gives of each item of the goal's remaining work: an
+item left undone with its account, as ``plan_finish`` keeps it (CR-48 as amended)."""
+
+
 def plan_item(
     plans: SessionPlans, db: sqlite3.Connection, project: str, session: str, run: str
 ) -> tuple[Json, Json] | None:
     """The session plan as recorded in the open read ``db``, as a review's ``plan`` item
-    (lab 42's B2): its locator, and its payload, which gives the plan's status and goal
-    outcome and each current step's title, track and latest recorded status, with who
-    recorded it and when; None when the session has no plan, or it cannot be read."""
+    (lab 42's B2): its locator, and its payload, which gives the plan's status, its goal
+    outcome with the remaining work it names, and each current step's title, track and
+    latest recorded status, with who recorded it and when; None when the session has no
+    plan, or it cannot be read."""
     try:
         reader = PlanAuthority(
             scope=PlanScope(project_id=project, session_id=session), role="main", run_id=run
@@ -221,18 +227,29 @@ def plan_item(
                 ),
             }
         )
+    remaining = head.outcome.remaining_work if head.outcome is not None else ()
     payload: Json = {
         "about": (
             "The session plan as the platform recorded it when this review was "
-            "dispatched, as context: its status, its goal outcome, and each step's latest "
-            "recorded status. A plan change an answer narrates is checked against it and "
-            "the actions item; an earlier plan_read in the transcript shows the plan as "
-            "it was then."
+            "dispatched, as context: its status, its goal outcome with the remaining work "
+            "it names, each item's account, and each step's latest recorded status. A plan "
+            "change an answer narrates is checked against it and the actions item; an "
+            "earlier plan_read in the transcript shows the plan as it was then."
         ),
         "plan": head.ref.plan_id,
         "version": head.ref.version,
         "status": head.status,
         "goal": head.outcome.status if head.outcome is not None else None,
+        **(
+            {
+                "remaining_work": [
+                    work if len(work) <= PLAN_WORK_CHARS else work[:PLAN_WORK_CHARS] + " ..."
+                    for work in remaining
+                ]
+            }
+            if remaining
+            else {}
+        ),
         "steps": steps,
         "total": len(steps),
     }
