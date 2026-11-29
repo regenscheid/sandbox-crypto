@@ -51,6 +51,13 @@ a later direction (backlog), not this design.
   `automountServiceAccountToken: false`, no Service or listener. It alone creates,
   attaches to, replaces or deletes the runtime sandbox, and runs no agent loop or
   model call. The app Pod (control and workspace) never sees the gateway credential.
+  *Amended 2026-11-28 (D106):* with the opt-in `[runtime_manager.volumes]` the Pod runs
+  as a service account of its own, whose token is projected into the manager's container
+  alone, to look after the runtime's workspace volumes and nothing else; its one write, a
+  PV patch, is narrowed by an admission policy, which the manager confirms by a dry run
+  before it deletes ([the runtime's workspace volumes](../KUBERNETES-BUNDLE.md#the-runtimes-workspace-volumes)).
+  This amends the non-goal "no Kubernetes API use by the manager" for that care alone;
+  `automountServiceAccountToken` stays false.
 - KRB-2. **Its gateway credential.** The manager Secret holds an OpenShell CLI profile
   with its own mTLS client certificate, the model key, the control CA, its control
   bearer token and `runtime-manager.json`; a copy init builds the CLI's XDG tree
