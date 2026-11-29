@@ -294,11 +294,19 @@ CARRIED_GIVEN_UP: Final = (
 class CarriedStep(PlanModel):
     """A step an abandon carried into the plan that replaces it (``giving_up``, PD-10): its
     ID, a digest of its text as the abandoned version gave it (``text_digest``), and the
-    outcome's remaining_work entry that carried it."""
+    outcome's remaining_work entries that name it: the first (``entry``), and every one
+    (``entries``, which a record kept before it lacks)."""
 
     step_id: Identifier
     text_sha256: Digest
     entry: Annotated[int, Field(strict=True, ge=0, lt=16)]
+    entries: tuple[Annotated[int, Field(strict=True, ge=0, lt=16)], ...] = Field(
+        default=(), max_length=16
+    )
+
+    def named_in(self) -> tuple[int, ...]:
+        """The remaining_work entries that name it, the first among them."""
+        return self.entries or (self.entry,)
 
 
 def text_digest(step: PlanStep) -> str:
@@ -313,17 +321,42 @@ def text_digest(step: PlanStep) -> str:
     )
 
 
-def carried_steps(body: PlanBody, entries: Mapping[int, Sequence[str]]) -> tuple[CarriedStep, ...]:
+def carried_steps(
+    body: PlanBody, entries: Mapping[int, Sequence[str]], done: Collection[str] = ()
+) -> tuple[CarriedStep, ...]:
     """The steps of ``body`` an abandon's remaining_work ``entries`` carry (each entry's
-    index, and the steps it names), by ID and text; a step ``body`` lacks is none."""
+    index, and the steps it names), by ID and text, each with every entry that names it;
+    a step already completed (``done``) is carried nowhere. An entry that names no step,
+    or a step ``body`` lacks, is refused, every time: its carrying could not be checked
+    where it lands (the final re-check of K4)."""
     steps = {step.step_id: step for phase in body.phases for step in phase.steps}
     found: dict[str, CarriedStep] = {}
     for entry, named in sorted(entries.items()):
+        where = f"outcome.remaining_work[{entry}]"
+        if not named:
+            raise DocumentError(
+                INVALID_REQUEST,
+                f"{where} is carried but names no step: name, with step_id or step_ids, the "
+                "steps the plan that replaces this one takes on",
+            )
+        if unknown := [step_id for step_id in named if step_id not in steps]:
+            raise DocumentError(
+                INVALID_REQUEST,
+                f"{where} is carried and names step {unknown[0]}, which the plan does not "
+                "have: a carried entry names only the plan's own steps",
+            )
         for step_id in named:
-            if step_id in steps and step_id not in found:
+            if step_id in done:
+                continue
+            if (kept := found.get(step_id)) is None:
                 found[step_id] = CarriedStep(
-                    step_id=step_id, text_sha256=text_digest(steps[step_id]), entry=entry
+                    step_id=step_id,
+                    text_sha256=text_digest(steps[step_id]),
+                    entry=entry,
+                    entries=(entry,),
                 )
+            elif entry not in kept.entries:
+                found[step_id] = kept.model_copy(update={"entries": (*kept.entries, entry)})
     return tuple(found.values())
 
 
@@ -1321,8 +1354,9 @@ class SessionPlans:
             return None
         missing = {c.step_id for c, _ in left}
         remaining = list(head.outcome.remaining_work)
-        for entry in sorted({c.entry for c, _ in left}):
-            steps = [c.step_id for c in head.carried if c.entry == entry]
+        # Every entry that names a step given up is corrected, not only the first.
+        for entry in sorted({e for c, _ in left for e in c.named_in()}):
+            steps = [c.step_id for c in head.carried if entry in c.named_in()]
             held = [s for s in steps if s not in missing]
             lost = [s for s in steps if s in missing]
             said = (

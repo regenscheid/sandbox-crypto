@@ -370,6 +370,34 @@ class Finish(Activate):
         return self
 
 
+MAX_SHOWN: Final = 8
+"""The carried steps, and the gaps, a plans notice and a compact read show at most."""
+MAX_GAP_SHOWN: Final = 240
+"""The characters of one such gap they show."""
+CARRIED_PENDING: Final = "carried into the plan that replaces this one, not yet taken on"
+
+
+def _given_up(plan: CompactPlan) -> dict[str, object]:
+    """What a plan's head says its finish left: each step its abandon carried into the plan
+    that replaces it and no plan has taken on, by its ID and title, as pending
+    (``CARRIED_PENDING``), and the gaps its finish was taken without (``unaccounted``),
+    at most ``MAX_SHOWN`` of each, cut short, the rest counted (the final re-check of K4)."""
+    head, shown = plan.head, dict[str, object]()
+    if head.carried:
+        titles = {s.step_id: s.title for phase in plan.version.body.phases for s in phase.steps}
+        shown["carried"] = [
+            f"{c.step_id}: {_cut(titles.get(c.step_id, c.step_id), MAX_LABEL)}, {CARRIED_PENDING}"
+            for c in head.carried[:MAX_SHOWN]
+        ]
+        if len(head.carried) > MAX_SHOWN:
+            shown["more_carried"] = len(head.carried) - MAX_SHOWN
+    if head.unaccounted:
+        shown["unaccounted"] = [_cut(gap, MAX_GAP_SHOWN) for gap in head.unaccounted[:MAX_SHOWN]]
+        if len(head.unaccounted) > MAX_SHOWN:
+            shown["more_unaccounted"] = len(head.unaccounted) - MAX_SHOWN
+    return shown
+
+
 def _paths(request: PlanModel) -> bool:
     """Whether ``request`` gives evidence by workspace path."""
     return bool(_given_paths(request))
@@ -829,7 +857,7 @@ class PlanTools:
         }
         if head.outcome is not None:
             payload["outcome"] = f"{head.outcome.status}: " + _cut(head.outcome.summary, MAX_GOAL)
-        return payload
+        return {**payload, **_given_up(plan)}
 
     def _who(self, author: PlanAuthority) -> str:
         if author.role == "user":
@@ -1153,7 +1181,11 @@ class PlanTools:
                 ):
                     raise DocumentError(POLICY_DENIED, "only a draft plan can be activated")
                 outcome = None
+                carried: tuple[CarriedStep, ...] = ()
                 if isinstance(request, Finish):
+                    if not retry:
+                        # Refused every time when its carrying could not be checked.
+                        carried = self._carried(request)
                     if request.outcome is not None:
                         claims, resolved = self._claims(
                             request.outcome.evidence,
@@ -1177,7 +1209,7 @@ class PlanTools:
                     given=given,
                     attributed=True,
                     unaccounted=tuple(_cut(gap, MAX_TEXT) for gap in unaccounted[:MAX_GAPS]),
-                    carried=self._carried(request) if isinstance(request, Finish) else (),
+                    carried=carried,
                 )
             value = receipt.model_dump(mode="json")
             result: dict[str, object] = {
@@ -1381,7 +1413,17 @@ class PlanTools:
             if isinstance(entry, GivenUp) and entry.carried
         }
         plan = self.plans.compact_current(self.authority) if entries else None
-        return carried_steps(plan.version.body, entries) if plan is not None else ()
+        if plan is None:
+            return ()
+        # A step already completed is carried nowhere: nothing of it is left to take on.
+        done = {
+            step.step_id
+            for step in plan.steps
+            if step.latest is not None
+            and step.latest.status == "completed"
+            and step.matches_current_step
+        }
+        return carried_steps(plan.version.body, entries, done)
 
     def _takes_on(self, request: Create) -> None:
         """Refuse a plan that replaces an abandoned one without the steps its abandon
@@ -1407,7 +1449,8 @@ class PlanTools:
             left = await threaded(
                 lambda: self._owned(lambda: self.plans.carried_left(self.authority))
             )
-        except DocumentError:
+        except DocumentError as error:
+            _log.warning("the carried steps of the current plan were not read: %s", error.message)
             return []
         return [f"step {c.step_id} ({_cut(title, MAX_LABEL)})" for c, title in left]
 
@@ -2060,6 +2103,7 @@ class PlanTools:
                         for step in snapshot.steps
                     ],
                     "detail": COMPACT,
+                    **_given_up(snapshot),
                     **self._read_unread(snapshot, summary),
                 }, _pin(summary)
             return {
@@ -2208,18 +2252,21 @@ class Plans(TurnHook):
 
     async def closing(self, run: RunView, answer: str | None) -> Closing:
         found = await self._state()
-        if carried := await self.tools.carried_left():
+        if run.halted is None and (carried := await self.tools.carried_left()):
             # The plan was abandoned carrying steps into a plan never made: the answer is
-            # held once, then they are given up, so that carrying gives no work up
-            # silently (PD-10, the final re-check of K4).
-            if not self.carried_held and run.turns_left > 0 and run.halted is None:
+            # held once, and the answer after it gives them up, the agent having been told
+            # (PD-10, the final re-check of K4). An answer on the last turn, unheld, and a
+            # halted run leave them carried, as a crash does: the next main run's answer
+            # is held for them.
+            if self.carried_held:
+                await self.tools.give_up_carried()
+            elif run.turns_left > 0:
                 self.carried_held = True
                 shown = found or await self._state(force=True)
                 plan = cast(dict[str, Any], shown[0].payload) if shown else {}
                 state = {**plan, "carried_steps": carried, "answer_held": CARRIED_HELD}
                 held = Notice(self.name, (), PLANS_HELD.text, state)
                 return Closing("retry", (held,), stopped=PLAN_CARRIED)
-            await self.tools.give_up_carried()
         if not (self.tools.requires_read or self.tools.held):
             return Closing("accept", found)
         steps = await self.tools.open_steps()

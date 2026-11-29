@@ -326,7 +326,11 @@ and `sandbox-notice-plans-held-1`) or `plan_read(current)` is that read.
 goal, and each current step's title, track, status and CAS cursor (`step_cursor`, with
 `changed_since_record` when a revision changed it after its latest record); `detail: full`
 returns the full bounded body and, for every current step, a compact status, fingerprint,
-attribution and CAS projection; long notes, evidence and history are explicit pages. When
+attribution and CAS projection; long notes, evidence and history are explicit pages. The
+default form and the plans notice also show a finished plan's carried steps no plan has
+taken on yet (`carried`: ID and title, "carried into the plan that replaces this one, not
+yet taken on") and the gaps its finish was taken without (`unaccounted`), eight of each at
+most, cut short, the rest counted. When
 another actor changed the plan since the run last saw it, either form, and the plans
 notice, add `changed_by_others`: who changed what, a line each; the plan's own fields a
 revision changed (`plan_fields`: goal, feasibility, outputs, tracks), as they now are; and
