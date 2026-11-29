@@ -98,8 +98,8 @@ DIRECT_CHECK_FILES: dict[str, tuple[str, ...]] = {
     "workspace": (CHECK_TOKEN,),
 }
 """With ``[mcp_direct]``, the workspace's token for the user's availability check
-(``POST /mcp-check``, D98) and its SHA-256, which control keeps; no other Secret holds the
-token."""
+(``POST /mcp-check``, D98) and, with ``[connectors]``, for control's status (``GET
+/mcp-status``), and its SHA-256, which control keeps; no other Secret holds the token."""
 MANAGER_ONLY = frozenset(
     (*GATEWAY_PROFILE, "manager-control.token", "model.key", *DIRECT_MANAGER_FILES)
 )
@@ -1174,8 +1174,9 @@ class BundleConfig(Model):
         )
 
     def mcp_project(self) -> str | None:
-        """The project the workspace's MCP services view shows: the direct path's, or the
-        first connector project, until the workspace shows each project's own services."""
+        """The one project ``[mcp_direct]`` names first: the direct path's, which the
+        workspace is told (``--mcp-project``), or the first connector project; None without
+        one. With ``[connectors]`` control's status names each project's services."""
         direct = self.mcp_direct
         if direct is None:
             return None
@@ -1245,8 +1246,7 @@ def projected_files(config: BundleConfig, role: str) -> tuple[str, ...]:
     if config.mcp_direct is not None:
         if role == "runtime-manager":
             files = (*files, *DIRECT_MANAGER_FILES)
-        if config.connectors is None:  # connectors have no availability check yet
-            files = (*files, *DIRECT_CHECK_FILES.get(role, ()))
+        files = (*files, *DIRECT_CHECK_FILES.get(role, ()))
     ingress = config.ingress
     forward = ingress.forward_auth if ingress is not None else None
     if role == "workspace" and forward is not None and forward.shared_secret:

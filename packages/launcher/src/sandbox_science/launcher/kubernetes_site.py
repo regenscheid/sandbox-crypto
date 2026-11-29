@@ -302,7 +302,8 @@ def control_settings(site: Site, bundle: BundleConfig) -> dict[str, Any]:
     if direct is not None and bundle.connectors is not None:
         connectors: dict[str, Any] = {
             "connectors": _control_connectors(bundle),
-            # The workspace's token for the user's availability check (CS-20).
+            # The workspace's token for the user's availability check and control's
+            # status, which names each project's services (CS-20).
             "check_token_sha256_file": f"{PRIVATE}/{CHECK_DIGEST}",
         }
     else:
@@ -822,7 +823,7 @@ def plan(site: Site, bundle: BundleConfig) -> dict[str, bytes]:
     if bundle.mcp_direct is not None:
         tokens[MANAGER_WORKER_TOKEN] = _token()
         digests[MANAGER_CLIENT] = _digest(tokens[MANAGER_WORKER_TOKEN])
-    if bundle.mcp_direct is not None and bundle.connectors is None:
+    if bundle.mcp_direct is not None:
         token = _token()
         check = {
             "control": {CHECK_DIGEST: _digest(token).encode()},

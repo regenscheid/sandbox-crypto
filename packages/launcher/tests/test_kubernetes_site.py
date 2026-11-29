@@ -1535,14 +1535,15 @@ def test_connectors_give_control_each_projects_registration_and_the_manager_its_
     assert set(found.anchor.claims["crypto"]) <= set(claims)
 
 
-def test_with_connectors_research_sandboxes_may_not_name_control_and_no_check_token_is_made(
+def test_with_connectors_research_sandboxes_may_not_name_control_and_the_check_token_is_made(
     tmp_path, capsys
 ):
     """With connectors, control's Service is on the research sandboxes' hard floor, beside
     the gateway's, for the worker's compile and the middleware alike, so that no policy
-    names its connector listener; the availability check's token, which connectors do not
-    use yet, is made for no one; and ``site`` says what notices a connector sandbox's own
-    workspace claim. Without them the floor is the gateway's alone, as before."""
+    names its connector listener; the workspace's check token, with which it reads control's
+    status and asks its check (CS-20), is made as on the direct path, control keeping its
+    digest; and ``site`` says what notices a connector sandbox's own workspace claim.
+    Without them the floor is the gateway's alone, as before."""
     output = generate(tmp_path, connectors=CONNECTORS)
     secrets = output / "secrets"
     worker = load_worker(secrets / "worker/worker.toml").openshell
@@ -1553,8 +1554,19 @@ def test_with_connectors_research_sandboxes_may_not_name_control_and_no_check_to
     for hosts in (worker.environments.admin_hosts, middleware.admin_hosts):
         assert f"{control}.cluster.local" in hosts
         assert control in hosts
-    assert not (secrets / "workspace/mcp-check-token").exists()
-    assert not (secrets / "control/mcp-check-token.sha256").exists()
+    token = (secrets / "workspace/mcp-check-token").read_text()
+    assert len(token) >= 32
+    assert (secrets / "control/mcp-check-token.sha256").read_text() == _digest(token)
+    control_settings = ControlSettings.model_validate_json(
+        (secrets / "control/control.json").read_text()
+    )
+    assert str(control_settings.check_token_sha256_file) == "/private/mcp-check-token.sha256"
+    holders = {
+        path.parent.name
+        for path in secrets.rglob("*")
+        if path.is_file() and (path.read_bytes() == token.encode())
+    }
+    assert holders == {"workspace"}
     (tmp_path / "plain").mkdir()
     plain = generate(tmp_path / "plain", direct=True)
     openshell = load_worker(plain / "secrets/worker/worker.toml").openshell

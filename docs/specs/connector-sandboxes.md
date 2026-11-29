@@ -407,14 +407,16 @@ no placeholder             record; mcp_request(relay)          revision) ─► 
   manager's `binding_only` worker client every connector project instead of one
   (`launcher/kubernetes_site.py:355-367`, `launcher/runtime_manager/settings.py:69-82`), adds
   TCP 8445 to the control Service and to the app Pod's ingress from `network.runtimes`
-  (`launcher/kubernetes_bundle.py:187`), gives the workspace the services without
-  `--mcp-project` (`launcher/kubernetes_bundle.py:597-604`), and says in its notices which
-  projects get which servers (`launcher/kubernetes_site.py:571-583`). The manager compiles
-  each connector's fence from the revision the worker answers (CS-28), so a new policy
-  revision no longer needs the Secrets generated again for the connectors' sake.
+  (`launcher/kubernetes_bundle.py:187`), gives the workspace the services and control's
+  routes without `--mcp-project` (`launcher/kubernetes_bundle.py:597-604`, CS-20), and says
+  in its notices which projects get which servers (`launcher/kubernetes_site.py:571-583`).
+  The manager compiles each connector's fence from the revision the worker answers (CS-28),
+  so a new policy revision no longer needs the Secrets generated again for the connectors'
+  sake.
   With `[connectors]` the site also puts control's Service on the research sandboxes' hard
-  floor, beside the gateway's, makes no availability check token, which connectors do not use
-  yet, and recommends `[runtime_manager.volumes]` when it is off. Without `[connectors]` the
+  floor, beside the gateway's, makes the workspace's check token and admits the app Pod to
+  its own TCP 8443 for the workspace's reads of control, as on the direct path, and
+  recommends `[runtime_manager.volumes]` when it is off. Without `[connectors]` the
   render and the Secrets are the direct path's as they were before connector sandboxes, the
   provider updated at each start of the manager's Pod.
 - CS-27. **Adding a project.** A project gets its connector sandbox when the deployment lists
@@ -880,8 +882,8 @@ binding, provider or label, and its deletion still unbinds, so `request replace`
 binding a direct-path sandbox kept. `request refresh-provider` leaves `provider-refresh.json`
 on the manager's volume, which the registering init container answers at the Pod's next
 start. The site gives the manager's `binding_only` worker client every connector project, the
-workspace the first connector project's services without a check, and the app Pod TCP 8445
-from `network.runtimes` alone (CS-9).
+workspace the deployment's services and control's routes with its check token (CS-20), and
+the app Pod TCP 8445 from `network.runtimes` alone (CS-9).
 
 C1 to C3 had no production caller until C4 (working rule 1): they wait in stacked branches
 and merge with it. C4 follows the lab of CS-36, which has run; C5 follows C4; C6 follows C5; C7 follows C4
