@@ -1493,8 +1493,10 @@ openshell_workspace = "default"        # the instance's OpenShell workspace (in 
 - **After each runtime it creates** is running and Ready, the manager deletes every
   previous runtime volume but the newest `keep`, for rollback and inspection, and looks
   again every 10 minutes (30 s while a replaced runtime's claim is still there) until a look
-  has done so. Its first look after it starts with the section does the same, so the
-  volumes left behind before go then.
+  has done so. Its first look after it starts with the section does the same. With
+  `openshell_workspace` set, that look takes in the runtime volumes left behind before the
+  manager's history began, so those go then too; without it, it adopts none of them, and
+  they stay the operator's (`cleanup`, below).
 - **Before each create** (`request bootstrap`, `request replace`, an automatic replace) it
   counts room for one more runtime volume on every node the runtime may land on: the Ready,
   schedulable nodes that the runtime's node selector and its RuntimeClass's select and
@@ -1590,13 +1592,49 @@ only at the addresses `kubernetes_api` names.
    ```
 4. Server dry runs as the account (they change nothing): the release is denied for a
    research PV and for the current runtime's Bound PV, admitted for a Released runtime PV, and
-   denied there too with a label or a keep mark added.
+   denied there too with a label or a keep mark added; and the manager's own check, a patch
+   that changes nothing on its data volume, is denied.
    ```sh
    R='[{"op":"replace","path":"/spec/persistentVolumeReclaimPolicy","value":"Delete"}]'
    kubectl patch pv <PV> --type=json -p "$R" --dry-run=server --as="$AS"
    kubectl patch pv <released runtime PV> --type=json --dry-run=server --as="$AS" \
      -p '[{"op":"replace","path":"/spec/persistentVolumeReclaimPolicy","value":"Delete"},{"op":"add","path":"/metadata/labels","value":{"x":"y"}}]'
+   OWN=$(kubectl -n <namespace> get pvc <name>-runtime-manager-data -o jsonpath='{.spec.volumeName}')
+   P=$(kubectl get pv "$OWN" -o jsonpath='{.spec.persistentVolumeReclaimPolicy}')
+   U=$(jq -cn --arg p "$P" '[{op: "test", path: "/spec/persistentVolumeReclaimPolicy", value: $p}, {op: "replace", path: "/spec/persistentVolumeReclaimPolicy", value: $p}]')
+   kubectl patch pv "$OWN" --type=json -p "$U" --dry-run=server --as="$AS" -v=9 2>&1 \
+     | sed -n 's/.*"Response Body" .*body=//p; s/.*Response Body: //p' \
+     | jq -rR 'fromjson? | if type == "string" then fromjson? else . end | select(.kind? == "Status") | .message' \
+     | tee own-denial.txt
+   [ "$(cat own-denial.txt)" = "persistentvolumes \"$OWN\" is forbidden: ValidatingAdmissionPolicy '$N' with binding '$N' denied request: the runtime manager may only set a Released runtime workspace volume's reclaim policy to Delete, changing nothing else" ] && echo "the manager's match recognises it"
    ```
+   - **The whole denial.** Keep each Bound PV's denial as the API server gives it: the
+     `message` of the `Status` it answers, which `-v=9` prints as the `Response Body`
+     (kubectl's own error line rewords it), as the pipeline above keeps the manager's own
+     volume's. The manager takes nothing short of that message, whole, as the policy's
+     refusal, so the comparison above must say that its match recognises it. Once it runs
+     with the section (step 7), its log line `runtime volumes: the admission policy <N> is
+     in force` and `confirmed` under `volumes` in `request status` say that it did; if it
+     did not, `blocked` there quotes the answer it got, to set beside the kept one.
+   - **The keep mark.** As yourself, mark a Released runtime PV to keep (a real change);
+     the account's plain release of it is then denied; then remove the mark:
+     ```sh
+     kubectl annotate pv <released runtime PV> sandbox-science.io/keep="pre-enable check"
+     kubectl patch pv <released runtime PV> --type=json -p "$R" --dry-run=server --as="$AS"
+     kubectl annotate pv <released runtime PV> sandbox-science.io/keep-
+     ```
+   - **The runtime's claim.** `kubectl -n <sandbox namespace> get pvc -o name | grep -- '--ss-orch-'`
+     shows the current runtime's claim as `workspace-<openshell_workspace>--ss-orch-<10 hex>`,
+     with the workspace `openshell_workspace` names. A wrong setting leaves the current
+     runtime's volume unfound, which blocks every look, and pins the policy to claims that
+     are not the runtime's.
+   - **No webhook with side effects.** A dry run goes through every admission webhook that
+     matches it, and the API server refuses it if one of them may have side effects: no
+     webhook that matches PV updates declares `sideEffects` other than `None` or
+     `NoneOnDryRun`, so this prints nothing.
+     ```sh
+     kubectl get mutatingwebhookconfigurations,validatingwebhookconfigurations -o json | jq -r '.items[] | .metadata.name as $c | .webhooks[]? | select(.sideEffects | IN("None", "NoneOnDryRun") | not) | select(any(.rules[]?; any(.apiGroups[]?; IN("", "*")) and any(.resources[]?; IN("persistentvolumes", "*", "*/*")) and any(.operations[]?; IN("UPDATE", "*")))) | "\($c) \(.name) \(.sideEffects)"'
+     ```
 5. No literal credential sits in the environment of any Sandbox, Pod or Job of the sandbox
    namespace:
    `kubectl -n <sandbox namespace> get sandboxes,pods,jobs -o json | jq '[.. | .env? // empty | .[] | select(.value) | .name] | unique'`
@@ -1605,8 +1643,10 @@ only at the addresses `kubernetes_api` names.
    (`kubectl get endpointslices -n default -l kubernetes.io/service-name=kubernetes -o wide`)
    and, for a CNI that matches before translation, the Service's address
    (`kubectl get service kubernetes -n default`).
-7. Apply the whole bundle and the site's Secrets. Then `request status` shows `volumes`
-   without `error`, and `kubectl get pv -o custom-columns=NAME:.metadata.name,CLAIM:.spec.claimRef.name,PHASE:.status.phase,POLICY:.spec.persistentVolumeReclaimPolicy`
+7. Apply the whole bundle and the site's Secrets. Then `request status` shows under
+   `volumes` a `confirmed` time and neither `error` nor `blocked`, and under `manager` no
+   `volumes` note (`note_kind`); the manager's log has `runtime volumes: the admission
+   policy <N> is in force`; and `kubectl get pv -o custom-columns=NAME:.metadata.name,CLAIM:.spec.claimRef.name,PHASE:.status.phase,POLICY:.spec.persistentVolumeReclaimPolicy`
    shows the runtime's current volume Bound and the kept one Released with Retain, and no
    other runtime volume.
 
