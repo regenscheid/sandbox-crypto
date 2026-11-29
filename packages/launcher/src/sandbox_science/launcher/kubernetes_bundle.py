@@ -112,6 +112,11 @@ UNCHANGED_FIELDS = (
 )
 """The PV's fields that the runtime manager's release may not change, absent included: what
 else an update of a Released PV could change."""
+DYNAMIC_FIELD = "spec.capacity"
+"""The one field of ``UNCHANGED_FIELDS`` the rule reads through ``dyn``: the API server's
+schema types ``capacity`` as a map of quantities, each a string or a number, which CEL's type
+checker does not resolve (``undefined field 'capacity'``). Every other field is read typed,
+which is what catches a misspelt name."""
 PROVIDER_KEYS = ("CF_ACCESS_CLIENT_ID", "CF_ACCESS_CLIENT_SECRET")
 """The provider Secret's keys the registering init container gets (``access_provider.KEYS``)."""
 REGISTER_PROVIDER = "register-mcp-provider"
@@ -1128,12 +1133,23 @@ def runtime_claim(workspace: str | None) -> str:
     return rf"^workspace-{workspace}--ss-orch-[0-9a-f]{{10}}$"
 
 
+def _unchanged(field: str) -> str:
+    """The clause that ``field`` is as it was, absent included (``DYNAMIC_FIELD`` via ``dyn``)."""
+    if field == DYNAMIC_FIELD:
+        parent, _, name = field.rpartition(".")
+        new, old = f"dyn(object.{parent}).{name}", f"dyn(oldObject.{parent}).{name}"
+    else:
+        new, old = f"object.{field}", f"oldObject.{field}"
+    return f"has({new}) == has({old}) && (!has({new}) || {new} == {old})"
+
+
 def volume_policy_rule(sandboxes: str, claim: str) -> tuple[str, ...]:
     """The admission policy's rule on the runtime manager's writes to PVs, one clause each: an
     update of a PV itself (never its status, never a deletion) that was Released with a
     runtime workspace claim of the sandbox namespace (``claim``, a pattern), whose reclaim
     policy was Retain and becomes Delete, that is not marked to keep, and of which every
-    other field it could change stays as it was (``UNCHANGED_FIELDS``)."""
+    other field it could change stays as it was (``UNCHANGED_FIELDS``, each read typed but
+    ``DYNAMIC_FIELD``)."""
     return (
         'request.operation == "UPDATE"',
         '!has(request.subResource) || request.subResource == ""',
@@ -1145,11 +1161,7 @@ def volume_policy_rule(sandboxes: str, claim: str) -> tuple[str, ...]:
         'object.spec.persistentVolumeReclaimPolicy == "Delete"',
         "!has(oldObject.metadata.annotations)"
         f' || !("{KEEP_ANNOTATION}" in oldObject.metadata.annotations)',
-        *(
-            f"has(object.{field}) == has(oldObject.{field})"
-            f" && (!has(object.{field}) || object.{field} == oldObject.{field})"
-            for field in UNCHANGED_FIELDS
-        ),
+        *(_unchanged(field) for field in UNCHANGED_FIELDS),
     )
 
 

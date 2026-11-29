@@ -30,6 +30,7 @@ import os
 import re
 import signal
 import sys
+import threading
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
@@ -46,24 +47,35 @@ from pydantic import JsonValue
 from sandbox_science.contracts import ErrorKind, new_id
 from sandbox_science.contracts.environment_claims import EnvironmentClaim, EnvironmentClaimResult
 from sandbox_science.contracts.restarts import RESTART_POLICY
+from sandbox_science.contracts.worker import TERMINAL_STATES
 from sandbox_science.orchestrator import environment_claim
-from sandbox_science.orchestrator.chat import salvage_of
-from sandbox_science.orchestrator.confinement.host import HostLoops
+from sandbox_science.orchestrator.agent_messages import WAIT_MAX
+from sandbox_science.orchestrator.chat import salvage_of, session_lease
+from sandbox_science.orchestrator.confinement import paid
+from sandbox_science.orchestrator.confinement.host import REPLY_SECONDS, HostLoops, Prepared
 from sandbox_science.orchestrator.confinement.models import (
     CallbackGateway,
     CallbackModel,
     RuntimeModels,
 )
-from sandbox_science.orchestrator.confinement.runtime_loop import RuntimeLoops
+from sandbox_science.orchestrator.confinement.runtime_loop import RemoteLog, RuntimeLoops
 from sandbox_science.orchestrator.confinement.transport import Capability, Channel, TransportError
 from sandbox_science.orchestrator.consistency.models import ReviewConfig
 from sandbox_science.orchestrator.context import agent
-from sandbox_science.orchestrator.context.history import body
+from sandbox_science.orchestrator.context.history import Archive, Entry, RunArchive, body
+from sandbox_science.orchestrator.context.history.delegated import delegated_compaction
+from sandbox_science.orchestrator.context.history.geometry import DEFAULT_SHARES
+from sandbox_science.orchestrator.context.history.operations import ToolJournal
+from sandbox_science.orchestrator.continuity import auto_recovery
 from sandbox_science.orchestrator.continuity.auto_recovery import interruption
 from sandbox_science.orchestrator.continuity.records import Work, WorkRecords
 from sandbox_science.orchestrator.continuity.resources import ResourceRequests
+from sandbox_science.orchestrator.continuity.transient import RetryPolicy
+from sandbox_science.orchestrator.delegation.environments import WALL_TIME
+from sandbox_science.orchestrator.delegation.hook import Child, ChildEnd
+from sandbox_science.orchestrator.delegation.records import Delegation, DelegationRecords
 from sandbox_science.orchestrator.finalization import PLACEHOLDER, record_and_acknowledge
-from sandbox_science.orchestrator.harness import Role
+from sandbox_science.orchestrator.harness import Admitted, Role, RunRequest, admit
 from sandbox_science.orchestrator.hooks import REFUSED, SALVAGED, Notice, contribute
 from sandbox_science.orchestrator.jobstate import lost_notice_id, notice_job
 from sandbox_science.orchestrator.loop import MAX_TURNS, RUNAWAY, Transcript
@@ -78,8 +90,8 @@ from sandbox_science.orchestrator.plan_tools import went_on
 from sandbox_science.orchestrator.projects import ProjectError, ProjectStore, RunRecord, run_name
 from sandbox_science.orchestrator.questions import Questions
 from sandbox_science.orchestrator.repeated_notices import NoticesMayRepeat, repeated_after
-from sandbox_science.orchestrator.runstate import RunEvent, RunState
-from sandbox_science.orchestrator.service import RunService
+from sandbox_science.orchestrator.runstate import RunEvent
+from sandbox_science.orchestrator.service import LogSink, RunService
 from sandbox_science.orchestrator.session_plans import SessionPlans
 from sandbox_science.orchestrator.tools import Toolbox
 from sandbox_science.orchestrator.worker_client import WorkerAPIError, WorkerClient
@@ -418,9 +430,6 @@ class Ending:
 LIMIT_REPORTS: Final = "V-04: this limit ends the run without a report round"
 HELD_UNSAID: Final = "I2, V-06: the stopped event does not name the message it leaves held"
 PLAN_UNSAID: Final = "I2: the stopped event does not name the active plan's workable steps"
-CONFINED_CANCEL: Final = (
-    "V-11: a confined cancel saves no record; the service writes the stop as for a lost run"
-)
 UNEXPLAINED: Final = "I2: the stopped event says neither why nothing starts next nor what to do"
 RESENT: Final = "V-08: a Resume sends the saved task again as a new user message"
 
@@ -556,7 +565,6 @@ ENDINGS: Final[tuple[Ending, ...]] = (
         owed=frozenset({"messages"}),
         given=(TASK, "redelivered", NEXT),
         known={"owed": HELD_UNSAID},
-        confined_known={"record": CONFINED_CANCEL, "work": CONFINED_CANCEL},
     ),
     Ending(
         "work_stopped",
@@ -638,7 +646,6 @@ ENDINGS: Final[tuple[Ending, ...]] = (
         owed=frozenset({"messages"}),
         given=(TASK, "redelivered", NEXT),
         known={"owed": HELD_UNSAID},
-        confined_known={"record": CONFINED_CANCEL, "work": CONFINED_CANCEL},
     ),
     Ending(
         "interrupted_by_its_runtime",
@@ -648,7 +655,7 @@ ENDINGS: Final[tuple[Ending, ...]] = (
         saved=False,
         work=("blocked", "interrupted"),
         ways=("confined",),
-        known={"event": "V-18: a runtime that answers interrupted leaves no stopped event"},
+        known={"explained": UNEXPLAINED},
     ),
 )
 
@@ -694,59 +701,98 @@ async def arrangement(
     *,
     max_turns: int = MAX_TURNS,
     runtime_forge: Forge | None = None,
+    lease_seconds: float = 60.0,
+    received: list[tuple[Capability, JsonValue]] | None = None,
+    reply_seconds: float = REPLY_SECONDS,
+    connection: list[Channel] | None = None,
 ) -> AsyncIterator[RunService]:
     """The run service on the harness, its loop in its own process (``direct``) or in a
     confined runtime whose hooks and tools reach the host over the in-memory channel, as
     ``test_confinement_loop.confined`` wires them; ``runtime_forge`` answers the host in
-    the runtime's place."""
-    async with serving(harness, serve=False, max_turns=max_turns) as service:
+    the runtime's place, ``received`` collects each request the host is given,
+    ``reply_seconds`` bounds the host's wait for a stopped attempt's terminal reply, and
+    ``connection`` is given the channel's two ends, host's first, for a case to close."""
+    async with serving(
+        harness, serve=False, max_turns=max_turns, lease_seconds=lease_seconds
+    ) as service:
         if way == "direct":
             yield service
             return
-        models = ModelGateway(harness.gateway.url, API_KEY)
-
-        async def host_side(kind: Capability, value: JsonValue) -> JsonValue:
-            return await host.capability(kind, value)
-
-        async def runtime_side(kind: Capability, value: JsonValue) -> JsonValue:
-            if kind is Capability.RUN:
-                return await runtime.run(value)
-            if kind is Capability.CANCEL:
-                return await runtime.cancel(value)
-            if kind is Capability.MODEL:
-                return await vm_models.complete(value)
-            if kind is Capability.MODEL_INFO:
-                return await vm_models.info(value)
-            raise TransportError("denied", "fixture refused capability")
-
-        async def runtime_handle(kind: Capability, value: JsonValue) -> JsonValue:
-            if runtime_forge is None:
-                return await runtime_side(kind, value)
-            return await runtime_forge(kind, value, runtime_side)
-
-        host_channel = Channel(lambda text: vm_channel.receive(text), host_side)
-        vm_channel = Channel(lambda text: host_channel.receive(text), runtime_handle)
-        vm_models = RuntimeModels(models, frozenset({"main"}), vm_channel)
-        host = HostLoops(host_channel, frozenset({PROJECT}))
-        runtime = RuntimeLoops(vm_channel, models, tmp_path / "scratch")
-        runtime.scratch.mkdir()
-        service.harness.main = Role(CallbackModel(host_channel, "main", role="main"), "main")
-        service.harness.gateway = CallbackGateway(host_channel)
-
-        async def runner(
-            model: ChatModel, toolbox: Toolbox, task: str | None, **options: Any
-        ) -> Transcript:
-            return await host.run(model, toolbox, task, **options)
-
-        service.harness.loop_runner = runner
-        service.harness.prepare_attempt = lambda admitted: host.model_scope()
-        try:
+        async with runtime_of(
+            service,
+            harness,
+            tmp_path / "scratch",
+            runtime_forge=runtime_forge,
+            received=received,
+            reply_seconds=reply_seconds,
+        ) as ends:
+            if connection is not None:
+                connection.extend(ends)
             yield service
-        finally:
-            await runtime.close()
-            await host_channel.close()
-            await vm_channel.close()
-            await models.close()
+
+
+@asynccontextmanager
+async def runtime_of(
+    service: RunService,
+    harness: Harness,
+    scratch: Path,
+    *,
+    runtime_forge: Forge | None = None,
+    received: list[tuple[Capability, JsonValue]] | None = None,
+    reply_seconds: float = REPLY_SECONDS,
+) -> AsyncIterator[tuple[Channel, Channel]]:
+    """A confined runtime for ``service``, whose loops' hooks and tools reach the host over
+    the in-memory channel, as ``test_confinement_loop.confined`` wires them, its scratch in
+    ``scratch``: the channel's two ends, host's first. ``runtime_forge``, ``received`` and
+    ``reply_seconds`` are ``arrangement``'s."""
+    models = ModelGateway(harness.gateway.url, API_KEY)
+
+    async def host_side(kind: Capability, value: JsonValue) -> JsonValue:
+        if received is not None:
+            received.append((kind, value))
+        return await host.capability(kind, value)
+
+    async def runtime_side(kind: Capability, value: JsonValue) -> JsonValue:
+        if kind is Capability.RUN:
+            return await runtime.run(value)
+        if kind is Capability.CANCEL:
+            return await runtime.cancel(value)
+        if kind is Capability.MODEL:
+            return await vm_models.complete(value)
+        if kind is Capability.MODEL_INFO:
+            return await vm_models.info(value)
+        raise TransportError("denied", "fixture refused capability")
+
+    async def runtime_handle(kind: Capability, value: JsonValue) -> JsonValue:
+        if runtime_forge is None:
+            return await runtime_side(kind, value)
+        return await runtime_forge(kind, value, runtime_side)
+
+    host_channel = Channel(lambda text: vm_channel.receive(text), host_side)
+    vm_channel = Channel(lambda text: host_channel.receive(text), runtime_handle)
+    vm_models = RuntimeModels(models, frozenset({"main"}), vm_channel)
+    host = HostLoops(host_channel, frozenset({PROJECT}), reply_seconds=reply_seconds)
+    runtime = RuntimeLoops(vm_channel, models, scratch)
+    runtime.scratch.mkdir()
+    service.harness.main = Role(CallbackModel(host_channel, "main", role="main"), "main")
+    # A delegated run's loop runs in the runtime too, as the control service's does.
+    service.harness.delegated = Role(CallbackModel(host_channel, "main", role="delegated"), "main")
+    service.harness.gateway = CallbackGateway(host_channel)
+
+    async def runner(
+        model: ChatModel, toolbox: Toolbox, task: str | None, **options: Any
+    ) -> Transcript:
+        return await host.run(model, toolbox, task, **options)
+
+    service.harness.loop_runner = runner
+    service.harness.prepare_attempt = lambda admitted: host.model_scope()
+    try:
+        yield host_channel, vm_channel
+    finally:
+        await runtime.close()
+        await host_channel.close()
+        await vm_channel.close()
+        await models.close()
 
 
 # --- What is left of a run -------------------------------------------------------------------
@@ -774,17 +820,17 @@ class Left:
         return found[0] if found else None
 
 
-def all_events(harness: Harness, run: str) -> list[RunEvent]:
+def all_events(harness: Harness, run: str, session: str = SESSION) -> list[RunEvent]:
     found: list[RunEvent] = []
-    while page := runs(harness).events(PROJECT, SESSION, run, after=found[-1].seq if found else 0):
+    while page := runs(harness).events(PROJECT, session, run, after=found[-1].seq if found else 0):
         found.extend(page)
     return found
 
 
-def saved(harness: Harness, run: str) -> RunRecord | None:
+def saved(harness: Harness, run: str, session: str = SESSION) -> RunRecord | None:
     store = ProjectStore(harness.state)
     try:
-        return store.run(PROJECT, SESSION, run)
+        return store.run(PROJECT, session, run)
     except ProjectError:
         return None
     finally:
@@ -1028,10 +1074,7 @@ def test_the_listed_endings_are_the_ones_a_run_can_reach() -> None:
 # --- The cross cases the audit's violations name ----------------------------------------------
 
 
-# Direct only: a confined run waiting in ask_user never ends when the service shuts down
-# (its runtime's lease exit waits on the host's ask_user call, which nothing cancels),
-# and the arrangement's teardown then hangs with it; see the lane's report.
-@pytest.mark.parametrize("way", ["direct"])
+@pytest.mark.parametrize("way", WAYS)
 @pytest.mark.xfail(
     strict=True,
     raises=KnownViolationError,
@@ -1380,14 +1423,57 @@ async def test_a_run_woken_by_a_restart_notice_keeps_its_record(
     )
 
 
-# --- A confined run stopped while a call of its waits ---------------------------------------
+# --- A run stopped wherever it waits --------------------------------------------------------
 
 STOP_WITHIN: Final = 15.0
-"""How long a confined run the user stops while a call of its waits may take to end."""
-STOPPED_WAITS: Final = ("gate", "closing", "wait_jobs", "wait_delegations", "ask_user")
-"""Where the run waits: a call at its gate, or the run's closing, behind job notices whose
-listing the worker holds; a call in a wait for a job, for a child, or for the user's
-answer."""
+"""How long a run the user stops while it waits may take to end."""
+STOPPED_WAITS: Final = (
+    "gate",
+    "closing",
+    "model",
+    "wait_jobs",
+    "shell",
+    "wait_delegations",
+    "wait_agent_message",
+    "child_call",
+    "closing_children",
+    "ask_user",
+    "race",
+    "runtime_gone",
+    "runtime_behind",
+    "reply_lost",
+)
+"""Where the run waits when the user stops it: a call at its gate, or the run's closing,
+behind job notices whose listing the worker holds; a model call; a call in a wait for a
+job, in a shell command, in a wait for a child or for a message while its child runs, or
+in a wait for a child whose own call runs; its closing, which holds its answer while its
+child runs; a wait for the user's answer; the run's own end, which the Stop races; or,
+confined, a wait for a job when the runtime cannot answer the Stop, answers it with a
+state that misses what the host committed as the Stop came, or ends the loop but never
+sends its run's reply."""
+STOPPED_IN: Final[Mapping[str, str]] = {
+    "gate": "job_status",
+    "wait_jobs": "wait_jobs",
+    "shell": "shell",
+    "wait_delegations": "wait_delegations",
+    "wait_agent_message": "wait_agent_message",
+    "child_call": "wait_delegations",
+    "ask_user": "ask_user",
+    "runtime_gone": "wait_jobs",
+    "runtime_behind": "wait_jobs",
+    "reply_lost": "wait_jobs",
+}
+"""The call each form's Stop finds the run in; the other forms stop it between calls."""
+DELEGATES: Final = frozenset(
+    {"wait_delegations", "wait_agent_message", "child_call", "closing_children"}
+)
+"""The forms whose run has a child when it is stopped."""
+CONFINED_ONLY: Final = frozenset({"runtime_gone", "runtime_behind", "reply_lost"})
+STOP_REPLY: Final = 1.0
+"""The host's wait for a stopped attempt's terminal reply in the form whose reply never
+comes (``reply_lost``), in place of ``REPLY_SECONDS``."""
+CHILD_TASK: Final = "Tabulate the cases."
+DELEGATION_ID: Final = re.compile(r"dlg-[0-9a-f]{24}")
 
 
 def intents(harness: Harness, tool: str) -> int:
@@ -1403,18 +1489,155 @@ def intents(harness: Harness, tool: str) -> int:
         store.close()
 
 
-@pytest.mark.parametrize("waits", STOPPED_WAITS)
-async def test_a_confined_run_stopped_while_a_call_waits_ends_within_a_bound(
-    delegating: Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, waits: str
+def given_to_host(received: Sequence[tuple[Capability, JsonValue]], tool: str) -> int:
+    """The calls of ``tool`` a confined runtime gave its host to run, each holding the
+    attempt there until it ends."""
+    return sum(
+        1
+        for kind, value in received
+        if kind is Capability.TOOL
+        and isinstance(value, dict)
+        and isinstance(found := value.get("call"), dict)
+        and cast(Json, found).get("name") == tool
+    )
+
+
+def runs_until(name: str) -> str:
+    """A shell script that says it began (``<name>.began``), then runs until the test lets
+    it end (``<name>.go``), both where it runs: the session's workspace, or a delegated
+    run's write area in it (DA-19)."""
+    return f"touch {name}.began; while [ ! -e {name}.go ]; do sleep 0.02; done; echo {name}-done"
+
+
+def workspace(harness: Harness) -> Path:
+    """The session's workspace in the in-process worker's environment, where its commands
+    run."""
+    environment = harness.context().environment_id
+    return harness.tmp / "worker" / "environments" / environment / "project" / "sessions" / SESSION
+
+
+def began(harness: Harness, name: str) -> Path | None:
+    """The marker ``runs_until``'s command ``name`` wrote, in the workspace or in a write
+    area of it, once it began."""
+    root = workspace(harness)
+    return next(iter([*root.glob(f"{name}.began"), *root.glob(f"work/*/{name}.began")]), None)
+
+
+WAITED: Final = frozenset({"wait_jobs", "wait_delegations", "wait_agent_message", "ask_user"})
+"""The calls that only wait, whose stopped result says the call waited, not that it ran."""
+
+
+def last_calls(messages: Sequence[Json]) -> list[tuple[str, Json | None]]:
+    """The calls of a conversation's last answer when it ends in them, each with its result
+    as the model reads it, or ``None`` for a call the conversation leaves without one."""
+    answers = [i for i, message in enumerate(messages) if message.get("role") == "assistant"]
+    if not answers or not messages[answers[-1]].get("tool_calls"):
+        return []
+    last = answers[-1]
+    results = {m.get("tool_call_id"): m for m in messages[last + 1 :] if m.get("role") == "tool"}
+    found: list[tuple[str, Json | None]] = []
+    for each in cast(list[Json], messages[last].get("tool_calls")):
+        result = results.get(each["id"])
+        parsed: object = None
+        if result is not None:
+            with contextlib.suppress(ValueError):
+                parsed = json.loads(body(str(result.get("content"))))
+        found.append((str(each["function"]["name"]), cast(Json, parsed) if result else None))
+    return found
+
+
+def stopped_in(record: RunRecord | None, tool: str | None, *, ran: bool = True) -> str | None:
+    """Why ``record`` does not keep the call its run was stopped in, ``tool``, with a
+    result that says the run was stopped during it, or, for a call that never reached the
+    toolbox (``ran`` false), before it ran; for a run stopped between calls (``tool``
+    ``None``), why its conversation leaves a call without a result. ``None`` when it
+    holds."""
+    if record is None:
+        return "no record"
+    found = last_calls(record.messages)
+    if unanswered := [name for name, result in found if result is None]:
+        return f"calls without a result: {unanswered}"
+    if tool is None:
+        return None
+    if not found or found[-1][0] != tool:
+        return f"the conversation does not end in {tool}: {[name for name, _ in found]}"
+    error = cast(Json, found[-1][1]).get("error")
+    if not isinstance(error, dict) or cast(Json, error).get("kind") != "cancelled":
+        return f"{tool}'s result does not say the run was stopped: {found[-1][1]}"
+    said = str(cast(Json, error).get("message"))
+    if not said.startswith("stopped:"):
+        return f"{tool}'s result does not say the run was stopped: {error}"
+    while_it = (
+        "before this call ran; it did not run"
+        if not ran
+        else "while this call waited"
+        if tool in WAITED
+        else "while this call ran"
+    )
+    if while_it not in said:
+        return f"{tool}'s result does not say the run was stopped {while_it}: {said}"
+    return None
+
+
+async def running_jobs(harness: Harness) -> list[str]:
+    """The session's jobs that have not ended, whatever started them."""
+    async with WorkerClient(harness.worker.url, TOKEN) as client:
+        listing = await client.jobs(harness.context())
+    return [job.execution_id for job in listing.jobs if job.state not in TERMINAL_STATES]
+
+
+def delegation_of(harness: Harness, seen: object) -> Delegation | None:
+    """The delegation a root started, by the ID its ``delegate`` result gives in ``seen``:
+    its record's messages, or what its model calls were sent."""
+    found = DELEGATION_ID.search(json.dumps(seen, default=str))
+    if found is None:
+        return None
+    store = ProjectStore(harness.state)
+    try:
+        return DelegationRecords(store.control).get(PROJECT, SESSION, found[0])
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(
+    ("waits", "way"),
+    [
+        pytest.param(waits, way, id=f"{waits}-{way}")
+        for waits in STOPPED_WAITS
+        for way in WAYS
+        if way == "confined" or waits not in CONFINED_ONLY
+    ],
+)
+async def test_a_run_stopped_wherever_it_waits_keeps_its_record(
+    delegating: Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, waits: str, way: Way
 ) -> None:
-    """The user stops a confined run while a call of its waits, at the host, with the
-    attempt's lock: the host's close ends the waiting call, and the run ends within
-    ``STOP_WITHIN``, ``cancelled``, while what the call waited for goes on (a listing the
-    worker holds until after the run's end, a job, a child, an open question)."""
+    """The user stops a run while it waits, on either path (RS-11, fixture 6). It ends
+    within ``STOP_WITHIN``, ``cancelled``, its work stopped, its record saved and named by
+    its ``stopped`` event: the record holds the partial conversation, with the call the run
+    was stopped in and a result that says so. What the call waited for goes on (a listing
+    the worker holds until after the run's end, a job, a command), and an open question
+    closes ``cancelled``. A child the run delegated ends ``cancelled`` with its own record,
+    its own call kept as its parent's is. A message a model call saw stays delivered; one
+    only the stopped call was offered is held. A Stop that comes as the run ends leaves the
+    run's own end, recorded (``race``). A confined Stop the runtime cannot answer, or
+    answers with a state that misses what control committed, or never sends its run's reply,
+    ends the run as control keeps it, and its record says so (``runtime_gone``,
+    ``runtime_behind``, ``reply_lost``)."""
     harness = delegating
     listing = harness.worker.listing
-    task = "Tabulate the cases."
     free = asyncio.Event()
+    """Lets go what the run waits for: a child's model call, the race's end."""
+    thinking = Gate()
+    ended = asyncio.Event()
+    """Set as the race's run has ended on its own, its end held until ``free``."""
+    child_waits = asyncio.Event()
+    """Set once a child's model call is held, until ``free``."""
+    received: list[tuple[Capability, JsonValue]] = []
+
+    def given(tool: str) -> int:
+        """The run's calls of ``tool`` under way: on the confined path, those its host was
+        given to run; on the direct path, those whose intent was saved."""
+        return intents(harness, tool) if way == "direct" else given_to_host(received, tool)
 
     async def end_and_hold() -> None:
         await harness.end_job("go")
@@ -1424,11 +1647,40 @@ async def test_a_confined_run_stopped_while_a_call_waits_ends_within_a_bound(
         return [call("job_status", job_id=_job_of(seen))]
 
     async def blocked() -> None:
+        child_waits.set()
         await free.wait()
 
     async def ended_then_held() -> None:
         await harness.end_job("go")  # its notice rides on the next result, made at once
         listing.until = asyncio.Event()  # the closing's own listing is held
+
+    async def another_message() -> None:
+        runs(harness).post(PROJECT, SESSION, "m-2", "And the other case.", author="user")
+
+    async def forged(kind: Capability, value: JsonValue, runtime: Relay) -> JsonValue:
+        """The race's runtime: its run's terminal reply waits, as on its way to control,
+        until the Stop is read; and a runtime that cannot answer the Stop, as one gone."""
+        if waits == "runtime_gone" and kind is Capability.CANCEL:
+            raise TransportError("unavailable", "the agent runtime is gone")
+        reply = await runtime(kind, value)
+        if waits == "runtime_behind" and kind is Capability.RUN and isinstance(reply, dict):
+            # Its loop missed the last message the host committed as the Stop came.
+            state = cast(Json, reply["state"])
+            reply = {**reply, "state": {**state, "message_count": state["message_count"] - 1}}
+        if waits == "race" and kind is Capability.RUN:
+            ended.set()
+            await free.wait()
+        if waits == "reply_lost" and kind is Capability.RUN:
+            await free.wait()  # until the test's end: the host's own bound ends its wait
+        return reply
+
+    @asynccontextmanager
+    async def end_held(admitted: Admitted) -> AsyncIterator[None]:
+        """The race's attempt, which closes once the Stop is read, its loop ended."""
+        del admitted
+        yield
+        ended.set()
+        await free.wait()
 
     script: list[Reply]
     match waits:
@@ -1438,7 +1690,7 @@ async def test_a_confined_run_stopped_while_a_call_waits_ends_within_a_bound(
                 Reply(calls_from=asked, before=end_and_hold),
                 Reply(calls_from=asked),
             ]
-            waiting = lambda: intents(harness, "job_status") >= 2  # noqa: E731
+            waiting = lambda: given("job_status") >= 2  # noqa: E731
         case "closing":
             script = [
                 Reply(calls=[start_job("go")]),
@@ -1446,32 +1698,79 @@ async def test_a_confined_run_stopped_while_a_call_waits_ends_within_a_bound(
                 Reply("The job ended.", before=ended_then_held),
             ]
             waiting = lambda: listing.held >= 1  # noqa: E731
-        case "wait_jobs":
+        case "model":
+            script = [
+                Reply(calls=[start_job("go")], before=another_message),
+                Reply("Never.", before=thinking),
+            ]
+            waiting = thinking.entered.is_set
+        case "wait_jobs" | "runtime_gone" | "runtime_behind" | "reply_lost":
             script = [
                 Reply(calls=[start_job("go")]),
                 Reply(calls_from=lambda seen: [call("wait_jobs", job_ids=[_job_of(seen)])]),
             ]
-            waiting = lambda: intents(harness, "wait_jobs") >= 1  # noqa: E731
+            waiting = lambda: given("wait_jobs") >= 1  # noqa: E731
+        case "shell":
+            script = [Reply(calls=[call("shell", script=runs_until("shell"))])]
+            waiting = lambda: began(harness, "shell") is not None  # noqa: E731
         case "wait_delegations":
-            harness.gateway.routed = {task: submitted(DONE, "Done.", before=blocked)}
-            script = [Reply(calls=[call("delegate", task=task)]), wait()]
-            waiting = lambda: intents(harness, "wait_delegations") >= 1  # noqa: E731
-        case _:
+            harness.gateway.routed = {CHILD_TASK: submitted(DONE, "Done.", before=blocked)}
+            script = [Reply(calls=[call("delegate", task=CHILD_TASK)]), wait()]
+            waiting = lambda: given("wait_delegations") >= 1  # noqa: E731
+        case "wait_agent_message":
+            harness.gateway.routed = {CHILD_TASK: submitted(DONE, "Done.", before=blocked)}
+            script = [
+                Reply(calls=[call("delegate", task=CHILD_TASK)]),
+                Reply(calls=[call("wait_agent_message", timeout_seconds=WAIT_MAX)]),
+            ]
+            waiting = lambda: given("wait_agent_message") >= 1  # noqa: E731
+        case "child_call":
+            child = call("shell", script=runs_until("child"))
+            harness.gateway.routed = {CHILD_TASK: [Reply(calls=[child])]}
+            script = [Reply(calls=[call("delegate", task=CHILD_TASK)]), wait()]
+            waiting = lambda: (  # noqa: E731
+                began(harness, "child") is not None and given("wait_delegations") >= 1
+            )
+        case "closing_children":
+            harness.gateway.routed = {CHILD_TASK: submitted(DONE, "Done.", before=blocked)}
+            script = [Reply(calls=[call("delegate", task=CHILD_TASK)]), Reply("It works on.")]
+
+            def waiting() -> bool:
+                # The answer is in, and its closing holds it while the child runs (RC-5).
+                lease = runs(harness).lease(PROJECT, SESSION)
+                return (
+                    child_waits.is_set()
+                    and lease is not None
+                    and any(
+                        event.kind == "assistant" and event.data.get("text") == "It works on."
+                        for event in all_events(harness, lease.run)
+                    )
+                )
+        case "ask_user":
             question = call(
                 "ask_user", question="Which curve?", options=[{"label": "A"}, {"label": "B"}]
             )
             script = [Reply(calls=[question])]
-            waiting = lambda: intents(harness, "ask_user") >= 1  # noqa: E731
+            waiting = lambda: given("ask_user") >= 1  # noqa: E731
+        case _:
+            script = [Reply("Done.")]
+            waiting = ended.is_set
     took: list[float] = []
+    asked_ids: list[str] = []
 
     async def stop(case: Case) -> None:
         await eventually(waiting, timeout=30, describe=f"the run waiting ({waits})")
+        if waits == "ask_user":
+            await eventually(lambda: bool(questions().open(PROJECT, SESSION)), timeout=30)
+            asked_ids.extend(q.question_id for q in questions().open(PROJECT, SESSION))
         lease = case.service.runs.lease(PROJECT, SESSION)
         assert lease is not None
         active = case.service.active[PROJECT, SESSION]
-        began = asyncio.get_running_loop().time()
+        stopped_at = asyncio.get_running_loop().time()
         case.service.runs.cancel(PROJECT, SESSION, lease.run)
         await case.service.maintenance_tick()  # the service reads the user's cancel
+        if waits == "race":
+            free.set()  # the run's own end goes on, behind the Stop
         try:
             await eventually(
                 lambda: active.task is not None and active.task.done(),
@@ -1479,39 +1778,1034 @@ async def test_a_confined_run_stopped_while_a_call_waits_ends_within_a_bound(
                 describe="the stopped run's end",
             )
         finally:
-            took.append(asyncio.get_running_loop().time() - began)
-            await release()
+            took.append(asyncio.get_running_loop().time() - stopped_at)
+            if active.task is None or not active.task.done():
+                await release()  # the Stop did not end it: what it waits for comes
+
+    def questions() -> Questions:
+        return Questions(service.stores.projects.control)
 
     async def release() -> None:
-        """What the call waited for comes, so that a run the Stop did not end ends too."""
+        """What the run waited for comes, so that a run the Stop did not end ends too, and
+        nothing it started outlives the test."""
         free.set()
+        thinking.release.set()
         if listing.until is not None:
             listing.until.set()
-        if waits == "wait_jobs" and not ended:
-            ended.append(await harness.end_job("go"))
-        if waits == "ask_user":
-            store = ProjectStore(harness.state)
-            try:
-                for question in Questions(store.control).open(PROJECT, SESSION):
-                    RunState(store.control).say(
-                        PROJECT, SESSION, "m-answer", "A.", author="user",
-                        answers=question.question_id,
-                    )  # fmt: skip
-            finally:
-                store.close()
+        for name in ("shell", "child"):
+            if (marker := began(harness, name)) is not None:
+                marker.with_suffix(".go").touch()
+        if await running_jobs(harness):
+            await harness.end_job("go")
+        for question in questions().open(PROJECT, SESSION):
+            service.runs.say(
+                PROJECT, SESSION, "m-answer", "A.", author="user", answers=question.question_id
+            )
 
-    ended: list[str] = []
-
-    async with arrangement(harness, tmp_path, "confined") as service:
+    found: dict[str, str | None] = {}
+    async with arrangement(
+        harness,
+        tmp_path,
+        way,
+        runtime_forge=forged,
+        received=received,
+        reply_seconds=STOP_REPLY if waits == "reply_lost" else REPLY_SECONDS,
+    ) as service:
+        if waits == "race" and way == "direct":
+            service.harness.prepare_attempt = end_held
         case = Case(harness, service, monkeypatch)
         try:
             run = await run_one(case, script, during=stop)
             left = await left_of(case, run, then=False)
+            if waits in ("model", "wait_jobs"):
+                jobs = await running_jobs(harness)
+                found["job"] = None if jobs else "job: the run's job ended with its Stop"
+            if waits == "ask_user":
+                states = [questions().get(PROJECT, SESSION, q).state for q in asked_ids]
+                found["question"] = None if states == ["cancelled"] else f"question: {states}"
         finally:
             await release()
-    assert took[0] < STOP_WITHIN, took
-    # The service writes the stop (a confined cancel saves no record: V-11).
-    assert [event.data.get("stopped") for event in left.events if event.kind == "stopped"]
+    record = left.record
+    stopped = left.stopped or {}
+    ends = "answered" if waits == "race" else "cancelled"
+    found["bound"] = None if took[0] < STOP_WITHIN else f"bound: {took[0]:.1f} s"
+    found["record"] = None if record is not None and record.stopped == ends else f"record: {record}"
+    found["event"] = (
+        None
+        if (stopped.get("stopped"), stopped.get("record")) == (ends, run)
+        else f"event: {stopped}"
+    )
+    found["conversation"] = stopped_in(record, STOPPED_IN.get(waits))
+    found["work"] = (
+        None
+        if left.work is not None
+        and (left.work.state, left.work.reason)
+        == (("completed", "answered") if waits == "race" else ("stopped", "cancelled"))
+        else f"work: {left.work}"
+    )
+    offered = {"m-1": "delivered", **({"m-2": "held"} if waits == "model" else {})}
+    found["messages"] = (
+        None
+        if {key: left.messages.get(key) for key in offered} == offered
+        else f"messages: {left.messages}"
+    )
+    if waits in DELEGATES:
+        delegation = delegation_of(harness, record.messages if record is not None else None)
+        child = saved(harness, delegation.run) if delegation is not None else None
+        found["child"] = (
+            None
+            if delegation is not None
+            and delegation.ended == "cancelled"
+            and child is not None
+            and child.stopped == "cancelled"
+            else f"child: {delegation}, {child.stopped if child is not None else None}"
+        )
+        found["child_conversation"] = stopped_in(child, "shell" if waits == "child_call" else None)
+    if waits in CONFINED_ONLY:
+        said = record.summaries.get("ended_on_control") if record is not None else None
+        found["said"] = None if said else "said: the record does not say it ended on control"
+    verdict(found, {})
+
+
+async def test_a_stop_crossing_the_runtimes_next_command_ends_within_the_bound(
+    harness: Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The model answers with a command just as the user's Stop is read: the Stop finds
+    nothing to abandon at the host, and the runtime's request for the command crosses the
+    Stop on its way. The command does not start after the Stop: the run ends within
+    ``STOP_WITHIN``, ``cancelled``, its record keeping the call with a result that says it
+    did not run."""
+    thinking = Gate()
+    received: list[tuple[Capability, JsonValue]] = []
+
+    async def forged(kind: Capability, value: JsonValue, runtime: Relay) -> JsonValue:
+        """The runtime hears of the Stop only once its next command's request crossed it,
+        and that command had its chance to start."""
+        if kind is Capability.CANCEL:
+            thinking.release.set()
+            await eventually(lambda: given_to_host(received, "shell") >= 1, timeout=30)
+            with contextlib.suppress(AssertionError):
+                await eventually(lambda: began(harness, "shell") is not None, timeout=2)
+        return await runtime(kind, value)
+
+    script = [Reply(calls=[call("shell", script=runs_until("shell"))], before=thinking)]
+    took: list[float] = []
+
+    async def stop(case: Case) -> None:
+        await eventually(thinking.entered.is_set, timeout=30)
+        lease = case.service.runs.lease(PROJECT, SESSION)
+        assert lease is not None
+        active = case.service.active[PROJECT, SESSION]
+        stopped_at = asyncio.get_running_loop().time()
+        case.service.runs.cancel(PROJECT, SESSION, lease.run)
+        await case.service.maintenance_tick()  # the service reads the user's cancel
+        try:
+            await eventually(
+                lambda: active.task is not None and active.task.done(),
+                timeout=2 * STOP_WITHIN,
+                describe="the stopped run's end",
+            )
+        except AssertionError:
+            pass  # the bound below says how long it took
+        finally:
+            took.append(asyncio.get_running_loop().time() - stopped_at)
+            if (marker := began(harness, "shell")) is not None:
+                marker.with_suffix(".go").touch()
+
+    async with arrangement(
+        harness, tmp_path, "confined", runtime_forge=forged, received=received
+    ) as service:
+        run = await run_one(Case(harness, service, monkeypatch), script, during=stop)
+        record = saved(harness, run)
+    assert took[0] < STOP_WITHIN, f"the Stop took {took[0]:.1f} s"
+    assert began(harness, "shell") is None, "the command started after the Stop"
+    assert record is not None
+    assert record.stopped == "cancelled", record.stopped
+    said = stopped_in(record, "shell", ran=False)
+    assert said is None, said
+
+
+async def test_a_call_the_latch_refused_is_recorded_as_not_run(
+    harness: Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The runtime's request for a command crosses the user's Stop, and the host refuses it
+    before the command starts: its intent was saved, but the call never reached the
+    toolbox, so its record says it did not run, never that it ran and may still be
+    running."""
+    thinking = Gate()
+    received: list[tuple[Capability, JsonValue]] = []
+
+    async def forged(kind: Capability, value: JsonValue, runtime: Relay) -> JsonValue:
+        if kind is Capability.CANCEL:
+            thinking.release.set()
+            await eventually(lambda: given_to_host(received, "shell") >= 1, timeout=30)
+            with contextlib.suppress(AssertionError):
+                await eventually(lambda: began(harness, "shell") is not None, timeout=2)
+        return await runtime(kind, value)
+
+    script = [Reply(calls=[call("shell", script=runs_until("shell"))], before=thinking)]
+
+    async def stop(case: Case) -> None:
+        await eventually(thinking.entered.is_set, timeout=30)
+        lease = case.service.runs.lease(PROJECT, SESSION)
+        assert lease is not None
+        active = case.service.active[PROJECT, SESSION]
+        case.service.runs.cancel(PROJECT, SESSION, lease.run)
+        await case.service.maintenance_tick()
+        try:
+            await eventually(lambda: active.task is not None and active.task.done(), timeout=30)
+        finally:
+            if (marker := began(harness, "shell")) is not None:
+                marker.with_suffix(".go").touch()
+
+    async with arrangement(
+        harness, tmp_path, "confined", runtime_forge=forged, received=received
+    ) as service:
+        run = await run_one(Case(harness, service, monkeypatch), script, during=stop)
+        record = saved(harness, run)
+    assert began(harness, "shell") is None, "the command started after the Stop"
+    assert record is not None
+    ((tool, result),) = last_calls(record.messages)
+    assert result is not None
+    said = str(cast(Json, result["error"])["message"])
+    kept = [entry for entry in record.tools if entry["tool"] == "shell"][-1]
+    assert (tool, kept.get("stopped")) == ("shell", "not_run"), (kept, said)
+    assert "did not run" in said, said
+    assert "while this call ran" not in said, said
+    assert "may still be running" not in said, said
+
+
+@pytest.mark.parametrize("way", WAYS)
+async def test_a_call_the_stop_met_before_it_reached_the_toolbox_did_not_run(
+    harness: Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, way: Way
+) -> None:
+    """The user's Stop comes once a call's intent is saved and before the call reaches the
+    toolbox: on the direct path, between the loop's saving of the intent and its dispatch;
+    confined, once the runtime's intent is saved at the host and before its request to run
+    the call is sent. The call never started, and its result says it did not run."""
+    saved_intent, never = asyncio.Event(), asyncio.Event()
+    logs: type[RunArchive] | type[RemoteLog] = RunArchive if way == "direct" else RemoteLog
+    original = logs.start_tool
+
+    async def held(self: Any, tool_call: Any, operation_id: str) -> None:
+        await original(self, tool_call, operation_id)
+        if tool_call.name == "shell":
+            saved_intent.set()
+            await never.wait()  # the Stop comes here, before the dispatch
+
+    monkeypatch.setattr(logs, "start_tool", held)
+    script = [Reply(calls=[call("shell", script=runs_until("unsent"))])]
+
+    async def stop(case: Case) -> None:
+        await eventually(saved_intent.is_set, timeout=30, describe="the call's intent saved")
+        lease = case.service.runs.lease(PROJECT, SESSION)
+        assert lease is not None
+        active = case.service.active[PROJECT, SESSION]
+        case.service.runs.cancel(PROJECT, SESSION, lease.run)
+        await case.service.maintenance_tick()
+        await eventually(lambda: active.task is not None and active.task.done(), timeout=30)
+
+    async with arrangement(harness, tmp_path, way) as service:
+        run = await run_one(Case(harness, service, monkeypatch), script, during=stop)
+        record = saved(harness, run)
+    assert intents(harness, "shell") == 1
+    assert began(harness, "unsent") is None, "the command started"
+    assert record is not None
+    assert record.stopped == "cancelled", record.stopped
+    said = stopped_in(record, "shell", ran=False)
+    assert said is None, said
+    store = ProjectStore(harness.state)
+    try:
+        # Its intent is settled by that result: nothing is left for a Resume to reconcile.
+        assert ToolJournal(store.control).unanswered(PROJECT, SESSION, run) == {}
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("way", WAYS)
+async def test_a_run_its_wall_time_ends_keeps_the_call_it_cut_off(
+    harness: Harness, tmp_path: Path, way: Way
+) -> None:
+    """A run ended as ``run_child`` ends a delegated run whose environment's wall time
+    passes as a call of its runs: its stop set, its task cancelled, and the stop's end its
+    wall time (CE-9). The call it was in is kept with a result that says the run's wall
+    time ended it, as a Stop's is."""
+    stop = asyncio.Event()
+    async with arrangement(harness, tmp_path, way) as service:
+        harness.gateway.script = [Reply(calls=[call("shell", script=runs_until("wall"))])]
+        admitted = await admit(
+            service.harness.client,
+            service.stores.projects,
+            RunRequest(PROJECT, SESSION, TASK),
+            LogSink(),
+            min_isolation_tier=None,
+        )
+        name = run_name(admitted.started_at, admitted.run_id)
+        async with session_lease(service.runs, admitted.context, name):
+            running = asyncio.ensure_future(
+                service.harness.start(admitted, LogSink(), stop=stop, stopped_as=lambda: WALL_TIME)
+            )
+            try:
+                await eventually(lambda: began(harness, "wall") is not None, timeout=30)
+                stop.set()  # as the wall-time watch ends it (``harness._expire``)
+                running.cancel()
+                finished = await asyncio.wait_for(asyncio.shield(running), 4 * STOP_WITHIN)
+            finally:
+                if (marker := began(harness, "wall")) is not None:
+                    marker.with_suffix(".go").touch()
+            found = last_calls(list(finished.transcript.context.messages))
+    assert finished.transcript.stopped == WALL_TIME
+    assert [tool for tool, _ in found] == ["shell"], found
+    result = found[0][1]
+    assert result is not None, "the call the wall time cut off kept no result"
+    said = str(cast(Json, result["error"])["message"])
+    assert said.startswith("stopped: the run's wall time ended it while this call ran"), said
+
+
+@pytest.mark.parametrize("way", WAYS)
+async def test_a_drain_behind_a_stop_leaves_no_call_without_its_result(
+    harness: Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, way: Way
+) -> None:
+    """A second cancel, as a drain right behind the user's Stop, comes as the run's end
+    writes the results of the calls the Stop cut off: it waits for them, and each call of
+    the answer keeps a result, the one under way and the one after it."""
+    entered, release = threading.Event(), threading.Event()
+    original = Archive.append
+
+    def held(self: Archive, project: str, session: str, run: str, entry: Entry, **kwargs: Any):
+        if (
+            not entered.is_set()
+            and entry.kind == "tool_result"
+            and "stopped: the run was stopped" in (entry.content or "")
+        ):
+            entered.set()
+            release.wait(30)
+        return original(self, project, session, run, entry, **kwargs)
+
+    monkeypatch.setattr(Archive, "append", held)
+    shells = [call("shell", script=runs_until("one")), call("shell", script=runs_until("two"))]
+    script = [Reply(calls=shells)]
+
+    async def stop(case: Case) -> None:
+        await eventually(lambda: began(harness, "one") is not None, timeout=30)
+        lease = case.service.runs.lease(PROJECT, SESSION)
+        assert lease is not None
+        active = case.service.active[PROJECT, SESSION]
+        case.service.runs.cancel(PROJECT, SESSION, lease.run)
+        await case.service.maintenance_tick()  # the service reads the user's cancel
+        try:
+            await eventually(entered.is_set, timeout=30, describe="the Stop's results written")
+            assert active.task is not None
+            active.task.cancel()  # the drain's, right behind the Stop
+        finally:
+            release.set()
+            if (marker := began(harness, "one")) is not None:
+                marker.with_suffix(".go").touch()
+
+    async with arrangement(harness, tmp_path, way) as service:
+        run = await run_one(Case(harness, service, monkeypatch), script, during=stop)
+        record = saved(harness, run)
+    assert record is not None
+    assert record.stopped == "cancelled", record.stopped
+    found = last_calls(record.messages)
+    assert [tool for tool, _ in found] == ["shell", "shell"], found
+    said = [str(cast(Json, result["error"])["message"]) if result else None for _, result in found]
+    assert said[0] is not None, said
+    assert "while this call ran" in said[0], said
+    assert said[1] is not None, said
+    assert "before this call ran" in said[1], said
+
+
+# --- A run interrupted while it waits ----------------------------------------------------------
+
+INTERRUPTIONS: Final = ("drain", "bridge_loss", "lease_lost", "child")
+"""How a root waiting for a job is interrupted: the service ends, as control's drain ends
+it; it ends for its runtime's lost connection, a transient loss (D100); another holder
+takes the session's lease; or, waiting for its child while the child runs a command, the
+service ends."""
+
+
+@pytest.mark.parametrize("way", WAYS)
+@pytest.mark.parametrize("ends", INTERRUPTIONS)
+async def test_a_run_interrupted_while_it_waits_is_left_for_its_resume(
+    delegating: Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ends: str, way: Way
+) -> None:
+    """A root interrupted while it waits ends ``interrupted`` within ``STOP_WITHIN``, with no
+    record, nothing it saw acknowledged (RS-16, fixture 7): its work is blocked for the
+    user's Resume, and the call it was in is left open, with no result, for the Resume to
+    reconcile by its original identity (RS-12); what the call waited for goes on. A child
+    its parent's cleanup ends is ``interrupted`` too, its own record saved with its call
+    left open as its parent's is (PD-39)."""
+    harness = delegating
+    script: list[Reply] = [
+        Reply(calls=[start_job("go")]),
+        Reply(calls_from=lambda seen: [call("wait_jobs", job_ids=[_job_of(seen)])]),
+    ]
+    received: list[tuple[Capability, JsonValue]] = []
+
+    def given(tool: str) -> int:
+        """The run's calls of ``tool`` under way: on the confined path, those its host was
+        given to run; on the direct path, those whose intent was saved."""
+        return intents(harness, tool) if way == "direct" else given_to_host(received, tool)
+
+    waiting = lambda: given("wait_jobs") >= 1  # noqa: E731
+    if ends == "child":
+        child = call("shell", script=runs_until("child"))
+        harness.gateway.routed = {CHILD_TASK: [Reply(calls=[child])]}
+        script = [Reply(calls=[call("delegate", task=CHILD_TASK)]), wait()]
+        waiting = lambda: (  # noqa: E731
+            began(harness, "child") is not None and given("wait_delegations") >= 1
+        )
+    took: list[float] = []
+
+    async def interrupt(case: Case) -> None:
+        await eventually(waiting, timeout=30, describe=f"the run waiting ({ends})")
+        active = case.service.active[PROJECT, SESSION]
+        began_at = asyncio.get_running_loop().time()
+        if ends == "lease_lost":
+            # Another holder took the session: the run's next renewal finds it lost (RS-5).
+            with case.service.stores.projects.control.write() as tx:
+                tx.sql.execute(
+                    "UPDATE run_leases SET holder='another-holder' WHERE project_id=? "
+                    "AND session_id=?",
+                    (PROJECT, SESSION),
+                )
+        else:
+            if ends == "bridge_loss":
+                case.service.lost = "bridge_loss"
+            await case.service.close()
+        try:
+            await eventually(
+                lambda: active.task is not None and active.task.done(),
+                timeout=4 * STOP_WITHIN,
+                describe="the interrupted run's end",
+            )
+        finally:
+            took.append(asyncio.get_running_loop().time() - began_at)
+            if active.task is None or not active.task.done():
+                await release()
+
+    async def release() -> None:
+        if (marker := began(harness, "child")) is not None:
+            marker.with_suffix(".go").touch()
+        if await running_jobs(harness):
+            await harness.end_job("go")
+
+    found: dict[str, str | None] = {}
+    async with arrangement(
+        harness,
+        tmp_path,
+        way,
+        lease_seconds=4.0 if ends == "lease_lost" else 60.0,
+        received=received,
+    ) as service:
+        case = Case(harness, service, monkeypatch)
+        try:
+            run = await run_one(case, script, during=interrupt)
+            left = await left_of(case, run, then=False)
+            with service.stores.projects.control.read() as tx:
+                rows = tx.sql.execute(
+                    "SELECT tool FROM tool_intents i WHERE run=? AND NOT EXISTS (SELECT 1 FROM "
+                    "archive_tool_records r WHERE r.project=i.project AND r.session=i.session "
+                    "AND r.run=i.run AND r.operation_id=i.operation_id)",
+                    (run,),
+                ).fetchall()
+            open_calls = [str(row[0]) for row in rows]
+            if ends != "child":
+                jobs = await running_jobs(harness)
+                found["job"] = None if jobs else "job: the run's job ended with its interruption"
+        finally:
+            await release()
+    stopped = left.stopped or {}
+    calls = ["wait_delegations" if ends == "child" else "wait_jobs"]
+    found["bound"] = None if took[0] < STOP_WITHIN else f"bound: {took[0]:.1f} s"
+    found["record"] = None if left.record is None else f"record: {left.record.stopped}"
+    found["event"] = (
+        None
+        if (stopped.get("stopped"), stopped.get("record")) == ("interrupted", None)
+        else f"event: {stopped}"
+    )
+    found["open"] = None if open_calls == calls else f"open: {open_calls}"
+    found["work"] = (
+        None
+        if left.work is not None
+        and (left.work.state, left.work.reason) == ("blocked", "interrupted")
+        else f"work: {left.work}"
+    )
+    found["messages"] = (
+        None if left.messages.get("m-1") == "delivered" else f"messages: {left.messages}"
+    )
+    if ends == "child":
+        delegation = delegation_of(harness, harness.gateway.main)
+        child_record = saved(harness, delegation.run) if delegation is not None else None
+        found["child"] = (
+            None
+            if delegation is not None
+            and delegation.ended == "interrupted"
+            and child_record is not None
+            and child_record.stopped == "interrupted"
+            else f"child: {delegation}, "
+            f"{child_record.stopped if child_record is not None else None}"
+        )
+        kept = last_calls(child_record.messages) if child_record is not None else []
+        found["child_open"] = None if kept == [("shell", None)] else f"child_open: {kept}"
+    verdict(found, {})
+
+
+async def test_a_child_whose_runtime_connection_is_lost_ends_interrupted(
+    delegating: Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A confined root waits for its child, whose model call is out, when the runtime's
+    connection closes, both ends of it, and the service ends as for a lost runtime. The
+    root's close stops the child through its delegation lease as the child's own attempt
+    closes: the delegation ends ``interrupted``, its work left for a Resume, never
+    ``failed``, which its parent would read as the child's failure."""
+    harness = delegating
+    received: list[tuple[Capability, JsonValue]] = []
+    connection: list[Channel] = []
+    child_waits, free = asyncio.Event(), asyncio.Event()
+
+    async def blocked() -> None:
+        child_waits.set()
+        await free.wait()
+
+    harness.gateway.routed = {CHILD_TASK: submitted(DONE, "Done.", before=blocked)}
+    script = [Reply(calls=[call("delegate", task=CHILD_TASK)]), wait()]
+
+    async def lost(case: Case) -> None:
+        await eventually(
+            lambda: child_waits.is_set() and given_to_host(received, "wait_delegations") >= 1,
+            timeout=30,
+            describe="the root waiting for its child",
+        )
+        host_end, runtime_end = connection
+        closing = asyncio.create_task(runtime_end.close())
+        await host_end.close()
+        case.service.lost = "bridge_loss"
+        await case.service.close()
+        free.set()
+        await closing
+
+    async with arrangement(
+        harness, tmp_path, "confined", received=received, connection=connection
+    ) as service:
+        await run_one(Case(harness, service, monkeypatch), script, during=lost)
+        delegation = delegation_of(harness, harness.gateway.main)
+    assert delegation is not None
+    ended = (delegation.ended, delegation.stopped, delegation.errors)
+    assert ended[:2] == ("interrupted", "interrupted"), ended
+
+
+class Gates:
+    """Model calls that wait until the test lets them answer, counting those waiting."""
+
+    def __init__(self) -> None:
+        self.entered = 0
+        self.release = asyncio.Event()
+
+    async def __call__(self) -> None:
+        self.entered += 1
+        await self.release.wait()
+
+
+def sessions(harness: Harness, count: int) -> list[str]:
+    """``count`` sessions of the project: ``SESSION``, then others opened as it is."""
+    names = [SESSION, *(f"{SESSION}-{number}" for number in range(2, count + 1))]
+    projects = ProjectStore(harness.state)
+    try:
+        for name in names[1:]:
+            projects.open_session(PROJECT, name, dedicated=False)
+    finally:
+        projects.close()
+    return names
+
+
+async def lose(
+    host_end: Channel, runtime_end: Channel, service: RunService, *, poll: bool
+) -> asyncio.Task[None]:
+    """The runtime's connection lost: both its ends close; with ``poll``, the look of a
+    poll the runtime made as it went, handled as the connection closed, is taken once the
+    runs' own tasks have ended; then the service ends for its lost runtime, as the control
+    service ends it. The runtime end's drain, which waits for the runtime's loops."""
+    closing = asyncio.create_task(runtime_end.close())
+    await host_end.close()
+    if poll:
+        tasks = [active.task for active in service.active.values() if active.task is not None]
+        await eventually(
+            lambda: all(task.done() for task in tasks), timeout=30, describe="the runs' ends"
+        )
+        await service.maintenance_tick()  # the poll's look, which lets their tasks go
+    service.lost = "bridge_loss"
+    await service.close()
+    return closing
+
+
+@pytest.mark.parametrize("poll", [False, True], ids=["closed", "poll_in_flight"])
+@pytest.mark.parametrize("count", [1, 2], ids=["one_root", "two_roots"])
+async def test_roots_whose_runtime_connection_closes_end_interrupted(
+    harness: Harness, tmp_path: Path, count: int, poll: bool
+) -> None:
+    """Confined roots, each in a session of its own, are in their model calls when their
+    runtime's connection closes, as a runtime's replacement closes it for them all: each
+    ends ``interrupted`` once, with one ``stopped`` event and no record, its work blocked
+    for a Resume, the message it was offered held and its session's lease let go, and
+    automatic recovery queues its Resume for the bridge loss (D100). A root's own task
+    ends it, so it ends so when the runtime's last poll, handled as the connection closed,
+    let go of its task before the service ended (``poll_in_flight``)."""
+    names = sessions(harness, count)
+    gates = Gates()
+    report: dict[str, dict[str, object]] = {}
+    async with (
+        serving(harness, serve=False) as service,
+        runtime_of(service, harness, tmp_path / "scratch") as (host_end, runtime_end),
+    ):
+        harness.gateway.script = [Reply("Never.", before=gates) for _ in names]
+        for number, session in enumerate(names):
+            service.runs.post(PROJECT, session, f"m-{number + 1}", TASK, author="user")
+            assert await service.start_selected(PROJECT, session)
+        await eventually(lambda: gates.entered >= len(names), timeout=30)
+        started = {session: service.active[PROJECT, session].run for session in names}
+        closing = await lose(host_end, runtime_end, service, poll=poll)
+        gates.release.set()
+        with contextlib.suppress(Exception):
+            await closing
+        await service.maintenance_tick()
+        await service.auto_recovery_tick()
+        works = WorkRecords(service.stores.projects.control)
+        queued = {session for _, session, _, _ in works.queued()}
+        for number, session in enumerate(names):
+            run = started[session]
+            assert run is not None
+            events = [e.data for e in all_events(harness, run, session) if e.kind == "stopped"]
+            work = works.for_run(PROJECT, session, run)
+            messages = {m.message_id: m.state for m in service.runs.messages(PROJECT, session)}
+            report[session] = {
+                "stopped": [event.get("stopped") for event in events],
+                "record": saved(harness, run, session) is not None,
+                "work": None if work is None else (work.state, work.reason),
+                "message": messages.get(f"m-{number + 1}"),
+                "leased": service.runs.lease(PROJECT, session) is not None,
+                "resume_queued": session in queued,
+            }
+    expected: dict[str, object] = {
+        "stopped": ["interrupted"],
+        "record": False,
+        "work": ("blocked", "interrupted"),
+        "message": "held",
+        "leased": False,
+        "resume_queued": True,
+    }
+    assert not {session: report[session] for session in names if report[session] != expected}, (
+        report
+    )
+
+
+async def queued_after_a_lost_root(
+    service: RunService, harness: Harness, scratch: Path, works: WorkRecords
+) -> tuple[str, str]:
+    """A root, started by the user's message, in its model call as its runtime's
+    connection is lost; the Resume automatic recovery queues for it, and its work."""
+    gates = Gates()
+    async with runtime_of(service, harness, scratch) as (host_end, runtime_end):
+        harness.gateway.script = [Reply("Never.", before=gates)]
+        service.runs.post(PROJECT, SESSION, "m-1", TASK, author="user")
+        assert await service.start_selected(PROJECT, SESSION)
+        await eventually(lambda: gates.entered >= 1, timeout=30)
+        closing = await lose(host_end, runtime_end, service, poll=False)
+        gates.release.set()
+        with contextlib.suppress(Exception):
+            await closing
+    await service.maintenance_tick()
+    await service.auto_recovery_tick()
+    ((_, _, request, root),) = works.queued()
+    service.lost = None
+    return request, root
+
+
+async def branches_of(
+    service: RunService, request: str, until: Callable[[], bool]
+) -> list[asyncio.Task[bool]]:
+    """The Resume's branches, as the runtime's polls start them, until ``until``."""
+    branches: list[asyncio.Task[bool]] = []
+
+    async def dispatch() -> None:
+        while not until():
+            for work in await service.resume_next(PROJECT, SESSION, request):
+                branches.append(
+                    asyncio.create_task(service.resume_branch(PROJECT, SESSION, request, work))
+                )
+            await asyncio.sleep(0.02)
+
+    await asyncio.wait_for(dispatch(), 30)
+    return branches
+
+
+@pytest.mark.parametrize("poll", [False, True], ids=["closed", "poll_in_flight"])
+async def test_a_resumed_root_lost_with_a_poll_in_flight_is_resumed_again(
+    harness: Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, poll: bool
+) -> None:
+    """Automatic recovery's Resume of a root whose runtime was lost loses its next runtime
+    the same way, its branch in its model call: the Resume ends with its branch
+    interrupted, and automatic recovery queues another for the loss (D100), so it does
+    when a poll of the runtime, handled as the connection closed, let go of the Resume's
+    finished task before the service ended (``poll_in_flight``)."""
+    monkeypatch.setattr(auto_recovery, "RETRY_SECONDS", 0)
+    async with serving(harness, serve=False) as service:
+        service.auto_recovery.policy = RetryPolicy(base_seconds=0, max_no_progress=5)
+        works = WorkRecords(service.stores.projects.control)
+        request, _ = await queued_after_a_lost_root(service, harness, tmp_path / "scratch-0", works)
+        gates = Gates()
+        async with runtime_of(service, harness, tmp_path / "scratch-1") as (host_end, runtime_end):
+            harness.gateway.script = [Reply("Never.", before=gates)]
+            assert await service.start_selected(PROJECT, SESSION, request=request)
+            branches = await branches_of(service, request, lambda: gates.entered >= 1)
+            closing = await lose(host_end, runtime_end, service, poll=poll)
+            gates.release.set()
+            with contextlib.suppress(Exception):
+                await closing
+            await asyncio.gather(*branches, return_exceptions=True)
+        await service.maintenance_tick()  # as the next service's first poll looks
+        await service.waiting_work()  # and reconciles the inputs
+        await service.auto_recovery_tick()
+        again = [queued for _, _, queued, _ in works.queued() if queued != request]
+    assert again, "no Resume was queued for the second loss"
+
+
+@pytest.mark.parametrize("poll", [False, True], ids=["closed", "poll_in_flight"])
+async def test_a_resume_that_failed_of_itself_is_not_retried_for_a_later_loss(
+    harness: Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, poll: bool
+) -> None:
+    """Automatic recovery's Resume of a lost root fails of itself, its branch's model call
+    refused for good, and the runtime's connection is lost only then: the service records
+    the loss of its run, but automatic recovery reads the branch's own cause, a failure no
+    retry mends, and queues no Resume for the loss (D100)."""
+    monkeypatch.setattr(auto_recovery, "RETRY_SECONDS", 0)
+    async with serving(harness, serve=False) as service:
+        service.auto_recovery.policy = RetryPolicy(base_seconds=0, max_no_progress=5)
+        works = WorkRecords(service.stores.projects.control)
+        request, root = await queued_after_a_lost_root(
+            service, harness, tmp_path / "scratch-0", works
+        )
+        async with runtime_of(service, harness, tmp_path / "scratch-1") as (host_end, runtime_end):
+            harness.gateway.script = [Reply(status=400, error="a malformed request")]
+            assert await service.start_selected(PROJECT, SESSION, request=request)
+            active = service.active[PROJECT, SESSION]
+            branches = await branches_of(
+                service, request, lambda: active.task is not None and active.task.done()
+            )
+            await asyncio.gather(*branches, return_exceptions=True)
+            closing = await lose(host_end, runtime_end, service, poll=poll)
+            with contextlib.suppress(Exception):
+                await closing
+        await service.maintenance_tick()
+        await service.waiting_work()
+        await service.auto_recovery_tick()
+        again = [queued for _, _, queued, _ in works.queued() if queued != request]
+        with service.stores.projects.control.read() as tx:
+            left = tx.sql.execute(
+                "SELECT state,reason FROM research_work WHERE project=? AND session=? AND work=?",
+                (PROJECT, SESSION, root),
+            ).fetchone()
+        assert active.run is not None
+        lost = interruption(service.stores.projects.control, PROJECT, SESSION, active.run)
+    assert lost is not None, "the loss of the Resume's run was not recorded"
+    assert lost.get("kind") == "bridge_loss", lost
+    assert not again, "a Resume that failed of itself was retried for the loss"
+    assert tuple(left) == ("paused", "error"), left
+
+
+@dataclass
+class Ready:
+    """A child environment as its placement finds it ready, its wall time ``expires_at``."""
+
+    expires_at: datetime
+    phase: str = "ready"
+    message: str | None = None
+    inputs: tuple[Any, ...] = ()
+
+
+async def test_a_child_whose_attempt_closes_as_its_wall_time_passes_is_interrupted(
+    harness: Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A delegated run in an environment of its own, whose loop began, its archive keeping
+    its brief, is interrupted, as its runtime's lost connection interrupts it, and its
+    environment's wall time passes as its attempt closes: its parent's hook is given the
+    interruption, for a Resume, never the end of a run whose wall time passed before it
+    began, which would stop its work (CE-9)."""
+    async with arrangement(harness, tmp_path, "direct") as service:
+        runner = service.harness
+        parent = await admit(
+            runner.client,
+            service.stores.projects,
+            RunRequest(PROJECT, SESSION, TASK),
+            LogSink(),
+            min_isolation_tier=None,
+        )
+        ready = Ready(expires_at=datetime.now(UTC) + timedelta(seconds=0.5))
+
+        class Placement:
+            async def ready(self, environment: str) -> Ready:
+                return ready
+
+            async def stage(self, found: Ready) -> Ready:
+                return found
+
+        async def no_refusal(environment: str) -> None:
+            return None
+
+        async def start(admitted: Admitted, sink: object, **options: object) -> object:
+            name = run_name(admitted.started_at, admitted.run_id)
+            Archive(service.stores.projects.control).append(
+                PROJECT, SESSION, name, Entry("user", "task", CHILD_TASK),
+                parent=admitted.request.parent,
+            )  # fmt: skip
+            try:
+                raise asyncio.CancelledError  # its runtime's connection closed under it
+            finally:
+                await asyncio.Event().wait()  # its attempt closes; the wall time passes
+
+        monkeypatch.setattr(runner, "placement", lambda admitted: Placement())
+        monkeypatch.setattr(runner, "child_tier_refusal", no_refusal)
+        monkeypatch.setattr(runner, "start", start)
+        child = Child(
+            delegation_id=new_id("dlg"),
+            run_id=new_id("run"),
+            started_at=datetime.now(UTC),
+            task=CHILD_TASK,
+            max_turns=3,
+            tokens=10_000,
+            target=None,
+            environment_id="env-own",
+        )
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(runner.run_child(parent, None, child, asyncio.Event()), 30)
+    assert child.deadline.interrupted, "the parent would take the child as never begun"
+
+
+async def test_began_reads_false_for_a_state_block_archived_before_the_loop(
+    harness: Harness,
+) -> None:
+    """A delegated run's view, built as its attempt is prepared, archives its state block
+    under the run's name before its loop begins, as the provider-compaction mode builds it
+    from the start: the run has not begun for that (``Archive.began``), only once its loop
+    keeps a message of its own, as its task."""
+    projects = ProjectStore(harness.state)
+    try:
+        archive = Archive(projects.control)
+        parent = run_name(datetime.now(UTC), new_id("run"))
+        run = run_name(datetime.now(UTC), new_id("run"))
+        await delegated_compaction(
+            archive,
+            harness.context(),
+            run=run,
+            parent=parent,
+            brief=CHILD_TASK,
+            constraints=None,
+            ceiling=400_000,
+            chunk=None,
+            shares=DEFAULT_SHARES,
+            trigger=300_000,
+        )
+        with projects.control.read() as tx:
+            kinds = [
+                str(row[0])
+                for row in tx.sql.execute(
+                    "SELECT kind FROM archive_messages WHERE project=? AND session=? AND run=?",
+                    (PROJECT, SESSION, run),
+                ).fetchall()
+            ]
+        assert kinds == ["state_block"], kinds
+        assert not archive.began(PROJECT, SESSION, run), "its view's block read as its loop"
+        archive.append(PROJECT, SESSION, run, Entry("user", "task", CHILD_TASK), parent=parent)
+        assert archive.began(PROJECT, SESSION, run)
+    finally:
+        projects.close()
+
+
+async def test_a_child_whose_wall_time_passes_before_its_loop_ends_as_its_limit(
+    harness: Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A delegated run in an environment of its own whose view keeps earlier work, as a
+    reopened task's does: its preparation archives the view's state block, and its wall
+    time passes before its loop begins. It ends at its limit (CE-9), never ``interrupted``
+    for a Resume that no wall time would bound."""
+    async with arrangement(harness, tmp_path, "direct") as service:
+        runner = service.harness
+        parent = await admit(
+            runner.client,
+            service.stores.projects,
+            RunRequest(PROJECT, SESSION, TASK),
+            LogSink(),
+            min_isolation_tier=None,
+        )
+        ready = Ready(expires_at=datetime.now(UTC) + timedelta(seconds=0.5))
+
+        class Placement:
+            async def ready(self, environment: str) -> Ready:
+                return ready
+
+            async def stage(self, found: Ready) -> Ready:
+                return found
+
+        async def no_refusal(environment: str) -> None:
+            return None
+
+        async def start(admitted: Admitted, sink: object, **options: object) -> object:
+            name = run_name(admitted.started_at, admitted.run_id)
+            Archive(service.stores.projects.control).append(
+                PROJECT, SESSION, name,
+                Entry("user", "state_block", "Delegated work brief (unchanged):\n" + CHILD_TASK),
+                parent=admitted.request.parent,
+            )  # as its view settles it, before the loop begins  # fmt: skip
+            await asyncio.Event().wait()  # its preparation goes on; the wall time passes
+            raise AssertionError("never reached")
+
+        monkeypatch.setattr(runner, "placement", lambda admitted: Placement())
+        monkeypatch.setattr(runner, "child_tier_refusal", no_refusal)
+        monkeypatch.setattr(runner, "start", start)
+        child = Child(
+            delegation_id=new_id("dlg"),
+            run_id=new_id("run"),
+            started_at=datetime.now(UTC),
+            task=CHILD_TASK,
+            max_turns=3,
+            tokens=10_000,
+            target=None,
+            environment_id="env-own",
+        )
+        end: ChildEnd | None
+        try:
+            end = await asyncio.wait_for(runner.run_child(parent, None, child, asyncio.Event()), 30)
+        except asyncio.CancelledError:
+            end = None
+    assert not child.deadline.interrupted, "ended interrupted, for a Resume, at its wall time"
+    assert end is not None, "ended interrupted, for a Resume, at its wall time"
+    assert end.stopped == WALL_TIME, end
+
+
+async def test_a_stop_as_a_lost_runtimes_attempt_drains_keeps_its_record(
+    harness: Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The runtime's connection closes while the run's command runs at the host, which
+    drains it, and the user's Stop comes then, as a poll in flight reads it: the Stop ends
+    the drain within ``STOP_WITHIN``, and the run ends ``cancelled`` with its record, as
+    the host keeps it, the command kept with a result that says the run was stopped while
+    it ran (RS-11)."""
+    connection: list[Channel] = []
+    draining = asyncio.Event()
+    original = Prepared.close
+
+    async def close(self: Prepared) -> None:
+        draining.set()
+        await original(self)
+
+    monkeypatch.setattr(Prepared, "close", close)
+    script = [Reply(calls=[call("shell", script=runs_until("drained"))])]
+    took: list[float] = []
+    closings: list[asyncio.Task[None]] = []
+
+    async def lost_then_stopped(case: Case) -> None:
+        await eventually(lambda: began(harness, "drained") is not None, timeout=30)
+        lease = case.service.runs.lease(PROJECT, SESSION)
+        assert lease is not None
+        active = case.service.active[PROJECT, SESSION]
+        host_end, runtime_end = connection
+        closings.append(asyncio.create_task(runtime_end.close()))
+        closings.append(asyncio.create_task(host_end.close()))
+        await eventually(draining.is_set, timeout=30, describe="the lost attempt's drain")
+        stopped_at = asyncio.get_running_loop().time()
+        case.service.runs.cancel(PROJECT, SESSION, lease.run)
+        await case.service.maintenance_tick()  # the poll in flight reads the user's cancel
+        try:
+            await eventually(
+                lambda: active.task is not None and active.task.done(),
+                timeout=2 * STOP_WITHIN,
+                describe="the stopped run's end",
+            )
+        except AssertionError:
+            pass  # the bound below says how long it took
+        finally:
+            took.append(asyncio.get_running_loop().time() - stopped_at)
+            if (marker := began(harness, "drained")) is not None:
+                marker.with_suffix(".go").touch()
+
+    async with arrangement(harness, tmp_path, "confined", connection=connection) as service:
+        try:
+            run = await run_one(
+                Case(harness, service, monkeypatch), script, during=lost_then_stopped
+            )
+            record = saved(harness, run)
+        finally:
+            for closing in closings:
+                with contextlib.suppress(Exception):
+                    await closing
+    assert took[0] < STOP_WITHIN, f"the Stop took {took[0]:.1f} s"
+    assert record is not None, "the stopped run kept no record"
+    assert record.stopped == "cancelled", record.stopped
+    assert record.summaries.get("ended_on_control"), record.summaries
+    said = stopped_in(record, "shell")
+    assert said is None, said
+
+
+async def test_a_stop_crossing_the_runtimes_next_model_call_starts_none(
+    harness: Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The runtime's next model call crosses the user's Stop: its intent reaches the host
+    after the Stop abandoned the attempt there, before the runtime heard of it. The host
+    begins no paid call for it, so the gateway is never asked, and the run ends
+    ``cancelled``."""
+    before_intent, crossed = asyncio.Event(), asyncio.Event()
+    original = paid.begin
+    asked: list[str] = []
+
+    async def held(channel: Channel, attempt: str, alias: str, kind: str, *args: Any) -> str:
+        if kind == "main":
+            asked.append(alias)
+            if len(asked) == 2:
+                before_intent.set()
+                await crossed.wait()  # until the Stop abandoned the attempt at the host
+        return await original(channel, attempt, alias, cast(Any, kind), *args)
+
+    monkeypatch.setattr(paid, "begin", held)
+    received: list[tuple[Capability, JsonValue]] = []
+
+    def given_intents() -> int:
+        return sum(1 for kind, _ in received if kind is Capability.MODEL_INTENT)
+
+    async def forged(kind: Capability, value: JsonValue, runtime: Relay) -> JsonValue:
+        """The runtime hears of the Stop once its next model call's intent crossed it, and
+        that call had its chance to reach the gateway."""
+        if kind is Capability.CANCEL:
+            before = given_intents()
+            crossed.set()
+            await eventually(lambda: given_intents() > before, timeout=30)
+            with contextlib.suppress(AssertionError):
+                await eventually(lambda: len(harness.gateway.main) >= 2, timeout=2)
+        return await runtime(kind, value)
+
+    script = [Reply(calls=[call("shell", script="echo quick")])]
+
+    async def stop(case: Case) -> None:
+        await eventually(before_intent.is_set, timeout=30, describe="the next model call")
+        lease = case.service.runs.lease(PROJECT, SESSION)
+        assert lease is not None
+        active = case.service.active[PROJECT, SESSION]
+        case.service.runs.cancel(PROJECT, SESSION, lease.run)
+        await case.service.maintenance_tick()  # the service reads the user's cancel
+        await eventually(
+            lambda: active.task is not None and active.task.done(),
+            timeout=2 * STOP_WITHIN,
+            describe="the stopped run's end",
+        )
+
+    async with arrangement(
+        harness, tmp_path, "confined", runtime_forge=forged, received=received
+    ) as service:
+        run = await run_one(Case(harness, service, monkeypatch), script, during=stop)
+        record = saved(harness, run)
+    assert len(harness.gateway.main) == 1, "a model call started after the Stop"
+    assert record is not None
+    assert record.stopped == "cancelled", record.stopped
 
 
 def test_every_notice_id_a_hook_can_produce_is_an_identifier() -> None:

@@ -2768,7 +2768,11 @@ RULE = (
     "!has(oldObject.metadata.annotations)"
     ' || !("sandbox-science.io/keep" in oldObject.metadata.annotations)',
     *(
-        f"has(object.{field}) == has(oldObject.{field})"
+        "has(dyn(object.spec).capacity) == has(dyn(oldObject.spec).capacity)"
+        " && (!has(dyn(object.spec).capacity)"
+        " || dyn(object.spec).capacity == dyn(oldObject.spec).capacity)"
+        if field == "spec.capacity"
+        else f"has(object.{field}) == has(oldObject.{field})"
         f" && (!has(object.{field}) || object.{field} == oldObject.{field})"
         for field in UNCHANGED_FIELDS
     ),
@@ -2803,6 +2807,21 @@ def test_a_weakened_rule_fails_the_exact_check(monkeypatch: pytest.MonkeyPatch, 
     assert policy_rule(objects(configured(with_volumes()))) != " && ".join(
         f"({clause})" for clause in RULE
     )
+
+
+def test_the_capacity_clause_reads_through_dyn_and_no_other_field_does():
+    """The server's schema leaves ``capacity`` unresolved for CEL's type checker, so its clause
+    reads through ``dyn``; the checker can no longer catch a misspelt name there, so the clause
+    is pinned whole. Every other field is read typed."""
+    clauses = tuple(f"({clause})" for clause in RULE)
+    capacity = [clause for clause in clauses if "capacity" in clause]
+    assert capacity == [
+        "(has(dyn(object.spec).capacity) == has(dyn(oldObject.spec).capacity)"
+        " && (!has(dyn(object.spec).capacity)"
+        " || dyn(object.spec).capacity == dyn(oldObject.spec).capacity))"
+    ]
+    assert capacity[0] in policy_rule(objects(configured(with_volumes())))
+    assert [clause for clause in RULE if "dyn(" in clause] == [capacity[0][1:-1]]
 
 
 def test_the_fakes_admission_keeps_the_same_fields_as_the_policy():

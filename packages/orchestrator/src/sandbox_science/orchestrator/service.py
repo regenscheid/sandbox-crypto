@@ -161,6 +161,11 @@ class RunService:
         self.lost: Transient | None = None
         """Set before ``close`` when the service ends because its runtime or worker was
         lost rather than shut down: the interrupted trees are then retried (D100)."""
+        self.unwound: dict[tuple[str, str], str] = {}
+        """Each session's run that its own task ended with no Stop, as the service ends or
+        its runtime's connection closes under it: a run ``interrupted``, or a Resume whose
+        branches ended unfinished. ``close`` records its loss with the other runs' when
+        the service ends for a loss (``lost``), even once a look let go of its task."""
         self.marks: dict[tuple[str, str], tuple[tuple[int, int], tuple[Decided, ...]]] = {}
         """When each session's messages were held for its research state: the ledger's
         mark, and the session's current decisions, whose change queues them again."""
@@ -243,26 +248,30 @@ class RunService:
             if not task.done():
                 task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-        for (project, session), value in active:
-            if value.run is not None:
+        ended = {key: value.run for key, value in active if value.run is not None}
+        for (project, session), run in ended.items():
+            try:
+                await self._ended(project, session, run)
+            except Exception:  # as on a store still in trouble: the others go on
+                _log.exception("run %s of session %s was not ended here", run, session)
+        if self.lost is not None:
+            # Each run that ended with the service was lost with it: one its close ended,
+            # and one its own task ended as it went, which a look may have let go of first.
+            for (project, session), run in {**self.unwound, **ended}.items():
                 try:
-                    await self._ended(project, session, value.run)
-                except Exception:  # as on a store still in trouble: the others go on
-                    _log.exception("run %s of session %s was not ended here", value.run, session)
-                if self.lost is not None:
-                    try:
-                        await threaded(
-                            mark_transient,
-                            self.stores.projects.control,
-                            project,
-                            session,
-                            value.run,
-                            self.lost,
-                            clock=self.clock,
-                        )
-                    except Exception:  # cleanup of the other runs must go on
-                        _log.exception("the %s of run %s was not recorded", self.lost, value.run)
+                    await threaded(
+                        mark_transient,
+                        self.stores.projects.control,
+                        project,
+                        session,
+                        run,
+                        self.lost,
+                        clock=self.clock,
+                    )
+                except Exception:  # cleanup of the other runs must go on
+                    _log.exception("the %s of run %s was not recorded", self.lost, run)
         self.active.clear()
+        self.unwound.clear()
         self.local_branches.clear()
 
     async def tick(self) -> None:
@@ -420,6 +429,7 @@ class RunService:
             active = self.active[key] = _Active(
                 recovery=recovery, run=recovery.run_name, phase="running"
             )
+            self.unwound.pop(key, None)  # the session's next run: its last one is let go
             active.task = asyncio.create_task(self._run(*key, active))
             return True
         if any((p, s) == key for p, s, _ in await self.waiting_resumes()):
@@ -446,6 +456,7 @@ class RunService:
         if key in self.active or len(self.active) >= MAX_ACTIVE_ROOTS:
             return False
         active = self.active[key] = _Active(consolidate=consolidate)
+        self.unwound.pop(key, None)  # the session's next run: its last one is let go
         active.task = asyncio.create_task(self._run(*key, active))
         return True
 
@@ -547,13 +558,31 @@ class RunService:
     async def _run(self, project: str, session: str, active: _Active) -> None:
         key = project, session
         try:
-            failed = (
-                await active.recovery.run(LogSink(), active.stop)
-                if active.recovery is not None
-                else await self._started(project, session, active)
-            )
+            if active.recovery is None:
+                failed = await self._started(project, session, active)
+            else:
+                failed = await active.recovery.run(LogSink(), active.stop)
+                if failed and active.run is not None:
+                    # Its branches ended unfinished, as when its runtime's connection closed
+                    # under one: the service's close records its loss with the others', on
+                    # a loss alone, whatever a look let go of meanwhile (``unwound``).
+                    # Automatic recovery reads each branch's own cause, so a branch that
+                    # failed of itself is not retried for it.
+                    self.unwound[key] = active.run
         except asyncio.CancelledError:
             if not active.stop.is_set():
+                # Interrupted with no Stop: the service ends, or its runtime's connection
+                # closed under the run. Its own task ends it ``interrupted``, its offered
+                # messages held (RS-16), whatever a look let go of meanwhile; the service's
+                # close records its loss with the others' (``unwound``).
+                if active.run is not None:
+                    self.unwound[key] = active.run
+                    try:
+                        await owned(self._ended(project, session, active.run))
+                    except Exception:  # as on a store still in trouble: it is interrupted
+                        _log.exception(
+                            "run %s of session %s was not ended here", active.run, session
+                        )
                 raise
             # Cancelled outside its loop: what it was offered waits for the user too.
             await threaded(self.runs.hold, project, session, active.message_ids)
