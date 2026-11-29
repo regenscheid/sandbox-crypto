@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
-"""Operator-only backing configuration and referenced-blob archive/eviction."""
+"""Operator-only backing configuration, referenced-blob archive/eviction, and the
+release of held transfer reservations."""
 
 from __future__ import annotations
 
@@ -16,8 +17,10 @@ from .artifact_config import S3Settings, install
 from .artifact_maintenance import load_policy, maintain
 from .artifact_references import references as references
 from .artifact_retention import RetentionOutbox, drain
+from .artifacts import ArtifactInventory
 from .control import ControlError
 from .documents import DocumentError, DocumentStore
+from .held_transfers import held, release
 from .maintenance_cursor import progress, save, scope
 from .worker_client import WorkerClient
 
@@ -89,10 +92,45 @@ def maintenance(args: argparse.Namespace) -> int:
     return int(result.failed != 0)
 
 
+def transfers(args: argparse.Namespace) -> int:
+    """List the transfer reservations, or release one (a preview without ``--apply``):
+    one JSON line each. A refusal or an unknown reservation exits 1."""
+    if args.apply and (args.release is None or not args.reason):
+        print(
+            "error: --apply needs --release and --reason, which the release keeps", file=sys.stderr
+        )
+        return 1
+    # Only a release writes; a listing or a preview opens the store to read.
+    documents = DocumentStore(args.database, readonly=not args.apply)
+    try:
+        inventory = ArtifactInventory(documents)
+        if args.release is None:
+            for transfer in held(inventory):
+                print(json.dumps(transfer.shown()), flush=True)
+            return 0
+        done = release(inventory, args.release, reason=args.reason or "preview", apply=args.apply)
+        print(json.dumps(done.shown()), flush=True)
+        return int(done.refused is not None)
+    except DocumentError as error:
+        print(f"error: {error.message}", file=sys.stderr)
+        return 1
+    finally:
+        documents.close()
+
+
 def main(argv: list[str] | None = None) -> int:
     """No credential arguments, remote deletion, orphan scanning or implicit eviction."""
     parser = argparse.ArgumentParser(prog="sandbox-science-artifacts")
     commands = parser.add_subparsers(dest="command", required=True)
+    held_parser = commands.add_parser(
+        "transfers", help="list the held transfer reservations, or release one"
+    )
+    held_parser.add_argument("--database", type=Path, required=True)
+    which = held_parser.add_mutually_exclusive_group()
+    which.add_argument("--list", action="store_true", help="every reservation (the default)")
+    which.add_argument("--release", metavar="ID", help="release this reservation")
+    held_parser.add_argument("--apply", action="store_true", help="release it, not a preview")
+    held_parser.add_argument("--reason", help="why, kept with the release (with --apply)")
     maintenance_parser = commands.add_parser("maintain", help="one bounded physical cache pass")
     maintenance_parser.add_argument("--database", type=Path, required=True)
     maintenance_parser.add_argument("--policy", type=Path, required=True)
@@ -130,6 +168,8 @@ def main(argv: list[str] | None = None) -> int:
             action.add_argument("--apply", action="store_true", help="unlink verified local copies")
     args = parser.parse_args(argv)
     try:
+        if args.command == "transfers":
+            return transfers(args)
         if args.command == "acknowledge":
             return asyncio.run(acknowledge(args))
         if args.command == "maintain":

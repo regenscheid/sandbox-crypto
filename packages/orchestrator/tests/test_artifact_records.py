@@ -246,7 +246,11 @@ def test_the_review_sees_a_record_without_its_bytes_as_unavailable(tmp_path: Pat
         assert not complete
         reasons.append((payload["availability"], payload["reason"]))
     assert reasons == [
-        ("unavailable", "the bytes were not kept (too_large)"),
+        (
+            "unavailable",
+            "the file exists, with its SHA-256 and size, but its bytes were not kept: "
+            "the file is larger than a revision may keep",
+        ),
         ("unavailable", "the file was deleted"),
     ]
 

@@ -323,6 +323,7 @@ async def test_tombstones_count_toward_the_limit(
     outcome = await recording.shell("rm a b c")
     report = outcome.record["recorded_files"]
     assert (report["deleted"], report["left_out"]) == (2, {"over the 100-file limit of a call": 1})
+    assert "unrecorded" not in report  # a deleted path is no file written but not recorded
 
 
 async def test_a_directory_that_cannot_be_listed_says_so(

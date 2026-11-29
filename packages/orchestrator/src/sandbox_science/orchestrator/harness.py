@@ -2520,8 +2520,11 @@ class Harness:
             bundles.append(caps.resources(resources))
         bundles.append(caps.history(prepared.retrieval))
         if delegated:
-            # Its result goes to its parent through submit_result (PD-17, PD-18).
-            bundles.append(caps.result(await self._outcome(admitted)))
+            # Its result goes to its parent through submit_result (PD-17, PD-18), which
+            # first keeps the bytes of files a busy transfer slot left with only a hash.
+            result = await self._outcome(admitted)
+            result.keeper = recorder.keep_now
+            bundles.append(caps.result(result))
         selected = (
             caps.main(bundles, read_only_records=admitted.request.target is not None)
             if not delegated

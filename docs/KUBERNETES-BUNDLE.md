@@ -1511,7 +1511,7 @@ The first deployment collects every service's logs into Loki through Alloy (D103
 
 ## Alert rules
 
-The first alerts over the structured logs (D103), seven rules, are rendered only with an `[alerts]` section: one ConfigMap, `<name>-alert-rules`, whose key `sandbox-science-alerts.yaml` is a rule file in the Prometheus rule format that Loki's ruler reads, with LogQL expressions. Without the section, nothing is rendered. How to load it into the ruler is [preparation, step 11](KUBERNETES-PREP.md#11-log-collection).
+The first alerts over the structured logs (D103), eight rules, are rendered only with an `[alerts]` section: one ConfigMap, `<name>-alert-rules`, whose key `sandbox-science-alerts.yaml` is a rule file in the Prometheus rule format that Loki's ruler reads, with LogQL expressions. Without the section, nothing is rendered. How to load it into the ruler is [preparation, step 11](KUBERNETES-PREP.md#11-log-collection).
 
 ```toml
 [alerts]
@@ -1532,7 +1532,31 @@ The ConfigMap carries `configmap_labels` and the annotation `k8s-sidecar-target-
 | `SandboxScienceMcpCanaryChanged` | A scheduled [MCP canary](MCP-CONNECTORS.md#canaries) changed from `listed` (or no earlier result) to `unavailable`, `denied` or `timeout` (`event: mcp_canary_changed`): the notification. It resolves 20 minutes after the change | `service`, `server`, `status` |
 | `SandboxScienceMcpCanaryFailing` | Every canary of a server within `canary_window_minutes` (20) failed (`event: mcp_canary`, `status` not `listed`, and no listed one): it holds while the server keeps failing and resolves at its first listed result. The window must exceed the canaries' interval (15 minutes by default). With `[mcp_direct]` the bundle's control runs the canaries (`[mcp_direct.canaries]`): both canary rules fire from their logs where Alloy collects them | `service`, `server` |
 | `SandboxSciencePolicyHold` | A detect-and-hold rule opened a hold: the middleware's `event: detect_finding` with `outcome` `hold` (a session's outward calls held, [detect and hold](POLICY-MIDDLEWARE.md#detect-and-hold-d103)) or `hold_call` (one call held for approval). Not grouped by project: a held call's record, and an HTTP detection's, carry none | `service`, `rule`, `outcome` |
+| `SandboxScienceSlotHeld` | A scarce slot has been held for over 10 minutes (`HELD_SECONDS`) by a reservation that will not free by itself: an artifact transfer whose run no longer holds its session's lease (however long a live one's transfer takes, it does not alert), an upload transfer, or a capture lease whose guest cleanup is unknown. Control logs `event: scarce_slot_held` for its transfers and the worker for its capture leases, each every minute while it holds any, with the oldest stale one's age in `oldest_seconds`. The rule takes the largest `oldest_seconds` within 3 minutes from each service's own container (`max_over_time … \| unwrap oldest_seconds`), so it needs no `for`, and resolves up to 3 minutes after the reservation goes. Orphaned reservations hold bytes, not slots: the records count them, and they do not alert. Release a transfer with `sandbox-science-artifacts transfers` in the app Pod's control container, a capture lease with `sandbox-science-worker captures --clear` with the pool stopped ([held reservations](ARTIFACTS.md#held-reservations)) | `service`, `kind` |
+| `SandboxScienceSlotHung` | A run whose lease still renews has held a transfer slot for over 2 hours (`LIVE_HELD_SECONDS`), longer than any transfer's deadline (30 minutes, `TRANSFER_DEADLINE_SECONDS`), so its transfer is stuck: a write or fsync the kernel never finishes, or a stuck run. Such a reservation is never stale, so `SandboxScienceSlotHeld` does not fire on it, the release command refuses, and closing the run waits for its transfer. The rule takes the largest `oldest_live_seconds` of control's `event: scarce_slot_held` records within 3 minutes. Restart the app Pod; once the run's lease has lapsed, a minute later, release the reservation as for `SandboxScienceSlotHeld` ([held reservations](ARTIFACTS.md#held-reservations)) | `service`, `kind` |
 | `SandboxScienceRuntimeBlocked` (critical) | No agent runtime, and the runtime manager will not bring one up: it has noted `blocked` for over 10 minutes (its automatic actions exhausted or refused, or the runtime exited with `recover_infrastructure` off), until an operator requests `replace` or `bootstrap`. The manager logs a held note's `runtime_manager_note` every 5 minutes, whether or not it noted it again, and the rule asks for a `blocked` record within each 8 minutes, held for 10 (`for: 10m`). It resolves up to 8 minutes after the block clears; `request status` says why it holds | `service`, `kind` |
+
+**When `SandboxScienceSlotHeld` fires** for a transfer, list the reservations and release the one it names (`oldest`), first as a preview, in the control container, where the store is:
+
+```sh
+kubectl -n research exec deploy/<name>-app -c control -- sandbox-science-artifacts transfers \
+  --database /var/lib/sandbox-science/control/control.sqlite3 --list
+kubectl -n research exec deploy/<name>-app -c control -- sandbox-science-artifacts transfers \
+  --database /var/lib/sandbox-science/control/control.sqlite3 --release transfer-...
+kubectl -n research exec deploy/<name>-app -c control -- sandbox-science-artifacts transfers \
+  --database /var/lib/sandbox-science/control/control.sqlite3 --release transfer-... \
+  --apply --reason "<why>"
+```
+
+The release refuses while the reservation's transfer may still be in progress, its run still holding its session's lease; it completes the reservation's publication when it still can, and otherwise deletes only the reservation and marks failed the publications pinned to its bytes whose session has no live run, leaving a live run's publication of the same bytes, its own included, to go on ([held reservations](ARTIFACTS.md#held-reservations)). A capture lease is the worker's: `sandbox-science-worker captures` lists the leases with how long each has held admission, and `--clear` forgets one, with the pool stopped, since it takes the worker's state lock; the bundle renders no Job for it, unlike the [offline worker commands](#offline-worker-commands).
+
+**When `SandboxScienceSlotHung` fires**, the reservation it names (`oldest_live`) belongs to a run that still renews its lease, so the release refuses it, and closing that run waits for its transfer. Restarting the app Pod is the last resort: it stops every run of every project in the deployment at once, not only the stuck one. First list the reservations, as above, and check that the one named is still held and its age still growing. Then restart:
+
+```sh
+kubectl -n research rollout restart deploy/<name>-app
+```
+
+Once the old Pod is gone and the run's lease has lapsed, a minute later, list and release the reservation as above. The case the alert names, a write or fsync stuck in the kernel, can keep the old Pod from terminating: a process in uninterruptible sleep outlives even the kill that follows the Pod's 120 s grace period, so the Pod stays `Terminating`, and as the app Deployment recreates its Pod only once the old one is gone (its volume is ReadWriteOnce), the app stays down meanwhile. Then the storage under the app volume must recover: look at the node (its kernel log, the volume's mount, the storage behind the PersistentVolumeClaim); if it does not, cordon and drain the node, or reboot it. Do not force-delete the Pod: `kubectl delete pod --force` removes only its record, while its process may still hold the volume.
 
 **Network-policy drops are not alerted on.** The services' logs do not carry them: a Kubernetes NetworkPolicy drop is the CNI's to report, and OpenShell's sandbox network denials reach Loki only as OCSF events through the sample's optional OCSF pipeline, whose `class_uid` and `action` values have not been seen on a cluster. The rule file ends with that rule commented out, for once they have. None of the rules has run in a Loki ruler yet.
 

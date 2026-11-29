@@ -28,6 +28,7 @@ import json
 import re
 import sqlite3
 from collections.abc import Callable, Sequence
+from datetime import UTC, datetime
 from importlib import resources
 from pathlib import Path
 from typing import Any, Final, cast
@@ -4106,6 +4107,76 @@ ON delegation_track_grants BEGIN SELECT RAISE(ABORT, 'a track grant is written o
         schema.execute(statement)
 
 
+WAITING_SESSION: Final = "json_extract(record,'$.publication.context.session_id')"
+"""The session that recorded an artifact revision, as ``artifact_revisions_waiting``
+indexes it."""
+WAITING_REVISION: Final = (
+    "json_extract(record,'$.content_retained')=0 AND json_extract(record,'$.deleted')=0 "
+    "AND json_extract(record,'$.content_note') IN ('admission','quota')"
+)
+"""A revision that kept only its file's hash and size for want of a transfer slot or
+quota, which ``artifact_revisions_waiting`` holds: a query must say it the same way."""
+
+
+def _held_reservations(schema: Schema) -> None:
+    """Version 95: every transfer reservation says who holds it and since when, a
+    publication's also the run that held its session's lease (``holder``), whose lease
+    says whether it still lives, and whether its owner gave it up after a failure before
+    its commit (``orphaned``: its bytes stay charged, but it takes no slot); an
+    operator's release of one is kept, with its reason, in ``transfer_releases``
+    (docs/ARTIFACTS.md, "Held reservations"). A reservation made before keeps no owner
+    and the time of this upgrade. ``artifact_revisions_waiting`` finds a session's
+    revisions that kept only their hash and size for want of a transfer slot or quota,
+    whose bytes a later recording point keeps (``ArtifactInventory.waiting``);
+    ``artifact_keeping`` holds a run's claim to keep one, so that no two runs of the
+    session keep it at once, or the word that it can no longer be kept, and why."""
+    state = "state TEXT NOT NULL DEFAULT 'active' CHECK (state IN ('active', 'orphaned'))"
+    for statement in (
+        "ALTER TABLE artifact_transfers ADD COLUMN actor TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE artifact_transfers ADD COLUMN operation TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE artifact_transfers ADD COLUMN holder TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE artifact_transfers ADD COLUMN created_at TEXT NOT NULL DEFAULT ''",
+        f"ALTER TABLE artifact_transfers ADD COLUMN {state}",
+        "ALTER TABLE user_upload_transfers ADD COLUMN created_at TEXT NOT NULL DEFAULT ''",
+        f"ALTER TABLE user_upload_transfers ADD COLUMN {state}",
+        """CREATE TABLE transfer_releases (
+    released_at TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('artifact_transfer', 'upload_transfer')),
+    identity TEXT NOT NULL CHECK (length(CAST(identity AS BLOB)) BETWEEN 1 AND 128),
+    project TEXT NOT NULL,
+    bytes INTEGER NOT NULL CHECK (bytes >= 0),
+    sha256 TEXT,
+    owner TEXT NOT NULL CHECK (json_valid(owner) AND length(CAST(owner AS BLOB)) <= 1024),
+    created_at TEXT NOT NULL,
+    state TEXT NOT NULL,
+    outcome TEXT NOT NULL CHECK (outcome IN ('completed', 'released')),
+    operations TEXT NOT NULL
+        CHECK (json_valid(operations) AND length(CAST(operations AS BLOB)) <= 16384),
+    reason TEXT NOT NULL CHECK (length(CAST(reason AS BLOB)) BETWEEN 1 AND 512)
+) STRICT""",
+        """CREATE TRIGGER transfer_releases_no_update BEFORE UPDATE ON transfer_releases
+BEGIN SELECT RAISE(ABORT, 'a transfer release is written once'); END""",
+        """CREATE TRIGGER transfer_releases_no_delete BEFORE DELETE ON transfer_releases
+BEGIN SELECT RAISE(ABORT, 'a transfer release is written once'); END""",
+        f"""CREATE INDEX artifact_revisions_waiting ON artifact_revisions(
+    project, {WAITING_SESSION}) WHERE {WAITING_REVISION}""",
+        """CREATE TABLE artifact_keeping (
+    project TEXT NOT NULL,
+    artifact TEXT NOT NULL,
+    revision INTEGER NOT NULL CHECK (revision >= 1),
+    state TEXT NOT NULL CHECK (state IN ('keeping', 'unkept')),
+    run TEXT NOT NULL CHECK (length(CAST(run AS BLOB)) BETWEEN 1 AND 256),
+    at REAL NOT NULL,
+    reason TEXT NOT NULL DEFAULT '' CHECK (length(CAST(reason AS BLOB)) <= 512),
+    PRIMARY KEY (project, artifact, revision)
+) STRICT""",
+    ):
+        schema.execute(statement)
+    upgraded = datetime.now(UTC).isoformat()
+    for table in ("artifact_transfers", "user_upload_transfers"):
+        schema.execute(f"UPDATE {table} SET created_at=?", (upgraded,))  # noqa: S608 - fixed names
+
+
 MIGRATIONS: Final[tuple[Migration, ...]] = (
     _baseline,
     _projects,
@@ -4200,6 +4271,7 @@ MIGRATIONS: Final[tuple[Migration, ...]] = (
     _acceptance_reads,
     _model_profile_events,
     _track_grants,
+    _held_reservations,
 )
 """``MIGRATIONS[0]`` creates the baseline in an empty database, and ``MIGRATIONS[i]``
 takes a database in version ``BASELINE + i - 1`` to ``BASELINE + i``."""

@@ -11,6 +11,8 @@ from typing import cast
 
 import yaml
 
+from sandbox_science.contracts.slots import HELD_SECONDS, LIVE_HELD_SECONDS, SLOT_EVENT
+
 from . import kubernetes_checkpoint, toml
 from .kubernetes_config import (
     CHECK_TOKEN,
@@ -855,11 +857,16 @@ ALERTS: tuple[str, ...] = (
     "SandboxScienceMcpCanaryFailing",
     "SandboxSciencePolicyHold",
     "SandboxScienceRuntimeBlocked",
+    "SandboxScienceSlotHeld",
+    "SandboxScienceSlotHung",
 )
 """The rendered rules' names, in order (docs/KUBERNETES-BUNDLE.md, "Alert rules")."""
 RUNTIME_BLOCKED_HOLD = "10m"
 """How long the runtime manager must have noted ``blocked`` (no agent runtime, and no
 automatic action to bring one up) before ``SandboxScienceRuntimeBlocked`` fires."""
+SLOT_WINDOW = "3m"
+"""The window of ``SandboxScienceSlotHeld``: longer than the services' minute between
+records of the reservations they hold (``contracts.slots.REPORT_SECONDS``)."""
 NETWORK_DROPS_NOTE = """
 # Network-policy drops: not rendered. The services' logs do not carry them: Kubernetes
 # NetworkPolicy drops are the CNI's to report, and OpenShell's sandbox network denials
@@ -1008,6 +1015,45 @@ def alert_rules(config: BundleConfig, alerts: Alerts) -> dict[str, object]:
             "(request replace or bootstrap). Its status.json note says why.",
             severity="critical",
             hold=RUNTIME_BLOCKED_HOLD,
+        ),
+        rule(
+            ALERTS[7],
+            " or ".join(
+                f"(max by (service, kind) (max_over_time({streams} {_event(SLOT_EVENT)}"
+                ' | json kind="kind", oldest_seconds="oldest_seconds"'
+                f' | unwrap oldest_seconds | __error__="" [{SLOT_WINDOW}])) > {HELD_SECONDS})'
+                for streams in (control, worker)
+            ),
+            f"a stale {{{{ $labels.kind }}}} reservation has been held for over "
+            f"{HELD_SECONDS // 60} minutes",
+            "A service has held a scarce slot for over the bound for a reservation that will "
+            "not free by itself: an artifact transfer whose run no longer holds its "
+            "session's lease, an upload transfer, or a capture lease whose guest cleanup is "
+            "unknown. While a project's slots are full its transfers or captures are "
+            "refused. Each service logs event: scarce_slot_held every minute while it holds "
+            "any, with the oldest stale one's age; orphaned reservations, which hold bytes "
+            "but no slot, are counted there but not alerted on. List and release them with "
+            "sandbox-science-artifacts transfers in the control container, or "
+            "sandbox-science-worker captures with the pool stopped.",
+        ),
+        rule(
+            ALERTS[8],
+            f"(max by (service, kind) (max_over_time({control} {_event(SLOT_EVENT)}"
+            ' | json kind="kind", oldest_live_seconds="oldest_live_seconds"'
+            f' | unwrap oldest_live_seconds | __error__="" [{SLOT_WINDOW}]))'
+            f" > {LIVE_HELD_SECONDS})",
+            f"a {{{{ $labels.kind }}}} reservation of a live run has been held for over "
+            f"{LIVE_HELD_SECONDS // 3600} hours",
+            "A run whose lease still renews has held a transfer slot for longer than any "
+            "transfer's deadline, so its transfer is stuck: a write or fsync the kernel "
+            "never finishes, or a stuck run. The release command refuses while the run lives "
+            "and closing the run waits for the transfer. Restart the control service (the "
+            "app Pod) only as a last resort, as it stops every run of every project in the "
+            "deployment; once the run's lease has lapsed, a minute later, list and release the "
+            "reservation with sandbox-science-artifacts transfers in the control container. A "
+            "write stuck in the kernel can keep the Pod from terminating: then the storage "
+            "under the app volume must recover, or its node be drained or rebooted; do not "
+            "force-delete the Pod.",
         ),
     ]
     return {"groups": [{"name": f"sandbox-science-{config.name}", "rules": rules}]}

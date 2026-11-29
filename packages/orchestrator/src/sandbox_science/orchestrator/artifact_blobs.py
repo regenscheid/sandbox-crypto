@@ -145,14 +145,15 @@ class ArtifactBlobs:
             raise ValueError("artifact blob hash changed")
         stream.seek(0)
 
-    def archive(self, blob: Blob) -> None:
-        """Make a verified remote copy; never remove the local source."""
+    def archive(self, blob: Blob, *, within: float | None = None) -> None:
+        """Make a verified remote copy, within ``within`` seconds when given; never remove
+        the local source."""
         backing = self.backing
         if backing is None:
             raise ValueError("artifact S3 backing is not configured")
         try:
             with self.open(blob) as stream:
-                backing.retain(blob, stream)
+                backing.retain(blob, stream, within=within)
         except (OSError, ValueError) as error:
             raise DocumentError(
                 INTERNAL, "artifact archival failed; local content retained"
@@ -200,7 +201,9 @@ class BlobWriter:
         self.digest.update(data)
         self.size += len(data)
 
-    def commit(self) -> Blob:
+    def commit(self, *, within: float | None = None) -> Blob:
+        """Install the staged bytes and, with S3 backing, archive them, the archive within
+        ``within`` seconds when given (the publication's deadline)."""
         if (self.size, self.digest.hexdigest()) != (self.expected.size, self.expected.sha256):
             raise ValueError("artifact size/hash differs")
         self.stream.flush()
@@ -222,7 +225,7 @@ class BlobWriter:
         # Installation precedes remote I/O: uncertainty must keep the publisher's
         # durable reservation and the installed local source.
         if self.store.backing is not None:
-            self.store.archive(self.expected)
+            self.store.archive(self.expected, within=within)
         return self.expected
 
     def discard(self) -> None:

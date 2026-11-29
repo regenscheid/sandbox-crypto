@@ -954,6 +954,9 @@ class Outcome(TurnHook):
         self.recorded: dict[str, dict[str, JsonValue]] = {}
         """The latest revision each path got from the run's calls, recorded or published,
         by the path as the run named it (RA-36, RA-38)."""
+        self.unrecorded: dict[str, str] = {}
+        """The files the run's calls wrote that recording left out, each with the reason
+        its call's record gave, by the path as the run named it."""
         self.published: set[str] = set()
         """The paths the run published, whose content control retains: a child
         environment's hand-back names them by revision instead of copying them (CE-6)."""
@@ -965,6 +968,11 @@ class Outcome(TurnHook):
         """The entries the run's ledger changes created or revised, by ID and handle."""
         self.work: set[str] = set()
         """The work records the run's ledger changes appended, by ID."""
+        self.keeper: Callable[[], Awaitable[list[dict[str, Any]]]] | None = None
+        """Keeps, before a result is checked, the bytes of the run's files recorded by
+        their hash and size only for want of a transfer slot, and gives the entries of
+        every revision the run kept such bytes in (``FileRecorder.keep_now``), so that a
+        result file a busy slot left with only its hash pins its bytes."""
 
     def carry(
         self, files: Sequence[Mapping[str, JsonValue] | None], made: Sequence[str] = ()
@@ -1110,7 +1118,25 @@ class Outcome(TurnHook):
                 found = cast(dict[str, JsonValue], entry)
                 if isinstance(path := found.get("path"), str):
                     self.recorded[path] = found
+                    self.unrecorded.pop(path, None)
                     self._revision(path, found)
+        kept = (
+            cast(dict[str, object], report).get("kept_later_files")
+            if isinstance(report, dict)
+            else None
+        )
+        for entry in cast(list[object], kept) if isinstance(kept, list) else []:
+            if isinstance(entry, dict):
+                self._kept(cast(dict[str, JsonValue], entry))
+        left = (
+            cast(dict[str, object], report).get("unrecorded") if isinstance(report, dict) else None
+        )
+        for entry in cast(list[object], left) if isinstance(left, list) else []:
+            if isinstance(entry, dict):
+                given = cast(dict[str, object], entry)
+                path, reason = given.get("path"), given.get("reason")
+                if isinstance(path, str) and isinstance(reason, str):
+                    self.unrecorded[path] = reason
         for publication in publications(record):
             snapshot = publication.get("artifact")
             receipt = publication.get("artifact_inventory")
@@ -1132,6 +1158,23 @@ class Outcome(TurnHook):
                         "deleted": False,
                     }
                     self._revision(path, self.recorded[path])
+
+    def _kept(self, found: dict[str, JsonValue]) -> None:
+        """A revision that kept the bytes of a file recorded by its hash only, which
+        follows that revision (``kept_for``): it becomes the path's latest unless a later
+        revision already is, so that no kept entry, given late, puts older bytes back."""
+        path = found.get("path")
+        if not isinstance(path, str):
+            return
+        current = self.recorded.get(path)
+        if current is not None and (
+            current.get("artifact_id") != found.get("artifact_id")
+            or current.get("revision") != found.get("kept_for")
+        ):
+            return
+        self.recorded[path] = found
+        self.unrecorded.pop(path, None)
+        self._revision(path, found)
 
     def _revision(self, path: str, found: Mapping[str, object]) -> None:
         revision = found.get("revision")
@@ -1217,19 +1260,36 @@ class Outcome(TurnHook):
         ``ValueError`` naming those its calls did not make (RA-38)."""
         pinned: list[dict[str, JsonValue]] = []
         missing: list[str] = []
+        unrecorded: list[str] = []
         for path in result.result_files:
             found = self.recorded.get(path.removeprefix("./"))
             if found is None or found.get("deleted") is True:
-                missing.append(path)
+                if found is None and self._unrecorded(path) is not None:
+                    unrecorded.append(path)
+                else:
+                    missing.append(path)
                 continue
             pinned.append({k: v for k, v in found.items() if k not in ("deleted", "reproduced")})
+        problems = [
+            f"result_files: {self._named(path)} was written but not recorded: "
+            f"{self._unrecorded(path)}; publish it, or leave it out of result_files and "
+            "give its path and SHA-256 in summary"
+            for path in unrecorded[:5]
+        ]
         if missing:
-            raise ValueError(
+            problems.append(
                 "result_files: your calls wrote or published no file "
                 f"{', '.join(self._named(path) for path in missing[:5])}; "
                 "a result file is one your calls wrote, as they named it, or published"
             )
+        if problems:
+            raise ValueError("; ".join(problems))
         return pinned
+
+    def _unrecorded(self, path: str) -> str | None:
+        """Why recording left out the file ``path`` names, as its call's record said;
+        ``None`` for one the run's calls did not write."""
+        return self.unrecorded.get(path.removeprefix("./"))
 
     def _unaccounted(self, result: TaskResult) -> tuple[list[Asked], list[str]]:
         """The brief's deliverables the result leaves out, and what else is wrong with
@@ -1286,6 +1346,10 @@ class Outcome(TurnHook):
                 ]
         else:
             found = self.recorded.get(path)
+            if found is None and (reason := self._unrecorded(path)) is not None:
+                return [
+                    f"{asked.id}: {self._named(item.path)} was written but not recorded: {reason}"
+                ]
             if found is None or found.get("deleted") is True:
                 return [
                     f"{asked.id}: your calls wrote or published no file {self._named(item.path)}"
@@ -1455,6 +1519,11 @@ class Outcome(TurnHook):
         refused with each of its problems and the brief's form, and replaces nothing, but
         one that checks but for deliverables it leaves out stands while none checks."""
         self.submissions += 1
+        if self.keeper is not None:
+            # Earlier files' bytes a busy slot left unkept are kept first, to be pinned;
+            # those kept at any point of the run, a job's recording included, come too.
+            for found in await self.keeper():
+                self._kept(cast(dict[str, JsonValue], found))
         reading = await self._reading(arguments)
         if reading.valid:
             self._stand(reading, SUBMIT)
@@ -1744,10 +1813,19 @@ class Outcome(TurnHook):
             for path, found in self.recorded.items()
             if found.get("deleted") is not True
         ]
+        # Files it wrote that no revision names are not files it did not write.
+        unrecorded = ""
+        if self.unrecorded:
+            path, reason = next(iter(self.unrecorded.items()))
+            others = len(self.unrecorded) - 1
+            also = f" and {others} more" if others else ""
+            unrecorded = f"{path}{also} written but not recorded ({reason})"[: NOTE_CHARS // 3]
         if not files:
+            if unrecorded:
+                return f"the run's calls recorded or published no file: {unrecorded}"
             return "the run's calls wrote or published no file"
         shown: list[str] = []
-        used = 0
+        used = len(unrecorded)
         for path, revision in files:
             item = f"{path} (revision {revision})" if isinstance(revision, int) else path
             if shown and used + len(item) > NOTE_CHARS:
@@ -1756,7 +1834,8 @@ class Outcome(TurnHook):
             used += len(item) + 2
         rest = len(files) - len(shown)
         more = f", and {rest} more" if rest else ""
-        return f"the run's calls wrote or published {', '.join(shown)}{more}"
+        tail = f"; {unrecorded}" if unrecorded else ""
+        return f"the run's calls wrote or published {', '.join(shown)}{more}{tail}"
 
     @property
     def format(self) -> str:

@@ -145,12 +145,16 @@ class Publication:
         return self.store.orphaned_captures()
 
     async def retry_cleanup(self) -> None:
-        """Ask each connected executor that holds leases whether their cleanup is done, so
-        that a cleanup acknowledgement that missed its deadline does not hold admission
-        until the bridge reconnects."""
+        """Settle the leases of this worker's publications whose completion the store did
+        not record (``orphaned_captures``), then ask each connected executor that holds
+        leases whether their cleanup is done, so that a cleanup acknowledgement that missed
+        its deadline does not hold admission until the bridge reconnects."""
+        running = {owner.lease.publication_id for owner in self._owners.values()}
         try:
+            if settled := self.store.orphaned_captures(running):
+                _log.warning("settled %d capture leases whose completion was not recorded", settled)
             held = {lease.environment_id for lease in self.store.capture_leases()}
-        except ValueError:
+        except (ValueError, sqlite3.Error):
             return
         for environment_id in sorted(held):
             connection = self.connections.get(environment_id)
@@ -198,8 +202,9 @@ class Publication:
         if self.usability.closing or self.usability.releasing(environment_id):
             raise WorkerError(ErrorKind.UNAVAILABLE, "artifact capture admission limit reached")
         deadline = self.clock.monotonic() + self.timeout
+        reserved = self.clock.now().isoformat()
         try:
-            lease = self.store.reserve_capture(new_id("pub"), environment_id)
+            lease = self.store.reserve_capture(new_id("pub"), environment_id, reserved)
         except ValueError:
             # Held leases may have cleaned up since: ask the executors that run now.
             connection = self.connections.get(environment_id)
@@ -217,7 +222,7 @@ class Publication:
                     ErrorKind.UNAVAILABLE, "artifact capture admission limit reached"
                 ) from None
             try:
-                lease = self.store.reserve_capture(new_id("pub"), environment_id)
+                lease = self.store.reserve_capture(new_id("pub"), environment_id, reserved)
             except ValueError as exc:
                 raise WorkerError(ErrorKind.UNAVAILABLE, str(exc)) from exc
         owner = _Owner(lease)

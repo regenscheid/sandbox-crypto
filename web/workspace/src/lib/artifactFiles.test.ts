@@ -79,6 +79,9 @@ describe('the artifact list', () => {
     expect(keptText({ ...entry, content_retained: false, content_note: 'quota' })).toMatch(
       /budget was full/,
     );
+    expect(keptText({ ...entry, content_retained: false, content_note: 'admission' })).toBe(
+      'bytes not kept: no transfer slot was free',
+    );
     expect(typeText({ ...entry, deleted: true })).toBe('deleted');
     expect(typeText(entry)).toBe('text/markdown');
   });
