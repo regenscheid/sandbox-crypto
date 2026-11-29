@@ -99,7 +99,7 @@ from .file_settings import ProjectFiles
 from .finalization import AttemptCompletion, AttemptFinalizer
 from .finalization import save as save
 from .hooks import Refusal, TurnHook, contribute
-from .jobs import JobTools, cancel_closed_jobs
+from .jobs import JobTools, cancel_closed_jobs, with_notices
 from .jobstate import JobState
 from .kernel_check import KernelCheck
 from .ledger import Ledger
@@ -1197,6 +1197,11 @@ class Harness:
                             toolbox.mailbox.reopener = delegations
                         if work is not None:
                             work.wake = child_wake
+                    if delegations is not None and toolbox.jobs is not None:
+                        # Job notices a tool result went on without end a wait_delegations
+                        # call too, as they end a wait on jobs (``JobTools.wait``); the
+                        # closing's wait for the children goes on (PD-36).
+                        delegations.call_wake = with_notices(toolbox.jobs, delegations.wake)
                     hooks = toolbox.turn_hooks()
                     if (
                         self.stores is not None

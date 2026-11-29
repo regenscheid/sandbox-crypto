@@ -674,8 +674,9 @@ async def _attach(
     Each notice has a key of its own, not one the tool's record uses, and together they
     take at most half of ``limit``. A hook that fails here offers nothing, and its
     notices wait for a later safe point. A notice that fails these checks is not
-    attached or offered, so it is never acknowledged: a source that marks what it hands
-    out, as job notices do, gives it to the next run. Either way the result stands.
+    attached or offered, so it is never acknowledged, and it waits as its source says:
+    a job's notice, as a child's outcome, comes at the run's next point with room
+    (``JobNotices._given``). Either way the result stands.
     """
     if outcome.whole:
         return

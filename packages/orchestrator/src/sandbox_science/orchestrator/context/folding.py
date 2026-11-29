@@ -46,6 +46,11 @@ class FoldingView(ContextView, Protocol):
     @property
     def sent(self) -> Sequence[Message]: ...
 
+    @property
+    def rebuilt(self) -> Sequence[Message] | None:
+        """The view a fold rebuilt, which calls send after the system message, if any."""
+        ...
+
     def rebuild(self, view: Sequence[Message]) -> None:
         """Replace the working view after its canonical fold has been kept."""
         ...

@@ -141,7 +141,7 @@ def _run_usage(project: str, since: datetime | None) -> tuple[str, tuple[object,
             f" UNION ALL SELECT '{role}',{usage},{scope} FROM {table} legacy "  # noqa: S608 - fixed
             f"WHERE project=? AND {made}>=? AND {fallback(table, 'legacy')}"
         )
-        values += (project, after)
+        values += (project, after, project)
 
     # Fold usage is copied into collection, saved-summary and event forms. Preserve
     # their old precedence. A linked intent suppresses its copy only after observation

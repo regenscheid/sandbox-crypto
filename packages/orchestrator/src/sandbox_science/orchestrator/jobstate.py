@@ -139,6 +139,16 @@ class JobState:
             and (owned.get(notice_job(job)) == run or owned.get(notice_job(job)) not in active)
         ]
 
+    def acknowledged(self, context: ExecutionContext, jobs: Sequence[str]) -> set[str]:
+        """Those of ``jobs`` (notice IDs) a saved run's record acknowledged."""
+        with self.control.read() as tx:
+            rows = tx.sql.execute(
+                "SELECT job FROM job_acknowledged WHERE project=? AND session=?",
+                (context.project_id, context.session_id),
+            )
+            ack = {row[0] for row in rows}
+        return {job for job in jobs if job in ack}
+
     def acknowledge(self, context: ExecutionContext, run: str, jobs: Sequence[str]) -> None:
         """Call only after a durable run record represents these notices."""
         with self.control.write() as tx:

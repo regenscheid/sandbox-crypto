@@ -67,7 +67,7 @@ _MAX_BINARY_B64 = 4 * -(-MAX_BINARY_BYTES // 3)
 
 
 class Hello(Contract):
-    protocol: Literal[11] = CONTROL_PROTOCOL
+    protocol: Literal[12] = CONTROL_PROTOCOL
     image_revision: str = Field(min_length=1, max_length=128)
     apis: dict[ModelAlias, ApiKind] | None = Field(default=None, max_length=256)
     """The adapter the runtime chose for each of its aliases from the gateway's model
@@ -75,7 +75,7 @@ class Hello(Contract):
 
 
 class Ready(Contract):
-    protocol: Literal[11] = CONTROL_PROTOCOL
+    protocol: Literal[12] = CONTROL_PROTOCOL
     generation: Identifier
     projects: tuple[Identifier, ...] = Field(min_length=1, max_length=128)
     control_schema: Counter
@@ -281,7 +281,10 @@ class RunGiven(Attempt):
 class LoopState(Contract):
     """Mutable loop metadata; historical payloads are never included."""
 
-    system: WireMessage
+    system: WireMessage | None = None
+    """The system message, in the attempt's first state (``log_init``) and its last (the
+    run's reply) only: the host keeps it from the first it gets, and the other states
+    leave it out."""
     turns: Counter
     max_turns: Counter
     max_input_chars: Counter
@@ -495,6 +498,16 @@ class FoldReply(Contract):
     rebuilt: tuple[WireMessage, ...] | None
     base: Counter
     since: Counter
+    kept: bool = False
+    """Whether the view a fold rebuilt is the one the host sent the runtime last, which
+    the runtime keeps: ``rebuilt`` is then none, and the view is sent again only when a
+    fold rebuilds it."""
+
+    @model_validator(mode="after")
+    def _either(self) -> FoldReply:
+        if self.kept and self.rebuilt is not None:
+            raise ValueError("a kept view is not sent again")
+        return self
 
 
 class LogTool(ToolRequest):

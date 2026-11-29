@@ -39,6 +39,7 @@ from typing import Any, Final, Literal, cast
 
 import pytest
 import pytest_asyncio
+from aiohttp import web
 from aiohttp.test_utils import TestServer
 from pydantic import JsonValue
 
@@ -77,7 +78,7 @@ from sandbox_science.orchestrator.plan_tools import went_on
 from sandbox_science.orchestrator.projects import ProjectError, ProjectStore, RunRecord
 from sandbox_science.orchestrator.questions import Questions
 from sandbox_science.orchestrator.repeated_notices import NoticesMayRepeat, repeated_after
-from sandbox_science.orchestrator.runstate import RunEvent
+from sandbox_science.orchestrator.runstate import RunEvent, RunState
 from sandbox_science.orchestrator.service import RunService
 from sandbox_science.orchestrator.session_plans import SessionPlans
 from sandbox_science.orchestrator.tools import Toolbox
@@ -112,6 +113,9 @@ from .loop_harness import (
 from .loop_harness import gateway as gateway
 from .loop_harness import harness as harness
 from .loop_harness import worker as worker
+from .test_delegation import delegating as delegating
+from .test_delegation import submitted, wait
+from .test_delegation_tasks import DONE
 from .test_run_service import Gate, runs, serving
 
 Json = dict[str, Any]
@@ -1186,6 +1190,9 @@ class RestartSite:
     stopped: bool = True
     environment: str | None = None
     """The session's environment, whose executor the case's end releases."""
+    away: int = 0
+    """The reads of a job (``GET /v1/jobs/{id}``) the worker refuses as unavailable, as
+    while it restarts, before it answers them again."""
 
     def kill_daemon(self) -> None:
         """Lose the environment's daemon, this case's own child found by its command line
@@ -1222,9 +1229,23 @@ async def restart_site(tmp_path: Path) -> AsyncIterator[tuple[RestartSite, Worke
         ),
     )
     site = RestartSite(root, manager, stopped=False)
+
+    @web.middleware
+    async def restarting(
+        request: web.Request, handler: Callable[[web.Request], Awaitable[web.StreamResponse]]
+    ) -> web.StreamResponse:
+        if site.away and request.method == "GET" and request.path.startswith("/v1/jobs/"):
+            site.away -= 1
+            return web.json_response(
+                {"error": {"kind": "unavailable", "message": "the worker restarts"}}, status=503
+            )
+        return await handler(request)
+
+    app = create_app(manager, TOKEN)
+    app.middlewares.append(restarting)  # inside the worker's own token guard
     await manager.start()
     try:
-        async with TestServer(create_app(manager, TOKEN)) as server:
+        async with TestServer(app) as server:
             yield site, Worker(str(server.make_url("/")).rstrip("/"), Lineage())
     finally:
         site.stopped = False
@@ -1260,6 +1281,14 @@ def _job_of(messages: list[Json]) -> str:
     raise AssertionError("no job was started")
 
 
+LOSSES: Final = ("as_the_wait_begins", "before_the_wait", "while_the_worker_is_away")
+"""When the worker records the attempt's loss: while the model asks for the wait, so the
+wait may begin before or after it; before the wait begins, so its start holds it; or
+before a wait that begins while the worker does not answer, as while it restarts, so the
+worker's first answer holds it."""
+
+
+@pytest.mark.parametrize("loss", LOSSES)
 @pytest.mark.parametrize("way", WAYS)
 async def test_a_run_woken_by_a_restart_notice_keeps_its_record(
     restart_harness: Harness,
@@ -1267,12 +1296,14 @@ async def test_a_run_woken_by_a_restart_notice_keeps_its_record(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     way: Way,
+    loss: str,
 ) -> None:
     """A run waits for its restartable job; the job's attempt is lost and the worker
     starts it again (job restarts). The wait wakes with the loss, whose notice rides on its
-    result; the run answers and ends. Its whole record is kept, naming the notice as
-    delivered (RS-13), which is then acknowledged, and its ``stopped`` event is the
-    record's: a hook's notice never costs the run its record (D-G1)."""
+    result, at once when the worker recorded the loss before the wait began; the run
+    answers and ends. Its whole record is kept, naming the notice as delivered (RS-13),
+    which is then acknowledged, and its ``stopped`` event is the record's: a hook's notice
+    never costs the run its record (D-G1)."""
     harness, (site, _) = restart_harness, restart_site
     workspace = site.root / "environments" / harness.context().environment_id
     started = workspace / "project" / "sessions" / SESSION / "started-1"
@@ -1281,6 +1312,23 @@ async def test_a_run_woken_by_a_restart_notice_keeps_its_record(
         await eventually(started.exists, timeout=20)
         site.stopped = True  # the next attempt waits: nothing starts the environment
         site.kill_daemon()
+        if loss != "as_the_wait_begins":
+            job = _job_of(harness.gateway.main[-1])
+            async with WorkerClient(harness.worker.url, TOKEN) as client:
+
+                async def recorded() -> bool:
+                    try:
+                        status = await client.job_status(job, project_id=PROJECT)
+                    except WorkerAPIError:
+                        return False  # it may answer an error while it takes up the loss
+                    return status.execution.job is not None and bool(status.execution.job.attempts)
+
+                await eventually(
+                    recorded, timeout=20, interval=0.02, describe="the worker records the loss"
+                )
+        if loss == "while_the_worker_is_away":
+            # The wait's start and its first read find the worker away.
+            site.away = 2
 
     script = [
         Reply(
@@ -1325,9 +1373,145 @@ async def test_a_run_woken_by_a_restart_notice_keeps_its_record(
             "work": None
             if left.work is not None and left.work.state == "completed"
             else f"work: {left.work}",
+            # The worker was away for the wait's start and its first read.
+            "away": None if site.away == 0 else f"away: {site.away} refusals left",
         },
         {},
     )
+
+
+# --- A confined run stopped while a call of its waits ---------------------------------------
+
+STOP_WITHIN: Final = 15.0
+"""How long a confined run the user stops while a call of its waits may take to end."""
+STOPPED_WAITS: Final = ("gate", "closing", "wait_jobs", "wait_delegations", "ask_user")
+"""Where the run waits: a call at its gate, or the run's closing, behind job notices whose
+listing the worker holds; a call in a wait for a job, for a child, or for the user's
+answer."""
+
+
+def intents(harness: Harness, tool: str) -> int:
+    """The calls of ``tool`` whose intent the session's runs recorded."""
+    store = ProjectStore(harness.state)
+    try:
+        with store.control.read() as tx:
+            row = tx.sql.execute(
+                "SELECT count(*) FROM tool_intents WHERE project=? AND tool=?", (PROJECT, tool)
+            ).fetchone()
+            return int(row[0])
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("waits", STOPPED_WAITS)
+async def test_a_confined_run_stopped_while_a_call_waits_ends_within_a_bound(
+    delegating: Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, waits: str
+) -> None:
+    """The user stops a confined run while a call of its waits, at the host, with the
+    attempt's lock: the host's close ends the waiting call, and the run ends within
+    ``STOP_WITHIN``, ``cancelled``, while what the call waited for goes on (a listing the
+    worker holds until after the run's end, a job, a child, an open question)."""
+    harness = delegating
+    listing = harness.worker.listing
+    task = "Tabulate the cases."
+    free = asyncio.Event()
+
+    async def end_and_hold() -> None:
+        await harness.end_job("go")
+        listing.until = asyncio.Event()
+
+    def asked(seen: list[Json]) -> list[tuple[str, Json]]:
+        return [call("job_status", job_id=_job_of(seen))]
+
+    async def blocked() -> None:
+        await free.wait()
+
+    async def ended_then_held() -> None:
+        await harness.end_job("go")  # its notice rides on the next result, made at once
+        listing.until = asyncio.Event()  # the closing's own listing is held
+
+    script: list[Reply]
+    match waits:
+        case "gate":
+            script = [
+                Reply(calls=[start_job("go")]),
+                Reply(calls_from=asked, before=end_and_hold),
+                Reply(calls_from=asked),
+            ]
+            waiting = lambda: intents(harness, "job_status") >= 2  # noqa: E731
+        case "closing":
+            script = [
+                Reply(calls=[start_job("go")]),
+                Reply(calls_from=asked),
+                Reply("The job ended.", before=ended_then_held),
+            ]
+            waiting = lambda: listing.held >= 1  # noqa: E731
+        case "wait_jobs":
+            script = [
+                Reply(calls=[start_job("go")]),
+                Reply(calls_from=lambda seen: [call("wait_jobs", job_ids=[_job_of(seen)])]),
+            ]
+            waiting = lambda: intents(harness, "wait_jobs") >= 1  # noqa: E731
+        case "wait_delegations":
+            harness.gateway.routed = {task: submitted(DONE, "Done.", before=blocked)}
+            script = [Reply(calls=[call("delegate", task=task)]), wait()]
+            waiting = lambda: intents(harness, "wait_delegations") >= 1  # noqa: E731
+        case _:
+            question = call(
+                "ask_user", question="Which curve?", options=[{"label": "A"}, {"label": "B"}]
+            )
+            script = [Reply(calls=[question])]
+            waiting = lambda: intents(harness, "ask_user") >= 1  # noqa: E731
+    took: list[float] = []
+
+    async def stop(case: Case) -> None:
+        await eventually(waiting, timeout=30, describe=f"the run waiting ({waits})")
+        lease = case.service.runs.lease(PROJECT, SESSION)
+        assert lease is not None
+        active = case.service.active[PROJECT, SESSION]
+        began = asyncio.get_running_loop().time()
+        case.service.runs.cancel(PROJECT, SESSION, lease.run)
+        await case.service.maintenance_tick()  # the service reads the user's cancel
+        try:
+            await eventually(
+                lambda: active.task is not None and active.task.done(),
+                timeout=4 * STOP_WITHIN,
+                describe="the stopped run's end",
+            )
+        finally:
+            took.append(asyncio.get_running_loop().time() - began)
+            await release()
+
+    async def release() -> None:
+        """What the call waited for comes, so that a run the Stop did not end ends too."""
+        free.set()
+        if listing.until is not None:
+            listing.until.set()
+        if waits == "wait_jobs" and not ended:
+            ended.append(await harness.end_job("go"))
+        if waits == "ask_user":
+            store = ProjectStore(harness.state)
+            try:
+                for question in Questions(store.control).open(PROJECT, SESSION):
+                    RunState(store.control).say(
+                        PROJECT, SESSION, "m-answer", "A.", author="user",
+                        answers=question.question_id,
+                    )  # fmt: skip
+            finally:
+                store.close()
+
+    ended: list[str] = []
+
+    async with arrangement(harness, tmp_path, "confined") as service:
+        case = Case(harness, service, monkeypatch)
+        try:
+            run = await run_one(case, script, during=stop)
+            left = await left_of(case, run, then=False)
+        finally:
+            await release()
+    assert took[0] < STOP_WITHIN, took
+    # The service writes the stop (a confined cancel saves no record: V-11).
+    assert [event.data.get("stopped") for event in left.events if event.kind == "stopped"]
 
 
 def test_every_notice_id_a_hook_can_produce_is_an_identifier() -> None:

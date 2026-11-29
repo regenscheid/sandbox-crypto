@@ -401,7 +401,8 @@ async def test_the_host_carries_a_run_on_only_past_an_answer_with_no_tool_call(
         ),
         max_turns=3,
     )
-    asked = HookRequest(attempt=prepared.given.attempt, slot=0, state=state(run), answer="x")
+    first = state(run, system=True)  # the attempt's first, as a runtime's ``log_init``
+    asked = HookRequest(attempt=prepared.given.attempt, slot=0, state=first, answer="x")
     for kind in (Capability.GOES_ON, Capability.WENT_ON):
         with pytest.raises(TransportError, match="only an answer with no tool call"):
             await prepared.call(kind, payload(asked))

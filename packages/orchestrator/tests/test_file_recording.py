@@ -4,6 +4,7 @@ artifacts, RA-27 to RA-35), through a real worker's HTTP API."""
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import json
@@ -32,7 +33,7 @@ from sandbox_science.orchestrator.artifact_publisher import ArtifactPublisher
 from sandbox_science.orchestrator.artifacts import ArtifactInventory, ArtifactLimits
 from sandbox_science.orchestrator.documents import USER, DocumentStore
 from sandbox_science.orchestrator.file_settings import DEFAULT_IGNORE, ProjectFiles
-from sandbox_science.orchestrator.jobs import JobTools
+from sandbox_science.orchestrator.jobs import JobNotices, JobTools
 from sandbox_science.orchestrator.recording import FileRecorder, RecordedFiles, Written
 from sandbox_science.orchestrator.tools import Toolbox, ToolOutcome
 from sandbox_science.orchestrator.worker_client import WorkerAPIError, WorkerClient
@@ -375,6 +376,67 @@ async def test_a_jobs_files_are_recorded_when_the_run_sees_it_end(recording: Rec
         "op-job", job.execution_id,
     )  # fmt: skip
     assert recording.inventory.content("p1", head.reference) == b"42\n"
+
+
+def transfers(recording: Recording) -> int:
+    """The project's artifact transfers held now (``ArtifactInventory.reserve_transfer``)."""
+    with recording.inventory.documents.control.read() as tx:
+        row = tx.sql.execute("SELECT count(*) FROM artifact_transfers WHERE project='p1'")
+        return int(row.fetchone()[0])
+
+
+async def test_a_stopped_runs_job_recording_finishes_and_frees_its_transfer(
+    recording: Recording, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A run stopped while its job notices record an ended job's files, after a tool
+    result went on without them, stops making them as its lease ends (``JobNotices``);
+    the transfer under way is the artifact publisher's own work, which finishes: the file
+    is recorded and its reservation freed, so the project's two stay free for others."""
+    client = recording.toolbox.client
+    jobs = JobTools(client, CONTEXT, run_id="run1")
+    jobs.recorder = recording.recorder
+    await jobs.start(
+        {"script": "mkdir -p out && echo 42 > out/n.txt", "purpose": "write n",
+         "expected_progress": "none"},
+        "op-job",
+    )  # fmt: skip
+    (job,) = (await client.jobs(CONTEXT, limit=10)).jobs
+
+    async def ended() -> bool:
+        return (await client.get(job.execution_id, project_id="p1")).state in TERMINAL_STATES
+
+    await eventually(ended, timeout=30)
+    streaming, release = asyncio.Event(), asyncio.Event()
+    stream = client.stream_artifact_content
+
+    async def held(*args: Any, **kwargs: Any) -> Any:
+        streaming.set()
+        await release.wait()
+        return await stream(*args, **kwargs)
+
+    monkeypatch.setattr(client, "stream_artifact_content", held)
+    notices = JobNotices(jobs, max_chars=10_000)
+
+    async def stopped() -> None:
+        async with notices.lease():
+            notices.making = asyncio.create_task(jobs.notices())  # as a result left it
+            await asyncio.Event().wait()
+
+    run = asyncio.create_task(stopped())
+    try:
+        await asyncio.wait_for(streaming.wait(), 30)
+        assert transfers(recording) == 1  # the recording holds one of the project's two
+        run.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await run
+        assert notices.making is None
+    finally:
+        release.set()
+    await eventually(lambda: transfers(recording) == 0, timeout=30)
+    assert (
+        recording.inventory.content("p1", recording.heads()["sessions/s1/out/n.txt"].reference)
+        == b"42\n"
+    )
 
 
 async def test_later_run_reuses_finished_job_capture(
