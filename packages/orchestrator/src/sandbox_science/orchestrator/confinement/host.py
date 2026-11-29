@@ -159,6 +159,9 @@ always finishes."""
 REPLY_SECONDS: Final = 60.0
 """How long the host waits for a stopped attempt's terminal reply once the runtime said its
 loop had ended: the reply follows at once."""
+ENDED_ON_CONTROL: Final = "ended_on_control"
+"""The summary of a stopped run that ended as the host keeps it, which says why: its
+runtime gave no terminal state the host could take (``Prepared.stopped``)."""
 
 
 def loop_notice_refusal(
@@ -840,15 +843,16 @@ class Prepared:
 
     def stopped(self, why: str) -> Transcript | None:
         """The attempt as the host keeps it, every message it committed, ended by the run's
-        Stop as a local loop ends a stopped run: for a Stop the runtime gave no terminal
-        reply to, ``why``. ``None`` when its loop had not begun (no first state came)."""
+        Stop as a local loop ends a stopped run: for a Stop whose runtime gave no terminal
+        state the host can take, ``why``, which the record keeps (``ENDED_ON_CONTROL``).
+        ``None`` when its loop had not begun (no first state came)."""
         run = self.shadow
         if run is None:
             return None
         run.stopped, run.final_text = "cancelled", None
         # Only an answer the run went on past, which the user has seen, stays.
         run.answer = run.carried
-        contribute(run.summaries, "stop_unanswered", {"why": why[:512]})
+        contribute(run.summaries, ENDED_ON_CONTROL, {"why": why[:512]})
         return run
 
     async def _close(self) -> None:
@@ -1281,18 +1285,26 @@ class HostLoops:
                     raise TransportError("conflict", "runtime returned no terminal receipt")
             if result is not None and result.attempt != identity:
                 raise TransportError("conflict", "runtime returned another attempt's receipt")
+            found: Transcript | None = None
             if result is not None and result.state is not None:
-                run = prepared.sync(result.state)
-                # Only what the runtime's loop alone knows; the host's values stand for the
-                # rest.
-                run.summaries.update(runtime_summaries(result.summaries))
-            else:
+                try:
+                    found = prepared.sync(result.state)
+                    # Only what the runtime's loop alone knows; the host's values stand for
+                    # the rest.
+                    found.summaries.update(runtime_summaries(result.summaries))
+                except TransportError as error:
+                    if not stopped:
+                        raise
+                    # The Stop came as the host committed what the loop never heard of,
+                    # as an append whose reply it cut off: the host's copy is the run's.
+                    found, why = None, f"the runtime's state was refused ({error.kind}: {error})"
+            if found is None:
                 # The hooks' leases the runtime's loop did not leave close here first.
                 await stopping(prepared.close(), stop)
                 found = prepared.stopped(why or "the runtime's reply held no state")
                 if found is None:
                     raise asyncio.CancelledError  # its loop had not begun: nothing to end
-                run = found
+            run = found
             if toolbox.tool_mix is not None:
                 # The calls ran here, through this toolbox: its counts are the run's.
                 contribute(run.summaries, "tool_mix", toolbox.tool_mix.summary())

@@ -1402,13 +1402,15 @@ STOPPED_WAITS: Final = (
     "ask_user",
     "race",
     "runtime_gone",
+    "runtime_behind",
 )
 """Where the run waits when the user stops it: a call at its gate, or the run's closing,
 behind job notices whose listing the worker holds; a model call; a call in a wait for a
 job, in a shell command, in a wait for a child or for a message while its child runs, or
 in a wait for a child whose own call runs; its closing, which holds its answer while its
 child runs; a wait for the user's answer; the run's own end, which the Stop races; or,
-confined, a wait for a job when the runtime cannot answer the Stop."""
+confined, a wait for a job when the runtime cannot answer the Stop, or answers it with a
+state that misses what the host committed as the Stop came."""
 STOPPED_IN: Final[Mapping[str, str]] = {
     "gate": "job_status",
     "wait_jobs": "wait_jobs",
@@ -1418,13 +1420,14 @@ STOPPED_IN: Final[Mapping[str, str]] = {
     "child_call": "wait_delegations",
     "ask_user": "ask_user",
     "runtime_gone": "wait_jobs",
+    "runtime_behind": "wait_jobs",
 }
 """The call each form's Stop finds the run in; the other forms stop it between calls."""
 DELEGATES: Final = frozenset(
     {"wait_delegations", "wait_agent_message", "child_call", "closing_children"}
 )
 """The forms whose run has a child when it is stopped."""
-CONFINED_ONLY: Final = frozenset({"runtime_gone"})
+CONFINED_ONLY: Final = frozenset({"runtime_gone", "runtime_behind"})
 CHILD_TASK: Final = "Tabulate the cases."
 DELEGATION_ID: Final = re.compile(r"dlg-[0-9a-f]{24}")
 
@@ -1559,8 +1562,9 @@ async def test_a_run_stopped_wherever_it_waits_keeps_its_record(
     closes ``cancelled``. A child the run delegated ends ``cancelled`` with its own record,
     its own call kept as its parent's is. A message a model call saw stays delivered; one
     only the stopped call was offered is held. A Stop that comes as the run ends leaves the
-    run's own end, recorded (``race``). A confined Stop the runtime cannot answer ends the
-    run as control keeps it, and its record says so (``runtime_gone``)."""
+    run's own end, recorded (``race``). A confined Stop the runtime cannot answer, or
+    answers with a state that misses what control committed, ends the run as control keeps
+    it, and its record says so (``runtime_gone``, ``runtime_behind``)."""
     harness = delegating
     listing = harness.worker.listing
     free = asyncio.Event()
@@ -1601,6 +1605,10 @@ async def test_a_run_stopped_wherever_it_waits_keeps_its_record(
         if waits == "runtime_gone" and kind is Capability.CANCEL:
             raise TransportError("unavailable", "the agent runtime is gone")
         reply = await runtime(kind, value)
+        if waits == "runtime_behind" and kind is Capability.RUN and isinstance(reply, dict):
+            # Its loop missed the last message the host committed as the Stop came.
+            state = cast(Json, reply["state"])
+            reply = {**reply, "state": {**state, "message_count": state["message_count"] - 1}}
         if waits == "race" and kind is Capability.RUN:
             ended.set()
             await free.wait()
@@ -1636,7 +1644,7 @@ async def test_a_run_stopped_wherever_it_waits_keeps_its_record(
                 Reply("Never.", before=thinking),
             ]
             waiting = thinking.entered.is_set
-        case "wait_jobs" | "runtime_gone":
+        case "wait_jobs" | "runtime_gone" | "runtime_behind":
             script = [
                 Reply(calls=[start_job("go")]),
                 Reply(calls_from=lambda seen: [call("wait_jobs", job_ids=[_job_of(seen)])]),
@@ -1788,9 +1796,9 @@ async def test_a_run_stopped_wherever_it_waits_keeps_its_record(
             else f"child: {delegation}, {child.stopped if child is not None else None}"
         )
         found["child_conversation"] = stopped_in(child, "shell" if waits == "child_call" else None)
-    if waits == "runtime_gone":
-        said = record.summaries.get("stop_unanswered") if record is not None else None
-        found["said"] = None if said else "said: the record does not say the runtime gave no reply"
+    if waits in CONFINED_ONLY:
+        said = record.summaries.get("ended_on_control") if record is not None else None
+        found["said"] = None if said else "said: the record does not say it ended on control"
     verdict(found, {})
 
 

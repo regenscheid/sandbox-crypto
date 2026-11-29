@@ -61,9 +61,10 @@ stop the loop (an explicit `cancel`), and the runtime's reply to `run`, the loop
 as it stopped, ends the run as any other reply does; a reply the runtime gave before the
 Stop stands. The host waits as long as the runtime says it is ending the loop (the
 `cancel`'s patience) and then at most 60 s for that reply. A Stop the runtime cannot
-answer, its connection closed or silent past that patience, ends the run as the host
-keeps it, with every message it committed, and the record says so
-(`summaries.stop_unanswered`); a Stop before the loop's first state leaves no record.
+answer, its connection closed or silent past that patience, or answers with a state the
+host refuses, as one that missed a message the host committed as the Stop came, ends the
+run as the host keeps it, with every message it committed, and the record says why
+(`summaries.ended_on_control`); a Stop before the loop's first state leaves no record.
 
 `/health` reports `runtime_connected=false` as soon as transport teardown starts.
 Its separate `runtime_draining=true` retains the exclusive owner until handlers,
