@@ -67,7 +67,7 @@ class ArtifactEntry(Contract):
     deleted: bool = False
     content_retained: bool = True
     content_note: str | None = None
-    """Why the bytes were not kept: ``too_large`` or ``quota``."""
+    """Why the bytes were not kept: ``too_large``, ``quota`` or ``admission``."""
     kind: str = "agent_publication"
     """How the revision came: published, recorded from a call, or declared a result."""
     session_id: str

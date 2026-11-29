@@ -14,7 +14,8 @@ process: it ends ``interrupted`` (PD-40).
 
 A task that returns stays open for its parent's review (PD-46): its ``review`` is
 ``awaiting`` until its parent accepts it or cancels it, or the platform accepts it for
-the parent, which closes it for good. A message to it reopens it: the same delegation runs
+the parent, which closes that result. A message to it, returned or accepted, reopens it
+for follow-on work: the same delegation runs
 again in a new run, and its row's outcome is cleared until that run ends. Each outcome is
 kept, numbered, in ``delegation_results``; ``results`` counts them, and the row's outcome is
 the latest. The latest outcome's notice is keyed by ``notice_key``, so that an outcome a
@@ -47,6 +48,7 @@ from sandbox_science.orchestrator.control.errors import (
     CONFLICT,
     INVALID_REQUEST,
     NOT_FOUND,
+    POLICY_DENIED,
     UNAVAILABLE,
 )
 from sandbox_science.orchestrator.documents import DocumentStore
@@ -63,8 +65,11 @@ PD-43)."""
 REPORT_CHARS: Final = 16_000
 """The longest report a delegation keeps whole; the child's record keeps all of it."""
 RESULT_BYTES: Final = 32768
-RESULT_ENDINGS: Final = ("returned", "limit_reached")
-"""The endings whose delegation keeps a result (PD-17, PD-19)."""
+"""The most a delegation's result takes, as UTF-8 JSON; it keeps one with any ending but
+``UNKEPT_ENDINGS`` (PD-19), as its run's end left it."""
+UNKEPT_ENDINGS: Final = ("cancelled", "interrupted")
+"""The endings whose delegation keeps no result, however its outcome is written: a run
+its parent or the platform stopped (PD-19, PD-39); the store's checks hold to it too."""
 ERROR_BYTES: Final = 2000
 PAGE: Final = 50
 FILES_BYTES: Final = 131072
@@ -268,8 +273,9 @@ class Delegation(Contract):
     acknowledged: str | None = None
     """The run whose saved record says a model call of it saw the outcome."""
     result: dict[str, JsonValue] | None = None
-    """The child's result, as its output schema validated it or the platform wrote it;
-    ``None`` for a delegation that did not return or reach a limit."""
+    """The child's result, as its output schema validated it or the platform wrote it,
+    marked by the platform when its run reached a limit or failed after it submitted it;
+    ``None`` for a delegation cancelled or interrupted, or one that failed without one."""
     errors: tuple[str, ...] = ()
     """Why the child's submissions and answers did not validate, in order."""
     alias: str | None = None
@@ -333,7 +339,8 @@ class DelegationResult(Contract):
 
 @dataclass(frozen=True)
 class ReopenPlan:
-    """The run a parent would start to reopen a returned task, and its bounds (PD-46)."""
+    """The run a parent would start to reopen a returned or accepted task, and its bounds
+    (PD-46)."""
 
     run: str
     """The new run's name, as its record will be kept."""
@@ -344,15 +351,22 @@ class ReopenPlan:
     attempt of it started is its child too."""
     fenced: bool = False
     """Whether the parent's plan fence was asked, as for ``delegate``, because the task
-    awaited review when the message was planned."""
+    awaited review or was accepted when the message was planned."""
     refused: tuple[str, str] | None = None
-    """The fence's refusal, its kind and its reason; a reopening it refuses is refused."""
+    """The fence's refusal, its kind and its reason, or why an accepted task cannot work
+    again; a reopening it names is refused."""
+    environment: str | None = None
+    """For an accepted task in an environment of its own: the one its next run works in,
+    its own when it is still ready, else a new one admitted for the reopening."""
+    fresh: bool = False
+    """Whether ``environment`` is a new one, seeded with the task's write area as its
+    acceptance handed it back."""
 
 
 @dataclass(frozen=True)
 class Reopened:
-    """A returned task a message reopened: its work's next attempt, ``run``, continues
-    ``previous`` in the session's ``epoch`` (PD-46)."""
+    """A returned or accepted task a message reopened: its work's next attempt, ``run``,
+    continues ``previous`` in the session's ``epoch`` (PD-46)."""
 
     delegation_id: str
     run: str
@@ -362,6 +376,51 @@ class Reopened:
     environment_id: str | None
     number: int
     """The number its next outcome will have."""
+    accepted: bool = False
+    """Whether it was reopened from an acceptance, for follow-on work."""
+    fresh: bool = False
+    """Whether ``environment_id`` is a new environment, its own released at acceptance."""
+    handed_over: str | None = None
+    """For a task a later main run took over (``hand_over_in``): the run that held it,
+    by the name its record is kept under."""
+    handover: int | None = None
+    """For a task a later main run took over: which of its hand-overs this is, 1 for the
+    first, whose earlier parent delegated it; a later one's took it over before."""
+
+
+class DelegationHandover(Contract):
+    """A task a later main run of its session took over for follow-on work (PD-46): which
+    result it was handed over after, the run that held it, the run that took it over, and
+    when."""
+
+    delegation_id: Identifier
+    number: int = Field(ge=1)
+    result: int = Field(ge=1)
+    from_parent: str
+    to_parent: str
+    handed_at: datetime
+
+
+HANDOVER: Final = "handover_refused"
+"""The reason code of a take-over a task refuses (PD-46)."""
+NAMED_FILES: Final = 10
+"""The most result files a refusal names for a new delegation's references."""
+EARLIER_TASKS: Final = 20
+"""The most of a session's earlier trees' tasks ``earlier_tasks`` lists, the latest."""
+
+
+class DelegationReview(Contract):
+    """How one of a task's results was closed (PD-46): accepted, by its parent or the
+    platform, or cancelled, with when, why, the parent's note and what it had read."""
+
+    delegation_id: Identifier
+    number: int = Field(ge=1)
+    review: Literal["accepted", "cancelled"]
+    reviewed_at: datetime
+    reviewed_by: str
+    review_reason: ReviewReason
+    review_note: str | None = None
+    review_reads: dict[str, JsonValue] | None = None
 
 
 @dataclass(frozen=True)
@@ -601,17 +660,18 @@ class DelegationRecords:
         run never writes over its next (PD-46).
 
         Every value is bounded here to the table's checks, so that the write cannot be
-        refused and the outcome lost: a result only for a delegation that returned or
-        reached a limit (PD-19), and only within its bound; the errors and the models,
+        refused and the outcome lost: a result, with any ending but a cancel or an
+        interruption (PD-19), only within its bound; the errors and the models,
         each clipped, the oldest left out until they fit; the alias and the fence's
         refusal, clipped. A task that returned awaits its parent's review; the outcome is
         kept as the delegation's next result."""
         result = _json(ending.result) if ending.result is not None else None
         errors = list(ending.errors)
-        if result is not None and (
-            ending.ended not in RESULT_ENDINGS or len(result.encode()) > RESULT_BYTES
-        ):
-            errors.append("the result was not kept: it ended otherwise, or was too long")
+        if result is not None and ending.ended in UNKEPT_ENDINGS:
+            errors.append(f"the result was not kept: a run {ending.ended} keeps none")
+            result = None
+        elif result is not None and len(result.encode()) > RESULT_BYTES:
+            errors.append("the result was not kept: it was too long")
             result = None
         with self.control.write() as tx:
             changed = tx.sql.execute(
@@ -849,6 +909,129 @@ class DelegationRecords:
             ).fetchall()
         return [_delegation(row) for row in rows]
 
+    def owns(
+        self, project: str, session: str, delegation_id: str, caller: str, work: str | None
+    ) -> bool:
+        """Whether ``caller`` is ``delegation_id``'s parent run, or, with its ``work``, a
+        later attempt of the parent's durable work, as a Resume's continuation is: a run
+        that may close or reopen the task (PD-46)."""
+        with self.control.read() as tx:
+            row = tx.sql.execute(
+                "SELECT parent FROM delegations WHERE project_id = ? AND session_id = ? "
+                "AND delegation_id = ?",
+                (project, session, delegation_id),
+            ).fetchone()
+            return row is not None and _parent_of(
+                tx.sql, project, session, str(row[0]), caller, work
+            )
+
+    def reopenable(
+        self,
+        project: str,
+        session: str,
+        delegation_id: str,
+        cap: int | None,
+        *,
+        taking_over: bool = False,
+    ) -> bool:
+        """Whether a message could reopen ``delegation_id`` now, as ``reopen_in`` checks
+        before what an accepted task's environment needs (``_reopenable``): it awaits
+        review or was accepted, its work continues this tree's latest, the session runs
+        fewer than ``cap`` delegated runs and no other task runs on its track; with
+        ``taking_over``, as a hand-over would leave it (``handover_refusal``): its work then
+        this tree's. Read before anything is made for a reopening, so that one refused
+        makes none."""
+        with self.control.read() as tx:
+            try:
+                if taking_over and handover_refusal(tx.sql, project, session, delegation_id):
+                    return False
+                _reopenable(
+                    tx.sql, project, session, delegation_id, cap=cap, taking_over=taking_over
+                )
+            except ControlError:
+                return False
+        return True
+
+    def handovers(self, project: str, session: str, delegation_id: str) -> list[DelegationHandover]:
+        """``delegation_id``'s hand-overs, oldest first (PD-46)."""
+        with self.control.read() as tx:
+            rows = tx.sql.execute(
+                "SELECT delegation_id, number, result, from_parent, to_parent, handed_at "
+                "FROM delegation_handovers WHERE project_id = ? AND session_id = ? "
+                "AND delegation_id = ? ORDER BY number LIMIT 100",
+                (project, session, delegation_id),
+            ).fetchall()
+        return [
+            DelegationHandover.model_validate(
+                dict(zip(DelegationHandover.model_fields, row, strict=True))
+            )
+            for row in rows
+        ]
+
+    def handed_over(
+        self, project: str, session: str, delegation_ids: Sequence[str]
+    ) -> list[DelegationHandover]:
+        """The hand-overs of ``delegation_ids``, oldest first, at most ``EARLIER`` of each,
+        the latest of them (PD-46)."""
+        wanted = sorted(set(delegation_ids))
+        if not wanted:
+            return []
+        with self.control.read() as tx:
+            rows = tx.sql.execute(
+                "SELECT delegation_id, number, result, from_parent, to_parent, handed_at "
+                "FROM (SELECT h.*, row_number() OVER (PARTITION BY h.delegation_id "
+                "ORDER BY h.number DESC) AS place FROM delegation_handovers h "
+                "WHERE h.project_id = ? AND h.session_id = ? "
+                "AND h.delegation_id IN (SELECT value FROM json_each(?))) "
+                "WHERE place <= ? ORDER BY delegation_id, number",
+                (project, session, json.dumps(wanted), EARLIER),
+            ).fetchall()
+        return [
+            DelegationHandover.model_validate(
+                dict(zip(DelegationHandover.model_fields, row, strict=True))
+            )
+            for row in rows
+        ]
+
+    def earlier_tasks(
+        self, project: str, session: str, *, limit: int = EARLIER_TASKS
+    ) -> tuple[list[tuple[Delegation, str | None]], int]:
+        """The session's tasks of its earlier research trees, the latest ``limit`` of them
+        newest first, each with why it cannot be handed over to a main run of the
+        session's current tree now, ``None`` when it can (``handover_refusal``); and how
+        many more there are (PD-46). A task the current tree took over is its own, and is
+        not listed."""
+        with self.control.read() as tx:
+            db = tx.sql
+            (total,) = db.execute(
+                f"SELECT count(*) FROM delegations d {_WORK_JOIN}"  # noqa: S608 - fixed join
+                "LEFT JOIN research_sessions s ON s.project = d.project_id "
+                "AND s.session = d.session_id WHERE d.project_id = ? AND d.session_id = ? "
+                "AND d.kind = 'task' AND (w.root IS NULL OR s.root IS NULL OR w.root <> s.root)",
+                (project, session),
+            ).fetchone()
+            columns = ", ".join(f"d.{column.strip()}" for column in _COLUMNS.split(","))
+            rows = db.execute(
+                f"SELECT {columns} FROM delegations AS d {_WORK_JOIN}"  # noqa: S608 - fixed join
+                "LEFT JOIN research_sessions s ON s.project = d.project_id "
+                "AND s.session = d.session_id WHERE d.project_id = ? AND d.session_id = ? "
+                "AND d.kind = 'task' AND (w.root IS NULL OR s.root IS NULL OR w.root <> s.root) "
+                "ORDER BY d.started_at DESC, d.delegation_id DESC LIMIT ?",
+                (project, session, limit),
+            ).fetchall()
+            found = [_delegation(row) for row in rows]
+            listed = [
+                (
+                    delegation,
+                    None
+                    if (why := handover_refusal(db, project, session, delegation.delegation_id))
+                    is None
+                    else why[1],
+                )
+                for delegation in found
+            ]
+        return listed, max(0, int(total) - len(listed))
+
     def running(self, project: str, session: str) -> list[str]:
         """The runs of the session's delegations still running, by their records' names:
         one tree's, the session's lease's (PD-38)."""
@@ -1073,6 +1256,78 @@ class DelegationRecords:
         with self.control.read() as tx:
             return write_area(_area_delegation(tx.sql, project, session, delegation_id))
 
+    def grant_track(
+        self, project: str, session: str, delegation_id: str, plan: tuple[str, int], track: str
+    ) -> None:
+        """Record that ``delegation_id``'s track is granted again at ``plan`` (its ID and
+        version), which every later run of the task works under (PD-9); nothing unless it
+        is newer than its latest grant, of the plan its brief granted: a writer that read
+        the plan before a later revision, a running task's fence or its parent's revision,
+        never writes an older grant over a newer one, nor the same one twice."""
+        with self.control.write() as tx:
+            db = tx.sql
+            row = db.execute(
+                "SELECT json_extract(brief,'$.track.plan.plan_id'), "
+                "json_extract(brief,'$.track.plan.version') FROM delegations "
+                "WHERE delegation_id=? AND project_id=? AND session_id=?",
+                (delegation_id, project, session),
+            ).fetchone()
+            if row is None:
+                raise ControlError(NOT_FOUND, f"no delegation {delegation_id!r} in this session")
+            latest = db.execute(
+                "SELECT plan_id,version,track_id FROM delegation_track_grants "
+                "WHERE delegation_id=? ORDER BY number DESC LIMIT 1",
+                (delegation_id,),
+            ).fetchone()
+            granted = (latest[0], int(latest[1])) if latest is not None else row
+            if granted[0] is not None and (
+                granted[0] != plan[0] or (granted[1] is not None and int(granted[1]) >= plan[1])
+            ):
+                return  # another plan's, or not newer: the latest grant stands
+            (number,) = db.execute(
+                "SELECT coalesce(max(number),0)+1 FROM delegation_track_grants "
+                "WHERE delegation_id=?",
+                (delegation_id,),
+            ).fetchone()
+            db.execute(
+                "INSERT INTO delegation_track_grants VALUES (?,?,?,?,?,?)",
+                (delegation_id, number, plan[0], plan[1], track, self._now()),
+            )
+
+    def running_tracks(self, project: str, session: str) -> list[tuple[str, str, int, str]]:
+        """The session's running tasks on a track: each delegation with the plan (its ID
+        and version) and track its brief granted, oldest first."""
+        with self.control.read() as tx:
+            rows = tx.sql.execute(
+                "SELECT delegation_id, json_extract(brief,'$.track.plan.plan_id'), "
+                "json_extract(brief,'$.track.plan.version'), "
+                "json_extract(brief,'$.track.track_id') FROM delegations "
+                "WHERE project_id=? AND session_id=? AND ended IS NULL "
+                "AND json_extract(brief,'$.track.track_id') IS NOT NULL "
+                "ORDER BY started_at, delegation_id",
+                (project, session),
+            ).fetchall()
+        return [
+            (str(found), str(plan), int(version), str(track))
+            for found, plan, version, track in rows
+            if plan is not None and isinstance(version, int)
+        ]
+
+    def track_grant(
+        self, project: str, session: str, delegation_id: str
+    ) -> tuple[str, int, str] | None:
+        """The latest plan version (its ID and version) and track ``delegation_id``'s
+        track was granted again at, if it ever was."""
+        with self.control.read() as tx:
+            row = tx.sql.execute(
+                "SELECT g.plan_id,g.version,g.track_id FROM delegation_track_grants g "
+                "JOIN delegations d ON d.delegation_id=g.delegation_id "
+                "WHERE g.delegation_id=? AND d.project_id=? AND d.session_id=? "
+                "ORDER BY g.number DESC LIMIT 1",
+                (delegation_id, project, session),
+            ).fetchone()
+        return None if row is None else (str(row[0]), int(row[1]), str(row[2]))
+
     def held_write_area(self, project: str, session: str, run: str, delegation_id: str) -> str:
         """The write area ``run``, an attempt of ``delegation_id``'s research work, writes
         in, once it is sure that no other attempt can hold it: the work's one current
@@ -1216,6 +1471,30 @@ class DelegationRecords:
             ).fetchall()
         return [_result(row) for row in rows]
 
+    def reviews(self, project: str, session: str, delegation_id: str) -> list[DelegationReview]:
+        """How each of a task's results was closed, oldest first (PD-46): a result its
+        parent reopened before closing it has none."""
+        with self.control.read() as tx:
+            rows = tx.sql.execute(
+                "SELECT delegation_id, number, review, reviewed_at, reviewed_by, review_reason, "
+                "review_note, review_reads FROM delegation_reviews WHERE project_id = ? "
+                "AND session_id = ? AND delegation_id = ? ORDER BY number",
+                (project, session, delegation_id),
+            ).fetchall()
+        return [
+            DelegationReview(
+                delegation_id=str(row[0]),
+                number=int(row[1]),
+                review=row[2],
+                reviewed_at=datetime.fromisoformat(str(row[3])),
+                reviewed_by=str(row[4]),
+                review_reason=row[5],
+                review_note=row[6],
+                review_reads=_loaded(row[7]),
+            )
+            for row in rows
+        ]
+
     def results(self, project: str, session: str, delegation_id: str) -> list[DelegationResult]:
         """Every result of a delegation, oldest first (PD-46)."""
         with self.control.read() as tx:
@@ -1235,13 +1514,71 @@ def reopen_in(
     run: str,
     *,
     cap: int | None,
+    environment: str | None = None,
+    fresh: bool = False,
 ) -> Reopened:
-    """Reopen a returned task inside the caller's write transaction (PD-46): its row's
-    outcome cleared and ``run`` its latest, its durable work waiting for that attempt to
-    continue its last, as Resume prepares one (``WorkRecords.admit``). Refused unless it
-    awaits review, its work can continue in the session's current tree, the session runs
-    fewer than ``cap`` delegated runs (PD-38) and no other task runs on its track (PD-9).
-    The caller checks that its sender is the task's parent."""
+    """Reopen a returned or an accepted task inside the caller's write transaction
+    (PD-46): its row's outcome cleared, an accepted one's review with it, its acceptance
+    kept as its result's (``delegation_reviews``), and ``run`` its latest, its durable
+    work waiting for that attempt to continue its last, as Resume prepares one
+    (``WorkRecords.admit``); an accepted task in an environment of its own works in
+    ``environment``, a ``fresh`` one when acceptance released its own. Refused unless it
+    awaits review or was accepted, its work can continue in the session's current tree,
+    the session runs fewer than ``cap`` delegated runs (PD-38) and no other task runs on
+    its track (PD-9). The caller checks that its sender is the task's parent."""
+    review, previous, environment_id, results, work, epoch = _reopenable(
+        db, project, session, delegation_id, cap=cap
+    )
+    accepted = review == "accepted"
+    if accepted and environment_id is not None and environment is None:
+        raise ControlError(
+            CONFLICT,
+            f"delegation {delegation_id!r} was accepted in an environment of its own, which "
+            "it needs again to work: send the message again",
+        )
+    db.execute(
+        "UPDATE delegations SET run = ?, ended = NULL, stopped = NULL, report = NULL, "
+        "ended_at = NULL, refused = NULL, result = NULL, errors = NULL, alias = NULL, "
+        "models = NULL, read_entry = NULL, read_proofs = NULL, files = NULL, "
+        "environment = NULL, acknowledged = NULL, review = NULL, reviewed_at = NULL, "
+        "reviewed_by = NULL, review_reason = NULL, review_note = NULL, review_reads = NULL, "
+        "environment_id = coalesce(?, environment_id) WHERE project_id = ? "
+        "AND session_id = ? AND delegation_id = ? AND review = ?",
+        (run, environment if accepted else None, project, session, delegation_id, review),
+    )
+    db.execute(
+        "UPDATE research_work SET state = 'waiting', reason = NULL WHERE project = ? "
+        "AND session = ? AND work = ? AND state = 'completed' AND current = ?",
+        (project, session, work, previous),
+    )
+    return Reopened(
+        delegation_id,
+        run,
+        str(previous),
+        str(work),
+        int(epoch),
+        environment if accepted and environment is not None else environment_id,
+        int(results) + 1,
+        accepted=accepted,
+        fresh=accepted and fresh,
+    )
+
+
+def _reopenable(
+    db: sqlite3.Connection,
+    project: str,
+    session: str,
+    delegation_id: str,
+    *,
+    cap: int | None,
+    taking_over: bool = False,
+) -> tuple[str, str, str | None, int, str, int]:
+    """The checks a reopening meets before what an accepted task's environment needs
+    (``reopen_in``): the task awaits review or was accepted, its work can continue in the
+    session's current tree (with ``taking_over``, in whichever tree holds it, which a
+    hand-over is to move to the current one), the session runs fewer than ``cap``
+    delegated runs and no other task runs on its track; its review, run, environment,
+    results, work and the session's epoch."""
     row = db.execute(
         "SELECT d.review, d.ended, d.kind, d.run, d.brief, d.environment_id, d.results, "  # noqa: S608
         "w.work, w.state, w.current, w.root, s.root, s.epoch "
@@ -1254,12 +1591,17 @@ def reopen_in(
         raise ControlError(NOT_FOUND, f"no delegation {delegation_id!r} in this session")
     review, ended, kind, previous, brief, environment_id, results = row[:7]
     work, state, current, root, session_root, epoch = row[7:]
-    if review != "awaiting":
+    if review not in ("awaiting", "accepted"):
         raise ControlError(
             CONFLICT,
             f"not_returned: delegation {delegation_id!r} is {_state(ended, review, kind)}",
         )
-    if work is None or state != "completed" or current != previous or root != session_root:
+    if (
+        work is None
+        or state != "completed"
+        or current != previous
+        or (root != session_root and not taking_over)
+    ):
         raise ControlError(
             CONFLICT,
             f"delegation {delegation_id!r} cannot continue: its work is not this tree's latest",
@@ -1288,21 +1630,218 @@ def reopen_in(
             f"track_busy: delegation {busy[0]} works on track {track!r}; a track has one "
             "running task at most",
         )
+    return str(review), str(previous), environment_id, int(results), str(work), int(epoch)
+
+
+def named_results(db: sqlite3.Connection, project: str, session: str, delegation_id: str) -> str:
+    """How a later run continues ``delegation_id``'s work by a new delegation: a ``delegate``
+    whose references name its result files as pinned (RA-38), then the paths its
+    deliverables give (PD-45), as the hand-back left them in the session, at most
+    ``NAMED_FILES``."""
+    row = db.execute(
+        "SELECT files, result FROM delegations WHERE project_id=? AND session_id=? "
+        "AND delegation_id=?",
+        (project, session, delegation_id),
+    ).fetchone()
+    named: dict[str, str] = {}
+    for column, key in ((row[0], "results"), (row[1], "deliverables")) if row else ():
+        found: object = json.loads(str(column)) if column is not None else None
+        items = cast(dict[str, object], found).get(key) if isinstance(found, dict) else None
+        for item in cast(list[object], items) if isinstance(items, list) else []:
+            if not isinstance(item, dict):
+                continue
+            given = cast(dict[str, object], item)
+            path, artifact = given.get("path"), given.get("artifact_id")
+            revision = given.get("revision")
+            if not isinstance(path, str) or path in named:
+                continue
+            pinned = (
+                f" (artifact {artifact} revision {revision})"
+                if isinstance(artifact, str) and isinstance(revision, int)
+                else f" (revision {revision})"
+                if isinstance(revision, int)
+                else ""
+            )
+            named[path] = json.dumps({"file": path}) + pinned
+    if not named:
+        return "call delegate with a new task that names what it should build on"
+    shown = ", ".join(list(named.values())[:NAMED_FILES])
+    more = f" and {len(named) - NAMED_FILES} more" if len(named) > NAMED_FILES else ""
+    return f"call delegate with a new task whose references name its result files: {shown}{more}"
+
+
+def handover_refusal(
+    db: sqlite3.Connection, project: str, session: str, delegation_id: str
+) -> tuple[str, str] | None:
+    """Why ``delegation_id`` cannot be taken over now by a main run of the session's
+    current research tree, its kind and reason (PD-46 as built 2026-11-28), each naming
+    how to go on; ``None`` when it can. Only a task is taken over, never a check, whose
+    independence its brief fixes; one that returned or was accepted, never one that runs
+    or was closed otherwise (cancelled, failed, interrupted); one a main run delegated,
+    since a task's own tasks stay with it (PD-15); one of an earlier tree that has ended
+    for good, so that no Resume of that tree can claim it again; with its own tasks closed,
+    and a project whose depth lets a main run delegate."""
+    row = db.execute(
+        "SELECT d.kind, d.ended, d.review, d.parent, d.run, w.work, w.state, w.current, "  # noqa: S608
+        "w.root, s.root, (SELECT p.delegation_id FROM delegations p WHERE p.project_id = "
+        "d.project_id AND p.session_id = d.session_id AND p.run = d.parent), "
+        "(SELECT r.state FROM research_work r WHERE r.project = w.project "
+        "AND r.session = w.session AND r.work = w.root) "
+        f"FROM delegations d {_WORK_JOIN}"
+        "LEFT JOIN research_sessions s ON s.project = d.project_id AND s.session = d.session_id "
+        "WHERE d.project_id = ? AND d.session_id = ? AND d.delegation_id = ?",
+        (project, session, delegation_id),
+    ).fetchone()
+    if row is None:
+        return NOT_FOUND, f"no delegation {delegation_id!r} in this session"
+    kind, ended, review, parent, run, work, state, current, root, session_root = row[:10]
+    parent_task, root_state = row[10:]
+    if kind != "task":
+        return CONFLICT, (
+            f"{HANDOVER}: delegation {delegation_id} is a check: a check is never taken over, "
+            "since its brief fixes its independence; call delegate with a new check"
+        )
+    if ended is None:
+        return CONFLICT, (
+            f"{HANDOVER}: delegation {delegation_id} is running in the tree that holds it: a "
+            "task is taken over only once it has returned or been accepted, and that tree "
+            "gives it its follow-on work until then"
+        )
+    anew = named_results(db, project, session, delegation_id)
+    if review not in ("awaiting", "accepted"):
+        return CONFLICT, (
+            f"{HANDOVER}: delegation {delegation_id} is {_state(ended, review, kind)}: a task "
+            f"that was cancelled, failed or interrupted is not taken over; to continue its "
+            f"work, {anew}"
+        )
+    if parent_task is not None:
+        return CONFLICT, (
+            f"{HANDOVER}: delegation {delegation_id} was delegated by task {parent_task}, not "
+            "by a main run: a main run takes over only a task a main run delegated, and a "
+            f"task's own tasks stay with it (PD-15); take over {parent_task} instead, or, to "
+            f"continue this one's work, {anew}"
+        )
+    if work is None or root is None:
+        return CONFLICT, (
+            f"{HANDOVER}: delegation {delegation_id} has no durable work to continue; {anew}"
+        )
+    if root == session_root:
+        return CONFLICT, (
+            f"{HANDOVER}: delegation {delegation_id} is a task of this run's own tree: send it "
+            "your message without take_over"
+        )
+    resuming = db.execute(
+        "SELECT 1 FROM research_resumes WHERE project = ? AND session = ? AND root = ? "
+        "AND status IN ('queued', 'running')",
+        (project, session, root),
+    ).fetchone()
+    if resuming is not None or root_state not in ("completed", "stopped"):
+        earlier = parent.split("Z-", 1)[-1]
+        return CONFLICT, (
+            f"{HANDOVER}: the run that delegated {delegation_id}, {earlier}, can still be "
+            "resumed: its research was interrupted and has not ended, and a Resume of it "
+            "would continue this task with it, so it is not taken over. The user can resume "
+            f"that earlier run; or, to continue the task's work from this run, {anew}"
+        )
+    if state != "completed" or current != run:
+        return CONFLICT, (
+            f"{HANDOVER}: delegation {delegation_id} cannot continue: its work is not its "
+            f"latest run's; {anew}"
+        )
+    found = db.execute(
+        "SELECT depth FROM project_delegation WHERE project_id = ?", (project,)
+    ).fetchone()
+    if found is None or int(found[0]) < 1:
+        return POLICY_DENIED, (
+            f"{HANDOVER}: this project's delegation depth is 0: a main run delegates no task, "
+            "so it takes none over"
+        )
+    open_tasks = db.execute(
+        "SELECT c.delegation_id FROM delegations c JOIN research_attempts a "
+        "ON a.project = c.project_id AND a.session = c.session_id AND a.run = c.parent "
+        "WHERE c.project_id = ? AND c.session_id = ? AND a.work = ? "
+        "AND (c.ended IS NULL OR c.review = 'awaiting') ORDER BY c.delegation_id LIMIT 3",
+        (project, session, work),
+    ).fetchall()
+    if open_tasks:
+        return CONFLICT, (
+            f"{HANDOVER}: delegation {delegation_id}'s own tasks "
+            f"{', '.join(str(r[0]) for r in open_tasks)} are still open in its earlier tree, "
+            f"whose they stay; {anew}"
+        )
+    return None
+
+
+def hand_over_in(
+    db: sqlite3.Connection,
+    project: str,
+    session: str,
+    delegation_id: str,
+    to_parent: str,
+    now: str,
+) -> DelegationHandover:
+    """Hand ``delegation_id`` over to ``to_parent``, a main run of the session's current
+    tree, inside the caller's write transaction, which reopens it next (PD-46 as built
+    2026-11-28): the hand-over kept as written, the delegation's parent the new run, its
+    research work moved under the current tree with the new run's work for its parent;
+    the run that held it and that tree's root stay in the hand-over. The caller checks
+    ``handover_refusal`` first, in the same transaction."""
+    row = db.execute(
+        "SELECT d.parent, d.results, w.work, w.root, s.root, "  # noqa: S608 - fixed join
+        "(SELECT a.work FROM research_attempts a WHERE a.project = d.project_id "
+        "AND a.session = d.session_id AND a.run = ?) "
+        f"FROM delegations d {_WORK_JOIN}"
+        "LEFT JOIN research_sessions s ON s.project = d.project_id AND s.session = d.session_id "
+        "WHERE d.project_id = ? AND d.session_id = ? AND d.delegation_id = ?",
+        (to_parent, project, session, delegation_id),
+    ).fetchone()
+    if row is None:
+        raise ControlError(NOT_FOUND, f"no delegation {delegation_id!r} in this session")
+    from_parent, result, work, from_root, to_root, to_work = row
+    if work is None or from_root is None or to_root is None or to_work != to_root:
+        raise ControlError(
+            CONFLICT,
+            f"{HANDOVER}: only the main run of the session's current research tree takes a "
+            "task over",
+        )
+    (number,) = db.execute(
+        "SELECT coalesce(max(number), 0) + 1 FROM delegation_handovers WHERE delegation_id = ?",
+        (delegation_id,),
+    ).fetchone()
     db.execute(
-        "UPDATE delegations SET run = ?, ended = NULL, stopped = NULL, report = NULL, "
-        "ended_at = NULL, refused = NULL, result = NULL, errors = NULL, alias = NULL, "
-        "models = NULL, read_entry = NULL, read_proofs = NULL, files = NULL, "
-        "environment = NULL, acknowledged = NULL, review = NULL WHERE project_id = ? "
-        "AND session_id = ? AND delegation_id = ? AND review = 'awaiting'",
-        (run, project, session, delegation_id),
+        "INSERT INTO delegation_handovers VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            delegation_id,
+            number,
+            project,
+            session,
+            result,
+            from_parent,
+            from_root,
+            to_parent,
+            to_root,
+            work,
+            to_work,
+            now,
+        ),
     )
     db.execute(
-        "UPDATE research_work SET state = 'waiting', reason = NULL WHERE project = ? "
-        "AND session = ? AND work = ? AND state = 'completed' AND current = ?",
-        (project, session, work, previous),
+        "UPDATE delegations SET parent = ? WHERE project_id = ? AND session_id = ? "
+        "AND delegation_id = ? AND parent = ?",
+        (to_parent, project, session, delegation_id, from_parent),
     )
-    return Reopened(
-        delegation_id, run, str(previous), str(work), int(epoch), environment_id, int(results) + 1
+    db.execute(
+        "UPDATE research_work SET root = ?, parent = ? WHERE project = ? AND session = ? "
+        "AND work = ?",
+        (to_root, to_work, project, session, work),
+    )
+    return DelegationHandover(
+        delegation_id=delegation_id,
+        number=int(number),
+        result=int(result),
+        from_parent=str(from_parent),
+        to_parent=to_parent,
+        handed_at=datetime.fromisoformat(now),
     )
 
 

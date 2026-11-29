@@ -71,6 +71,7 @@ def usage(turn: ModelTurn) -> ModelUsage:
         cost=turn.cost,
         cost_source=turn.cost_source,
         gateway_version=turn.gateway_version,
+        upstream=dict(turn.upstream) if turn.upstream else None,
         thinking_replay=(turn.thinking_replay or "")[:300] or None,
         retried=list(turn.retried[:16]),
         refusals=[turn.refused] if turn.refused is not None else [],
@@ -88,10 +89,14 @@ class PaidModel:
         self.channel, self.model = channel, model
         self.attempt, self.alias = attempt, alias
         self.kind: ModelKind = kind
+        self.carried: set[str] = set()
+        """The capture parts the attempt's admitted intents carried whole, by digest: a
+        later intent names them by digest alone (``capture.request``)."""
 
     async def complete(self, messages: Sequence[Message], tools: Sequence[ToolSpec]) -> ModelTurn:
         if isinstance(self.model, GatewayModel):
             self.model.validate_profile()
+        captured = capture.request(messages, tools, carried=self.carried)
         identity = await begin(
             self.channel,
             self.attempt,
@@ -99,7 +104,8 @@ class PaidModel:
             self.kind,
             getattr(self.model, "requested_profile", None),
             "delegated" if self.kind == "delegated" else "main",
-            capture.request(messages, tools),
+            captured,
         )
+        self.carried |= capture.carried(captured)
         turn = await timed(self.model.complete(messages, tools))
         return replace(turn, intent_id=identity)

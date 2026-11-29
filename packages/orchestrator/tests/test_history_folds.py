@@ -80,9 +80,16 @@ trigger, with room before its wall for two of ``PRINT``'s results: the run is of
 core tools, its groups not loaded (docs/specs/tools.md, tool groups)."""
 ROOMY_ENRICHED = ["--context-ceiling", "130000", "--fold-chunk", "10000"]
 """``ENRICHED`` with room for a system message and tools past 24,000 tokens, up to 26,000,
-20% of 130,000 (CM-27), as the MAIN prompt, the delegate tools and every tool's
-purpose_note have grown (about 24,700 tokens with all four B9 lanes)."""
+20% of 130,000 (CM-27): a main run's, every tool with its purpose_note, take about
+21,600 tokens."""
 ROOMY = [*ROOMY_ENRICHED, "--skeleton-only-folds"]
+ROOMIER_ENRICHED = ["--context-ceiling", "160000", "--fold-chunk", "10000"]
+"""``ROOMY_ENRICHED`` with room for a start past 26,000 tokens, up to 32,000, 20% of
+160,000 (CM-27), so that a run whose start is near ``ROOMY``'s limit keeps 2,000 tokens
+clear of it: a main run that may delegate starts at about 24,800 tokens, and one given
+the shipped built-in skills' index and a body at its start at about 27,200. Trigger
+120,000, wall 144,000."""
+ROOMIER = [*ROOMIER_ENRICHED, "--skeleton-only-folds"]
 
 
 @pytest.fixture
@@ -260,7 +267,7 @@ async def test_past_the_trigger_the_oldest_span_folds_and_old_large_results_beco
         store.close()
     assert [e.data["fold"] for e in events if e.kind == "fold"] == [made["fold"]]
     # The next run starts from the fold and its stubs.
-    after = await harness.run("run-2", [Reply("Again.")], options=SMALL)
+    after = await harness.run("run-2", [Reply("Again.")], options=ROOMY)
     view = cast(Json, after.summaries["view"])
     assert (view["folds"], view["stubs"]) == ([made["fold"]], raw[:-5])
     assert folds(after)["folds"] == []
@@ -271,7 +278,7 @@ async def test_applied_fold_keeps_recent_context_beyond_five_results(harness: Ha
     """Drive the real fold path: the recent floor protects more than five raw results."""
     harness.gateway.per_token = 4.0
     identifiers = seed(harness, 60, size=6_000)
-    options = ["--context-ceiling", "120000", "--fold-chunk", "40000", "--skeleton-only-folds"]
+    options = ["--context-ceiling", "130000", "--fold-chunk", "40000", "--skeleton-only-folds"]
     result = await harness.run("recent-floor", [Reply("Done.")], options=options)
     assert folds(result)["folds"]
     (request,) = harness.gateway.main
@@ -326,7 +333,7 @@ async def test_a_context_error_folds_once_and_tries_again_and_a_second_stops(
     harness.gateway.per_token = 4.0
     seed(harness, 8)
     record = await harness.run(
-        "run-1", [Reply(status=400, error=TOO_LONG), Reply("Done.")], options=SMALL
+        "run-1", [Reply(status=400, error=TOO_LONG), Reply("Done.")], options=ROOMY
     )
     assert (record.stopped, record.final_text) == ("answered", "Done.")
     assert len(folds(record)["folds"]) == 1
@@ -334,7 +341,7 @@ async def test_a_context_error_folds_once_and_tries_again_and_a_second_stops(
         "run-2",
         [Reply(status=400, error=TOO_LONG), Reply(status=400, error=TOO_LONG)],
         status=3,
-        options=SMALL,
+        options=ROOMY,
     )
     assert (again.stopped, folds(again)["stopped"]) == ("context_limit", "overflow")
     assert len(harness.gateway.main) == 2
@@ -1268,7 +1275,7 @@ async def test_a_fold_ready_when_its_run_ends_is_kept_for_the_next_run(
             await asyncio.sleep(0.05)
         raise AssertionError("the fold was not kept")
 
-    first = await harness.run("run-1", [Reply("Done.", before=kept)], options=ENRICHED)
+    first = await harness.run("run-1", [Reply("Done.", before=kept)], options=ROOMY_ENRICHED)
     assert folds(first)["folds"] == []  # ready, but no safe point came after
     assert len(folds(first)["calls"]) == 1
     # Its call counts toward the project's cost (RS-6a), as the run's own calls do.
@@ -1277,7 +1284,7 @@ async def test_a_fold_ready_when_its_run_ends_is_kept_for_the_next_run(
         assert RunState(store.control).model_costs(PROJECT) == {"main": 0.0042}
     finally:
         store.close()
-    after = await harness.run("run-2", [Reply("Again.")], options=ENRICHED)
+    after = await harness.run("run-2", [Reply("Again.")], options=ROOMY_ENRICHED)
     view = cast(Json, after.summaries["view"])
     assert view["folds"] == [folds(first)["kept"]]
     # The run that applies it at its start lists it, marked as carried from the run that
@@ -1288,7 +1295,7 @@ async def test_a_fold_ready_when_its_run_ends_is_kept_for_the_next_run(
     ] == [(folds(first)["kept"], name(first))]
     assert folds(after)["calls"] == []
     assert "kept" not in folds(after)
-    third = await harness.run("run-3", [Reply("Once more.")], options=ENRICHED)
+    third = await harness.run("run-3", [Reply("Once more.")], options=ROOMY_ENRICHED)
     assert folds(third)["folds"] == []
     region = next(
         str(m["content"]) for m in harness.gateway.main[0] if FOLD_REGION.text in str(m["content"])

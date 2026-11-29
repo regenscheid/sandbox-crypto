@@ -20,10 +20,15 @@ one SQLite transaction commits its reference, revision, head, event, quota and r
 Retries ingest the pinned snapshot, never republish an uncertain mutable path.
 Cancellation does not release transfer admission until actual owned I/O has drained.
 
-A crash before metadata commit can leave unreferenced blobs, temporary files and
-held staging reservations. There is no automatic garbage collection. Recovery or
-operator cleanup must prove that a transfer is inactive and content unreferenced;
-neither ordinary container teardown nor quota exhaustion removes retained artifacts.
+A failure the code raises itself before the metadata commit releases its staging
+reservation when no blob was installed or a committed revision already references the
+blob; otherwise the reservation is `orphaned`, its bytes still charged but taking no
+transfer slot. A crash before the commit can leave unreferenced blobs, temporary files
+and active reservations. There is no automatic garbage collection. The operator's
+`sandbox-science-artifacts transfers` releases a reservation only once its project has
+no live run or recent transfer, completing its publication when it still can; it never
+removes content ([held reservations](../ARTIFACTS.md#held-reservations)). Neither
+ordinary container teardown nor quota exhaustion removes retained artifacts.
 Backups include the database and its adjacent blob directory.
 
 `ArtifactInventory.open_content(project, pinned_reference)` yields a verified binary
@@ -41,7 +46,8 @@ limits concurrent downloads and total time. No worker or agent container is need
 Logical quotas charge each retained revision, including legacy SQLite content; a
 reproduction adds no retained revision. Physical storage can additionally include
 legacy mirror bytes and bounded charged orphan/staging transfers. An installed
-blob whose metadata commit fails retains its reservation for explicit recovery.
+blob whose metadata commit fails keeps its reservation charged, orphaned, unless a
+committed revision references the blob.
 Worker capture allows 240 seconds and HTTP publication/content transfer 300 seconds.
 
 ## Kubernetes object-store increment (2026-10-20)
@@ -103,9 +109,11 @@ at most 100 MiB before reading its body. These reservations count against the
 existing 2 GiB/project and 8 GiB/overall original-upload retention quotas, with
 1,024 and 4,096 retained-upload count limits. Replays of committed IDs do not
 charge retained bytes/count twice, but still require transfer admission. Unknown
-or installed-but-uncommitted transfers retain their charge; retries must reconcile
+or installed-but-uncommitted transfers retain their charge, orphaned, taking no slot,
+unless a committed upload or revision references their bytes; retries must reconcile
 the original identity and exact bytes rather than clear a hold or replay mutable
-research operations. A live transfer owner cannot be replaced by another request.
+research operations, and a retry takes the orphaned reservation over. A live transfer
+owner cannot be replaced by another request.
 
 Binary HTTP bodies are read in bounded chunks into admitted private scratch, then
 copied into the hash-named blob store after the digest is known. Scratch can peak

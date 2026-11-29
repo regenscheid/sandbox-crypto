@@ -11,7 +11,7 @@ import json
 import stat
 import tomllib
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 import yaml
@@ -1312,3 +1312,92 @@ def test_the_sites_final_review_is_controls_default(tmp_path, mode: str | None) 
     )
     assert control.settings.final_review == (mode or "after")
     assert ("final_review" in _control_json(output)["settings"]) == (mode is not None)
+
+
+@pytest.mark.parametrize("volumes", [False, True])
+def test_the_manager_looks_after_the_runtimes_volumes_only_when_the_bundle_says(
+    tmp_path: Path, volumes: bool
+):
+    values = site_values(tmp_path)
+    bundle = bundle_values()
+    if volumes:
+        bundle["sandboxes"] = {"namespace": "research-runtimes"}
+        bundle["runtime_manager"]["volumes"] = {
+            "keep": 2,
+            "size": "20Gi",
+            "openshell_workspace": "team-a",
+            "kubernetes_api": [{"peer": {"cidr": "192.0.2.30/32"}, "ports": [6443]}],
+        }
+    (tmp_path / "inputs/bundle.toml").write_text(toml.dumps(bundle))
+    output = tmp_path / "out"
+    write(output, plan(*load(site_file(tmp_path, values))))
+    manager = manager_settings.load(output / "secrets/runtime-manager/runtime-manager.json")
+    if not volumes:
+        assert manager.volumes is None
+        return
+    assert manager.volumes is not None
+    assert manager.volumes.namespace == "research-runtimes"
+    assert (manager.volumes.keep, manager.volumes.size) == (2, "20Gi")
+    assert manager.volumes.openshell_workspace == "team-a"
+    assert manager.volumes.longhorn_namespace == "longhorn-system"
+    # The client reads the token and the CA where the bundle mounts them.
+    pod = next(
+        item["spec"]["template"]["spec"]
+        for item in cast(list[Any], render(load_bundle(tmp_path / "inputs/bundle.toml"))["items"])
+        if item["kind"] == "Deployment" and item["metadata"]["name"] == f"{NAME}-runtime-manager"
+    )
+    (mount,) = [
+        mount for mount in pod["containers"][0]["volumeMounts"] if mount["name"] == "kubernetes-api"
+    ]
+    assert manager.volumes.token_file.parent == Path(mount["mountPath"])
+    assert manager.volumes.ca_file.parent == Path(mount["mountPath"])
+
+
+def _volumes_site(tmp_path: Path) -> tuple[manager_settings.ManagerVolumes, list[Any]]:
+    """A site whose bundle has the manager look after the runtime's volumes: the manager's
+    volume settings and the bundle's objects."""
+    values = site_values(tmp_path)
+    bundle = bundle_values()
+    bundle["sandboxes"] = {"namespace": "research-runtimes"}
+    bundle["runtime_manager"]["volumes"] = {
+        "openshell_workspace": "team-a",
+        "kubernetes_api": [{"peer": {"cidr": "192.0.2.30/32"}, "ports": [6443]}],
+    }
+    (tmp_path / "inputs/bundle.toml").write_text(toml.dumps(bundle))
+    output = tmp_path / "out"
+    write(output, plan(*load(site_file(tmp_path, values))))
+    manager = manager_settings.load(output / "secrets/runtime-manager/runtime-manager.json")
+    assert manager.volumes is not None
+    rendered = render(load_bundle(tmp_path / "inputs/bundle.toml"))
+    return manager.volumes, cast(list[Any], rendered["items"])
+
+
+def test_the_manager_knows_its_admission_policy_by_the_bundles_name(tmp_path: Path) -> None:
+    """The manager takes a refusal as the policy's only when it names this instance's policy
+    and its binding (re-check F1): the names the bundle renders."""
+    volumes, items = _volumes_site(tmp_path)
+    (policy,) = [item for item in items if item["kind"] == "ValidatingAdmissionPolicy"]
+    (binding,) = [item for item in items if item["kind"] == "ValidatingAdmissionPolicyBinding"]
+    assert binding["spec"]["policyName"] == policy["metadata"]["name"]
+    assert volumes.admission_policy == policy["metadata"]["name"] == binding["metadata"]["name"]
+
+
+def test_the_manager_checks_the_policy_on_the_claim_the_bundle_gives_it(tmp_path: Path) -> None:
+    """The policy is checked on the manager's own data volume (re-check F2 and F3): the
+    claim the bundle renders and the manager's Pod mounts."""
+    volumes, items = _volumes_site(tmp_path)
+    (claim,) = [
+        item
+        for item in items
+        if item["kind"] == "PersistentVolumeClaim"
+        and item["metadata"]["name"] == volumes.manager_claim
+    ]
+    assert claim["metadata"]["namespace"] == volumes.manager_namespace
+    pod = next(
+        item["spec"]["template"]["spec"]
+        for item in items
+        if item["kind"] == "Deployment" and item["metadata"]["name"] == f"{NAME}-runtime-manager"
+    )
+    assert {"name": "data", "persistentVolumeClaim": {"claimName": volumes.manager_claim}} in pod[
+        "volumes"
+    ]

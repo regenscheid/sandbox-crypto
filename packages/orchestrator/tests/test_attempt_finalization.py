@@ -11,6 +11,7 @@ import pytest
 from sandbox_science.contracts import ErrorKind
 from sandbox_science.orchestrator.context.agent import AgentContext
 from sandbox_science.orchestrator.continuity.child_settlement import ChildSettlement
+from sandbox_science.orchestrator.delegation.outcome import FAILURE_OBSTACLE
 from sandbox_science.orchestrator.finalization import AttemptFinalizer, record_and_acknowledge
 from sandbox_science.orchestrator.harness import Finished
 from sandbox_science.orchestrator.hooks import TurnHook
@@ -144,7 +145,13 @@ async def test_durable_failures_preserve_evidence_and_retain_kernels(
             assert result.record.receipted
             assert result.child is not None
             assert result.child.stopped == "persistence_error"
-            assert result.child.result is None
+            # The result it submitted is kept, marked as a failed run's (PD-19 as amended
+            # 2026-11-28), never advertised as returned.
+            assert result.child.result is not None
+            assert result.child.result["obstacle"] == FAILURE_OBSTACLE.format(
+                stop="persistence_error"
+            )
+            assert result.child.result["verdict"] == "inconclusive"
             assert result.child.final_text == outcome.final_text
             assert result.cleanup == "retained"
             assert len(errors) == 1
@@ -211,7 +218,9 @@ async def test_cancellation_during_acknowledgement_keeps_saved_evidence_unconfir
         await settlement.drain("p", "s")
         kept = records.get("p", "s", child.delegation_id)
         assert kept.stopped == "persistence_error"
-        assert kept.result is None
+        # Kept, marked as a failed run's (PD-19 as amended 2026-11-28).
+        assert kept.result is not None
+        assert kept.result["obstacle"] == FAILURE_OBSTACLE.format(stop="persistence_error")
     finally:
         documents.close()
         state.projects.close()

@@ -671,15 +671,18 @@ class Archive:
         limit: int = PAGE,
         kinds: Sequence[str] = (),
         main_only: bool = False,
+        source: str | None = None,
         max_bytes: int = METADATA_BYTES,
     ) -> list[Archived]:
         """The session's messages from position ``start`` to ``end``, in order, at most
-        ``limit`` of them; with ``run``, that run's alone. Kind/parent filters apply
-        before loading payloads, including native provider messages."""
+        ``limit`` of them; with ``run``, that run's alone; with ``source``, those of that
+        tool or notice source alone. Kind/parent/source filters apply before loading
+        payloads, including native provider messages."""
         if run is not None and runs is not None:
             raise ValueError("choose one run scope")
         kinds_sql = f" AND kind IN ({','.join('?' for _ in kinds)})" if kinds else ""
         runs_sql = " AND run IN (SELECT value FROM json_each(?))" if runs is not None else ""
+        kinds_sql += " AND source = ?" if source is not None else ""
         with self.control.read() as tx:
             rows = tx.sql.execute(
                 "SELECT message_id FROM archive_messages "  # noqa: S608 - fixed kind placeholders
@@ -702,6 +705,7 @@ class Archive:
                     main_only,
                     *((json.dumps(runs),) if runs is not None else ()),
                     *kinds,
+                    *((source,) if source is not None else ()),
                     max(1, min(limit, PAGE)),
                 ),
             ).fetchall()
@@ -714,6 +718,19 @@ class Archive:
                 raise WorkingMemoryLimitError("archive page exceeds the bounded read limit")
             found.append(message)
         return found
+
+    def began(self, project: str, session: str, run: str) -> bool:
+        """Whether ``run`` kept a message of its loop's own here: its loop began, and what
+        it did is in its archive, as its task is. The view's blocks, a state block, spill
+        or fold record, are not its loop's: its preparation archives them before the loop
+        begins, as a reopened task's view of its earlier work."""
+        with self.control.read() as tx:
+            found = tx.sql.execute(
+                "SELECT 1 FROM archive_messages WHERE project = ? AND session = ? AND run = ? "
+                "AND kind NOT IN ('state_block','spill','fold') LIMIT 1",
+                (project, session, run),
+            ).fetchone()
+        return found is not None
 
     def message_infos(
         self,
@@ -784,6 +801,7 @@ class Archive:
         end: int | None = None,
         kinds: Sequence[str] = (),
         main_only: bool = False,
+        source: str | None = None,
         max_message_bytes: int = METADATA_BYTES,
     ) -> Iterator[Archived]:
         """Scan scoped evidence one payload at a time, without a held read transaction."""
@@ -795,6 +813,7 @@ class Archive:
             end=end,
             kinds=kinds,
             main_only=main_only,
+            source=source,
             limit=1,
             max_bytes=max_message_bytes,
         ):

@@ -59,9 +59,9 @@ export function whoText(entry: ArtifactEntry): string {
 export function keptText(entry: ArtifactEntry): string {
   if (entry.deleted) return 'deleted';
   if (entry.content_retained) return '';
-  return entry.content_note === 'quota'
-    ? 'bytes not kept: the storage budget was full'
-    : 'bytes not kept: too large';
+  if (entry.content_note === 'quota') return 'bytes not kept: the storage budget was full';
+  if (entry.content_note === 'admission') return 'bytes not kept: no transfer slot was free';
+  return 'bytes not kept: too large';
 }
 
 /** The type column: a tombstone has none. */

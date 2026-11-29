@@ -91,6 +91,12 @@ message and its details. Any status may follow any other: work the user pauses i
 `blocked` and goes back to `in_progress` when it resumes. The per-plan progress cursor is monotonic; each step's CAS cursor is
 the sequence of its latest assertion, so unrelated steps can advance independently.
 
+`progress_steps` records several steps' assertions, in order, in one transaction against
+one plan version and status revision (at most 16 steps, each once). Each assertion is
+checked as `progress` checks it, by its own step cursor, and gets its own progress record
+and event; all events carry the call's operation ID and request hash, and the receipt is
+the last one's. A refused assertion refuses the whole change, named by its place and step.
+
 The optional `expected_status_revision` on `progress` enters the operation digest
 and is checked inside the same write transaction. An adapter that checks `active`
 must supply it to detect a concurrent transition to `draft`. Omission is an internal-core choice and provides no atomic
@@ -116,7 +122,10 @@ that the draft specification was previously approved with these exact fields.
 
 All current steps must have a matching current-intent assertion in a terminal
 status. `achieved` additionally requires every current step `completed` and no
-remaining work. Other outcomes require nonempty remaining work. `abandoned` is a
+remaining work. Other outcomes require nonempty remaining work, each item a text; the
+MAIN plan tools take each item an agent gives up as its account, what was tried with
+each attempt's limit and who set it and at least one other method, and keep it as that
+text (PD-10, [plan tools](ORCHESTRATOR-PROMPTS.md)). `abandoned` is a
 separate terminal workflow state with an attributed reason and retained progress;
 it carries no implicit success outcome. Terminal plans cannot receive further
 body/progress/status mutations; another plan is an explicit new publication.
@@ -143,7 +152,7 @@ status alone into approval or execution authority.
 
 ## Bounded reads, retention and failures
 
-Public internal methods are `publish`, `revise`, `progress`, `set_status`, `summary`,
+Public internal methods are `publish`, `revise`, `progress`, `progress_steps`, `set_status`, `summary`,
 `current`, `compact_current`, `version`, `history`, `events`, `pinned` (a handle that
 also refuses a session closed and opened again) and `has_records`. `summary` returns a small current
 reference, workflow/status/progress/event cursors, goal-outcome tag and last

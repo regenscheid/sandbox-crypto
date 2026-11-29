@@ -134,6 +134,36 @@ describe('what the reviews panel says, after review', () => {
         "The session's work since its last review waits for one review, which starts at the " +
         'next run once calls are left.',
     );
+    // CR-42 as amended: a re-check waits for every call it may make, and says so; work
+    // that took its place once then leaves it those calls.
+    const hour = { reason: 'calls_per_hour', calls: 225, limit: 240, since: 1791990000 };
+    expect(waitingText({ ...hour, type: 'confirmation', needed: 24 })).toBe(
+      `The project's reviewer used 225 of its 240 calls in the hour before ${when(1791990000)}. ` +
+        "A re-check of the session's findings waits for the 24 calls it may make, and starts " +
+        "at the next run once they are left; the session's work is reviewed in its place at " +
+        'most once meanwhile.',
+    );
+    // The session's work its reservation holds back is said too, with its own time.
+    expect(
+      waitingText({
+        ...hour,
+        type: 'confirmation',
+        needed: 24,
+        work: { since: 1791990060, needed: 36, reserved: 24 },
+      }),
+    ).toBe(
+      `The project's reviewer used 225 of its 240 calls in the hour before ${when(1791990000)}. ` +
+        "A re-check of the session's findings waits for the 24 calls it may make, and starts " +
+        "at the next run once they are left; the session's work is reviewed in its place at " +
+        `most once meanwhile. The session's work has waited behind it since ${when(1791990060)}, ` +
+        "needing 36 calls with the re-check's; once it has waited 30 minutes, one review of " +
+        'it starts on its own calls.',
+    );
+    expect(waitingText({ ...hour, type: 'checkpoint', needed: 48, reserved: 24 })).toBe(
+      `The project's reviewer used 225 of its 240 calls in the hour before ${when(1791990000)}. ` +
+        "The session's work since its last review waits for one review, which starts at the " +
+        'next run once calls are left, with 24 of them left for the re-check waiting before it.',
+    );
     // Lab 43's B6: with no reviewer configured, the list says reviews are off, once.
     expect(offText({ reason: 'No reviewer model is configured.', since: 1791990000 })).toBe(
       `No reviewer model is configured. (since ${when(1791990000)})`,

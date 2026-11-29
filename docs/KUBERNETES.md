@@ -284,6 +284,11 @@ no ephemeral workspace (a sandbox's driver configuration names only placement,
 containers and existing claims), so job sandboxes and child environments get the
 research class too, and with a class that retains volumes each leaves a Released
 volume that `cleanup` names and deletes ([job sandboxes](specs/job-sandboxes.md), JS-26).
+So does the agent runtime's sandbox at each replace: with `[runtime_manager.volumes]`
+the runtime manager keeps the newest previous runtime volume, deletes the older ones once
+the new runtime runs, and checks a new one's room before each create; without it, they
+are `cleanup`'s too (`--without-checkpoint`: a runtime volume holds only replaceable
+scratch and configuration).
 
 The seed init container mounts the claim at `/mnt/openshell-workspace`, leaving
 image `/sandbox` visible as the source. The [pinned seed algorithm (v0.1.3 source; not re-read for v0.1.7 or v0.1.10)](https://github.com/NVIDIA/OpenShell/blob/e1f3c82caa3ed3b65de22889ae7ef32a774878ef/crates/openshell-sandbox/src/main.rs#L1669)

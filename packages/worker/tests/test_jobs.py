@@ -248,10 +248,12 @@ def cell(operation: str, code: str, run: str | None = None) -> CellRequest:
 
 
 @pytest.mark.asyncio
-async def test_a_runs_close_stops_its_kernel_only(jobs: ExecutionManager) -> None:
+async def test_a_runs_close_stops_its_kernel_only(jobs: ExecutionManager, tmp_path: Path) -> None:
     """A delegated run's end closes its own kernels (PD-37): the session's job keeps
     running to its end, and the session's kernel keeps its state and generation."""
-    job, _ = await jobs.submit(request("sweep", "printf running; sleep 2; printf done"))
+    gate = tmp_path / "go"  # the job ends only once the run's close has been seen
+    script = f"printf running; while [ ! -e {gate} ]; do sleep 0.05; done; printf done"
+    job, _ = await jobs.submit(request("sweep", script))
     await running(jobs, job.execution_id)
     session, _ = await jobs.submit(cell("session", "kept = 1"))
     before = (await jobs.wait(session.execution_id)).kernel
@@ -260,6 +262,7 @@ async def test_a_runs_close_stops_its_kernel_only(jobs: ExecutionManager) -> Non
     closed = await jobs.close_session(SessionCloseRequest(context=CONTEXT, run="r1"))
     assert [kernel.run for kernel in closed.kernels] == ["r1"]
     assert jobs.get(job.execution_id).state is ExecutionState.RUNNING
+    gate.touch()
     ended = await jobs.wait(job.execution_id)
     assert ended.state is ExecutionState.SUCCEEDED
     assert ended.result is not None
@@ -519,9 +522,7 @@ async def test_cancelling_pump_waits_for_actual_log_write(
     stream = asyncio.StreamReader()
     stream.feed_data(b"recorded")
     stream.feed_eof()
-    pump = asyncio.create_task(
-        instance.pump("exe", stream, executor.Capture("stdout", 1024), descriptor)
-    )
+    pump = asyncio.create_task(instance.pump(stream, executor.Capture("stdout", 1024), descriptor))
     try:
         assert await asyncio.to_thread(started.wait, 5)
         pump.cancel()

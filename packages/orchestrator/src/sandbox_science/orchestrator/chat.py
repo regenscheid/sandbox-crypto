@@ -34,6 +34,7 @@ import secrets
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from datetime import datetime
 from typing import Any, Final, cast
 
@@ -41,11 +42,13 @@ from pydantic import JsonValue
 
 from sandbox_science.contracts import SYSTEM_CLOCK, Clock, ExecutionContext, wait_or_sleep
 
-from .aio import threaded
+from .aio import owned, threaded
+from .context.history.archive import body
 from .control import ControlError
-from .control.errors import CONFLICT
-from .hooks import Closing, Effect, Notice, Point, Refusal, RunView, TurnHook
-from .notices import PLATFORM_INPUT, REDELIVERED
+from .control.errors import CONFLICT, LAPSED, store_trouble
+from .hooks import SALVAGED, Closing, Effect, Notice, Point, Refusal, RunView, TurnHook
+from .notices import PLANS, PLATFORM_INPUT, REDELIVERED, REVIEW_COUNTS, Framing
+from .plan_tools import Plans
 from .projects import ModelUsage, RunRecord
 from .purpose import purpose_of, without
 from .run_timing import TIMING_KEYS
@@ -71,6 +74,9 @@ ANSWER_TOKENS: Final = 4096
 """The answer a call is allowed for when its cost is estimated before it is made."""
 TEXT_CHARS: Final = 16_000
 """The longest text an event keeps whole: longer text keeps its head and tail."""
+_LOSE: ContextVar[Callable[[], None] | None] = ContextVar("lose_lease", default=None)
+"""Stops the run that holds the session lease it is in as its lease loop would on a
+lost lease (RS-5): a check that finds the session taken first stops it the same way."""
 
 
 class RunChat:
@@ -189,12 +195,33 @@ class RunChat:
                 },
             )
 
+    async def worker_away(self, since: datetime | None, until: datetime | None) -> None:
+        """The worker stopped answering at ``since``, and the run waits for it until
+        ``until``; or it answers again (``None``)."""
+        if since is None:
+            await self.write("waiting", {"worker": None})
+        else:
+            await self.write(
+                "waiting",
+                {
+                    "worker": "unreachable",
+                    "since": since.isoformat(),
+                    "until": until.isoformat() if until is not None else None,
+                },
+            )
+
     async def waiting(self, wait: dict[str, object] | None) -> None:
         """A job wait began, or ended (``None``)."""
         if wait is None:
             await self.write("waiting", {"job_ids": None, "mode": None})
         else:
             await self.write("waiting", {"job_ids": wait["job_ids"], "mode": wait["mode"]})
+
+
+def salvage_of(record: RunRecord) -> dict[str, JsonValue]:
+    """What a ``stopped`` event says of a record kept without what did not validate."""
+    found = record.summaries.get(SALVAGED)
+    return {SALVAGED: found} if isinstance(found, dict) else {}
 
 
 async def _held(chat: RunChat) -> bool:
@@ -274,6 +301,8 @@ class UserMessages(TurnHook):
         if effect in ("read", "cancel") or await _held(self.chat):
             return None
         self.lost = True
+        if (lose := _LOSE.get()) is not None:
+            lose()  # the run stops as a lost lease stops it, after this refusal
         return Refusal(CONFLICT, f"run {self.chat.run} no longer holds its session")
 
     async def acknowledge(self, record: RunRecord) -> None:
@@ -331,12 +360,22 @@ def _notice(message: ChatMessage, shown: Mapping[str, str]) -> Notice:
 
 HELD: Final = "The agent's answer is being reviewed; it is shown when the review ends."
 """The run's event for a closing answer kept from the user while its final review runs."""
+WENT_ON: Final = (
+    "The agent answered while the session plan has steps it can still work, so the run "
+    "goes on with them."
+)
+"""The run's event for a plans notice that carried the run past an answer
+(``plan_tools.Plans.goes_on``): the answer was a message, not the run's end."""
 HOLD_ENDED: Final = (
     "The review did not finish within the hold's limit; this is the agent's answer as it "
     "was before the review."
 )
 """The run's event before an answer ``hold``'s limit released while the agent answered
 its review's findings (CR-48)."""
+UNNAMED_NOTICES: Final[tuple[Framing, ...]] = (PLANS, REVIEW_COUNTS)
+"""The notices that name no IDs, the plan and the review counts, which the run's events
+record each time the run is given one, by their framing (``source`` its ID), so that
+they can be counted."""
 
 
 class EventLog(TurnHook):
@@ -386,10 +425,13 @@ class EventLog(TurnHook):
         )
 
     async def acknowledge(self, record: RunRecord) -> None:
-        await self._catch_up(record.messages, record.usage, record.tools, {}, None)
+        # A record whose calls only its stored history keeps has none inline: an empty
+        # list, as its messages are, or None as no writer makes it now.
+        usage = record.usage or ()
+        await self._catch_up(record.messages, usage, record.tools, {}, None)
         kept, self.kept = self.kept, None
         if kept is not None and record.answer is not None and kept.get("content") == record.answer:
-            await self._reply(kept, record.usage)
+            await self._reply(kept, usage)
         await self.chat.write(
             "stopped",
             {
@@ -398,6 +440,7 @@ class EventLog(TurnHook):
                 "failure": record.failure,
                 "final_text": record.final_text,
                 "record": self.chat.run,
+                **salvage_of(record),
             },
         )
 
@@ -449,6 +492,9 @@ class EventLog(TurnHook):
                 for message_id in new:
                     text = chat.texts.get(message_id, "")
                     await chat.write("user", {"message_id": message_id, "text": text})
+            elif source == Plans.name:
+                # The plan carried the run past an answer, which the user has seen already.
+                await chat.write("notice", {"source": source, "ids": new, "text": WENT_ON})
             else:
                 await chat.write("notice", {"source": source, "ids": new})
         if self.kept is not None and run is not None and not run.holding:
@@ -478,6 +524,17 @@ class EventLog(TurnHook):
                 return
             if message.get("role") == "assistant":
                 await self._reply(message, usage)
+            elif message.get("role") == "user":
+                content = message.get("content")
+                said = body(content) if isinstance(content, str) else ""
+                found = next(
+                    (framing for framing in UNNAMED_NOTICES if said.startswith(framing.text)),
+                    None,
+                )
+                if found is not None:
+                    await chat.write(
+                        "notice", {"source": found.id, "ids": [], "framing": found.version}
+                    )
             elif message.get("role") == "tool":
                 record: Mapping[str, Any] = tools[self.calls] if self.calls < len(tools) else {}
                 self.calls += 1
@@ -604,13 +661,17 @@ async def session_lease(
     A lease is lost when another holder took the session, or when no renewal succeeded
     for half the lease's time, by the monotonic clock or by wall time (a suspend stops
     the one, not the lease's expiry). The run then stops: the task that holds the lease
-    is cancelled, and leaving raises ``conflict``.
+    is cancelled, and leaving raises ``conflict``, or ``lapsed`` when the store refused
+    the renewals since the last that went through (``store_trouble``): a transient loss,
+    which the run service marks for automatic recovery to retry (D100).
     """
     holder = secrets.token_hex(16)
     project, session = context.project_id, context.session_id
     await threaded(state.acquire, project, session, run, holder)
     owner = asyncio.current_task()
     stopping, lost = asyncio.Event(), asyncio.Event()
+    lapsed: list[BaseException] = []
+    """The store's refusal of the last renewal, when the lease ended for want of one."""
 
     def overdue(renewed: float, wall: datetime) -> bool:
         # Wall time too: a suspend stops the monotonic clock, not the lease's expiry.
@@ -619,25 +680,46 @@ async def session_lease(
 
     async def renewals() -> None:
         renewed, wall = clock.monotonic(), clock.now()
+        refused: BaseException | None = None  # the last renewal's failure, since one went through
         while not await wait_or_sleep(clock, stopping, state.lease_seconds / 4):
-            taken = overdue(renewed, wall)
-            if not taken:
+            if not overdue(renewed, wall):
                 try:
                     await threaded(state.renew, project, session, holder)
-                    renewed, wall = clock.monotonic(), clock.now()
+                    renewed, wall, refused = clock.monotonic(), clock.now(), None
                     continue
                 except ControlError as error:
-                    taken = error.kind == CONFLICT
                     _log.warning("the lease of run %s was not renewed: %s", run, error.message)
-                except Exception:
+                    if error.kind == CONFLICT:  # another holder took the session
+                        lose()
+                        return
+                    refused = error
+                except Exception as error:
+                    refused = error
                     _log.exception("the lease of run %s was not renewed", run)
-            if taken or overdue(renewed, wall):
-                _log.error("run %s lost the lease of session %s; it stops", run, session)
-                lost.set()
-                if owner is not None:
-                    owner.cancel()
+            if overdue(renewed, wall):
+                # The store's refusals since the last renewal lapsed it; anything else, or
+                # no renewal tried (a suspend), lost it.
+                lose(refused if refused is not None and store_trouble(refused) else None)
                 return
 
+    def lose(refusal: BaseException | None = None) -> None:
+        """Stop the run: its session was taken, or, with the store's ``refusal`` of its
+        renewals, its lease lapsed."""
+        if not lost.is_set():
+            if refusal is None:
+                _log.error("run %s lost the lease of session %s; it stops", run, session)
+            else:
+                lapsed.append(refusal)
+                _log.error(
+                    "the control store refused the lease renewals of run %s of session %s: "
+                    "it stops, for automatic recovery to retry",
+                    run, session,
+                )  # fmt: skip
+            lost.set()
+            if owner is not None:
+                owner.cancel()
+
+    token = _LOSE.set(lose)
     renewing = asyncio.create_task(renewals())
     try:
         yield
@@ -645,11 +727,22 @@ async def session_lease(
         if not lost.is_set() or owner is None:
             raise
         owner.uncancel()
+        if lapsed:
+            raise ControlError(
+                LAPSED,
+                f"run {run} stopped: the control store refused the renewals of its lease of "
+                f"session {session!r} ({lapsed[0]})",
+            ) from None
         raise ControlError(
             CONFLICT, f"run {run} lost the lease of session {session!r} and stopped"
         ) from None
     finally:
+        _LOSE.reset(token)
         stopping.set()
-        with contextlib.suppress(Exception):
-            await renewing
-        await threaded(state.release, project, session, holder)
+        try:
+            # Owned: a holder cancelled as it leaves, as a stopping service cancels a run
+            # that is just ending, still waits for the renewal and releases the lease.
+            with contextlib.suppress(Exception):
+                await owned(renewing)
+        finally:
+            await threaded(state.release, project, session, holder)

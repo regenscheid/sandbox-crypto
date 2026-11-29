@@ -5,23 +5,37 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import stat
 import tomllib
 from pathlib import Path
+from typing import Any
 
 import pytest
 from pydantic import ValidationError
 
 from sandbox_science.launcher import toml, unit
-from sandbox_science.launcher.kubernetes_bundle import notices, render
+from sandbox_science.launcher.kubernetes_bundle import (
+    RUNTIME_CLAIM,
+    SERVICE_ACCOUNT,
+    notices,
+    render,
+)
 from sandbox_science.launcher.kubernetes_cli import main, write_bundle
 from sandbox_science.launcher.kubernetes_config import (
+    RUNTIME_VOLUME_POLICY_MESSAGE,
     BundleConfig,
     BundleError,
     load,
     projected_files,
     skipped_checks,
 )
+from sandbox_science.launcher.runtime_manager.settings import (
+    SERVICE_ACCOUNT as MANAGER_SERVICE_ACCOUNT,
+)
+from sandbox_science.launcher.runtime_manager.settings import ManagerVolumes
+
+from .cluster_support import POLICY_MESSAGE as FAKE_POLICY_MESSAGE
 
 
 def values() -> dict:
@@ -1550,12 +1564,16 @@ def instance(name: str, namespace: str, *, ingress: bool = False) -> list[dict]:
     if ingress:
         data["ingress"]["workspace_host"] = f"workspace.{name}.{namespace}.test"
         data["ingress"]["preview_host"] = f"preview.{name}.{namespace}.test"
+    # Both instances look after their runtime's volumes in one shared sandbox namespace.
+    data["sandboxes"] = {"namespace": "research-runtimes"}
+    data["runtime_manager"]["volumes"] = {"kubernetes_api": [API_SERVER]}
     return objects(configured(data))
 
 
 def identity(item: dict) -> tuple[str, str, str]:
+    """An object's kind, namespace (none for a cluster-wide one) and name."""
     metadata = item["metadata"]
-    return item["kind"], metadata["namespace"], metadata["name"]
+    return item["kind"], metadata.get("namespace", ""), metadata["name"]
 
 
 def secret_names(deployment: dict) -> set[str]:
@@ -1575,6 +1593,8 @@ def selected(policy_spec_or_selector: dict) -> dict[str, str]:
         (("research", "shared"), ("research-pool", "shared")),
         (("research", "shared"), ("research-runtime", "shared")),
         (("research-app", "shared"), ("research", "shared")),
+        # Joined by "-", namespace and name would make one name of these two.
+        (("research-b", "shared"), ("b", "shared-research")),
     ],
 )
 @pytest.mark.parametrize("ingress", [False, True])
@@ -2483,3 +2503,361 @@ def test_with_a_cache_the_middleware_and_the_cache_get_the_attribution_key(cache
     if cache:
         assert "cache-attribution.key" in sources["cache-source"]
     assert "cache-attribution.key" not in sources["worker-source"]
+
+
+# The runtime's workspace volumes: the manager's one, opt-in, Kubernetes authority
+
+API_SERVER = {"peer": {"cidr": "192.0.2.30/32"}, "ports": [6443]}
+
+
+def with_volumes(**changes: object) -> dict:
+    data = values()
+    data["sandboxes"] = {"namespace": "research-runtimes"}
+    data["runtime_manager"]["volumes"] = {"kubernetes_api": [API_SERVER], **changes}
+    return data
+
+
+def kinds(items: list[dict], kind: str) -> list[dict]:
+    return [item for item in items if item["kind"] == kind]
+
+
+def test_runtime_volumes_give_the_manager_alone_a_narrow_kubernetes_authority():
+    items = objects(configured(with_volumes()))
+    (account,) = kinds(items, "ServiceAccount")
+    assert account["metadata"] == {
+        "name": "research-runtime-manager",
+        "namespace": "research-test",
+        "labels": account["metadata"]["labels"],
+    }
+    assert account["automountServiceAccountToken"] is False
+    roles = {item["metadata"]["namespace"]: item["rules"] for item in kinds(items, "Role")}
+    read = ["get", "list"]
+    # No Pod or Job: neither decides a volume, and their specs carry literal values.
+    assert roles == {
+        "research-runtimes": [
+            {"apiGroups": [""], "resources": ["persistentvolumeclaims"], "verbs": read},
+            {"apiGroups": ["agents.x-k8s.io"], "resources": ["sandboxes"], "verbs": read},
+        ],
+        "longhorn-system": [
+            {"apiGroups": ["longhorn.io"], "resources": ["nodes"], "verbs": read},
+            {
+                "apiGroups": ["longhorn.io"],
+                "resources": ["settings"],
+                "resourceNames": [
+                    "storage-over-provisioning-percentage",
+                    "storage-minimal-available-percentage",
+                ],
+                "verbs": ["get"],
+            },
+        ],
+    }
+    assert {item["metadata"]["name"] for item in kinds(items, "Role")} == {
+        "research-test.research.runtime-volumes"
+    }
+    (cluster_role,) = kinds(items, "ClusterRole")
+    assert cluster_role["metadata"]["name"] == "research-test.research.runtime-volumes"
+    assert "namespace" not in cluster_role["metadata"]
+    assert cluster_role["rules"] == [
+        {"apiGroups": [""], "resources": ["persistentvolumes"], "verbs": [*read, "patch"]},
+        {"apiGroups": [""], "resources": ["nodes"], "verbs": read},
+        {"apiGroups": ["node.k8s.io"], "resources": ["runtimeclasses"], "verbs": ["get"]},
+    ]
+    subject = {
+        "kind": "ServiceAccount",
+        "name": "research-runtime-manager",
+        "namespace": "research-test",
+    }
+    bindings = [*kinds(items, "RoleBinding"), *kinds(items, "ClusterRoleBinding")]
+    assert len(bindings) == 3
+    assert all(binding["subjects"] == [subject] for binding in bindings)
+    assert {binding["roleRef"]["name"] for binding in bindings} == {
+        "research-test.research.runtime-volumes"
+    }
+    assert {binding["metadata"]["name"] for binding in bindings} == {
+        "research-test.research.runtime-volumes"
+    }
+    # The one write verb anywhere is the PV patch.
+    writes = {
+        verb
+        for role in [*kinds(items, "Role"), cluster_role]
+        for rule in role["rules"]
+        for verb in rule["verbs"]
+    } - {"get", "list"}
+    assert writes == {"patch"}
+    assert {item["apiVersion"] for item in [*kinds(items, "Role"), *bindings, cluster_role]} == {
+        "rbac.authorization.k8s.io/v1"
+    }
+    # Applied before the Deployment that names it.
+    assert items.index(account) < items.index(
+        named(items, "Deployment", "research-runtime-manager")
+    )
+    manager = pod(items, "runtime-manager")
+    assert manager["serviceAccountName"] == "research-runtime-manager"
+    assert manager["automountServiceAccountToken"] is False
+    (volume,) = [volume for volume in manager["volumes"] if volume["name"] == "kubernetes-api"]
+    sources = volume["projected"]["sources"]
+    assert sources[0] == {"serviceAccountToken": {"path": "token", "expirationSeconds": 3600}}
+    assert sources[1]["configMap"]["name"] == "kube-root-ca.crt"
+    (container,) = manager["containers"]
+    assert {
+        "name": "kubernetes-api",
+        "mountPath": str(SERVICE_ACCOUNT),
+        "readOnly": True,
+    } in container["volumeMounts"]
+    for component in ("app", "pool"):
+        spec = pod(items, component)
+        assert "serviceAccountName" not in spec
+        assert all(volume["name"] != "kubernetes-api" for volume in spec["volumes"])
+    egress = _policy("research-runtime-manager", configured(with_volumes()))["egress"]
+    assert {
+        "to": [{"ipBlock": {"cidr": "192.0.2.30/32"}}],
+        "ports": [{"protocol": "TCP", "port": 6443}],
+    } in egress
+
+
+def test_the_admission_policy_binds_the_managers_account_and_denies():
+    """Its rule is checked whole below (``test_the_admission_policy_is_exactly_its_rule``)."""
+    items = objects(configured(with_volumes()))
+    (policy,) = kinds(items, "ValidatingAdmissionPolicy")
+    (binding,) = kinds(items, "ValidatingAdmissionPolicyBinding")
+    assert policy["apiVersion"] == binding["apiVersion"] == "admissionregistration.k8s.io/v1"
+    spec = policy["spec"]
+    assert spec["failurePolicy"] == "Fail"
+    assert spec["matchConditions"] == [
+        {
+            "name": "runtime-manager",
+            "expression": "request.userInfo.username == "
+            '"system:serviceaccount:research-test:research-runtime-manager"',
+        }
+    ]
+    assert binding["spec"] == {
+        "policyName": policy["metadata"]["name"],
+        "validationActions": ["Deny"],
+    }
+    assert re.fullmatch(RUNTIME_CLAIM, "workspace-default--ss-orch-0123456789")
+    assert not re.fullmatch(RUNTIME_CLAIM, "workspace-default--ss-0123456789abcdef")
+    assert not re.fullmatch(RUNTIME_CLAIM, "workspace-a/b--ss-orch-0123456789")
+
+
+def test_without_runtime_volumes_no_pod_has_kubernetes_authority():
+    items = objects()
+    assert not [
+        item
+        for item in items
+        if item["kind"]
+        in (
+            "ServiceAccount",
+            "Role",
+            "RoleBinding",
+            "ClusterRole",
+            "ClusterRoleBinding",
+            "ValidatingAdmissionPolicy",
+            "ValidatingAdmissionPolicyBinding",
+        )
+    ]
+    for component in ("app", "pool", "runtime-manager"):
+        spec = pod(items, component)
+        assert "serviceAccountName" not in spec
+        assert spec["automountServiceAccountToken"] is False
+        assert all("projected" not in volume for volume in spec["volumes"])
+        for container in spec["containers"]:
+            assert all(mount["name"] != "kubernetes-api" for mount in container["volumeMounts"])
+    egress = _policy("research-runtime-manager")["egress"]
+    assert all("ipBlock" not in peer for rule in egress for peer in rule["to"])
+
+
+def test_without_longhorn_no_longhorn_role_is_rendered():
+    items = objects(configured(with_volumes(longhorn_namespace=None)))
+    assert [role["metadata"]["namespace"] for role in kinds(items, "Role")] == ["research-runtimes"]
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"sandboxes": None}, "requires \\[sandboxes\\]"),
+        (
+            {"kubernetes_api": [{"peer": {"cidr": "192.0.2.0/24"}, "ports": [6443]}]},
+            "single addresses",
+        ),
+        (
+            {
+                "kubernetes_api": [
+                    {
+                        "peer": {"namespace_labels": {"kubernetes.io/metadata.name": "default"}},
+                        "ports": [443],
+                    }
+                ]
+            },
+            "single addresses",
+        ),
+        ({"kubernetes_api": []}, "at least 1"),
+        ({"keep": 17}, "less than or equal to 16"),
+        ({"size": "twenty"}, "pattern"),
+    ],
+)
+def test_unsafe_runtime_volume_sections_are_refused(change: dict, message: str):
+    data = with_volumes()
+    if "sandboxes" in change:
+        del data["sandboxes"]
+    else:
+        data["runtime_manager"]["volumes"] |= change
+    with pytest.raises(ValidationError, match=message):
+        configured(data)
+
+
+def test_the_manager_reads_its_token_where_the_bundle_mounts_it():
+    settings = ManagerVolumes(
+        namespace="research-runtimes",
+        admission_policy="research.research.runtime-volumes",
+        manager_namespace="research",
+        manager_claim="research-runtime-manager-data",
+    )
+    assert str(settings.token_file).startswith(SERVICE_ACCOUNT)
+    assert Path(SERVICE_ACCOUNT) == MANAGER_SERVICE_ACCOUNT
+
+
+def test_the_policy_is_applied_before_the_rights_it_narrows():
+    items = objects(configured(with_volumes()))
+    kinds_in_order = [item["kind"] for item in items]
+    first_right = min(
+        kinds_in_order.index(kind)
+        for kind in ("ServiceAccount", "Role", "RoleBinding", "ClusterRole", "ClusterRoleBinding")
+    )
+    assert kinds_in_order.index("ValidatingAdmissionPolicy") < first_right
+    assert kinds_in_order.index("ValidatingAdmissionPolicyBinding") < first_right
+
+
+def test_the_manager_looks_for_the_refusal_the_policy_gives():
+    """The dry run passes only on the policy's own message, which the fake cluster gives too."""
+    (policy,) = kinds(objects(configured(with_volumes())), "ValidatingAdmissionPolicy")
+    (validation,) = policy["spec"]["validations"]
+    assert validation["message"] == RUNTIME_VOLUME_POLICY_MESSAGE == FAKE_POLICY_MESSAGE
+
+
+# The admission policy's rule, whole (review S1, N2)
+
+UNCHANGED_FIELDS = (
+    "metadata.labels",
+    "metadata.annotations",
+    "metadata.finalizers",
+    "metadata.ownerReferences",
+    "spec.accessModes",
+    "spec.storageClassName",
+    "spec.mountOptions",
+    "spec.nodeAffinity",
+    "spec.csi",
+    "spec.volumeAttributesClassName",
+    "spec.claimRef",
+    "spec.capacity",
+)
+RULE = (
+    'request.operation == "UPDATE"',
+    '!has(request.subResource) || request.subResource == ""',
+    'oldObject.status.phase == "Released"',
+    "has(oldObject.spec.claimRef) && has(object.spec.claimRef)",
+    'oldObject.spec.claimRef.namespace == "research-runtimes"',
+    "oldObject.spec.claimRef.name.matches("
+    '"^workspace-[a-z0-9]([-a-z0-9]*[a-z0-9])?--ss-orch-[0-9a-f]{10}$")',
+    'oldObject.spec.persistentVolumeReclaimPolicy == "Retain"',
+    'object.spec.persistentVolumeReclaimPolicy == "Delete"',
+    "!has(oldObject.metadata.annotations)"
+    ' || !("sandbox-science.io/keep" in oldObject.metadata.annotations)',
+    *(
+        "has(dyn(object.spec).capacity) == has(dyn(oldObject.spec).capacity)"
+        " && (!has(dyn(object.spec).capacity)"
+        " || dyn(object.spec).capacity == dyn(oldObject.spec).capacity)"
+        if field == "spec.capacity"
+        else f"has(object.{field}) == has(oldObject.{field})"
+        f" && (!has(object.{field}) || object.{field} == oldObject.{field})"
+        for field in UNCHANGED_FIELDS
+    ),
+)
+"""The rule as the bundle without ``openshell_workspace`` renders it, clause by clause."""
+
+
+def policy_rule(items: list[dict]) -> str:
+    (policy,) = kinds(items, "ValidatingAdmissionPolicy")
+    (validation,) = policy["spec"]["validations"]
+    return validation["expression"]
+
+
+def test_the_admission_policy_is_exactly_its_rule():
+    assert policy_rule(objects(configured(with_volumes()))) == " && ".join(
+        f"({clause})" for clause in RULE
+    )
+
+
+@pytest.mark.parametrize("dropped", range(len(RULE)))
+def test_a_weakened_rule_fails_the_exact_check(monkeypatch: pytest.MonkeyPatch, dropped: int):
+    """Each clause is the exact check's: a rule without any one of them is not the rule."""
+    from sandbox_science.launcher import kubernetes_bundle
+
+    whole = kubernetes_bundle.volume_policy_rule
+
+    def weakened(*arguments: Any) -> tuple[str, ...]:
+        rule = whole(*arguments)
+        return rule[:dropped] + rule[dropped + 1 :]
+
+    monkeypatch.setattr(kubernetes_bundle, "volume_policy_rule", weakened)
+    assert policy_rule(objects(configured(with_volumes()))) != " && ".join(
+        f"({clause})" for clause in RULE
+    )
+
+
+def test_the_capacity_clause_reads_through_dyn_and_no_other_field_does():
+    """The server's schema leaves ``capacity`` unresolved for CEL's type checker, so its clause
+    reads through ``dyn``; the checker can no longer catch a misspelt name there, so the clause
+    is pinned whole. Every other field is read typed."""
+    clauses = tuple(f"({clause})" for clause in RULE)
+    capacity = [clause for clause in clauses if "capacity" in clause]
+    assert capacity == [
+        "(has(dyn(object.spec).capacity) == has(dyn(oldObject.spec).capacity)"
+        " && (!has(dyn(object.spec).capacity)"
+        " || dyn(object.spec).capacity == dyn(oldObject.spec).capacity))"
+    ]
+    assert capacity[0] in policy_rule(objects(configured(with_volumes())))
+    assert [clause for clause in RULE if "dyn(" in clause] == [capacity[0][1:-1]]
+
+
+def test_the_fakes_admission_keeps_the_same_fields_as_the_policy():
+    """The fake cluster's mirror of the rule, which the manager's tests run against, keeps the
+    fields the rendered rule keeps."""
+    from .cluster_support import UNCHANGED
+
+    assert tuple(f"{part}.{field}" for part, field in UNCHANGED) == UNCHANGED_FIELDS
+
+
+def test_the_admission_policy_also_matches_status_updates_and_deletions():
+    (policy,) = kinds(objects(configured(with_volumes())), "ValidatingAdmissionPolicy")
+    assert policy["spec"]["matchConstraints"]["resourceRules"] == [
+        {
+            "apiGroups": [""],
+            "apiVersions": ["v1"],
+            "operations": ["UPDATE", "DELETE"],
+            "resources": ["persistentvolumes", "persistentvolumes/status"],
+        }
+    ]
+
+
+# The instance's OpenShell workspace (review S2)
+
+
+def test_the_policy_pins_the_instances_openshell_workspace():
+    rule = policy_rule(objects(configured(with_volumes(openshell_workspace="team-a"))))
+    pinned = 'oldObject.spec.claimRef.name.matches("^workspace-team-a--ss-orch-[0-9a-f]{10}$")'
+    assert rule == " && ".join(
+        f"({pinned if 'claimRef.name.matches' in clause else clause})" for clause in RULE
+    )
+
+
+@pytest.mark.parametrize("workspace", ["Team", "a--b", "-a", "a_b", "a" * 64])
+def test_an_openshell_workspace_that_is_no_dns_label_is_refused(workspace: str):
+    with pytest.raises(ValidationError):
+        configured(with_volumes(openshell_workspace=workspace))
+
+
+def test_the_runtime_volumes_section_is_noticed_with_what_it_grants():
+    (notice,) = [n for n in notices(configured(with_volumes())) if "runtime_manager.volumes" in n]
+    for said in ("cluster-wide", "patch", "PersistentVolumes", "admission policy", "1.30"):
+        assert said in notice
+    assert not [n for n in notices(configured()) if "runtime_manager.volumes" in n]

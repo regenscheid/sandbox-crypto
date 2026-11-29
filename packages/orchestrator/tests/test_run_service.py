@@ -14,23 +14,27 @@ import contextlib
 import json
 import logging
 import signal
+import sqlite3
 import sys
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
 
-from sandbox_science.contracts import SYSTEM_CLOCK, Clock
+from sandbox_science.contracts import SYSTEM_CLOCK, Clock, wait_or_sleep
+from sandbox_science.orchestrator import chat as chat_module
 from sandbox_science.orchestrator import cli
 from sandbox_science.orchestrator import service as service_module
 from sandbox_science.orchestrator.artifact_publisher import ArtifactPublisher
 from sandbox_science.orchestrator.context.history import Folder, body
+from sandbox_science.orchestrator.continuity.auto_recovery import interruption
 from sandbox_science.orchestrator.continuity.records import WorkRecords
 from sandbox_science.orchestrator.control import ControlError
 from sandbox_science.orchestrator.documents import DocumentStore, store_path
+from sandbox_science.orchestrator.figurechecks import FigureChecks
 from sandbox_science.orchestrator.harness import Harness as Core
 from sandbox_science.orchestrator.harness import Role, Settings, Stores
 from sandbox_science.orchestrator.harness import admit as harness_admit
@@ -150,13 +154,25 @@ def states(harness: Harness) -> dict[str, str]:
 
 
 async def ended(harness: Harness, count: int = 1, *, timeout: float = 45) -> list[RunRecord]:
-    """Wait until the session keeps ``count`` records and the last one's events end."""
+    """Wait until the session keeps ``count`` records and the last one's events end.
+
+    The looks read one store, kept open, a twentieth of a second apart. A look runs on
+    the service's event loop, and opening a store takes the control store's write lock to
+    check its migrations: looks that opened two every 5 ms held up the run they waited
+    for on a loaded machine."""
+    store = ProjectStore(harness.state)
+    state = RunState(store.control)
 
     def done() -> bool:
-        found = names(harness)
-        return len(found) == count and runs(harness).ended(PROJECT, SESSION, found[-1])
+        found = [entry.name for entry in store.runs(PROJECT, SESSION)]
+        return len(found) == count and state.ended(PROJECT, SESSION, found[-1])
 
-    await eventually(done, timeout=timeout, describe=f"{count} run records to end")
+    try:
+        await eventually(
+            done, timeout=timeout, interval=0.05, describe=f"{count} run records to end"
+        )
+    finally:
+        store.close()
     return records(harness)
 
 
@@ -179,7 +195,7 @@ async def test_a_first_message_starts_a_run(harness: Harness) -> None:
         "started",
         "user",
         "model",
-        "notice",  # the pinned model profile is recorded before the response
+        "model_profile",  # the pinned model profile is recorded before the response
         "assistant",
         "stopped",
     ]
@@ -293,7 +309,11 @@ async def test_cancel_during_a_tool_call_saves_a_cancelled_record(harness: Harne
         state.cancel(PROJECT, SESSION, lease.run)
         (record,) = await ended(harness)
     assert (record.stopped, record.failure, record.final_text) == ("cancelled", None, None)
-    assert [t["tool"] for t in record.tools] == ["start_job"]  # the wait never ended
+    # The wait never ended: the Stop's result, which says so, stands for its own (RS-11).
+    assert [(t["tool"], t.get("stopped")) for t in record.tools] == [
+        ("start_job", None),
+        ("wait_jobs", "abandoned"),
+    ]
     stopped = runs(harness).events(PROJECT, SESSION, names(harness)[0])[-1]
     assert stopped.data["stopped"] == "cancelled"
     assert states(harness) == {"m-1": "delivered"}
@@ -566,7 +586,8 @@ async def test_a_cancel_during_a_foreground_tool_call(harness: Harness) -> None:
         state.cancel(PROJECT, SESSION, lease.run)
         (record,) = await ended(harness)
     assert record.stopped == "cancelled"
-    assert record.tools == []  # the call never returned
+    # The call never returned: the Stop's result, which says so, stands for its own (RS-11).
+    assert [(t["tool"], t.get("stopped")) for t in record.tools] == [("shell", "abandoned")]
     assert len(harness.gateway.main) == 1
     assert states(harness) == {"m-1": "delivered"}  # the first call saw it
 
@@ -798,12 +819,36 @@ class Suspended:
         await asyncio.sleep(seconds)
 
 
+class Looks:
+    """The waits of a run's lease loop between its looks at the lease (``session_lease``),
+    held until the test lets them pass: which of the run's checks sees a takeover first,
+    its lease loop's or its next call's, is then the test's choice, not the machine's."""
+
+    def __init__(self) -> None:
+        self.allowed = asyncio.Event()
+
+    async def wait(self, clock: Clock, stopping: asyncio.Event, seconds: float) -> bool:
+        if not self.allowed.is_set():
+            waits = [asyncio.ensure_future(event.wait()) for event in (self.allowed, stopping)]
+            try:
+                await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for waiting in waits:
+                    waiting.cancel()
+                await asyncio.gather(*waits, return_exceptions=True)
+        return await wait_or_sleep(clock, stopping, seconds)
+
+
+@pytest.mark.parametrize("first", ["lease", "call"])
 async def test_a_run_that_lost_its_session_after_a_suspend_makes_no_effect(
-    harness: Harness,
+    harness: Harness, monkeypatch: pytest.MonkeyPatch, first: str
 ) -> None:
-    """RS-5: after a suspend, another holder may take the session; the old run's next
-    effect is refused, and it stops."""
-    wall, gate = Suspended(), Gate()
+    """RS-5, RS-12: after a suspend, another holder may take the session. Whichever of the
+    old run's checks sees that first, its lease loop's next look or its next call's, the
+    run makes no effect, asks its model nothing more, and stops as a run that lost its
+    lease does: ``interrupted``, the cause its work keeps for recovery to read."""
+    wall, gate, looks = Suspended(), Gate(), Looks()
+    monkeypatch.setattr(chat_module, "wait_or_sleep", looks.wait)
     marker = harness.tmp / "after-the-takeover"
     post(harness, "m-1", "Run a command.")
     async with serving(
@@ -819,14 +864,24 @@ async def test_a_run_that_lost_its_session_after_a_suspend_makes_no_effect(
         assert lease is not None
         wall.offset = 30.0  # the machine slept: by wall time the lease expired
         other.acquire(PROJECT, SESSION, "second-run", "second-holder")
+        if first == "lease":
+            looks.allowed.set()  # its lease loop looks while its model call still waits
+            await eventually(lambda: other.ended(PROJECT, SESSION, lease.run), timeout=30)
         gate.release.set()  # the old run's model call returns, asking for a shell command
-        await eventually(lambda: other.ended(PROJECT, SESSION, lease.run), timeout=10)
+        await eventually(lambda: other.ended(PROJECT, SESSION, lease.run), timeout=30)
         stopped = [e.data for e in other.events(PROJECT, SESSION, lease.run) if e.kind == "stopped"]
+        work = WorkRecords(ProjectStore(harness.state).control).for_run(PROJECT, SESSION, lease.run)
         other.release(PROJECT, SESSION, "second-holder")
     assert not marker.exists()
-    assert [data["stopped"] for data in stopped] == ["error"]  # it stopped at the call
-    assert [data["failure"] for data in stopped] == ["harness"]
     assert len(harness.gateway.main) == 1  # and asked its model nothing more
+    assert [(data["stopped"], data["failure"]) for data in stopped] == [("interrupted", None)]
+    assert work is not None
+    assert work.reason == "interrupted"
+    projects = ProjectStore(harness.state)
+    try:  # a session another run took is no transient loss: it waits for the user's Resume
+        assert interruption(projects.control, PROJECT, SESSION, lease.run) is None
+    finally:
+        projects.close()
 
 
 async def test_a_cancel_as_the_run_closes_leaves_its_answer_and_record(
@@ -885,6 +940,187 @@ async def test_a_run_that_stops_for_its_lost_lease_ends_and_backs_off(
     assert [data["stopped"] for data in stopped] == ["interrupted"]
     assert states(harness) == {"m-1": "held"}
     assert names(harness) == []
+
+
+LOCKED = "database is locked"
+"""SQLite's answer to a connection while another holds the store's lock past its wait."""
+
+
+@contextlib.asynccontextmanager
+async def looking(service: RunService) -> AsyncIterator[asyncio.Task[None]]:
+    """``service.serve()`` as a task the test reads: whether it ended, and how."""
+    task = asyncio.create_task(service.serve())
+    try:
+        yield task
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+class FailingLook:
+    """Once ``armed``, the service's next look fails with ``error``'s exception: its read
+    of the dead leases (``RunState.dead``, which nothing but a look reads) raises it."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, error: Callable[[], Exception]) -> None:
+        self.armed = False
+        self.failed = 0
+        """Looks that failed."""
+        self.since = 0
+        """Looks that read the dead leases since the last that failed."""
+        real = RunState.dead
+
+        def dead(state: RunState) -> list[DeadLease]:
+            if self.armed:
+                self.armed = False
+                self.failed, self.since = self.failed + 1, 0
+                raise error()
+            self.since += 1
+            return real(state)
+
+        monkeypatch.setattr(RunState, "dead", dead)
+
+
+def look_warnings(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [r for r in caplog.records if r.getMessage().startswith("a look of the run service")]
+
+
+async def test_a_look_the_locked_store_fails_is_tried_again_as_the_run_goes_on(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A look that meets the control store locked by another connection fails; the
+    service logs it by its class and looks again after a wait, leaving the run in
+    progress alone, which ends as it would have."""
+    gate = Gate()
+    look = FailingLook(monkeypatch, lambda: sqlite3.OperationalError(LOCKED))
+    post(harness, "m-1", "Think hard.")
+    async with (
+        serving(harness, Reply("Thought.", before=gate), serve=False) as service,
+        looking(service) as task,
+    ):
+        await asyncio.wait_for(gate.entered.wait(), 20)
+        look.armed = True  # the run waits for its model; the next look meets the lock
+        await eventually(
+            lambda: task.done() or (look.failed == 1 and look.since >= 2),
+            describe="a look after the one that failed",
+        )
+        assert not task.done(), task  # the failed look did not end the service
+        assert service.health() == {"looks": "ok"}
+        gate.release.set()
+        (record,) = await ended(harness)
+        assert not task.done(), task
+    stops = [
+        e.data["stopped"]
+        for e in runs(harness).events(PROJECT, SESSION, names(harness)[0])
+        if e.kind == "stopped"
+    ]
+    assert (record.final_text, stops) == ("Thought.", ["answered"])
+    assert states(harness) == {"m-1": "delivered"}
+    warned = look_warnings(caplog)
+    assert warned, caplog.records
+    assert f"(OperationalError: {LOCKED}), 1 in a row since" in warned[0].getMessage()
+    assert all(r.exc_info is None for r in warned)  # the store's trouble: no traceback
+
+
+async def test_a_look_that_fails_otherwise_is_logged_and_tried_again(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A look that fails for another reason than the store's, as a bug would make it, is
+    logged with its class and traceback and tried again: the service goes on, and answers
+    the next message."""
+    look = FailingLook(monkeypatch, lambda: RuntimeError("synthetic: a look's own failure"))
+    look.armed = True  # the first look fails
+    async with (
+        serving(harness, Reply("Still here."), serve=False) as service,
+        looking(service) as task,
+    ):
+        await eventually(
+            lambda: task.done() or (look.failed == 1 and look.since >= 2),
+            describe="a look after the one that failed",
+        )
+        assert not task.done(), task  # the failed look did not end the service
+        assert service.health() == {"looks": "ok"}
+        post(harness, "m-1", "Are you still there?")
+        (record,) = await ended(harness)
+        assert not task.done(), task
+    assert record.final_text == "Still here."
+    (warned,) = [r for r in look_warnings(caplog) if "RuntimeError" in r.getMessage()]
+    assert "(RuntimeError: synthetic: a look's own failure), 1 in a row" in warned.getMessage()
+    assert warned.exc_info is not None  # not the store's trouble: its traceback is logged
+
+
+async def test_a_store_locked_as_the_service_starts_holds_it_up_without_ending_it(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The service's start records the figures to check in texts saved before figure
+    checks were built, a change of the control store. One that meets the store locked is
+    tried again as a failed look is: the service goes on, and answers a message."""
+    real, failed = FigureChecks.backfill, []
+
+    def backfill(self: FigureChecks) -> int:
+        if not failed:
+            failed.append(LOCKED)
+            raise sqlite3.OperationalError(LOCKED)
+        return real(self)
+
+    monkeypatch.setattr(FigureChecks, "backfill", backfill)
+    look = FailingLook(monkeypatch, lambda: AssertionError("never armed"))
+    async with (
+        serving(harness, Reply("Started."), serve=False) as service,
+        looking(service) as task,
+    ):
+        await eventually(lambda: task.done() or look.since >= 1, describe="a look")
+        assert not task.done(), task  # the failed start did not end the service
+        assert failed == [LOCKED]
+        post(harness, "m-1", "Did you start?")
+        (record,) = await ended(harness)
+        assert not task.done(), task
+    assert record.final_text == "Started."
+
+
+@pytest.mark.parametrize("failed", [False, True], ids=["between-looks", "after-a-failed-look"])
+async def test_a_cancel_shuts_the_service_down_whatever_its_looks(
+    harness: Harness,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    failed: bool,
+) -> None:
+    """A cancel is a shutdown, between two looks as after one that failed: the service
+    ends, and its run ends ``interrupted`` with what it was offered held, for the user's
+    Resume, not as a transient loss that automatic recovery retries (D100)."""
+    gate = Gate()
+    look = FailingLook(monkeypatch, lambda: sqlite3.OperationalError(LOCKED))
+    post(harness, "m-1", "Take your time.")
+    async with (
+        serving(harness, Reply("never", before=gate), serve=False) as service,
+        looking(service) as task,
+    ):
+        try:
+            await asyncio.wait_for(gate.entered.wait(), 20)
+            lease = runs(harness).lease(PROJECT, SESSION)
+            assert lease is not None
+            if failed:
+                look.armed = True  # the next look meets the lock
+                await eventually(
+                    lambda: task.done() or look_warnings(caplog), describe="the failed look"
+                )
+                assert not task.done(), task  # the failed look did not end the service
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            assert task.cancelled(), task
+        finally:
+            gate.release.set()
+        assert service.lost is None
+    stopped = [
+        e.data for e in runs(harness).events(PROJECT, SESSION, lease.run) if e.kind == "stopped"
+    ]
+    assert [data["stopped"] for data in stopped] == ["interrupted"]
+    assert runs(harness).lease(PROJECT, SESSION) is None
+    assert states(harness) == {"m-1": "held"}
+    projects = ProjectStore(harness.state)
+    try:
+        assert interruption(projects.control, PROJECT, SESSION, lease.run) is None
+    finally:
+        projects.close()
 
 
 async def test_a_research_state_stop_holds_the_messages_until_the_decisions_change(
@@ -982,7 +1218,7 @@ async def test_research_state_hold_covers_more_than_one_input_page(
     for number in range(205):
         post(harness, f"m-{number}", "Review the current decisions.")
     async with serving(harness, Reply("Never sent.")):
-        await ended(harness)
+        await ended(harness, timeout=120)  # a run given 205 inputs takes over 30 s loaded
     first = runs(harness).messages(PROJECT, SESSION)
     second = runs(harness).messages(PROJECT, SESSION, after=first[-1].number)
     assert len(first) + len(second) == 205

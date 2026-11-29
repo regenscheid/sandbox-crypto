@@ -6,14 +6,17 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import hashlib
 import json
 import os
 import platform
 import shlex
+import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -866,6 +869,351 @@ def test_capture_keeps_head_and_tail() -> None:
     assert summary["total_bytes"] == 20
     assert summary["text"].startswith("abcde\n[… 10 bytes omitted …]\n")
     assert summary["text"].endswith("56789")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["shell", "job"])
+async def test_a_commands_output_is_read_whole_while_its_live_output_waits(
+    tmp_path: Path, kind: str
+) -> None:
+    """Shell 5, Jobs 3: the result keeps all that a command printed, and a job's log all
+    of it, though the command's live output cannot be sent until long after the command
+    has ended (a worker that reads the executor slowly, as under load): reading a stream
+    never waits for its live output to be taken, and that output still comes before the
+    end."""
+    gate, release = tmp_path / "go", asyncio.Event()
+    messages: list[dict[str, Any]] = []
+
+    async def send(message: dict[str, Any]) -> None:
+        if message.get("event") == "stream":
+            gate.touch()  # the command prints the rest only once its first line waits here
+            await release.wait()
+        messages.append(message)
+
+    def ended() -> dict[str, Any] | None:
+        return next((m for m in messages if m.get("event") == "end"), None)
+
+    instance = executor.Executor(tmp_path, send)
+    execution = "exe-" + "c" * 24
+    expected = "first\n" + "".join(f"{number}\n" for number in range(1, 15001))
+    script = (
+        f"printf 'first\\n'; while [ ! -e {shlex.quote(str(gate))} ]; do sleep 0.01; done; "
+        "seq 1 15000"
+    )
+    try:
+        await instance.handle(
+            {
+                "id": 0,
+                "op": "package_gate",
+                "incarnation": instance.admission.incarnation,
+                "generation": 0,
+                "mode": "ready",
+                "operation": "",
+                "revision": None,
+            }
+        )
+        request = {"op": kind, "session": "s1", "script": script, "timeout": 60}
+        await instance.handle({"id": 1, **request, "execution": execution, "limit": 1 << 20})
+        running = instance.lifecycle.running[execution]
+
+        def read() -> int:
+            capture = running.captures.get("stdout")
+            return 0 if capture is None else capture.total
+
+        # Held until the executor has read all of it, or has ended the call without.
+        await eventually(lambda: read() == len(expected) or ended(), timeout=60)
+        release.set()
+        end = await eventually(ended, timeout=60)
+        assert end["state"] == "succeeded"
+        assert end["result"]["stdout"] == {
+            "name": "stdout",
+            "text": expected,
+            "total_bytes": len(expected),
+            "truncated": False,
+        }
+        streams = [m for m in messages if m.get("event") == "stream"]
+        assert "".join(m["text"] for m in streams) == expected
+        assert messages.index(end) > max(messages.index(m) for m in streams)
+        if kind == "job":
+            log = tmp_path / "sessions" / "s1" / ".jobs" / execution / "stdout.log"
+            assert log.read_text() == expected
+    finally:
+        release.set()
+        await instance.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_closing_live_output_keeps_its_callers_cancellation_as_it_was() -> None:
+    """A call already cancelled, as at shutdown, stops its live output and still finishes
+    what follows; a cancel while it waits for its live output to be sent goes on."""
+    entered = asyncio.Event()
+
+    async def stalled(execution: str, name: str, text: str) -> None:
+        entered.set()
+        await asyncio.Event().wait()  # a worker that never takes it
+
+    finished: list[str] = []
+
+    async def call(live: executor.LiveOutput, *, at_shutdown: bool) -> None:
+        try:
+            if not at_shutdown:
+                await live.close()  # waits for the stalled send
+            await asyncio.Event().wait()
+        finally:
+            await live.close(send=False)
+            finished.append("finally")
+
+    for at_shutdown in (True, False):
+        live = executor.LiveOutput("exe-live", stalled)
+        live.put("stdout", "some output\n")
+        await asyncio.wait_for(entered.wait(), 5)
+        entered.clear()
+        task = asyncio.create_task(call(live, at_shutdown=at_shutdown))
+        await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert finished == ["finally", "finally"]
+
+
+@pytest.mark.asyncio
+async def test_live_output_that_cannot_be_sent_costs_the_command_nothing(tmp_path: Path) -> None:
+    """Live output is a view: when it cannot be sent, the command runs to its end and its
+    result keeps its output."""
+    messages: list[dict[str, Any]] = []
+
+    async def send(message: dict[str, Any]) -> None:
+        if message.get("event") == "stream":
+            raise ConnectionError("synthetic broken transport")
+        messages.append(message)
+
+    instance = executor.Executor(tmp_path, send)
+    execution = "exe-" + "e" * 24
+    try:
+        await instance.handle(
+            {
+                "id": 0,
+                "op": "package_gate",
+                "incarnation": instance.admission.incarnation,
+                "generation": 0,
+                "mode": "ready",
+                "operation": "",
+                "revision": None,
+            }
+        )
+        script = "printf 'one\\n'; printf 'two\\n'"
+        request = {"op": "shell", "session": "s1", "script": script, "timeout": 60}
+        await instance.handle({"id": 1, **request, "execution": execution, "limit": 4096})
+        end = await eventually(
+            lambda: next((m for m in messages if m.get("event") == "end"), None), timeout=60
+        )
+        assert end["state"] == "succeeded"
+        assert end["result"]["error"] is None
+        assert end["result"]["stdout"]["text"] == "one\ntwo\n"
+    finally:
+        await instance.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_stream_not_read_to_its_end_is_marked_as_cut(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Shell 5, Jobs 3: a stream the executor cannot read to its end within its grace of
+    the command's end, here as the job's log takes no write, is kept as far as it was read
+    and marked as cut, never passed off as whole."""
+    gate, unblock = tmp_path / "go", threading.Event()
+    original = executor.write_log
+
+    def stalled(descriptor: int, data: bytes) -> None:
+        gate.touch()  # the command prints its second line only once this write waits
+        assert unblock.wait(60)
+        original(descriptor, data)
+
+    monkeypatch.setattr(executor, "write_log", stalled)
+    messages: list[dict[str, Any]] = []
+
+    async def send(message: dict[str, Any]) -> None:
+        messages.append(message)
+
+    instance = executor.Executor(tmp_path, send, output_grace=0.1)
+    execution = "exe-" + "d" * 24
+    script = (
+        f"printf 'first\\n'; while [ ! -e {shlex.quote(str(gate))} ]; do sleep 0.01; done; "
+        "printf 'second\\n'"
+    )
+    try:
+        await instance.handle(
+            {
+                "id": 0,
+                "op": "package_gate",
+                "incarnation": instance.admission.incarnation,
+                "generation": 0,
+                "mode": "ready",
+                "operation": "",
+                "revision": None,
+            }
+        )
+        request = {"op": "job", "session": "s1", "script": script, "timeout": 60, "limit": 4096}
+        await instance.handle({"id": 1, **request, "execution": execution})
+        running = instance.lifecycle.running[execution]
+
+        def cut() -> bool:
+            capture = running.captures.get("stdout")
+            return capture is not None and capture.unread is not None
+
+        await eventually(cut, timeout=60)  # given up on, while its first write still waits
+        unblock.set()
+        end = await eventually(
+            lambda: next((m for m in messages if m.get("event") == "end"), None), timeout=60
+        )
+        assert end["state"] == "succeeded"
+        assert end["result"]["stdout"] == {
+            "name": "stdout",
+            "text": "first\n\n[… not read to its end within 0.1 s of the command's end …]\n",
+            "total_bytes": len("first\n"),
+            "truncated": True,
+        }
+        assert end["result"]["stderr"]["truncated"] is False  # read to its end at once
+        log = tmp_path / "sessions" / "s1" / ".jobs" / execution / "stdout.log"
+        assert log.read_text() == "first\n"
+    finally:
+        unblock.set()
+        await instance.shutdown()
+
+
+class Calls:
+    """An executor in this process with its package gate open, and the messages it sent."""
+
+    def __init__(self, root: Path, **options: Any) -> None:
+        self.messages: list[dict[str, Any]] = []
+        self.instance = executor.Executor(root, self._send, **options)
+        self.asked = 0
+
+    async def _send(self, message: dict[str, Any]) -> None:
+        self.messages.append(message)
+
+    async def open(self) -> None:
+        await self.instance.handle(
+            {
+                "id": 0,
+                "op": "package_gate",
+                "incarnation": self.instance.admission.incarnation,
+                "generation": 0,
+                "mode": "ready",
+                "operation": "",
+                "revision": None,
+            }
+        )
+
+    async def end(self, op: str, script: str, timeout: float) -> dict[str, Any]:
+        """Run ``script`` as a shell call or a job, and its end event."""
+        self.asked += 1
+        execution = f"exe-{self.asked:024x}"
+        request = {"op": op, "session": "s1", "script": script, "timeout": timeout}
+        await self.instance.handle({"id": self.asked, **request, "execution": execution})
+        return await eventually(
+            lambda: next(
+                (m for m in self.messages if m.get("event") == "end"
+                 and m["execution"] == execution),
+                None,
+            ),
+            timeout=60,
+        )  # fmt: skip
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("op", ["shell", "job"])
+async def test_a_command_that_leaves_a_process_holding_its_output_ends_with_its_exit(
+    tmp_path: Path, op: str
+) -> None:
+    """Shell 8: a call ends when its command exits, though what it left running holds its
+    output open: that is ended then, the exit code is the command's own, and the output is
+    all the command wrote. A job's leftovers end with the job, and its log is whole."""
+    calls = Calls(tmp_path)
+    pid = tmp_path / "leftover"
+    await calls.open()
+    try:
+        end = await calls.end(op, f"sleep 8 & echo $! > {shlex.quote(str(pid))}; echo hi", 3)
+        result = end["result"]
+        assert (end["state"], result["exit_code"], result["error"]) == ("succeeded", 0, None)
+        assert result["elapsed_seconds"] < 3  # its exit, not its limit
+        assert result["stdout"] == {
+            "name": "stdout", "text": "hi\n", "total_bytes": 3, "truncated": False,
+        }  # fmt: skip
+        assert not _alive(int(pid.read_text()))  # the sleep went with it
+        if op == "job":
+            log = tmp_path / "sessions" / "s1" / ".jobs" / end["execution"] / "stdout.log"
+            assert log.read_text() == "hi\n"
+    finally:
+        await calls.instance.shutdown()
+
+
+ESCAPING_WRITER = (
+    "import ctypes, os, sys, time\n"
+    "ctypes.CDLL(None).prctl(4, 0)\n"  # PR_SET_DUMPABLE: its marks cannot be read
+    "os.setsid()\n"  # and it leaves the call's session
+    "open(sys.argv[1], 'w').write(str(os.getpid()))\n"
+    "for _ in range(600):\n"
+    "    print('tick', flush=True)\n"
+    "    time.sleep(0.05)\n"
+)
+"""A process the call's ending cannot find, that writes to its output for 30 s."""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("leftover", ["found", "escaped"])
+async def test_a_leftover_that_keeps_writing_is_read_within_the_grace_or_marked(
+    tmp_path: Path, leftover: str
+) -> None:
+    """Shell 5, Shell 8: a leftover that goes on writing after its command exited is ended
+    with it when the ending finds it, and what it wrote by then is read whole; one that
+    escaped the ending keeps the output open, which is read until the grace and marked
+    as cut. Either way the call ends with its command, not at its limit."""
+    calls = Calls(tmp_path, output_grace=0.5)
+    pid = tmp_path / "writer"
+    if leftover == "found":
+        loop = "while :; do echo tick; sleep 0.05; done"
+        writer = f"( echo $BASHPID > {shlex.quote(str(pid))}; {loop} ) &"
+    else:
+        program = shlex.quote(ESCAPING_WRITER)
+        writer = f"{shlex.quote(sys.executable)} -I -c {program} {shlex.quote(str(pid))} &"
+    script = f"{writer}\nwhile [ ! -s {shlex.quote(str(pid))} ]; do sleep 0.01; done; echo started"
+    await calls.open()
+    try:
+        end = await calls.end("shell", script, 10)
+        result = end["result"]
+        assert (end["state"], result["exit_code"]) == ("succeeded", 0)
+        assert result["elapsed_seconds"] < 10  # its exit, not its limit
+        text = result["stdout"]["text"]
+        assert "started\n" in text
+        marked = "[… not read to its end within 0.5 s of the command's end …]"
+        if leftover == "found":
+            assert marked not in text
+            assert result["stdout"]["truncated"] is False
+            assert not _alive(int(pid.read_text()))
+        else:
+            assert text.endswith(f"\n{marked}\n")
+            assert result["stdout"]["truncated"] is True
+    finally:
+        if pid.exists() and pid.read_text().strip():
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(int(pid.read_text()), signal.SIGKILL)  # only the case's own writer
+        await calls.instance.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_command_that_runs_past_its_limit_still_times_out(tmp_path: Path) -> None:
+    """Ending a call at its command's exit leaves a command that runs past its limit,
+    leftovers or not, timed out."""
+    calls = Calls(tmp_path)
+    await calls.open()
+    try:
+        end = await calls.end("shell", "sleep 30 & sleep 30", 1)
+        assert end["state"] == "timed_out"
+        assert end["result"]["error"]["kind"] == "timed_out"
+        assert end["result"]["elapsed_seconds"] >= 1
+    finally:
+        await calls.instance.shutdown()
 
 
 def test_the_environments_tools_come_first_on_path(tmp_path: Path) -> None:

@@ -52,7 +52,11 @@ class ProviderCompaction:
         """Never set: the provider's compaction does not stop a run (the harness reads
         it as it reads the fold engine's)."""
         self.events: Callable[[Json], Awaitable[None]] | None = None
+        self.closing: Callable[[], str | None] | None = None
+        """Unread: nothing here folds, so nothing waits for the run's closing."""
         self.refit: Callable[[View], None] | None = None
+        self.unheld: Callable[[View], Sequence[tuple[str, str]]] | None = None
+        """Unread: the view is never rebuilt, so it never takes a skill's body out."""
         self.specs: Callable[[], Sequence[ToolSpec]] = tuple
         self.compactions: list[Json] = []
         self.total = 0

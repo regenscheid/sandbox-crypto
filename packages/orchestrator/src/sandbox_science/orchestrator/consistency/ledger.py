@@ -288,16 +288,30 @@ def context_items(
     return found[:MAX_CONTEXT]
 
 
-def delegation_outcome(store: ReviewStore, project: str, delegation: str) -> Json | None:
+def delegation_outcome(
+    store: ReviewStore, project: str, delegation: str, number: int | None = None
+) -> Json | None:
     """A delegation's outcome as review evidence: what it was asked, how it ended, the
     result the child returned with its verdict and coverage, what the platform saw it
-    read, and its report, the long texts bounded; None when it has not ended."""
+    read, and its report, the long texts bounded; its latest, or with ``number`` that
+    result's, a reopened task's earlier one among them (PD-46); None when it has not
+    ended."""
     with store.documents.control.read() as tx:
-        row = tx.sql.execute(
-            "SELECT kind,brief,ended,stopped,result,report,refused,read_entry,read_proofs,"
-            "alias,models FROM delegations WHERE delegation_id=? AND project_id=?",
-            (delegation, project),
-        ).fetchone()
+        row = (
+            tx.sql.execute(
+                "SELECT kind,brief,ended,stopped,result,report,refused,read_entry,read_proofs,"
+                "alias,models FROM delegations WHERE delegation_id=? AND project_id=?",
+                (delegation, project),
+            ).fetchone()
+            if number is None
+            else tx.sql.execute(
+                "SELECT d.kind,d.brief,r.ended,r.stopped,r.result,r.report,r.refused,"
+                "r.read_entry,r.read_proofs,r.alias,r.models FROM delegation_results r "
+                "JOIN delegations d ON d.delegation_id=r.delegation_id "
+                "WHERE r.delegation_id=? AND r.project_id=? AND r.number=?",
+                (delegation, project, number),
+            ).fetchone()
+        )
     if row is None or row[2] is None:
         return None
     kind, brief, ended, stopped, result, report, refused, read, proofs, alias, models = row
@@ -317,6 +331,8 @@ def delegation_outcome(store: ReviewStore, project: str, delegation: str) -> Jso
         "report": None if report is None else report[:MAX_TEXT],
         "report_clipped": report is not None and len(report) > MAX_TEXT,
     }
+    if number is not None and number > 1:
+        outcome["result_number"] = number
     return outcome if len(dump(outcome).encode()) <= MAX_ITEM_BYTES else None
 
 

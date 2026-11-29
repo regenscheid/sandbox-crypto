@@ -582,11 +582,75 @@ class Alerts(Model):
         return labels
 
 
+KEEP_ANNOTATION = "sandbox-science.io/keep"
+"""On a workspace's PV or PVC: part of a recovery set, never a cleanup candidate."""
+LONGHORN_SETTINGS = (
+    "storage-over-provisioning-percentage",
+    "storage-minimal-available-percentage",
+)
+"""The Longhorn settings the runtime manager counts room with, the only ones it may read."""
+RUNTIME_VOLUME_POLICY_MESSAGE = (
+    "the runtime manager may only set a Released runtime workspace volume's reclaim policy "
+    "to Delete, changing nothing else"
+)
+"""The bundle's admission policy's refusal of the runtime manager's update of a PV, which the
+manager's dry run must meet before it deletes anything (``runtime_manager.volumes``)."""
+
+
+class RuntimeVolumes(Model):
+    """The runtime manager's care of the runtime's workspace volumes (opt-in): it keeps the
+    newest ``keep`` previous ones after each runtime it creates, deletes the older ones, and
+    checks room before each create (``runtime_manager.volumes``). For that its Pod runs as a
+    service account of its own, which the bundle lets read the sandbox namespace's claims
+    and Sandboxes, the cluster's PVs, nodes and RuntimeClasses and Longhorn's nodes and two
+    of its settings, and patch PVs, which an admission policy allows it only to set a
+    Released runtime workspace volume's reclaim policy to Delete."""
+
+    keep: Annotated[int, Field(strict=True, ge=0, le=16)] = 1
+    size: Annotated[str, StringConstraints(pattern=r"^[0-9]{1,15}(?:Ki|Mi|Gi|Ti)?$")] | None = None
+    """The gateway's workspace claim size (``server.workspaceDefaultStorageSize``); by
+    default the current runtime volume's, as the cluster reports it."""
+    longhorn_namespace: Name | None = "longhorn-system"
+    """Where Longhorn's nodes and settings are, which room is counted from; None, room is not
+    counted, and the retention runs first only when old runtime volumes are left."""
+    openshell_workspace: Name | None = None
+    """The instance's own OpenShell workspace, whose name OpenShell puts in the runtime's
+    claims (``workspace-<workspace>--<sandbox>``): with it, the admission policy and the
+    manager take only that workspace's claims, so another instance sharing the sandbox
+    namespace (D94) is out of reach, and the manager adopts the runtime volumes left before
+    it kept its history. Without it, any workspace's runtime claim is in the policy's reach,
+    and no leftover is adopted."""
+    kubernetes_api: Annotated[tuple[Egress, ...], Field(min_length=1, max_length=8)]
+    """The Kubernetes API server as the manager's Pod reaches it, each address on its own: its
+    endpoints (the control plane's addresses, port 6443) and, for a CNI that matches before
+    the Service's address is translated, the ``kubernetes`` Service's address (port 443)."""
+
+    @field_validator("openshell_workspace")
+    @classmethod
+    def one_segment(cls, workspace: str | None) -> str | None:
+        # OpenShell separates a routable name's segments with "--".
+        if workspace is not None and "--" in workspace:
+            raise ValueError("runtime_manager.volumes.openshell_workspace holds no '--'")
+        return workspace
+
+    @field_validator("kubernetes_api")
+    @classmethod
+    def addresses(cls, flows: tuple[Egress, ...]) -> tuple[Egress, ...]:
+        for flow in flows:
+            cidr = flow.peer.cidr
+            if cidr is None or ipaddress.ip_network(cidr).num_addresses != 1:
+                raise ValueError("runtime_manager.volumes.kubernetes_api names single addresses")
+        return flows
+
+
 class RuntimeManager(Placement, Capacity):
     """The runtime manager's Pod: its node architecture, PVC and container bounds."""
 
     openshell_gateway: Name
     """The OpenShell CLI profile's gateway name: ``openshell/gateways/<name>/``."""
+    volumes: RuntimeVolumes | None = None
+    """Absent, the manager has no Kubernetes authority and leaves the runtime's old
+    workspace volumes to the operator's cleanup."""
 
     @model_validator(mode="after")
     def memory_scratch(self) -> Self:
@@ -899,6 +963,11 @@ class BundleConfig(Model):
         # The Job runs beside the volumes, in the namespace OpenShell creates sandboxes in.
         if self.checkpoint is not None and self.sandboxes is None:
             raise ValueError("[checkpoint] requires [sandboxes] to name the sandbox namespace")
+        # The runtime's workspace claims are in the sandbox namespace too.
+        if self.runtime_manager.volumes is not None and self.sandboxes is None:
+            raise ValueError(
+                "[runtime_manager.volumes] requires [sandboxes] to name the sandbox namespace"
+            )
         return self
 
     @model_validator(mode="after")

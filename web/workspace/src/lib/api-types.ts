@@ -158,6 +158,8 @@ export interface BackgroundJob {
   purpose: string;
   expected_progress: string;
   elapsed_seconds: number;
+  elapsed_total_seconds: number;
+  waiting_seconds: number;
   exit_code: number | null;
   error: string | null;
   stdout: string;
@@ -170,6 +172,9 @@ export interface BackgroundJob {
   memory_bytes: number | null;
   logs: JobLogs;
   worker_restart: string;
+  restart: boolean;
+  attempt: number;
+  attempts: JobAttemptView[];
   checkin: JobCheckin | null;
   sandbox?: JobSandboxView;
   manifest?: JobManifestView;
@@ -226,6 +231,14 @@ export interface CapturedCall {
 export interface CapturedCalls {
   calls: CapturedCall[];
   next_before: number | null;
+}
+
+/** A step an abandon carried into the plan that replaces it (``giving_up``, PD-10): its ID, a digest of its text as the abandoned version gave it (``text_digest``), and the outcome's remaining_work entries that name it: the first (``entry``), and every one (``entries``, which a record kept before it lacks). */
+export interface CarriedStep {
+  step_id: string;
+  text_sha256: string;
+  entry: number;
+  entries: number[];
 }
 
 /** The capability catalog an operation used (CP-3): its version and the file's SHA-256. */
@@ -774,6 +787,16 @@ export interface Delegation {
   review_reason: "parent" | "parent_ended" | "session_closed" | "review_max" | null;
   review_note: string | null;
   review_reads: Record<string, JsonValue> | null;
+}
+
+/** A task a later main run of its session took over for follow-on work (PD-46): which result it was handed over after, the run that held it, the run that took it over, and when. */
+export interface DelegationHandover {
+  delegation_id: string;
+  number: number;
+  result: number;
+  from_parent: string;
+  to_parent: string;
+  handed_at: string;
 }
 
 /** One of a delegation's outcomes, as its run ended, numbered from 1 (PD-46). */
@@ -1577,6 +1600,26 @@ export interface InspectionRow {
   uninspected: number;
 }
 
+export interface JobAttemptFile {
+  path: string;
+  size: number;
+  sha256: string | null;
+}
+
+/** An earlier attempt of a restarted job, which the worker lost (job restarts). */
+export interface JobAttemptView {
+  attempt: number;
+  state: "lost";
+  reason: string;
+  started_at: string | null;
+  lost_at: string;
+  logs: JobLogs;
+  sent: boolean;
+  survived: JobAttemptFile[] | string;
+  survived_truncated: boolean;
+  survived_unattributed: string[];
+}
+
 export interface JobCancellation {
   job_id: string;
   state: string;
@@ -1972,11 +2015,14 @@ export interface ModelUsage {
   cost: number | null;
   cost_source: "gateway" | "model_info" | null;
   gateway_version: string | null;
+  upstream: Record<string, string> | null;
   thinking_replay: string | null;
   retried: string[];
   refusals: Refusal[];
   started_at: string | null;
   duration_ms: number | null;
+  prepared_ms: number | null;
+  recorded_ms: number | null;
 }
 
 /** What the event store's records say for the window. */
@@ -2131,6 +2177,7 @@ export interface PlanEvidence {
   revision: number | null;
   sha256: string | null;
   attempt_id: string | null;
+  written_by: PlanWriter | null;
 }
 
 export interface PlanHead {
@@ -2140,6 +2187,8 @@ export interface PlanHead {
   progress_cursor: number;
   status: "draft" | "active" | "completed" | "abandoned";
   outcome: GoalOutcome | null;
+  unaccounted: string[];
+  carried: CarriedStep[];
 }
 
 export interface PlanOutput {
@@ -2195,6 +2244,13 @@ export interface PlanVersion {
   body: PlanBody;
   author: PlanAuthority;
   reason: string;
+  recorded_at: string;
+}
+
+/** Who recorded the artifact revision evidence given by a workspace path names, as the inventory attributes it, set by the platform when it resolves the path. */
+export interface PlanWriter {
+  session_id: string;
+  run_id: string;
   recorded_at: string;
 }
 
@@ -2709,7 +2765,7 @@ export interface RunEntry {
 export interface RunEvent {
   seq: number;
   at: string;
-  kind: "started" | "user" | "model" | "assistant" | "tool" | "notice" | "waiting" | "stopped" | "fold";
+  kind: "started" | "user" | "model" | "assistant" | "tool" | "notice" | "waiting" | "stopped" | "fold" | "model_profile";
   data: Record<string, JsonValue>;
   pins: Record<string, JsonValue>[];
 }
@@ -2727,6 +2783,7 @@ export interface RunTree {
   delegations: Delegation[];
   delegations_total: number;
   earlier: DelegationResult[];
+  handovers: DelegationHandover[];
 }
 
 /** One scope's recorded usage: the whole project, a session or a run. */

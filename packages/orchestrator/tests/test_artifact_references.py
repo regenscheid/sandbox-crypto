@@ -107,15 +107,26 @@ def test_sizes_disagreeing_across_sources_fail(indexed, tmp_path):
 
 
 def test_v77_upgrade_preserves_retained_rows_and_only_adds_covering_indexes(tmp_path, monkeypatch):
+    # The rows are made by the current code, then written as they are into a version-77
+    # store: the current code writes columns that store lacks.
+    current = tmp_path / "current" / "control.sqlite3"
+    current.parent.mkdir()
+    tables = ("artifact_objects", "artifact_revisions", "artifact_revision_blobs")
+    with closing(DocumentStore(current)) as documents:
+        found = install(ArtifactInventory(documents), b"unchanged").revision
+        assert found is not None
+        with documents.control.read() as tx:
+            rows = {t: tx.sql.execute(f"SELECT * FROM {t}").fetchall() for t in tables}
+    before = rows["artifact_revision_blobs"]
     path = tmp_path / "control.sqlite3"
     with monkeypatch.context() as old:
         old.setattr(migrations, "MIGRATIONS", migrations.MIGRATIONS[: 77 - migrations.BASELINE + 1])
         old.setattr(migrations, "VERSION", 77)
-        with closing(DocumentStore(path)) as documents:
-            found = install(ArtifactInventory(documents), b"unchanged").revision
-            assert found is not None
-            with documents.control.read() as tx:
-                before = tx.sql.execute("SELECT * FROM artifact_revision_blobs").fetchall()
+        with closing(DocumentStore(path)) as documents, documents.control.write() as tx:
+            for table in tables:
+                for row in rows[table]:
+                    marks = ",".join("?" * len(row))
+                    tx.sql.execute(f"INSERT INTO {table} VALUES ({marks})", row)
     with closing(DocumentStore(path)) as documents, documents.control.read() as tx:
         assert tx.sql.execute("SELECT * FROM artifact_revision_blobs").fetchall() == before
         assert tx.sql.execute("PRAGMA user_version").fetchone() == (migrations.VERSION,)

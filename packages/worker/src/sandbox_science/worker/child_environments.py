@@ -13,7 +13,9 @@ profiles, the project's policy and its counts, and refuses it before anything is
    fails it (as JS-11);
 3. replays the session's recorded package changes at their recorded versions and checks
    the result against the session's lockfile, as a job sandbox does;
-4. copies the request's inputs to ``inputs/`` (CE-7), within the profile's staging bound;
+4. copies the request's inputs to ``inputs/`` (CE-7), and its seeds to their own paths (a
+   reopened task's write area as the session holds it now, its hand-back folder left out,
+   PD-46), within the profile's staging bound;
 
 all within the profile's ``schedule_timeout``, past which it fails
 ``environment_unavailable`` and is released (CE-4). Ready, the delegated run works in it
@@ -148,6 +150,8 @@ class _Prepared(BaseModel):
     packages: ReplayedPackages = ReplayedPackages()
     inputs: tuple[ManifestFile, ...] = ()
     missing: tuple[str, ...] = ()
+    seeded: tuple[ManifestFile, ...] = ()
+    """The seeds copied, at their own paths (PD-46)."""
 
 
 class _Planned(BaseModel):
@@ -156,6 +160,8 @@ class _Planned(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     files: tuple[str, ...] = ()
     missing: tuple[str, ...] = ()
+    seeded: tuple[str, ...] = ()
+    """The seed files to copy to their own paths (PD-46)."""
     min_isolation_tier: int | None = None
     retained: tuple[RetainedInput, ...] = ()
     """The inputs from control's retained content to copy once ready (CE-7)."""
@@ -351,7 +357,9 @@ class ChildEnvironments:
                 f" was placed on {recorded}",
             )
         launch_settings(profile, resources)
-        planned = await self._plan_inputs(context, request.inputs, request.retained, profile)
+        planned = await self._plan_inputs(
+            context, request.inputs, request.retained, profile, seeds=request.seeds
+        )
         async with self._admitting:
             # Counted and inserted with no await between, so two admissions cannot
             # both pass the same count.
@@ -419,10 +427,27 @@ class ChildEnvironments:
         paths: tuple[str, ...],
         retained: tuple[RetainedInput, ...],
         profile: ChildProfile,
+        *,
+        seeds: tuple[str, ...] = (),
     ) -> _Planned:
         """The input files, those from control's retained content that the session's do
-        not give, and the paths that name nothing; refuses inputs over the profile's
-        staging bound, naming the file that crosses it (CE-7)."""
+        not give, the paths that name nothing, and the seed files, which a seed that names
+        nothing gives none of; refuses inputs and seeds over the profile's staging bound,
+        naming the file that crosses it (CE-7). A seed, a reopened task's write area as the
+        session holds it now, leaves out its hand-back folder (``.handback/``: each
+        returned result's copies and the manifest), which is the platform's, not the
+        task's work (PD-46)."""
+        seeded: list[tuple[str, int]] = []
+        for path in dict.fromkeys(seeds):
+            # The hand-back folder is never walked, so it counts in no bound either.
+            reserved = f"{path.rstrip('/')}/{HAND_BACK_RESERVED}"
+            seeded += await self._files_of(context, path, skip=reserved) or []
+            if len(seeded) > MAX_MANIFEST_FILES:
+                raise WorkerError(
+                    ErrorKind.INVALID_REQUEST,
+                    f"inputs_too_large: the seeds hold over {MAX_MANIFEST_FILES} files",
+                )
+        seeded = list(dict.fromkeys(seeded))
         files: list[tuple[str, int]] = []
         missing: list[str] = []
         for path in dict.fromkeys(paths):
@@ -453,7 +478,11 @@ class ChildEnvironments:
             if not any(name == path or name.startswith(f"{path}/") for name in kept)
         ]
         total = 0
-        for path, size in [*files, *((item.path, item.size) for item in kept.values())]:
+        for path, size in [
+            *files,
+            *((item.path, item.size) for item in kept.values()),
+            *seeded,
+        ]:
             total += size
             if total > profile.stage_max_bytes:
                 raise WorkerError(
@@ -464,12 +493,16 @@ class ChildEnvironments:
         return _Planned(
             files=tuple(path for path, _ in files),
             missing=tuple(missing),
+            seeded=tuple(path for path, _ in seeded),
             retained=tuple(kept.values()),
         )
 
-    async def _files_of(self, context: ExecutionContext, path: str) -> list[tuple[str, int]] | None:
-        """The regular files at ``path`` with their sizes, following no symlink; None when
-        it names nothing (a brief's input may be text)."""
+    async def _files_of(
+        self, context: ExecutionContext, path: str, *, skip: str | None = None
+    ) -> list[tuple[str, int]] | None:
+        """The regular files at ``path`` with their sizes, following no symlink, the
+        directory ``skip`` neither walked nor counted; None when it names nothing (a
+        brief's input may be text)."""
         port = self._port()
         parent, name = posixpath.split(path)
         try:
@@ -502,7 +535,7 @@ class ChildEnvironments:
                 child = f"{directory}/{item.name}"
                 if item.type == "file":
                     found.append((child, item.size))
-                elif item.type == "directory":
+                elif item.type == "directory" and child != skip:
                     pending.append(child)
                 if len(found) > MAX_MANIFEST_FILES:
                     raise WorkerError(
@@ -605,6 +638,8 @@ class ChildEnvironments:
                 inputs = await self._stage(
                     session, child, planned.files, profile.stage_max_bytes - retained
                 )
+                budget = profile.stage_max_bytes - retained - sum(f.size for f in inputs)
+                seeded = await self._stage(session, child, planned.seeded, budget, under=None)
         except TimeoutError as error:
             raise _PrepareError(
                 "environment_unavailable",
@@ -620,6 +655,7 @@ class ChildEnvironments:
             packages=packages,
             inputs=tuple(inputs),
             missing=planned.missing,
+            seeded=tuple(seeded),
         )
         now = self.clock.now()
         self.records.record_step(environment_id, "prepared", prepared.model_dump_json(), now)
@@ -632,13 +668,17 @@ class ChildEnvironments:
         child: ExecutionContext,
         paths: tuple[str, ...],
         budget: int,
+        *,
+        under: str | None = INPUTS,
     ) -> list[ManifestFile]:
-        """Copy the session's inputs to ``inputs/`` in the child environment (CE-7), within
-        ``budget``: the staging bound less what control's retained inputs take."""
+        """Copy the session's files at ``paths`` into the child environment within
+        ``budget``, the staging bound less what is staged besides: its inputs to
+        ``inputs/`` (CE-7), or, with ``under`` ``None``, its seeds to their own paths
+        (PD-46)."""
         port = self._port()
         staged: list[ManifestFile] = []
         for path in paths:
-            target = f"{INPUTS}/{path}"
+            target = path if under is None else f"{under}/{path}"
             try:
                 validate_relative_path(target)
                 copied = await copy_file(
@@ -648,7 +688,11 @@ class ChildEnvironments:
                     child,
                     target,
                     budget=budget,
-                    upload=upload_id("child-input", child.environment_id, path),
+                    upload=upload_id(
+                        "child-input" if under is not None else "child-seed",
+                        child.environment_id,
+                        path,
+                    ),
                 )
             except TooLargeError as error:
                 raise _PrepareError("inputs_too_large", f"input {path}: {error}") from error

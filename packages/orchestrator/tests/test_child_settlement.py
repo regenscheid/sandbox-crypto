@@ -134,7 +134,13 @@ async def test_unconfirmed_save_never_advertises_checkpoint_as_returned(
         kept = records.get("p", "s", child.delegation_id)
         assert kept.ended == "failed"
         assert kept.stopped == "persistence_error"
-        assert kept.result is None
+        # The submitted result is kept, marked as a failed run's (PD-19), never returned.
+        assert kept.result is not None
+        assert (kept.result["status"], kept.result["verdict"]) == ("partial", "inconclusive")
+        assert (
+            kept.result["obstacle"]
+            == "the run failed (persistence_error) after it submitted this result"
+        )
         assert kept.report == "Checked original evidence."
         assert any("not confirmed" in error for error in kept.errors)
     finally:

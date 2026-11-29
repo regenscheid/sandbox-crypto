@@ -35,6 +35,7 @@ from sandbox_science.orchestrator.delegation.records import (
     DelegationResult,
     Ending,
     ReopenPlan,
+    close_awaiting,
     notice_key,
     reopen_in,
 )
@@ -111,9 +112,10 @@ def _wait(count: int | None = None) -> Reply:
 async def test_review_before_acceptance_end_to_end(delegating: Harness) -> None:
     """PD-F14: the first task returns partial after building a value in its kernel; the
     parent's feedback reopens it, it reads the value still in its kernel and returns
-    complete, and the parent accepts it; a later message to it is refused, since
-    acceptance is final; the second task, never reviewed, is accepted as the parent's run
-    ends."""
+    complete, and the parent accepts it; a later message to it reopens it for follow-on
+    work, as the owner decided, its acceptance kept as that result's review, and it
+    returns again; the second task, never reviewed, and the first's third result are
+    accepted as the parent's run ends."""
     root = await delegating.run(
         "root",
         [
@@ -123,6 +125,7 @@ async def test_review_before_acceptance_end_to_end(delegating: Harness) -> None:
             _wait(1),
             _on_first("accept_delegation", note="The 256-bit check settles it."),
             _on_first("message_child", text="One more question."),
+            _wait(1),
             Reply("Both tasks are done."),
         ],
         routed={
@@ -131,47 +134,61 @@ async def test_review_before_acceptance_end_to_end(delegating: Harness) -> None:
                 *submitted(PARTIAL, "Done."),
                 Reply(calls=[call("python", code="print('kept', sum(map(sum, basis)))")]),
                 *submitted(COMPLETE, "Done."),
+                *submitted(COMPLETE, "Answered."),
             ],
             SECOND: [*submitted(DONE, "Done.")],
         },
     )
     first, second = started(root)
     found = delegation(delegating, first)
-    # Two results kept, partial then complete, the latest the delegation's; accepted.
-    assert (found.ended, found.review, found.results) == ("returned", "accepted", 2)
-    assert (found.review_reason, found.review_note) == ("parent", "The 256-bit check settles it.")
+    # Three results kept, the latest the delegation's, accepted as the run ended; the
+    # parent's acceptance of the second is that result's review.
+    assert (found.ended, found.review, found.results) == ("returned", "accepted", 3)
+    assert found.review_reason == "parent_ended"
     store = ProjectStore(delegating.state)
     try:
-        kept = DelegationRecords(store.control).results(PROJECT, SESSION, first)
+        records = DelegationRecords(store.control)
+        kept = records.results(PROJECT, SESSION, first)
+        reviews = records.reviews(PROJECT, SESSION, first)
     finally:
         store.close()
-    assert [r.number for r in kept] == [1, 2]
-    assert [(r.result or {}).get("status") for r in kept] == ["partial", "complete"]
-    assert kept[0].run != kept[1].run == found.run
+    assert [r.number for r in kept] == [1, 2, 3]
+    assert [(r.result or {}).get("status") for r in kept] == ["partial", "complete", "complete"]
+    assert len({r.run for r in kept}) == 3
+    assert kept[2].run == found.run
+    assert [(r.number, r.review, r.review_reason, r.review_note) for r in reviews] == [
+        (2, "accepted", "parent", "The 256-bit check settles it."),
+        (3, "accepted", "parent_ended", None),
+    ]
     # The kernel held the value across the review: the reopened run read it.
     texts = [json.dumps(own(r)) for r in children(delegating, root)]
     assert any("kept 7" in text for text in texts), texts
     # The reopened run began with the platform's word and the parent's message.
     later = [r for r in children(delegating, root) if r.delegation == first]
-    assert len(later) == 2
-    continued = max(later, key=lambda r: r.started_at)
+    assert len(later) == 3
+    continued = sorted(later, key=lambda r: r.started_at)[1]
     seen = json.dumps(own(continued))
     assert "reopened this task" in seen
     assert FEEDBACK in seen
     assert continued.delivered["agent_messages"]
-    # The message reopened it; the later one, after the acceptance, was refused, and
-    # nothing came back to the root.
+    # Each message reopened it, the later one after the acceptance, for follow-on work,
+    # and nothing came back to the root.
     sent = [json.loads(r) for r in results(root) if '"message_id"' in r]
-    assert len(sent) == 1
-    assert sent[0]["reopened"]["delegation_id"] == first
-    assert sent[0]["reopened"]["result"] == 2
+    assert [(s["reopened"]["delegation_id"], s["reopened"]["result"]) for s in sent] == [
+        (first, 2),
+        (first, 3),
+    ]
     accepted = next(
         json.loads(r) for r in results(root) if '"accept_delegation"' in r or '"closed"' in r
     )
-    assert "Accepted, which is final" in accepted["closed"]
-    (refused,) = [r for r in results(root) if "task_accepted" in r]
-    assert f"{first} was accepted by you at " in refused
+    assert "Accepted: you took this result" in accepted["closed"]
     assert not root.delivered.get("agent_messages")
+    # The run reopened from the acceptance was told what the acceptance left.
+    later = [r for r in children(delegating, root) if r.delegation == first]
+    third = max(later, key=lambda r: r.started_at)
+    told = json.dumps(own(third))
+    assert "accepted the result you returned, then reopened this task for follow-on" in told
+    assert "Your kernels stopped when the task was accepted" in told
     # The second, never reviewed, was accepted as the parent's run ended.
     other = delegation(delegating, second)
     assert (other.review, other.review_reason, other.reviewed_by) == (
@@ -189,7 +206,9 @@ async def test_review_before_acceptance_end_to_end(delegating: Harness) -> None:
         store.close()
     notices = [e.data for e in events if e.kind == "notice"]
     assert any(
-        n.get("source") == "delegations_accepted" and n.get("ids") == [second] for n in notices
+        n.get("source") == "delegations_accepted"
+        and sorted(cast(list[str], n.get("ids") or [])) == sorted([first, second])
+        for n in notices
     )
 
 
@@ -535,8 +554,10 @@ def _returned(
 
 
 def test_an_acceptance_and_a_reopening_message_cannot_both_win(tmp_path: Path) -> None:
-    """Both are one write transaction that only a task awaiting review passes: whichever
-    commits first wins, and the other is refused."""
+    """Both are one write transaction that only a task awaiting review, or an accepted one
+    for the message, passes: an acceptance first is kept as its result's review and the
+    message then reopens the task for follow-on work; a reopening first refuses the
+    acceptance, the task running again."""
     store = _store(tmp_path)
     try:
         records = DelegationRecords(store.control)
@@ -544,13 +565,19 @@ def test_an_acceptance_and_a_reopening_message_cannot_both_win(tmp_path: Path) -
         first, second = _returned(store, 1), _returned(store, 2)
         mailbox = AgentMessageStore(store.control)
         plan = ReopenPlan("20261015T130000000000Z-again", cap=10, fenced=True)
-        # Accepted first: the message is refused, since acceptance is final, and nothing
-        # is kept.
+        # Accepted first: the message reopens it for follow-on work, its acceptance kept
+        # as its first result's review (PD-46).
         records.accept(PROJECT, SESSION, first, by=ROOT, reason="parent", parent=ROOT)
-        with pytest.raises(ControlError, match=r"^task_accepted: "):
-            mailbox.deliver_child(PROJECT, SESSION, ROOT, None, first, "More.", "op-1", reopen=plan)
-        assert mailbox.pending(PROJECT, SESSION, None) == []
-        assert records.get(PROJECT, SESSION, first).review == "accepted"
+        sent = mailbox.deliver_child(
+            PROJECT, SESSION, ROOT, None, first, "More.", "op-1", reopen=plan
+        )
+        assert sent.reopened is not None
+        assert (sent.reopened.accepted, sent.reopened.number) == (True, 2)
+        reopened = records.get(PROJECT, SESSION, first)
+        assert (reopened.ended, reopened.review, reopened.reviewed_at) == (None, None, None)
+        (review,) = records.reviews(PROJECT, SESSION, first)
+        assert (review.number, review.review, review.reviewed_by) == (1, "accepted", ROOT)
+        plan = ReopenPlan("20261015T130000000001Z-again", cap=10, fenced=True)
         # Reopened first: the acceptance is refused, and the task runs again.
         sent = mailbox.deliver_child(
             PROJECT, SESSION, ROOT, None, second, "More.", "op-2", reopen=plan
@@ -751,6 +778,56 @@ def test_a_version_87_store_keeps_each_outcome_as_its_first_result(tmp_path: Pat
         assert (ended.results, ended.review) == (1, None)
         assert [r.number for r in records.results(PROJECT, SESSION, ended.delegation_id)] == [1]
         assert records.get(PROJECT, SESSION, _task(1).delegation_id).results == 0
+    finally:
+        migrated.close()
+
+
+def test_a_version_95_store_keeps_each_acceptance_as_its_results_review(tmp_path: Path) -> None:
+    """Version 96: an acceptance written before is kept as its latest result's review, so
+    that the task can be reopened from it; and a failed run's result is taken as written
+    (PD-19, PD-46)."""
+    current = _store(tmp_path / "current")
+    try:
+        records = DelegationRecords(current.control)
+        accepted = _returned(current, 1)
+        # Accepted as the session's close accepts it, which keeps no reads: a store's copy
+        # takes no acceptance with reads, which only an acceptance writes.
+        with current.control.write() as tx:
+            close_awaiting(
+                tx.sql, PROJECT, SESSION, "session_closed", datetime.now(UTC).isoformat()
+            )
+        records.start(PROJECT, SESSION, _task(2))
+    finally:
+        current.close()
+    target = tmp_path / "old"
+    target.mkdir()
+    older_store(tmp_path / "current" / "control.sqlite3", target / "control.sqlite3", 95)
+    with sqlite3.connect(target / "control.sqlite3") as db:
+        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master")}
+    assert "delegation_reviews" not in tables
+    migrated = ProjectStore(target)
+    try:
+        records = DelegationRecords(migrated.control)
+        (review,) = records.reviews(PROJECT, SESSION, accepted)
+        assert (review.number, review.review, review.review_reason) == (
+            1,
+            "accepted",
+            "session_closed",
+        )
+        with migrated.control.write() as tx:
+            again = reopen_in(
+                tx.sql, PROJECT, SESSION, accepted, "20261128T120000000000Z-again", cap=10
+            )
+        assert (again.accepted, again.number) == (True, 2)
+        ended = records.end(
+            PROJECT,
+            SESSION,
+            _task(2).delegation_id,
+            Ending("failed", "error", result={"status": "partial", "summary": "Half."}),
+        )
+        assert (ended.ended, ended.result) == ("failed", {"status": "partial", "summary": "Half."})
+        (kept,) = records.results(PROJECT, SESSION, ended.delegation_id)
+        assert kept.result == ended.result
     finally:
         migrated.close()
 

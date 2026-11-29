@@ -453,6 +453,12 @@ const BACKGROUND_SOURCES: Record<string, 'jobs' | 'delegations' | 'kernels'> = {
   kernels: 'kernels',
 };
 
+/** The notices the run's events record only so they can be counted: the plan and the
+ * review counts, which name no IDs and say nothing of their own; the chat shows none of
+ * them. A plans notice that says why the run went on past an answer names its plan
+ * state and is shown. */
+const COUNTED_NOTICES: ReadonlySet<string> = new Set(['plans', 'review-counts']);
+
 const text = (value: unknown): string => (typeof value === 'string' ? value : '');
 const list = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
 const record = (value: unknown): Record<string, unknown> =>
@@ -510,7 +516,26 @@ export function stoppedText(data: Record<string, unknown>): string {
   if (stopped === 'runaway' && detail) said += ` It saw ${visible(detail)}.`;
   // What the model declined, as the API named it (context management, CM-42a).
   if (stopped === 'model_refused' && detail) said += ` It said: ${visible(detail)}.`;
+  // Why a root was interrupted, as its environment claim saw it.
+  if (stopped === 'interrupted' && reason) {
+    said += ` Reason: ${visible(reason.replaceAll('_', ' '))}${detail ? `: ${visible(detail)}` : ''}.`;
+  }
+  said += salvagedText(data['record_salvaged']);
   return failure ? `${said} Failure: ${visible(failure)}.` : said;
+}
+
+/** What a stopped event says of a record kept without what did not validate (RS-13). */
+function salvagedText(value: unknown): string {
+  if (typeof value !== 'object' || value === null) return '';
+  const found = value as Record<string, unknown>;
+  const left = list(found['left_out']).map(String);
+  let said =
+    found['minimal'] === true
+      ? ' Only a minimal record of the run could be kept: its conversation and tool records are not in it.'
+      : ` The run's record was kept without what did not validate (${left.length} item${left.length === 1 ? '' : 's'}).`;
+  if (found['notices_may_repeat'] === true)
+    said += ' Notices it was given may come again to the next run.';
+  return said;
 }
 
 /** A fold of the run's view (context management, CM-46), or an overview of folds, with
@@ -532,6 +557,18 @@ export function foldText(data: Record<string, unknown>): string {
     return `The folded region is over its budget of ${budget.toLocaleString('en-US')} tokens, with nothing left to merge.`;
   }
   if (state === 'region_within_budget') return 'The folded region is back within its budget.';
+  if (state === 'held') {
+    const why =
+      {
+        finished: 'the run has finished its work',
+        answered: "the call after the run's answer",
+        report: "the run's report round",
+      }[text(data['reason'])] ?? 'the run is closing';
+    return (
+      `A fold that is due waits for the view's wall (${why}), so that the next call reads the ` +
+      'prompt cache the earlier calls wrote; one that is ready waits too, or goes to the next run.'
+    );
+  }
   const freed = typeof data['freed'] === 'number' ? data['freed'].toLocaleString('en-US') : '?';
   const how =
     state === 'applied'
@@ -545,12 +582,18 @@ export function foldText(data: Record<string, unknown>): string {
     typeof kept === 'number' && kept > 0
       ? ` It proposed ${kept} research-state ${kept === 1 ? 'update' : 'updates'} for the user to accept or dismiss.`
       : '';
+  // The loaded skills whose text the fold took out of the view (context management, CM-29b).
+  const skills = list(data['skills']).map((skill) => visible(String(skill)));
+  const took = skills.length
+    ? ` It took the text of the loaded ${skills.length === 1 ? 'skill' : 'skills'} ${skills.join(', ')}, which ${skills.length === 1 ? 'loads' : 'load'} whole again.`
+    : '';
   return (
     `${overview ? `Overview (level ${level}) of` : 'Folded'}${positions}, ${how}: about ${freed} tokens freed, ${String(data['stubs'] ?? 0)} results stubbed.` +
     (reason && state !== 'applied'
       ? ` ${visible(reason.replace(/^(skeleton-only|built by code): /, 'The narrative failed: '))}.`
       : '') +
-    proposed
+    proposed +
+    took
   );
 }
 
@@ -693,6 +736,14 @@ export function chatEntries(events: readonly RunEvent[]): ChatEntry[] {
         ...(typeof purpose === 'string' && purpose ? { purpose } : {}),
         ...(gloss ? { gloss } : {}),
       });
+    } else if (
+      kind === 'notice' &&
+      COUNTED_NOTICES.has(text(data['source'])) &&
+      !list(data['ids']).length &&
+      !text(data['text'])
+    ) {
+      // Recorded to be counted; the plan and the review panel show what it gave.
+      continue;
     } else if (kind === 'notice') {
       const ids = list(data['ids']).map(String);
       // A notice for the user, such as a root's soft-cap check-in (D102), says itself.
@@ -720,6 +771,17 @@ export function chatEntries(events: readonly RunEvent[]): ChatEntry[] {
             ? `Waiting for your approval of ${visible(text(data['tool']))} on ${visible(text(data['server']))} (permission request ${request}).`
             : 'The wait for approval ended.',
         problem: false,
+      });
+    } else if (kind === 'waiting' && 'worker' in data) {
+      // The root's worker does not answer, and the run waits for it (or it is back).
+      const away = data['worker'] === 'unreachable';
+      entries.push({
+        kind: 'note',
+        seq,
+        text: away
+          ? `The worker does not answer since ${utc(data['since'])}; the run waits for it until ${utc(data['until'])}, then stops and resumes once the worker is back.`
+          : 'The worker answers again; the run goes on.',
+        problem: away,
       });
     } else if (kind === 'waiting') {
       const jobs = list(data['job_ids']).map(String);
@@ -766,6 +828,14 @@ export function chatEntries(events: readonly RunEvent[]): ChatEntry[] {
     }
   }
   return entries;
+}
+
+/** An event's ISO time as the hour, minute and second in UTC, or "an unknown time". */
+function utc(value: unknown): string {
+  const time = typeof value === 'string' ? new Date(value) : null;
+  return time && !Number.isNaN(time.getTime())
+    ? `${time.toISOString().slice(11, 19)} UTC`
+    : 'an unknown time';
 }
 
 /** The tool a running run waits on the user's approval for, or null. */

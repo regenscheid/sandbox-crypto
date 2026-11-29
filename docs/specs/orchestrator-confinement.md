@@ -38,11 +38,44 @@ closes their owning delegation lease, so that draining does not form a lock cycl
 An in-progress child admission must settle before that lease closes. The connection
 remains occupied throughout this drain; a replacement deadline can expire while a
 long worker call is still settling, and replacement can be retried afterward.
-Mailbox observation waits are interrupted on disconnect without consuming messages;
-they do not hold cleanup until their requested timeout. Effectful operations and
-job waits that may own watcher/recording work still drain. Every entered hook lease
+A call that only waits, for an agent message (`wait_agent_message`), a job (`wait_jobs`)
+or the user's answer (`ask_user`), is interrupted at cleanup, as the runtime's loop leaves
+its hooks' leases or a disconnect begins it, without consuming messages, as are a call
+still waiting at the job notices' gate, the job notices' own wait for their notices at a
+point or a closing, and a wait for children (`wait_delegations`, or the delegations'
+closing or finishing), which owns none of them: their delegation lease does, and its exit
+then stops them. None holds cleanup until it ends. A job's files a wait was recording are
+the artifact publisher's own work, which finishes, and a watcher's call keeps its
+reservation.
+Effectful operations still drain. Every entered hook lease
 is closed even when another lease's exit fails, and repeated cancellation joins
 the same cleanup instead of abandoning its handlers or resources.
+
+A Stop, the user's or a parent's for its child, ends a confined run as it ends a local
+one: through the run's own end, its record saved ([run service](run-service.md), RS-11).
+The host abandons the request the runtime's loop waits on, as a local loop abandons what
+it awaits: a tool call, whatever it does, a fold's work before a model call or after a
+context error, such as its wait at the wall for a fold still running, which the fold
+lifecycle's lease exit then settles as a local run's does, or a hook's work at a safe
+point, a gate, a halt, a closing or its finishing; such a request that crosses the Stop on
+its way, sent before the runtime heard of it, ends as it comes, unanswered until the
+Stop's `cancel` ends the loop, so that no command starts after a Stop, and so does the
+intent of a main or delegated model call that crosses it, so that no paid call starts
+either. A call the Stop cut off ran only where it reached the host's toolbox; one whose
+intent was saved but whose request never reached it, or ended as it came, did not run, and
+its result says so. What a call started goes on (a job, a command the worker runs to its
+end), and the host's bookkeeping of what the loop committed (its archive, leases and
+intents) always finishes. The host then asks the runtime to
+stop the loop (an explicit `cancel`), and the runtime's reply to `run`, the loop's state
+as it stopped, ends the run as any other reply does; a reply the runtime gave before the
+Stop stands. The host waits as long as the runtime says it is ending the loop (the
+`cancel`'s patience) and then at most 60 s for that reply. A Stop the runtime cannot
+answer, its connection closed or silent past that patience, or answers with a state the
+host refuses, as one that missed a message the host committed as the Stop came, ends the
+run as the host keeps it, with every message it committed, and the record says why
+(`summaries.ended_on_control`); a Stop before the loop's first state leaves no record. So
+does a Stop that comes as an attempt whose connection closed under it drains what the
+host holds of it, such as a command: the Stop abandons what drains.
 
 `/health` reports `runtime_connected=false` as soon as transport teardown starts.
 Its separate `runtime_draining=true` retains the exclusive owner until handlers,
@@ -125,7 +158,8 @@ operation. Python exceptions, callbacks, live database transactions and model
 objects do not cross the boundary. Long operations return durable identities and
 support bounded status polling. Cancellation closes the runtime's active call;
 the authoritative service continues to own already-admitted effects until their
-outcome is reconciled.
+outcome is reconciled. A Stop abandons the call the loop waits on, as a local loop
+does (see above).
 
 *Amended 2026-11-04 after the orchestrator audit; built 2026-11-04:* the host takes
 the runtime's word only where it cannot know better. Of a run's summaries it takes
@@ -279,7 +313,14 @@ an interrupted call when reconnecting.
 
 Runtime disconnection closes the trusted service's admitted tasks through the same
 owned cleanup as local service shutdown. It finishes receipt reconciliation and
-holds unconsumed original chat input before admitting a replacement connection.
+holds unconsumed original chat input before admitting a replacement connection. An
+attempt whose connection closed under it is interrupted once what the host holds of it
+drained, and a root's own task ends its run, `interrupted`, its input held, whatever the
+service's looks let go of meanwhile; a connection lost rather than closed by control's
+drain is recorded as the loss of each run the service ends then and of each root its own
+task ended as the connection closed, interrupted or a Resume its branches left
+unfinished, for automatic recovery (D100). Only the control service tells the two apart:
+its drain closes the channel too.
 Queue admission independently reconciles committed message and annotation receipts;
 a consumed input cannot start another root if its transient lease has disappeared.
 Unconsumed annotation offers remain associated with their unfinished durable work,
@@ -311,17 +352,53 @@ host's run events honour, and the answer a hook held for its round (`held_answer
 Private control protocol 9 carries whether that answer is still kept from the user
 (`holding`), until the round's own answer stands, and asks a hook that may hold answers
 whether it does before each turn while one is kept, as `hold`'s limit can pass between
-closings. Older control/runtime peers are refused.
+closings. Private control protocol 11 names, for each hook, the methods its class has of
+its own (`asks`): the runtime asks the host only for those, and takes the default of
+the others, which does nothing (no notices, no halt, no offer to go on, an accepted
+closing), without a round trip; a hook given without `asks` is asked for all of them,
+and a runtime that asks for one all the same is answered as any other, so the list
+changes no check the host makes on what it is asked. The protocol also carries an answer
+the session plan carries the run past (plans and delegation, PD-4): before the closing
+of an answer with no tool call, the runtime asks a hook whose `asks` names `goes_on`
+for its offer of the notices that take the run on to its next turn instead (`goes_on`),
+which the host keeps without admitting; once the runtime's loop finds room and no limit
+due, it asks the host to commit (`went_on`, named in `asks` with `goes_on`), and the
+host's hook decides, recording the plan state's continuation, and only then are the kept
+notices admitted. Both refuse unless the last committed message is an answer with no
+tool call. The loop's state carries that answer (`carried`), which is the run's answer
+if the run ends before another stands. The plan's state, and the record that its state
+had its continuation, stay in control. Older control/runtime peers are refused.
+
+Private control protocol 12 sends what a model call's preparation needs once per
+attempt, not once per call. The loop's state carries the system message only in the
+attempt's first state (`log_init`), from which the host keeps it, and in its last, the
+run's reply, so that an attempt whose first request failed before the host kept it still
+ends with its transcript. A fold's reply
+carries the view the fold rebuilt only when it differs from the one the host sent last
+(`FoldReply.kept`). A model intent's capture carries each part's text once: a later
+intent names a part that an earlier admitted intent of the attempt carried whole by
+its SHA-256 alone (`CapturedPart.sha256`), and the host stores the same part rows,
+pointing at the body it already holds ([context inspector](context-inspector.md)).
+The host returns an appended answer in the form the next requests send it
+(`AssistantMessage.replay`), without what the gateway's answer repeats of the
+request, such as the Responses API's instructions and tools; the archive keeps the
+answer whole. The runtime keeps its view as it is sent: each message of its scratch
+history is read once, with those added since, in reads of at most 64 messages, and
+replayed once, and the messages from the view's start on stay in memory with their
+capture parts, so a call prepares only what was added since the last. What the model is
+sent is the same as before, byte for byte, but for job notices whose making outlasts a
+tool result's wait for them, which reach it on a later request
+([background jobs](../BACKGROUND-JOBS.md#notices-and-persistence)).
 
 How long each request may wait:
 
 | Request | Direction | Limit |
 | --- | --- | --- |
-| A hook's calls (`hook_enter`, `hook_exit`, `notices`, `turn_limit`, `last_call`, `report_notices`, `consumption`, `model_returned`, `holds_answers`, `gate`, `observe_tool`, `closing`, `accept`, `finishing`), `tool`, `fold_before`, `fold_overflow` | runtime to host | patience: a parent's `finishing` and lease exit wait for its children, a tool may run or wait for hours, a gate or call may be held for the user |
+| A hook's calls (`hook_enter`, `hook_exit`, `notices`, `turn_limit`, `last_call`, `report_notices`, `consumption`, `model_returned`, `holds_answers`, `gate`, `observe_tool`, `goes_on`, `went_on`, `closing`, `accept`, `finishing`), `tool`, `fold_before`, `fold_overflow` | runtime to host | patience: a parent's `finishing` and lease exit wait for its children, a tool may run or wait for hours, a gate or call may be held for the user |
 | `halt` | runtime to host | 2,400 s: a check-in's 1,800 s wait for its parent, then the automatic decision ([adaptive resources](adaptive-research-resources.md#check-ins)) |
 | `model` | host to runtime | patience: the runtime's client retries a slow gateway, 600 s a try |
 | `cancel` | host to runtime | patience: the cancelled loop exits its hooks' leases |
-| `run`, `resume_branch`, `list_mcp_tools` | either | none: they last as long as the run, and end with the connection |
+| `run`, `resume_branch`, `list_mcp_tools` | either | none: they last as long as the run, and end with the connection; after a Stop, `run`'s reply at most 60 s after the runtime answered its `cancel` |
 | `mcp_request` | host to runtime | 1,800 s: a call's own 330 s bound and its binary results |
 | `embedding` | host to runtime | 120 s; a failure is an embedding error, not a failed run |
 | `log_init`, `log_tool`, `log_append`, `tool_done`, `model_intent`, `model_observed`, `confirm_request`, `handshake`, `queue`, `admit`, `resume_next`, `publish_mcp_binary`, `report_mcp_listing` | either | 30 to 300 s: bounded store writes, reads and checks |

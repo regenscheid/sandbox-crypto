@@ -14,14 +14,20 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import sqlite3
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
 
 from sandbox_science.contracts import ErrorKind, Event, Execution
 from sandbox_science.contracts.worker import ExecutionRequest
+from sandbox_science.orchestrator import service as service_module
+from sandbox_science.orchestrator.continuity.auto_recovery import interruption
 from sandbox_science.orchestrator.continuity.records import WorkRecords
+from sandbox_science.orchestrator.control import ControlError
+from sandbox_science.orchestrator.control.errors import BUSY
 from sandbox_science.orchestrator.documents import DocumentStore, store_path
 from sandbox_science.orchestrator.harness import Harness as Core
 from sandbox_science.orchestrator.harness import Role, Settings, Stores
@@ -34,10 +40,10 @@ from sandbox_science.orchestrator.model import (
     ToolSpec,
 )
 from sandbox_science.orchestrator.projects import ProjectStore
-from sandbox_science.orchestrator.runstate import RunState
+from sandbox_science.orchestrator.runstate import DeadLease, RunState
 from sandbox_science.orchestrator.service import RunService
 from sandbox_science.orchestrator.worker_client import WorkerAPIError, WorkerClient
-from sandbox_science.testing import eventually
+from sandbox_science.testing import FakeClock, eventually
 
 from .loop_harness import PROJECT, SESSION, TOKEN, Harness
 from .loop_harness import gateway as gateway
@@ -96,8 +102,9 @@ class LosingWorker(WorkerClient):
 
 @contextlib.asynccontextmanager
 async def service_for(
-    harness: Harness, model: FlakyModel, *, lose: bool = False
+    harness: Harness, model: FlakyModel, *, lose: bool = False, **options: Any
 ) -> AsyncIterator[tuple[RunService, LosingWorker]]:
+    """The service, given ``options`` beyond its poll (``RunService``'s keywords)."""
     projects = ProjectStore(harness.state)
     documents = DocumentStore(store_path(harness.state), producer="harness")
     try:
@@ -115,7 +122,7 @@ async def service_for(
                 stores=stores,
                 settings=Settings(min_isolation_tier=None),
             )
-            yield RunService(core, poll=0.02), client
+            yield RunService(core, poll=0.02, **options), client
     finally:
         documents.close()
         projects.close()
@@ -218,6 +225,126 @@ async def test_bridge_loss_recovers_in_the_next_service(harness: Harness) -> Non
     async with service_for(harness, model) as (service, client):
         assert await recover(service, started=False) == "completed"
         assert client.runs == 0
+    assert effects(harness) == ["once"]
+    assert model.calls == 3
+
+
+class Locked:
+    """The control store's lock, held by another connection, as each look of the service
+    meets it while ``locked``: its read of the dead leases (``RunState.dead``, which
+    nothing but a look reads) fails as SQLite fails past its wait."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.locked, self.failed = False, 0
+        real = RunState.dead
+
+        def dead(state: RunState) -> list[DeadLease]:
+            if self.locked:
+                self.failed += 1
+                raise sqlite3.OperationalError("database is locked")
+            return real(state)
+
+        monkeypatch.setattr(RunState, "dead", dead)
+
+
+async def test_a_store_out_past_the_bound_ends_the_service_for_the_next_to_retry(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Looks that meet the locked control store are tried again, each after a longer
+    wait, while the run goes on. Once they have failed for the bound, the service ends,
+    its run's interruption a transient loss (``persistence``), and the next service
+    retries the tree without a person or a repeated effect (D100). The first failure
+    never ends the service, whatever the machine's pace: it starts the bound's time."""
+    RunState(ProjectStore(harness.state).control).post(
+        PROJECT, SESSION, "m-1", "Investigate.", author="user"
+    )
+    model = FlakyModel([ModelTurn(None, (SHELL,)), asyncio.Event(), ModelTurn("Recovered.")])
+    store = Locked(monkeypatch)
+    async with service_for(
+        harness, model, look_retry=0.01, look_retry_max=0.05, failing_max=0.3
+    ) as (service, client):
+        task = asyncio.create_task(service.serve())
+        try:
+            await eventually(lambda: model.calls == 2, timeout=60)  # the run waits for it
+            store.locked = True
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                await asyncio.wait_for(task, 60)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        warned = [r.getMessage() for r in caplog.records if r.name == service_module.__name__]
+        assert len(warned) >= 2, warned  # a failed look tried again, then the service's end
+        *tried, last = warned
+        assert all(m.startswith("a look of the run service failed") for m in tried), warned
+        assert "1 in a row since" in tried[0]
+        waits = [float(m.split("it looks again in ")[1].split(" s,")[0]) for m in tried]
+        assert waits == pytest.approx([min(0.01 * 2**n, 0.05) for n in range(len(tried))])
+        assert last.startswith("the run service's looks have failed for"), warned
+        assert service.lost == "persistence"
+        health = service.health()
+        assert (health["looks"], health["error"], health["store"]) == (
+            "failing",
+            "OperationalError",
+            True,
+        )
+        assert health["failures"] == store.failed >= 2
+        assert client.runs == 1
+    store.locked = False
+    async with service_for(harness, model) as (service, client):
+        assert await recover(service, started=False) == "completed"
+        assert client.runs == 0  # the shell call is reconciled, not run again
+    assert effects(harness) == ["once"]
+    assert model.calls == 3
+
+
+async def test_a_run_whose_lease_the_store_will_not_renew_is_retried(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """RS-5: a run whose lease renewals the control store refuses for half the lease
+    stops, its lease lapsed: a transient loss (``persistence``), which automatic recovery
+    retries without a person or a repeated effect (D100). The service's clock, which the
+    run's lease loop keeps, moves when the test says."""
+    RunState(ProjectStore(harness.state).control).post(
+        PROJECT, SESSION, "m-1", "Investigate.", author="user"
+    )
+    model = FlakyModel([ModelTurn(None, (SHELL,)), asyncio.Event(), ModelTurn("Recovered.")])
+    clock = FakeClock(datetime.now(UTC))
+    refused, real = [False], RunState.renew
+    tried: list[None] = []
+
+    def renew(self: RunState, *args: str) -> None:
+        if refused[0]:
+            tried.append(None)
+            raise ControlError(BUSY, "another change held the control store")
+        real(self, *args)
+
+    monkeypatch.setattr(RunState, "renew", renew)
+    async with service_for(harness, model, clock=clock) as (service, client):
+        await service.tick()  # admits the run
+        active = service.active[(PROJECT, SESSION)]
+        assert active.task is not None
+        await eventually(
+            lambda: model.calls == 2 and clock.sleepers > 0,
+            timeout=60,
+            describe="the run waiting for its model, its lease loop for its next renewal",
+        )
+        refused[0] = True
+        task = active.task
+        while not task.done():
+            seen = len(tried)
+            clock.advance(service.runs.lease_seconds / 4)  # a renewal is due, and refused
+            await eventually(
+                lambda seen=seen: task.done() or (len(tried) > seen and clock.sleepers > 0),
+                describe="the refused renewal",
+            )
+        refused[0] = False
+        await task
+        assert active.run is not None
+        lost = interruption(service.stores.projects.control, PROJECT, SESSION, active.run)
+        assert lost is not None, "no transient loss was recorded"
+        assert lost["kind"] == "persistence", lost
+        assert await recover(service, started=False) == "completed"
+        assert client.runs == 1  # the shell call ran once, and was reconciled
     assert effects(harness) == ["once"]
     assert model.calls == 3
 

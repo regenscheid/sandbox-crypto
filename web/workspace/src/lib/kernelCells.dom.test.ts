@@ -43,6 +43,7 @@ const tree: RunTree = {
   delegations: [],
   delegations_total: 0,
   earlier: [],
+  handovers: [],
 };
 
 const assistant = (calls: object[]): RunEvent => ({

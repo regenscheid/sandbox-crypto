@@ -367,11 +367,14 @@ async def test_job_and_document_notices_ride_on_tool_results(harness: Harness) -
     assert all_delivered(record) == {**NOTHING, "jobs": sorted([first, second])}
     attached = json.loads(body(last[-3]["content"]))
     assert [n["job_id"] for n in attached["job_notices"]] == [second]
-    assert len(last[-3]["content"]) <= 20000
-    # A-02 changed this: attaching job notices to a long result keeps its head and its
-    # tail, where tracebacks and platform notices are.
+    # A long result the notices ride on stays whole, its head and tail and all between,
+    # the notices beside it within half the output limit, though the two together, the
+    # result escaped again, pass the limit.
+    assert len(last[-3]["content"]) > 20000
     assert head in attached["tool_result"]
     assert tail in attached["tool_result"]
+    assert "characters omitted" not in attached["tool_result"]
+    assert len(json.dumps(attached["job_notices"])) <= 20000 // 2
 
 
 async def test_a_review_response_round_then_the_bound(harness: Harness) -> None:

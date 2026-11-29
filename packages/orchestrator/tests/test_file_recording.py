@@ -4,7 +4,9 @@ artifacts, RA-27 to RA-35), through a real worker's HTTP API."""
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import hashlib
 import json
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
@@ -14,7 +16,16 @@ from typing import Any, cast
 import pytest
 import pytest_asyncio
 
-from sandbox_science.contracts import ErrorKind, PublishRequest, ReadFileRequest, WriteFileRequest
+from sandbox_science.contracts import (
+    AttemptFile,
+    ErrorKind,
+    Execution,
+    JobAttempt,
+    JobDetails,
+    PublishRequest,
+    ReadFileRequest,
+    WriteFileRequest,
+)
 from sandbox_science.contracts.artifact_inventory import ArtifactRevision
 from sandbox_science.contracts.worker import TERMINAL_STATES
 from sandbox_science.orchestrator import recording as recording_module
@@ -22,7 +33,7 @@ from sandbox_science.orchestrator.artifact_publisher import ArtifactPublisher
 from sandbox_science.orchestrator.artifacts import ArtifactInventory, ArtifactLimits
 from sandbox_science.orchestrator.documents import USER, DocumentStore
 from sandbox_science.orchestrator.file_settings import DEFAULT_IGNORE, ProjectFiles
-from sandbox_science.orchestrator.jobs import JobTools
+from sandbox_science.orchestrator.jobs import JobNotices, JobTools
 from sandbox_science.orchestrator.recording import FileRecorder, RecordedFiles, Written
 from sandbox_science.orchestrator.tools import Toolbox, ToolOutcome
 from sandbox_science.orchestrator.worker_client import WorkerAPIError, WorkerClient
@@ -313,6 +324,7 @@ async def test_tombstones_count_toward_the_limit(
     outcome = await recording.shell("rm a b c")
     report = outcome.record["recorded_files"]
     assert (report["deleted"], report["left_out"]) == (2, {"over the 100-file limit of a call": 1})
+    assert "unrecorded" not in report  # a deleted path is no file written but not recorded
 
 
 async def test_a_directory_that_cannot_be_listed_says_so(
@@ -364,6 +376,67 @@ async def test_a_jobs_files_are_recorded_when_the_run_sees_it_end(recording: Rec
         "op-job", job.execution_id,
     )  # fmt: skip
     assert recording.inventory.content("p1", head.reference) == b"42\n"
+
+
+def transfers(recording: Recording) -> int:
+    """The project's artifact transfers held now (``ArtifactInventory.reserve_transfer``)."""
+    with recording.inventory.documents.control.read() as tx:
+        row = tx.sql.execute("SELECT count(*) FROM artifact_transfers WHERE project='p1'")
+        return int(row.fetchone()[0])
+
+
+async def test_a_stopped_runs_job_recording_finishes_and_frees_its_transfer(
+    recording: Recording, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A run stopped while its job notices record an ended job's files, after a tool
+    result went on without them, stops making them as its lease ends (``JobNotices``);
+    the transfer under way is the artifact publisher's own work, which finishes: the file
+    is recorded and its reservation freed, so the project's two stay free for others."""
+    client = recording.toolbox.client
+    jobs = JobTools(client, CONTEXT, run_id="run1")
+    jobs.recorder = recording.recorder
+    await jobs.start(
+        {"script": "mkdir -p out && echo 42 > out/n.txt", "purpose": "write n",
+         "expected_progress": "none"},
+        "op-job",
+    )  # fmt: skip
+    (job,) = (await client.jobs(CONTEXT, limit=10)).jobs
+
+    async def ended() -> bool:
+        return (await client.get(job.execution_id, project_id="p1")).state in TERMINAL_STATES
+
+    await eventually(ended, timeout=30)
+    streaming, release = asyncio.Event(), asyncio.Event()
+    stream = client.stream_artifact_content
+
+    async def held(*args: Any, **kwargs: Any) -> Any:
+        streaming.set()
+        await release.wait()
+        return await stream(*args, **kwargs)
+
+    monkeypatch.setattr(client, "stream_artifact_content", held)
+    notices = JobNotices(jobs, max_chars=10_000)
+
+    async def stopped() -> None:
+        async with notices.lease():
+            notices.making = asyncio.create_task(jobs.notices())  # as a result left it
+            await asyncio.Event().wait()
+
+    run = asyncio.create_task(stopped())
+    try:
+        await asyncio.wait_for(streaming.wait(), 30)
+        assert transfers(recording) == 1  # the recording holds one of the project's two
+        run.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await run
+        assert notices.making is None
+    finally:
+        release.set()
+    await eventually(lambda: transfers(recording) == 0, timeout=30)
+    assert (
+        recording.inventory.content("p1", recording.heads()["sessions/s1/out/n.txt"].reference)
+        == b"42\n"
+    )
 
 
 async def test_later_run_reuses_finished_job_capture(
@@ -824,3 +897,75 @@ async def test_an_import_is_anchored_on_its_files_revision(
     put = recording.heads()["sessions/s1/put.jsonl"]
     assert put.publication.execution_id is None
     assert (basis, anchors[0]["artifact"]) == ("interpreted", put.reference.artifact_id)
+
+
+async def test_a_restarted_jobs_files_are_every_attempts_still_there(
+    recording: Recording,
+) -> None:
+    """Attempt 1 wrote result.txt, both.txt, removed.txt, changed.txt and gone.txt, and was
+    lost; attempt 2 resumed, skipped result.txt, rewrote both.txt and deleted removed.txt;
+    meanwhile another writer changed changed.txt and removed gone.txt."""
+    first = {"result.txt": b"r1\n", "both.txt": b"b1\n", "removed.txt": b"x\n"}
+    first |= {"changed.txt": b"c1\n", "gone.txt": b"g\n"}
+    client = recording.toolbox.client
+    for name, body in first.items():  # the platform's writes, not a call's: nothing recorded
+        await client.write_file(
+            WriteFileRequest(
+                context=CONTEXT, path=name, content_b64=base64.b64encode(body).decode()
+            )
+        )
+    outcome = await recording.shell("true")  # the job's execution: it recorded nothing
+    files = tuple(
+        AttemptFile(path=name, size=len(body), sha256=hashlib.sha256(body).hexdigest())
+        for name, body in first.items()
+    )
+    await recording.shell(
+        "printf 'b2\\n' > both.txt && rm removed.txt gone.txt && printf 'c2\\n' > changed.txt"
+    )
+    base = Execution.model_validate(outcome.record["execution"])
+    lost = JobAttempt(
+        attempt=1,
+        attempt_id="att-1",
+        sent=True,
+        started_at=base.submitted_at,
+        lost_at=base.submitted_at,
+        reason="the sandbox executor incarnation stopped during this attempt",
+        stdout_path=f".jobs/{base.execution_id}/stdout.log",
+        stderr_path=f".jobs/{base.execution_id}/stderr.log",
+        survived=files,
+    )
+    job = JobDetails(
+        purpose="sweep",
+        expected_progress="cells",
+        timeout_seconds=3600,
+        stdout_path=f".jobs/{base.execution_id}/attempt-2/stdout.log",
+        stderr_path=f".jobs/{base.execution_id}/attempt-2/stderr.log",
+        restart=True,
+        attempt=2,
+        attempts=(lost,),
+    )
+    assert base.result is not None
+    execution = base.model_copy(
+        update={
+            "kind": "job",
+            "job": job,
+            "result": base.result.model_copy(
+                update={"written_files": ("both.txt",), "deleted_files": ("removed.txt",)}
+            ),
+        }
+    )
+    written = Written.of(execution)
+    assert written.earlier == {
+        name: (1, file.sha256)
+        for name, file in zip(first, files, strict=True)
+        if name != "both.txt"
+    }
+    recorded = await recording.recorder.record(written, tool_call="op-job", model=None)
+    by_path = {entry["path"]: entry for entry in recorded.files}
+    assert by_path["result.txt"]["attempt"] == 1  # attempt 1's, never rewritten
+    assert by_path["result.txt"]["sha256"] == files[0].sha256
+    assert by_path["both.txt"]["attempt"] == 2  # rewritten by the later attempt
+    assert "changed.txt" not in by_path
+    assert "gone.txt" not in by_path
+    assert recorded.left_out["written by attempt 1, gone by the job's end"] == 2
+    assert recorded.left_out["written by attempt 1, changed since by a writer not the job's"] == 1
