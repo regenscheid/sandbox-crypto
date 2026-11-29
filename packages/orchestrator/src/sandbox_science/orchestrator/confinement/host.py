@@ -16,7 +16,7 @@ from typing import Any, Final, cast
 
 from pydantic import JsonValue
 
-from sandbox_science.orchestrator.aio import owned, threaded
+from sandbox_science.orchestrator.aio import owned, stopping, threaded
 from sandbox_science.orchestrator.connectors import ConnectorError
 from sandbox_science.orchestrator.context.agent import AgentContext
 from sandbox_science.orchestrator.context.folding import FoldPoint, Folds
@@ -59,6 +59,7 @@ from sandbox_science.orchestrator.loop import (
     not_run,
     notice_message,
     record_groups,
+    user_cancelled,
 )
 from sandbox_science.orchestrator.mcp_direct import HeldCall, RequestCheck, parameters_digest
 from sandbox_science.orchestrator.model import AssistantMessage, ChatModel, Message, ToolCall
@@ -140,6 +141,24 @@ PASSIVE: Final = frozenset({"wait_agent_message", "wait_jobs", "ask_user"})
 that must finish: the run's Stop or its runtime's loss ends them, as it ends a call still
 waiting at the job notices' gate, and the job notices' own points and closing, which wait
 for their notices (``Prepared.interrupt``)."""
+ABANDONED: Final = frozenset(
+    {
+        Capability.TOOL,
+        Capability.NOTICES,
+        Capability.GATE,
+        Capability.HALT,
+        Capability.CLOSING,
+        Capability.FINISHING,
+    }
+)
+"""The requests the run's Stop abandons at the host, as a local loop abandons what it
+awaits (RS-11): a tool call, whatever it does, and a hook's work at a safe point, a gate,
+a halt, a closing or its finishing, such as a wait for children (``Prepared.abandon``).
+The host's bookkeeping of what the loop committed (its archive, leases, intents and folds)
+always finishes."""
+REPLY_SECONDS: Final = 60.0
+"""How long the host waits for a stopped attempt's terminal reply once the runtime said its
+loop had ended: the reply follows at once."""
 
 
 def loop_notice_refusal(
@@ -281,6 +300,9 @@ class Prepared:
         self._closing = False
         self._child_wait = False
         self._passive_wait: asyncio.Task[Any] | None = None
+        self._abandonable: asyncio.Task[Any] | None = None
+        """The request the runtime's loop waits on here, of a kind its Stop abandons
+        (``ABANDONED``)."""
         self.gating: asyncio.Task[Any] | None = None
         """The tool call waiting at the job notices' gate, which has had no effect yet."""
         self._close_task: asyncio.Task[None] | None = None
@@ -759,6 +781,8 @@ class Prepared:
         async with self._lock:
             if self._closing:
                 raise TransportError("denied", "attempt capability is closing")
+            if kind in ABANDONED:
+                self._abandonable = asyncio.current_task()
             if kind is Capability.TOOL:
                 name = typed(ToolRequest, value).call.name
                 self._child_wait = name == "wait_delegations"
@@ -777,7 +801,7 @@ class Prepared:
                 yield
             finally:
                 self._child_wait = False
-                self._passive_wait = None
+                self._passive_wait = self._abandonable = None
 
     async def close(self) -> None:
         """Drain admitted effects before the harness releases per-attempt resources."""
@@ -797,6 +821,29 @@ class Prepared:
         for waiting in (self._passive_wait, self.gating):
             if waiting is not None:
                 waiting.cancel()
+
+    def abandon(self) -> None:
+        """The run's Stop (RS-11): the request its loop waits on here is abandoned, as a
+        local loop abandons what it awaits, whatever it does (``ABANDONED``): a command, a
+        cell, a wait for children or for the user. What a call started goes on (a job, a
+        command the worker runs to its end), and its intent is left without a result, for
+        the run's end to close (``loop.close_stopped``)."""
+        self.interrupt()
+        if self._abandonable is not None:
+            self._abandonable.cancel()
+
+    def stopped(self, why: str) -> Transcript | None:
+        """The attempt as the host keeps it, every message it committed, ended by the run's
+        Stop as a local loop ends a stopped run: for a Stop the runtime gave no terminal
+        reply to, ``why``. ``None`` when its loop had not begun (no first state came)."""
+        run = self.shadow
+        if run is None:
+            return None
+        run.stopped, run.final_text = "cancelled", None
+        # Only an answer the run went on past, which the user has seen, stays.
+        run.answer = run.carried
+        contribute(run.summaries, "stop_unanswered", {"why": why[:512]})
+        return run
 
     async def _close(self) -> None:
         self.interrupt()
@@ -1134,7 +1181,18 @@ class HostLoops:
     async def run(
         self, model: ChatModel, toolbox: Toolbox, task: str | None, **options: Any
     ) -> Transcript:
-        """Match Harness.loop_runner; options are its internal run_task keyword arguments."""
+        """Match Harness.loop_runner; options are its internal run_task keyword arguments.
+
+        The runtime's terminal reply ends the attempt, however it ends: the request
+        outlives a cancel of this task, which asks the runtime to end its loop. A cancel
+        while the run's ``stop`` is set is its Stop, taken back as a local loop takes it
+        (``user_cancelled``): what the runtime's loop waits on here is abandoned
+        (``Prepared.abandon``), the runtime stops the loop, and its reply, the loop's state
+        as it stopped, is the run's, as for any end. Another cancel asks the runtime to
+        cancel the loop and propagates. A Stop the runtime cannot reply to (its connection
+        closed, or silent past the cancel's patience) ends the run as the host keeps it,
+        every message it committed (``Prepared.stopped``); one whose loop had not begun
+        has no transcript."""
         if toolbox.context.project_id not in self.projects:
             raise TransportError("denied", "project is outside this control capability")
         hooks = tuple(cast(Sequence[TurnHook], options.get("hooks") or toolbox.turn_hooks()))
@@ -1185,23 +1243,50 @@ class HostLoops:
         owner = CURRENT.get()
         if owner is None:
             raise TransportError("denied", "confined attempt has no durable ownership")
+        stop = cast(asyncio.Event | None, options.get("stop"))
         prepared = Prepared(
             given, owner, toolbox, hooks, log, options.get("folds"), options.get("on_tool")
         )
         self.attempts[identity] = prepared
+        ending = asyncio.ensure_future(
+            self.channel.request(Capability.RUN, payload(given), timeout=None)
+        )
         try:
-            result = typed(
-                RunReply, await self.channel.request(Capability.RUN, payload(given), timeout=None)
-            )
-            if result.attempt != identity:
+            stopped = False
+            try:
+                await asyncio.wait((ending,))
+            except asyncio.CancelledError as error:
+                if not user_cancelled(error, stop):
+                    await owned(self._cancel(identity, explicit=False))
+                    raise
+                stopped = True
+            result: RunReply | None
+            why: str | None = None
+            if stopped:
+                # The run's Stop: what its loop waits on here is abandoned, and the runtime
+                # stops the loop, whose reply ends the run; one that ended first stands.
+                prepared.abandon()
+                result, why = await stopping(self._stopped(identity, ending), stop)
+            else:
+                result = typed(RunReply, ending.result())
+                if result.interrupted:
+                    raise asyncio.CancelledError
+                if result.state is None:
+                    raise TransportError("conflict", "runtime returned no terminal receipt")
+            if result is not None and result.attempt != identity:
                 raise TransportError("conflict", "runtime returned another attempt's receipt")
-            if result.interrupted:
-                raise asyncio.CancelledError
-            if result.state is None:
-                raise TransportError("conflict", "runtime returned no terminal receipt")
-            run = prepared.sync(result.state)
-            # Only what the runtime's loop alone knows; the host's values stand for the rest.
-            run.summaries.update(runtime_summaries(result.summaries))
+            if result is not None and result.state is not None:
+                run = prepared.sync(result.state)
+                # Only what the runtime's loop alone knows; the host's values stand for the
+                # rest.
+                run.summaries.update(runtime_summaries(result.summaries))
+            else:
+                # The hooks' leases the runtime's loop did not leave close here first.
+                await stopping(prepared.close(), stop)
+                found = prepared.stopped(why or "the runtime's reply held no state")
+                if found is None:
+                    raise asyncio.CancelledError  # its loop had not begun: nothing to end
+                run = found
             if toolbox.tool_mix is not None:
                 # The calls ran here, through this toolbox: its counts are the run's.
                 contribute(run.summaries, "tool_mix", toolbox.tool_mix.summary())
@@ -1215,24 +1300,47 @@ class HostLoops:
             for hook in hooks:
                 if (summary := hook.summary()) is not None:
                     contribute(run.summaries, hook.name, summary)
-            return run
-        except asyncio.CancelledError:
-            stop = options.get("stop")
-            await owned(
-                self.channel.request(
-                    Capability.CANCEL,
-                    payload(
-                        CancelRequest(attempt=identity, explicit=stop is not None and stop.is_set())
-                    ),
-                    # The runtime's cancelled loop exits its hooks' leases, as a parent's
-                    # waits for its children to save their outcomes.
-                    timeout=None,
-                    patience=PATIENCE_SECONDS,
-                )
-            )
-            raise
         finally:
+            if not ending.done():
+                ending.cancel()
+            elif not ending.cancelled():
+                ending.exception()  # a reply that failed after the run's end is not its end
             try:
-                await owned(prepared.close())
+                await stopping(prepared.close(), stop)
             finally:
                 self.attempts.pop(identity, None)
+        # Its archive's log, as a local loop's transcript keeps it, for what the run's end
+        # adds to its conversation.
+        run.context.log = log
+        return run
+
+    async def _cancel(self, identity: str, *, explicit: bool) -> None:
+        """Ask the runtime to end the attempt's loop: ``explicit`` for the run's Stop, which
+        the loop ends ``cancelled``."""
+        await self.channel.request(
+            Capability.CANCEL,
+            payload(CancelRequest(attempt=identity, explicit=explicit)),
+            # The runtime's cancelled loop exits its hooks' leases, as a parent's waits for
+            # its children to save their outcomes.
+            timeout=None,
+            patience=PATIENCE_SECONDS,
+        )
+
+    async def _stopped(
+        self, identity: str, ending: asyncio.Future[JsonValue]
+    ) -> tuple[RunReply | None, str | None]:
+        """The runtime's terminal reply to a stopped attempt, once it ended the loop, or why
+        none came: its cancel failed, or the reply did not follow in ``REPLY_SECONDS``."""
+        try:
+            await self._cancel(identity, explicit=True)
+        except TransportError as error:
+            return None, f"the runtime did not end the loop ({error.kind}: {error})"
+        await asyncio.wait((ending,), timeout=REPLY_SECONDS)
+        if not ending.done():
+            return None, f"the runtime gave no terminal reply in {REPLY_SECONDS:g} s"
+        try:
+            return typed(RunReply, ending.result()), None
+        except TransportError as error:
+            return None, f"the runtime's terminal reply failed ({error.kind}: {error})"
+        except ValueError:
+            return None, "the runtime's terminal reply was malformed"

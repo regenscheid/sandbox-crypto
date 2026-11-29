@@ -46,7 +46,9 @@ from pydantic import JsonValue
 from sandbox_science.contracts import ErrorKind, new_id
 from sandbox_science.contracts.environment_claims import EnvironmentClaim, EnvironmentClaimResult
 from sandbox_science.contracts.restarts import RESTART_POLICY
+from sandbox_science.contracts.worker import TERMINAL_STATES
 from sandbox_science.orchestrator import environment_claim
+from sandbox_science.orchestrator.agent_messages import WAIT_MAX
 from sandbox_science.orchestrator.chat import salvage_of
 from sandbox_science.orchestrator.confinement.host import HostLoops
 from sandbox_science.orchestrator.confinement.models import (
@@ -62,8 +64,9 @@ from sandbox_science.orchestrator.context.history import body
 from sandbox_science.orchestrator.continuity.auto_recovery import interruption
 from sandbox_science.orchestrator.continuity.records import Work, WorkRecords
 from sandbox_science.orchestrator.continuity.resources import ResourceRequests
+from sandbox_science.orchestrator.delegation.records import Delegation, DelegationRecords
 from sandbox_science.orchestrator.finalization import PLACEHOLDER, record_and_acknowledge
-from sandbox_science.orchestrator.harness import Role
+from sandbox_science.orchestrator.harness import Admitted, Role
 from sandbox_science.orchestrator.hooks import REFUSED, SALVAGED, Notice, contribute
 from sandbox_science.orchestrator.jobstate import lost_notice_id, notice_job
 from sandbox_science.orchestrator.loop import MAX_TURNS, RUNAWAY, Transcript
@@ -78,7 +81,7 @@ from sandbox_science.orchestrator.plan_tools import went_on
 from sandbox_science.orchestrator.projects import ProjectError, ProjectStore, RunRecord, run_name
 from sandbox_science.orchestrator.questions import Questions
 from sandbox_science.orchestrator.repeated_notices import NoticesMayRepeat, repeated_after
-from sandbox_science.orchestrator.runstate import RunEvent, RunState
+from sandbox_science.orchestrator.runstate import RunEvent
 from sandbox_science.orchestrator.service import RunService
 from sandbox_science.orchestrator.session_plans import SessionPlans
 from sandbox_science.orchestrator.tools import Toolbox
@@ -418,9 +421,6 @@ class Ending:
 LIMIT_REPORTS: Final = "V-04: this limit ends the run without a report round"
 HELD_UNSAID: Final = "I2, V-06: the stopped event does not name the message it leaves held"
 PLAN_UNSAID: Final = "I2: the stopped event does not name the active plan's workable steps"
-CONFINED_CANCEL: Final = (
-    "V-11: a confined cancel saves no record; the service writes the stop as for a lost run"
-)
 UNEXPLAINED: Final = "I2: the stopped event says neither why nothing starts next nor what to do"
 RESENT: Final = "V-08: a Resume sends the saved task again as a new user message"
 
@@ -556,7 +556,6 @@ ENDINGS: Final[tuple[Ending, ...]] = (
         owed=frozenset({"messages"}),
         given=(TASK, "redelivered", NEXT),
         known={"owed": HELD_UNSAID},
-        confined_known={"record": CONFINED_CANCEL, "work": CONFINED_CANCEL},
     ),
     Ending(
         "work_stopped",
@@ -638,7 +637,6 @@ ENDINGS: Final[tuple[Ending, ...]] = (
         owed=frozenset({"messages"}),
         given=(TASK, "redelivered", NEXT),
         known={"owed": HELD_UNSAID},
-        confined_known={"record": CONFINED_CANCEL, "work": CONFINED_CANCEL},
     ),
     Ending(
         "interrupted_by_its_runtime",
@@ -694,11 +692,12 @@ async def arrangement(
     *,
     max_turns: int = MAX_TURNS,
     runtime_forge: Forge | None = None,
+    received: list[tuple[Capability, JsonValue]] | None = None,
 ) -> AsyncIterator[RunService]:
     """The run service on the harness, its loop in its own process (``direct``) or in a
     confined runtime whose hooks and tools reach the host over the in-memory channel, as
     ``test_confinement_loop.confined`` wires them; ``runtime_forge`` answers the host in
-    the runtime's place."""
+    the runtime's place, and ``received`` collects each request the host is given."""
     async with serving(harness, serve=False, max_turns=max_turns) as service:
         if way == "direct":
             yield service
@@ -706,6 +705,8 @@ async def arrangement(
         models = ModelGateway(harness.gateway.url, API_KEY)
 
         async def host_side(kind: Capability, value: JsonValue) -> JsonValue:
+            if received is not None:
+                received.append((kind, value))
             return await host.capability(kind, value)
 
         async def runtime_side(kind: Capability, value: JsonValue) -> JsonValue:
@@ -731,6 +732,10 @@ async def arrangement(
         runtime = RuntimeLoops(vm_channel, models, tmp_path / "scratch")
         runtime.scratch.mkdir()
         service.harness.main = Role(CallbackModel(host_channel, "main", role="main"), "main")
+        # A delegated run's loop runs in the runtime too, as the control service's does.
+        service.harness.delegated = Role(
+            CallbackModel(host_channel, "main", role="delegated"), "main"
+        )
         service.harness.gateway = CallbackGateway(host_channel)
 
         async def runner(
@@ -1380,14 +1385,48 @@ async def test_a_run_woken_by_a_restart_notice_keeps_its_record(
     )
 
 
-# --- A confined run stopped while a call of its waits ---------------------------------------
+# --- A run stopped wherever it waits --------------------------------------------------------
 
 STOP_WITHIN: Final = 15.0
-"""How long a confined run the user stops while a call of its waits may take to end."""
-STOPPED_WAITS: Final = ("gate", "closing", "wait_jobs", "wait_delegations", "ask_user")
-"""Where the run waits: a call at its gate, or the run's closing, behind job notices whose
-listing the worker holds; a call in a wait for a job, for a child, or for the user's
-answer."""
+"""How long a run the user stops while it waits may take to end."""
+STOPPED_WAITS: Final = (
+    "gate",
+    "closing",
+    "model",
+    "wait_jobs",
+    "shell",
+    "wait_delegations",
+    "wait_agent_message",
+    "child_call",
+    "closing_children",
+    "ask_user",
+    "race",
+    "runtime_gone",
+)
+"""Where the run waits when the user stops it: a call at its gate, or the run's closing,
+behind job notices whose listing the worker holds; a model call; a call in a wait for a
+job, in a shell command, in a wait for a child or for a message while its child runs, or
+in a wait for a child whose own call runs; its closing, which holds its answer while its
+child runs; a wait for the user's answer; the run's own end, which the Stop races; or,
+confined, a wait for a job when the runtime cannot answer the Stop."""
+STOPPED_IN: Final[Mapping[str, str]] = {
+    "gate": "job_status",
+    "wait_jobs": "wait_jobs",
+    "shell": "shell",
+    "wait_delegations": "wait_delegations",
+    "wait_agent_message": "wait_agent_message",
+    "child_call": "wait_delegations",
+    "ask_user": "ask_user",
+    "runtime_gone": "wait_jobs",
+}
+"""The call each form's Stop finds the run in; the other forms stop it between calls."""
+DELEGATES: Final = frozenset(
+    {"wait_delegations", "wait_agent_message", "child_call", "closing_children"}
+)
+"""The forms whose run has a child when it is stopped."""
+CONFINED_ONLY: Final = frozenset({"runtime_gone"})
+CHILD_TASK: Final = "Tabulate the cases."
+DELEGATION_ID: Final = re.compile(r"dlg-[0-9a-f]{24}")
 
 
 def intents(harness: Harness, tool: str) -> int:
@@ -1403,18 +1442,140 @@ def intents(harness: Harness, tool: str) -> int:
         store.close()
 
 
-@pytest.mark.parametrize("waits", STOPPED_WAITS)
-async def test_a_confined_run_stopped_while_a_call_waits_ends_within_a_bound(
-    delegating: Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, waits: str
+def given_to_host(received: Sequence[tuple[Capability, JsonValue]], tool: str) -> int:
+    """The calls of ``tool`` a confined runtime gave its host to run, each holding the
+    attempt there until it ends."""
+    return sum(
+        1
+        for kind, value in received
+        if kind is Capability.TOOL
+        and isinstance(value, dict)
+        and isinstance(found := value.get("call"), dict)
+        and cast(Json, found).get("name") == tool
+    )
+
+
+def runs_until(name: str) -> str:
+    """A shell script that says it began (``<name>.began``), then runs until the test lets
+    it end (``<name>.go``), both where it runs: the session's workspace, or a delegated
+    run's write area in it (DA-19)."""
+    return f"touch {name}.began; while [ ! -e {name}.go ]; do sleep 0.02; done; echo {name}-done"
+
+
+def workspace(harness: Harness) -> Path:
+    """The session's workspace in the in-process worker's environment, where its commands
+    run."""
+    environment = harness.context().environment_id
+    return harness.tmp / "worker" / "environments" / environment / "project" / "sessions" / SESSION
+
+
+def began(harness: Harness, name: str) -> Path | None:
+    """The marker ``runs_until``'s command ``name`` wrote, in the workspace or in a write
+    area of it, once it began."""
+    root = workspace(harness)
+    return next(iter([*root.glob(f"{name}.began"), *root.glob(f"work/*/{name}.began")]), None)
+
+
+def last_calls(record: RunRecord) -> list[tuple[str, Json | None]]:
+    """The calls of the record's last answer when its conversation ends in them, each with
+    its result as the model reads it, or ``None`` for a call the conversation leaves
+    without one."""
+    messages = record.messages
+    answers = [i for i, message in enumerate(messages) if message.get("role") == "assistant"]
+    if not answers or not messages[answers[-1]].get("tool_calls"):
+        return []
+    last = answers[-1]
+    results = {m.get("tool_call_id"): m for m in messages[last + 1 :] if m.get("role") == "tool"}
+    found: list[tuple[str, Json | None]] = []
+    for each in cast(list[Json], messages[last].get("tool_calls")):
+        result = results.get(each["id"])
+        parsed: object = None
+        if result is not None:
+            with contextlib.suppress(ValueError):
+                parsed = json.loads(body(str(result.get("content"))))
+        found.append((str(each["function"]["name"]), cast(Json, parsed) if result else None))
+    return found
+
+
+def stopped_in(record: RunRecord | None, tool: str | None) -> str | None:
+    """Why ``record`` does not keep the call its run was stopped in, ``tool``, with a
+    result that says the run was stopped during it; for a run stopped between calls
+    (``tool`` ``None``), why its conversation leaves a call without a result. ``None``
+    when it holds."""
+    if record is None:
+        return "no record"
+    found = last_calls(record)
+    if unanswered := [name for name, result in found if result is None]:
+        return f"calls without a result: {unanswered}"
+    if tool is None:
+        return None
+    if not found or found[-1][0] != tool:
+        return f"the conversation does not end in {tool}: {[name for name, _ in found]}"
+    error = cast(Json, found[-1][1]).get("error")
+    if not isinstance(error, dict) or cast(Json, error).get("kind") != "cancelled":
+        return f"{tool}'s result does not say the run was stopped: {found[-1][1]}"
+    if not str(cast(Json, error).get("message")).startswith("stopped:"):
+        return f"{tool}'s result does not say the run was stopped: {error}"
+    return None
+
+
+async def running_jobs(harness: Harness) -> list[str]:
+    """The session's jobs that have not ended, whatever started them."""
+    async with WorkerClient(harness.worker.url, TOKEN) as client:
+        listing = await client.jobs(harness.context())
+    return [job.execution_id for job in listing.jobs if job.state not in TERMINAL_STATES]
+
+
+def delegation_of(harness: Harness, seen: object) -> Delegation | None:
+    """The delegation a root started, by the ID its ``delegate`` result gives in ``seen``:
+    its record's messages, or what its model calls were sent."""
+    found = DELEGATION_ID.search(json.dumps(seen, default=str))
+    if found is None:
+        return None
+    store = ProjectStore(harness.state)
+    try:
+        return DelegationRecords(store.control).get(PROJECT, SESSION, found[0])
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(
+    ("waits", "way"),
+    [
+        pytest.param(waits, way, id=f"{waits}-{way}")
+        for waits in STOPPED_WAITS
+        for way in WAYS
+        if way == "confined" or waits not in CONFINED_ONLY
+    ],
+)
+async def test_a_run_stopped_wherever_it_waits_keeps_its_record(
+    delegating: Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, waits: str, way: Way
 ) -> None:
-    """The user stops a confined run while a call of its waits, at the host, with the
-    attempt's lock: the host's close ends the waiting call, and the run ends within
-    ``STOP_WITHIN``, ``cancelled``, while what the call waited for goes on (a listing the
-    worker holds until after the run's end, a job, a child, an open question)."""
+    """The user stops a run while it waits, on either path (RS-11, fixture 6). It ends
+    within ``STOP_WITHIN``, ``cancelled``, its work stopped, its record saved and named by
+    its ``stopped`` event: the record holds the partial conversation, with the call the run
+    was stopped in and a result that says so. What the call waited for goes on (a listing
+    the worker holds until after the run's end, a job, a command), and an open question
+    closes ``cancelled``. A child the run delegated ends ``cancelled`` with its own record,
+    its own call kept as its parent's is. A message a model call saw stays delivered; one
+    only the stopped call was offered is held. A Stop that comes as the run ends leaves the
+    run's own end, recorded (``race``). A confined Stop the runtime cannot answer ends the
+    run as control keeps it, and its record says so (``runtime_gone``)."""
     harness = delegating
     listing = harness.worker.listing
-    task = "Tabulate the cases."
     free = asyncio.Event()
+    """Lets go what the run waits for: a child's model call, the race's end."""
+    thinking = Gate()
+    ended = asyncio.Event()
+    """Set as the race's run has ended on its own, its end held until ``free``."""
+    child_waits = asyncio.Event()
+    """Set once a child's model call is held, until ``free``."""
+    received: list[tuple[Capability, JsonValue]] = []
+
+    def given(tool: str) -> int:
+        """The run's calls of ``tool`` under way: on the confined path, those its host was
+        given to run; on the direct path, those whose intent was saved."""
+        return intents(harness, tool) if way == "direct" else given_to_host(received, tool)
 
     async def end_and_hold() -> None:
         await harness.end_job("go")
@@ -1424,11 +1585,34 @@ async def test_a_confined_run_stopped_while_a_call_waits_ends_within_a_bound(
         return [call("job_status", job_id=_job_of(seen))]
 
     async def blocked() -> None:
+        child_waits.set()
         await free.wait()
 
     async def ended_then_held() -> None:
         await harness.end_job("go")  # its notice rides on the next result, made at once
         listing.until = asyncio.Event()  # the closing's own listing is held
+
+    async def another_message() -> None:
+        runs(harness).post(PROJECT, SESSION, "m-2", "And the other case.", author="user")
+
+    async def forged(kind: Capability, value: JsonValue, runtime: Relay) -> JsonValue:
+        """The race's runtime: its run's terminal reply waits, as on its way to control,
+        until the Stop is read; and a runtime that cannot answer the Stop, as one gone."""
+        if waits == "runtime_gone" and kind is Capability.CANCEL:
+            raise TransportError("unavailable", "the agent runtime is gone")
+        reply = await runtime(kind, value)
+        if waits == "race" and kind is Capability.RUN:
+            ended.set()
+            await free.wait()
+        return reply
+
+    @asynccontextmanager
+    async def end_held(admitted: Admitted) -> AsyncIterator[None]:
+        """The race's attempt, which closes once the Stop is read, its loop ended."""
+        del admitted
+        yield
+        ended.set()
+        await free.wait()
 
     script: list[Reply]
     match waits:
@@ -1438,7 +1622,7 @@ async def test_a_confined_run_stopped_while_a_call_waits_ends_within_a_bound(
                 Reply(calls_from=asked, before=end_and_hold),
                 Reply(calls_from=asked),
             ]
-            waiting = lambda: intents(harness, "job_status") >= 2  # noqa: E731
+            waiting = lambda: given("job_status") >= 2  # noqa: E731
         case "closing":
             script = [
                 Reply(calls=[start_job("go")]),
@@ -1446,32 +1630,79 @@ async def test_a_confined_run_stopped_while_a_call_waits_ends_within_a_bound(
                 Reply("The job ended.", before=ended_then_held),
             ]
             waiting = lambda: listing.held >= 1  # noqa: E731
-        case "wait_jobs":
+        case "model":
+            script = [
+                Reply(calls=[start_job("go")], before=another_message),
+                Reply("Never.", before=thinking),
+            ]
+            waiting = thinking.entered.is_set
+        case "wait_jobs" | "runtime_gone":
             script = [
                 Reply(calls=[start_job("go")]),
                 Reply(calls_from=lambda seen: [call("wait_jobs", job_ids=[_job_of(seen)])]),
             ]
-            waiting = lambda: intents(harness, "wait_jobs") >= 1  # noqa: E731
+            waiting = lambda: given("wait_jobs") >= 1  # noqa: E731
+        case "shell":
+            script = [Reply(calls=[call("shell", script=runs_until("shell"))])]
+            waiting = lambda: began(harness, "shell") is not None  # noqa: E731
         case "wait_delegations":
-            harness.gateway.routed = {task: submitted(DONE, "Done.", before=blocked)}
-            script = [Reply(calls=[call("delegate", task=task)]), wait()]
-            waiting = lambda: intents(harness, "wait_delegations") >= 1  # noqa: E731
-        case _:
+            harness.gateway.routed = {CHILD_TASK: submitted(DONE, "Done.", before=blocked)}
+            script = [Reply(calls=[call("delegate", task=CHILD_TASK)]), wait()]
+            waiting = lambda: given("wait_delegations") >= 1  # noqa: E731
+        case "wait_agent_message":
+            harness.gateway.routed = {CHILD_TASK: submitted(DONE, "Done.", before=blocked)}
+            script = [
+                Reply(calls=[call("delegate", task=CHILD_TASK)]),
+                Reply(calls=[call("wait_agent_message", timeout_seconds=WAIT_MAX)]),
+            ]
+            waiting = lambda: given("wait_agent_message") >= 1  # noqa: E731
+        case "child_call":
+            child = call("shell", script=runs_until("child"))
+            harness.gateway.routed = {CHILD_TASK: [Reply(calls=[child])]}
+            script = [Reply(calls=[call("delegate", task=CHILD_TASK)]), wait()]
+            waiting = lambda: (  # noqa: E731
+                began(harness, "child") is not None and given("wait_delegations") >= 1
+            )
+        case "closing_children":
+            harness.gateway.routed = {CHILD_TASK: submitted(DONE, "Done.", before=blocked)}
+            script = [Reply(calls=[call("delegate", task=CHILD_TASK)]), Reply("It works on.")]
+
+            def waiting() -> bool:
+                # The answer is in, and its closing holds it while the child runs (RC-5).
+                lease = runs(harness).lease(PROJECT, SESSION)
+                return (
+                    child_waits.is_set()
+                    and lease is not None
+                    and any(
+                        event.kind == "assistant" and event.data.get("text") == "It works on."
+                        for event in all_events(harness, lease.run)
+                    )
+                )
+        case "ask_user":
             question = call(
                 "ask_user", question="Which curve?", options=[{"label": "A"}, {"label": "B"}]
             )
             script = [Reply(calls=[question])]
-            waiting = lambda: intents(harness, "ask_user") >= 1  # noqa: E731
+            waiting = lambda: given("ask_user") >= 1  # noqa: E731
+        case _:
+            script = [Reply("Done.")]
+            waiting = ended.is_set
     took: list[float] = []
+    asked_ids: list[str] = []
 
     async def stop(case: Case) -> None:
         await eventually(waiting, timeout=30, describe=f"the run waiting ({waits})")
+        if waits == "ask_user":
+            await eventually(lambda: bool(questions().open(PROJECT, SESSION)), timeout=30)
+            asked_ids.extend(q.question_id for q in questions().open(PROJECT, SESSION))
         lease = case.service.runs.lease(PROJECT, SESSION)
         assert lease is not None
         active = case.service.active[PROJECT, SESSION]
-        began = asyncio.get_running_loop().time()
+        stopped_at = asyncio.get_running_loop().time()
         case.service.runs.cancel(PROJECT, SESSION, lease.run)
         await case.service.maintenance_tick()  # the service reads the user's cancel
+        if waits == "race":
+            free.set()  # the run's own end goes on, behind the Stop
         try:
             await eventually(
                 lambda: active.task is not None and active.task.done(),
@@ -1479,39 +1710,88 @@ async def test_a_confined_run_stopped_while_a_call_waits_ends_within_a_bound(
                 describe="the stopped run's end",
             )
         finally:
-            took.append(asyncio.get_running_loop().time() - began)
-            await release()
+            took.append(asyncio.get_running_loop().time() - stopped_at)
+            if active.task is None or not active.task.done():
+                await release()  # the Stop did not end it: what it waits for comes
+
+    def questions() -> Questions:
+        return Questions(service.stores.projects.control)
 
     async def release() -> None:
-        """What the call waited for comes, so that a run the Stop did not end ends too."""
+        """What the run waited for comes, so that a run the Stop did not end ends too, and
+        nothing it started outlives the test."""
         free.set()
+        thinking.release.set()
         if listing.until is not None:
             listing.until.set()
-        if waits == "wait_jobs" and not ended:
-            ended.append(await harness.end_job("go"))
-        if waits == "ask_user":
-            store = ProjectStore(harness.state)
-            try:
-                for question in Questions(store.control).open(PROJECT, SESSION):
-                    RunState(store.control).say(
-                        PROJECT, SESSION, "m-answer", "A.", author="user",
-                        answers=question.question_id,
-                    )  # fmt: skip
-            finally:
-                store.close()
+        for name in ("shell", "child"):
+            if (marker := began(harness, name)) is not None:
+                marker.with_suffix(".go").touch()
+        if await running_jobs(harness):
+            await harness.end_job("go")
+        for question in questions().open(PROJECT, SESSION):
+            service.runs.say(
+                PROJECT, SESSION, "m-answer", "A.", author="user", answers=question.question_id
+            )
 
-    ended: list[str] = []
-
-    async with arrangement(harness, tmp_path, "confined") as service:
+    found: dict[str, str | None] = {}
+    async with arrangement(
+        harness, tmp_path, way, runtime_forge=forged, received=received
+    ) as service:
+        if waits == "race" and way == "direct":
+            service.harness.prepare_attempt = end_held
         case = Case(harness, service, monkeypatch)
         try:
             run = await run_one(case, script, during=stop)
             left = await left_of(case, run, then=False)
+            if waits in ("model", "wait_jobs"):
+                jobs = await running_jobs(harness)
+                found["job"] = None if jobs else "job: the run's job ended with its Stop"
+            if waits == "ask_user":
+                states = [questions().get(PROJECT, SESSION, q).state for q in asked_ids]
+                found["question"] = None if states == ["cancelled"] else f"question: {states}"
         finally:
             await release()
-    assert took[0] < STOP_WITHIN, took
-    # The service writes the stop (a confined cancel saves no record: V-11).
-    assert [event.data.get("stopped") for event in left.events if event.kind == "stopped"]
+    record = left.record
+    stopped = left.stopped or {}
+    ends = "answered" if waits == "race" else "cancelled"
+    found["bound"] = None if took[0] < STOP_WITHIN else f"bound: {took[0]:.1f} s"
+    found["record"] = None if record is not None and record.stopped == ends else f"record: {record}"
+    found["event"] = (
+        None
+        if (stopped.get("stopped"), stopped.get("record")) == (ends, run)
+        else f"event: {stopped}"
+    )
+    found["conversation"] = stopped_in(record, STOPPED_IN.get(waits))
+    found["work"] = (
+        None
+        if left.work is not None
+        and (left.work.state, left.work.reason)
+        == (("completed", "answered") if waits == "race" else ("stopped", "cancelled"))
+        else f"work: {left.work}"
+    )
+    offered = {"m-1": "delivered", **({"m-2": "held"} if waits == "model" else {})}
+    found["messages"] = (
+        None
+        if {key: left.messages.get(key) for key in offered} == offered
+        else f"messages: {left.messages}"
+    )
+    if waits in DELEGATES:
+        delegation = delegation_of(harness, record.messages if record is not None else None)
+        child = saved(harness, delegation.run) if delegation is not None else None
+        found["child"] = (
+            None
+            if delegation is not None
+            and delegation.ended == "cancelled"
+            and child is not None
+            and child.stopped == "cancelled"
+            else f"child: {delegation}, {child.stopped if child is not None else None}"
+        )
+        found["child_conversation"] = stopped_in(child, "shell" if waits == "child_call" else None)
+    if waits == "runtime_gone":
+        said = record.summaries.get("stop_unanswered") if record is not None else None
+        found["said"] = None if said else "said: the record does not say the runtime gave no reply"
+    verdict(found, {})
 
 
 def test_every_notice_id_a_hook_can_produce_is_an_identifier() -> None:

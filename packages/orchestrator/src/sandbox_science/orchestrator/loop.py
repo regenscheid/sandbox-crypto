@@ -11,6 +11,7 @@ from collections.abc import (
     Awaitable,
     Callable,
     Generator,
+    Mapping,
     MutableSequence,
     Sequence,
 )
@@ -121,6 +122,8 @@ CONTINUATIONS: Final = 2
 after that, the text so far is the answer (RS-6f)."""
 OUTPUT_LIMIT: Final = "output_limit"
 """Why a call the output limit cut off did not run (``not_run``)."""
+STOPPED: Final = "stopped"
+"""How a call's result begins when the run's Stop cut the call off (``stopped_call``)."""
 CONCURRENT: Final = 8
 """The most read-class calls of one reply that run at once."""
 IN_ORDER: Final = frozenset(
@@ -924,6 +927,76 @@ def not_run(reason: str) -> ToolOutcome:
     return ToolOutcome(
         dump({"error": {"kind": kind, "message": message}}), {"error": kind, "not_run": reason}
     )
+
+
+def stopped_call(*, ran: bool) -> ToolOutcome:
+    """The result of a call the run's Stop cut off (RS-11): one that ran, abandoned as it
+    ran, whose effect so far is not known (``abandoned``); or one of the same answer that
+    had not begun, which did not run (``not_run``)."""
+    message = (
+        f"{STOPPED}: the run was stopped while this call ran; the call was abandoned, and "
+        "what it did is not known: a command or job it started may still be running"
+        if ran
+        else f"{STOPPED}: the run was stopped before this call ran; it did not run"
+    )
+    return ToolOutcome(
+        dump({"error": {"kind": "cancelled", "message": message}}),
+        {"error": "cancelled", STOPPED: "abandoned" if ran else "not_run"},
+    )
+
+
+async def close_stopped(transcript: Transcript, ran: Mapping[ToolCall, str]) -> None:
+    """A run its Stop ended, ``cancelled``: each call of its last answer that has no result
+    is given one (``stopped_call``), in the answer's order, so that its record and archive
+    keep the whole conversation (RS-11). ``ran`` names the calls whose intent was saved,
+    each with its operation, which the result settles: they ran. A run its stop ends
+    otherwise, interrupted, leaves its calls open, for a Resume to reconcile them by their
+    original identity."""
+    for call in _open_calls(transcript.context.messages):
+        operation = ran.get(call)
+        outcome = stopped_call(ran=operation is not None)
+        await _append(
+            transcript,
+            {"role": "tool", "tool_call_id": call.id, "content": outcome.text},
+            Appended("tool_result", call=call, outcome=outcome, operation_id=operation),
+        )
+        record = {"tool": call.name, "arguments": without(call.arguments), **outcome.record}
+        transcript.tool_records.append(
+            transcript.context.log.retained_tool(record)
+            if transcript.context.log is not None
+            else record
+        )
+
+
+def _open_calls(messages: Sequence[Message]) -> list[ToolCall]:
+    """The calls of the conversation's last answer that no result after it answers. The
+    view a run begins with answers every call of its earlier runs (CM-29a), so a run its
+    Stop met before its first answer has none."""
+    answered: set[object] = set()
+    for index in range(len(messages) - 1, -1, -1):
+        message = messages[index]
+        if message.get("role") == "tool":
+            answered.add(message.get("tool_call_id"))
+        elif message.get("role") == "assistant":
+            return [call for call in _calls_of(message) if call.id not in answered]
+    return []
+
+
+def _calls_of(message: Message) -> list[ToolCall]:
+    """An answer's calls, as its chat message holds them."""
+    found: list[ToolCall] = []
+    for raw in cast(list[object], message.get("tool_calls") or []):
+        entry = cast(dict[str, Any], raw) if isinstance(raw, dict) else {}
+        function = entry.get("function")
+        function = cast(dict[str, Any], function) if isinstance(function, dict) else {}
+        found.append(
+            ToolCall(
+                str(entry.get("id", "")),
+                str(function.get("name", "")),
+                str(function.get("arguments", "{}")),
+            )
+        )
+    return found
 
 
 def _answering(model: ChatModel) -> ChatModel:

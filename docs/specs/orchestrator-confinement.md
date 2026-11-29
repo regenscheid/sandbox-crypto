@@ -48,6 +48,21 @@ Effectful operations still drain. Every entered hook lease
 is closed even when another lease's exit fails, and repeated cancellation joins
 the same cleanup instead of abandoning its handlers or resources.
 
+A Stop, the user's or a parent's for its child, ends a confined run as it ends a local
+one: through the run's own end, its record saved ([run service](run-service.md), RS-11).
+The host abandons the request the runtime's loop waits on, as a local loop abandons what
+it awaits: a tool call, whatever it does, or a hook's work at a safe point, a gate, a
+halt, a closing or its finishing. What a call started goes on (a job, a command the
+worker runs to its end), and the host's bookkeeping of what the loop committed (its
+archive, leases, intents and folds) always finishes. The host then asks the runtime to
+stop the loop (an explicit `cancel`), and the runtime's reply to `run`, the loop's state
+as it stopped, ends the run as any other reply does; a reply the runtime gave before the
+Stop stands. The host waits as long as the runtime says it is ending the loop (the
+`cancel`'s patience) and then at most 60 s for that reply. A Stop the runtime cannot
+answer, its connection closed or silent past that patience, ends the run as the host
+keeps it, with every message it committed, and the record says so
+(`summaries.stop_unanswered`); a Stop before the loop's first state leaves no record.
+
 `/health` reports `runtime_connected=false` as soon as transport teardown starts.
 Its separate `runtime_draining=true` retains the exclusive owner until handlers,
 attempts and services have finished cleanup. Replacement waits for both flags to
@@ -129,7 +144,8 @@ operation. Python exceptions, callbacks, live database transactions and model
 objects do not cross the boundary. Long operations return durable identities and
 support bounded status polling. Cancellation closes the runtime's active call;
 the authoritative service continues to own already-admitted effects until their
-outcome is reconciled.
+outcome is reconciled. A Stop abandons the call the loop waits on, as a local loop
+does (see above).
 
 *Amended 2026-11-04 after the orchestrator audit; built 2026-11-04:* the host takes
 the runtime's word only where it cannot know better. Of a run's summaries it takes
@@ -361,7 +377,7 @@ How long each request may wait:
 | `halt` | runtime to host | 2,400 s: a check-in's 1,800 s wait for its parent, then the automatic decision ([adaptive resources](adaptive-research-resources.md#check-ins)) |
 | `model` | host to runtime | patience: the runtime's client retries a slow gateway, 600 s a try |
 | `cancel` | host to runtime | patience: the cancelled loop exits its hooks' leases |
-| `run`, `resume_branch`, `list_mcp_tools` | either | none: they last as long as the run, and end with the connection |
+| `run`, `resume_branch`, `list_mcp_tools` | either | none: they last as long as the run, and end with the connection; after a Stop, `run`'s reply at most 60 s after the runtime answered its `cancel` |
 | `mcp_request` | host to runtime | 1,800 s: a call's own 330 s bound and its binary results |
 | `embedding` | host to runtime | 120 s; a failure is an embedding error, not a failed run |
 | `log_init`, `log_tool`, `log_append`, `tool_done`, `model_intent`, `model_observed`, `confirm_request`, `handshake`, `queue`, `admit`, `resume_next`, `publish_mcp_binary`, `report_mcp_listing` | either | 30 to 300 s: bounded store writes, reads and checks |
