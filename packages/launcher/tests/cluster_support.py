@@ -13,11 +13,19 @@ With ``follow`` naming the fake OpenShell CLI's state file, the cluster follows 
 gateway's sandboxes as OpenShell's Kubernetes driver would: each runtime sandbox gets a
 Sandbox, a Bound workspace claim and its PV on ``node``, and once the sandbox is gone its
 claim and Sandbox go and its PV is Released.
+
+Its admission (``admits``, while ``policy`` is on) is the bundle's admission policy on the
+manager's update of a PV, clause for clause, so a change the policy refuses is refused here
+too: as a dry run (``dry_run``, which changes nothing and answers 422 with the policy's
+message) or for real (``send``, which raises). With ``policy`` off the API server has no such
+policy, as one older than 1.30 or one whose binding was deleted.
 """
 
 from __future__ import annotations
 
+import copy
 import json
+import re
 import secrets
 from datetime import UTC, datetime
 from pathlib import Path
@@ -32,6 +40,75 @@ WORKSPACE = "default"
 GIB = 1024**3
 SIZE = 20 * GIB
 BASE = f"/apis/longhorn.io/v1beta2/namespaces/{LONGHORN}"
+POLICY_MESSAGE = (
+    "the runtime manager may only set a Released runtime workspace volume's reclaim policy "
+    "to Delete, changing nothing else"
+)
+"""What the bundle's admission policy says when it refuses the manager's update of a PV."""
+KEEP = "sandbox-science.io/keep"
+UNCHANGED = (
+    ("metadata", "labels"),
+    ("metadata", "annotations"),
+    ("metadata", "finalizers"),
+    ("metadata", "ownerReferences"),
+    ("spec", "accessModes"),
+    ("spec", "storageClassName"),
+    ("spec", "mountOptions"),
+    ("spec", "nodeAffinity"),
+    ("spec", "csi"),
+    ("spec", "volumeAttributesClassName"),
+    ("spec", "claimRef"),
+    ("spec", "capacity"),
+)
+"""The fields the policy keeps as they were, absent included."""
+
+
+def admits(old: dict[str, Any], new: dict[str, Any], workspace: str | None) -> bool:
+    """The bundle's admission policy on the manager's update of a PV, as its rule reads."""
+    claim = old["spec"].get("claimRef")
+    pattern = (
+        rf"^workspace-{workspace}--ss-orch-[0-9a-f]{{10}}$"
+        if workspace is not None
+        else r"^workspace-[a-z0-9]([-a-z0-9]*[a-z0-9])?--ss-orch-[0-9a-f]{10}$"
+    )
+    return (
+        old["status"].get("phase") == "Released"
+        and claim is not None
+        and new["spec"].get("claimRef") is not None
+        and claim.get("namespace") == NAMESPACE
+        and re.fullmatch(pattern, str(claim.get("name", ""))) is not None
+        and old["spec"].get("persistentVolumeReclaimPolicy") == "Retain"
+        and new["spec"].get("persistentVolumeReclaimPolicy") == "Delete"
+        and KEEP not in old["metadata"].get("annotations", {})
+        and all(
+            new.get(part, {}).get(field) == old.get(part, {}).get(field)
+            for part, field in UNCHANGED
+        )
+    )
+
+
+def patched(document: dict[str, Any], body: bytes) -> dict[str, Any] | str:
+    """``document`` with a JSON patch applied, or why the API server rejects the patch."""
+    result = copy.deepcopy(document)
+    for operation in json.loads(body):
+        *parents, last = (
+            part.replace("~1", "/").replace("~0", "~") for part in operation["path"].split("/")[1:]
+        )
+        holder: Any = result
+        for part in parents:
+            holder = holder[int(part)] if isinstance(holder, list) else holder.setdefault(part, {})
+        key: Any = int(last) if isinstance(holder, list) and last != "-" else last
+        if operation["op"] == "test":
+            found = holder[key] if isinstance(holder, list) else holder.get(key)
+            if found != operation["value"]:
+                return "the server rejected our request due to an error in our request"
+        elif operation["op"] == "remove":
+            del holder[key]
+        elif isinstance(holder, list) and key == "-":
+            holder.append(operation["value"])
+        else:
+            holder[key] = operation["value"]
+    return result
 
 
 def claim_of(sandbox: str, workspace: str = WORKSPACE) -> str:
@@ -101,6 +178,13 @@ class FakeCluster:
         self.failing: dict[str, BaseException] = {}
         self.crash_after: BaseException | None = None
         """Raised once a change is made, as the manager's process ending right after it."""
+        self.policy = True
+        """The bundle's admission policy is in force (``admits``)."""
+        self.workspace: str | None = None
+        """The OpenShell workspace the policy pins, if it pins one."""
+        self.dry_runs: list[Change] = []
+        self.dry_run_answer: tuple[int, str] | None = None
+        """What every dry run answers instead, when set."""
         self.provisioner = True
         self.follow, self.node_name = follow, node_name
         self.followed: dict[str, str] = {}
@@ -229,27 +313,44 @@ class FakeCluster:
             return "v1beta2" if self.longhorn is not None else None
         return "v1alpha1" if group == "agents.x-k8s.io" else None
 
+    def _admit(self, change: Change) -> tuple[int, str, dict[str, Any] | None]:
+        """What the API server answers ``change``, and the PV it would make."""
+        if change.method != "PATCH" or not change.path.startswith(PV_PATH):
+            return 405, f"the fake cluster takes no {change.method} {change.path}", None
+        pv = self.pvs.get(change.path.removeprefix(PV_PATH))
+        if pv is None:
+            return 404, "not found", None
+        made = patched(pv, change.body)
+        if isinstance(made, str):
+            return 422, made, None
+        if self.policy and not admits(pv, made, self.workspace):
+            policy = f"ValidatingAdmissionPolicy '{NAMESPACE}' with binding '{NAMESPACE}'"
+            return (
+                422,
+                f"persistentvolumes is forbidden: {policy} denied request: {POLICY_MESSAGE}",
+                None,
+            )
+        return 200, "", made
+
+    def dry_run(self, change: Change) -> tuple[int, str]:
+        self._check(change.path)
+        self.dry_runs.append(change)
+        if self.dry_run_answer is not None:
+            return self.dry_run_answer
+        status, said, _ = self._admit(change)
+        return status, said
+
     def send(self, change: Change) -> None:
         self._check(change.path)
         self.sent.append(change)
         if self.follow is not None and self.follow.exists():
             self.sandboxes_at_send.append(set(json.loads(self.follow.read_text())["sandboxes"]))
-        if change.method != "PATCH" or not change.path.startswith(PV_PATH):
-            raise ClusterError(f"the fake cluster takes no {change.method} {change.path}")
+        status, said, made = self._admit(change)
+        if made is None:
+            raise ClusterError(f"{change.method} {change.path} answered HTTP {status}: {said}")
         name = change.path.removeprefix(PV_PATH)
-        pv = self.pvs.get(name)
-        if pv is None:
-            raise ClusterError(f"PATCH {change.path} answered HTTP 404")
-        for operation in json.loads(change.body):
-            if operation["op"] == "test":
-                field = {
-                    "/spec/claimRef/uid": pv["spec"]["claimRef"].get("uid"),
-                    "/status/phase": pv["status"]["phase"],
-                }[operation["path"]]
-                if field != operation["value"]:
-                    raise ClusterError(f"PATCH {change.path} answered HTTP 422: test failed")
-        pv["spec"]["persistentVolumeReclaimPolicy"] = "Delete"
-        if self.provisioner:
+        self.pvs[name] = made
+        if self.provisioner and made["spec"].get("persistentVolumeReclaimPolicy") == "Delete":
             self.free(name)
         if self.crash_after is not None:
             raise self.crash_after

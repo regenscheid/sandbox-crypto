@@ -1042,6 +1042,17 @@ class Change:
         return Step([*kubectl, "delete", "--raw", self.path, "-f", "-"], on_failure, self.body)
 
 
+def release(volume: str, claim_uid: str, phase: str) -> Change:
+    """The PV patch that releases ``volume`` to its provisioner: its reclaim policy becomes
+    Delete, once the API server has tested that its claim UID and phase are as surveyed."""
+    patch = [
+        {"op": "test", "path": "/spec/claimRef/uid", "value": claim_uid},
+        {"op": "test", "path": "/status/phase", "value": phase},
+        {"op": "replace", "path": "/spec/persistentVolumeReclaimPolicy", "value": "Delete"},
+    ]
+    return Change("PATCH", PV_PATH + volume, json.dumps(patch, separators=(",", ":")).encode())
+
+
 def volume_changes(row: VolumeRow, namespace: str) -> list[Change]:
     """What deleting ``row``'s volume changes, in order, whoever journals it around them.
 
@@ -1068,14 +1079,7 @@ def volume_changes(row: VolumeRow, namespace: str) -> list[Change]:
         )
         for job in row.jobs
     ]
-    patch = [
-        {"op": "test", "path": "/spec/claimRef/uid", "value": row.claim_uid},
-        {"op": "test", "path": "/status/phase", "value": row.phase},
-        {"op": "replace", "path": "/spec/persistentVolumeReclaimPolicy", "value": "Delete"},
-    ]
-    changes.append(
-        Change("PATCH", PV_PATH + row.volume, json.dumps(patch, separators=(",", ":")).encode())
-    )
+    changes.append(release(row.volume, row.claim_uid, row.phase))
     if row.claim_exists and row.claim is not None:
         options = {
             "kind": "DeleteOptions",

@@ -408,7 +408,7 @@ def test_a_deletion_interrupted_between_intent_and_done_is_settled_at_the_next_l
     volumes = Volumes(tmp_path, cluster)
     volumes.recorded(runtime("a"), runtime("b"))
     if when == "before its change":
-        cluster.failing["/api/v1/persistentvolumes/"] = Crash()
+        cluster.failing["/api/v1/persistentvolumes/" + older] = Crash()
     else:
         cluster.crash_after = Crash()
     with pytest.raises(Crash):
@@ -836,3 +836,96 @@ def test_a_previous_runtime_whose_claim_is_still_there_keeps_the_retention_due(
     assert cluster.patched() == [oldest]
     assert report.waiting is None
     assert not made.due(CURRENT)
+
+
+# The admission policy is in force before anything is deleted (review M1)
+
+
+def test_the_policy_is_checked_by_a_dry_run_before_anything_is_deleted(tmp_path: Path) -> None:
+    cluster = FakeCluster()
+    current = with_current(cluster)
+    older = cluster.volume(runtime("a"), created=stamp(1))
+    cluster.volume(runtime("b"), created=stamp(2))
+    volumes = Volumes(tmp_path, cluster)
+    volumes.recorded(runtime("a"), runtime("b"))
+    report = volumes.make().run(CURRENT, delete=True)
+    (probe,) = cluster.dry_runs
+    assert probe.path == "/api/v1/persistentvolumes/" + current
+    assert json.loads(probe.body) == [
+        {
+            "op": "test",
+            "path": "/spec/claimRef/uid",
+            "value": cluster.pvs[current]["spec"]["claimRef"]["uid"],
+        },
+        {"op": "test", "path": "/status/phase", "value": "Bound"},
+        {"op": "replace", "path": "/spec/persistentVolumeReclaimPolicy", "value": "Delete"},
+    ]
+    assert cluster.calls.index(probe.path) < cluster.calls.index(
+        "/api/v1/persistentvolumes/" + older
+    )
+    assert cluster.patched() == [older]
+    assert cluster.pvs[current]["spec"]["persistentVolumeReclaimPolicy"] == "Retain"
+    assert report.blocked is None
+
+
+@pytest.mark.parametrize(
+    ("answer", "said"),
+    [
+        (None, "was admitted"),  # no policy at all: the dry run goes through
+        ((200, ""), "was admitted"),
+        ((403, "forbidden: cannot patch persistentvolumes"), "answered HTTP 403"),
+        ((422, "the server rejected our request due to an error"), "answered HTTP 422"),
+        ((500, "etcdserver: request timed out"), "answered HTTP 500"),
+    ],
+)
+def test_a_dry_run_the_policy_does_not_refuse_gets_nothing_deleted(
+    tmp_path: Path, answer: tuple[int, str] | None, said: str
+) -> None:
+    cluster = FakeCluster()
+    with_current(cluster)
+    older = cluster.volume(runtime("a"), created=stamp(1))
+    cluster.volume(runtime("b"), created=stamp(2))
+    if answer is None:
+        cluster.policy = False
+    cluster.dry_run_answer = answer
+    volumes = Volumes(tmp_path, cluster)
+    volumes.recorded(runtime("a"), runtime("b"))
+    made = volumes.make()
+    report = made.run(CURRENT, delete=True)
+    assert cluster.sent == []
+    assert older in cluster.left()
+    assert report.blocked is not None
+    assert said in report.blocked
+    assert "admission policy" in report.blocked
+    assert [line.volume for line in report.pending] == [older]
+    assert made.due(CURRENT)
+    note = attention(report)
+    assert note is not None
+    assert "admission policy" in note
+
+
+def test_without_a_current_runtime_volume_the_policy_cannot_be_checked(tmp_path: Path) -> None:
+    """Before a bootstrap there is no runtime volume to dry-run against: nothing goes."""
+    cluster = FakeCluster()
+    older = cluster.volume(runtime("a"), created=stamp(1))
+    cluster.volume(runtime("b"), created=stamp(2))
+    volumes = Volumes(tmp_path, cluster)
+    volumes.history.start(None)
+    for name in (runtime("a"), runtime("b")):
+        volumes.history.recorded(Owned(name, "id-" + name[-4:]), None)
+    report = volumes.make().run(None, delete=True)
+    assert cluster.sent == []
+    assert older in cluster.left()
+    assert report.blocked is not None
+    assert "no current runtime volume" in report.blocked
+
+
+def test_the_api_client_dry_runs_a_change_and_returns_the_answer(api: Any) -> None:
+    client, seen = api
+    body = b'[{"op":"replace","path":"/spec/persistentVolumeReclaimPolicy","value":"Delete"}]'
+    status, said = client.dry_run(Change("PATCH", "/api/v1/persistentvolumes/pv-locked", body))
+    method, path, headers, sent = seen[-1]
+    assert (method, path, sent) == ("PATCH", "/api/v1/persistentvolumes/pv-locked?dryRun=All", body)
+    assert headers["Content-Type"] == "application/json-patch+json"
+    assert (status, said) == (422, "the server rejected our request: test failed")
+    assert client.dry_run(Change("PATCH", "/api/v1/persistentvolumes/pv-1", body)) == (200, "")

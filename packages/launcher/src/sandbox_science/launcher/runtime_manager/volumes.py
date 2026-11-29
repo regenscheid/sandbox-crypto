@@ -60,6 +60,7 @@ from typing import cast
 from sandbox_science.contracts import SYSTEM_CLOCK, Clock
 from sandbox_science.contracts.workspace_checkpoint import CheckpointInventory
 from sandbox_science.launcher.config import LauncherError, error_text
+from sandbox_science.launcher.kubernetes_config import RUNTIME_VOLUME_POLICY_MESSAGE
 from sandbox_science.launcher.kubernetes_operations import (
     SELECTED_NODE,
     Change,
@@ -67,6 +68,7 @@ from sandbox_science.launcher.kubernetes_operations import (
     Survey,
     VolumeRow,
     claim_sandbox,
+    release,
     survey,
     volume_changes,
 )
@@ -231,6 +233,10 @@ class _Bounded:
     def send(self, change: Change) -> None:
         self._check()
         self.api.send(change)
+
+    def dry_run(self, change: Change) -> tuple[int, str]:
+        self._check()
+        return self.api.dry_run(change)
 
 
 def look(api: Cluster, settings: ManagerVolumes, profile: KubernetesProfile, now: datetime) -> Look:
@@ -508,6 +514,32 @@ def replica_nodes(nodes: Sequence[Mapping[str, object]]) -> dict[str, set[str]]:
     return found
 
 
+def guarded(api: Cluster, seen: Look, found: Current | None) -> str | None:
+    """Why the admission policy is not known to be in force, if it is not. The manager's own
+    release patch, as a dry run on the current runtime's Bound volume, must be refused by the
+    policy: HTTP 422 with its message. Admitted, the API server has no such policy (older than
+    1.30, or its binding gone) and the manager's PV patch right reaches every PV in the
+    cluster; refused for another reason, or not answered, the policy is not confirmed. Either
+    way nothing is deleted."""
+    if found is None:
+        return "no current runtime volume to check the admission policy against"
+    uid = _dict(_dict(_dict(seen.pvs.get(found.volume)).get("spec")).get("claimRef")).get("uid")
+    if not isinstance(uid, str) or not uid:
+        return "the current runtime volume's claim reference carries no UID to dry-run against"
+    status, said = api.dry_run(release(found.volume, uid, "Bound"))
+    if status == 422 and RUNTIME_VOLUME_POLICY_MESSAGE in said:
+        return None
+    if 200 <= status < 300:
+        return (
+            "the admission policy is not in force: a dry run of the manager's release patch on "
+            f"the current runtime volume {found.volume} was admitted"
+        )
+    return (
+        f"the admission policy is not confirmed: the dry run on {found.volume} answered HTTP "
+        f"{status}" + (f": {said[:200]}" if said else "")
+    )
+
+
 def needs_room(report: VolumeReport) -> bool:
     """Whether a create should have the retention run first: a node the runtime may land on
     has no room for one more runtime volume, or room is not known everywhere and old
@@ -683,6 +715,8 @@ class RuntimeVolumes:
         deleted: list[VolumeRow] = []
         pending: list[VolumeRow] = list(decided.delete)
         error: str | None = None
+        if delete and blocked is None:
+            blocked = guarded(api, seen, found)
         if delete and blocked is None:
             pending = []
             for row in decided.delete:

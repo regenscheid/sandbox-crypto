@@ -7,8 +7,8 @@ kubelet rotates it), over HTTPS verified against the cluster's CA, follows no re
 reads at most ``MAX_ANSWER`` bytes of an answer. It reads objects and lists, a list ``PAGE``
 items at a time and at most ``MAX_ITEMS`` in all, and it sends only the changes of a volume's
 deletion (``kubernetes_operations.Change``), the ones the operator's cleanup sends through
-``kubectl``. What the service account may do is the bundle's RBAC; this client asks for
-nothing else.
+``kubectl``, for real or as a dry run. What the service account may do is the bundle's RBAC
+and admission policy; this client asks for nothing else.
 """
 
 from __future__ import annotations
@@ -58,6 +58,12 @@ class Cluster(Protocol):
 
     def send(self, change: Change) -> None:
         """Make one change; any refusal raises."""
+        ...
+
+    def dry_run(self, change: Change) -> tuple[int, str]:
+        """What the API server answers ``change`` as a dry run (``dryRun=All``: admission
+        decides it, nothing is changed): its HTTP status and message. Only a call that
+        gets no answer raises."""
         ...
 
 
@@ -175,7 +181,15 @@ class KubernetesApi:
         return version if isinstance(version, str) and version else None
 
     def send(self, change: Change) -> None:
-        kind = "application/json-patch+json" if change.method == "PATCH" else "application/json"
-        status, data = self._call(change.method, change.path, change.body, kind)
+        status, data = self._call(change.method, change.path, change.body, _kind(change))
         if status not in (200, 202):
             raise ClusterError(f"{change.method} {change.path} answered HTTP {status}{_said(data)}")
+
+    def dry_run(self, change: Change) -> tuple[int, str]:
+        path = change.path + "?dryRun=All"
+        status, data = self._call(change.method, path, change.body, _kind(change))
+        return status, _said(data).removeprefix(": ")
+
+
+def _kind(change: Change) -> str:
+    return "application/json-patch+json" if change.method == "PATCH" else "application/json"

@@ -16,6 +16,7 @@ from .kubernetes_config import (
     CHECK_TOKEN,
     FORWARD_AUTH_SECRET,
     GATEWAY_PROFILE,
+    RUNTIME_VOLUME_POLICY_MESSAGE,
     Alerts,
     BundleConfig,
     BundleError,
@@ -934,7 +935,12 @@ def _volume_access(
     if volumes.longhorn_namespace is not None:
         rule = {"apiGroups": ["longhorn.io"], "resources": ["nodes", "settings"], "verbs": read}
         namespaced.append((volumes.longhorn_namespace, [rule]))
-    items = [_object(config, "ServiceAccount", MANAGER, automountServiceAccountToken=False)]
+    # The policy first: kubectl goes on past an object it cannot apply, so this order only
+    # helps; the manager's dry run is what makes sure the policy is in force.
+    items = [
+        *_volume_admission(config, sandboxes),
+        _object(config, "ServiceAccount", MANAGER, automountServiceAccountToken=False),
+    ]
     role = {"apiGroup": RBAC, "kind": "Role", "name": f"{config.name}-{VOLUMES}"}
     for namespace, rules in namespaced:
         items.append(_object(config, "Role", VOLUMES, namespace=namespace, rules=rules))
@@ -957,7 +963,6 @@ def _volume_access(
     items += [
         cluster_role,
         _cluster_object(config, "ClusterRoleBinding", subjects=subjects, roleRef=granted),
-        *_volume_admission(config, sandboxes),
     ]
     return items
 
@@ -1006,8 +1011,7 @@ def _volume_admission(config: BundleConfig, sandboxes: str) -> list[dict[str, ob
             "validations": [
                 {
                     "expression": released,
-                    "message": "the runtime manager may only set a Released runtime workspace "
-                    "volume's reclaim policy to Delete",
+                    "message": RUNTIME_VOLUME_POLICY_MESSAGE,
                 }
             ],
         },

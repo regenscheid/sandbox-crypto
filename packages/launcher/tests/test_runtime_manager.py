@@ -1423,3 +1423,17 @@ async def test_without_volume_settings_the_manager_uses_no_kubernetes_api(site: 
     assert cluster.calls == []
     assert not (site.root / "volumes.json").exists()
     assert claim_of(runtime_name) in claims_left(cluster)
+
+
+async def test_a_cluster_without_the_admission_policy_has_no_runtime_volume_deleted(
+    site: Site,
+) -> None:
+    cluster = FakeCluster(follow=site.state)
+    cluster.policy = False  # an API server older than 1.30, or a deleted binding
+    async with serving(site.manager(cluster=cluster, volumes=VOLUMES)) as manager:
+        names = await runtimes(site, manager, 2)
+        await eventually(noted(site, "volumes"))
+        assert "admission policy" in site.status()["note"]
+        assert site.volumes()["retained"] is None
+    assert cluster.sent == []
+    assert claims_left(cluster) == {claim_of(name) for name in names}

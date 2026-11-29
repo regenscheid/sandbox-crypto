@@ -582,6 +582,14 @@ class Alerts(Model):
         return labels
 
 
+RUNTIME_VOLUME_POLICY_MESSAGE = (
+    "the runtime manager may only set a Released runtime workspace volume's reclaim policy "
+    "to Delete, changing nothing else"
+)
+"""The bundle's admission policy's refusal of the runtime manager's update of a PV, which the
+manager's dry run must meet before it deletes anything (``runtime_manager.volumes``)."""
+
+
 class RuntimeVolumes(Model):
     """The runtime manager's care of the runtime's workspace volumes (opt-in): it keeps the
     newest ``keep`` previous ones after each runtime it creates, deletes the older ones, and

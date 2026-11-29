@@ -22,6 +22,7 @@ from sandbox_science.launcher.kubernetes_bundle import (
 )
 from sandbox_science.launcher.kubernetes_cli import main, write_bundle
 from sandbox_science.launcher.kubernetes_config import (
+    RUNTIME_VOLUME_POLICY_MESSAGE,
     BundleConfig,
     BundleError,
     load,
@@ -32,6 +33,8 @@ from sandbox_science.launcher.runtime_manager.settings import (
     SERVICE_ACCOUNT as MANAGER_SERVICE_ACCOUNT,
 )
 from sandbox_science.launcher.runtime_manager.settings import ManagerVolumes
+
+from .cluster_support import POLICY_MESSAGE as FAKE_POLICY_MESSAGE
 
 
 def values() -> dict:
@@ -2688,3 +2691,21 @@ def test_unsafe_runtime_volume_sections_are_refused(change: dict, message: str):
 def test_the_manager_reads_its_token_where_the_bundle_mounts_it():
     assert str(ManagerVolumes(namespace="research-runtimes").token_file).startswith(SERVICE_ACCOUNT)
     assert Path(SERVICE_ACCOUNT) == MANAGER_SERVICE_ACCOUNT
+
+
+def test_the_policy_is_applied_before_the_rights_it_narrows():
+    items = objects(configured(with_volumes()))
+    kinds_in_order = [item["kind"] for item in items]
+    first_right = min(
+        kinds_in_order.index(kind)
+        for kind in ("ServiceAccount", "Role", "RoleBinding", "ClusterRole", "ClusterRoleBinding")
+    )
+    assert kinds_in_order.index("ValidatingAdmissionPolicy") < first_right
+    assert kinds_in_order.index("ValidatingAdmissionPolicyBinding") < first_right
+
+
+def test_the_manager_looks_for_the_refusal_the_policy_gives():
+    """The dry run passes only on the policy's own message, which the fake cluster gives too."""
+    (policy,) = kinds(objects(configured(with_volumes())), "ValidatingAdmissionPolicy")
+    (validation,) = policy["spec"]["validations"]
+    assert validation["message"] == RUNTIME_VOLUME_POLICY_MESSAGE == FAKE_POLICY_MESSAGE
