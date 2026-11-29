@@ -2,12 +2,25 @@
 """VM-owned bounded root admission and explicit recovery branch scheduling."""
 
 import asyncio
+import logging
 from collections.abc import Callable
+from typing import Final
 
 from pydantic import JsonValue, TypeAdapter
 
+from sandbox_science.contracts import Clock, wait_or_sleep
+from sandbox_science.orchestrator.looks import Looks
+
 from .transport import Capability, Channel, TransportError
 from .wire import Queue, ResumeBranch, ResumeReady, Waiting, payload, typed
+
+_log = logging.getLogger(__name__)
+
+POLL_SECONDS: Final = 2.0
+"""The wait between two polls that went through."""
+RETRIED: Final = frozenset({"unavailable", "internal"})
+"""The answers of control after which a poll is made again (RS-3b): its store's trouble,
+a request whose outcome is unknown, or a failure of control's own."""
 
 
 class Scheduling:
@@ -16,6 +29,42 @@ class Scheduling:
     ) -> None:
         self.channel, self.projects, self.capacity = channel, projects, capacity
         self.active: dict[tuple[str, str, str, str], asyncio.Task[JsonValue]] = {}
+
+    async def serve(self, ended: asyncio.Event, clock: Clock, looks: Looks) -> None:
+        """Poll every 2 s until the connection has ``ended``. A poll that control answers
+        ``unavailable`` or ``internal`` while the connection lives is made again, as the
+        run service's failed looks are (RS-3a, RS-3b): after 1 s, the wait doubling up to
+        60 s. Once polls have failed for 600 s in a row, the last error ends the runtime,
+        as any other error does at once."""
+        while not ended.is_set():
+            try:
+                await self.poll()
+            except TransportError as error:
+                if error.kind not in RETRIED or ended.is_set() or self.channel.closed:
+                    raise
+                failing, wait = looks.failed(error)
+                since = failing.since.isoformat()
+                if wait is None:
+                    _log.error(
+                        "the runtime's polls of control have failed for %.0f s, %d in a row "
+                        "since %s, the last %s: it stops",
+                        clock.monotonic() - failing.began, failing.failures, since,
+                        failing.error,
+                    )  # fmt: skip
+                    raise
+                _log.warning(
+                    "a poll of control failed (%s: %s), %d in a row since %s; it polls again "
+                    "in %g s, its runs going on",
+                    failing.error, error, failing.failures, since, wait,
+                )  # fmt: skip
+                await wait_or_sleep(clock, ended, wait)
+                continue
+            if (failing := looks.went_through()) is not None:
+                _log.info(
+                    "the runtime's polls of control work again, after %d failures since %s",
+                    failing.failures, failing.since.isoformat(),
+                )  # fmt: skip
+            await wait_or_sleep(clock, ended, POLL_SECONDS)
 
     async def poll(self) -> None:
         for key, task in tuple(self.active.items()):

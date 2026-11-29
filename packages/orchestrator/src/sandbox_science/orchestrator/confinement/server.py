@@ -8,6 +8,7 @@ import asyncio
 import contextlib
 import hashlib
 import hmac
+import logging
 import secrets
 import stat
 from collections.abc import AsyncGenerator, Awaitable, Callable
@@ -25,6 +26,7 @@ from sandbox_science.orchestrator import deployment_scope
 from sandbox_science.orchestrator.consistency.models import REVIEWER_MAX_RESPONSE_BYTES
 from sandbox_science.orchestrator.control import ControlStore
 from sandbox_science.orchestrator.control import store_path as control_path
+from sandbox_science.orchestrator.control.errors import store_trouble
 from sandbox_science.orchestrator.control.migrations import VERSION
 from sandbox_science.orchestrator.documents import DocumentStore, store_path
 from sandbox_science.orchestrator.figurecheck import FigureChecker
@@ -37,6 +39,7 @@ from sandbox_science.orchestrator.harness import (
     Stores,
 )
 from sandbox_science.orchestrator.jobstate import JobState
+from sandbox_science.orchestrator.looks import described
 from sandbox_science.orchestrator.mathcheck import MathChecker
 from sandbox_science.orchestrator.mcp_canaries import INTERVAL, CanaryRunner, CanaryStore
 from sandbox_science.orchestrator.mcp_direct import WorkerRequestCheck
@@ -93,8 +96,41 @@ from .wire import (
     typed,
 )
 
+_log = logging.getLogger(__name__)
+
 REVIEWER_MAX_OUTPUT = 4096
 """Reviewer output tokens, kept in sync with the host-mode reviewer."""
+STORE_BUSY = "the control store is busy: poll again"
+"""What control answers, ``unavailable``, to a poll its store's trouble failed (RS-3b)."""
+
+
+@asynccontextmanager
+async def store_unavailable(service: RunService, *, look: bool = False) -> AsyncGenerator[None]:
+    """The control store's trouble (``store_trouble``) as ``unavailable``, after which the
+    runtime polls again (RS-3b); any other failure goes on, to be answered ``internal``. A
+    ``look``, the queue's, is counted as the run service's (``RunService.health``)."""
+    try:
+        yield
+    except TransportError:
+        raise
+    except Exception as error:
+        failing = service.looks.failed(error)[0] if look else None
+        if not store_trouble(error):
+            raise
+        if failing is not None:
+            _log.warning(
+                "a look of the run service failed (%s: %s), %d in a row since %s; the runtime "
+                "polls again, its runs going on",
+                failing.error, error, failing.failures, failing.since.isoformat(),
+            )  # fmt: skip
+        else:
+            _log.warning("a poll met the control store's trouble (%s: %s)", described(error), error)
+        raise TransportError("unavailable", STORE_BUSY) from None
+    if look and (failing := service.looks.went_through()) is not None:
+        _log.info(
+            "the run service's looks work again, after %d failures since %s",
+            failing.failures, failing.since.isoformat(),
+        )  # fmt: skip
 
 
 class DirectAccessSettings(Contract):
@@ -272,14 +308,26 @@ def create_app(settings: ControlSettings) -> web.Application:
     instance = secrets.token_hex(16) if settings.manager_token_sha256_file else None
     runtime_seen = asyncio.Event()
 
-    async def health(request: web.Request) -> web.Response:
-        status: dict[str, bool | int | str] = dict(lifecycle.health())
+    def status() -> dict[str, JsonValue]:
+        found: dict[str, JsonValue] = dict(lifecycle.health())
         if instance is not None:
-            status["control_instance"] = instance
-        return web.json_response(status, headers={CONTROL_HEADER: str(CONTROL_PROTOCOL)})
+            found["control_instance"] = instance
+        return found
+
+    async def health(request: web.Request) -> web.Response:
+        """The connection's health, which the runtime manager reads by its contract."""
+        return web.json_response(status(), headers={CONTROL_HEADER: str(CONTROL_PROTOCOL)})
+
+    async def service_health(request: web.Request) -> web.Response:
+        """``health``, and the run service's looks while a runtime is connected (RS-3a,
+        RS-3b): whether they fail, since when, how many in a row and the last error."""
+        found = status()
+        if lifecycle.service is not None:
+            found["run_service"] = lifecycle.service.health()
+        return web.json_response(found, headers={CONTROL_HEADER: str(CONTROL_PROTOCOL)})
 
     async def ready(request: web.Request) -> web.Response:
-        response = await health(request)
+        response = await service_health(request)
         response.set_status(503 if lifecycle.draining else 200)
         return response
 
@@ -351,17 +399,19 @@ def create_app(settings: ControlSettings) -> web.Application:
                     if kind is Capability.QUEUE:
                         if value is not None:
                             raise TransportError("invalid_request", "queue accepts no caller scope")
-                        await service.maintenance_tick()
-                        waiting = [
-                            Waiting(project=project, session=session, request=request)
-                            for project, session, request in await service.waiting_resumes()
-                            if project in settings.projects
-                        ]
-                        waiting.extend(
-                            Waiting(project=project, session=session)
-                            for project, session in await service.waiting_work()
-                            if project in settings.projects
-                        )
+                        # The runtime's poll is the service's look (RS-3a, RS-3b).
+                        async with store_unavailable(service, look=True):
+                            await service.maintenance_tick()
+                            waiting = [
+                                Waiting(project=project, session=session, request=request)
+                                for project, session, request in await service.waiting_resumes()
+                                if project in settings.projects
+                            ]
+                            waiting.extend(
+                                Waiting(project=project, session=session)
+                                for project, session in await service.waiting_work()
+                                if project in settings.projects
+                            )
                         return payload(Queue(entries=tuple(waiting[:128]), more=len(waiting) > 128))
                     if kind in (Capability.ADMIT, Capability.RESUME_NEXT, Capability.RESUME_BRANCH):
                         selected = typed(
@@ -370,21 +420,20 @@ def create_app(settings: ControlSettings) -> web.Application:
                         if selected.project not in settings.projects:
                             raise TransportError("denied", "project is outside this capability")
                         if kind is Capability.ADMIT:
-                            return await service.start_selected(
-                                selected.project, selected.session, request=selected.request
-                            )
+                            async with store_unavailable(service):
+                                return await service.start_selected(
+                                    selected.project, selected.session, request=selected.request
+                                )
                         if selected.request is None:
                             raise TransportError(
                                 "invalid_request", "Resume requires its explicit request"
                             )
                         if kind is Capability.RESUME_NEXT:
-                            return payload(
-                                ResumeReady(
-                                    work=await service.resume_next(
-                                        selected.project, selected.session, selected.request
-                                    )
+                            async with store_unavailable(service):
+                                ready = await service.resume_next(
+                                    selected.project, selected.session, selected.request
                                 )
-                            )
+                            return payload(ResumeReady(work=ready))
                         branch = typed(ResumeBranch, value)
                         return await service.resume_branch(
                             branch.project, branch.session, branch.request, branch.work
@@ -562,7 +611,7 @@ def create_app(settings: ControlSettings) -> web.Application:
                     if checks
                     else None,
                 )
-                service = RunService(harness, figures=figures)
+                service = lifecycle.service = RunService(harness, figures=figures)
                 if lifecycle.draining:
                     raise web.HTTPServiceUnavailable(text="control service is draining")
                 await socket.prepare(request)
@@ -586,8 +635,12 @@ def create_app(settings: ControlSettings) -> web.Application:
                 if service is not None:
                     if not lifecycle.draining:
                         # The runtime's connection ended while this service still runs:
-                        # a bridge loss, which automatic recovery retries (D100).
-                        service.lost = "bridge_loss"
+                        # a bridge loss, or, while its looks failed on the store's trouble,
+                        # a loss of the store, which the runtime ended for after its bound
+                        # (RS-3b). Automatic recovery retries either (D100).
+                        failing = service.looks.failing
+                        stored = failing is not None and failing.store
+                        service.lost = "persistence" if stored else "bridge_loss"
                     cleanup.push_async_callback(service.close)
         return socket
 
@@ -623,7 +676,7 @@ def create_app(settings: ControlSettings) -> web.Application:
             found = await listings.list(asked.server)
         return web.json_response(ToolsListed.model_validate(asdict(found)).model_dump(mode="json"))
 
-    app.router.add_get("/health", health)
+    app.router.add_get("/health", service_health)
     app.router.add_get("/live", live)
     app.router.add_get("/ready", ready)
     app.router.add_get("/control", control)

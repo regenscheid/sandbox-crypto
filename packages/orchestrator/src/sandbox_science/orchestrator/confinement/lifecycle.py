@@ -4,12 +4,20 @@
 from __future__ import annotations
 
 import asyncio
+from typing import Protocol
 
 from aiohttp import WSCloseCode, web
+from pydantic import JsonValue
 
 from sandbox_science.orchestrator.aio import owned
 
 from .transport import CONTROL_PROTOCOL, Channel
+
+
+class Looking(Protocol):
+    """The connection's run service, as its health sees it (``RunService.health``)."""
+
+    def health(self) -> dict[str, JsonValue]: ...
 
 
 class ControlLifecycle:
@@ -19,6 +27,8 @@ class ControlLifecycle:
         self.occupied = False
         self.channel: Channel | None = None
         self.socket: web.WebSocketResponse | None = None
+        self.service: Looking | None = None
+        """The connection's run service, until it has closed."""
         self.handshaken = False
         self.draining = False
         self.settled = asyncio.Event()
@@ -31,7 +41,7 @@ class ControlLifecycle:
 
     def release(self) -> None:
         self.occupied = False
-        self.socket = self.channel = None
+        self.socket = self.channel = self.service = None
         self.handshaken = False
         self.settled.set()
 
