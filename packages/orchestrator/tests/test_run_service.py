@@ -834,21 +834,7 @@ class Looks:
         return await wait_or_sleep(clock, stopping, seconds)
 
 
-@pytest.mark.parametrize(
-    "first",
-    [
-        "lease",
-        pytest.param(
-            "call",
-            marks=pytest.mark.xfail(
-                strict=True,
-                reason="T1-3: a run whose next call sees the takeover before its lease loop "
-                "does fails as a harness error (chat.py:277-300) and its work is left "
-                "persistence_error, where a lost lease stops it interrupted (patch routed)",
-            ),
-        ),
-    ],
-)
+@pytest.mark.parametrize("first", ["lease", "call"])
 async def test_a_run_that_lost_its_session_after_a_suspend_makes_no_effect(
     harness: Harness, monkeypatch: pytest.MonkeyPatch, first: str
 ) -> None:

@@ -34,6 +34,7 @@ import secrets
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from datetime import datetime
 from typing import Any, Final, cast
 
@@ -73,6 +74,9 @@ ANSWER_TOKENS: Final = 4096
 """The answer a call is allowed for when its cost is estimated before it is made."""
 TEXT_CHARS: Final = 16_000
 """The longest text an event keeps whole: longer text keeps its head and tail."""
+_LOSE: ContextVar[Callable[[], None] | None] = ContextVar("lose_lease", default=None)
+"""Stops the run that holds the session lease it is in as its lease loop would on a
+lost lease (RS-5): a check that finds the session taken first stops it the same way."""
 
 
 class RunChat:
@@ -297,6 +301,8 @@ class UserMessages(TurnHook):
         if effect in ("read", "cancel") or await _held(self.chat):
             return None
         self.lost = True
+        if (lose := _LOSE.get()) is not None:
+            lose()  # the run stops as a lost lease stops it, after this refusal
         return Refusal(CONFLICT, f"run {self.chat.run} no longer holds its session")
 
     async def acknowledge(self, record: RunRecord) -> None:
@@ -683,12 +689,17 @@ async def session_lease(
                 except Exception:
                     _log.exception("the lease of run %s was not renewed", run)
             if taken or overdue(renewed, wall):
-                _log.error("run %s lost the lease of session %s; it stops", run, session)
-                lost.set()
-                if owner is not None:
-                    owner.cancel()
+                lose()
                 return
 
+    def lose() -> None:
+        if not lost.is_set():
+            _log.error("run %s lost the lease of session %s; it stops", run, session)
+            lost.set()
+            if owner is not None:
+                owner.cancel()
+
+    token = _LOSE.set(lose)
     renewing = asyncio.create_task(renewals())
     try:
         yield
@@ -700,6 +711,7 @@ async def session_lease(
             CONFLICT, f"run {run} lost the lease of session {session!r} and stopped"
         ) from None
     finally:
+        _LOSE.reset(token)
         stopping.set()
         try:
             # Owned: a holder cancelled as it leaves, as a stopping service cancels a run
