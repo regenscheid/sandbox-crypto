@@ -557,6 +557,54 @@ async def test_a_job_notice_its_point_had_no_room_for_comes_at_the_next_point(
     assert "exe-1" in transcript.delivered_ids("jobs")
 
 
+async def test_a_tool_call_waits_at_its_gate_at_most_as_long_as_a_result_does(
+    tmp_path: Path,
+) -> None:
+    """The recording of an ended job's files outlasts the result that made its notice and
+    the next call's gate as well: that call runs once it has waited ``notice_wait`` there
+    (``JobNotices.gate``), the call after it waits no more, and the notice rides on the
+    first result after the recording ends. ``Gates``, after the job notices' gate, sees
+    the recording still under way at the first two calls."""
+    worker = FakeWorker()
+    jobs = tools(worker, tmp_path, SYSTEM_CLOCK, notice_wait=WAIT)
+    recorder = HeldRecorder()
+    jobs.recorder = cast(FileRecorder, recorder)
+
+    class Gates(TurnHook):
+        name = "gates"
+
+        def __init__(self) -> None:
+            self.seen: list[bool] = []
+
+        async def gate(self, effect: Effect) -> Refusal | None:
+            self.seen.append(recorder.done)
+            return None
+
+    class Model(ScriptedModel):
+        async def complete(
+            self, messages: Sequence[Message], tools: Sequence[ToolSpec]
+        ) -> ModelTurn:
+            number = len(self.requests) + 1
+            if number == 1:
+                worker.records["exe-1"] = execution(state=ExecutionState.SUCCEEDED)
+            if number == 4:
+                recorder.released.set()  # the recording ends as the model makes its call
+                await eventually(lambda: recorder.done)
+            return await super().complete(messages, tools)
+
+    model = Model([*(status("exe-1", n) for n in range(4)), ModelTurn("Done.")])
+    toolbox, notices = box(jobs)
+    gates = Gates()
+    try:
+        transcript = await run(model, toolbox, [notices, gates], max_turns=6)
+    finally:
+        recorder.released.set()
+    assert transcript.stopped == "answered", transcript.stopped
+    assert not recorder.timed_out  # no call waited for the recording
+    assert gates.seen[:3] == [False, False, False], gates.seen
+    assert [noticed(request, "exe-1") for request in model.requests] == [0, 0, 0, 0, 1]
+
+
 async def test_a_wait_after_a_lost_attempts_notice_the_run_was_not_given_ends_at_once(
     tmp_path: Path,
 ) -> None:

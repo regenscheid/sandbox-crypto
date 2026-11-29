@@ -34,8 +34,10 @@ from sandbox_science.orchestrator.control import ControlError, ControlStore
 from sandbox_science.orchestrator.hooks import (
     Appended,
     Closing,
+    Effect,
     MessageLog,
     Notice,
+    Refusal,
     TurnHook,
     checked_ids,
     contribute,
@@ -60,7 +62,7 @@ from sandbox_science.orchestrator.loop import (
 from sandbox_science.orchestrator.mcp_direct import HeldCall, RequestCheck, parameters_digest
 from sandbox_science.orchestrator.model import AssistantMessage, ChatModel, Message, ToolCall
 from sandbox_science.orchestrator.model_profiles import PROFILES, ModelProfile, ModelRole, profiles
-from sandbox_science.orchestrator.notices import DELEGATIONS
+from sandbox_science.orchestrator.notices import DELEGATIONS, JOBS
 from sandbox_science.orchestrator.plan_tools import Plans
 from sandbox_science.orchestrator.purpose import without
 from sandbox_science.orchestrator.tools import Toolbox, ToolOutcome, operation_id
@@ -132,6 +134,10 @@ MAX_OUTPUT_TOKENS: Final = 10_000_000
 """The most output tokens a cut-off answer's request to continue may name."""
 MAX_STREAK_TEXT: Final = 256
 """The longest tool name or error kind an error-streak nudge may name."""
+PASSIVE: Final = frozenset({"wait_agent_message", "wait_jobs", "ask_user"})
+"""The calls that only wait, for a message, a job or the user's answer, and own no effect
+that must finish: the run's Stop or its runtime's loss ends them, as it ends a call still
+waiting at the job notices' gate (``Prepared.interrupt``)."""
 
 
 def loop_notice_refusal(
@@ -273,6 +279,8 @@ class Prepared:
         self._closing = False
         self._child_wait = False
         self._passive_wait: asyncio.Task[Any] | None = None
+        self.gating: asyncio.Task[Any] | None = None
+        """The tool call waiting at the job notices' gate, which has had no effect yet."""
         self._close_task: asyncio.Task[None] | None = None
 
     @property
@@ -363,6 +371,11 @@ class Prepared:
             return await self._call(kind, value)
 
     async def _call(self, kind: Capability, value: JsonValue) -> JsonValue:
+        if kind is Capability.HOOK_EXIT:
+            # The runtime's loop leaves its hooks' leases only once it has left its calls:
+            # one still holding the attempt's lock is one its cancelled loop no longer
+            # waits for, as at the user's Stop (``interrupt``).
+            self.interrupt()
         async with self._active(kind, value):
             if kind is Capability.LOG_INIT:
                 self.sync(typed(FoldRequest, value).state)
@@ -395,7 +408,7 @@ class Prepared:
                 self.tool_notices = []
                 # Original authority, offered tools and trusted gates come from preparation.
                 outcome = await self.toolbox.call(
-                    request.call, request.operation, model=request.model, gates=self.hooks
+                    request.call, request.operation, model=request.model, gates=self._gates()
                 )
                 self.tool, self.tool_call = outcome, request
                 return payload(
@@ -727,6 +740,11 @@ class Prepared:
             AppendReply(message=WireMessage.of(kept), retained=retained, toolbox=toolbox)
         )
 
+    def _gates(self) -> tuple[TurnHook, ...]:
+        """The attempt's hooks as a tool call's gates, the job notices' marking the call as
+        one the run's Stop ends while it waits there (``interrupt``)."""
+        return tuple(_Gating(hook, self) if hook.name == JOBS.id else hook for hook in self.hooks)
+
     @asynccontextmanager
     async def _active(self, kind: Capability, value: JsonValue) -> AsyncGenerator[None]:
         async with self._lock:
@@ -735,7 +753,7 @@ class Prepared:
             if kind is Capability.TOOL:
                 name = typed(ToolRequest, value).call.name
                 self._child_wait = name == "wait_delegations"
-                if name == "wait_agent_message":
+                if name in PASSIVE:
                     self._passive_wait = asyncio.current_task()
             elif kind in (Capability.CLOSING, Capability.FINISHING):
                 slot = typed(HookRequest, value).slot
@@ -755,12 +773,19 @@ class Prepared:
             self._close_task = asyncio.create_task(self._close())
         await owned(self._close_task)
 
+    def interrupt(self) -> None:
+        """End a call that only waits (``PASSIVE``), or one still waiting at the job
+        notices' gate, which has had no effect yet: as the run stops or its runtime goes,
+        nothing waits for its result. Neither owns an effect that must finish: what a job
+        wait records is the artifact publisher's own work, which goes on, and a watcher's
+        call keeps its reservation. Otherwise such a call holds the attempt's lock, and
+        the run's end, for as long as its wait lasts."""
+        for waiting in (self._passive_wait, self.gating):
+            if waiting is not None:
+                waiting.cancel()
+
     async def _close(self) -> None:
-        # This wait neither consumes messages nor owns worker effects. Otherwise
-        # a disconnected runtime holds the attempt lock until its 300s timeout.
-        # Do not generalize to all reads: job waits can own watcher/recording work.
-        if self._passive_wait is not None:
-            self._passive_wait.cancel()
+        self.interrupt()
         try:
             if self._child_wait:
                 # A child wait holds _lock, but its delegation lease owns the child
@@ -775,6 +800,23 @@ class Prepared:
             async with self._lock, AsyncExitStack() as exits:
                 for slot in tuple(self.leases):
                     exits.push_async_exit(self.leases.pop(slot))
+
+
+class _Gating(TurnHook):
+    """A hook's gate as a confined tool call passes it, during which the run's Stop may end
+    the call (``Prepared.interrupt``): one that waits there for notices has had no effect
+    yet."""
+
+    def __init__(self, hook: TurnHook, attempt: Prepared) -> None:
+        self.hook, self.attempt = hook, attempt
+        self.name = hook.name
+
+    async def gate_call(self, tool: str, effect: Effect) -> Refusal | None:
+        self.attempt.gating = asyncio.current_task()
+        try:
+            return await self.hook.gate_call(tool, effect)
+        finally:
+            self.attempt.gating = None
 
 
 def _relayed(

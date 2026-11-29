@@ -38,9 +38,12 @@ closes their owning delegation lease, so that draining does not form a lock cycl
 An in-progress child admission must settle before that lease closes. The connection
 remains occupied throughout this drain; a replacement deadline can expire while a
 long worker call is still settling, and replacement can be retried afterward.
-Mailbox observation waits are interrupted on disconnect without consuming messages;
-they do not hold cleanup until their requested timeout. Effectful operations and
-job waits that may own watcher/recording work still drain. Every entered hook lease
+A call that only waits, for an agent message (`wait_agent_message`), a job (`wait_jobs`)
+or the user's answer (`ask_user`), is interrupted at cleanup, as a Stop or a disconnect
+begins it, without consuming messages, as is a call still waiting at the job notices'
+gate: none holds cleanup until it ends. A job's files a wait was recording are the artifact
+publisher's own work, which finishes, and a watcher's call keeps its reservation.
+Effectful operations still drain. Every entered hook lease
 is closed even when another lease's exit fails, and repeated cancellation joins
 the same cleanup instead of abandoning its handlers or resources.
 

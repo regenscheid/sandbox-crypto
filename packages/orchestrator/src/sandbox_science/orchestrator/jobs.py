@@ -73,8 +73,8 @@ WATCHER_TIMEOUT = 60.0
 NOTICE_WAIT_SECONDS: Final = 5.0
 """The longest a tool result waits for the job notices it may carry: making them takes
 the worker's job listing and the ended jobs' records, and once it takes longer they go
-on being made while the model answers, and the run's next tool call runs once they are
-made (``JobNotices``)."""
+on being made while the model answers, and the run's next tool call waits for them at
+most as long again (``JobNotices``)."""
 NOTICE_CHARS: Final = 10_000
 """The most characters of job notices one safe point gives (``JobTools.notices``)."""
 JOB_NOTICE: Final = "job_notice"
@@ -1188,9 +1188,10 @@ class JobNotices(TurnHook):
 
     A tool result waits for its notices at most the jobs' ``notice_wait``: notices that
     take longer to make go on being made while the model answers (``making``, one
-    making at a time). The run's next tool call waits for them first (``gate``), so
-    the ended jobs' files are recorded before it runs, and they ride on its result; a
-    job wait it begins ends at once for them (``JobTools.wait``). A closing waits for them
+    making at a time). The run's next tool call waits for them at most as long again
+    (``gate``), so that the ended jobs' files are recorded before it runs, and they ride
+    on its result, or on a later one when their making takes longer still; a job wait
+    it begins ends at once for them once made (``JobTools.wait``). A closing waits for them
     too, and makes them again if their making failed; the run's end waits for them as a
     tool result does, then stops their making, for the next run (``_settled``)."""
 
@@ -1207,6 +1208,9 @@ class JobNotices(TurnHook):
         self.making: asyncio.Task[list[dict[str, object]]] | None = None
         """The notices a tool result stopped waiting for (``notice_wait``), still being
         made, or made and not given yet."""
+        self.overdue = False
+        """Whether the making outlasted the next tool call's gate as well as its result's
+        wait: later points take its notices once made, and wait for them no more."""
         jobs.notice_wake = self.made  # a job wait ends for them (``JobTools.wait``)
 
     @property
@@ -1254,11 +1258,15 @@ class JobNotices(TurnHook):
 
     async def gate(self, effect: Effect) -> CallRefusal | None:
         """A tool call runs once the notices an earlier result stopped waiting for are
-        made: the ended jobs' files are recorded before it reads or publishes them, and
-        the notices ride on its result."""
+        made, so that the ended jobs' files are recorded before it reads or publishes them
+        and the notices ride on its result, or once it has waited ``notice_wait`` for them:
+        a making that takes longer still holds no call more (``overdue``), and its notices
+        ride on a later result."""
         task = self.making
-        if task is not None and not task.done():
-            await asyncio.wait({task})
+        waits = task is not None and not task.done() and not self.overdue
+        if waits and task is not None and not await _within(task, *self._waits()):
+            self.overdue = True
+            _log.warning("job notices still made as a tool call runs; a later result has them")
         return None
 
     async def made(self) -> str:
@@ -1286,6 +1294,9 @@ class JobNotices(TurnHook):
         clock; none once their making takes longer, which goes on for a later point."""
         if self.making is None:
             self.making = asyncio.create_task(self.jobs.notices(max_chars=self.max_chars))
+            self.overdue = False
+        elif self.overdue:
+            return self._taken()  # made by now, or for a later point
         clock, seconds = self._waits()
         if not await _within(self.making, clock, seconds):
             _log.warning(

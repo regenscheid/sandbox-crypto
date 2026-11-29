@@ -78,7 +78,7 @@ from sandbox_science.orchestrator.plan_tools import went_on
 from sandbox_science.orchestrator.projects import ProjectError, ProjectStore, RunRecord
 from sandbox_science.orchestrator.questions import Questions
 from sandbox_science.orchestrator.repeated_notices import NoticesMayRepeat, repeated_after
-from sandbox_science.orchestrator.runstate import RunEvent
+from sandbox_science.orchestrator.runstate import RunEvent, RunState
 from sandbox_science.orchestrator.service import RunService
 from sandbox_science.orchestrator.session_plans import SessionPlans
 from sandbox_science.orchestrator.tools import Toolbox
@@ -113,6 +113,9 @@ from .loop_harness import (
 from .loop_harness import gateway as gateway
 from .loop_harness import harness as harness
 from .loop_harness import worker as worker
+from .test_delegation import delegating as delegating
+from .test_delegation import submitted, wait
+from .test_delegation_tasks import DONE
 from .test_run_service import Gate, runs, serving
 
 Json = dict[str, Any]
@@ -1375,6 +1378,128 @@ async def test_a_run_woken_by_a_restart_notice_keeps_its_record(
         },
         {},
     )
+
+
+# --- A confined run stopped while a call of its waits ---------------------------------------
+
+STOP_WITHIN: Final = 15.0
+"""How long a confined run the user stops while a call of its waits may take to end."""
+STOPPED_WAITS: Final = ("gate", "wait_jobs", "wait_delegations", "ask_user")
+"""Where the run's call waits: at its gate, behind job notices whose listing the worker
+holds; in a wait for a job; in a wait for a child; for the user's answer."""
+
+
+def intents(harness: Harness, tool: str) -> int:
+    """The calls of ``tool`` whose intent the session's runs recorded."""
+    store = ProjectStore(harness.state)
+    try:
+        with store.control.read() as tx:
+            row = tx.sql.execute(
+                "SELECT count(*) FROM tool_intents WHERE project=? AND tool=?", (PROJECT, tool)
+            ).fetchone()
+            return int(row[0])
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("waits", STOPPED_WAITS)
+async def test_a_confined_run_stopped_while_a_call_waits_ends_within_a_bound(
+    delegating: Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, waits: str
+) -> None:
+    """The user stops a confined run while a call of its waits, at the host, with the
+    attempt's lock: the host's close ends the waiting call, and the run ends within
+    ``STOP_WITHIN``, ``cancelled``, while what the call waited for goes on (a listing the
+    worker holds until after the run's end, a job, a child, an open question)."""
+    harness = delegating
+    listing = harness.worker.listing
+    task = "Tabulate the cases."
+    free = asyncio.Event()
+
+    async def end_and_hold() -> None:
+        await harness.end_job("go")
+        listing.until = asyncio.Event()
+
+    def asked(seen: list[Json]) -> list[tuple[str, Json]]:
+        return [call("job_status", job_id=_job_of(seen))]
+
+    async def blocked() -> None:
+        await free.wait()
+
+    script: list[Reply]
+    match waits:
+        case "gate":
+            script = [
+                Reply(calls=[start_job("go")]),
+                Reply(calls_from=asked, before=end_and_hold),
+                Reply(calls_from=asked),
+            ]
+            tool, count = "job_status", 2
+        case "wait_jobs":
+            script = [
+                Reply(calls=[start_job("go")]),
+                Reply(calls_from=lambda seen: [call("wait_jobs", job_ids=[_job_of(seen)])]),
+            ]
+            tool, count = "wait_jobs", 1
+        case "wait_delegations":
+            harness.gateway.routed = {task: submitted(DONE, "Done.", before=blocked)}
+            script = [Reply(calls=[call("delegate", task=task)]), wait()]
+            tool, count = "wait_delegations", 1
+        case _:
+            question = call(
+                "ask_user", question="Which curve?", options=[{"label": "A"}, {"label": "B"}]
+            )
+            script = [Reply(calls=[question])]
+            tool, count = "ask_user", 1
+    took: list[float] = []
+
+    async def stop(case: Case) -> None:
+        await eventually(lambda: intents(harness, tool) >= count, timeout=30, describe=tool)
+        lease = case.service.runs.lease(PROJECT, SESSION)
+        assert lease is not None
+        active = case.service.active[PROJECT, SESSION]
+        began = asyncio.get_running_loop().time()
+        case.service.runs.cancel(PROJECT, SESSION, lease.run)
+        await case.service.maintenance_tick()  # the service reads the user's cancel
+        try:
+            await eventually(
+                lambda: active.task is not None and active.task.done(),
+                timeout=4 * STOP_WITHIN,
+                describe="the stopped run's end",
+            )
+        finally:
+            took.append(asyncio.get_running_loop().time() - began)
+            await release()
+
+    async def release() -> None:
+        """What the call waited for comes, so that a run the Stop did not end ends too."""
+        free.set()
+        if listing.until is not None:
+            listing.until.set()
+        if waits == "wait_jobs" and not ended:
+            ended.append(await harness.end_job("go"))
+        if waits == "ask_user":
+            store = ProjectStore(harness.state)
+            try:
+                for question in Questions(store.control).open(PROJECT, SESSION):
+                    RunState(store.control).say(
+                        PROJECT, SESSION, "m-answer", "A.", author="user",
+                        answers=question.question_id,
+                    )  # fmt: skip
+            finally:
+                store.close()
+
+    ended: list[str] = []
+
+    async with arrangement(harness, tmp_path, "confined") as service:
+        case = Case(harness, service, monkeypatch)
+        try:
+            run = await run_one(case, script, during=stop)
+            left = await left_of(case, run, then=False)
+        finally:
+            await release()
+    assert took[0] < STOP_WITHIN, took
+    # The service writes the stop (a confined cancel saves no record: V-11).
+    assert [event.data.get("stopped") for event in left.events if event.kind == "stopped"]
 
 
 def test_every_notice_id_a_hook_can_produce_is_an_identifier() -> None:

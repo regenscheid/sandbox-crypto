@@ -352,14 +352,17 @@ last attempt left, which files may be its (`survived`: those changed since it st
 its workspace survived). A restarted job's lost attempt has a notice of its own while the
 job goes on, `<ID>.lost-<attempt>` (an identifier, as a run record keeps notice IDs) in the delivered and acknowledged notices, with what was
 lost, the attempt that follows and the lost attempt's logs. After a tool call,
-the notices ride on its result; a long result keeps its head and tail. The result
-waits for them at most `NOTICE_WAIT_SECONDS` (5 s) of the job tools' clock: notices
-that take longer to make (the worker's job listing, then each ended job's status and its
-files' record) go on being made while the model answers (`JobNotices.making`). The run's
-next tool call runs once they are made (`JobNotices.gate`), so the ended jobs' files are
-recorded before it can read or publish them, and they ride on its result; a `wait_jobs`
-or `wait_delegations` it begins ends at once for them (`job_notice`), while a long shell
-or cell call carries them only on its own result. The turn's own check follows the result
+the notices ride on its result, beside it and never cutting it: together they take at
+most half the output limit, and one that does not fit waits for a later safe point. The
+result waits for them at most `NOTICE_WAIT_SECONDS` (5 s) of the job tools' clock:
+notices that take longer to make (the worker's job listing, then each ended job's status
+and its files' record) go on being made while the model answers (`JobNotices.making`).
+The run's next tool call waits for them at most as long again (`JobNotices.gate`), so
+that the ended jobs' files are recorded before it can read or publish them, and they
+ride on its result; a making that takes longer still holds no later call, and its
+notices ride on a later result once made. A `wait_jobs` or `wait_delegations` call
+begun after they are made ends at once for them (`job_notice`), while a long shell or
+cell call carries them only on its own result. The turn's own check follows the result
 at once, so it gives them, as a message of their own, only when they were made by then.
 A closing answer waits for them; a making that failed is logged, and its notices are
 made again with the rest, all within the 10,000 characters one point gives
