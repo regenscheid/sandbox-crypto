@@ -50,7 +50,7 @@ from sandbox_science.contracts.worker import TERMINAL_STATES
 from sandbox_science.orchestrator import environment_claim
 from sandbox_science.orchestrator.agent_messages import WAIT_MAX
 from sandbox_science.orchestrator.chat import salvage_of
-from sandbox_science.orchestrator.confinement.host import HostLoops
+from sandbox_science.orchestrator.confinement.host import REPLY_SECONDS, HostLoops
 from sandbox_science.orchestrator.confinement.models import (
     CallbackGateway,
     CallbackModel,
@@ -694,11 +694,13 @@ async def arrangement(
     runtime_forge: Forge | None = None,
     lease_seconds: float = 60.0,
     received: list[tuple[Capability, JsonValue]] | None = None,
+    reply_seconds: float = REPLY_SECONDS,
 ) -> AsyncIterator[RunService]:
     """The run service on the harness, its loop in its own process (``direct``) or in a
     confined runtime whose hooks and tools reach the host over the in-memory channel, as
     ``test_confinement_loop.confined`` wires them; ``runtime_forge`` answers the host in
-    the runtime's place, and ``received`` collects each request the host is given."""
+    the runtime's place, ``received`` collects each request the host is given, and
+    ``reply_seconds`` bounds the host's wait for a stopped attempt's terminal reply."""
     async with serving(
         harness, serve=False, max_turns=max_turns, lease_seconds=lease_seconds
     ) as service:
@@ -731,7 +733,7 @@ async def arrangement(
         host_channel = Channel(lambda text: vm_channel.receive(text), host_side)
         vm_channel = Channel(lambda text: host_channel.receive(text), runtime_handle)
         vm_models = RuntimeModels(models, frozenset({"main"}), vm_channel)
-        host = HostLoops(host_channel, frozenset({PROJECT}))
+        host = HostLoops(host_channel, frozenset({PROJECT}), reply_seconds=reply_seconds)
         runtime = RuntimeLoops(vm_channel, models, tmp_path / "scratch")
         runtime.scratch.mkdir()
         service.harness.main = Role(CallbackModel(host_channel, "main", role="main"), "main")
@@ -1403,14 +1405,16 @@ STOPPED_WAITS: Final = (
     "race",
     "runtime_gone",
     "runtime_behind",
+    "reply_lost",
 )
 """Where the run waits when the user stops it: a call at its gate, or the run's closing,
 behind job notices whose listing the worker holds; a model call; a call in a wait for a
 job, in a shell command, in a wait for a child or for a message while its child runs, or
 in a wait for a child whose own call runs; its closing, which holds its answer while its
 child runs; a wait for the user's answer; the run's own end, which the Stop races; or,
-confined, a wait for a job when the runtime cannot answer the Stop, or answers it with a
-state that misses what the host committed as the Stop came."""
+confined, a wait for a job when the runtime cannot answer the Stop, answers it with a
+state that misses what the host committed as the Stop came, or ends the loop but never
+sends its run's reply."""
 STOPPED_IN: Final[Mapping[str, str]] = {
     "gate": "job_status",
     "wait_jobs": "wait_jobs",
@@ -1421,13 +1425,17 @@ STOPPED_IN: Final[Mapping[str, str]] = {
     "ask_user": "ask_user",
     "runtime_gone": "wait_jobs",
     "runtime_behind": "wait_jobs",
+    "reply_lost": "wait_jobs",
 }
 """The call each form's Stop finds the run in; the other forms stop it between calls."""
 DELEGATES: Final = frozenset(
     {"wait_delegations", "wait_agent_message", "child_call", "closing_children"}
 )
 """The forms whose run has a child when it is stopped."""
-CONFINED_ONLY: Final = frozenset({"runtime_gone", "runtime_behind"})
+CONFINED_ONLY: Final = frozenset({"runtime_gone", "runtime_behind", "reply_lost"})
+STOP_REPLY: Final = 1.0
+"""The host's wait for a stopped attempt's terminal reply in the form whose reply never
+comes (``reply_lost``), in place of ``REPLY_SECONDS``."""
 CHILD_TASK: Final = "Tabulate the cases."
 DELEGATION_ID: Final = re.compile(r"dlg-[0-9a-f]{24}")
 
@@ -1563,8 +1571,9 @@ async def test_a_run_stopped_wherever_it_waits_keeps_its_record(
     its own call kept as its parent's is. A message a model call saw stays delivered; one
     only the stopped call was offered is held. A Stop that comes as the run ends leaves the
     run's own end, recorded (``race``). A confined Stop the runtime cannot answer, or
-    answers with a state that misses what control committed, ends the run as control keeps
-    it, and its record says so (``runtime_gone``, ``runtime_behind``)."""
+    answers with a state that misses what control committed, or never sends its run's reply,
+    ends the run as control keeps it, and its record says so (``runtime_gone``,
+    ``runtime_behind``, ``reply_lost``)."""
     harness = delegating
     listing = harness.worker.listing
     free = asyncio.Event()
@@ -1612,6 +1621,8 @@ async def test_a_run_stopped_wherever_it_waits_keeps_its_record(
         if waits == "race" and kind is Capability.RUN:
             ended.set()
             await free.wait()
+        if waits == "reply_lost" and kind is Capability.RUN:
+            await free.wait()  # until the test's end: the host's own bound ends its wait
         return reply
 
     @asynccontextmanager
@@ -1644,7 +1655,7 @@ async def test_a_run_stopped_wherever_it_waits_keeps_its_record(
                 Reply("Never.", before=thinking),
             ]
             waiting = thinking.entered.is_set
-        case "wait_jobs" | "runtime_gone" | "runtime_behind":
+        case "wait_jobs" | "runtime_gone" | "runtime_behind" | "reply_lost":
             script = [
                 Reply(calls=[start_job("go")]),
                 Reply(calls_from=lambda seen: [call("wait_jobs", job_ids=[_job_of(seen)])]),
@@ -1744,7 +1755,12 @@ async def test_a_run_stopped_wherever_it_waits_keeps_its_record(
 
     found: dict[str, str | None] = {}
     async with arrangement(
-        harness, tmp_path, way, runtime_forge=forged, received=received
+        harness,
+        tmp_path,
+        way,
+        runtime_forge=forged,
+        received=received,
+        reply_seconds=STOP_REPLY if waits == "reply_lost" else REPLY_SECONDS,
     ) as service:
         if waits == "race" and way == "direct":
             service.harness.prepare_attempt = end_held

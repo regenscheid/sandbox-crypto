@@ -43,9 +43,10 @@ or the user's answer (`ask_user`), is interrupted at cleanup, as the runtime's l
 its hooks' leases or a disconnect begins it, without consuming messages, as are a call
 still waiting at the job notices' gate, the job notices' own wait for their notices at a
 point or a closing, and a wait for children (`wait_delegations`, or the delegations'
-closing or finishing), whose children are their delegation lease's, whose exit then stops
-them: none holds cleanup until it ends. A job's files a wait was recording are the
-artifact publisher's own work, which finishes, and a watcher's call keeps its reservation.
+closing or finishing), which owns none of them: their delegation lease does, and its exit
+then stops them. None holds cleanup until it ends. A job's files a wait was recording are
+the artifact publisher's own work, which finishes, and a watcher's call keeps its
+reservation.
 Effectful operations still drain. Every entered hook lease
 is closed even when another lease's exit fails, and repeated cancellation joins
 the same cleanup instead of abandoning its handlers or resources.

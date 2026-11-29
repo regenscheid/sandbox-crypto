@@ -928,12 +928,16 @@ class HostLoops:
         requests: RequestCheck | None = None,
         listings: WorkerListings | None = None,
         mcp_servers: Sequence[str] = (),
+        reply_seconds: float = REPLY_SECONDS,
     ) -> None:
         """``run_share`` is the part of a configured project cost limit one run may use;
         ``requests`` checks a refusal that names an MCP permission request for an attempt
         (``confirm_request``, D98), for the attempt's project only; ``mcp_servers`` are
-        the direct path's servers, whose listings an attempt being prepared may report."""
+        the direct path's servers, whose listings an attempt being prepared may report;
+        ``reply_seconds``, by the channel's clock, bounds the wait for a stopped attempt's
+        terminal reply once the runtime said its loop had ended."""
         self.channel, self.projects = channel, projects
+        self.reply_seconds = reply_seconds
         self.requests = requests
         self.listings = listings
         """Forwards the listings an attempt's direct client reports to the worker (D98)."""
@@ -1348,14 +1352,18 @@ class HostLoops:
         self, identity: str, ending: asyncio.Future[JsonValue]
     ) -> tuple[RunReply | None, str | None]:
         """The runtime's terminal reply to a stopped attempt, once it ended the loop, or why
-        none came: its cancel failed, or the reply did not follow in ``REPLY_SECONDS``."""
+        none came: its cancel failed, or the reply did not follow in ``reply_seconds``."""
         try:
             await self._cancel(identity, explicit=True)
         except TransportError as error:
             return None, f"the runtime did not end the loop ({error.kind}: {error})"
-        await asyncio.wait((ending,), timeout=REPLY_SECONDS)
+        expiry = asyncio.ensure_future(self.channel.clock.sleep(self.reply_seconds))
+        try:
+            await asyncio.wait((ending, expiry), return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            expiry.cancel()
         if not ending.done():
-            return None, f"the runtime gave no terminal reply in {REPLY_SECONDS:g} s"
+            return None, f"the runtime gave no terminal reply in {self.reply_seconds:g} s"
         try:
             return typed(RunReply, ending.result()), None
         except TransportError as error:
