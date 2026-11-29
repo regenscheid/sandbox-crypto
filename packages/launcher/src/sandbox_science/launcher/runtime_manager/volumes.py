@@ -32,9 +32,10 @@ land on are the Ready, schedulable nodes whose labels match its Kata profile's n
 and its RuntimeClass's, and whose taints the RuntimeClass tolerates; Longhorn's nodes say
 what room each has, counted as its replica scheduler counts it (``longhorn_fits``).
 
-**Never deleted:** a volume that is not Released; one a claim, Sandbox, Pod or Job still
-names, or one marked ``sandbox-science.io/keep`` (``kubernetes_operations.survey``'s
-refusals, with no worker records: runtime volumes have none); anything but a runtime volume;
+**Never deleted:** a volume that is not Released; one a claim or Sandbox still names (a Pod
+or Job names one only through its claim), or one marked ``sandbox-science.io/keep``
+(``kubernetes_operations.survey``'s refusals, with no worker records: runtime volumes have
+none); anything but a runtime volume;
 the current runtime's volume and the kept ones; and anything at all while the manager's
 record of its runtime is uncertain (``blocked``) or the current runtime's volume is not
 found.
@@ -62,7 +63,10 @@ from typing import cast
 from sandbox_science.contracts import SYSTEM_CLOCK, Clock
 from sandbox_science.contracts.workspace_checkpoint import CheckpointInventory
 from sandbox_science.launcher.config import LauncherError, error_text
-from sandbox_science.launcher.kubernetes_config import RUNTIME_VOLUME_POLICY_MESSAGE
+from sandbox_science.launcher.kubernetes_config import (
+    LONGHORN_SETTINGS,
+    RUNTIME_VOLUME_POLICY_MESSAGE,
+)
 from sandbox_science.launcher.kubernetes_operations import (
     SELECTED_NODE,
     Change,
@@ -106,8 +110,7 @@ WAITING_RETRY = 30.0
 PASS_BOUND = 60.0
 """How long one look may take, its deletions included: no call starts after it, though a
 list begun before it reads its further pages."""
-OVER_PROVISIONING = "storage-over-provisioning-percentage"
-MINIMAL_AVAILABLE = "storage-minimal-available-percentage"
+OVER_PROVISIONING, MINIMAL_AVAILABLE = LONGHORN_SETTINGS
 LONGHORN_DEFAULTS = {OVER_PROVISIONING: 100, MINIMAL_AVAILABLE: 25}
 """Longhorn's own defaults, for a setting its namespace does not hold."""
 _QUANTITY = re.compile(r"([0-9]{1,18})(Ki|Mi|Gi|Ti|Pi|k|M|G|T|P)?")
@@ -242,13 +245,12 @@ class _Bounded:
 
 
 def look(api: Cluster, settings: ManagerVolumes, profile: KubernetesProfile, now: datetime) -> Look:
-    """Read what the rules decide with. The volumes, claims, Pods, Jobs and Sandboxes of the
-    sandbox namespace must be read; what room is counted from may be missing."""
+    """Read what the rules decide with. The PVs and the sandbox namespace's claims and
+    Sandboxes must be read; what room is counted from may be missing. No Pod or Job: one
+    names a volume only through its claim, which keeps the volume."""
     namespace = settings.namespace
     pvs = api.items("/api/v1/persistentvolumes")
     claims = api.items(f"/api/v1/namespaces/{namespace}/persistentvolumeclaims")
-    pods = api.items(f"/api/v1/namespaces/{namespace}/pods")
-    jobs = api.items(f"/apis/batch/v1/namespaces/{namespace}/jobs")
     version = api.version("agents.x-k8s.io")
     if version is None:
         raise ClusterError("the cluster serves no agents.x-k8s.io API, whose Sandboxes protect")
@@ -257,7 +259,7 @@ def look(api: Cluster, settings: ManagerVolumes, profile: KubernetesProfile, now
     nothing = CheckpointInventory(
         generated_at=now, keep=1, environments=(), checkpoints=(), holds=()
     )
-    found = survey(pvs, claims, pods, sandboxes, nothing, namespace, now, jobs=jobs)
+    found = survey(pvs, claims, [], sandboxes, nothing, namespace, now)
     problems: list[str] = []
     nodes: list[dict[str, object]] | None = None
     try:

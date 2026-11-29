@@ -17,6 +17,7 @@ from .kubernetes_config import (
     FORWARD_AUTH_SECRET,
     GATEWAY_PROFILE,
     KEEP_ANNOTATION,
+    LONGHORN_SETTINGS,
     RUNTIME_VOLUME_POLICY_MESSAGE,
     Alerts,
     BundleConfig,
@@ -935,26 +936,36 @@ def _volume_access(
     config: BundleConfig, volumes: RuntimeVolumes, sandboxes: str
 ) -> list[dict[str, object]]:
     """The runtime manager's service account and what it may do: read the sandbox
-    namespace's claims, Pods, Jobs and Sandboxes, the cluster's PVs, nodes and
-    RuntimeClasses and Longhorn's nodes and settings, and patch PVs, which the admission
-    policy narrows to setting a Released runtime workspace volume's reclaim policy to Delete
-    (``runtime_manager.volumes``)."""
+    namespace's claims and Sandboxes, the cluster's PVs, nodes and RuntimeClasses, and
+    Longhorn's nodes and the two settings room is counted with, and patch PVs, which the
+    admission policy narrows to setting a Released runtime workspace volume's reclaim policy
+    to Delete (``runtime_manager.volumes``). It reads no Pod or Job: neither decides a
+    volume, which one names only through its claim, and their specs carry literal values."""
     account = f"{config.name}-{MANAGER}"
     subjects = [{"kind": "ServiceAccount", "name": account, "namespace": config.namespace}]
     read = ["get", "list"]
-    namespaced = [
+    namespaced: list[tuple[str, list[dict[str, object]]]] = [
         (
             sandboxes,
             [
-                {"apiGroups": [""], "resources": ["persistentvolumeclaims", "pods"], "verbs": read},
-                {"apiGroups": ["batch"], "resources": ["jobs"], "verbs": read},
+                {"apiGroups": [""], "resources": ["persistentvolumeclaims"], "verbs": read},
                 {"apiGroups": ["agents.x-k8s.io"], "resources": ["sandboxes"], "verbs": read},
             ],
         )
     ]
     if volumes.longhorn_namespace is not None:
-        rule = {"apiGroups": ["longhorn.io"], "resources": ["nodes", "settings"], "verbs": read}
-        namespaced.append((volumes.longhorn_namespace, [rule]))
+        nodes: dict[str, object] = {
+            "apiGroups": ["longhorn.io"],
+            "resources": ["nodes"],
+            "verbs": read,
+        }
+        settings: dict[str, object] = {
+            "apiGroups": ["longhorn.io"],
+            "resources": ["settings"],
+            "resourceNames": list(LONGHORN_SETTINGS),
+            "verbs": ["get"],
+        }
+        namespaced.append((volumes.longhorn_namespace, [nodes, settings]))
     # The policy first: kubectl goes on past an object it cannot apply, so this order only
     # helps; the manager's dry run is what makes sure the policy is in force.
     items = [

@@ -584,6 +584,11 @@ class Alerts(Model):
 
 KEEP_ANNOTATION = "sandbox-science.io/keep"
 """On a workspace's PV or PVC: part of a recovery set, never a cleanup candidate."""
+LONGHORN_SETTINGS = (
+    "storage-over-provisioning-percentage",
+    "storage-minimal-available-percentage",
+)
+"""The Longhorn settings the runtime manager counts room with, the only ones it may read."""
 RUNTIME_VOLUME_POLICY_MESSAGE = (
     "the runtime manager may only set a Released runtime workspace volume's reclaim policy "
     "to Delete, changing nothing else"
@@ -596,9 +601,9 @@ class RuntimeVolumes(Model):
     """The runtime manager's care of the runtime's workspace volumes (opt-in): it keeps the
     newest ``keep`` previous ones after each runtime it creates, deletes the older ones, and
     checks room before each create (``runtime_manager.volumes``). For that its Pod runs as a
-    service account of its own, which the bundle lets read the sandbox namespace's claims,
-    Pods, Jobs and Sandboxes, the cluster's PVs, nodes and RuntimeClasses and Longhorn's
-    nodes and settings, and patch PVs, which an admission policy allows it only to set a
+    service account of its own, which the bundle lets read the sandbox namespace's claims
+    and Sandboxes, the cluster's PVs, nodes and RuntimeClasses and Longhorn's nodes and two
+    of its settings, and patch PVs, which an admission policy allows it only to set a
     Released runtime workspace volume's reclaim policy to Delete."""
 
     keep: Annotated[int, Field(strict=True, ge=0, le=16)] = 1

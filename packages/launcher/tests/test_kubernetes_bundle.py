@@ -2532,14 +2532,23 @@ def test_runtime_volumes_give_the_manager_alone_a_narrow_kubernetes_authority():
     assert account["automountServiceAccountToken"] is False
     roles = {item["metadata"]["namespace"]: item["rules"] for item in kinds(items, "Role")}
     read = ["get", "list"]
+    # No Pod or Job: neither decides a volume, and their specs carry literal values.
     assert roles == {
         "research-runtimes": [
-            {"apiGroups": [""], "resources": ["persistentvolumeclaims", "pods"], "verbs": read},
-            {"apiGroups": ["batch"], "resources": ["jobs"], "verbs": read},
+            {"apiGroups": [""], "resources": ["persistentvolumeclaims"], "verbs": read},
             {"apiGroups": ["agents.x-k8s.io"], "resources": ["sandboxes"], "verbs": read},
         ],
         "longhorn-system": [
-            {"apiGroups": ["longhorn.io"], "resources": ["nodes", "settings"], "verbs": read}
+            {"apiGroups": ["longhorn.io"], "resources": ["nodes"], "verbs": read},
+            {
+                "apiGroups": ["longhorn.io"],
+                "resources": ["settings"],
+                "resourceNames": [
+                    "storage-over-provisioning-percentage",
+                    "storage-minimal-available-percentage",
+                ],
+                "verbs": ["get"],
+            },
         ],
     }
     assert {item["metadata"]["name"] for item in kinds(items, "Role")} == {

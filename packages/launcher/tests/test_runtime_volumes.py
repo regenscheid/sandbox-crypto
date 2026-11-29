@@ -66,6 +66,11 @@ from .test_kubernetes_bundle import values
 
 PROFILE = KubernetesProfile.model_validate(KATA)
 NOW = datetime(2026, 11, 28, 12, tzinfo=UTC)
+LONGHORN_SETTINGS = (
+    "storage-over-provisioning-percentage",
+    "storage-minimal-available-percentage",
+)
+"""The two Longhorn settings the manager may read (the bundle's Role names them)."""
 CURRENT = Owned("ss-orch-cccccccccc", "id-current")
 """The running runtime's sandbox in every test here."""
 
@@ -241,8 +246,10 @@ def protect(cluster: FakeCluster, case: str, volume: str, sandbox: str) -> None:
 PROTECTIONS = {
     "a claim still names it": "still exists",
     "its Sandbox exists": "exists",
-    "a Pod mounts its claim": "a Pod mounts it",
-    "a Job names its claim": "Job someone-elses mounts it",
+    # The manager reads no Pod or Job: one names a volume only through its claim, which
+    # keeps the volume whatever names the claim.
+    "a Pod mounts its claim": "still exists",
+    "a Job names its claim": "still exists",
     "it is marked to keep": "marked to keep (an operator's recovery set)",
     "it is not Released": "not Released",
     "its claim carries no UID": "no UID",
@@ -1035,3 +1042,20 @@ def test_without_the_workspace_setting_no_leftover_is_adopted(tmp_path: Path) ->
     assert leftovers <= cluster.left()
     assert not report.deleted
     assert not report.pending
+
+
+def test_a_look_reads_no_pod_or_job(tmp_path: Path) -> None:
+    """Neither decides a volume (a Pod or Job names one only through its claim, which keeps
+    it), and their specs carry every sandbox's literal environment: the manager reads neither."""
+    cluster = FakeCluster()
+    with_current(cluster)
+    cluster.volume(runtime("a"), created=stamp(1))
+    volumes = Volumes(tmp_path, cluster)
+    volumes.recorded(runtime("a"))
+    report = volumes.make().run(CURRENT, delete=True)
+    assert report.error is None
+    assert not [path for path in cluster.calls if path.endswith(("/pods", "/jobs"))]
+    assert all(
+        "/settings/" not in path or path.rsplit("/", 1)[1] in LONGHORN_SETTINGS
+        for path in cluster.calls
+    )
