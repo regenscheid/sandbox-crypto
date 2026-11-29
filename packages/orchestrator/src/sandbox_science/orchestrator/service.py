@@ -45,7 +45,7 @@ from .continuity.records import WorkRecords
 from .continuity.recovery import Recovery
 from .continuity.transient import Transient
 from .control import ControlError
-from .control.errors import BUSY
+from .control.errors import BUSY, LAPSED
 from .delegation.records import DelegationRecords
 from .documents.annotations import Annotations
 from .documents.tool import REQUESTS_TASK, WorkRequests
@@ -569,6 +569,23 @@ class RunService:
                 return
             _log.warning("a run of session %s stopped: %s", session, error.message)
             failed = True
+            if error.kind == LAPSED and active.run is not None:
+                # The store refused its lease's renewals: a transient loss that automatic
+                # recovery retries (D100), where a session another run took is not. The
+                # mark comes first, so that the run's ``stopped`` event says why.
+                try:
+                    await threaded(
+                        mark_transient,
+                        self.stores.projects.control,
+                        project,
+                        session,
+                        active.run,
+                        "persistence",
+                        clock=self.clock,
+                        why=error.message,
+                    )
+                except Exception:  # the store may refuse this too: the run still ends
+                    _log.exception("the persistence loss of run %s was not recorded", active.run)
         except Exception:
             _log.exception("a run of session %s could not run", session)
             failed = True

@@ -16,6 +16,7 @@ import contextlib
 import json
 import sqlite3
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
@@ -23,7 +24,10 @@ import pytest
 from sandbox_science.contracts import ErrorKind, Event, Execution
 from sandbox_science.contracts.worker import ExecutionRequest
 from sandbox_science.orchestrator import service as service_module
+from sandbox_science.orchestrator.continuity.auto_recovery import interruption
 from sandbox_science.orchestrator.continuity.records import WorkRecords
+from sandbox_science.orchestrator.control import ControlError
+from sandbox_science.orchestrator.control.errors import BUSY
 from sandbox_science.orchestrator.documents import DocumentStore, store_path
 from sandbox_science.orchestrator.harness import Harness as Core
 from sandbox_science.orchestrator.harness import Role, Settings, Stores
@@ -39,7 +43,7 @@ from sandbox_science.orchestrator.projects import ProjectStore
 from sandbox_science.orchestrator.runstate import DeadLease, RunState
 from sandbox_science.orchestrator.service import RunService
 from sandbox_science.orchestrator.worker_client import WorkerAPIError, WorkerClient
-from sandbox_science.testing import eventually
+from sandbox_science.testing import FakeClock, eventually
 
 from .loop_harness import PROJECT, SESSION, TOKEN, Harness
 from .loop_harness import gateway as gateway
@@ -289,6 +293,58 @@ async def test_a_store_out_past_the_bound_ends_the_service_for_the_next_to_retry
     async with service_for(harness, model) as (service, client):
         assert await recover(service, started=False) == "completed"
         assert client.runs == 0  # the shell call is reconciled, not run again
+    assert effects(harness) == ["once"]
+    assert model.calls == 3
+
+
+async def test_a_run_whose_lease_the_store_will_not_renew_is_retried(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """RS-5: a run whose lease renewals the control store refuses for half the lease
+    stops, its lease lapsed: a transient loss (``persistence``), which automatic recovery
+    retries without a person or a repeated effect (D100). The service's clock, which the
+    run's lease loop keeps, moves when the test says."""
+    RunState(ProjectStore(harness.state).control).post(
+        PROJECT, SESSION, "m-1", "Investigate.", author="user"
+    )
+    model = FlakyModel([ModelTurn(None, (SHELL,)), asyncio.Event(), ModelTurn("Recovered.")])
+    clock = FakeClock(datetime.now(UTC))
+    refused, real = [False], RunState.renew
+    tried: list[None] = []
+
+    def renew(self: RunState, *args: str) -> None:
+        if refused[0]:
+            tried.append(None)
+            raise ControlError(BUSY, "another change held the control store")
+        real(self, *args)
+
+    monkeypatch.setattr(RunState, "renew", renew)
+    async with service_for(harness, model, clock=clock) as (service, client):
+        await service.tick()  # admits the run
+        active = service.active[(PROJECT, SESSION)]
+        assert active.task is not None
+        await eventually(
+            lambda: model.calls == 2 and clock.sleepers > 0,
+            timeout=60,
+            describe="the run waiting for its model, its lease loop for its next renewal",
+        )
+        refused[0] = True
+        task = active.task
+        while not task.done():
+            seen = len(tried)
+            clock.advance(service.runs.lease_seconds / 4)  # a renewal is due, and refused
+            await eventually(
+                lambda seen=seen: task.done() or (len(tried) > seen and clock.sleepers > 0),
+                describe="the refused renewal",
+            )
+        refused[0] = False
+        await task
+        assert active.run is not None
+        lost = interruption(service.stores.projects.control, PROJECT, SESSION, active.run)
+        assert lost is not None, "no transient loss was recorded"
+        assert lost["kind"] == "persistence", lost
+        assert await recover(service, started=False) == "completed"
+        assert client.runs == 1  # the shell call ran once, and was reconciled
     assert effects(harness) == ["once"]
     assert model.calls == 3
 

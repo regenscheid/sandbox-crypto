@@ -16,6 +16,10 @@ UNAVAILABLE: Final = "unavailable"
 """The file is not a control store this version can use, such as one in another schema
 version: the message says what to do."""
 INTERNAL: Final = "internal"
+LAPSED: Final = "lapsed"
+"""A run's session lease that no renewal kept for half its time, the store refusing them
+(``store_trouble``): the run stopped, as a transient loss that automatic recovery retries
+(D100). A lease another run took is ``conflict``."""
 
 
 class ControlError(Exception):

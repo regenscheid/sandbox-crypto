@@ -9,6 +9,7 @@ record, the events and the messages.
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 import threading
 from contextlib import closing
 from datetime import UTC, datetime
@@ -23,6 +24,7 @@ from sandbox_science.orchestrator import cli
 from sandbox_science.orchestrator.chat import RunChat, session_lease
 from sandbox_science.orchestrator.context.history import Archive, body
 from sandbox_science.orchestrator.control import ControlError
+from sandbox_science.orchestrator.control.errors import BUSY, CONFLICT, LAPSED, UNAVAILABLE
 from sandbox_science.orchestrator.jobstate import JobState
 from sandbox_science.orchestrator.notices import PLANS, REDELIVERED
 from sandbox_science.orchestrator.projects import ProjectStore
@@ -340,30 +342,66 @@ async def test_a_holder_cancelled_as_it_leaves_still_releases_the_lease(
     projects.close()
 
 
-@pytest.mark.parametrize("kind", ["conflict", "busy"])
-async def test_a_lost_lease_stops_the_run_that_held_it(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+@pytest.mark.parametrize(
+    ("refusal", "kind", "renewals"),
+    [
+        (ControlError(CONFLICT, "the lease is gone"), CONFLICT, 1),
+        (ControlError(BUSY, "another change held the store"), LAPSED, 2),
+        (sqlite3.OperationalError("database is locked"), LAPSED, 2),
+        (ControlError(UNAVAILABLE, "not a store this version can use"), LAPSED, 2),
+        (RuntimeError("synthetic: the renewal's own failure"), CONFLICT, 2),
+        (None, CONFLICT, 0),
+    ],
+    ids=["taken", "busy", "locked", "unavailable", "another-failure", "suspended"],
+)
+async def test_a_lease_no_renewal_keeps_stops_its_run_as_its_renewals_failed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    refusal: BaseException | None,
+    kind: str,
+    renewals: int,
 ) -> None:
-    """RS-5: another holder took the session (conflict), or no renewal succeeded for
-    half the lease (busy): the holder stops, and its release leaves the session free."""
-    projects = ProjectStore(tmp_path)
-    projects.create("p", "minimal", "sha256:" + "a" * 64)
-    projects.open_session("p", "s", dedicated=False)
-    state = RunState(projects.control, lease_seconds=0.4)
+    """RS-5: a run stops once no renewal of its lease went through for half of it. When
+    another holder took the session, when a renewal failed for another reason than the
+    store's, or when none was tried (a suspend: the lease loop wakes past half the
+    lease), it lost the lease (``conflict``). When the store refused the renewals, busy,
+    locked or unavailable, the lease lapsed (``lapsed``): a transient loss, which the run
+    service marks for recovery to retry. Either way its release frees the session."""
+    clock = FakeClock(datetime.now(UTC))
+    projects, state = store(tmp_path, clock)
+    tried: list[None] = []
 
-    def lost(*args: object) -> None:
-        raise ControlError(kind, "the lease is gone")
+    def renew(self: RunState, *args: str) -> None:
+        tried.append(None)
+        assert refusal is not None
+        raise refusal
 
     async def hold() -> None:
-        async with session_lease(state, CONTEXT, "run-a"):
-            monkeypatch.setattr(RunState, "renew", lost)
-            await asyncio.sleep(30)
+        async with session_lease(state, CONTEXT, "run-a", clock=clock):
+            await asyncio.Event().wait()  # the run, until its lease loop stops it
 
-    with pytest.raises(ControlError) as stopped:
-        await asyncio.wait_for(hold(), 5)
-    assert stopped.value.kind == "conflict"
-    assert "lost the lease" in stopped.value.message
-    assert state.lease("p", "s") is None
+    task = asyncio.create_task(hold())
+    try:
+        await eventually(lambda: clock.sleepers > 0, describe="the lease loop's wait")
+        monkeypatch.setattr(RunState, "renew", renew)
+        if refusal is None:
+            clock.advance(state.lease_seconds)  # it wakes past half the lease
+        while not task.done():
+            seen = len(tried)
+            clock.advance(state.lease_seconds / 4)  # the next renewal is due, and fails
+            await eventually(
+                lambda seen=seen: task.done() or (len(tried) > seen and clock.sleepers > 0),
+                describe="the failed renewal",
+            )
+        with pytest.raises(ControlError) as stopped:
+            await task
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    said = "refused the renewals" if kind == LAPSED else "lost the lease"
+    assert (stopped.value.kind, said in stopped.value.message) == (kind, True)
+    assert len(tried) == renewals  # tried at 15 s and 30 s; past half the lease at 45 s
+    assert not state.leased("p", "s")
     projects.close()
 
 

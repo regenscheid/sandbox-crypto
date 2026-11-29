@@ -872,6 +872,11 @@ async def test_a_run_that_lost_its_session_after_a_suspend_makes_no_effect(
     assert [(data["stopped"], data["failure"]) for data in stopped] == [("interrupted", None)]
     assert work is not None
     assert work.reason == "interrupted"
+    projects = ProjectStore(harness.state)
+    try:  # a session another run took is no transient loss: it waits for the user's Resume
+        assert interruption(projects.control, PROJECT, SESSION, lease.run) is None
+    finally:
+        projects.close()
 
 
 async def test_a_cancel_as_the_run_closes_leaves_its_answer_and_record(
