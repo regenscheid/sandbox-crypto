@@ -67,6 +67,7 @@ from sandbox_science.orchestrator.continuity.auto_recovery import interruption
 from sandbox_science.orchestrator.continuity.records import Work, WorkRecords
 from sandbox_science.orchestrator.continuity.resources import ResourceRequests
 from sandbox_science.orchestrator.delegation.environments import WALL_TIME
+from sandbox_science.orchestrator.delegation.hook import Child
 from sandbox_science.orchestrator.delegation.records import Delegation, DelegationRecords
 from sandbox_science.orchestrator.finalization import PLACEHOLDER, record_and_acknowledge
 from sandbox_science.orchestrator.harness import Admitted, Role, RunRequest, admit
@@ -2392,6 +2393,74 @@ async def test_roots_whose_runtime_connection_closes_end_interrupted(
     assert not {session: report[session] for session in names if report[session] != expected}, (
         report
     )
+
+
+@dataclass
+class Ready:
+    """A child environment as its placement finds it ready, its wall time ``expires_at``."""
+
+    expires_at: datetime
+    phase: str = "ready"
+    message: str | None = None
+    inputs: tuple[Any, ...] = ()
+
+
+async def test_a_child_whose_attempt_closes_as_its_wall_time_passes_is_interrupted(
+    harness: Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A delegated run in an environment of its own, whose loop began, its archive keeping
+    its brief, is interrupted, as its runtime's lost connection interrupts it, and its
+    environment's wall time passes as its attempt closes: its parent's hook is given the
+    interruption, for a Resume, never the end of a run whose wall time passed before it
+    began, which would stop its work (CE-9)."""
+    async with arrangement(harness, tmp_path, "direct") as service:
+        runner = service.harness
+        parent = await admit(
+            runner.client,
+            service.stores.projects,
+            RunRequest(PROJECT, SESSION, TASK),
+            LogSink(),
+            min_isolation_tier=None,
+        )
+        ready = Ready(expires_at=datetime.now(UTC) + timedelta(seconds=0.5))
+
+        class Placement:
+            async def ready(self, environment: str) -> Ready:
+                return ready
+
+            async def stage(self, found: Ready) -> Ready:
+                return found
+
+        async def no_refusal(environment: str) -> None:
+            return None
+
+        async def start(admitted: Admitted, sink: object, **options: object) -> object:
+            name = run_name(admitted.started_at, admitted.run_id)
+            Archive(service.stores.projects.control).append(
+                PROJECT, SESSION, name, Entry("user", "task", CHILD_TASK),
+                parent=admitted.request.parent,
+            )  # fmt: skip
+            try:
+                raise asyncio.CancelledError  # its runtime's connection closed under it
+            finally:
+                await asyncio.Event().wait()  # its attempt closes; the wall time passes
+
+        monkeypatch.setattr(runner, "placement", lambda admitted: Placement())
+        monkeypatch.setattr(runner, "child_tier_refusal", no_refusal)
+        monkeypatch.setattr(runner, "start", start)
+        child = Child(
+            delegation_id=new_id("dlg"),
+            run_id=new_id("run"),
+            started_at=datetime.now(UTC),
+            task=CHILD_TASK,
+            max_turns=3,
+            tokens=10_000,
+            target=None,
+            environment_id="env-own",
+        )
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(runner.run_child(parent, None, child, asyncio.Event()), 30)
+    assert child.deadline.interrupted, "the parent would take the child as never begun"
 
 
 def test_every_notice_id_a_hook_can_produce_is_an_identifier() -> None:

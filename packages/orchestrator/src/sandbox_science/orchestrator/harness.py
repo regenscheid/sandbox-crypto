@@ -56,6 +56,7 @@ from .context.agent import AgentContext
 from .context.folding import FoldLifecycle
 from .context.history import (
     CEILING,
+    Archive,
     View,
     ViewMeter,
     ceiling,
@@ -2005,11 +2006,22 @@ class Harness:
         except asyncio.CancelledError:
             current = asyncio.current_task()
             if not expired.is_set() or current is None or current.cancelling():
+                raise  # its parent's own cancel, or one its wall time had no part in
+            name = run_name(admitted.started_at, admitted.run_id)
+            if await threaded(
+                Archive(self.stores.projects.control).began,
+                admitted.context.project_id,
+                admitted.context.session_id,
+                name,
+            ):
+                # Its loop began, and something else ended it, such as its runtime's lost
+                # connection, its wall time passing only as its attempt closed: it is
+                # interrupted, for a Resume, as its parent's cleanup leaves it (PD-39).
+                child.deadline.interrupted = True
                 raise
             # Its environment's wall time passed before its loop began: nothing ran, and it
             # ends as a limit; its parent's hook ends the environment with what earlier
             # results left to hand back (CE-9, PD-46).
-            name = run_name(admitted.started_at, admitted.run_id)
             await threaded(
                 WorkRecords(self.stores.projects.control).end_unstarted,
                 admitted.context.project_id,
