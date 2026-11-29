@@ -914,6 +914,12 @@ def _api_volume() -> dict[str, object]:
     }
 
 
+def volume_objects(config: BundleConfig) -> str:
+    """The name of each of the runtime volumes' shared objects, the admission policy and its
+    binding among them (``_shared_object``)."""
+    return f"{config.namespace}.{config.name}.{VOLUMES}"
+
+
 def _shared_object(
     config: BundleConfig, kind: str, namespace: str | None = None, **fields: object
 ) -> dict[str, object]:
@@ -924,7 +930,7 @@ def _shared_object(
         "apiVersion": f"{ADMISSION if kind.startswith('ValidatingAdmission') else RBAC}/v1",
         "kind": kind,
         "metadata": {
-            "name": f"{config.namespace}.{config.name}.{VOLUMES}",
+            "name": volume_objects(config),
             **({"namespace": namespace} if namespace is not None else {}),
             "labels": {**_identity(config), **_labels(config)},
         },

@@ -420,3 +420,6 @@ class VolumeReport(Contract):
     stuck): until they are gone the retention is not over, and the next look decides."""
     error: Why | None = None
     """What failed, when the look itself failed."""
+    confirmed: AwareDatetime | None = None
+    """When a look that deletes last found the admission policy in force (``guarded``);
+    None once one did not. A look that does not check it keeps the last one's."""

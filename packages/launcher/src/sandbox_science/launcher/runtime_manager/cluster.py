@@ -64,8 +64,9 @@ class Cluster(Protocol):
 
     def dry_run(self, change: Change) -> tuple[int, str]:
         """What the API server answers ``change`` as a dry run (``dryRun=All``: admission
-        decides it, nothing is changed): its HTTP status and message. Only a call that
-        gets no answer raises."""
+        decides it, nothing is changed): its HTTP status and the API's message, whole, for
+        the caller to match; it shortens what it shows. Only a call that gets no answer
+        raises."""
         ...
 
 
@@ -109,14 +110,20 @@ def _parse(data: bytes) -> object:
         return None
 
 
-def _said(data: bytes) -> str:
-    """The API's own message in a refusal (a ``Status`` object's), shortened."""
+def _message(data: bytes) -> str:
+    """The API's own message in an answer (a ``Status`` object's), whole; empty without one."""
     try:
         value = _parse(data)
     except ClusterError:
         return ""
     message = cast(dict[str, object], value).get("message") if isinstance(value, dict) else None
-    return f": {' '.join(message.split())[:300]}" if isinstance(message, str) and message else ""
+    return message if isinstance(message, str) else ""
+
+
+def _said(data: bytes) -> str:
+    """The API's own message in a refusal, on one line and shortened, for an error."""
+    message = " ".join(_message(data).split())[:300]
+    return f": {message}" if message else ""
 
 
 class KubernetesApi:
@@ -214,7 +221,7 @@ class KubernetesApi:
     def dry_run(self, change: Change) -> tuple[int, str]:
         path = change.path + "?dryRun=All"
         status, data = self._call(change.method, path, change.body, _kind(change))
-        return status, _said(data).removeprefix(": ")
+        return status, _message(data)
 
 
 def _kind(change: Change) -> str:

@@ -53,6 +53,7 @@ from .kubernetes_bundle import (
     POD_NETWORK,
     PRIVATE,
     RUNTIME_CREDENTIALS,
+    volume_objects,
 )
 from .kubernetes_checkpoint import storage_settings
 from .kubernetes_config import (
@@ -489,6 +490,7 @@ def manager_settings(site: Site, bundle: BundleConfig) -> RuntimeManagerSettings
     volumes = (
         ManagerVolumes(
             namespace=sandboxes.namespace,
+            admission_policy=volume_objects(bundle),
             keep=care.keep,
             size=care.size,
             longhorn_namespace=care.longhorn_namespace,

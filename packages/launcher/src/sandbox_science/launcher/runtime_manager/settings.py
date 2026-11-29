@@ -118,6 +118,13 @@ class ManagerVolumes(Contract):
 
     namespace: Label
     """The sandbox namespace, where OpenShell makes the runtime's workspace claim."""
+    admission_policy: str = Field(
+        max_length=253,
+        pattern=r"^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?(?:\.[a-z0-9](?:[-a-z0-9]*[a-z0-9])?)*$",
+    )
+    """The bundle's admission policy on the manager's writes to PVs, which its binding shares
+    the name of (``<namespace>.<name>.runtime-volumes``): only a refusal that names both is
+    the policy's (``volumes.guarded``)."""
     keep: int = Field(default=1, ge=0, le=16)
     """The previous runtime volumes kept, newest first, for rollback and inspection."""
     size: str | None = Field(default=None, pattern=r"^[0-9]{1,15}(?:Ki|Mi|Gi|Ti)?$")

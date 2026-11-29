@@ -6,8 +6,10 @@ Kubernetes API client it reaches the cluster with."""
 
 from __future__ import annotations
 
+import contextlib
 import http.server
 import json
+import re
 import threading
 from collections.abc import Iterator
 from datetime import UTC, datetime
@@ -27,7 +29,7 @@ from sandbox_science.launcher.kubernetes_operations import (
     volume_changes,
 )
 from sandbox_science.launcher.runtime_manager import operations
-from sandbox_science.launcher.runtime_manager.cluster import ClusterError, KubernetesApi
+from sandbox_science.launcher.runtime_manager.cluster import Cluster, ClusterError, KubernetesApi
 from sandbox_science.launcher.runtime_manager.manager import NAME
 from sandbox_science.launcher.runtime_manager.records import (
     ManagerOwnership,
@@ -52,11 +54,13 @@ from sandbox_science.testing import FakeClock
 from .cluster_support import (
     GIB,
     NAMESPACE,
+    POLICY,
     POLICY_MESSAGE,
     SIZE,
     WORKSPACE,
     FakeCluster,
     claim_of,
+    denial,
     longhorn_node,
     node,
     stamp,
@@ -71,6 +75,8 @@ LONGHORN_SETTINGS = (
     "storage-minimal-available-percentage",
 )
 """The two Longhorn settings the manager may read (the bundle's Role names them)."""
+LONG_VOLUME = "pvc-0b6e44a2-8c1f-4d7e-9a3b-5f2c71d8e4a0"
+"""A PV named as its provisioner names one, whose refusal is as long as a real one."""
 CURRENT = Owned("ss-orch-cccccccccc", "id-current")
 """The running runtime's sandbox in every test here."""
 
@@ -103,16 +109,19 @@ class Volumes:
         self.cluster, self.clock = cluster, FakeClock(NOW)
         self.history = RuntimeHistory(self.root / "runtimes.json", self.clock)
         self.said: list[str] = []
-        self.settings = ManagerVolumes(namespace=NAMESPACE, **settings)
+        self.settings = ManagerVolumes.model_validate(
+            {"namespace": NAMESPACE, "admission_policy": POLICY} | settings
+        )
 
-    def make(self) -> RuntimeVolumes:
-        """The manager's volumes, as a manager starting on this state directory makes them."""
+    def make(self, api: Cluster | None = None) -> RuntimeVolumes:
+        """The manager's volumes, as a manager starting on this state directory makes them,
+        over the fake cluster or ``api``."""
         return RuntimeVolumes(
             self.settings,
             PROFILE,
             self.root,
             self.history,
-            self.cluster,
+            self.cluster if api is None else api,
             by="runtime-manager test",
             clock=self.clock,
             say=self.said.append,
@@ -662,16 +671,19 @@ def test_unsafe_volume_settings_are_refused(change: dict[str, Any]) -> None:
 def test_request_status_shows_the_last_look(tmp_path: Path) -> None:
     document = settings_document(tmp_path, manager_url="https://localhost:9", ca=tmp_path / "ca")
     settings = RuntimeManagerSettings.model_validate(
-        document | {"volumes": {"namespace": NAMESPACE}}
+        document | {"volumes": {"namespace": NAMESPACE, "admission_policy": POLICY}}
     )
     cluster = FakeCluster()
     with_current(cluster)
     volumes = Volumes(tmp_path, cluster, root=settings.state_dir)
     volumes.recorded()
     volumes.make().run(CURRENT, delete=True)
+    volumes.make().run(CURRENT, delete=False)  # a look that does not check the policy
     shown: dict[str, Any] = cast(dict[str, Any], operations.status(settings)["volumes"])
     assert shown["retained"] == CURRENT.name
     assert shown["rooms"][0]["node"] == "node-a"
+    assert shown["confirmed"] == NOW.isoformat().replace("+00:00", "Z")
+    assert shown["blocked"] is None
 
 
 # The Kubernetes API client
@@ -722,6 +734,8 @@ class _Api(http.server.BaseHTTPRequestHandler):
             )
         elif self.path.startswith("/api/v1/persistentvolumes/pv-1"):
             self._answer(200, {"metadata": {"name": "pv-1"}})
+        elif self.path == "/api/v1/persistentvolumes/pv-refused?dryRun=All":
+            self._answer(422, {"kind": "Status", "message": denial(LONG_VOLUME)})
         elif self.path.startswith("/api/v1/persistentvolumes/pv-locked"):
             self._answer(
                 422, {"kind": "Status", "message": "the server rejected our request:   test failed"}
@@ -947,7 +961,7 @@ def test_the_api_client_dry_runs_a_change_and_returns_the_answer(api: Any) -> No
     method, path, headers, sent = seen[-1]
     assert (method, path, sent) == ("PATCH", "/api/v1/persistentvolumes/pv-locked?dryRun=All", body)
     assert headers["Content-Type"] == "application/json-patch+json"
-    assert (status, said) == (422, "the server rejected our request: test failed")
+    assert (status, said) == (422, "the server rejected our request:   test failed")
     assert client.dry_run(Change("PATCH", "/api/v1/persistentvolumes/pv-1", body)) == (200, "")
 
 
@@ -1097,3 +1111,155 @@ def test_a_creation_time_without_a_time_zone_is_a_failed_look(tmp_path: Path) ->
     assert "time zone" in report.error
     assert cluster.sent == []
     assert naive in cluster.left()
+
+
+# The policy's refusal, whole and its own (re-check F1)
+
+
+def test_the_api_client_returns_a_dry_runs_whole_message(api: Any) -> None:
+    """The API server's refusal names the PV, the policy and its binding before the policy's
+    message, over 300 characters: the client returns it whole, for the guard to match."""
+    client, _ = api
+    body = b'[{"op":"replace","path":"/spec/persistentVolumeReclaimPolicy","value":"Retain"}]'
+    status, said = client.dry_run(Change("PATCH", "/api/v1/persistentvolumes/pv-refused", body))
+    assert status == 422
+    assert len(said) > 300
+    assert said == denial(LONG_VOLUME)
+
+
+def test_a_refusal_by_another_policy_confirms_nothing(tmp_path: Path) -> None:
+    """Only this instance's own policy and binding, by name, with its message, confirm it."""
+    cluster = FakeCluster()
+    with_current(cluster)
+    older = cluster.volume(runtime("a"), created=stamp(1))
+    cluster.volume(runtime("b"), created=stamp(2))
+    cluster.policy_name = "lab.x.runtime-volumes"  # its refusal short enough to show whole
+    volumes = Volumes(tmp_path, cluster)
+    volumes.recorded(runtime("a"), runtime("b"))
+    report = volumes.make().run(CURRENT, delete=True)
+    assert cluster.sent == []
+    assert older in cluster.left()
+    assert report.blocked is not None
+    assert "not confirmed" in report.blocked
+
+
+def test_a_confirmed_policy_is_logged_and_reported(tmp_path: Path) -> None:
+    cluster = FakeCluster()
+    current = with_current(cluster)
+    older = cluster.volume(runtime("a"), created=stamp(1))
+    cluster.volume(runtime("b"), created=stamp(2))
+    volumes = Volumes(tmp_path, cluster)
+    volumes.recorded(runtime("a"), runtime("b"))
+    report = volumes.make().run(CURRENT, delete=True)
+    (probe,) = cluster.dry_runs
+    status, said = cluster.dry_run(probe)
+    assert (status, len(said) > 300) == (422, True)
+    assert said == denial(probe.path.removeprefix("/api/v1/persistentvolumes/"))
+    assert cluster.patched() == [older]
+    assert report.blocked is None
+    assert report.confirmed == NOW
+    assert any(f"admission policy {POLICY} is in force" in line for line in volumes.said)
+    assert current in cluster.left()
+
+
+class _Wire(http.server.BaseHTTPRequestHandler):
+    """``FakeCluster`` served as the API server serves it, a refusal as a ``Status`` object,
+    so that the manager's own client reads every answer off the wire."""
+
+    cluster: FakeCluster
+
+    def _answer(self, status: int, value: object) -> None:
+        body = json.dumps(value).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _refuse(self, status: int, message: str) -> None:
+        self._answer(
+            status,
+            {"kind": "Status", "apiVersion": "v1", "status": "Failure", "message": message},
+        )
+
+    def do_GET(self) -> None:
+        path, _, query = self.path.partition("?")
+        try:
+            if query.startswith("limit="):
+                self._answer(200, {"items": self.cluster.items(path), "metadata": {}})
+            elif re.fullmatch(r"/apis/[^/]+", path):
+                version = self.cluster.version(path.removeprefix("/apis/"))
+                if version is None:
+                    self._refuse(404, "the server could not find the requested resource")
+                else:
+                    self._answer(200, {"preferredVersion": {"version": version}})
+            elif (found := self.cluster.get(path)) is None:
+                self._refuse(404, "not found")
+            else:
+                self._answer(200, found)
+        except ClusterError as exc:
+            self._refuse(403, str(exc))
+
+    def do_PATCH(self) -> None:
+        path, _, query = self.path.partition("?")
+        change = Change("PATCH", path, self.rfile.read(int(self.headers["Content-Length"])))
+        if query == "dryRun=All":
+            status, said = self.cluster.dry_run(change)
+            if 200 <= status < 300:
+                self._answer(status, {})
+            else:
+                self._refuse(status, said)
+            return
+        try:
+            self.cluster.send(change)
+        except ClusterError as exc:
+            self._refuse(422, str(exc))
+        else:
+            self._answer(200, {})
+
+    def log_message(self, format: str, *args: object) -> None:
+        pass
+
+
+@contextlib.contextmanager
+def wired(tmp_path: Path, cluster: FakeCluster) -> Iterator[KubernetesApi]:
+    """The manager's own API client, reaching ``cluster`` over HTTPS (``_Wire``)."""
+    tls = localhost_tls(tmp_path / "wire-tls")
+    handler = type("Handler", (_Wire,), {"cluster": cluster})
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    server.socket = tls.server().wrap_socket(server.socket, server_side=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    token = tmp_path / "wire-token"
+    token.write_text("test-wire-service-account-token\n")
+    try:
+        yield KubernetesApi(
+            f"https://localhost:{server.server_address[1]}",
+            token_file=token,
+            ca_file=tls.certificate,
+            timeout=5,
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+def test_through_the_api_client_the_policys_refusal_has_the_old_volume_deleted(
+    tmp_path: Path,
+) -> None:
+    """The manager's own client reads the policy's refusal off the wire, as long as the API
+    server's: the guard still recognises it, and the old runtime volume goes (re-check F1:
+    the client cut the refusal at 300 characters, so nothing would ever have gone)."""
+    cluster = FakeCluster()
+    current = with_current(cluster)
+    older = cluster.volume(runtime("a"), created=stamp(1))
+    cluster.volume(runtime("b"), created=stamp(2))
+    volumes = Volumes(tmp_path, cluster)
+    volumes.recorded(runtime("a"), runtime("b"))
+    with wired(tmp_path, cluster) as client:
+        report = volumes.make(client).run(CURRENT, delete=True)
+    assert report.error is None
+    assert report.blocked is None
+    assert cluster.patched() == [older]
+    assert current in cluster.left()

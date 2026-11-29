@@ -44,7 +44,7 @@ from sandbox_science.policy.store import Acceptance, PolicyStore
 from sandbox_science.testing import eventually as _eventually
 from sandbox_science.worker.classifications import runtime_classifications
 
-from .cluster_support import GIB, NAMESPACE, FakeCluster, claim_of, longhorn_node
+from .cluster_support import GIB, NAMESPACE, POLICY, FakeCluster, claim_of, longhorn_node
 from .conftest import openshell_stand_in
 from .manager_support import (
     WAIT,
@@ -1250,7 +1250,7 @@ async def test_a_rolled_back_record_is_cleared_only_on_confirmed_absence(site: S
 
 # The runtime's workspace volumes (``volumes``), with a cluster that follows the fake CLI
 
-VOLUMES = {"namespace": NAMESPACE, "size": "20Gi"}
+VOLUMES = {"namespace": NAMESPACE, "size": "20Gi", "admission_policy": POLICY}
 RESEARCH = "ss-0123456789abcdef"
 """A research environment's sandbox, whose volume the manager never touches."""
 

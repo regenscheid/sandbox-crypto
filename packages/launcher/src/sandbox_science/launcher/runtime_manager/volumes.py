@@ -528,29 +528,41 @@ def replica_nodes(nodes: Sequence[Mapping[str, object]]) -> dict[str, set[str]]:
     return found
 
 
-def guarded(api: Cluster, seen: Look, found: Current | None) -> str | None:
+def denial(volume: str, policy: str) -> str:
+    """What the API server answers, whole, when admission policy ``policy``, through its
+    binding of the same name (the bundle's), refuses an update of PV ``volume``: Kubernetes'
+    ``Forbidden`` around the policy's own message."""
+    return (
+        f'persistentvolumes "{volume}" is forbidden: ValidatingAdmissionPolicy'
+        f" '{policy}' with binding '{policy}' denied request: {RUNTIME_VOLUME_POLICY_MESSAGE}"
+    )
+
+
+def guarded(api: Cluster, seen: Look, found: Current | None, policy: str) -> str | None:
     """Why the admission policy is not known to be in force, if it is not. The manager's own
-    release patch, as a dry run on the current runtime's Bound volume, must be refused by the
-    policy: HTTP 422 with its message. Admitted, the API server has no such policy (older than
-    1.30, or its binding gone) and the manager's PV patch right reaches every PV in the
-    cluster; refused for another reason, or not answered, the policy is not confirmed. Either
-    way nothing is deleted."""
+    release patch, as a dry run on the current runtime's Bound volume, must be refused by
+    this instance's policy: HTTP 422 with the API server's message whole, naming the policy
+    and its binding (``denial``); a refusal by any other, or cut short, is not its. Admitted,
+    the API server has no such policy (older than 1.30, or its binding gone) and the
+    manager's PV patch right reaches every PV in the cluster; refused otherwise, or not
+    answered, the policy is not confirmed. Either way nothing is deleted."""
     if found is None:
         return "no current runtime volume to check the admission policy against"
     uid = _dict(_dict(_dict(seen.pvs.get(found.volume)).get("spec")).get("claimRef")).get("uid")
     if not isinstance(uid, str) or not uid:
         return "the current runtime volume's claim reference carries no UID to dry-run against"
     status, said = api.dry_run(release(found.volume, uid, "Bound"))
-    if status == 422 and RUNTIME_VOLUME_POLICY_MESSAGE in said:
+    if status == 422 and said == denial(found.volume, policy):
         return None
     if 200 <= status < 300:
         return (
             "the admission policy is not in force: a dry run of the manager's release patch on "
             f"the current runtime volume {found.volume} was admitted"
         )
+    shown = " ".join(said.split())[:300]
     return (
         f"the admission policy is not confirmed: the dry run on {found.volume} answered HTTP "
-        f"{status}" + (f": {said[:200]}" if said else "")
+        f"{status}" + (f": {shown}" if shown else "")
     )
 
 
@@ -647,13 +659,14 @@ class RuntimeVolumes:
         api = _Bounded(self.api, self.clock.monotonic() + PASS_BOUND, self.clock)
         earlier = self.report()
         retained = earlier.retained if earlier is not None else None
+        confirmed = earlier.confirmed if earlier is not None else None
         try:
             seen = look(api, self.settings, self.profile, now)
             self.settle(seen, now)
-            report = self._decide(api, seen, current, delete, blocked, now)
+            report = self._decide(api, seen, current, delete, blocked, now, confirmed)
         except (LauncherError, OperationError, ValueError, TypeError, RecursionError) as exc:
             # Whatever the cluster or a record holds, a look that cannot decide fails alone.
-            report = VolumeReport(at=now, error=error_text(exc)[:512])
+            report = VolumeReport(at=now, error=error_text(exc)[:512], confirmed=confirmed)
         if (
             delete
             and current is not None
@@ -696,6 +709,7 @@ class RuntimeVolumes:
         delete: bool,
         blocked: str | None,
         now: datetime,
+        confirmed: datetime | None,
     ) -> VolumeReport:
         workspace = self.settings.openshell_workspace
         found = current_volume(seen, current.name, workspace) if current is not None else None
@@ -722,7 +736,14 @@ class RuntimeVolumes:
         pending: list[VolumeRow] = list(decided.delete)
         error: str | None = None
         if delete and blocked is None:
-            blocked = guarded(api, seen, found)
+            policy = self.settings.admission_policy
+            blocked = guarded(api, seen, found, policy)
+            confirmed = now if blocked is None else None
+            if blocked is None:
+                self.say(
+                    f"runtime volumes: the admission policy {policy} is in force: it refused the"
+                    " manager's dry run in its own words"
+                )
         if delete and blocked is None:
             pending = []
             for row in decided.delete:
@@ -779,6 +800,7 @@ class RuntimeVolumes:
             blocked=blocked if delete else None,
             waiting=waiting[:512] if waiting is not None else None,
             error=error,
+            confirmed=confirmed,
         )
 
     def _rooms(

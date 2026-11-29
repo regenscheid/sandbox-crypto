@@ -1351,3 +1351,32 @@ def test_the_manager_looks_after_the_runtimes_volumes_only_when_the_bundle_says(
     ]
     assert manager.volumes.token_file.parent == Path(mount["mountPath"])
     assert manager.volumes.ca_file.parent == Path(mount["mountPath"])
+
+
+def _volumes_site(tmp_path: Path) -> tuple[manager_settings.ManagerVolumes, list[Any]]:
+    """A site whose bundle has the manager look after the runtime's volumes: the manager's
+    volume settings and the bundle's objects."""
+    values = site_values(tmp_path)
+    bundle = bundle_values()
+    bundle["sandboxes"] = {"namespace": "research-runtimes"}
+    bundle["runtime_manager"]["volumes"] = {
+        "openshell_workspace": "team-a",
+        "kubernetes_api": [{"peer": {"cidr": "192.0.2.30/32"}, "ports": [6443]}],
+    }
+    (tmp_path / "inputs/bundle.toml").write_text(toml.dumps(bundle))
+    output = tmp_path / "out"
+    write(output, plan(*load(site_file(tmp_path, values))))
+    manager = manager_settings.load(output / "secrets/runtime-manager/runtime-manager.json")
+    assert manager.volumes is not None
+    rendered = render(load_bundle(tmp_path / "inputs/bundle.toml"))
+    return manager.volumes, cast(list[Any], rendered["items"])
+
+
+def test_the_manager_knows_its_admission_policy_by_the_bundles_name(tmp_path: Path) -> None:
+    """The manager takes a refusal as the policy's only when it names this instance's policy
+    and its binding (re-check F1): the names the bundle renders."""
+    volumes, items = _volumes_site(tmp_path)
+    (policy,) = [item for item in items if item["kind"] == "ValidatingAdmissionPolicy"]
+    (binding,) = [item for item in items if item["kind"] == "ValidatingAdmissionPolicyBinding"]
+    assert binding["spec"]["policyName"] == policy["metadata"]["name"]
+    assert volumes.admission_policy == policy["metadata"]["name"] == binding["metadata"]["name"]

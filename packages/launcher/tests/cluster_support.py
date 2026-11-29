@@ -17,8 +17,10 @@ claim and Sandbox go and its PV is Released.
 Its admission (``admits``, while ``policy`` is on) is the bundle's admission policy on the
 manager's update of a PV, clause for clause, so a change the policy refuses is refused here
 too: as a dry run (``dry_run``, which changes nothing and answers 422 with the policy's
-message) or for real (``send``, which raises). With ``policy`` off the API server has no such
-policy, as one older than 1.30 or one whose binding was deleted.
+refusal in the API server's own words, ``denial``) or for real (``send``, which raises).
+With ``policy`` off the API server has no such policy, as one older than 1.30 or one whose
+binding was deleted. PV names are the provisioner's (``pvc-<UUID>``), and the policy has the
+bundle's name for the test instance (``POLICY``), so a refusal is as long as a real one.
 """
 
 from __future__ import annotations
@@ -27,6 +29,7 @@ import copy
 import json
 import re
 import secrets
+import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -40,6 +43,8 @@ WORKSPACE = "default"
 GIB = 1024**3
 SIZE = 20 * GIB
 BASE = f"/apis/longhorn.io/v1beta2/namespaces/{LONGHORN}"
+POLICY = "research-test.research.runtime-volumes"
+"""The bundle's name of the test instance's admission policy and of its binding."""
 POLICY_MESSAGE = (
     "the runtime manager may only set a Released runtime workspace volume's reclaim policy "
     "to Delete, changing nothing else"
@@ -61,6 +66,14 @@ UNCHANGED = (
     ("spec", "capacity"),
 )
 """The fields the policy keeps as they were, absent included."""
+
+
+def denial(volume: str, policy: str = POLICY) -> str:
+    """The API server's message when the policy refuses the manager's update of ``volume``."""
+    return (
+        f"persistentvolumes \"{volume}\" is forbidden: ValidatingAdmissionPolicy '{policy}' "
+        f"with binding '{policy}' denied request: {POLICY_MESSAGE}"
+    )
 
 
 def admits(old: dict[str, Any], new: dict[str, Any], workspace: str | None) -> bool:
@@ -185,6 +198,7 @@ class FakeCluster:
         self.dry_runs: list[Change] = []
         self.dry_run_answer: tuple[int, str] | None = None
         """What every dry run answers instead, when set."""
+        self.policy_name = POLICY
         self.provisioner = True
         self.follow, self.node_name = follow, node_name
         self.followed: dict[str, str] = {}
@@ -208,7 +222,7 @@ class FakeCluster:
     ) -> str:
         """A workspace PV of ``sandbox``, Released by default; with ``claimed``, Bound to
         its claim, which exists. Its Longhorn replica is on node ``on``. Its name."""
-        name = "pvc-" + secrets.token_hex(8)
+        name = "pvc-" + str(uuid.uuid4())
         claim = claim_of(sandbox, workspace)
         uid = "uid-" + secrets.token_hex(4)
         self.pvs[name] = {
@@ -324,12 +338,7 @@ class FakeCluster:
         if isinstance(made, str):
             return 422, made, None
         if self.policy and not admits(pv, made, self.workspace):
-            policy = f"ValidatingAdmissionPolicy '{NAMESPACE}' with binding '{NAMESPACE}'"
-            return (
-                422,
-                f"persistentvolumes is forbidden: {policy} denied request: {POLICY_MESSAGE}",
-                None,
-            )
+            return 422, denial(change.path.removeprefix(PV_PATH), self.policy_name), None
         return 200, "", made
 
     def dry_run(self, change: Change) -> tuple[int, str]:
