@@ -35,6 +35,7 @@ from sandbox_science.contracts import ErrorKind
 from sandbox_science.contracts.provisioning import ProvisionOutcome
 from sandbox_science.orchestrator import jobs, notices, plan_tools, question_tool
 from sandbox_science.orchestrator.confinement.connector_calls import HELD
+from sandbox_science.orchestrator.consistency import notices as review_notices
 from sandbox_science.orchestrator.delegation import hook
 from sandbox_science.orchestrator.delegation.outcome import (
     DESCRIPTION,
@@ -169,6 +170,7 @@ GIVEN: Final[dict[str, tuple[object, str]]] = {
     "description_by": (discovery, "who wrote a discovered skill's description"),
     "relied_on_by": (proposals, "what a fold proposal's entry is relied on by"),
     "question_id": (question_tool, "the question ask_user's answer names"),
+    "recheck_ended": (review_notices, "a review notice's word that a finding's re-checks ran out"),
     "$PROJECT_SHARED": (SHARED_IN_CODE, "the project's shared area in code"),
     "$RUN_WORK": (processes_text(False), "a delegated run's write area in code"),
     "$SESSION_WORKSPACE": (processes_text(False), "the session's files in a child's code"),
@@ -461,6 +463,31 @@ SETTINGS: Final = (
         for prompt, role in ((SYSTEM_PROMPT, "main"), (TASK_PROMPT, "task"))
     ),
     Setting(GUIDANCE, 'with detail "full"', "main", "plan_read", ("detail",), "full"),
+    Setting(
+        GUIDANCE, "(plan_finish status abandoned", "main", "plan_finish", ("status",), "abandoned"
+    ),
+    Setting(
+        GUIDANCE,
+        "carried: true",
+        "main",
+        "plan_finish",
+        ("outcome", "remaining_work", "carried"),
+        True,
+    ),
+    *(
+        Setting(text, phrase, "main", tool, (parameter,), value)
+        for text in (SYSTEM_PROMPT, _prose(_body("delegating-work")))
+        for phrase, tool, parameter, value in (
+            ("scope session", "delegation_status", "scope", "session"),
+            ("take_over: true", "message_child", "take_over", True),
+        )
+    ),
+    *(
+        Setting(
+            prompt, "settled_by: brief", role, "track_progress", ("tried", "settled_by"), "brief"
+        )
+        for prompt, role in ((TASK_PROMPT, "task"), (CHECK_PROMPT, "check"))
+    ),
     Setting(_prose(_body("computation")), "restart: true", "main", "start_job", ("restart",), True),
     Setting(
         _prose(_body("delegating-work")), "delegate: true", "main", "delegate", ("delegate",), True

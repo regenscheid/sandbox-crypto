@@ -74,9 +74,10 @@ DELEGATED: Final = _section(
     "blocked or skipped",
     "you, the platform, your brief or the user",
     "when a limit of your brief's or the user's that could be lifted stops an item and "
-    "nothing your brief or your parent said settles it, report it to your parent with "
-    "message_parent before you give it up, and say so in your result; a track step you "
-    "record for it names that message's message_id as its attempt's reported.",
+    "nothing in your brief settles it, report it to your parent with message_parent before "
+    "you give it up, and say so in your result; a track step you record for such an item "
+    "names that message's message_id as its attempt's reported, or gives settled_by: brief "
+    "where your brief settles the limit.",
 )
 """A delegated task's and check's section: a child gives a blocked or skipped track step
 the same account, and asks its parent, never the user."""

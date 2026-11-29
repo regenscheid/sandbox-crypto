@@ -88,6 +88,7 @@ HOSTILE = "Authorization: Bearer test-secret-prompt-not-a-credential"
 # Each installed version and the SHA-256 of its UTF-8 text. Changing a text means a new
 # version: add it here, and keep the old version's entry for its records.
 GOLDEN = {
+    "sandbox-main-29": ("2d2f3aed6ccaeb481945ac61f610d12015c995a06af40dd0a8c86ca9fd54e697"),
     "sandbox-main-28": ("2c295457e49ea9102a33b24027fe02db8ae47e0e6660e52a251c00891fb869c2"),
     "sandbox-main-27": ("83bd8ff2217b695211091d46eed30cf4d54101caac1662e6a63096a88d28812d"),
     "sandbox-main-26": "67c3344d121d550cafa95e33c6247f73746178c688192a4e3a9b3094be8a73f0",
@@ -96,6 +97,9 @@ GOLDEN = {
     "sandbox-main-23": "b8d82cbed2fca2ef5846c644c9a3c7149ddf3dcb4b41d05a8c5b82440e1dc2d7",
     "sandbox-main-22": "7369664e75e0d1a3586e52cd154bd31861074be29200384389116a22b9f501f1",
     "sandbox-main-21": "ca636732c6ae4cf804d66b4c8fcae41868911f71fb02b66f7aa5dbc47695fbe4",
+    "sandbox-delegated-task-27": (
+        "1a64f3440ea8ab2888a0c4a7df1c19dbd060be7daacb77a67d2d2662e284f733"
+    ),
     "sandbox-delegated-task-26": (
         "fe51eb7f64b74eb53f81af67018f675d295fc9b82a5bc3cde1e1d88c18c5d7dc"
     ),
@@ -103,6 +107,9 @@ GOLDEN = {
     "sandbox-delegated-task-24": "ce6e866ff7f6913208fd02b289dce058e47f0bf7b5b33f403af862bf88c87c27",
     "sandbox-delegated-task-23": "5c562cbeeb29c472f6c88d480011e7e83b50cc9ce0b2494b0a99d17550911951",
     "sandbox-delegated-task-22": "5dd3211a400ef077310cd82051001253cf985483d9dfcc144c29bbf9adc6169a",
+    "sandbox-delegated-check-21": (
+        "b6e9b57e10c7d3a2d9fe3641d6df192e359ebf1089fa529ce1f17377647bd8c6"
+    ),
     "sandbox-delegated-check-20": (
         "4d5831c3a2fb2d9e61f12cd7908721146e2ff9e0ac7636ee098e9a735ac06df4"
     ),
@@ -124,6 +131,7 @@ GOLDEN = {
     "sandbox-delegated-check-16": (
         "7eb1ee655c907708a71f0f9b7b86cc3aca165706d3b76d537d4f30d204efab1e"
     ),
+    "sandbox-main-plan-11": ("012d0515d18594680b763673b887a8fa180681e18047bc5596d930508d882c4b"),
     "sandbox-main-plan-10": ("71ed7a43a278b651af9081f11298349ae3e8fba0f8753c590ebbb1a2bfe89d69"),
     "sandbox-main-plan-9": "e4be0b510b6f5810ac2d4f06fd0b7e2b28a656ccb2cda2031123aca300337a9b",
     "sandbox-main-plan-8": "721ca6fd047dbd108b8807967d2f343037b4ea3a75b3f9b78a2be66849b7c5ca",
@@ -410,7 +418,7 @@ HEADINGS = {
     ],
 }
 """Each prompt's headings, in order, after its first paragraph, which says who the agent
-is (``sandbox-main-28``, ``sandbox-delegated-task-26``, ``sandbox-delegated-check-20``): the
+is (``sandbox-main-29``, ``sandbox-delegated-task-27``, ``sandbox-delegated-check-21``): the
 standing research rules first."""
 STALE = (
     "self-approve",
@@ -653,17 +661,27 @@ def test_the_wording_follow_up_is_where_the_prompts_speak_of_it() -> None:
         "with their reason, say what stays running, and go on with none of them",
         "Each plan change's result gives the counters and open steps the next change needs",
         'and the whole plan with detail "full"',
-        "or abandoning the plan (plan_finish status abandoned, with an outcome short of "
-        "achieved), give each item left undone, every step not completed among them, a "
-        "remaining_work entry as an object holding the account the standing research rules "
-        "ask for: item and step_id, or step_ids for several steps given up for one reason; "
-        "tried, each method with its limit and set_by",
+        "or abandoning a plan once work on it has begun (plan_finish status abandoned, with an "
+        "outcome short of achieved), give each item left undone, every step not completed "
+        "among them, a remaining_work entry as an object holding the account the standing "
+        "research rules ask for: item and step_id, or step_ids for several steps given up for "
+        "one reason; tried, each method with its limit and set_by",
         "for a limit the user set, either asked, the question_id of the ask_user question that "
-        "asked them to lift it, or settled_by, the message_id of their message that already "
-        "settles it (a stop, a pause, a fallback given beforehand)",
+        "asked them to lift it, or settled_by, the ID of a message of the user's that a run of "
+        "this session received (its archive ID, msg-…, from its header, or its chat ID) and "
+        "that already settles it, such as a stop, a pause or a fallback given beforehand",
         "and other_methods, each a method with why_not, which can say it was not attempted",
+        # Replacing a plan carries the steps the new plan takes on, as plan_finish, plan_create
+        # and the plans hook's closing treat them; a plan never begun gives nothing up.
+        "To replace a plan, abandon it the same way, except that the steps the new plan takes "
+        "on go in one entry with carried: true (its item and step_ids), which needs no other "
+        "account; then create that plan holding them (the same IDs, or the same text).",
+        "A plan without the carried steps is refused once, and answering without one is held "
+        "once; after that, steps no plan took on are recorded as given up without an account.",
+        "A plan none of whose steps has begun is abandoned with none.",
     ):
         assert said in plan, said
+    assert "the message_id of their message" not in plan
     # The account of a partial finish, and asking before stopping at a limit the user set,
     # are a standing rule, said once; the planning guidance points to it.
     assert "who set it" not in plan
@@ -716,6 +734,9 @@ def test_every_role_states_the_standing_rules_once_and_names_the_platform() -> N
         delegated
     )
     assert "names that message's message_id as its attempt's reported" in delegated
+    # Only the brief settles a limit without a report: settled_by takes brief alone.
+    assert "or gives settled_by: brief where your brief settles the limit" in delegated
+    assert "your parent said" not in delegated
     assert "recording a track step blocked or skipped" in delegated
     assert "(you, the platform, your brief or the user:" in delegated
     assert "ask the user" not in delegated
@@ -764,6 +785,15 @@ def test_the_third_baseline_runs_wording_is_where_the_texts_speak_of_it() -> Non
         "then goes on.",
         "Where plan tools are offered, record the pilot, its validation and the scale-up "
         "decision in the plan before the large run, and otherwise in your notes or answer.",
+        # A follow-up on work an earlier run delegated takes that task over; a finding whose
+        # re-checks ran out goes to the user, or is dismissed while open, with a reason.
+        "When the user's follow-up is about work an earlier run of this session delegated, "
+        "find the task with delegation_status scope session and send it the follow-up with "
+        "message_child take_over: true; if it cannot be taken over, the refusal says why and "
+        "how to go on.",
+        "A finding whose notice has recheck_ended will not be re-checked in this session, and "
+        "claiming its fix again starts no re-check: tell the user it needs their decision, or, "
+        "while it is open, dismiss it with a reason the evidence supports.",
     ):
         assert said in main, said
     task = " ".join(TASK_PROMPT.split())

@@ -139,7 +139,7 @@ IN_ORDER: Final = frozenset(
 someone else (a question to the user, a message to a parent or a child, the decision on a
 child's check-in), stage a skill's files, change the run's tools, or record a delegated
 run's result, which a later submission replaces (``submit_result``)."""
-MAIN_VERSION: Final = "sandbox-main-28"
+MAIN_VERSION: Final = "sandbox-main-29"
 """The version of ``SYSTEM_PROMPT``'s text: headed sections, each rule once, the standing
 research rules first. A section for one model family would go after "How you work"."""
 SYSTEM_PROMPT: Final = (
@@ -240,7 +240,11 @@ SYSTEM_PROMPT: Final = (
     "(environment: shared). Check a memory or time budget you give a child against its "
     "environment's memory, CPU and disk, and say whether it may reduce depth to fit.\n\n"
     "Every user message reaches you, the root: handle it yourself, create or revise the "
-    "session plan, or send a targeted update to a direct child with message_child. Check a "
+    "session plan, or send a targeted update to a direct child with message_child. When the "
+    "user's follow-up is about work an earlier run of this session delegated, find the task "
+    "with delegation_status scope session and send it the follow-up with message_child "
+    "take_over: true; if it cannot be taken over, the refusal says why and how to go on. "
+    "Check a "
     "child's status and track before changing its assignment: a plan revision that changes "
     "or adds a step on a running child's track reaches the child as a notice, and the "
     "child's progress on that step waits until it has seen the change, then goes on. "
@@ -319,7 +323,10 @@ SYSTEM_PROMPT: Final = (
     "was right; where a response rests on the user's word, cite their message or their "
     "answer to your question by the archive ID the transcript or the review's request "
     "names, or by its chat ID, since a brief you or another agent wrote is not the user's "
-    "word. You may reopen an issue or reconsider an approach with your reason "
+    "word. A finding whose notice has recheck_ended will not be re-checked in this session, "
+    "and claiming its fix again starts no re-check: tell the user it needs their decision, "
+    "or, while it is open, dismiss it with a reason the evidence supports. You may reopen "
+    "an issue or reconsider an approach with your reason "
     "alone; settling an entry again, or clearing a flag on a settled one, needs the user "
     "or a fresh independent check."
 )

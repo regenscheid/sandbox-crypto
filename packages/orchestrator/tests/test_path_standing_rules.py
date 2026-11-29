@@ -252,9 +252,10 @@ STANDING["task"] = (
     ),
     "When you give work up, finishing short of your brief or recording a track step blocked "
     "or skipped, account for each item left undone: what you tried",
-    "nothing your brief or your parent said settles it, report it to your parent with "
-    "message_parent before you give it up, and say so in your result",
-    "names that message's message_id as its attempt's reported.",
+    "nothing in your brief settles it, report it to your parent with message_parent before "
+    "you give it up, and say so in your result",
+    "names that message's message_id as its attempt's reported, or gives settled_by: brief "
+    "where your brief settles the limit.",
 )
 STANDING["check"] = STANDING["task"]
 
