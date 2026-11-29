@@ -61,6 +61,7 @@ from sandbox_science.orchestrator.session_plans import (
 from sandbox_science.orchestrator.tools import Toolbox, ToolEntry, ToolOutcome
 from sandbox_science.orchestrator.worker_client import WorkerAPIError, WorkerClient
 
+from .schema_check import problems
 from .scripted import ScriptedModel, ToolCall
 from .test_tool_journal import RUN
 
@@ -2451,58 +2452,16 @@ def _summary_at(f, state):
     return summary
 
 
-def _conforms(value, schema, defs) -> list[str]:
-    """Where ``value`` departs from the JSON schema ``schema``: the subset the plan tools'
-    schemas use (object properties, required, additionalProperties, arrays, anyOf, $ref,
-    enums and scalar types)."""
-    if "$ref" in schema:
-        return _conforms(value, defs[schema["$ref"].rsplit("/", 1)[-1]], defs)
-    if "anyOf" in schema:
-        if any(not _conforms(value, option, defs) for option in schema["anyOf"]):
-            return []
-        return [f"{value!r} matches no option"]
-    if "enum" in schema and value not in schema["enum"]:
-        return [f"{value!r} not in {schema['enum']}"]
-    if "const" in schema and value != schema["const"]:
-        return [f"{value!r} is not {schema['const']!r}"]
-    kind = schema.get("type")
-    if kind == "object":
-        if not isinstance(value, dict):
-            return [f"{value!r} is not an object"]
-        problems = [f"missing {key}" for key in schema.get("required", ()) if key not in value]
-        properties = schema.get("properties", {})
-        for key, item in value.items():
-            if key not in properties:
-                if schema.get("additionalProperties") is False:
-                    problems.append(f"unknown {key}")
-                continue
-            problems += [f"{key}: {p}" for p in _conforms(item, properties[key], defs)]
-        return problems
-    if kind == "array":
-        if not isinstance(value, list):
-            return [f"{value!r} is not an array"]
-        return [p for item in value for p in _conforms(item, schema.get("items", {}), defs)]
-    if kind == "null":
-        return [] if value is None else [f"{value!r} is not null"]
-    scalar = {"string": str, "integer": int, "boolean": bool}.get(kind or "")
-    if scalar is not None and not isinstance(value, scalar):
-        return [f"{value!r} is not {kind}"]
-    return []
-
-
 @pytest.mark.asyncio
 async def test_the_prompts_progress_call_is_one_the_tool_takes(fixture):
-    """The main prompt and the planning guidance word one plan_progress call: in the reply
-    whose call makes or reads the evidence, named by its path, finishing one step and
-    starting the next, with the counters the previous change's result gave. That call, as
-    the model would make it, fits the offered schema and is recorded."""
-    from sandbox_science.orchestrator.loop import SYSTEM_PROMPT
-
-    prompt = " ".join(SYSTEM_PROMPT.split())
-    assert "named by its path, finishing one step and starting the next in one plan_progress" in (
-        prompt
-    )
+    """The planning guidance words one plan_progress call: in the reply whose call makes
+    or reads the evidence, named by its path, finishing one step and starting the next,
+    with the counters the previous change's result gave. That call, as the model would
+    make it, fits the offered schema and is recorded."""
     guidance = " ".join(GUIDANCE.split())
+    assert "named by its path, finishing one step and starting the next in one plan_progress" in (
+        guidance
+    )
     assert "Each plan change's result gives the counters and open steps the next change" in (
         guidance
     )
@@ -2537,7 +2496,7 @@ async def test_the_prompts_progress_call_is_one_the_tool_takes(fixture):
     }
     (spec,) = (s for s in tools(f).specs if s.name == "plan_progress")
     schema = spec.parameters
-    assert _conforms(arguments, schema, schema.get("$defs", {})) == []
+    assert problems(arguments, schema) == []
     del arguments["purpose_note"]  # the toolbox takes it before the plan tools see the call
     result, _ = await call(f, "plan_progress", **arguments)
     (resolved,) = result["evidence_resolved"]

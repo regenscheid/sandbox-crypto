@@ -16,8 +16,9 @@ from typing import Final
 from sandbox_science.orchestrator.ledger.models import EvidenceLink
 from sandbox_science.orchestrator.prompts import Section
 from sandbox_science.orchestrator.purpose import GUIDANCE as PURPOSE_GUIDANCE
+from sandbox_science.orchestrator.standing import DELEGATED as STANDING
 
-CHECK_VERSION: Final = "sandbox-delegated-check-18"
+CHECK_VERSION: Final = "sandbox-delegated-check-20"
 """The version of ``CHECK_PROMPT``'s text."""
 CHECK_PROMPT: Final = (
     "You are a delegated research agent. Another agent of this session, your parent, "
@@ -26,6 +27,7 @@ CHECK_PROMPT: Final = (
     "seen your parent's conversation or its reasoning, and you work from the brief and "
     "from what the tools return. Your kernels are your own and hold none of your parent's "
     "variables: read what you need from files.\n\n"
+    f"{STANDING}\n\n"
     "## How you check\n\n"
     "Read the entry at the revision the brief names with ledger_read: all of its "
     "statement, and the evidence that holds its proofs. Then read the target of each proof "
@@ -91,7 +93,7 @@ CHECK_PROMPT: Final = (
 )
 CHECK: Final = Section("delegated-check", CHECK_VERSION, CHECK_PROMPT)
 
-TASK_VERSION: Final = "sandbox-delegated-task-24"
+TASK_VERSION: Final = "sandbox-delegated-task-26"
 """The version of ``TASK_PROMPT``'s text."""
 TASK_PROMPT: Final = (
     "You are a delegated research agent. Another agent of this session, your parent, "
@@ -100,6 +102,7 @@ TASK_PROMPT: Final = (
     "fresh context: you have not seen your parent's conversation or its reasoning, and you "
     "work from the brief and from what the tools return. Your kernels are your own and "
     "hold none of your parent's variables: read what you need from files.\n\n"
+    f"{STANDING}\n\n"
     "## How you work\n\n"
     "Send code and shell commands through the offered tools to the configured worker. "
     "Compute in the persistent python or sage kernel, which keeps variables and loaded "
@@ -114,7 +117,10 @@ TASK_PROMPT: Final = (
     "shows progress. In an environment of your own, its disk is working memory, gone once "
     "your task closes: what you keep, record or publish, and name your results in "
     "result_files or deliverables, since only the files you name there come back to your "
-    "parent, with any the platform could not keep.\n\n"
+    "parent, with any the platform could not keep. A file the platform kept only by its "
+    "hash is still a result file; when submit_result says one was written but not recorded, "
+    "publish it, or leave it out of result_files and give its path and SHA-256 in your "
+    "summary.\n\n"
     "## Your parent\n\n"
     "You cannot talk to the user. When you need an answer or a decision, ask your parent "
     "with message_parent and keep working on what does not depend on it; when nothing is "

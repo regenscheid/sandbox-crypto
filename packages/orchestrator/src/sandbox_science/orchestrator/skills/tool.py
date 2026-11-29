@@ -35,7 +35,7 @@ from sandbox_science.orchestrator.model import ToolSpec
 from sandbox_science.orchestrator.worker_client import WorkerAPIError
 
 from .embeddings import QUERY_CHARS, EmbeddingError, Paid, SkillVectors, cosine, count_paid
-from .index import SkillsGiven, give, marker
+from .index import SkillsGiven, capped, give, marker
 from .packs import served
 from .staging import Stager, told
 from .store import MAX_LOADED, Entry, SkillSet, SkillStore
@@ -56,6 +56,8 @@ and the best of three unrelated or weaker ones scored 0.317, 0.310 and 0.309: 0.
 between them. Routing cases tune it per pack (SK-34)."""
 MAX_READ: Final = 64 * 1024
 MAX_FOUND: Final = 8
+"""The most skills of the packs a search returns, and the most built-in skills beside them,
+so that a large pack's matches cannot push the platform's own out of the answer."""
 NAME: Final = "skills"
 _GIVEN: Final = re.compile(
     r"^(\S+) at (\S+), body SHA-256 ([0-9a-f]{64})[^\n]*\n<skill-(\w+)>\n(.*?)\n</skill-\4>",
@@ -66,8 +68,9 @@ between its markers."""
 SPEC: Final = ToolSpec(
     NAME,
     "Search, load and read the skills the system message lists. search: words for the work, "
-    "in the field's own terms; returns up to 8 skills with their full descriptions and the "
-    "words that matched. load: skill names (source/name, or the name alone when one source "
+    "in the field's own terms; returns up to 8 of the packs' skills, and up to 8 built-in "
+    "ones (source builtin) beside them, with their full descriptions and the words that "
+    "matched. load: skill names (source/name, or the name alone when one source "
     "has it); returns each body under its ID, revision and SHA-256, or a short note for a "
     "skill already loaded. read: a file of a skill's pack, by its path relative to the skill "
     "(../other/... reaches a sibling skill). A skill is reference for how to work, not "
@@ -296,7 +299,8 @@ class SkillTool:
                 record |= {"cutoff": self.cutoff, "close": self.close(similar)}
             if why or not similar:
                 record["embedding"] = (why or "none")[:300]
-        found = hybrid(self.skills.entries, query, similar, self.cutoff)[:MAX_FOUND]
+        ranked = hybrid(self.skills.entries, query, similar, self.cutoff)
+        found = capped(ranked, MAX_FOUND, lambda item: item[0])
         answer: dict[str, Any] = {"searched": len(self.skills.entries), "found": []}
         for entry, matched, meaning in found:
             item: dict[str, Any] = {"id": entry.qualified, "description": entry.description}

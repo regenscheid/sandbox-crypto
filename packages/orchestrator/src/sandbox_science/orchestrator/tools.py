@@ -140,6 +140,13 @@ SHARED_IN_CODE: Final = (
     "$PROJECT_SHARED (os.environ['PROJECT_SHARED'])."
 )
 """Said by each tool that runs code: the file tools' shared/ is not the code's (lab 38)."""
+CELL_TIME: Final = (
+    " A cell that runs past timeout_seconds is interrupted, and a kernel that ignores the "
+    "interrupt, as a long call into compiled code can, is stopped and loses its state: run "
+    "work of more than a few minutes as a background job, where the run has the jobs tools."
+)
+"""Said by each kernel tool: an overrun can cost the kernel's state, and long work has a
+place that survives it (the third test run's pilot cell)."""
 
 ADMIT_HOSTS: Final = ToolSpec(
     "admit_hosts",
@@ -174,6 +181,7 @@ SAGE: Final = ToolSpec(
     "exploration. Sage syntax applies: ^ is exponentiation, 1/3 is an exact rational, and "
     "integer literals are Sage Integers (convert them with int() before json.dumps). Results "
     "come back as plain text; run %display latex first, or call latex(x), to get LaTeX."
+    + CELL_TIME
     + LONG_OUTPUT
     + SHARED_IN_CODE,
     {
@@ -303,6 +311,7 @@ SPECS: Final = (
         "variables, imports and loaded data persist between calls until the kernel restarts. "
         "The default for computation, analysis and iterative exploration. Returns printed "
         "output, the value of the last expression and any exception."
+        + CELL_TIME
         + LONG_OUTPUT
         + SHARED_IN_CODE,
         {
@@ -526,8 +535,10 @@ def mcp_tools_spec(index: str, *, groups: bool = False) -> ToolSpec:
         "run; call it by its name. It runs on its server through the platform, not in your "
         "sandbox: it needs no shell and no admit_hosts. A query lists the tools that match it "
         f"and loads none. Your other tools, such as ledger_*, document_* and plan_*, {own}. "
-        "Pick the server the index says is for the job, such as "
-        "a paper archive's own search before a general web search. The policy decides each "
+        "Find and read a paper in the paper library first where the index lists one, even a "
+        "paper named by its archive number, such as an ePrint report; for what the library "
+        "does not hold, pick the server the index says is for the job, a paper archive's own "
+        "search before a general web search. The policy decides each "
         "call: a refused call is its decision, not to be repeated unchanged or made through "
         "another tool or server. A search that finds nothing found nothing for that query in "
         "that source as it is now, not that nothing exists. The index, by server "
@@ -1430,11 +1441,26 @@ class Toolbox:
                 "binding_inventory": self._binding_inventory(),
             }
         )
-        outcome = await self._run(request, added=partial(self._lost_state, language))
+        outcome = await self._run(request, added=partial(self._cell_notes, language))
         outcome.record["kernel_replay_binding_free"] = (
             not request.bindings and request.binding_inventory is None
         )
         return outcome
+
+    async def _cell_notes(self, language: Language, execution: Execution) -> dict[str, Any]:
+        """What a cell's result adds: the lost generation's record when its kernel lost
+        its state, and, when the cell ran past its time limit and its kernel was stopped,
+        where such work belongs, with the jobs tools it names, which the run is offered now
+        if it has not loaded them."""
+        found = await self._lost_state(language, execution)
+        if (
+            execution.state is ExecutionState.TIMED_OUT
+            and stopped_with(execution)
+            and self.jobs is not None
+        ):
+            self.load_group("jobs", "note")
+            found["note"] = OVERRUN
+        return found
 
     async def _lost_state(self, language: Language, execution: Execution) -> dict[str, Any]:
         """For a cell that reports its kernel's state lost, what the lost generation had
@@ -2049,7 +2075,11 @@ def _describe(
                     + ". Their loaded state is retained; restart explicitly to replace it."
                 )
         if result.state_lost:
-            summary["state_lost"] = "the kernel restarted before this cell; earlier state is gone"
+            summary["state_lost"] = (
+                STOPPED_WITH.get(execution.state, STOPPED_WHILE)
+                if stopped_with(execution)
+                else RESTARTED_BEFORE
+            )
         if result.notices:
             summary["platform_notices"] = [bound(notice, limit) for notice in result.notices]
     if execution.location is not None:
@@ -2072,6 +2102,39 @@ def _describe(
             )
     summary["attempt_id"] = execution.attempt_id
     return summary
+
+
+RESTARTED_BEFORE: Final = "the kernel restarted before this cell; earlier state is gone"
+"""A cell's ``state_lost`` when its kernel was started afresh before it ran."""
+_GONE: Final = (
+    "its variables, imports and loaded data are gone, and the next cell starts a fresh kernel"
+)
+STOPPED_WITH: Final = {
+    ExecutionState.TIMED_OUT: "this cell ran past its time limit, and its kernel, which did "
+    f"not stop at the interrupt, was stopped: {_GONE}",
+    ExecutionState.CANCELLED: f"the kernel was stopped or restarted while this cell ran: {_GONE}",
+}
+"""A cell's ``state_lost`` when its own kernel stopped with it, by how the cell ended."""
+STOPPED_WHILE: Final = f"the kernel stopped while this cell ran: {_GONE}"
+"""A cell's ``state_lost`` when its kernel ended while it ran in any other way."""
+OVERRUN: Final = (
+    "Platform note: work this long belongs in a background job, which survives the turn and "
+    "which no cell's time limit stops: start_job runs it, and a checkpoint lets it resume."
+)
+"""What a cell whose kernel was stopped past its time limit is told, with the jobs tools."""
+
+
+def stopped_with(execution: Execution) -> bool:
+    """Whether the kernel a cell ran in stopped while it ran: the cell did not succeed, and
+    its kernel is not among the session's running kernels at its end, at the generation
+    the cell started in. A kernel started afresh before the cell ran is still running when
+    the cell ends."""
+    result = execution.result
+    kernel = (result.kernel if result is not None else None) or execution.kernel
+    if result is None or kernel is None or execution.state is ExecutionState.SUCCEEDED:
+        return False
+    alive = {(k.kernel_id, k.generation) for k in result.running_kernels}
+    return (kernel.kernel_id, kernel.generation) not in alive
 
 
 LOST_STATE: Final = (
