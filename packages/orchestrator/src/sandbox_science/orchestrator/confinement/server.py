@@ -238,7 +238,8 @@ class ProjectStatus(Contract):
 
 
 class McpStatus(Contract):
-    """``GET /mcp-status``: each connector project's connector and servers (CS-20)."""
+    """``GET /mcp-status``: each connector project's connector and the servers the
+    deployment names for it (CS-20, CS-21)."""
 
     projects: dict[Identifier, ProjectStatus]
 
@@ -902,8 +903,9 @@ def create_app(settings: ControlSettings) -> web.Application:
         return web.json_response(ToolsListed.model_validate(asdict(found)).model_dump(mode="json"))
 
     async def mcp_status(request: web.Request) -> web.Response:
-        """Each connector project's connector and servers, as control finds them now
-        (CS-20), with the check token: on connector sandboxes only."""
+        """Each connector project's connector and the servers the deployment names for it,
+        as control finds them now (CS-20), with the check token: on connector sandboxes
+        only."""
         checked(request)
         connectors = settings.connectors
         if hub is None or connectors is None:
@@ -911,17 +913,18 @@ def create_app(settings: ControlSettings) -> web.Application:
         # The hub's state on its own loop; only the canaries' rows are read in a thread.
         found = hub.status()
         registrations = {project: hub.registration(project) for project in found}
+        named = {project: entry.servers for project, entry in connectors.projects.items()}
         reader = canaries_read
         latest = (
             await asyncio.to_thread(
                 lambda: {
-                    project: reader.latest_of(project, connectors.servers) for project in found
+                    project: reader.latest_of(project, named.get(project, ())) for project in found
                 }
             )
             if reader is not None
             else {}
         )
-        status = _mcp_status(found, registrations, connectors.servers, latest)
+        status = _mcp_status(found, registrations, named, latest)
         return web.json_response(status.model_dump(mode="json"))
 
     app.router.add_get("/health", service_health)
@@ -1064,17 +1067,19 @@ async def _project_canaries(
 def _mcp_status(
     found: Mapping[str, ProjectConnector],
     registrations: Mapping[str, ConnectorRegistration | None],
-    deployment: Sequence[str],
+    named: Mapping[str, Sequence[str]],
     canaries: Mapping[str, Mapping[str, CanaryResult]],
 ) -> McpStatus:
-    """What ``GET /mcp-status`` says: each connector project's connector, and each of the
-    deployment's servers as that project gets it, with its latest canary."""
+    """What ``GET /mcp-status`` says: each connector project's connector, and each server
+    the deployment names for that project (CS-21) as the project gets it, with its latest
+    canary. A server named for other projects only is not that project's at all, so it is
+    left out rather than said to be out of its policy."""
     projects: dict[str, ProjectStatus] = {}
     for project, connector in found.items():
         registration = registrations.get(project)
         latest = canaries.get(project, {})
         servers: dict[str, ServerStatus] = {}
-        for server in deployment:
+        for server in named.get(project, ()):
             canary = latest.get(server)
             said = (
                 CanaryStatus(

@@ -564,20 +564,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         "descriptions the skills page shows, as runs are given them (default: none)",
     )
     command.add_argument(
-        "--mcp-project", help="the one project whose configured MCP service names are shown"
+        "--mcp-project",
+        help="the direct path's one project, whose runs alone get the --mcp-service services; "
+        "without it, control's status (--mcp-check) names each project's",
     )
     command.add_argument(
         "--mcp-service",
         action="append",
         default=[],
         metavar="NAME=PURPOSE",
-        help="a configured MCP service and its public purpose; repeat for each service",
+        help="one of the deployment's MCP services and its public purpose; repeat for each",
     )
     command.add_argument(
         "--mcp-check",
         metavar="URL",
-        help="the control service, which lists a service through the agent runtime's own "
-        "client for the user's availability check (D98)",
+        help="the control service, which lists a project's service through that project's own "
+        "client for the user's availability check and, on connector sandboxes, says which "
+        "services each project gets and in what state (D98)",
     )
     command.add_argument(
         "--mcp-check-token-file", type=Path, help="the workspace's token for --mcp-check"
@@ -764,8 +767,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     preview = Preview(Capabilities())
     mcp_inventory: list[ServiceConfig] = []
-    if args.mcp_service and args.mcp_project is None:
-        parser.error("--mcp-service needs --mcp-project")
+    if args.mcp_service and args.mcp_project is None and args.mcp_check is None:
+        parser.error(
+            "--mcp-service needs --mcp-project (the direct path) or --mcp-check (connector "
+            "sandboxes, whose status names each project's services)"
+        )
     for item in args.mcp_service:
         # Not `name`: that is the viewer's host name, used below.
         service, separator, purpose = item.partition("=")
@@ -779,8 +785,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.mcp_check_ca_file is not None and args.mcp_check is None:
         parser.error("--mcp-check-ca-file needs --mcp-check")
     if args.mcp_check is not None or args.mcp_check_token_file is not None:
-        if args.mcp_check is None or args.mcp_check_token_file is None or args.mcp_project is None:
-            parser.error("--mcp-check needs --mcp-check-token-file and --mcp-project")
+        if args.mcp_check is None or args.mcp_check_token_file is None:
+            parser.error("--mcp-check and --mcp-check-token-file must be given together")
         try:
             checks = AvailabilityClient(
                 args.mcp_check,

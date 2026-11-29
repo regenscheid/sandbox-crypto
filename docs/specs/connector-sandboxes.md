@@ -10,8 +10,9 @@ requests and re-issued reads; C4, after the lab of OpenShell behaviours it relie
 caller on a host, where the runtime's sandbox has no MCP egress. In Kubernetes the runtime
 manager owns them too, off by default (`[connectors]`), each with one of its project's two
 anchor claims of CS-39, which the cluster lab of 2026-11-29 showed a sandbox can mount; the
-connectors the manager makes have not run on a cluster yet. It proposes an amendment to D98
-([decisions](../DECISIONS.md)) and the amendments to other specs [listed
+connectors the manager makes have not run on a cluster yet. The workspace shows each
+project its own services, in the states control's status gives them (CS-20). It proposes an
+amendment to D98 ([decisions](../DECISIONS.md)) and the amendments to other specs [listed
 below](#amendments-to-other-specs). Requirements are numbered CS-n. A reference such as
 `orchestrator/harness.py:2279` names a file under `packages/<member>/src/sandbox_science/`
 and a line at `3ce927c8`.
@@ -308,20 +309,51 @@ no placeholder             record; mcp_request(relay)          revision) ─► 
 | Grants, and services a user turned off | Already per project in the control store | `orchestrator/project_grants.py:158`, `orchestrator/connector_settings.py:47-59` |
 
 - CS-20. **The workspace's views.** An instance's users see every project, as now (D94).
-  Each project's Connectors page lists the services named for it (CS-21), each in its state
-  from control (`GET /mcp-status`, with the workspace's check token): `served`, with its
-  latest canary; `not_in_policy`, when the project's
-  revision in force does not declare it or the floor or ceiling rules it out; or
-  `connector_unavailable`, with since when. The same status gives each project's current
-  connection, since when, and its draining ones with their requests in flight, which the
-  owners read too (on a host with the check token, in Kubernetes over the manager listener,
-  lane C5). The latest reported listing stays the worker's (`GET /v1/mcp-listings`), and a
-  check's outcome is stored nowhere, as now, so the workspace shows them beside the status.
-  The user's check names the project and lists through that project's connector
-  (`POST /mcp-check` gains `project`, which connector sandboxes require). Approvals, grants and
-  the classification review stay per project. The Monitor view lists canaries by project and
-  service. `elsewhere` and `--mcp-project` go (`workspace/mcp_services.py:139-141`,
-  `:151-153`, `:249-278`, `workspace/cli.py:567`).
+  The workspace is given the deployment's services with their purposes and control's
+  address with its check token (`--mcp-service`, `--mcp-check`), no project. Each project's
+  Connectors page lists the services the deployment names for it (CS-21), each in its
+  state from control (`GET /mcp-status`, with the workspace's check token,
+  `workspace/mcp_metadata.py`): `served`, with its latest canary; `not_in_policy`, when the
+  project's revision in force does not declare it or the floor or ceiling rules it out,
+  with no canary, as control gives it none; or `connector_unavailable`, with since when.
+  Control's status names, for each connector project, the servers the deployment names for
+  it and no other, so a server narrowed to other projects is not the project's at all; one
+  it names that the workspace was not given is listed by its name alone (`unlisted`). The
+  same status gives each project's current connection, since when, and its draining ones
+  with their requests in flight, which the page shows, at most 64 of them listed and the
+  rest counted. **No connector is not a connector that is down.** A project the status
+  names no service for has no connector, and neither has one whose policy leaves every
+  service out, its services all `not_in_policy`: the page says so, its runs are offered
+  none, and its check is refused before control is asked. A project whose connector is
+  down, not connected or not registered at control (as while its owner fences it, CS-29),
+  has its services `connector_unavailable` since its connector went: the page says the
+  connector is down and its runs wait for it (CS-34), and its check goes to control, which
+  answers for it. The views share one read of the status for `STATUS_INTERVAL` (2 s), each
+  state shown with the time it was read; each project's entry is read apart, so that one
+  the workspace cannot read is that project's alone. The page reads it again every 30 s
+  while shown, and after every check, answered or refused, and marks it stale when it could
+  not be read again. Where control cannot be asked, or its answer for the project cannot be
+  read, a project's page lists no service and says why and when, and nothing older, nor
+  another project's, stands in for control's word (`path: unknown`). The latest reported
+  listing stays the worker's (`GET /v1/mcp-listings`), and a check's outcome is kept
+  nowhere but in the workspace's memory, by project and server, so the workspace shows them
+  beside the status. The user's check names its project and lists through that project's
+  connector (`POST /mcp-check` with `project`, which connector sandboxes require); a service
+  the project's connector does not serve, out of its policy or named for other projects, is
+  refused without asking control, and each project's checks run one at a time, as control
+  runs them, within a bound longer than control's longest (`CHECK_SECONDS`: a slot of the
+  project's connector within `LIST_SECONDS`, then the listing's `LIST_SECONDS` and
+  `MARGIN`). Approvals and grants stay per project, as do the classification review and the
+  services a user turns off, which cover the services the status names for the project;
+  while control cannot be asked, both refuse to say or change anything (503), as the check
+  does. The Monitor view lists the project's own canaries by service, its rows of
+  `mcp_canaries`, each beside the service's state, and says why it lists none while control
+  cannot be asked. The direct path keeps `--mcp-project`, its one project, until it retires
+  (CS-38): control answers its status on connector sandboxes alone, and nothing else the
+  workspace reads names that project (its canaries name none, and `control.json` is another
+  container's in Kubernetes). So on the direct path that project's page shows every
+  configured service, its observations, its canaries and its check, with no state of
+  control's, and another project's lists none.
 
 ## Configuration
 
@@ -411,14 +443,16 @@ no placeholder             record; mcp_request(relay)          revision) ─► 
   manager's `binding_only` worker client every connector project instead of one
   (`launcher/kubernetes_site.py:355-367`, `launcher/runtime_manager/settings.py:69-82`), adds
   TCP 8445 to the control Service and to the app Pod's ingress from `network.runtimes`
-  (`launcher/kubernetes_bundle.py:187`), gives the workspace the services without
-  `--mcp-project` (`launcher/kubernetes_bundle.py:597-604`), and says in its notices which
-  projects get which servers (`launcher/kubernetes_site.py:571-583`). The manager compiles
-  each connector's fence from the revision the worker answers (CS-28), so a new policy
-  revision no longer needs the Secrets generated again for the connectors' sake.
+  (`launcher/kubernetes_bundle.py:187`), gives the workspace the services and control's
+  routes without `--mcp-project` (`launcher/kubernetes_bundle.py:597-604`, CS-20), and says
+  in its notices which projects get which servers (`launcher/kubernetes_site.py:571-583`).
+  The manager compiles each connector's fence from the revision the worker answers (CS-28),
+  so a new policy revision no longer needs the Secrets generated again for the connectors'
+  sake.
   With `[connectors]` the site also puts control's Service on the research sandboxes' hard
-  floor, beside the gateway's, makes no availability check token, which connectors do not use
-  yet, and recommends `[runtime_manager.volumes]` when it is off. Without `[connectors]` the
+  floor, beside the gateway's, makes the workspace's check token and admits the app Pod to
+  its own TCP 8443 for the workspace's reads of control, as on the direct path, and
+  recommends `[runtime_manager.volumes]` when it is off. Without `[connectors]` the
   render and the Secrets are the direct path's as they were before connector sandboxes, the
   provider updated at each start of the manager's Pod.
 - CS-27. **Adding a project.** A project gets its connector sandbox when the deployment lists
@@ -672,8 +706,9 @@ no placeholder             record; mcp_request(relay)          revision) ─► 
   recorded runtime sandbox, which keeps its MCP egress, providers and binding until it is
   replaced (`launcher/runtime_manager/manager.py:629-664`): `request replace` is an explicit
   step of C5's rollout (a new image revision forces one, `orchestrator/confinement/server.py:330`),
-  and C5's tests show the old sandbox's binding removed. C6 drops `--mcp-project` only after
-  C5 (`launcher/kubernetes_bundle.py:597`).
+  and C5's tests show the old sandbox's binding removed. With connectors the workspace takes
+  each project's services from control's status, and the direct path keeps `--mcp-project`,
+  its one project, until it retires (CS-20).
   In Kubernetes the manager replaces, at its first start with `[connectors]`, a runtime
   sandbox the direct path made, one that holds providers, a project label or MCP endpoints as
   the gateway reports them, or the direct path's record of its tools: it says so in its log
@@ -911,8 +946,8 @@ binding, provider or label, and its deletion still unbinds, so `request replace`
 binding a direct-path sandbox kept. `request refresh-provider` leaves `provider-refresh.json`
 on the manager's volume, which the registering init container answers at the Pod's next
 start. The site gives the manager's `binding_only` worker client every connector project, the
-workspace the first connector project's services without a check, and the app Pod TCP 8445
-from `network.runtimes` alone (CS-9).
+workspace the deployment's services and control's routes with its check token (CS-20), and
+the app Pod TCP 8445 from `network.runtimes` alone (CS-9).
 
 C1 to C3 had no production caller until C4 (working rule 1): they wait in stacked branches
 and merge with it. C4 follows the lab of CS-36, which has run; C5 follows C4; C6 follows C5; C7 follows C4

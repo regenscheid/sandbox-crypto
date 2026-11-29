@@ -581,8 +581,11 @@ path, as above. With it, each project `[mcp_direct] projects` names gets a conne
 of its own, which makes that project's MCP requests under that project's policy, and the
 agent runtime's sandbox makes none ([connector sandboxes](specs/connector-sandboxes.md),
 [MCP connectors](MCP-CONNECTORS.md#connectors-for-every-project-proposed)). It needs
-`[sandboxes]`. Keep it off until the workspace shows each project's own services: until then
-the MCP services view shows the first connector project's, with no availability check.
+`[sandboxes]`. Keep it off until the lab on a cluster has run: the connector sandboxes the
+manager makes have not run on one yet. Each project's page then shows its own services in
+the states control's status gives them, a project the manager fences being one whose
+connector is down, its services unavailable, never one whose policy leaves them out
+([connector sandboxes](specs/connector-sandboxes.md), CS-20, CS-34).
 
 ```toml
 [mcp_direct]
@@ -618,9 +621,8 @@ research policy may name the connector listener by name. By address one may, whe
 project's policy names it exactly and the pool ceiling admits it: add the Service's address
 to `[openshell] admin_hosts` once the bundle is deployed (`kubectl -n <ns> get svc
 <name>-control -o jsonpath='{.spec.clusterIP}'`) and run `site` again, and the connector
-listener still takes a connector's token alone. It makes no availability check token,
-which connectors do not use yet, and recommends `[runtime_manager.volumes]` when it is
-off.
+listener still takes a connector's token alone. It makes the workspace's check token as on
+the direct path, and recommends `[runtime_manager.volumes]` when it is off.
 
 **Turning connectors on.** At its first start with `[connectors]`, the manager replaces a
 runtime sandbox the direct path made, which holds its provider, project label and MCP
@@ -686,8 +688,18 @@ sandbox-science.io/connector-project=<project>,sandbox-science.io/connector-name
   is kept off the listener by its own OpenShell policy, which names control's 8443 alone and
   which OpenShell enforces before anything leaves the sandbox, and by the token, which control
   compares in constant time with the project's registered one and answers 404 to otherwise;
-  research sandboxes' policies name no control endpoint. The app Pod's own route to 8443 for
-  the direct path's availability check is not rendered.
+  research sandboxes' policies name no control endpoint. The app Pod admits itself to TCP 8443,
+  and may reach it, as on the direct path, for the workspace's reads of control's status and
+  its checks.
+- **The workspace** gets every `[mcp_direct.servers]` server with its `about` purpose
+  (`--mcp-service`) and control's address by its Service name with its own check token and
+  the site's private CA (`--mcp-check`, `--mcp-check-token-file`, `--mcp-check-ca-file`), and
+  no project: control's status (`GET /mcp-status`) names each project's servers and their
+  states, and the user's check names its project and lists through that project's connector
+  ([workspace](WORKSPACE.md)). While the manager fences a project, at a new revision, `request
+  stop --delete` or `request replace-connector`, control has it unregistered, so its page
+  shows its connector down and its services unavailable since when, and its runs wait for
+  its next connector (CS-34).
 - **The runtime manager** owns the connector sandboxes, as it owns the runtime's, through the
   OpenShell gateway: no Kubernetes right is added, and without `[runtime_manager.volumes]` it
   makes no Kubernetes API call. It makes each project's connector without an operator command

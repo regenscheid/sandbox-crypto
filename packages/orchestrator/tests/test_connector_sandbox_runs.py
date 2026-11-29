@@ -43,7 +43,9 @@ from sandbox_science.orchestrator.confinement.connector_hub import (
     ConnectorSource,
 )
 from sandbox_science.orchestrator.confinement.server import (
+    ConnectorAccessSettings,
     ConnectorCanaries,
+    ConnectorProject,
     _project_canaries,
     create_app,
 )
@@ -775,6 +777,87 @@ async def test_control_checks_and_reports_each_projects_connector(tmp_path: Path
                 assert away["state"] == "connector_unavailable"
                 assert away["since"] is not None
                 await eventually(lambda: crypto.closed)
+            finally:
+                await crypto.close()
+                await session.close()
+
+
+async def test_controls_status_lists_the_servers_named_for_each_project(tmp_path: Path) -> None:
+    """CS-20, CS-21: each project's status lists the servers the deployment names for it.
+    One its policy leaves out is ``not_in_policy``; one named for another project only is
+    not the project's at all, so it is not listed, registered or not. A project control has
+    no registration of, never registered or unregistered since, is one whose connector is
+    down (CS-34): each of its servers is ``connector_unavailable`` since its connector went,
+    never ``not_in_policy``."""
+    digest = tmp_path / "check.sha256"
+    digest.write_text(hashlib.sha256(CHECK.encode()).hexdigest() + "\n")
+    digest.chmod(0o600)
+
+    async def ready(request: web.Request) -> web.Response:
+        return web.json_response(
+            {"protocol": PROTOCOL_VERSION, "ready": True},
+            headers={PROTOCOL_HEADER: str(PROTOCOL_VERSION)},
+        )
+
+    worker = web.Application()
+    worker.router.add_get("/v1/ready", ready)
+    port = unused_port()
+    crypto_file = tmp_path / "crypto.connector.json"
+    register(crypto_file, TOKENS["crypto"])  # its policy leaves papers out
+    connectors = ConnectorAccessSettings(
+        listen=f"127.0.0.1:{port}",
+        servers=(SERVER, "papers"),
+        projects={
+            "crypto": ConnectorProject(registration_file=crypto_file, servers=(SERVER, "papers")),
+            # Not registered: its connector is down. papers is named for crypto alone.
+            "lattice": ConnectorProject(
+                registration_file=tmp_path / "lattice.connector.json", servers=(SERVER,)
+            ),
+        },
+    )
+    async with TestServer(worker) as backend:
+        settings = control_settings(
+            tmp_path,
+            worker=str(backend.make_url("")),
+            check_token_sha256_file=digest,
+            connectors=connectors,
+        )
+        async with TestClient(TestServer(create_app(settings))) as client:
+            session = aiohttp.ClientSession()
+            crypto = await open_connector(session, f"http://127.0.0.1:{port}/connector", "crypto")
+            try:
+                await crypto.hello()
+                response = await client.get(
+                    "/mcp-status", headers={"Authorization": "Bearer " + CHECK}
+                )
+                assert response.status == 200
+                found = (await response.json())["projects"]
+                states = {
+                    project: {name: server["state"] for name, server in item["servers"].items()}
+                    for project, item in found.items()
+                }
+                assert states == {
+                    "crypto": {SERVER: "served", "papers": "not_in_policy"},
+                    "lattice": {SERVER: "connector_unavailable"},
+                }
+                lattice = found["lattice"]
+                assert lattice["connector"]["connected"] is False
+                assert lattice["connector"]["since"] is not None
+                assert lattice["servers"][SERVER]["since"] == lattice["connector"]["since"]
+                # Unregistered, as an owner's fence leaves it: down since then, its
+                # connection draining, and none of its servers out of its policy.
+                crypto_file.unlink()
+                response = await client.get(
+                    "/mcp-status", headers={"Authorization": "Bearer " + CHECK}
+                )
+                fenced = (await response.json())["projects"]["crypto"]
+                assert {name: item["state"] for name, item in fenced["servers"].items()} == {
+                    SERVER: "connector_unavailable",
+                    "papers": "connector_unavailable",
+                }
+                assert fenced["connector"]["connected"] is False
+                assert fenced["connector"]["since"] is not None
+                assert fenced["servers"][SERVER]["since"] == fenced["connector"]["since"]
             finally:
                 await crypto.close()
                 await session.close()

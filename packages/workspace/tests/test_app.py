@@ -30,6 +30,7 @@ from sandbox_science.workspace.app import (
     create_app,
 )
 from sandbox_science.workspace.identity import OPERATOR
+from sandbox_science.workspace.mcp_services import ServiceConfig
 
 pytestmark = pytest.mark.asyncio
 
@@ -474,3 +475,17 @@ async def test_an_injected_document_store_must_be_read_only(
             document_store=writable,
         )
     writable.close()
+
+
+async def test_mcp_services_need_the_direct_paths_project_or_controls_status(
+    state_dir: Path, static_dir: Path
+) -> None:
+    """Which project gets the deployment's services is never guessed: the direct path names
+    its one project, and otherwise control's status names each project's (CS-20)."""
+    with pytest.raises(ValueError, match="direct path's project, or control's status"):
+        create_app(
+            ProjectStore(state_dir, readonly=True),
+            static_dir,
+            login_token=TOKEN,
+            mcp_inventory=(ServiceConfig(name="papers", purpose="Papers"),),
+        )

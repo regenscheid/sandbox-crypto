@@ -202,8 +202,8 @@ scratch_mib = 512
 # project; [mcp_direct] project is read as projects = [project]. Needs [sandboxes]: the two
 # anchor claims of each project, which its connector sandboxes mount in turn so that
 # OpenShell gives them no workspace claim, are rendered there, in the cluster's default class
-# unless storage_class names an ordinary replicated one. Keep it off until the workspace
-# shows each project's own services.
+# unless storage_class names an ordinary replicated one. Keep it off until the lab on a
+# cluster has run: the connector sandboxes have not run on one yet.
 # [connectors]
 # max = 8
 # [connectors.anchor]

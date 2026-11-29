@@ -208,6 +208,8 @@ export interface CallRow {
 export interface CanaryRow {
   server: string;
   canary: McpCanary | null;
+  state: "served" | "not_in_policy" | "connector_unavailable" | null;
+  since: string | null;
 }
 
 /** One soft cap of one work and what it has used, cumulative across its attempts. */
@@ -1839,6 +1841,20 @@ export interface McpCanary {
   elapsed_ms: number;
 }
 
+/** The project's connector as control's status says it: whether one is connected and current, since when it is, or since when none has been, and the superseded connections that still drain. */
+export interface McpConnector {
+  connected: boolean;
+  since: string | null;
+  draining: McpDraining[];
+  more_draining: number;
+}
+
+/** A superseded connection of the project's connector, still in use. */
+export interface McpDraining {
+  since: string;
+  requests: number;
+}
+
 export interface McpInventory {
   project_id: string;
   policy_revision: string;
@@ -1847,7 +1863,10 @@ export interface McpInventory {
   skipped_runs: number;
   observation_scope: string;
   checks: boolean;
-  elsewhere: boolean;
+  path: "connectors" | "direct" | "none" | "unknown";
+  connector: McpConnector | null;
+  status_at: string | null;
+  status_unavailable: string | null;
 }
 
 /** The newest listing found in the bounded sample, not its present state. */
@@ -1867,6 +1886,9 @@ export interface McpServiceView {
   listing_state: "reported" | "none" | "unavailable";
   availability: AvailabilityCheck | null;
   canary: McpCanary | null;
+  state: "served" | "not_in_policy" | "connector_unavailable" | null;
+  since: string | null;
+  unlisted: boolean;
 }
 
 /** A project's memory as the Memory page shows it: the accepted entries in order. */
@@ -2313,6 +2335,7 @@ export interface ProjectMonitor {
   spend: MonitorSpend;
   model_cost: ModelCost;
   canaries: CanaryRow[];
+  canaries_unavailable: string | null;
   network_drops: string;
 }
 
