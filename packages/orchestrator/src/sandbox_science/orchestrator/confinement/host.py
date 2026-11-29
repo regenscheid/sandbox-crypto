@@ -1206,7 +1206,10 @@ class HostLoops:
         cancel the loop and propagates. A Stop the runtime cannot reply to (its connection
         closed, or silent past the cancel's patience) ends the run as the host keeps it,
         every message it committed (``Prepared.stopped``); one whose loop had not begun
-        has no transcript."""
+        has no transcript. With no Stop, a connection that closes under the attempt
+        interrupts it (``CancelledError``), as a runtime that answers it interrupted does,
+        whatever cancel comes as it closes: a delegated run's parent then records it
+        ``interrupted``, for a Resume."""
         if toolbox.context.project_id not in self.projects:
             raise TransportError("denied", "project is outside this control capability")
         hooks = tuple(cast(Sequence[TurnHook], options.get("hooks") or toolbox.turn_hooks()))
@@ -1265,8 +1268,8 @@ class HostLoops:
         ending = asyncio.ensure_future(
             self.channel.request(Capability.RUN, payload(given), timeout=None)
         )
+        stopped = ended = False
         try:
-            stopped = False
             try:
                 await asyncio.wait((ending,))
             except asyncio.CancelledError as error:
@@ -1282,7 +1285,14 @@ class HostLoops:
                 prepared.abandon()
                 result, why = await stopping(self._stopped(identity, ending), stop)
             else:
-                result = typed(RunReply, ending.result())
+                try:
+                    result = typed(RunReply, ending.result())
+                except TransportError:
+                    if not self.channel.closed:
+                        raise
+                    # Its runtime's connection closed under it: the attempt is interrupted,
+                    # as one its runtime answers interrupted is, whatever cancel comes next.
+                    raise asyncio.CancelledError from None
                 if result.interrupted:
                     raise asyncio.CancelledError
                 if result.state is None:
@@ -1322,13 +1332,21 @@ class HostLoops:
             for hook in hooks:
                 if (summary := hook.summary()) is not None:
                     contribute(run.summaries, hook.name, summary)
+            ended = True
         finally:
             if not ending.done():
                 ending.cancel()
             elif not ending.cancelled():
                 ending.exception()  # a reply that failed after the run's end is not its end
             try:
-                await stopping(prepared.close(), stop)
+                if stopped or ended:
+                    # Its end, its Stop's or its own, is in hand: a cancel meanwhile is the
+                    # Stop's, and is taken back.
+                    await stopping(prepared.close(), stop)
+                else:
+                    # It fails or is interrupted: a cancel meanwhile, as a parent's cleanup
+                    # that interrupts it, goes on.
+                    await owned(prepared.close())
             finally:
                 self.attempts.pop(identity, None)
         # Its archive's log, as a local loop's transcript keeps it, for what the run's end

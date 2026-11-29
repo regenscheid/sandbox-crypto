@@ -695,12 +695,14 @@ async def arrangement(
     lease_seconds: float = 60.0,
     received: list[tuple[Capability, JsonValue]] | None = None,
     reply_seconds: float = REPLY_SECONDS,
+    connection: list[Channel] | None = None,
 ) -> AsyncIterator[RunService]:
     """The run service on the harness, its loop in its own process (``direct``) or in a
     confined runtime whose hooks and tools reach the host over the in-memory channel, as
     ``test_confinement_loop.confined`` wires them; ``runtime_forge`` answers the host in
-    the runtime's place, ``received`` collects each request the host is given, and
-    ``reply_seconds`` bounds the host's wait for a stopped attempt's terminal reply."""
+    the runtime's place, ``received`` collects each request the host is given,
+    ``reply_seconds`` bounds the host's wait for a stopped attempt's terminal reply, and
+    ``connection`` is given the channel's two ends, host's first, for a case to close."""
     async with serving(
         harness, serve=False, max_turns=max_turns, lease_seconds=lease_seconds
     ) as service:
@@ -732,6 +734,8 @@ async def arrangement(
 
         host_channel = Channel(lambda text: vm_channel.receive(text), host_side)
         vm_channel = Channel(lambda text: host_channel.receive(text), runtime_handle)
+        if connection is not None:
+            connection.extend((host_channel, vm_channel))
         vm_models = RuntimeModels(models, frozenset({"main"}), vm_channel)
         host = HostLoops(host_channel, frozenset({PROJECT}), reply_seconds=reply_seconds)
         runtime = RuntimeLoops(vm_channel, models, tmp_path / "scratch")
@@ -1952,6 +1956,50 @@ async def test_a_run_interrupted_while_it_waits_is_left_for_its_resume(
         kept = last_calls(child_record) if child_record is not None else []
         found["child_open"] = None if kept == [("shell", None)] else f"child_open: {kept}"
     verdict(found, {})
+
+
+async def test_a_child_whose_runtime_connection_is_lost_ends_interrupted(
+    delegating: Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A confined root waits for its child, whose model call is out, when the runtime's
+    connection closes, both ends of it, and the service ends as for a lost runtime. The
+    root's close stops the child through its delegation lease as the child's own attempt
+    closes: the delegation ends ``interrupted``, its work left for a Resume, never
+    ``failed``, which its parent would read as the child's failure."""
+    harness = delegating
+    received: list[tuple[Capability, JsonValue]] = []
+    connection: list[Channel] = []
+    child_waits, free = asyncio.Event(), asyncio.Event()
+
+    async def blocked() -> None:
+        child_waits.set()
+        await free.wait()
+
+    harness.gateway.routed = {CHILD_TASK: submitted(DONE, "Done.", before=blocked)}
+    script = [Reply(calls=[call("delegate", task=CHILD_TASK)]), wait()]
+
+    async def lost(case: Case) -> None:
+        await eventually(
+            lambda: child_waits.is_set() and given_to_host(received, "wait_delegations") >= 1,
+            timeout=30,
+            describe="the root waiting for its child",
+        )
+        host_end, runtime_end = connection
+        closing = asyncio.create_task(runtime_end.close())
+        await host_end.close()
+        case.service.lost = "bridge_loss"
+        await case.service.close()
+        free.set()
+        await closing
+
+    async with arrangement(
+        harness, tmp_path, "confined", received=received, connection=connection
+    ) as service:
+        await run_one(Case(harness, service, monkeypatch), script, during=lost)
+        delegation = delegation_of(harness, harness.gateway.main)
+    assert delegation is not None
+    ended = (delegation.ended, delegation.stopped, delegation.errors)
+    assert ended[:2] == ("interrupted", "interrupted"), ended
 
 
 def test_every_notice_id_a_hook_can_produce_is_an_identifier() -> None:
