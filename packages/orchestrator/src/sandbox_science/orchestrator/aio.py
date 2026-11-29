@@ -72,6 +72,38 @@ async def owned[T](work: Awaitable[T]) -> T:
     return result
 
 
+async def stopping[T](
+    work: Awaitable[T],
+    stop: asyncio.Event | None,
+    *,
+    stopped: Callable[[], object] | None = None,
+) -> T:
+    """``work``'s result, owned through the caller's cancellation as ``owned`` owns it,
+    except that a cancel coming while ``stop`` is set is taken back: the run's Stop, whose
+    end ``work`` is, as a loop takes back its user's cancel (``loop.user_cancelled``), and
+    which ``stopped``, when given, is told of as each such cancel comes. Another cancel is
+    raised once ``work`` is done."""
+    task = asyncio.ensure_future(work)
+    cancelled = False
+    while True:
+        try:
+            result = await _shielded(task)
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if stop is not None and stop.is_set() and current is not None:
+                current.uncancel()
+                if stopped is not None:
+                    stopped()
+            else:
+                cancelled = True
+            if not task.done():
+                continue
+            result = task.result()
+        if cancelled:
+            raise asyncio.CancelledError
+        return result
+
+
 async def threaded[T](call: Callable[..., T], *args: Any, **kwargs: Any) -> T:
     """``call`` in a thread, which a cancelled caller still waits for."""
     return await owned(asyncio.to_thread(call, *args, **kwargs))

@@ -309,7 +309,11 @@ async def test_cancel_during_a_tool_call_saves_a_cancelled_record(harness: Harne
         state.cancel(PROJECT, SESSION, lease.run)
         (record,) = await ended(harness)
     assert (record.stopped, record.failure, record.final_text) == ("cancelled", None, None)
-    assert [t["tool"] for t in record.tools] == ["start_job"]  # the wait never ended
+    # The wait never ended: the Stop's result, which says so, stands for its own (RS-11).
+    assert [(t["tool"], t.get("stopped")) for t in record.tools] == [
+        ("start_job", None),
+        ("wait_jobs", "abandoned"),
+    ]
     stopped = runs(harness).events(PROJECT, SESSION, names(harness)[0])[-1]
     assert stopped.data["stopped"] == "cancelled"
     assert states(harness) == {"m-1": "delivered"}
@@ -582,7 +586,8 @@ async def test_a_cancel_during_a_foreground_tool_call(harness: Harness) -> None:
         state.cancel(PROJECT, SESSION, lease.run)
         (record,) = await ended(harness)
     assert record.stopped == "cancelled"
-    assert record.tools == []  # the call never returned
+    # The call never returned: the Stop's result, which says so, stands for its own (RS-11).
+    assert [(t["tool"], t.get("stopped")) for t in record.tools] == [("shell", "abandoned")]
     assert len(harness.gateway.main) == 1
     assert states(harness) == {"m-1": "delivered"}  # the first call saw it
 

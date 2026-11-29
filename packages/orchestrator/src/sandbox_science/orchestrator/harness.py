@@ -43,7 +43,7 @@ from sandbox_science.contracts.worker import Language
 from . import capabilities as caps
 from . import figurechecks, mathchecks
 from .agent_messages import AgentMailbox, AgentMessageStore
-from .aio import threaded
+from .aio import stopping, threaded
 from .artifact_publisher import ArtifactPublisher
 from .artifacts import ArtifactInventory
 from .chat import EventLog, RunChat, SessionHeld, UserMessages
@@ -56,12 +56,14 @@ from .context.agent import AgentContext
 from .context.folding import FoldLifecycle
 from .context.history import (
     CEILING,
+    Archive,
     View,
     ViewMeter,
     ceiling,
 )
 from .context.history.geometry import DEFAULT_SHARES, TRIGGER, Shares
 from .context.history.limits import WorkingMemoryLimitError
+from .context.history.operations import ToolJournal
 from .context.history.retention import fits
 from .context.history.snapshot import inline
 from .context.preparation import FoldLimits, HistoryScope, PreparedContext, prepare_context
@@ -112,6 +114,7 @@ from .loop import (
     TURNS_CEILING,
     Interruption,
     Transcript,
+    close_stopped,
     run_task,
     user_cancelled,
 )
@@ -1017,6 +1020,7 @@ class Harness:
         *,
         stop: asyncio.Event | None = None,
         wait_children: Callable[[], Awaitable[bool]] | None = None,
+        stopped_as: Callable[[], str] | None = None,
     ) -> Finished:
         """Run an admitted task to its end, with its project, session, environment and run
         on every log record it makes (``log_context``). See ``_run``."""
@@ -1027,7 +1031,9 @@ class Harness:
             environment=context.environment_id,
             run=admitted.run_id,
         ):
-            return await self._run(admitted, sink, stop=stop, wait_children=wait_children)
+            return await self._run(
+                admitted, sink, stop=stop, wait_children=wait_children, stopped_as=stopped_as
+            )
 
     async def _run(
         self,
@@ -1036,13 +1042,15 @@ class Harness:
         *,
         stop: asyncio.Event | None = None,
         wait_children: Callable[[], Awaitable[bool]] | None = None,
+        stopped_as: Callable[[], str] | None = None,
     ) -> Finished:
         """Run an admitted task to its end.
 
         A failure in the run or in closing what it made is recorded in the transcript;
         the first cancellation or exit propagates, except one while ``stop`` is set: the
         user's, which ends the run ``cancelled``, or, once its loop has ended, leaves the
-        run's own outcome.
+        run's own outcome. ``stopped_as`` says what a stop ends the run as instead, when
+        it is not the user's: a delegated run's parent gives it (``run_child``).
         """
         admitted = dataclasses.replace(
             admitted,
@@ -1051,7 +1059,7 @@ class Harness:
             ),
         )
         if self.stores is None:
-            return await self._start(admitted, sink, stop=stop)
+            return await self._start(admitted, sink, stop=stop, stopped_as=stopped_as)
         request = admitted.request
         records = WorkRecords(self.stores.projects.control, clock=self.clock)
         owner = await threaded(
@@ -1088,6 +1096,7 @@ class Harness:
                     admitted,
                     sink,
                     stop=stop,
+                    stopped_as=stopped_as,
                     recovering=wait_children is not None,
                     work=WorkHook(
                         records,
@@ -1110,6 +1119,7 @@ class Harness:
         sink: RunSink,
         *,
         stop: asyncio.Event | None = None,
+        stopped_as: Callable[[], str] | None = None,
         recovering: bool = False,
         work: WorkHook | None = None,
     ) -> Finished:
@@ -1355,6 +1365,21 @@ class Harness:
                         log=log,
                         folds=folder,
                     )
+                    if transcript.stopped == "cancelled" and stopped_as is not None:
+                        transcript.stopped = stopped_as()
+                    if transcript.stopped in ("cancelled", WALL_TIME):
+                        # The stop that ended it cut off the calls it was in: each is kept,
+                        # with a result that says so (RS-11), a cancel meanwhile, such as a
+                        # drain behind the Stop, waiting for them all. The stop stands if
+                        # that fails: the calls then stay without one, which a later view
+                        # gives (CM-29a).
+                        try:
+                            await stopping(self._close_stopped(admitted, transcript), stop)
+                        except Exception:
+                            _log.exception(
+                                "the calls run %s's Stop cut off stay without a result",
+                                admitted.run_id,
+                            )
         except BaseException as error:
             if transcript is not None and user_cancelled(error, stop):
                 pass  # it came as the run closed: the run's own outcome stands
@@ -1388,6 +1413,27 @@ class Harness:
             alias=self.role(admitted.request).alias,
             limits=self._limits(admitted.request),
         )
+
+    async def _close_stopped(self, admitted: Admitted, transcript: Transcript) -> None:
+        """Give each call the run's stop cut off a result that says so (``close_stopped``),
+        as the run ends ``cancelled`` or at its wall time, the intents it left without a
+        result settled with them; an interrupted run keeps its calls open, for a Resume to
+        reconcile them."""
+        by = (
+            "the run's wall time ended it"
+            if transcript.stopped == WALL_TIME
+            else "the run was stopped"
+        )
+        intents: dict[str, str] = {}
+        if self.stores is not None:
+            context = admitted.context
+            intents = await threaded(
+                ToolJournal(self.stores.projects.control).unanswered,
+                context.project_id,
+                context.session_id,
+                run_name(admitted.started_at, admitted.run_id),
+            )
+        await close_stopped(transcript, intents, by=by)
 
     async def _compaction(self, request: RunRequest) -> int | None:
         """The run's provider-compaction trigger in input tokens, in that context mode
@@ -1938,7 +1984,17 @@ class Harness:
             expires = found.expires_at
         expired = asyncio.Event()
         watch: asyncio.Task[None] | None = None
-        running = asyncio.ensure_future(self.start(admitted, sink, stop=stop))
+
+        def stopped_as() -> str:
+            # Its parent's cleanup after a failure or a loss leaves it for a Resume, and its
+            # wall time ends it as a limit (CE-9); only an explicit Stop cancels it.
+            if child.deadline.interrupted:
+                return "interrupted"
+            return WALL_TIME if expired.is_set() else "cancelled"
+
+        running = asyncio.ensure_future(
+            self.start(admitted, sink, stop=stop, stopped_as=stopped_as)
+        )
         if expires is not None:
             # Its profile's wall time ends the run as a limit (CE-9): the watch sets the
             # child's own stop and cancels the run, as its parent's cancel does, so that
@@ -1950,11 +2006,22 @@ class Harness:
         except asyncio.CancelledError:
             current = asyncio.current_task()
             if not expired.is_set() or current is None or current.cancelling():
+                raise  # its parent's own cancel, or one its wall time had no part in
+            name = run_name(admitted.started_at, admitted.run_id)
+            if await threaded(
+                Archive(self.stores.projects.control).began,
+                admitted.context.project_id,
+                admitted.context.session_id,
+                name,
+            ):
+                # Its loop began, and something else ended it, such as its runtime's lost
+                # connection, its wall time passing only as its attempt closed: it is
+                # interrupted, for a Resume, as its parent's cleanup leaves it (PD-39).
+                child.deadline.interrupted = True
                 raise
             # Its environment's wall time passed before its loop began: nothing ran, and it
             # ends as a limit; its parent's hook ends the environment with what earlier
             # results left to hand back (CE-9, PD-46).
-            name = run_name(admitted.started_at, admitted.run_id)
             await threaded(
                 WorkRecords(self.stores.projects.control).end_unstarted,
                 admitted.context.project_id,
@@ -1973,10 +2040,6 @@ class Harness:
         finally:
             if watch is not None:
                 watch.cancel()
-        if finished.transcript.stopped == "cancelled" and child.deadline.interrupted:
-            finished.transcript.stopped = "interrupted"
-        elif finished.transcript.stopped == "cancelled" and expired.is_set():
-            finished.transcript.stopped = WALL_TIME
         completed = await self.finalize(finished, error=sink.error)
         if completed.child is None:
             raise RuntimeError("a delegated run completed without a child settlement")

@@ -256,7 +256,10 @@ platform places a child by the project's settings. No change to checks' evidence
   environments alive at once (default 2; 0 is `off` whatever `child_environments`
   says). Per pool, in the worker's settings: `max_child_environments` (default 2) and
   `child_retention`. Per profile: `max_concurrent`, `wall_time_max` (at most 7 days; a
-  child past it ends `limit_reached`, its environment collected and released). The
+  child past it ends `limit_reached`, its environment collected and released, and the
+  call it was in kept with a result that says its wall time ended it; one whose wall
+  time passes as it was already ending otherwise, its loop begun, as interrupted by its
+  runtime's lost connection, ends as that does, for a Resume). The
   delegation `cap` (PD-38) is unchanged and counts shared and own-environment children
   alike; a `delegate` beyond `child_environments_max` under `tasks` or `all` is refused
   with `limit_reached` naming the limit, not queued and not silently run shared, since

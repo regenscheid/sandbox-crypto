@@ -39,14 +39,43 @@ An in-progress child admission must settle before that lease closes. The connect
 remains occupied throughout this drain; a replacement deadline can expire while a
 long worker call is still settling, and replacement can be retried afterward.
 A call that only waits, for an agent message (`wait_agent_message`), a job (`wait_jobs`)
-or the user's answer (`ask_user`), is interrupted at cleanup, as a Stop or a disconnect
-begins it, without consuming messages, as are a call still waiting at the job notices'
-gate and the job notices' own wait for their notices at a point or a closing: none holds
-cleanup until it ends. A job's files a wait was recording are the artifact
-publisher's own work, which finishes, and a watcher's call keeps its reservation.
+or the user's answer (`ask_user`), is interrupted at cleanup, as the runtime's loop leaves
+its hooks' leases or a disconnect begins it, without consuming messages, as are a call
+still waiting at the job notices' gate, the job notices' own wait for their notices at a
+point or a closing, and a wait for children (`wait_delegations`, or the delegations'
+closing or finishing), which owns none of them: their delegation lease does, and its exit
+then stops them. None holds cleanup until it ends. A job's files a wait was recording are
+the artifact publisher's own work, which finishes, and a watcher's call keeps its
+reservation.
 Effectful operations still drain. Every entered hook lease
 is closed even when another lease's exit fails, and repeated cancellation joins
 the same cleanup instead of abandoning its handlers or resources.
+
+A Stop, the user's or a parent's for its child, ends a confined run as it ends a local
+one: through the run's own end, its record saved ([run service](run-service.md), RS-11).
+The host abandons the request the runtime's loop waits on, as a local loop abandons what
+it awaits: a tool call, whatever it does, a fold's work before a model call or after a
+context error, such as its wait at the wall for a fold still running, which the fold
+lifecycle's lease exit then settles as a local run's does, or a hook's work at a safe
+point, a gate, a halt, a closing or its finishing; such a request that crosses the Stop on
+its way, sent before the runtime heard of it, ends as it comes, unanswered until the
+Stop's `cancel` ends the loop, so that no command starts after a Stop, and so does the
+intent of a main or delegated model call that crosses it, so that no paid call starts
+either. A call the Stop cut off ran only where it reached the host's toolbox; one whose
+intent was saved but whose request never reached it, or ended as it came, did not run, and
+its result says so. What a call started goes on (a job, a command the worker runs to its
+end), and the host's bookkeeping of what the loop committed (its archive, leases and
+intents) always finishes. The host then asks the runtime to
+stop the loop (an explicit `cancel`), and the runtime's reply to `run`, the loop's state
+as it stopped, ends the run as any other reply does; a reply the runtime gave before the
+Stop stands. The host waits as long as the runtime says it is ending the loop (the
+`cancel`'s patience) and then at most 60 s for that reply. A Stop the runtime cannot
+answer, its connection closed or silent past that patience, or answers with a state the
+host refuses, as one that missed a message the host committed as the Stop came, ends the
+run as the host keeps it, with every message it committed, and the record says why
+(`summaries.ended_on_control`); a Stop before the loop's first state leaves no record. So
+does a Stop that comes as an attempt whose connection closed under it drains what the
+host holds of it, such as a command: the Stop abandons what drains.
 
 `/health` reports `runtime_connected=false` as soon as transport teardown starts.
 Its separate `runtime_draining=true` retains the exclusive owner until handlers,
@@ -129,7 +158,8 @@ operation. Python exceptions, callbacks, live database transactions and model
 objects do not cross the boundary. Long operations return durable identities and
 support bounded status polling. Cancellation closes the runtime's active call;
 the authoritative service continues to own already-admitted effects until their
-outcome is reconciled.
+outcome is reconciled. A Stop abandons the call the loop waits on, as a local loop
+does (see above).
 
 *Amended 2026-11-04 after the orchestrator audit; built 2026-11-04:* the host takes
 the runtime's word only where it cannot know better. Of a run's summaries it takes
@@ -283,7 +313,14 @@ an interrupted call when reconnecting.
 
 Runtime disconnection closes the trusted service's admitted tasks through the same
 owned cleanup as local service shutdown. It finishes receipt reconciliation and
-holds unconsumed original chat input before admitting a replacement connection.
+holds unconsumed original chat input before admitting a replacement connection. An
+attempt whose connection closed under it is interrupted once what the host holds of it
+drained, and a root's own task ends its run, `interrupted`, its input held, whatever the
+service's looks let go of meanwhile; a connection lost rather than closed by control's
+drain is recorded as the loss of each run the service ends then and of each root its own
+task ended as the connection closed, interrupted or a Resume its branches left
+unfinished, for automatic recovery (D100). Only the control service tells the two apart:
+its drain closes the channel too.
 Queue admission independently reconciles committed message and annotation receipts;
 a consumed input cannot start another root if its transient lease has disappeared.
 Unconsumed annotation offers remain associated with their unfinished durable work,
@@ -361,7 +398,7 @@ How long each request may wait:
 | `halt` | runtime to host | 2,400 s: a check-in's 1,800 s wait for its parent, then the automatic decision ([adaptive resources](adaptive-research-resources.md#check-ins)) |
 | `model` | host to runtime | patience: the runtime's client retries a slow gateway, 600 s a try |
 | `cancel` | host to runtime | patience: the cancelled loop exits its hooks' leases |
-| `run`, `resume_branch`, `list_mcp_tools` | either | none: they last as long as the run, and end with the connection |
+| `run`, `resume_branch`, `list_mcp_tools` | either | none: they last as long as the run, and end with the connection; after a Stop, `run`'s reply at most 60 s after the runtime answered its `cancel` |
 | `mcp_request` | host to runtime | 1,800 s: a call's own 330 s bound and its binary results |
 | `embedding` | host to runtime | 120 s; a failure is an embedding error, not a failed run |
 | `log_init`, `log_tool`, `log_append`, `tool_done`, `model_intent`, `model_observed`, `confirm_request`, `handshake`, `queue`, `admit`, `resume_next`, `publish_mcp_binary`, `report_mcp_listing` | either | 30 to 300 s: bounded store writes, reads and checks |
