@@ -1415,23 +1415,24 @@ class Harness:
 
     async def _close_stopped(self, admitted: Admitted, transcript: Transcript) -> None:
         """Give each call the run's stop cut off a result that says so (``close_stopped``),
-        as the run ends ``cancelled`` or at its wall time; an interrupted run keeps its
-        calls open, for a Resume to reconcile them."""
+        as the run ends ``cancelled`` or at its wall time, the intents it left without a
+        result settled with them; an interrupted run keeps its calls open, for a Resume to
+        reconcile them."""
         by = (
             "the run's wall time ended it"
             if transcript.stopped == WALL_TIME
             else "the run was stopped"
         )
-        ran: dict[str, str] = {}
+        intents: dict[str, str] = {}
         if self.stores is not None:
             context = admitted.context
-            ran = await threaded(
+            intents = await threaded(
                 ToolJournal(self.stores.projects.control).unanswered,
                 context.project_id,
                 context.session_id,
                 run_name(admitted.started_at, admitted.run_id),
             )
-        await close_stopped(transcript, ran, by=by)
+        await close_stopped(transcript, intents, by=by)
 
     async def _compaction(self, request: RunRequest) -> int | None:
         """The run's provider-compaction trigger in input tokens, in that context mode

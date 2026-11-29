@@ -128,8 +128,9 @@ class ToolJournal:
 
     def unanswered(self, project: str, session: str, run: str) -> dict[str, str]:
         """The run's calls whose intent has no recorded result, by call ID, each with its
-        operation: the calls a Stop cut off as they ran, all of them, read a page at a time
-        as ``pending`` reads them. A call ID given twice keeps its latest intent."""
+        operation: the calls a Stop cut off, whether they reached their dispatch or not,
+        all of them, read a page at a time as ``pending`` reads them. A call ID given twice
+        keeps its latest intent."""
         found: dict[str, str] = {}
         after = 0
         while True:

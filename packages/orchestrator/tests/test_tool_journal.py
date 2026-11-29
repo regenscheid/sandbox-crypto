@@ -586,8 +586,9 @@ def test_every_call_a_stop_cut_off_is_found_past_a_page(projects: ProjectStore) 
 
 
 async def test_a_call_a_stop_cut_off_is_found_by_its_id_alone(projects: ProjectStore) -> None:
-    """A call the run's Stop cut off as it ran is matched to its intent by its call ID, so
-    its result says it ran, whatever form its intent kept its arguments in."""
+    """A call the run's Stop cut off as it ran, once it reached the toolbox, is matched to
+    its intent by its call ID, so its result says it ran, whatever form its intent kept its
+    arguments in."""
     journal = ToolJournal(projects.control)
     journal.start(CONTEXT, RUN, "op-1", ToolCall("call-1", "shell", '{"script": "make"}'))
     called = {"name": "shell", "arguments": '{"script":"make"}'}
@@ -597,7 +598,8 @@ async def test_a_call_a_stop_cut_off_is_found_by_its_id_alone(projects: ProjectS
         "tool_calls": [{"id": "call-1", "type": "function", "function": called}],
     }
     transcript = Transcript(
-        context=AgentContext(messages=[{"role": "system", "content": "system"}, answer])
+        context=AgentContext(messages=[{"role": "system", "content": "system"}, answer]),
+        dispatched={"op-1"},
     )
     await close_stopped(transcript, journal.unanswered("p", "s", RUN))
     result = transcript.context.messages[-1]

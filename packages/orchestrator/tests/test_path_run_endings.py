@@ -57,11 +57,12 @@ from sandbox_science.orchestrator.confinement.models import (
     CallbackModel,
     RuntimeModels,
 )
-from sandbox_science.orchestrator.confinement.runtime_loop import RuntimeLoops
+from sandbox_science.orchestrator.confinement.runtime_loop import RemoteLog, RuntimeLoops
 from sandbox_science.orchestrator.confinement.transport import Capability, Channel, TransportError
 from sandbox_science.orchestrator.consistency.models import ReviewConfig
 from sandbox_science.orchestrator.context import agent
-from sandbox_science.orchestrator.context.history import Archive, Entry, body
+from sandbox_science.orchestrator.context.history import Archive, Entry, RunArchive, body
+from sandbox_science.orchestrator.context.history.operations import ToolJournal
 from sandbox_science.orchestrator.continuity.auto_recovery import interruption
 from sandbox_science.orchestrator.continuity.records import Work, WorkRecords
 from sandbox_science.orchestrator.continuity.resources import ResourceRequests
@@ -1516,11 +1517,12 @@ def last_calls(messages: Sequence[Json]) -> list[tuple[str, Json | None]]:
     return found
 
 
-def stopped_in(record: RunRecord | None, tool: str | None) -> str | None:
+def stopped_in(record: RunRecord | None, tool: str | None, *, ran: bool = True) -> str | None:
     """Why ``record`` does not keep the call its run was stopped in, ``tool``, with a
-    result that says the run was stopped during it; for a run stopped between calls
-    (``tool`` ``None``), why its conversation leaves a call without a result. ``None``
-    when it holds."""
+    result that says the run was stopped during it, or, for a call that never reached the
+    toolbox (``ran`` false), before it ran; for a run stopped between calls (``tool``
+    ``None``), why its conversation leaves a call without a result. ``None`` when it
+    holds."""
     if record is None:
         return "no record"
     found = last_calls(record.messages)
@@ -1536,7 +1538,13 @@ def stopped_in(record: RunRecord | None, tool: str | None) -> str | None:
     said = str(cast(Json, error).get("message"))
     if not said.startswith("stopped:"):
         return f"{tool}'s result does not say the run was stopped: {error}"
-    while_it = "while this call waited" if tool in WAITED else "while this call ran"
+    while_it = (
+        "before this call ran; it did not run"
+        if not ran
+        else "while this call waited"
+        if tool in WAITED
+        else "while this call ran"
+    )
     if while_it not in said:
         return f"{tool}'s result does not say the run was stopped {while_it}: {said}"
     return None
@@ -1836,7 +1844,8 @@ async def test_a_stop_crossing_the_runtimes_next_command_ends_within_the_bound(
     """The model answers with a command just as the user's Stop is read: the Stop finds
     nothing to abandon at the host, and the runtime's request for the command crosses the
     Stop on its way. The command does not start after the Stop: the run ends within
-    ``STOP_WITHIN``, ``cancelled``, its record keeping the call with a stopped result."""
+    ``STOP_WITHIN``, ``cancelled``, its record keeping the call with a result that says it
+    did not run."""
     thinking = Gate()
     received: list[tuple[Capability, JsonValue]] = []
 
@@ -1880,9 +1889,108 @@ async def test_a_stop_crossing_the_runtimes_next_command_ends_within_the_bound(
         run = await run_one(Case(harness, service, monkeypatch), script, during=stop)
         record = saved(harness, run)
     assert took[0] < STOP_WITHIN, f"the Stop took {took[0]:.1f} s"
+    assert began(harness, "shell") is None, "the command started after the Stop"
     assert record is not None
     assert record.stopped == "cancelled", record.stopped
-    assert stopped_in(record, "shell") is None, stopped_in(record, "shell")
+    said = stopped_in(record, "shell", ran=False)
+    assert said is None, said
+
+
+async def test_a_call_the_latch_refused_is_recorded_as_not_run(
+    harness: Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The runtime's request for a command crosses the user's Stop, and the host refuses it
+    before the command starts: its intent was saved, but the call never reached the
+    toolbox, so its record says it did not run, never that it ran and may still be
+    running."""
+    thinking = Gate()
+    received: list[tuple[Capability, JsonValue]] = []
+
+    async def forged(kind: Capability, value: JsonValue, runtime: Relay) -> JsonValue:
+        if kind is Capability.CANCEL:
+            thinking.release.set()
+            await eventually(lambda: given_to_host(received, "shell") >= 1, timeout=30)
+            with contextlib.suppress(AssertionError):
+                await eventually(lambda: began(harness, "shell") is not None, timeout=2)
+        return await runtime(kind, value)
+
+    script = [Reply(calls=[call("shell", script=runs_until("shell"))], before=thinking)]
+
+    async def stop(case: Case) -> None:
+        await eventually(thinking.entered.is_set, timeout=30)
+        lease = case.service.runs.lease(PROJECT, SESSION)
+        assert lease is not None
+        active = case.service.active[PROJECT, SESSION]
+        case.service.runs.cancel(PROJECT, SESSION, lease.run)
+        await case.service.maintenance_tick()
+        try:
+            await eventually(lambda: active.task is not None and active.task.done(), timeout=30)
+        finally:
+            if (marker := began(harness, "shell")) is not None:
+                marker.with_suffix(".go").touch()
+
+    async with arrangement(
+        harness, tmp_path, "confined", runtime_forge=forged, received=received
+    ) as service:
+        run = await run_one(Case(harness, service, monkeypatch), script, during=stop)
+        record = saved(harness, run)
+    assert began(harness, "shell") is None, "the command started after the Stop"
+    assert record is not None
+    ((tool, result),) = last_calls(record.messages)
+    assert result is not None
+    said = str(cast(Json, result["error"])["message"])
+    kept = [entry for entry in record.tools if entry["tool"] == "shell"][-1]
+    assert (tool, kept.get("stopped")) == ("shell", "not_run"), (kept, said)
+    assert "did not run" in said, said
+    assert "while this call ran" not in said, said
+    assert "may still be running" not in said, said
+
+
+@pytest.mark.parametrize("way", WAYS)
+async def test_a_call_the_stop_met_before_it_reached_the_toolbox_did_not_run(
+    harness: Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, way: Way
+) -> None:
+    """The user's Stop comes once a call's intent is saved and before the call reaches the
+    toolbox: on the direct path, between the loop's saving of the intent and its dispatch;
+    confined, once the runtime's intent is saved at the host and before its request to run
+    the call is sent. The call never started, and its result says it did not run."""
+    saved_intent, never = asyncio.Event(), asyncio.Event()
+    logs: type[RunArchive] | type[RemoteLog] = RunArchive if way == "direct" else RemoteLog
+    original = logs.start_tool
+
+    async def held(self: Any, tool_call: Any, operation_id: str) -> None:
+        await original(self, tool_call, operation_id)
+        if tool_call.name == "shell":
+            saved_intent.set()
+            await never.wait()  # the Stop comes here, before the dispatch
+
+    monkeypatch.setattr(logs, "start_tool", held)
+    script = [Reply(calls=[call("shell", script=runs_until("unsent"))])]
+
+    async def stop(case: Case) -> None:
+        await eventually(saved_intent.is_set, timeout=30, describe="the call's intent saved")
+        lease = case.service.runs.lease(PROJECT, SESSION)
+        assert lease is not None
+        active = case.service.active[PROJECT, SESSION]
+        case.service.runs.cancel(PROJECT, SESSION, lease.run)
+        await case.service.maintenance_tick()
+        await eventually(lambda: active.task is not None and active.task.done(), timeout=30)
+
+    async with arrangement(harness, tmp_path, way) as service:
+        run = await run_one(Case(harness, service, monkeypatch), script, during=stop)
+        record = saved(harness, run)
+    assert intents(harness, "shell") == 1
+    assert began(harness, "unsent") is None, "the command started"
+    assert record is not None
+    assert record.stopped == "cancelled", record.stopped
+    said = stopped_in(record, "shell", ran=False)
+    assert said is None, said
+    store = ProjectStore(harness.state)
+    try:
+        # Its intent is settled by that result: nothing is left for a Resume to reconcile.
+        assert ToolJournal(store.control).unanswered(PROJECT, SESSION, run) == {}
+    finally:
+        store.close()
 
 
 @pytest.mark.parametrize("way", WAYS)

@@ -439,6 +439,10 @@ class Prepared:
                         "conflict", "tool dispatch has no matching unexecuted intent"
                     )
                 self.tool_notices = []
+                if self.shadow is not None:
+                    # From here on the call may have begun: what its stopped result says
+                    # (``loop.close_stopped``); nothing awaits between this and the call.
+                    self.shadow.dispatched.add(request.operation)
                 # Original authority, offered tools and trusted gates come from preparation.
                 outcome = await self.toolbox.call(
                     request.call, request.operation, model=request.model, gates=self._gates()
@@ -845,7 +849,8 @@ class Prepared:
         cell, a wait for children or for the user. What a call started goes on (a job, a
         command the worker runs to its end), and its intent is left without a result, for
         the run's end to close (``loop.close_stopped``). A request of such a kind that
-        comes after it, crossing the Stop on its way, ends at once (``_abandoned``)."""
+        comes after it, crossing the Stop on its way, ends at once (``_abandoned``), before
+        it reaches the toolbox, so that its call did not run."""
         self._abandoned = True
         self.interrupt()
         if self._abandonable is not None:

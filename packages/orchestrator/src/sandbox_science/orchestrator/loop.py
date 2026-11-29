@@ -467,6 +467,10 @@ class Transcript:
     the tool groups they make relevant (docs/specs/tools.md, tool groups)."""
     overhead: Overhead = field(default_factory=Overhead, repr=False)
     """Where the loop's own time between model calls goes, for each call's usage."""
+    dispatched: set[str] = field(default_factory=set[str], repr=False)
+    """The operations of the calls that reached the toolbox, in the process that dispatches
+    them, the loop's or, for a confined run, the host's: what shows that a call began. A
+    call the run's stop cut off ran only if its operation is here (``close_stopped``)."""
 
     def identities(self, source: str, *, delivered: bool = False) -> set[str] | Members:
         mapping = self.delivered if delivered else self.offered
@@ -788,6 +792,8 @@ def _tool_call(
     its outcome to the runaway guard and the error streak in the reply's order."""
 
     async def dispatch(call: ToolCall, operation: str) -> ToolOutcome:
+        # From here on the call may have begun; nothing awaits between this and the call.
+        transcript.dispatched.add(operation)
         return await toolbox.call(call, operation, model=model, gates=hooks)
 
     return wrap_tool(dispatch, hook_tool_wraps(hooks, transcript))
@@ -935,8 +941,9 @@ def not_run(reason: str) -> ToolOutcome:
 def stopped_call(*, ran: bool, wait: bool = False, by: str = "the run was stopped") -> ToolOutcome:
     """The result of a call the run's Stop cut off (RS-11), ``by`` saying what stopped the
     run: one that ran, abandoned as it ran, whose effect so far is not known, or, for a call
-    that only waits (``wait``), as it waited (``abandoned``); or one of the same answer that
-    had not begun, which did not run (``not_run``)."""
+    that only waits (``wait``), as it waited (``abandoned``); or one that had not begun, a
+    later call of the same answer or one the Stop met before it reached the toolbox, which
+    did not run (``not_run``)."""
     if not ran:
         message = f"{STOPPED}: {by} before this call ran; it did not run"
     elif wait:
@@ -953,17 +960,21 @@ def stopped_call(*, ran: bool, wait: bool = False, by: str = "the run was stoppe
 
 
 async def close_stopped(
-    transcript: Transcript, ran: Mapping[str, str], *, by: str = "the run was stopped"
+    transcript: Transcript, intents: Mapping[str, str], *, by: str = "the run was stopped"
 ) -> None:
     """A run its Stop ended, ``cancelled`` or at its wall time, ``by`` saying which: each
     call of its last answer that has no result is given one (``stopped_call``), in the
     answer's order, so that its record and archive keep the whole conversation (RS-11).
-    ``ran`` names the calls whose intent was saved, by call ID, each with its operation,
-    which the result settles: they ran. A run its stop ends otherwise, interrupted, leaves
-    its calls open, for a Resume to reconcile them by their original identity."""
+    ``intents`` names the calls whose intent was saved, by call ID, each with its
+    operation, which the result settles. A call ran only where it shows it began: it
+    reached the toolbox (``Transcript.dispatched``). Any other did not run, one whose
+    intent was saved among them, as a call the Stop met before its dispatch. A run its stop
+    ends otherwise, interrupted, leaves its calls open, for a Resume to reconcile them by
+    their original identity."""
     for call in _open_calls(transcript.context.messages):
-        operation = ran.get(call.id)
-        outcome = stopped_call(ran=operation is not None, wait=call.name in WAITS, by=by)
+        operation = intents.get(call.id)
+        ran = operation is not None and operation in transcript.dispatched
+        outcome = stopped_call(ran=ran, wait=call.name in WAITS, by=by)
         await _append(
             transcript,
             {"role": "tool", "tool_call_id": call.id, "content": outcome.text},
