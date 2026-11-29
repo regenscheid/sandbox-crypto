@@ -322,15 +322,16 @@ no placeholder             record; mcp_request(relay)          revision) ─► 
   (`POST /mcp-check` with `project`, which connector sandboxes require); a service the
   project's connector does not serve, out of its policy or named for other projects, is
   refused without asking control, and each project's checks run one at a time, as control
-  runs them. Approvals, grants, the classification review and the services a user turns
-  off stay per project, over the services the status names for it. The Monitor view lists
-  the project's own canaries by service, its rows of `mcp_canaries`, and says why it lists
-  none while control cannot be asked. The direct path keeps `--mcp-project`, its one
-  project, until it retires (CS-38): control answers its status on connector sandboxes
-  alone, and nothing else the workspace reads names that project (its canaries name none,
-  and `control.json` is another container's in Kubernetes). So on the direct path that
-  project's page shows every configured service, its observations, its canaries and its
-  check, with no state of control's, and another project's lists none.
+  runs them. Approvals and grants stay per project, as do the classification review and the
+  services a user turns off, which cover the services the status names for the project, and
+  none while control cannot be asked, when a change of the latter is refused. The Monitor
+  view lists the project's own canaries by service, its rows of `mcp_canaries`, and says
+  why it lists none while control cannot be asked. The direct path keeps `--mcp-project`,
+  its one project, until it retires (CS-38): control answers its status on connector
+  sandboxes alone, and nothing else the workspace reads names that project (its canaries
+  name none, and `control.json` is another container's in Kubernetes). So on the direct
+  path that project's page shows every configured service, its observations, its canaries
+  and its check, with no state of control's, and another project's lists none.
 
 ## Configuration
 
