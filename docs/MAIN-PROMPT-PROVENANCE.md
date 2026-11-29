@@ -15,7 +15,7 @@ The system message is its sections' texts joined by a blank line, in order
 ([`loop.py`](../packages/orchestrator/src/sandbox_science/orchestrator/loop.py)
 `_sections`):
 
-1. `main`, version `sandbox-main-28`: `SYSTEM_PROMPT`. A caller's other system text is
+1. `main`, version `sandbox-main-29`: `SYSTEM_PROMPT`. A caller's other system text is
    a `custom` section with no version; supplying the exact built-in text counts as
    `main`, which says what the text is, not who supplied it. Its first paragraph says
    who the agent is; Markdown headings follow, each once: *Standing research rules*,
@@ -54,7 +54,7 @@ The system message is its sections' texts joined by a blank line, in order
 5. `skills`, with no version, when the project pins skills: the framing
    `sandbox-skills-index-5`, the index of the run's skills and the skills loaded at its
    start ([skills](SKILLS.md)); the `skills` pin below names the framing's version.
-6. `planning`, version `sandbox-main-plan-10`, when the plan tools are offered. Plan
+6. `planning`, version `sandbox-main-plan-11`, when the plan tools are offered. Plan
    tools offered without their hook, or the hook without the tools, refuse before any
    model call.
 
@@ -104,11 +104,26 @@ bound, where version 26 said a bound on one construction; planning version 10 le
 limit the user set be settled, in place of a question, by `settled_by`, the `message_id`
 of the user's message that already settles it (a stop, a pause, a fallback given
 beforehand). MAIN version 28 says again what a plan revision does to a running child,
-which version 26 dropped, as lane K4's notices make it: a revision that changes or adds a
-step on the child's track reaches the child as a notice, and its progress on that step
-waits until it has seen the change, then goes on. It also records a pilot in the plan
-only where plan tools are offered, as version 25 did, and otherwise in the notes or the
-answer, which no earlier version said (the coordinator, 2026-11-28).
+which version 26 dropped: a revision that changes or adds a step on the child's track
+reaches the child as a notice, and its progress on that step waits until it has seen
+the change, then goes on. It also records a pilot in the plan only where plan tools are
+offered, as version 25 did, and otherwise in the notes or the answer, which no earlier
+version said. MAIN version 29 sends a follow-up from the user about work an earlier run
+of this session delegated to that task, found with `delegation_status` scope session,
+with `message_child` `take_over: true`, the refusal saying why and how to go on when it
+cannot be taken over; and it says that a finding whose notice has `recheck_ended` is not
+re-checked again in the session, so that claiming its fix again starts no re-check: the
+user decides it, or it is dismissed, while open, with a reason the evidence supports.
+Planning version 11 says how a plan is replaced once work on it has begun: abandoned the
+same way, with the steps the new plan takes on in one entry with `carried: true`, which
+needs no other account, and that plan then created holding them; a plan without them is
+refused once and an answer without one held once before they are recorded as given up;
+a plan none of whose steps has begun is abandoned with none; and `settled_by` names a
+message of the user's that a run of this session received, by its archive ID or its chat
+ID. The delegated prompts' next versions (`sandbox-delegated-task-27`,
+`sandbox-delegated-check-21`) give a track step whose limit the brief settles
+`settled_by: brief`, and no longer say that something the parent said settles a limit,
+which no field of the account records.
 
 ## Pins
 

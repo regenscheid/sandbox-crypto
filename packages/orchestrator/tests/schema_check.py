@@ -152,13 +152,41 @@ def _number(value: float, schema: Mapping[str, Any], at: str) -> list[str]:
 
 
 def at_path(schema: Mapping[str, Any], *keys: str) -> dict[str, Any]:
-    """The sub-schema of an object's property path, through array items: ``("changes",
-    "links")`` is the schema of one link of one change."""
+    """The sub-schema of an object's property path, through array items, references to the
+    schema's ``$defs`` and the object branch of an ``anyOf`` (an optional model, an item
+    given as text or as an object): ``("changes", "links")`` is the schema of one link of
+    one change."""
+    defs = cast(Mapping[str, Any], schema.get("$defs", {}))
     node: dict[str, Any] = dict(schema)
     for key in keys:
-        while node.get("type") == "array" and "items" in node:
-            node = cast(dict[str, Any], node["items"])
+        node = _holder(node, defs)
         node = cast(dict[str, Any], node["properties"][key])
     while node.get("type") == "array" and "items" in node:
         node = cast(dict[str, Any], node["items"])
     return node
+
+
+def _holder(node: dict[str, Any], defs: Mapping[str, Any]) -> dict[str, Any]:
+    """The object schema ``node`` holds properties in: itself, its array's items, the
+    definition it refers to, or the one branch of its ``anyOf`` that is an object."""
+    while "properties" not in node:
+        if "$ref" in node:
+            node = dict(defs[str(node["$ref"]).rsplit("/", 1)[1]])
+        elif node.get("type") == "array" and "items" in node:
+            node = cast(dict[str, Any], node["items"])
+        elif "anyOf" in node:
+            (node,) = [
+                held
+                for branch in cast(list[dict[str, Any]], node["anyOf"])
+                if "properties" in (held := _holder_or_none(dict(branch), defs))
+            ]
+        else:
+            raise KeyError("properties")
+    return node
+
+
+def _holder_or_none(node: dict[str, Any], defs: Mapping[str, Any]) -> dict[str, Any]:
+    try:
+        return _holder(node, defs)
+    except KeyError:
+        return {}

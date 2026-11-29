@@ -311,5 +311,11 @@ def test_the_skills_point_to_the_standing_rules_and_say_them_nowhere_else() -> N
     assert "an accepted task finds its files where it left them, though its kernels' state" in (
         delegating
     )
+    assert (
+        "When the user's follow-up is about work an earlier run of this session delegated, find "
+        "the task with `delegation_status` scope session and send it the follow-up with "
+        "`message_child` take_over: true; if it cannot be taken over, the refusal says why and "
+        "how to go on."
+    ) in delegating
     for closed in ("Acceptance is final", "unaccepted", "is refused, so to build on it"):
         assert closed not in delegating, closed

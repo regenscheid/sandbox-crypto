@@ -18,7 +18,7 @@ from sandbox_science.orchestrator.prompts import Section
 from sandbox_science.orchestrator.purpose import GUIDANCE as PURPOSE_GUIDANCE
 from sandbox_science.orchestrator.standing import DELEGATED as STANDING
 
-CHECK_VERSION: Final = "sandbox-delegated-check-20"
+CHECK_VERSION: Final = "sandbox-delegated-check-21"
 """The version of ``CHECK_PROMPT``'s text."""
 CHECK_PROMPT: Final = (
     "You are a delegated research agent. Another agent of this session, your parent, "
@@ -93,7 +93,7 @@ CHECK_PROMPT: Final = (
 )
 CHECK: Final = Section("delegated-check", CHECK_VERSION, CHECK_PROMPT)
 
-TASK_VERSION: Final = "sandbox-delegated-task-26"
+TASK_VERSION: Final = "sandbox-delegated-task-27"
 """The version of ``TASK_PROMPT``'s text."""
 TASK_PROMPT: Final = (
     "You are a delegated research agent. Another agent of this session, your parent, "
