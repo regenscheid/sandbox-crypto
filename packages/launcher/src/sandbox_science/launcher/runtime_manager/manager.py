@@ -35,6 +35,12 @@ on its own: the first one comes from the operator's ``request bootstrap`` (KRB-1
   stopped, and the runtime it makes is followed, once it runs, by the deletion of all but
   the newest previous runtime volumes; a look every ``volumes_interval`` counts the room
   that is left (``volumes``).
+- With ``connectors`` in its settings, it also owns a connector sandbox for each project
+  named there, made without an operator command while the runtime has a record and kept
+  as ``connectors`` says; ``request stop --delete`` deletes them too, and replacing the
+  runtime leaves them alone. The runtime's sandbox then has no MCP egress, provider,
+  project label or binding, and its deletion removes the binding an earlier one of the
+  direct path kept.
 """
 
 from __future__ import annotations
@@ -61,16 +67,20 @@ from sandbox_science.launcher.config import LauncherError, error_text
 from sandbox_science.launcher.direct_mcp import DirectEgress, merged
 from sandbox_science.launcher.infrastructure import InfrastructureRecovery, RecoveryState
 from sandbox_science.launcher.mcp import DEAD_PHASES, OpenShell, SandboxMissingError
-from sandbox_science.launcher.runtime_binding import WorkerBinding
+from sandbox_science.launcher.runtime_binding import BindingApi, WorkerBinding
 from sandbox_science.launcher.runtime_owner import CreateRolledBackError, Owned
 from sandbox_science.launcher.sandboxes import WorkerApi
 from sandbox_science.launcher.state import private_dir, write_private
 from sandbox_science.policy.openshell import compile_orchestrator
 
 from .cluster import MAX_ITEMS, PAGE, Cluster, KubernetesApi
+from .connectors import DRAIN, FENCE_POLL, ConnectorSandboxes
 from .control import ControlClient, ControlError, Issued, OccupiedError, SupersededError
 from .fence import Reader, compile_egress, worker_reader
+from .lines import LINE_BYTES, Lines, relay
 from .records import (
+    PROVIDER_REFRESH,
+    PROVIDER_REFRESHED,
     CredentialsRecord,
     ManagerOwnership,
     ManagerRequest,
@@ -101,8 +111,6 @@ _CLAIMED = "request.claimed.json"
 NAME = re.compile(r"ss-orch-[0-9a-f]{10}")
 """The only sandbox names the manager acts on (KRB-3)."""
 READY_LINE = "confined agent runtime ready"
-_LINE_BYTES = 64 * 1024
-"""The longest runtime output line relayed whole; a longer one is cut there."""
 _CLI_CALL = 120.0
 """``OpenShell.run``'s own bound on one CLI call, which no setting changes."""
 _CONTROL_CALL = 10.0
@@ -135,12 +143,16 @@ def request_deadline(settings: RuntimeManagerSettings) -> float:
     attach = 3 * _CONTROL_CALL + stop + 6 * _CLI_CALL + start  # credentials, upload, exec
     replace = stop_exec + delete + drain + create + attach
     reconcile = stop_exec + 2 * _CLI_CALL + attach  # an automatic attempt under way
+    # A teardown deletes each connector sandbox too, after an attempt of its under way; one
+    # that waits for an anchor claim stops waiting within a second of the teardown's start.
+    projects = len(settings.connectors.projects) if settings.connectors is not None else 0
+    connectors = projects * (1 + stop_exec + delete + create + attach)
     # Room before the create (a look, the retention, the wait and its last look) and the
     # retention after it, each confirming the runtime's sandbox with the gateway first; a
     # look's last list may page past its bound.
     look = PASS_BOUND + (MAX_ITEMS // PAGE) * _CLUSTER_CALL
     volumes = 4 * look + ROOM_WAIT + 2 * _CLI_CALL if settings.volumes is not None else 0
-    return replace + reconcile + volumes + _GATEWAY_CALL + 30
+    return replace + reconcile + volumes + connectors + _GATEWAY_CALL + 30
 
 
 def say(text: str) -> None:
@@ -208,6 +220,7 @@ class RuntimeManager:
         binding: runtime_owner.Binding | None = None,
         classifications: Reader | None = None,
         cluster: Cluster | None = None,
+        connector_api: BindingApi | None = None,
         clock: Clock = SYSTEM_CLOCK,
         poll: float = 1.0,
         health_interval: float = 5.0,
@@ -218,6 +231,9 @@ class RuntimeManager:
         volumes_interval: float = 600.0,
         room_wait: float = ROOM_WAIT,
         room_poll: float = ROOM_POLL,
+        connector_poll: float = FENCE_POLL,
+        connector_drain: float = DRAIN,
+        connector_claim_wait: float | None = None,
     ) -> None:
         self.settings = settings
         self.root = private_dir(settings.state_dir)
@@ -231,6 +247,36 @@ class RuntimeManager:
         self.binding = binding or self._worker_binding(settings)
         self.classifications = classifications or worker_reader(settings)
         """Reads the project's classification revisions in force for the fence (``fence``)."""
+        link = settings.worker
+        api = connector_api or (
+            WorkerApi(link.url, link.token_file, link.ca_file) if link is not None else None
+        )
+        self.connectors = (
+            ConnectorSandboxes(
+                settings,
+                cli=self.cli,
+                env=self.cli.env,
+                control=self.control,
+                api=api,
+                read=self.classifications,
+                clock=clock,
+                poll=connector_poll,
+                drain=connector_drain,
+                claim_wait=connector_claim_wait,
+                steady=steady,
+                delays=delays,
+                say=say,
+            )
+            if settings.connectors is not None
+            and api is not None
+            and self.classifications is not None
+            else None
+        )
+        """Each connector project's connector sandbox, with ``connectors`` (``connectors``)."""
+        self._control_instance: str | None = None
+        """Control's instance as its health last named it."""
+        self._tearing = False
+        """A teardown is under way: no connector is made meanwhile."""
         self.clock, self.poll = clock, poll
         self.health_interval, self.steady = health_interval, steady
         self.gateway_backoff, self.gateway_interval = gateway_backoff, gateway_interval
@@ -335,27 +381,59 @@ class RuntimeManager:
         return self.ownership.read() is not None and self.ownership.rolled_back() is None
 
     async def run(self) -> None:
-        """Serve until ``stopping`` is set, then end the exec session; never delete."""
+        """Serve until ``stopping`` is set, then end the exec sessions; never delete."""
         self._wanted = self._attachable()
         try:
             self.history.start(self.ownership.read())  # the record made before the history
         except (LauncherError, ValueError) as exc:
             say(f"warning: {error_text(exc)}; runtimes are not recorded until it is mended")
         (self.root / _CLAIMED).unlink(missing_ok=True)  # a dead process's request
+        if (self.root / PROVIDER_REFRESHED).exists():
+            say("the MCP provider was updated at this start: every sandbox it is attached to "
+                "is attached again")  # fmt: skip
+            (self.root / PROVIDER_REFRESHED).unlink(missing_ok=True)
         self._status("starting")  # names this process before the first reconcile
         serving = asyncio.create_task(self._serve())
         stopped = asyncio.create_task(self.stopping.wait())
+        tasks: list[asyncio.Task[object]] = [serving, stopped]
+        if self.connectors is not None:
+            tasks.append(
+                asyncio.create_task(
+                    self.connectors.keep(
+                        self.stopping,
+                        allowed=self._connectors_allowed,
+                        instance=lambda: self._control_instance,
+                    )
+                )
+            )
         try:
-            done, _ = await asyncio.wait((serving, stopped), return_when=asyncio.FIRST_COMPLETED)
-            if serving in done:
-                await serving
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                if task is not stopped:
+                    await task
         finally:
-            for task in (serving, stopped):
+            for task in tasks:
                 task.cancel()
-            await asyncio.gather(serving, stopped, return_exceptions=True)
+            await asyncio.gather(*tasks, return_exceptions=True)
             await self._stop_exec()
+            if self.connectors is not None:
+                await self.connectors.stop()
             self._status()
             say("runtime manager stopped; the runtime sandbox is kept")
+
+    def _connectors_allowed(self) -> bool:
+        """Whether connector sandboxes may be made now: the runtime has a record of a
+        sandbox the gateway gave an ID and did not roll back, control and the gateway
+        answer, and no teardown is under way (CS-25)."""
+        owned = self.ownership.read()
+        return (
+            not self._tearing
+            and owned is not None
+            and owned.id is not None
+            and self.ownership.rolled_back() is None
+            and self._control_up
+            and self._gateway_up
+        )
 
     async def _serve(self) -> None:
         while True:
@@ -403,6 +481,7 @@ class RuntimeManager:
             self._noted("control", "control_unreachable", error_text(exc))
             return
         self._control_up = True
+        self._control_instance = health.control_instance
         self._cleared("control")
         if self.attached is not None and health.control_instance != self.attached:
             say("control restarted; reconnecting the runtime to its sandbox")
@@ -619,7 +698,7 @@ class RuntimeManager:
         process = await asyncio.create_subprocess_exec(
             *argv, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT, env=self.cli.env, start_new_session=True,
-            limit=_LINE_BYTES,
+            limit=LINE_BYTES,
         )  # fmt: skip
         self.process = process
         try:
@@ -635,7 +714,7 @@ class RuntimeManager:
         stream = process.stdout
         if stream is None:
             raise LauncherError("the runtime exec has no output to watch")
-        lines = _Lines(stream)
+        lines = Lines(stream)
         while True:
             text = await lines.next()
             if text is None:
@@ -646,7 +725,7 @@ class RuntimeManager:
             print(_relayed(text), flush=True)
             if READY_LINE in text:
                 break
-        self._output = asyncio.create_task(_relay(lines))
+        self._output = asyncio.create_task(relay(lines, _relayed))
         while not (await asyncio.to_thread(self.control.health)).runtime_ready:
             if process.returncode is not None:
                 raise LauncherError("the runtime exec ended before control saw it ready")
@@ -701,6 +780,8 @@ class RuntimeManager:
             self.settings.image, self.settings.revision, driver_config
         )
         try:
+            direct = self.settings.connectors is None
+            # Beside connector sandboxes, no provider, project label or binding (CS-8).
             owned = await runtime_owner.create_owned(
                 self.ownership,
                 self.cli,
@@ -709,9 +790,9 @@ class RuntimeManager:
                 timeout=self.settings.start_timeout,
                 driver_config=driver_config,
                 clock=self.clock,
-                binding=self.binding,
+                binding=self.binding if direct else None,
                 providers=self.settings.mcp.providers if self.settings.mcp is not None else (),
-                project=self.settings.worker.project if self.settings.worker else None,
+                project=self.settings.worker.project if self.settings.worker and direct else None,
             )
         except CreateRolledBackError as exc:
             self.ownership.mark_rolled_back(exc.reason, self.clock.now())
@@ -825,10 +906,33 @@ class RuntimeManager:
         say(f"forgot {owned.name}: the gateway has no sandbox of that name")
 
     async def _teardown(self) -> None:
-        await self._stop_exec()
-        if not await self._delete():
-            say("no runtime sandbox is recorded; nothing to delete")
-        (self.root / "credentials.json").unlink(missing_ok=True)
+        """The runtime and every connector sandbox deleted by identity; a connector record
+        that cannot be confirmed gone is kept and refuses the request, after the rest."""
+        self._tearing = True
+        try:
+            kept = await self.connectors.teardown() if self.connectors is not None else None
+            await self._stop_exec()
+            if not await self._delete():
+                say("no runtime sandbox is recorded; nothing to delete")
+            (self.root / "credentials.json").unlink(missing_ok=True)
+        finally:
+            self._tearing = False
+        if kept is not None and kept.blocked:
+            listed = "; ".join(
+                f"project {project}'s: {why}" for project, why in kept.blocked.items()
+            )
+            raise LauncherError(f"connector sandboxes are kept, their records uncertain: {listed}")
+
+    def _refresh_provider(self) -> None:
+        """Ask for the MCP provider's update at the Pod's next start, which its registering
+        init container makes: only it holds the provider's values (``PROVIDER_REFRESH``)."""
+        if self.settings.mcp is None and self.settings.connectors is None:
+            raise LauncherError("the runtime manager has no MCP provider to refresh")
+        write_private(
+            self.root / PROVIDER_REFRESH,
+            json.dumps({"requested_at": self.clock.now().isoformat()}) + "\n",
+        )
+        say("the MCP provider is updated at the manager Pod's next start: restart the Pod")
 
     def _uncertain(self) -> str | None:
         """Why the manager's record of its runtime is uncertain, which blocks deleting any
@@ -953,6 +1057,8 @@ class RuntimeManager:
                 await self._replace(self.settings.driver_config())
             elif request.action == "forget":
                 await self._forget()
+            elif request.action == "refresh-provider":
+                self._refresh_provider()
             else:
                 await self._teardown()
             self.recovery.save(RecoveryState())
@@ -1017,58 +1123,12 @@ class RuntimeManager:
             note=note.text[:512] if note is not None else None,
             note_kind=note.kind if note is not None else None,
             note_since=note.since if note is not None else None,
+            connectors=self.connectors.status() if self.connectors is not None else {},
         )
         shown = status.model_dump_json()
         if shown != self._shown:
             write_private(self.root / "status.json", shown + "\n")
             self._shown = shown
-
-
-class _Lines:
-    """The exec's output as lines, read in bounded chunks until its end. A line longer
-    than ``_LINE_BYTES`` is cut there, with a notice, and its rest dropped: the pipe is
-    always drained, since a runtime blocked on a full pipe would still look alive."""
-
-    def __init__(self, stream: asyncio.StreamReader) -> None:
-        self.stream = stream
-        self.buffer = bytearray()
-        self.cutting = False
-        self.ended = False
-
-    async def next(self) -> str | None:
-        """The next line, without its end; None once the output has ended."""
-        while True:
-            end = self.buffer.find(b"\n", 0, _LINE_BYTES + 1)
-            if end >= 0:
-                line = bytes(self.buffer[:end])
-                del self.buffer[: end + 1]
-                if self.cutting:
-                    self.cutting = False
-                    continue
-                return _text(line)
-            if len(self.buffer) > _LINE_BYTES:
-                line = bytes(self.buffer[:_LINE_BYTES])
-                del self.buffer[:_LINE_BYTES]
-                if self.cutting:
-                    continue
-                self.cutting = True
-                return _text(line) + f" [line cut at {_LINE_BYTES} bytes]"
-            if self.ended:
-                line, cut = bytes(self.buffer), self.cutting
-                self.buffer.clear()
-                self.cutting = False
-                if line and not cut:
-                    return _text(line)
-                return None
-            chunk = await self.stream.read(_LINE_BYTES)
-            if chunk:
-                self.buffer += chunk
-            else:
-                self.ended = True
-
-
-def _text(line: bytes) -> str:
-    return line.decode("utf-8", errors="replace").rstrip()
 
 
 def _relayed(text: str) -> str:
@@ -1077,13 +1137,6 @@ def _relayed(text: str) -> str:
     holds. The runtime is research-facing: a line it writes as another service's record
     (control's canary, the manager's note) must not pass for one in Loki."""
     return relayed_line("runtime", text, prefix="runtime: ")
-
-
-async def _relay(lines: _Lines) -> None:
-    """Pass the runtime's output on to the manager's own, for the Pod's log, until the
-    output ends."""
-    while (text := await lines.next()) is not None:
-        print(_relayed(text), flush=True)
 
 
 def _hold_serve_lock(root: Path) -> int:

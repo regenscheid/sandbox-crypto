@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
-"""The manager's client for control's manager listener: ``/health`` and credential issue.
+"""The manager's client for control's manager listener: ``/health`` and credential issue,
+the runtime's and each connector project's (docs/specs/connector-sandboxes.md, CS-10).
 
 It speaks HTTPS verified against the control CA, follows no redirect, sends the
 manager's bearer token (reread from its file on every call, so the Secret can rotate),
@@ -47,6 +48,14 @@ class Issued(Contract):
 
     generation: str = Field(pattern=r"^runtime-[0-9a-f]{24}$")
     token: str = Field(pattern=r"^[0-9a-f]{64}$", repr=False)
+
+
+class ConnectorIssued(Contract):
+    """A connector project's token control minted for one request; none for a project that
+    gets no server, which control registers with none."""
+
+    project: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+    token: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$", repr=False)
 
 
 class Health(Contract):
@@ -142,6 +151,34 @@ class ControlClient:
         if status == 404:
             raise ControlError("control refused the manager's token")
         raise ControlError(f"control answered the credentials request with HTTP {status}" + said)
+
+    def issue_connector(
+        self, request: str, project: str, servers: tuple[str, ...]
+    ) -> ConnectorIssued:
+        """``project``'s connector token for ``request``, registered with ``servers``, or
+        the refusal as an exception. Never refused as occupied: it supersedes the project's
+        last token at once (CS-10)."""
+        if not _REQUEST.fullmatch(request):
+            raise ValueError("a credentials request ID is 32 lowercase hex digits")
+        body = json.dumps({"request": request, "project": project, "servers": list(servers)})
+        status, value = self._call("POST", "/connectors/credentials", body.encode())
+        if status == 200:
+            try:
+                issued = ConnectorIssued.model_validate(value)
+            except ValidationError:
+                raise ControlError("control issued a malformed connector token") from None
+            if issued.project != project or (issued.token is None) != (not servers):
+                raise ControlError("control issued a token for another connector")
+            return issued
+        said = _message(value)
+        if status == 410:
+            raise SupersededError("control superseded the connector's token request" + said)
+        if status == 404:
+            raise ControlError("control refused the manager's token, or issues no connector's")
+        raise ControlError(
+            f"control answered project {project}'s connector token request with HTTP {status}"
+            + said
+        )
 
 
 def _known(value: object, fields: object) -> dict[str, object]:

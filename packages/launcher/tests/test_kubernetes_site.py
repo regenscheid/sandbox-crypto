@@ -71,7 +71,14 @@ DIRECT: dict[str, Any] = {
 """The bundle's ``[mcp_direct]``: the example policy's server, on the direct path (D98)."""
 
 
-def bundle_values(*, cache: bool = False, direct: bool = False) -> dict[str, Any]:
+CONNECTORS: dict[str, Any] = {"anchor": {"openshell_workspace": "default"}}
+"""The bundle's ``[connectors]``: the anchor claims' workspace alone, every other key its
+default."""
+
+
+def bundle_values(
+    *, cache: bool = False, direct: bool = False, connectors: dict[str, Any] | None = None
+) -> dict[str, Any]:
     secrets: dict[str, Any] = {
         "control": {"name": "test-control", "extra_files": ["s3-credentials"]},
         "workspace": {"name": "test-workspace"},
@@ -120,7 +127,12 @@ def bundle_values(*, cache: bool = False, direct: bool = False) -> dict[str, Any
         },
         "secrets": secrets,
         "network": network,
-        **({"mcp_direct": DIRECT} if direct else {}),
+        **({"mcp_direct": DIRECT} if direct or connectors is not None else {}),
+        **(
+            {"connectors": connectors, "sandboxes": {"namespace": "openshell-sandboxes"}}
+            if connectors is not None
+            else {}
+        ),
     }
 
 
@@ -173,14 +185,19 @@ def _private(path: Path, text: str) -> str:
 
 
 def site_values(
-    tmp_path: Path, *, cache: bool = False, domain: str | None = None, direct: bool = False
+    tmp_path: Path,
+    *,
+    cache: bool = False,
+    domain: str | None = None,
+    direct: bool = False,
+    connectors: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """A site file's values and every file it names, all synthetic; ``domain`` is the
     cluster's DNS domain, the default when None."""
     inputs = tmp_path / "inputs"
     inputs.mkdir()
     bundle = inputs / "bundle.toml"
-    bundle.write_text(toml.dumps(bundle_values(cache=cache, direct=direct)))
+    bundle.write_text(toml.dumps(bundle_values(cache=cache, direct=direct, connectors=connectors)))
     targets = (ROOT / "examples/openshell/targets.yaml").read_text()
     if cache:
         targets = targets.replace(
@@ -1401,3 +1418,146 @@ def test_the_manager_checks_the_policy_on_the_claim_the_bundle_gives_it(tmp_path
     assert {"name": "data", "persistentVolumeClaim": {"claimName": volumes.manager_claim}} in pod[
         "volumes"
     ]
+
+
+# Connector sandboxes (opt-in, docs/specs/connector-sandboxes.md, CS-21, CS-23, CS-26)
+
+
+def test_connectors_give_control_each_projects_registration_and_the_manager_its_sandboxes(
+    tmp_path,
+):
+    output = generate(tmp_path, connectors=CONNECTORS)
+    secrets = output / "secrets"
+    server = "crypto-research-mcp"
+    control = ControlSettings.model_validate_json((secrets / "control/control.json").read_text())
+    assert control.direct is None
+    assert control.canaries is None
+    connectors = control.connectors
+    assert connectors is not None
+    assert connectors.listen == "0.0.0.0:8445"
+    assert connectors.servers == (server,)
+    (crypto,) = connectors.projects.values()
+    assert set(connectors.projects) == {"crypto"}
+    # Control mints each project's token and keeps it, with its registration, in its memory
+    # volume, beside the runtime's.
+    memory = "/run/sandbox-science/runtime-credentials"
+    assert str(crypto.registration_file) == f"{memory}/connector-crypto.json"
+    assert str(crypto.token_file) == f"{memory}/connector-crypto.token"
+    assert crypto.servers == (server,)
+    assert connectors.canaries is not None
+    assert connectors.canaries.interval == 900
+    worker = load_worker(secrets / "worker/worker.toml")
+    (client,) = [client for client in worker.clients if client.name == "manager"]
+    assert client.binding_only
+    assert client.projects == ("crypto",)
+    manager = manager_settings.load(secrets / "runtime-manager/runtime-manager.json")
+    assert manager.mcp is None  # the runtime's sandbox has no MCP egress
+    assert manager.worker is not None
+    assert manager.worker.project == "crypto"
+    found = manager.connectors
+    assert found is not None
+    assert found.url == f"https://{NAME}-control.{NAMESPACE}.svc.cluster.local:8445"
+    assert found.projects == {"crypto": (server,)}
+    assert found.providers == ("crypto-research-mcp",)
+    assert found.anchor is not None
+    digest = hashlib.sha256(b"crypto").hexdigest()[:10]
+    assert found.anchor.claims == {
+        "crypto": (f"{NAME}-anchor-{digest}-a", f"{NAME}-anchor-{digest}-b")
+    }
+    assert found.anchor.mode == "pairs"
+    # The runtime's Kata class and node labels, and the connectors' own sizes (CS-32).
+    placement = found.placement
+    assert placement.runtime_class_name == "kata"
+    assert placement.node_selector == {
+        "test.example/kata-capable": "true",
+        "kubernetes.io/arch": "amd64",
+    }
+    assert placement.requests.model_dump() == {
+        "cpu_millicores": 100,
+        "memory_mib": 256,
+        "ephemeral_storage_mib": 256,
+    }
+    assert placement.limits.model_dump() == {
+        "cpu_millicores": 1000,
+        "memory_mib": 768,
+        "ephemeral_storage_mib": 512,
+    }
+    # The bundle the same file renders has the anchor claims the manager names.
+    items = render(load_bundle(tmp_path / "inputs/bundle.toml"))["items"]
+    claims = [
+        item["metadata"]["name"]
+        for item in cast(list[dict[str, Any]], items)
+        if item["kind"] == "PersistentVolumeClaim"
+    ]
+    assert set(found.anchor.claims["crypto"]) <= set(claims)
+
+
+def test_connectors_take_their_own_placement_from_the_site(tmp_path):
+    configured = CONNECTORS | {
+        "runtime_class_name": "kata-qemu",
+        "node_selector": {"test.example/connectors": "true"},
+        "requests": {"cpu_millicores": 200, "memory_mib": 300, "ephemeral_storage_mib": 300},
+        "limits": {"cpu_millicores": 500, "memory_mib": 600, "ephemeral_storage_mib": 600},
+    }
+    output = generate(tmp_path, connectors=configured)
+    manager = manager_settings.load(output / "secrets/runtime-manager/runtime-manager.json")
+    assert manager.connectors is not None
+    placement = manager.connectors.placement
+    assert placement.runtime_class_name == "kata-qemu"
+    assert placement.node_selector == {
+        "test.example/connectors": "true",
+        "kubernetes.io/arch": "amd64",
+    }
+    assert placement.limits.memory_mib == 600
+
+
+def test_a_one_project_site_moves_to_connectors_with_its_project_read_as_projects(tmp_path, capsys):
+    """The cluster's site names ``[mcp_direct] project``; with ``[connectors]`` added it is
+    read as ``projects = [project]``, said, and that project alone gets a connector sandbox."""
+    values = site_values(tmp_path, connectors=CONNECTORS)
+    values["projects"] = [
+        {"id": "baseline-2026-11d", "profile": "crypto-base", "sessions": ["main"]},
+        {"id": "notes", "profile": "minimal"},
+    ]
+    bundle = tmp_path / "inputs/bundle.toml"
+    document = tomllib.loads(bundle.read_text())
+    document["mcp_direct"]["project"] = "baseline-2026-11d"
+    bundle.write_text(toml.dumps(document))
+    site = site_file(tmp_path, values)
+    assert main(["check", "--config", str(bundle), "--site", str(site)]) == 0
+    err = capsys.readouterr().err
+    assert (
+        "notice: mcp_direct.project is read as projects = ['baseline-2026-11d']: write "
+        "projects, the projects that get connector sandboxes"
+    ) in err
+    assert (
+        "notice: [connectors] gives project baseline-2026-11d a connector sandbox with "
+        "crypto-research-mcp under the site's policy"
+    ) in err
+    assert "the runs of notes have no connector tools" in err
+    output = tmp_path / "out"
+    assert main(["site", "--config", str(site), "--output", str(output)]) == 0
+    control = ControlSettings.model_validate_json(
+        (output / "secrets/control/control.json").read_text()
+    )
+    assert control.connectors is not None
+    assert set(control.connectors.projects) == {"baseline-2026-11d"}
+    # Without [connectors] the same section keeps its one project on the direct path.
+    del document["connectors"]
+    bundle.write_text(toml.dumps(document))
+    direct = plan(*load(site))
+    control = ControlSettings.model_validate_json(direct["secrets/control/control.json"])
+    assert control.direct is not None
+    assert control.direct.project == "baseline-2026-11d"
+    assert control.connectors is None
+
+
+def test_connectors_for_a_project_the_site_lacks_are_refused(tmp_path):
+    values = site_values(tmp_path, connectors=CONNECTORS)
+    bundle = tmp_path / "inputs/bundle.toml"
+    document = tomllib.loads(bundle.read_text())
+    del document["mcp_direct"]["project"]
+    document["mcp_direct"]["projects"] = ["crypto", "elsewhere"]
+    bundle.write_text(toml.dumps(document))
+    with pytest.raises(BundleError, match="connector projects not of the site"):
+        plan(*load(site_file(tmp_path, values)))

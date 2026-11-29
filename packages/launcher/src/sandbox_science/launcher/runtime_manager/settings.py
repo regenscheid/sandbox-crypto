@@ -11,6 +11,11 @@ the token per request and uploads the model key without reading it.
 The model part of ``control.json`` (aliases, APIs, efforts, embedding and the image
 revision) comes from a copy of it, ``control_models_file``, so the runtime's settings
 are derived from what control itself runs with (KRB-19).
+
+With ``connectors``, the manager also owns a connector sandbox for each project named
+there (docs/specs/connector-sandboxes.md, CS-25): its Kata placement, the anchor claim
+each one mounts, and what its fence is compiled from beside the project's revisions in
+force, which the worker answers.
 """
 
 from __future__ import annotations
@@ -18,7 +23,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
-from typing import Annotated, Literal, Self
+from typing import Annotated, Final, Literal, Self
 from urllib.parse import urlsplit
 
 from pydantic import (
@@ -39,6 +44,14 @@ from sandbox_science.policy.model import Resources
 from sandbox_science.policy.openshell import OrchestratorTarget
 
 DEFAULT_STATE = Path("/var/lib/sandbox-science/runtime")
+ANCHOR_PATH: Final = "/sandbox/.anchor"
+"""Where a connector sandbox mounts its anchor claim, read-only: a mount under
+``/sandbox`` is what makes OpenShell 0.1.10 give a sandbox no workspace claim of its own."""
+ANCHOR_VOLUME: Final = "connector-anchor"
+"""The anchor's volume name in a connector sandbox's driver config (never OpenShell's
+reserved ``workspace``)."""
+MAX_CONNECTORS: Final = 32
+"""Projects one deployment gives connector sandboxes (docs/specs/connector-sandboxes.md, CS-1)."""
 DEFAULT_XDG_CONFIG_HOME = "/private/xdg"
 """Where the bundle mounts the CLI's gateway profile (``kubernetes_bundle.XDG``)."""
 _SETTINGS_BYTES = 64 * 1024
@@ -69,7 +82,10 @@ Origin = Annotated[str, Field(min_length=1, max_length=2048)]
 class WorkerLink(Contract):
     """The worker route that binds the runtime's sandbox in the policy middleware's store
     (``runtime_binding``): its origin, the CA that verifies it, an operator client's bearer
-    token and the project whose policy revision decides the sandbox."""
+    token and the project whose policy revision decides the sandbox. With connector
+    sandboxes, which the same client binds and reads the fence inputs of for each connector
+    project, ``project`` is the first of them, whose binding of an earlier runtime sandbox
+    the manager removes as it deletes it."""
 
     url: Origin
     ca_file: Path
@@ -99,10 +115,14 @@ class ManagerMcp(Contract):
     @field_validator("providers")
     @classmethod
     def _named(cls, value: tuple[str, ...]) -> tuple[str, ...]:
-        for name in value:
-            if re.fullmatch(r"[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?", name) is None:
-                raise ValueError("a provider is an OpenShell provider's name")
-        return value
+        return _providers(value)
+
+
+def _providers(value: tuple[str, ...]) -> tuple[str, ...]:
+    for name in value:
+        if re.fullmatch(r"[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?", name) is None:
+            raise ValueError("a provider is an OpenShell provider's name")
+    return value
 
 
 Label = Annotated[str, StringConstraints(pattern=r"^[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?$")]
@@ -162,6 +182,116 @@ class ManagerVolumes(Contract):
         if value is not None and "--" in value:
             raise ValueError("an OpenShell workspace's name holds no '--'")
         return value
+
+
+ConnectorProject = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")]
+
+
+class ManagerAnchor(Contract):
+    """The ready-made claims connector sandboxes mount read-only at ``ANCHOR_PATH``, so that
+    OpenShell makes no workspace claim for them (docs/specs/connector-sandboxes.md, CS-39):
+    ``pairs``, two read-write-once claims for each connector project, which its connectors
+    mount in turn, since a read-write-once claim a sandbox holds on one node cannot be
+    attached on another. The bundle renders them; the manager never creates or deletes
+    them."""
+
+    mode: Literal["pairs"] = "pairs"
+    """The claims' layout, one setting: ``pairs`` is the one built."""
+    claims: dict[ConnectorProject, tuple[Subdomain, Subdomain]] = Field(
+        min_length=1, max_length=MAX_CONNECTORS
+    )
+    """Each connector project's two claims, in the sandbox namespace, labelled attachable
+    for the instance's OpenShell workspace."""
+
+    @model_validator(mode="after")
+    def _distinct(self) -> Self:
+        names = [claim for pair in self.claims.values() for claim in pair]
+        if len(set(names)) != len(names):
+            raise ValueError("each anchor claim is one project's, the other of its pair another")
+        return self
+
+
+class ManagerConnectors(Contract):
+    """A connector sandbox for each project of ``projects`` (docs/specs/connector-
+    sandboxes.md, CS-25): its fence compiled at each creation from the project's policy
+    revision in force and its classification revisions in force, read through the worker,
+    the pool ceiling and targets, its servers' credential headers and the providers it
+    binds; its Kata placement and sizes; and its anchor claim, without which no connector
+    sandbox is made."""
+
+    url: Origin
+    """Control's connector listener (8445) on the control Service, as a connector reaches it."""
+    projects: dict[ConnectorProject, tuple[str, ...]] = Field(
+        min_length=1, max_length=MAX_CONNECTORS
+    )
+    """Each connector project and the servers the deployment's config names for it, before
+    its policy leaves any out (CS-22)."""
+    servers: dict[str, McpDirectServer] = Field(min_length=1, max_length=64)
+    ceiling_file: Path
+    targets_file: Path
+    providers: tuple[str, ...] = Field(default=(), max_length=16)
+    placement: KubernetesProfile
+    """The connector sandboxes' Kata placement, requests and limits."""
+    anchor: ManagerAnchor | None = None
+    """None only in a settings file no site would write: then no connector sandbox is made."""
+
+    @field_validator("url")
+    @classmethod
+    def _url(cls, value: str) -> str:
+        return _origin(value)
+
+    @field_validator("providers")
+    @classmethod
+    def _named(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        return _providers(value)
+
+    @model_validator(mode="after")
+    def _servers(self) -> Self:
+        for project, servers in self.projects.items():
+            unknown = sorted(set(servers) - set(self.servers))
+            if unknown or len(set(servers)) != len(servers):
+                raise ValueError(f"project {project}'s connector names servers of servers, once")
+        if self.anchor is not None and set(self.anchor.claims) != set(self.projects):
+            raise ValueError("connectors.anchor.claims names the two claims of each project")
+        return self
+
+
+def anchor_claims(connectors: ManagerConnectors, project: str) -> tuple[str, str]:
+    """``project``'s two anchor claims, which its connector sandboxes mount in turn. Raises
+    LauncherError without them, so that no connector ever gets a workspace claim of
+    OpenShell's own."""
+    anchor = connectors.anchor
+    if anchor is None or project not in anchor.claims:
+        raise LauncherError(
+            "connector sandboxes need their anchor claims (connectors.anchor): without them "
+            "OpenShell would give each its own workspace claim; no connector is made"
+        )
+    return anchor.claims[project]
+
+
+def connector_driver_config(connectors: ManagerConnectors, project: str, claim: str) -> str:
+    """The driver config of every connector sandbox the manager makes, and the only place it
+    is made: the connectors' Kata placement and sizes, and ``claim``, one of ``project``'s
+    two anchor claims, mounted read-only at ``ANCHOR_PATH``, which keeps OpenShell from
+    giving the sandbox a workspace claim of its own, the gateway's default size in its
+    class. Refused without the anchor claims, or for a claim not the project's, so that no
+    connector ever gets such a claim."""
+    if claim not in anchor_claims(connectors, project):
+        raise LauncherError(
+            f"{claim} is not one of project {project}'s anchor claims; no connector is made"
+        )
+    document = json.loads(connectors.placement.driver_json(Resources()))
+    kubernetes = document["kubernetes"]
+    kubernetes["containers"]["agent"]["volume_mounts"] = [
+        {"name": ANCHOR_VOLUME, "mount_path": ANCHOR_PATH, "read_only": True}
+    ]
+    kubernetes["volumes"] = [
+        {
+            "name": ANCHOR_VOLUME,
+            "persistent_volume_claim": {"claim_name": claim, "read_only": True},
+        }
+    ]
+    return json.dumps(document, sort_keys=True, separators=(",", ":"))
 
 
 class ControlModels(BaseModel):
@@ -247,6 +377,10 @@ class RuntimeManagerSettings(Contract):
     the sandbox, and the policy middleware refuses its MCP requests (``sandbox_unbound``)."""
     mcp: ManagerMcp | None = None
     """The direct MCP path (D98): needs ``worker``, which binds the sandbox."""
+    connectors: ManagerConnectors | None = None
+    """Connector sandboxes, one for each project that gets connectors, in place of ``mcp``:
+    the runtime's sandbox then has no MCP egress, provider, project label or binding (CS-8).
+    Needs ``worker``, which binds each connector sandbox and reads its fence inputs."""
     volumes: ManagerVolumes | None = None
     """When given, the manager deletes its runtime's old workspace volumes and checks room
     before each create (``volumes``); without it, it uses no Kubernetes API."""
@@ -274,6 +408,10 @@ class RuntimeManagerSettings(Contract):
     def _bound(self) -> Self:
         if self.mcp is not None and self.worker is None:
             raise ValueError("the direct MCP path needs the worker link that binds the sandbox")
+        if self.connectors is not None and self.worker is None:
+            raise ValueError("connector sandboxes need the worker link that binds them")
+        if self.connectors is not None and self.mcp is not None:
+            raise ValueError("connector sandboxes replace the direct path: name one")
         return self
 
     @model_validator(mode="after")

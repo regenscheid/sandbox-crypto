@@ -10,7 +10,11 @@ again, as each lab's is, gets the provider without the owner. With ``--from-envi
 instead of ENV_FILE (and ``--profile`` optional), it reads the two values from its own
 environment, where the Kubernetes bundle's runtime manager Pod puts them from the Secret
 its ``[mcp_direct] provider_secret`` names, in an init container of its own
-(docs/KUBERNETES-PREP.md); the rest is the same. ``sandbox-science up``
+(docs/KUBERNETES-PREP.md); the rest is the same. With ``--refresh-marker PATH``, which
+that init container is given, it creates a provider the gateway lacks, but updates an
+existing one only while ``PATH`` is there, the runtime manager's ``request
+refresh-provider``, and then renames ``PATH`` to ``REFRESHED`` beside it: an update
+disconnects every sandbox the provider is attached to. ``sandbox-science up``
 runs it in a process of its own when ``[mcp_direct] provider_env_file`` is set and the
 provider is missing, or with ``--refresh-provider``; the launcher never opens the file.
 It:
@@ -27,7 +31,8 @@ It:
 4. reads the two values from it;
 5. imports the provider profile PROFILE, after ``lint``, if the gateway has no
    ``cloudflare-access`` profile yet;
-6. creates the provider, or updates it with ``--wait`` if it exists.
+6. creates the provider, or updates it with ``--wait`` if it exists (with
+   ``--refresh-marker``, only when asked).
 
 The values are secrets. They reach one child only, ``openshell provider create`` or
 ``update``, through that child's environment (``--credential KEY`` without ``=VALUE``
@@ -75,6 +80,8 @@ REFUSED_VARIABLES: Final = ("FAKE_", "LD_")
 """Variables the helper will not run with: the tests' stand-ins record calls through
 ``FAKE_*``, and ``LD_*`` loads code into the child that gets the values."""
 PR_SET_DUMPABLE: Final = 4
+REFRESHED: Final = "provider-refreshed.json"
+"""What ``--refresh-marker`` becomes once the provider was updated or created, beside it."""
 _COMMENT = re.compile(r"[ \t]+#")
 BLANK: Final = " \t"
 """The spaces a line or value may have around it; any other is a control character."""
@@ -390,10 +397,34 @@ def from_environment(environment: Mapping[str, str]) -> dict[str, str]:
     return found
 
 
-def register(env_file: Path | None, profile: Path | None, *, provider: str, cli: str) -> str:
+def _asked(marker: Path | None) -> bool:
+    """Whether ``marker`` asks for an update: a regular file, never followed if a link."""
+    if marker is None:
+        return False
+    try:
+        return stat.S_ISREG(marker.lstat().st_mode)
+    except FileNotFoundError:
+        return False
+
+
+def _answered(marker: Path | None) -> None:
+    """The request ``marker`` made, answered: renamed to ``REFRESHED`` beside it."""
+    if marker is not None and _asked(marker):
+        os.replace(marker, marker.with_name(REFRESHED))
+
+
+def register(
+    env_file: Path | None,
+    profile: Path | None,
+    *,
+    provider: str,
+    cli: str,
+    refresh: Path | None = None,
+) -> str:
     """Register ``provider`` from ``env_file``, or with none from the process's environment
     (``from_environment``); what was done. Without ``profile``, the gateway must have the
-    provider's profile already."""
+    provider's profile already. With ``refresh``, an existing provider is updated only while
+    that marker is there, which it then answers (``_answered``)."""
     check_environment(os.environ)
     openshell = OpenShell(check_cli(cli))
     values = parse(read(env_file)) if env_file is not None else from_environment(os.environ)
@@ -413,11 +444,18 @@ def register(env_file: Path | None, profile: Path | None, *, provider: str, cli:
             raise RegistrationError(f"openshell provider profile import failed: {said}")
     credentials = [option for key in KEYS for option in ("--credential", key)]
     if provider in provider_names(openshell.json("provider", "list")):
+        if refresh is not None and not _asked(refresh):
+            return (
+                f"the OpenShell provider {provider} exists; it is updated only on the runtime "
+                "manager's request refresh-provider"
+            )
         openshell.registered(["provider", "update", provider, *credentials, "--wait"], values)
+        _answered(refresh)
         return f"updated the OpenShell provider {provider} from {source}"
     openshell.registered(
         ["provider", "create", "--name", provider, "--type", TYPE, *credentials], values
     )
+    _answered(refresh)
     return f"created the OpenShell provider {provider} from {source}"
 
 
@@ -436,6 +474,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--profile", type=Path, help="cloudflare-access.yaml; needed with a file")
     parser.add_argument("--openshell", required=True, help="the OpenShell CLI's absolute path")
     parser.add_argument("--provider", default=PROVIDER)
+    parser.add_argument(
+        "--refresh-marker",
+        type=Path,
+        help="update an existing provider only while this file asks for it, then answer it",
+    )
     args = parser.parse_args(argv)
     if (args.env_file is None) != args.from_environment:
         parser.error("give the owner's file or --from-environment, not both or neither")
@@ -443,7 +486,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--profile is needed with the owner's file")
     try:
         harden()
-        said = register(args.env_file, args.profile, provider=args.provider, cli=args.openshell)
+        said = register(
+            args.env_file,
+            args.profile,
+            provider=args.provider,
+            cli=args.openshell,
+            refresh=args.refresh_marker,
+        )
     except RegistrationError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

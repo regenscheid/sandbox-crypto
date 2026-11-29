@@ -26,6 +26,7 @@ from pydantic_core import ErrorDetails, PydanticCustomError
 from sandbox_science.contracts import project_id_label_problem
 from sandbox_science.policy.floor import MAX_OWNER_ADDRESSES
 from sandbox_science.policy.hosts import IPNetwork, parse_network
+from sandbox_science.policy.kubernetes import KubernetesResources
 
 from .kubernetes_models import ModelCatalog
 
@@ -292,8 +293,16 @@ class Egress(Model):
     ports: Annotated[tuple[Port, ...], Field(min_length=1, max_length=16)]
 
 
-_REPORTED = frozenset(("network_address", "cidr_overlap"))
+_REPORTED = frozenset(("network_address", "cidr_overlap", "bundle_rule"))
 """Validation errors ``load`` reports by location and rule: their messages carry no value."""
+
+
+def _rule(message: str) -> PydanticCustomError:
+    """A rule across the bundle's sections, which ``load`` reports in its own words: a
+    message that names locations and keys, never a value given."""
+    return PydanticCustomError("bundle_rule", "{message}", {"message": message})
+
+
 MAX_CLUSTER_CIDRS = 8
 """Pod or Service CIDRs a cluster declares: a dual-stack cluster has two of each."""
 
@@ -815,17 +824,31 @@ _HEADER = r"^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,128}$"
 _VARIABLE = r"^[A-Za-z_][A-Za-z0-9_]{0,127}$"
 _SERVER = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 _PROJECT = r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+DEFAULT_CONNECTORS = 8
+"""Projects a site gives connector sandboxes by default (docs/specs/connector-sandboxes.md,
+CS-1), until the cluster's qualification measures their cost."""
+MAX_CONNECTORS = 32
+"""The most projects a site may give connector sandboxes."""
 
 
 class McpDirectServer(Model):
-    """A server the agent runtime's direct client reaches: its credential headers, each the
-    variable in the runtime's sandbox that holds its provider's placeholder. Its URL is the
-    project policy's."""
+    """A server the agent runtime's direct client reaches, or with ``[connectors]`` each
+    connector sandbox it is named for: its credential headers, each the variable in the
+    sandbox that holds its provider's placeholder. Its URL is the project policy's."""
 
     credentials: dict[
         Annotated[str, StringConstraints(pattern=_HEADER)],
         Annotated[str, StringConstraints(pattern=_VARIABLE)],
     ] = Field(default_factory=dict, max_length=16)
+    projects: (
+        Annotated[
+            tuple[Annotated[str, StringConstraints(pattern=_PROJECT)], ...],
+            Field(min_length=1, max_length=MAX_CONNECTORS),
+        ]
+        | None
+    ) = None
+    """With ``[connectors]``, the connector projects this server is for, a narrowing of
+    ``[mcp_direct] projects``; by default every one."""
 
 
 class McpCanaries(Model):
@@ -853,7 +876,18 @@ class McpDirect(Model):
     --from-env-file=<path>``, docs/KUBERNETES-PREP.md) in an init container of its own,
     and attaches it to the runtime's sandbox."""
 
-    project: Annotated[str, StringConstraints(pattern=_PROJECT)]
+    project: Annotated[str, StringConstraints(pattern=_PROJECT)] | None = None
+    """The one project of the direct path; with ``[connectors]``, read as ``projects =
+    [project]``, with a notice to write ``projects``."""
+    projects: (
+        Annotated[
+            tuple[Annotated[str, StringConstraints(pattern=_PROJECT)], ...],
+            Field(min_length=1, max_length=MAX_CONNECTORS),
+        ]
+        | None
+    ) = None
+    """With ``[connectors]``, the projects that get connector sandboxes, each a site project
+    (docs/specs/connector-sandboxes.md, CS-21)."""
     servers: dict[Annotated[str, StringConstraints(pattern=_PROJECT)], McpDirectServer] = Field(
         min_length=1, max_length=64
     )
@@ -873,12 +907,100 @@ class McpDirect(Model):
 
     @model_validator(mode="after")
     def indexed(self) -> Self:
-        problem = project_id_label_problem(self.project)
-        if problem is not None:
-            raise ValueError(f"{problem}; this project cannot use [mcp_direct]")
+        if self.project is not None and self.projects is not None:
+            raise _rule("mcp_direct names its projects in projects: leave project out")
+        named = self.projects or ((self.project,) if self.project is not None else ())
+        if len(set(named)) != len(named):
+            raise _rule("mcp_direct.projects lists a project once")
+        for project in named:
+            problem = project_id_label_problem(project)
+            if problem is not None:
+                raise ValueError(f"{problem}; this project cannot use [mcp_direct]")
+        for name, server in self.servers.items():
+            if set(server.projects or ()) - set(named):
+                raise _rule(
+                    f"mcp_direct.servers.{name}.projects names a project mcp_direct does not"
+                )
         for key in (*self.about, *(self.index or ())):
             if key.partition("/")[0] not in self.servers:
                 raise ValueError("mcp_direct.about and index name one of mcp_direct.servers")
+        return self
+
+    def named(self) -> tuple[str, ...]:
+        """The projects it names: ``projects``, else its one ``project``."""
+        return self.projects or ((self.project,) if self.project is not None else ())
+
+
+CONNECTOR_REQUESTS = KubernetesResources(
+    cpu_millicores=100, memory_mib=256, ephemeral_storage_mib=256
+)
+"""A connector sandbox's requests by default (docs/specs/connector-sandboxes.md, CS-32)."""
+CONNECTOR_LIMITS = KubernetesResources(
+    cpu_millicores=1000, memory_mib=768, ephemeral_storage_mib=512
+)
+"""A connector sandbox's limits by default: its client holds at most 64 MiB of answers."""
+
+
+class ConnectorAnchor(Model):
+    """The ready-made claims connector sandboxes mount read-only under ``/sandbox``, so that
+    OpenShell gives them no workspace claim of their own: one of the gateway's default size
+    in its class, which each replacement would leave Released. Each connector project has
+    two read-write-once claims, which its connectors mount in turn: a replacement mounts
+    the one its predecessor does not hold, since a read-write-once claim a sandbox holds on
+    one node cannot be attached on another. The bundle renders them in the sandbox
+    namespace, labelled attachable for the instance's OpenShell workspace, as OpenShell's
+    resource admission requires of a claim a sandbox names; the runtime manager never
+    creates or deletes them."""
+
+    openshell_workspace: Name
+    """The instance's OpenShell workspace, which the claims'
+    ``openshell.ai/sandbox-attachable-workspace`` label names."""
+    storage_class: Name | None = None
+    """The claims' class; by default the cluster's default class. An ordinary replicated
+    class that any node can attach: not one that keeps a claim's data on one node."""
+    size: Annotated[str, StringConstraints(pattern=r"^[0-9]{1,9}(?:Mi|Gi)$")] = "64Mi"
+    mode: Literal["pairs"] = "pairs"
+    """The claims' layout: ``pairs``, two for each connector project, the one built."""
+
+    @field_validator("openshell_workspace")
+    @classmethod
+    def one_segment(cls, workspace: str) -> str:
+        if "--" in workspace:
+            raise ValueError("connectors.anchor.openshell_workspace holds no '--'")
+        return workspace
+
+
+class Connectors(Model):
+    """Connector sandboxes in the cluster (opt-in, docs/specs/connector-sandboxes.md): each
+    project ``[mcp_direct] projects`` names gets a connector sandbox of its own, which the
+    runtime manager owns and makes through the OpenShell gateway, compiled from that
+    project's policy revision in force, and the agent runtime's sandbox makes no MCP request.
+    Absent, ``[mcp_direct]`` keeps its one project on the direct path."""
+
+    max: Annotated[int, Field(strict=True, ge=1, le=MAX_CONNECTORS)] = DEFAULT_CONNECTORS
+    """At most this many projects get connector sandboxes (CS-1)."""
+    runtime_class_name: (
+        Annotated[str, StringConstraints(pattern=r"^kata(?:-[a-z0-9]+)*$")] | None
+    ) = None
+    """The connector sandboxes' Kata RuntimeClass; by default the agent runtime's."""
+    node_selector: dict[str, str] | None = Field(default=None, max_length=31)
+    """The node labels they need besides amd64; by default the agent runtime's."""
+    requests: KubernetesResources = CONNECTOR_REQUESTS
+    limits: KubernetesResources = CONNECTOR_LIMITS
+    anchor: ConnectorAnchor | None = None
+    """Required: without it OpenShell would give every connector sandbox a workspace claim
+    of its own."""
+
+    @model_validator(mode="after")
+    def anchored(self) -> Self:
+        if self.anchor is None:
+            raise _rule(
+                "[connectors] needs [connectors.anchor], the claims connector sandboxes "
+                "mount: without them OpenShell would give each a workspace claim of its own"
+            )
+        for field in KubernetesResources.model_fields:
+            if getattr(self.requests, field) > getattr(self.limits, field):
+                raise _rule(f"connectors.requests.{field} exceeds its limit")
         return self
 
 
@@ -906,6 +1028,8 @@ class BundleConfig(Model):
     """Absent, no alert rules are rendered."""
     mcp_direct: McpDirect | None = None
     """Absent, the agent runtime makes no MCP request."""
+    connectors: Connectors | None = None
+    """Absent, ``[mcp_direct]`` serves its one project on the direct path."""
     checkpoint: Checkpoint | None = None
     """Absent, no checkpoint Job can be rendered and the pool does not reach the store."""
     image_pull_secret: Name = "ghcr-pull"  # noqa: S105 - a Secret's name, not a value
@@ -957,6 +1081,71 @@ class BundleConfig(Model):
                         {"location": location, "where": where},
                     )
         return self
+
+    @model_validator(mode="after")
+    def connector_projects_named(self) -> Self:
+        """``[mcp_direct]`` names one project on the direct path; with ``[connectors]`` the
+        projects that get connector sandboxes (CS-21), whose anchor claims are in the sandbox
+        namespace."""
+        direct = self.mcp_direct
+        if self.connectors is None:
+            if direct is not None and (
+                direct.project is None
+                or direct.projects is not None
+                or any(server.projects is not None for server in direct.servers.values())
+            ):
+                raise _rule(
+                    "mcp_direct names its one project in project on the direct path; "
+                    "projects, and a server's projects, need [connectors]"
+                )
+            return self
+        if direct is None:
+            raise _rule("[connectors] needs [mcp_direct], the servers and their projects")
+        if self.sandboxes is None:
+            raise _rule("[connectors] needs [sandboxes]: its anchor claims are in that namespace")
+        if not direct.named():
+            raise _rule("with [connectors], mcp_direct.projects names the projects that get them")
+        if len(direct.named()) > self.connectors.max:
+            raise _rule("mcp_direct names more connector projects than connectors.max allows")
+        return self
+
+    def connector_projects(self) -> tuple[str, ...]:
+        """The projects that get connector sandboxes: none without ``[connectors]``."""
+        if self.connectors is None or self.mcp_direct is None:
+            return ()
+        return self.mcp_direct.named()
+
+    def connector_servers(self, project: str) -> tuple[str, ...]:
+        """The ``[mcp_direct.servers]`` named for ``project``'s connector, before its policy
+        leaves any out (CS-22)."""
+        direct = self.mcp_direct
+        if direct is None or project not in self.connector_projects():
+            return ()
+        return tuple(
+            name
+            for name, server in direct.servers.items()
+            if server.projects is None or project in server.projects
+        )
+
+    def connector_notice(self) -> str | None:
+        """What ``site`` says of an older ``[mcp_direct] project`` with ``[connectors]``,
+        which it reads as ``projects``, so that nothing widens without the file naming it."""
+        direct = self.mcp_direct
+        if self.connectors is None or direct is None or direct.project is None:
+            return None
+        return (
+            f"mcp_direct.project is read as projects = [{direct.project!r}]: write projects, "
+            "the projects that get connector sandboxes"
+        )
+
+    def mcp_project(self) -> str | None:
+        """The project the workspace's MCP services view shows: the direct path's, or the
+        first connector project, until the workspace shows each project's own services."""
+        direct = self.mcp_direct
+        if direct is None:
+            return None
+        named = direct.named()
+        return named[0] if named else None
 
     @model_validator(mode="after")
     def checkpoint_namespace(self) -> Self:
@@ -1057,7 +1246,7 @@ def load(path: Path) -> BundleConfig:
 
 def _reported(error: ErrorDetails) -> str:
     """A reported error with its location: a rule across fields names them in its message."""
-    if error["type"] == "cidr_overlap":
+    if error["type"] in ("cidr_overlap", "bundle_rule"):
         return error["msg"]
     where = ".".join(str(part) for part in error["loc"])
     return f"{where}: {error['msg']}"

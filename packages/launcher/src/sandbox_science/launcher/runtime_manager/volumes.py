@@ -85,6 +85,7 @@ from sandbox_science.policy.kubernetes import KubernetesProfile
 
 from .cluster import Cluster, ClusterError
 from .records import (
+    MAX_RUNTIMES,
     History,
     NodeRoom,
     RuntimeHistory,
@@ -100,6 +101,9 @@ RUNTIME_SANDBOX = re.compile(r"ss-orch-[0-9a-f]{10}")
 """A runtime sandbox's name (``manager.NAME``)."""
 CLAIM_PREFIX = "workspace-"
 """OpenShell's workspace claim of a sandbox is ``workspace-<workspace>--<sandbox>``."""
+CONNECTOR_CLAIM = re.compile(r"workspace-[a-z0-9](?:[-a-z0-9]*[a-z0-9])?--ss-conn-[0-9a-f]{10}")
+"""OpenShell's workspace claim of a connector sandbox, which a connector never gets: it
+mounts its anchor claim under ``/sandbox`` (docs/specs/connector-sandboxes.md, CS-39)."""
 LOW_ROOM = 2
 """A node the runtime may run on with room for fewer more runtime volumes than this is noted."""
 ROOM_WAIT = 60.0
@@ -633,9 +637,22 @@ def refusal(report: VolumeReport, action: str) -> str:
     )
 
 
+def connector_claims(seen: Look) -> tuple[str, ...]:
+    """The workspace claims of connector sandboxes a look found, which none should have."""
+    return tuple(
+        sorted(name for claim in seen.claims if CONNECTOR_CLAIM.fullmatch(name := _name(claim)))
+    )[:MAX_RUNTIMES]
+
+
 def attention(report: VolumeReport) -> str | None:
     """What of a report needs the operator's attention, for the ``volumes`` note."""
     said: list[str] = []
+    if report.connector_claims:
+        said.append(
+            "error: OpenShell gave connector sandboxes workspace claims of their own, which "
+            "a connector must never get (each mounts its anchor claim instead): "
+            + ", ".join(report.connector_claims)
+        )
     if report.error is not None:
         said.append(f"the runtime's volumes could not be looked at: {report.error}")
     if report.blocked is not None and report.pending:
@@ -826,6 +843,7 @@ class RuntimeVolumes:
         older = f"older than the {self.settings.keep} kept"
         return VolumeReport(
             at=now,
+            connector_claims=connector_claims(seen),
             current=found.volume if found is not None else None,
             size=size,
             deleted=lines([(row, f"a previous runtime volume {older}") for row in deleted]),
@@ -913,6 +931,11 @@ class RuntimeVolumes:
         what it kept and why, and room when it changed since the last look."""
         if report.error is not None:
             self.say(f"runtime volumes: the look failed: {report.error}")
+        if report.connector_claims:
+            self.say(
+                "error: connector sandboxes have workspace claims of OpenShell's own: "
+                + ", ".join(report.connector_claims)
+            )
         if delete and report.error is None:
             self.say(
                 f"runtime volumes: {len(report.deleted)} deleted, {len(report.kept)} kept,"

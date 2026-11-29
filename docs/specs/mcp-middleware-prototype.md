@@ -68,7 +68,7 @@ The proxy ran as built and stayed the default until then; it retired on 2026-10-
 
 ## Where the client runs, binaries and canaries
 
-*Proposed 2026-11-28, not decided:* the client moves to a connector sandbox of each project, which control chooses by the attempt's record, and the capabilities below run on that sandbox's channel ([connector sandboxes](connector-sandboxes.md)). It is built on a host (lane C4); until the Kubernetes runtime manager owns connector sandboxes (lane C5), this section describes a Kubernetes deployment's behavior.
+*Proposed 2026-11-28, not decided:* the client moves to a connector sandbox of each project, which control chooses by the attempt's record, and the capabilities below run on that sandbox's channel ([connector sandboxes](connector-sandboxes.md)). It is built on a host (lane C4), and in Kubernetes with `[connectors]`, off by default; without it, this section describes a Kubernetes deployment's behavior.
 
 *As built 2026-10-26:* in the confined runtime the direct client runs in the agent runtime's sandbox, as this spec framed it: that is where OpenShell's proxy is, where the provider's placeholders are attached and where the compiled `protocol: mcp` endpoints admit the runtime's interpreter. The trusted host has none of these, and gets none: no MCP credential or placeholder reaches it, as none reached it through the proxy. Two capabilities of the confinement's catalog ([confinement](orchestrator-confinement.md#capability-operations)) carry what the host still needs:
 

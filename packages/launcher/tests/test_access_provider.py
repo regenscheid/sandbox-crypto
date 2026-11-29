@@ -226,6 +226,52 @@ def test_in_the_cluster_the_values_come_from_the_environment_and_reach_one_comma
     assert not leaked(said.out + said.err)
 
 
+def test_in_the_cluster_an_existing_provider_is_updated_only_when_the_manager_asked(
+    openshell: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """With ``--refresh-marker``, as the manager Pod's init container runs it at each start:
+    a provider the gateway lacks is created, an existing one is left alone, since an update
+    disconnects every sandbox it is attached to, until the manager's ``request
+    refresh-provider`` asks, which the update then answers."""
+    for key, value in BOTH.items():
+        monkeypatch.setenv(key, value)
+    state = tmp_path / "runtime"
+    state.mkdir(mode=0o700)
+    marker = state / "provider-refresh.json"
+    argv = [
+        "--from-environment",
+        "--openshell",
+        str(openshell.cli()),
+        "--refresh-marker",
+        str(marker),
+    ]
+    openshell.has([], ["cloudflare-access"])
+    assert access_provider.main(argv) == 0
+    assert openshell.steps()[-1].startswith("openshell provider create")
+    openshell.has(["crypto-research-mcp"], ["cloudflare-access"])
+    before = len(openshell.steps())
+    assert access_provider.main(argv) == 0
+    assert len(openshell.steps()) == before  # no update, nothing at all
+    assert "updated only on the runtime manager's request" in capsys.readouterr().out
+    # A link in the marker's place asks for nothing.
+    (state / "elsewhere").write_text("{}")
+    marker.symlink_to(state / "elsewhere")
+    assert access_provider.main(argv) == 0
+    assert len(openshell.steps()) == before
+    marker.unlink()
+    marker.write_text('{"requested_at": "2026-11-29T00:00:00+00:00"}\n')
+    assert access_provider.main(argv) == 0
+    assert openshell.steps()[-1].startswith("openshell provider update crypto-research-mcp")
+    only_the_registration_had_them(openshell.called()[-2:], "update")
+    assert not marker.exists()
+    assert (state / access_provider.REFRESHED).exists()
+    said = capsys.readouterr()
+    assert not leaked(said.out + said.err)
+
+
 def test_in_the_cluster_a_missing_value_or_profile_is_refused(
     openshell: Any, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

@@ -18,13 +18,18 @@ from aiohttp.test_utils import BaseTestServer, TestServer
 from pydantic import ValidationError
 
 from sandbox_science.orchestrator.confinement.credentials import (
+    CONNECTOR_JOURNAL,
     JOURNAL,
     KEPT_ISSUES,
+    ConnectorCredentials,
+    ConnectorFiles,
     CredentialsError,
     Issued,
     RuntimeCredentials,
 )
 from sandbox_science.orchestrator.confinement.server import (
+    ConnectorAccessSettings,
+    ConnectorProject,
     ControlSettings,
     create_app,
     private_token,
@@ -460,3 +465,274 @@ async def test_unreadable_manager_digest_prevents_startup(
     with pytest.raises(ValueError, match="invalid shape"):
         async with TestServer(create_app(configured_settings)):
             pass
+
+
+# Connector tokens (docs/specs/connector-sandboxes.md, CS-10): issued to the runtime manager
+# per project, never refused while a connector is connected or draining.
+
+CONNECTOR_PROJECTS = ("crypto", "lattice")
+SERVERS = ("papers", "eprint")
+THIRD = "c" * 32
+
+
+def connector_files(directory: Path) -> dict[str, ConnectorFiles]:
+    memory = directory / "memory"
+    return {
+        project: ConnectorFiles(
+            memory / f"connector-{project}.json", memory / f"connector-{project}.token", SERVERS
+        )
+        for project in CONNECTOR_PROJECTS
+    }
+
+
+def connector_credentials(directory: Path) -> ConnectorCredentials:
+    """A started issuer; a second call on the same directory is a control restart."""
+    issuer = ConnectorCredentials(
+        directory / "state" / CONNECTOR_JOURNAL, connector_files(directory)
+    )
+    issuer.start()
+    return issuer
+
+
+def registered(directory: Path, project: str) -> dict[str, object] | None:
+    path = connector_files(directory)[project].registration
+    return json.loads(path.read_text()) if path.exists() else None
+
+
+def digest(token: str | None) -> str | None:
+    return hashlib.sha256(token.encode()).hexdigest() if token is not None else None
+
+
+def test_a_connector_token_is_registered_by_its_digest_and_its_request_replays(
+    tmp_path: Path,
+) -> None:
+    issuer = connector_credentials(tmp_path)
+    issued = issuer.issue(FIRST, "crypto", ("papers",))
+    assert issued.project == "crypto"
+    assert issued.token is not None
+    assert len(issued.token) == 64
+    assert registered(tmp_path, "crypto") == {
+        "token_sha256": digest(issued.token),
+        "servers": ["papers"],
+    }
+    files = connector_files(tmp_path)["crypto"]
+    assert private_token(files.token) == issued.token
+    for path in (files.registration, files.token, tmp_path / "state" / CONNECTOR_JOURNAL):
+        assert path.stat().st_mode & 0o777 == 0o600
+    journal = (tmp_path / "state" / CONNECTOR_JOURNAL).read_text()
+    assert issued.token not in journal
+    assert hashlib.sha256(issued.token.encode()).hexdigest() in journal
+    # A retry of the latest request, its values unused, gets the same token.
+    assert issuer.issue(FIRST, "crypto", ("papers",)) == issued
+    with pytest.raises(CredentialsError) as other:
+        issuer.issue(FIRST, "crypto", ("eprint",))
+    assert other.value.kind == "invalid_request"
+
+
+def test_one_projects_connector_issue_never_touches_anothers(tmp_path: Path) -> None:
+    issuer = connector_credentials(tmp_path)
+    crypto = issuer.issue(FIRST, "crypto", ("papers",))
+    lattice = issuer.issue(SECOND, "lattice", SERVERS)
+    following = issuer.issue(THIRD, "crypto", ("papers",))
+    assert following.token not in (crypto.token, lattice.token)
+    assert registered(tmp_path, "crypto") == {
+        "token_sha256": digest(following.token),
+        "servers": ["papers"],
+    }
+    # Lattice's registration, and its replay, are its own.
+    assert registered(tmp_path, "lattice") == {
+        "token_sha256": digest(lattice.token),
+        "servers": list(SERVERS),
+    }
+    assert issuer.issue(SECOND, "lattice", SERVERS) == lattice
+    with pytest.raises(CredentialsError) as older:
+        issuer.issue(FIRST, "crypto", ("papers",))
+    assert older.value.kind == "superseded"
+
+
+def test_a_project_left_with_no_server_is_registered_with_none_and_no_token(
+    tmp_path: Path,
+) -> None:
+    issuer = connector_credentials(tmp_path)
+    issuer.issue(FIRST, "crypto", ("papers",))
+    none = issuer.issue(SECOND, "crypto", ())
+    assert none.token is None
+    assert registered(tmp_path, "crypto") == {"token_sha256": None, "servers": []}
+    assert not connector_files(tmp_path)["crypto"].token.exists()
+    assert issuer.issue(SECOND, "crypto", ()) == none
+
+
+def test_control_start_unregisters_every_connector_project(tmp_path: Path) -> None:
+    issued = connector_credentials(tmp_path).issue(FIRST, "crypto", ("papers",))
+    restarted = connector_credentials(tmp_path)
+    files = connector_files(tmp_path)["crypto"]
+    # Down until the manager asks again: its connector's token is revoked with the runtime's.
+    assert not files.registration.exists()
+    assert not files.token.exists()
+    with pytest.raises(CredentialsError) as superseded:
+        restarted.issue(FIRST, "crypto", ("papers",))
+    assert superseded.value.kind == "superseded"
+    fresh = restarted.issue(SECOND, "crypto", ("papers",))
+    assert fresh.token != issued.token
+    assert registered(tmp_path, "crypto") == {
+        "token_sha256": digest(fresh.token),
+        "servers": ["papers"],
+    }
+
+
+def test_a_changed_registration_ends_the_replay_of_its_token(tmp_path: Path) -> None:
+    issuer = connector_credentials(tmp_path)
+    issuer.issue(FIRST, "crypto", ("papers",))
+    connector_files(tmp_path)["crypto"].registration.unlink()
+    with pytest.raises(CredentialsError) as superseded:
+        issuer.issue(FIRST, "crypto", ("papers",))
+    assert superseded.value.kind == "superseded"
+
+
+@pytest.mark.parametrize(
+    ("project", "servers"), [("other", ()), ("crypto", ("elsewhere",)), ("crypto", ("papers",) * 2)]
+)
+def test_a_connector_request_names_a_project_and_servers_control_issues_for(
+    tmp_path: Path, project: str, servers: tuple[str, ...]
+) -> None:
+    issuer = connector_credentials(tmp_path)
+    with pytest.raises(CredentialsError) as refused:
+        issuer.issue(FIRST, project, servers)
+    assert refused.value.kind == "invalid_request"
+    assert registered(tmp_path, "crypto") is None
+
+
+def connector_control(directory: Path, worker: str, port: int, listen: int) -> ControlSettings:
+    files = connector_files(directory)
+    projects = {
+        project: ConnectorProject(
+            registration_file=found.registration, token_file=found.token, servers=SERVERS
+        )
+        for project, found in files.items()
+    }
+    return configured(
+        directory,
+        worker,
+        port,
+        projects=CONNECTOR_PROJECTS,
+        connectors=ConnectorAccessSettings(
+            listen=f"127.0.0.1:{listen}", servers=SERVERS, projects=projects
+        ),
+    )
+
+
+async def ask_connector(
+    client: aiohttp.ClientSession, manager: str, body: object, token: str = MANAGER
+) -> tuple[int, dict[str, object] | None]:
+    async with client.post(
+        manager + "/connectors/credentials",
+        data=body if isinstance(body, str) else json.dumps(body),
+        headers={"Authorization": "Bearer " + token},
+    ) as reply:
+        parsed = await reply.json() if reply.content_type == "application/json" else None
+        return reply.status, parsed
+
+
+async def test_the_manager_listener_issues_connector_tokens_never_409(
+    tmp_path: Path, unused_tcp_port_factory: Callable[[], int]
+) -> None:
+    """CS-10 over the real control service: a project's token opens its connection, the
+    next one is issued while that connection holds the last, which then opens nothing new,
+    and the other project's is untouched; each is the manager's alone to ask for."""
+    from .test_confinement_connectors import open_connector
+
+    port, listen = unused_tcp_port_factory(), unused_tcp_port_factory()
+    worker = web.Application()
+    worker.router.add_get("/v1/ready", worker_ready)
+    async with TestServer(worker) as backend:
+        configured_settings = connector_control(tmp_path, str(backend.make_url("")), port, listen)
+        stale = connector_files(tmp_path)["crypto"]
+        stale.registration.parent.mkdir(mode=0o700)
+        private(stale.registration, json.dumps({"token_sha256": "0" * 64, "servers": ["papers"]}))
+        app = create_app(configured_settings)
+        async with TestServer(app), aiohttp.ClientSession() as client:
+            # Control's start unregistered what an earlier process left.
+            assert not stale.registration.exists()
+            manager = f"http://127.0.0.1:{port}"
+            url = f"http://127.0.0.1:{listen}/connector"
+            body = {"request": FIRST, "project": "crypto", "servers": ["papers"]}
+            assert (await ask_connector(client, manager, body, token="test-secret-wrong"))[0] == 404
+            status, first = await ask_connector(client, manager, body)
+            assert status == 200
+            assert first is not None
+            assert first["project"] == "crypto"
+            assert await ask_connector(client, manager, body) == (200, first)
+            lattice = {"request": SECOND, "project": "lattice", "servers": list(SERVERS)}
+            status, other = await ask_connector(client, manager, lattice)
+            assert status == 200
+            assert other is not None
+            connector = await open_connector(client, url, "crypto", token=str(first["token"]))
+            try:
+                await connector.hello(servers=("papers",))
+                # While it is connected, the next token is issued all the same.
+                following = {"request": THIRD, "project": "crypto", "servers": ["papers"]}
+                status, second = await ask_connector(client, manager, following)
+                assert status == 200
+                assert second is not None
+                assert second["token"] != first["token"]
+                with pytest.raises(aiohttp.WSServerHandshakeError) as old:
+                    await open_connector(client, url, "crypto", token=str(first["token"]))
+                assert old.value.status == 404
+                fresh = await open_connector(client, url, "crypto", token=str(second["token"]))
+                await fresh.close()
+                assert registered(tmp_path, "lattice") == {
+                    "token_sha256": digest(str(other["token"])),
+                    "servers": list(SERVERS),
+                }
+            finally:
+                await connector.close()
+            refusals = (
+                ({"request": FIRST, "project": "crypto", "servers": ["papers"]}, 410),
+                ({"request": "d" * 32, "project": "other", "servers": []}, 400),
+                ({"request": "d" * 32, "project": "crypto", "servers": ["elsewhere"]}, 400),
+                ({"request": "d" * 32, "project": "crypto"}, 200),
+                ("not json", 400),
+            )
+            for refused, expected in refusals:
+                assert (await ask_connector(client, manager, refused))[0] == expected
+
+
+async def test_without_connector_token_files_control_issues_no_connector_token(
+    tmp_path: Path, unused_tcp_port: int
+) -> None:
+    async with control(tmp_path, unused_tcp_port) as (_, client, manager):
+        body = {"request": FIRST, "project": "p", "servers": []}
+        assert (await ask_connector(client, manager, body))[0] in (404, 405)
+
+
+def test_control_issues_every_connector_projects_token_or_none(tmp_path: Path) -> None:
+    files = connector_files(tmp_path)
+    mixed = {
+        "crypto": ConnectorProject(
+            registration_file=files["crypto"].registration,
+            token_file=files["crypto"].token,
+            servers=SERVERS,
+        ),
+        "lattice": ConnectorProject(
+            registration_file=files["lattice"].registration, servers=SERVERS
+        ),
+    }
+    connectors = ConnectorAccessSettings(listen="127.0.0.1:8445", servers=SERVERS, projects=mixed)
+    with pytest.raises(ValidationError, match="every connector project's token"):
+        configured(
+            tmp_path,
+            "http://unused.invalid",
+            8444,
+            projects=CONNECTOR_PROJECTS,
+            connectors=connectors,
+        )
+    hosted = {"crypto": mixed["crypto"]}
+    with pytest.raises(ValidationError, match="every connector project's token"):
+        settings(
+            tmp_path,
+            "http://unused.invalid",
+            projects=CONNECTOR_PROJECTS,
+            connectors=ConnectorAccessSettings(
+                listen="127.0.0.1:8445", servers=SERVERS, projects=hosted
+            ),
+        )

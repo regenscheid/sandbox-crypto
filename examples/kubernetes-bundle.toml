@@ -197,6 +197,19 @@ scratch_mib = 512
 # [mcp_direct.servers.crypto-research-mcp]
 # credentials = { "CF-Access-Client-Id" = "CF_ACCESS_CLIENT_ID", "CF-Access-Client-Secret" = "CF_ACCESS_CLIENT_SECRET" }
 
+# Optional, off by default: a connector sandbox for each project of [mcp_direct] projects
+# (docs/KUBERNETES-BUNDLE.md#connector-sandboxes-opt-in), in place of the direct path's one
+# project; [mcp_direct] project is read as projects = [project]. Needs [sandboxes]: the two
+# anchor claims of each project, which its connector sandboxes mount in turn so that
+# OpenShell gives them no workspace claim, are rendered there, in the cluster's default class
+# unless storage_class names an ordinary replicated one. Keep it off until the workspace
+# shows each project's own services.
+# [connectors]
+# max = 8
+# [connectors.anchor]
+# openshell_workspace = "default"
+# storage_class = "YOUR_REPLICATED_CLASS"
+
 # Optional: workspace checkpoints by Job (D92, docs/KUBERNETES-BUNDLE.md#workspace-checkpoints).
 # Needs [sandboxes]. The bundle renders the Jobs' NetworkPolicy in the sandbox namespace and the
 # pool's egress to the store; `sandbox-science-kubernetes checkpoint` renders and runs each Job.

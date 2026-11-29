@@ -16,6 +16,11 @@ deploy/runtime-manager -- sandbox-science-runtime-manager request bootstrap``:
   ID, whose name the gateway answers it does not have. Absence observed without an
   identity is no proof that nothing was made, so this is the operator's decision; it
   refuses any other record.
+- ``request refresh-provider`` asks for the MCP provider to be updated from its Secret at
+  the manager Pod's next start, which the operator then makes (``kubectl rollout restart``):
+  only the Pod's registering init container holds the provider's values, and otherwise it
+  only creates a provider the gateway lacks. Every connector is attached again at that
+  start, as at every start, so each takes the new value.
 - ``request status`` shows the serving process, the record, the recovery journal and the
   last look at the runtime's workspace volumes (``volumes``): what it deleted and kept and
   why, and the room on each node the runtime may run on.
@@ -51,7 +56,7 @@ from .manager import request_deadline, serve
 from .records import ManagerOwnership, ManagerRequest, Result, Status, read_bounded
 from .settings import RuntimeManagerSettings, load
 
-Action = Literal["bootstrap", "replace", "stop", "forget"]
+Action = Literal["bootstrap", "replace", "stop", "forget", "refresh-provider"]
 SETTINGS_ENV = "SANDBOX_SCIENCE_RUNTIME_MANAGER_SETTINGS"
 DEFAULT_SETTINGS = Path("/etc/sandbox-science/runtime-manager/runtime-manager.json")
 DONE = {
@@ -59,6 +64,8 @@ DONE = {
     "replace": "runtime sandbox replaced; explicitly Resume unfinished work in the workspace",
     "stop": "runtime stopped and its sandbox deleted",
     "forget": "the record of a sandbox never created is cleared; request bootstrap next",
+    "refresh-provider": "the MCP provider is updated at the manager Pod's next start: restart "
+    "it now (kubectl rollout restart deployment/<name>-runtime-manager)",
 }
 
 
@@ -146,7 +153,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("serve", help="own, reconnect and watch the runtime until SIGTERM")
     asking = commands.add_parser("request", help="ask the serving manager to act")
-    asking.add_argument("action", choices=("bootstrap", "replace", "stop", "forget", "status"))
+    asking.add_argument(
+        "action",
+        choices=("bootstrap", "replace", "stop", "forget", "refresh-provider", "status"),
+    )
     asking.add_argument(
         "--delete", action="store_true", help="with stop: delete the runtime sandbox (teardown)"
     )

@@ -414,7 +414,9 @@ gateway peer and ports, since the worker creates every research sandbox through 
 gateway with its own client identity; the app Pod does not. Cache TCP 8090 requires both
 `secrets.cache` and nonempty `network.sandboxes`. With `[mcp_direct]`, the runtime manager
 also reaches the worker's TCP 8100, and the pool admits it there, to bind the runtime's
-sandbox. These are approved peer selectors,
+sandbox, or with `[connectors]` each connector sandbox; with `[connectors]` the app Pod
+also admits `network.runtimes` to control's connector listener, TCP 8445
+([connector sandboxes](#connector-sandboxes-opt-in)). These are approved peer selectors,
 not a promise that arbitrary OpenShell Pods have the template's labels. Sandbox traffic leaves through each sandbox's OpenShell supervisor Pod, so
 `network.runtimes` must select supervisor Pods; their labels are fixed by OpenShell, so
 the rule admits every supervisor of the gateway, and the runtime token decides which
@@ -507,7 +509,10 @@ and which do not (`notice:` lines). With it:
   manager's OpenShell CLI profile, and the Secret `provider_secret`'s two keys,
   `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET`, as its environment (each by name, with
   `secretKeyRef`: never any other key of the Secret) and no other container's, and creates the
-  provider in the gateway, or updates it, before the manager starts. The Secret holds those two
+  provider in the gateway when the gateway lacks it, before the manager starts. An existing
+  provider it updates only on the manager's `request refresh-provider`, which it finds on the
+  manager's volume and answers (`--refresh-marker`): an update closes every connection of every
+  sandbox the provider is attached to. The Secret holds those two
   keys only; the operator makes it from a file
   ([prep](KUBERNETES-PREP.md#the-direct-mcp-paths-provider)). The manager's NetworkPolicy
   adds the worker's TCP 8100, and the pool's admits the manager there.
@@ -568,6 +573,128 @@ that does not check against its digest, or a revision that does not compile into
 leaves them on the checked-in file too, while the middleware decides by the classification
 in force. The manager compiles before it deletes the old sandbox
 ([project revisions](MCP-CONNECTORS.md#project-revisions)).
+
+## Connector sandboxes (opt-in)
+
+Off by default: without `[connectors]`, `[mcp_direct]` serves its one project on the direct
+path, as above. With it, each project `[mcp_direct] projects` names gets a connector sandbox
+of its own, which makes that project's MCP requests under that project's policy, and the
+agent runtime's sandbox makes none ([connector sandboxes](specs/connector-sandboxes.md),
+[MCP connectors](MCP-CONNECTORS.md#connectors-for-every-project-proposed)). It needs
+`[sandboxes]`. Keep it off until the workspace shows each project's own services: until then
+the MCP services view shows the first connector project's, with no availability check.
+
+```toml
+[mcp_direct]
+projects = ["crypto", "lattice"]          # the projects that get connector sandboxes
+provider = "crypto-research-mcp"
+provider_secret = "research-mcp-provider"
+[mcp_direct.servers.crypto-research-mcp]
+credentials = { "CF-Access-Client-Id" = "CF_ACCESS_CLIENT_ID", "CF-Access-Client-Secret" = "CF_ACCESS_CLIENT_SECRET" }
+# projects = ["crypto"]                   # this server for some of them only
+
+[connectors]
+# max = 8                                 # at most 32 projects
+# runtime_class_name = "kata"             # by default the agent runtime's class and node labels
+# node_selector = { "example.org/kata-capable" = "true" }
+# requests = { cpu_millicores = 100, memory_mib = 256, ephemeral_storage_mib = 256 }
+# limits = { cpu_millicores = 1000, memory_mib = 768, ephemeral_storage_mib = 512 }
+[connectors.anchor]
+openshell_workspace = "default"           # the instance's OpenShell workspace
+# storage_class = "YOUR_REPLICATED_CLASS" # by default the cluster's default class
+# size = "64Mi"
+# mode = "pairs"                          # the one layout built
+```
+
+An older `[mcp_direct] project = "<p>"` is read as `projects = ["<p>"]`, and `site` and
+`check --site` say so in a notice: write `projects`. Without `[connectors]`, `projects` and a
+server's `projects` are refused. `site` compiles each connector project's egress from the
+site's policy, refuses a bundle whose files do not compile, and says which projects get which
+servers; each project's revision in force in the cluster decides its calls.
+
+- **The anchor claims.** OpenShell 0.1.10 gives every sandbox a workspace claim of the
+  gateway's default size in its one class, which a replacement leaves Released with a
+  retaining class, unless the sandbox's driver config mounts a claim of its own at or under
+  `/sandbox`. A connector needs no persistent workspace, and is replaced at every new policy
+  or classification revision of its project, so each connector sandbox mounts one of its
+  project's two anchor claims instead, read-only at `/sandbox/.anchor`, and OpenShell makes
+  it no workspace claim. The renderer puts both in the sandbox namespace as
+  `<name>-anchor-<10 hex>-a` and `-b`, the hex from the project's name, which their label
+  `sandbox-science.io/connector-project` gives: read-write-once, `size` in `storage_class`,
+  and labelled `openshell.ai/sandbox-attachable: "true"` and
+  `openshell.ai/sandbox-attachable-workspace: <openshell_workspace>`, which OpenShell's
+  resource admission requires of a claim a sandbox names. A read-write-once claim a sandbox
+  holds on one node cannot be attached on another, so a project's connectors mount the two
+  in turn: a replacement mounts the one its predecessor does not hold. While both are held,
+  by a connector still draining and its successor, a further replacement waits for the older
+  one's deletion, at most its drain and the stop and deletion after it, and a minute more,
+  and `request status` says so. The class should be an ordinary replicated one that any node
+  can attach, with immediate binding (Longhorn's `longhorn`, with three replicas and no
+  strict locality, is one), not one that keeps a claim's data on its node; a claim just freed
+  may take a moment to detach from its node. One read-write-many claim could serve every
+  connector, but Longhorn serves one through a share-manager Pod that every connector would
+  then depend on; with two claims for each project, a claim's failure stops that project's
+  connector alone. The bundle is refused without the anchor, and the manager makes no
+  connector sandbox without its project's claims; it never creates or deletes them. With
+  `[runtime_manager.volumes]` on, each look flags any connector sandbox's own workspace claim
+  (`workspace-<workspace>--ss-conn-<10 hex>`) as an error, in its log, `request status` and
+  the status note, and touches none.
+- **A connector's files.** Without the workspace claim `/sandbox` is the image's, which
+  OpenShell's sandbox user cannot write (it is uid 1000's, and OpenShell runs the sandbox as
+  uid 10001), and nothing in the image depends on OpenShell's user. So a connector's
+  settings, its token and control's CA go into `/tmp/connector`, made mode 700 before
+  anything is uploaded, which the connector's policy lets it write (OpenShell's baseline
+  `/tmp`). They are lost with the container, and every attach uploads them again.
+- **Control** gets `connectors` in place of `direct`: its connector listener on the Pod
+  network, TCP 8445 with control's TLS, which the control Service names too, and each
+  connector project, whose token control mints for the runtime manager
+  (`POST /connectors/credentials` on the manager listener) and keeps with its registration in
+  its memory volume beside the runtime's token. A restart of control unregisters every
+  project until the manager asks again.
+- **The network.** The app Pod admits TCP 8445 from the `network.runtimes` peers alone: a
+  sandbox's traffic leaves through its supervisor Pod, whose labels OpenShell fixes, so no
+  NetworkPolicy can tell a connector sandbox from the runtime's or a research one. The runtime
+  is kept off the listener by its own OpenShell policy, which names control's 8443 alone and
+  which OpenShell enforces before anything leaves the sandbox, and by the token, which control
+  compares in constant time with the project's registered one and answers 404 to otherwise;
+  research sandboxes' policies name no control endpoint. The app Pod's own route to 8443 for
+  the direct path's availability check is not rendered.
+- **The runtime manager** owns the connector sandboxes, as it owns the runtime's, through the
+  OpenShell gateway: no Kubernetes right is added, and without `[runtime_manager.volumes]` it
+  makes no Kubernetes API call. It makes each project's connector without an operator command
+  while the runtime has a record, and never otherwise, compiled at each creation from the
+  project's policy revision and classification revisions in force that its worker client
+  reads, labelled for the project, with the providers its endpoints bind, and bound through
+  the worker to that revision once Ready. A new revision fences the old connector first (its
+  next token issued before the new sandbox is made); a connector whose process ends, or that
+  runs under an earlier control, is attached again with a new token, within ten attempts,
+  whatever `recover_infrastructure` says; each start of the manager attaches every recorded
+  connector again rather than making it anew. `request stop --delete` deletes every connector
+  sandbox by identity and unbinds it; replacing the runtime leaves them alone, and deletes
+  the binding a runtime sandbox of the direct path kept. A connector record with no ID, or
+  whose name the gateway reports under another ID, blocks that project's connector alone, and
+  `request status` says so; `request stop --delete` clears one whose name the gateway reports
+  absent, and refuses, saying so, one that is still another's. `request status` shows each
+  project's connector under `manager`'s `connectors`.
+- **The provider** is created when the gateway lacks it and updated only on `request
+  refresh-provider` and a restart of the manager's Pod, after which every connector is
+  attached again and takes the new value ([prep](KUBERNETES-PREP.md#the-direct-mcp-paths-provider)).
+- **Resources.** Each connector sandbox's workload Pod requests 0.1 CPU, 256 MiB of memory and
+  256 MiB of ephemeral storage, limited to 1 CPU, 768 MiB and 512 MiB unless `[connectors]`
+  says otherwise: its client holds at most 64 MiB of answers. With Kata's declared Pod
+  overhead (0.25 CPU and 130 MiB in the example RuntimeClass) a project costs about 0.35 CPU
+  and 390 MiB of requests on the Kata nodes, besides the supervisor Pod OpenShell sizes, and
+  its two anchor claims of 64 MiB, each times its class's replicas. Measured on the cluster on
+  2026-11-29 (OpenShell 0.1.10 under Kata): a sandbox went from create to Running in 7 to 28 s,
+  the first image pull on a node being the slow end, and at rest its agent container's process
+  held 11 to 18 MiB and its supervisor Pod 13 to 51 MiB.
+
+Run on the cluster on 2026-11-29, with a sandbox made by hand: the gateway admits a driver
+config that mounts a labelled claim read-only at `/sandbox/.anchor`, and the sandbox's Pod then
+runs under Kata with no workspace claim, no `workspace-init` container and no
+`volumeClaimTemplates`; a write into the anchor fails as read-only, and an upload into
+`/sandbox/connector` fails where one into `/tmp/connector` works. The connector sandboxes the
+runtime manager makes have not run on a cluster yet.
 
 ## Job sandboxes and node drains
 

@@ -68,9 +68,9 @@ Readiness fails closed on incompatible or unavailable dependencies.
 sandboxes](connector-sandboxes.md) design moves `mcp_request` and `list_mcp_tools` from the
 runtime to a connector sandbox of each project, and `confirm_request`, `publish_mcp_binary`
 and `report_mcp_listing` to that sandbox's channel, each naming a relay; the runtime then
-holds no MCP placeholder. It is built on a host (the launcher, lane C4); until the Kubernetes
-runtime manager owns connector sandboxes (lane C5), the catalog below describes a
-Kubernetes deployment's behavior.
+holds no MCP placeholder. It is built on a host (the launcher, lane C4), and in Kubernetes,
+where the runtime manager owns connector sandboxes with `[connectors]`, off by default;
+without it, the catalog below describes a Kubernetes deployment's behavior.
 
 The operation catalog is explicit:
 
@@ -175,8 +175,9 @@ control runs and before the runtime's, with that project's `protocol: mcp` endpo
 policy middleware for their hosts and the providers they bind (D98, [connector
 sandboxes](connector-sandboxes.md), lane C4); the runtime's sandbox gets no MCP endpoint,
 middleware, provider, project label or binding, and no route to control's connector
-listener. The Kubernetes runtime manager still gives the runtime's sandbox the direct
-path's endpoints and provider until lane C5. The MCP proxy, an alternative before,
+listener. The Kubernetes runtime manager does the same with `[connectors]`, and without it
+still gives the runtime's sandbox the direct path's endpoints and provider. The MCP proxy,
+an alternative before,
 retired on 2026-10-26.
 It records a fresh sandbox name before create and its first observed immutable ID
 before phase validation. An uncertain create retains its record; observed absence

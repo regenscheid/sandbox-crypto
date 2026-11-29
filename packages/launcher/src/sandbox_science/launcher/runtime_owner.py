@@ -38,7 +38,8 @@ REMOTE = "/sandbox/runtime"
 """Where the runtime's settings and credentials go in its sandbox."""
 RUNTIME = "sandbox_science.orchestrator.confinement.runtime"
 CONNECTOR_REMOTE = "/sandbox/connector"
-"""Where a connector's settings and token go in its sandbox (CS-7)."""
+"""Where a connector's settings and token go in its sandbox on a host (CS-7); in Kubernetes
+the runtime manager's go under ``/tmp`` (``runtime_manager.connectors.REMOTE``)."""
 CONNECTOR = "sandbox_science.orchestrator.confinement.connector"
 ORCHESTRATOR_PREFIX = "ss-orch-"
 CONNECTOR_PREFIX = "ss-conn-"
@@ -334,9 +335,13 @@ async def install(
     *,
     private: Sequence[str] = (),
     remote: str = REMOTE,
+    private_directory: bool = False,
 ) -> None:
-    """Upload each local file to ``remote`` under its name, then make ``private`` mode 600."""
+    """Upload each local file to ``remote`` under its name, then make ``private`` mode 600;
+    with ``private_directory``, ``remote`` is made mode 700 before anything is uploaded."""
     await cli.run(*_shell(name), "mkdir", "-p", remote)
+    if private_directory:
+        await cli.run(*_shell(name), "chmod", "700", remote)
     for source, there in files:
         await cli.run(
             "sandbox", "upload", "--no-git-ignore", name, str(source), remote + "/" + there
@@ -350,10 +355,11 @@ def exec_argv(cli: str, name: str, python: str) -> list[str]:
     return [cli, *_shell(name), python, "-m", RUNTIME, "--settings", REMOTE + "/runtime.json"]
 
 
-def connector_argv(cli: str, name: str, python: str) -> list[str]:
-    """The command that runs a project's connector in its sandbox, held as an exec session
-    (CS-2); it ends when its control connection does (CS-35)."""
-    settings = CONNECTOR_REMOTE + "/connector.json"
+def connector_argv(cli: str, name: str, python: str, remote: str = CONNECTOR_REMOTE) -> list[str]:
+    """The command that runs a project's connector in its sandbox from its settings in
+    ``remote``, held as an exec session (CS-2); it ends when its control connection does
+    (CS-35)."""
+    settings = remote + "/connector.json"
     return [cli, *_shell(name), python, "-m", CONNECTOR, "--settings", settings]
 
 

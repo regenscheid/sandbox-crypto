@@ -78,8 +78,12 @@ from .connector_hub import (
     ProjectConnector,
 )
 from .credentials import (
+    CONNECTOR_JOURNAL,
     JOURNAL,
     MAX_REQUEST_BYTES,
+    ConnectorCredentials,
+    ConnectorCredentialsRequest,
+    ConnectorFiles,
     CredentialsError,
     CredentialsRequest,
     RefusalKind,
@@ -138,6 +142,11 @@ class ConnectorProject(Contract):
 
     registration_file: Path
     """The owner's registration of the project's connector: its token and servers (CS-10)."""
+    token_file: Path | None = None
+    """Where control keeps the project's current connector token when it issues them itself,
+    to the Kubernetes runtime manager (``POST /connectors/credentials`` on the manager
+    listener), and then writes ``registration_file`` too: a memory volume's file. None where
+    the owner registers the connector itself, as the host launcher does."""
     servers: tuple[Identifier, ...] = Field(max_length=64)
     """The servers the deployment's config names for the project, before its policy leaves
     any out: what its runs are offered, waiting, while its connector is not registered
@@ -327,6 +336,13 @@ class ControlSettings(Contract):
             raise ValueError("the connector listener needs a port of its own")
         if not loopback(connectors.listen) and self.tls is None:
             raise ValueError("a non-loopback connector listener requires TLS")
+        issued = [entry.token_file is not None for entry in connectors.projects.values()]
+        if any(issued) and (not all(issued) or self.manager_token_sha256_file is None):
+            # Control issues the tokens to the runtime manager, or the owner registers them.
+            raise ValueError(
+                "control issues every connector project's token through the manager "
+                "listener, or none: give each a token_file, with manager_token_sha256_file"
+            )
         return self
 
     @model_validator(mode="after")
@@ -372,15 +388,18 @@ def _manager_app(
     lifecycle: ControlLifecycle,
     credentials: RuntimeCredentials,
     health: Callable[[web.Request], Awaitable[web.Response]],
+    connectors: ConnectorCredentials | None = None,
 ) -> web.Application:
-    """The runtime manager's listener: health and credential issue, nothing else."""
+    """The runtime manager's listener: health and credential issue, the runtime's and, on
+    connector sandboxes, each connector project's (CS-10), nothing else."""
     app = web.Application(client_max_size=MAX_REQUEST_BYTES)
 
     def refused(status: int, kind: RefusalKind, message: str) -> web.Response:
         body = Refused(error=kind, message=message)
         return web.json_response(body.model_dump(mode="json"), status=status)
 
-    async def issue(request: web.Request) -> web.Response:
+    async def body_of(request: web.Request) -> bytes | web.Response:
+        """The manager's request body, once its token checks; a refusal otherwise."""
         header = request.headers.get("Authorization", "")
         supplied = header.removeprefix("Bearer ") if header.startswith("Bearer ") else ""
         # Reread per request so the Secret can rotate; compare digests, never tokens.
@@ -388,9 +407,14 @@ def _manager_app(
         if not hmac.compare_digest(hashlib.sha256(supplied.encode()).hexdigest(), expected):
             raise web.HTTPNotFound()
         try:
-            body = await request.read()
+            return await request.read()
         except web.HTTPRequestEntityTooLarge:
             return refused(413, "invalid_request", "credentials request exceeds its byte bound")
+
+    async def issue(request: web.Request) -> web.Response:
+        body = await body_of(request)
+        if isinstance(body, web.Response):
+            return body
         try:
             asked = CredentialsRequest.model_validate_json(body)
         except ValidationError:
@@ -403,9 +427,50 @@ def _manager_app(
             return refused(409 if error.kind == "occupied" else 410, error.kind, str(error))
         return web.json_response(issued.model_dump(mode="json"))
 
+    async def issue_connector(request: web.Request) -> web.Response:
+        """A project's connector token, never refused while a connector is connected or
+        draining: it supersedes the project's last at once (CS-10)."""
+        assert connectors is not None  # noqa: S101 - routed only with connectors
+        body = await body_of(request)
+        if isinstance(body, web.Response):
+            return body
+        try:
+            asked = ConnectorCredentialsRequest.model_validate_json(body)
+        except ValidationError:
+            return refused(
+                400,
+                "invalid_request",
+                'expected {"request": "<32 hex>", "project": "<project>", "servers": [...]}',
+            )
+        if lifecycle.draining:
+            return refused(503, "unavailable", "control service is draining")
+        try:
+            issued = connectors.issue(asked.request, asked.project, asked.servers)
+        except CredentialsError as error:
+            return refused(400 if error.kind == "invalid_request" else 410, error.kind, str(error))
+        return web.json_response(issued.model_dump(mode="json"))
+
     app.router.add_get("/health", health)
     app.router.add_post("/runtime/credentials", issue)
+    if connectors is not None:
+        app.router.add_post("/connectors/credentials", issue_connector)
     return app
+
+
+def _connector_credentials(settings: ControlSettings) -> ConnectorCredentials | None:
+    """Each connector project's token as control issues it to the runtime manager: with
+    the manager listener and connector projects that name where control keeps them."""
+    connectors = settings.connectors
+    if connectors is None or settings.manager_token_sha256_file is None:
+        return None
+    files = {
+        project: ConnectorFiles(entry.registration_file, entry.token_file, entry.servers)
+        for project, entry in connectors.projects.items()
+        if entry.token_file is not None
+    }
+    if not files:
+        return None
+    return ConnectorCredentials(settings.state_dir / CONNECTOR_JOURNAL, files)
 
 
 def create_app(settings: ControlSettings) -> web.Application:
@@ -415,6 +480,15 @@ def create_app(settings: ControlSettings) -> web.Application:
     # A new value per process lets the manager see a control restart in /health.
     instance = secrets.token_hex(16) if settings.manager_token_sha256_file else None
     runtime_seen = asyncio.Event()
+    connector_credentials = _connector_credentials(settings)
+    if connector_credentials is not None:
+        issuer = connector_credentials
+
+        async def revoke_connectors(app: web.Application) -> None:
+            # Before the connector listener accepts: a restart unregisters every project.
+            issuer.start()
+
+        app.on_startup.append(revoke_connectors)
     hub = _connector_hub(app, settings) if settings.connectors is not None else None
     canaries_read = (
         CanaryStore(ControlStore(control_path(settings.state_dir), readonly=True))
@@ -844,7 +918,9 @@ def create_app(settings: ControlSettings) -> web.Application:
             generation_file,
             placeholder=settings.generation,
         )
-        manager = web.AppRunner(_manager_app(digest_file, lifecycle, credentials, health))
+        manager = web.AppRunner(
+            _manager_app(digest_file, lifecycle, credentials, health, connector_credentials)
+        )
 
         async def start_manager(app: web.Application) -> None:
             # Revoke before either listener accepts: a restart ends the old runtime.

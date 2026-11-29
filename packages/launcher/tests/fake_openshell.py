@@ -34,8 +34,9 @@ SIGTERM (noting so), so only SIGKILL ends it. ``gateway-refuses`` fails every
 ``sandbox create`` keeps its ``--driver-config-json``, its ``--label`` pairs, and its
 ``--provider`` names, and with any of them its policy (refusing a provider the state
 lacks); with the state's ``record`` naming a file, it notes that file's content as it was
-when create ran. ``sandbox upload`` copies each file to ``uploads/<sandbox>/`` beside the
-state file.
+when create ran. Each create is listed in the state's ``created`` with its driver config
+(``null`` without one) and labels, and stays listed once its sandbox is deleted. ``sandbox
+upload`` copies each file to ``uploads/<sandbox>/`` beside the state file.
 
 The runtime's exec writes ``runtime-<pid>.live`` (its sandbox's name) beside the state
 file while it runs, and ends when its sandbox is deleted or on SIGTERM, as the gateway
@@ -418,6 +419,7 @@ match args:
             "providers": [provider],
             "policy": Path(policy).read_text(),
         }
+        state.setdefault("created", []).append({"name": name, "driver_config": None, "labels": {}})
         save(state)
         note(f"sandbox create {name} {image} provider {provider} {' '.join(command)}")
     case ["sandbox", "create", "--name", name, "--from", image, "--policy", policy, *rest] if (
@@ -469,6 +471,13 @@ match args:
             made["providers"] = attached
             made["policy"] = Path(policy).read_text()
         state["sandboxes"][name] = made
+        state.setdefault("created", []).append(
+            {
+                "name": name,
+                "driver_config": placement[-1] if placement else None,
+                "labels": labels,
+            }
+        )
         save(state)
         with_providers = "".join(f" provider {provider}" for provider in attached)
         note(f"sandbox create {name} {image}{with_providers} {' '.join(command)}")

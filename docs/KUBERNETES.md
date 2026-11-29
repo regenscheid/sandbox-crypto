@@ -281,8 +281,10 @@ and [chart mapping](https://github.com/NVIDIA/OpenShell/blob/e1f3c82caa3ed3b65de
 are the exact capacity/class seams; no agent volume or claim authority is added.
 They are the gateway's, for every sandbox: v0.1.10 has no per-sandbox class or size and
 no ephemeral workspace (a sandbox's driver configuration names only placement,
-containers and existing claims), so job sandboxes and child environments get the
-research class too, and with a class that retains volumes each leaves a Released
+containers and existing claims; one that mounts an existing claim at or under `/sandbox`
+gets no workspace claim at all, which connector sandboxes use, [connector
+sandboxes](KUBERNETES-BUNDLE.md#connector-sandboxes-opt-in)), so job sandboxes and child
+environments get the research class too, and with a class that retains volumes each leaves a Released
 volume that `cleanup` names and deletes ([job sandboxes](specs/job-sandboxes.md), JS-26).
 So does the agent runtime's sandbox at each replace: with `[runtime_manager.volumes]`
 the runtime manager keeps the newest previous runtime volume, deletes the older ones once

@@ -5,6 +5,14 @@ Control is the only authority that mints them, so "never an older value, never w
 runtime holds the connection" is enforced where generations are already fenced. The
 token itself lives only in the memory-volume file that the per-frame check rereads;
 the durable journal keeps request IDs, generations and token digests.
+
+Each connector project's token (docs/specs/connector-sandboxes.md, CS-10) is issued the
+same way, with a list of issues of its own, so that one project's issue never touches
+another's: the token lives in a memory-volume file beside the registration the connector
+listener reads (its SHA-256 and the servers), and the journal keeps request IDs, servers
+and digests. Unlike the runtime's, a connector's issue is never refused while its
+connector is connected or draining: it supersedes the project's last token at once, since
+a replacement needs the next token before the old connector is gone.
 """
 
 from __future__ import annotations
@@ -14,16 +22,19 @@ import os
 import secrets
 import stat
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Final, Literal
 
-from pydantic import Field, StringConstraints
+from pydantic import Field, StringConstraints, field_validator
 
 from sandbox_science.contracts.model import Contract, Identifier, Sha256, StrictContract
 
 JOURNAL: Final = "runtime-credentials.json"
 """The issue journal's name in control's state directory."""
+CONNECTOR_JOURNAL: Final = "connector-credentials.json"
+"""The connector projects' issue journal's name in control's state directory."""
 MAX_REQUEST_BYTES: Final = 1024
 MAX_JOURNAL_BYTES: Final = 16 * 1024 * 1024
 KEPT_ISSUES: Final = 256
@@ -69,9 +80,11 @@ class Journal(Contract):
 class CredentialsError(Exception):
     """A refused issue; ``kind`` is the wire error kind."""
 
-    def __init__(self, kind: Literal["superseded", "occupied"], message: str) -> None:
+    def __init__(
+        self, kind: Literal["superseded", "occupied", "invalid_request"], message: str
+    ) -> None:
         super().__init__(message)
-        self.kind: Literal["superseded", "occupied"] = kind
+        self.kind: Literal["superseded", "occupied", "invalid_request"] = kind
 
 
 def _publish(path: Path, data: bytes) -> None:
@@ -213,3 +226,185 @@ class RuntimeCredentials:
         journal = Journal(issues=issues[-KEPT_ISSUES:])
         _publish(self._journal_file, journal.model_dump_json().encode())
         self._journal = journal
+
+
+class ConnectorCredentialsRequest(StrictContract):
+    """The manager's journaled request for one project's connector token (CS-10): the
+    project, and the servers its connector serves, which control registers beside the
+    token's SHA-256; none for a project its policy leaves with no server, which is
+    registered with none and gets no token."""
+
+    request: RequestId
+    project: Identifier
+    servers: tuple[Identifier, ...] = Field(default=(), max_length=64)
+
+    @field_validator("servers")
+    @classmethod
+    def distinct(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        if len(set(value)) != len(value):
+            raise ValueError("a connector request names each server once")
+        return value
+
+
+class ConnectorIssued(Contract):
+    """A project's connector token, or none for a project that gets no server."""
+
+    project: Identifier
+    token: str | None = Field(default=None, min_length=64, max_length=64)
+
+
+class ConnectorIssue(Contract):
+    """One request of a project's. ``revoked``: its values are being made, none issued yet."""
+
+    request: RequestId
+    state: Literal["revoked", "issued", "superseded"]
+    servers: tuple[Identifier, ...] = ()
+    token_sha256: Sha256 | None = None
+
+
+class ConnectorJournal(Contract):
+    projects: dict[Identifier, tuple[ConnectorIssue, ...]] = Field(
+        default_factory=dict[str, tuple[ConnectorIssue, ...]]
+    )
+
+
+@dataclass(frozen=True)
+class ConnectorFiles:
+    """Where a project's connector registration and token are, and the servers the
+    deployment's config names for it, the most a registration may name."""
+
+    registration: Path
+    token: Path
+    servers: tuple[str, ...]
+
+
+class ConnectorCredentials:
+    """Each connector project's token as control issues it to the runtime manager (CS-10).
+
+    As the runtime's: the latest issue of a project replays while its values are current,
+    an older one is refused as superseded, and a new one mints a token, publishes it and
+    the registration (its SHA-256 and servers) in one step each, and journals it. Never
+    refused as occupied: the registration it replaces is the project's old token's
+    supersession, which takes no new relay from then on. Called from the event loop, so
+    requests are serialized.
+    """
+
+    def __init__(
+        self,
+        journal: Path,
+        projects: Mapping[str, ConnectorFiles],
+        *,
+        entropy: Callable[[int], bytes] = secrets.token_bytes,
+    ) -> None:
+        self._journal_file = journal
+        self._projects = dict(projects)
+        self._entropy = entropy
+        self._journal = ConnectorJournal()
+
+    def start(self) -> None:
+        """Revoke at process start: no project is registered until the manager asks again,
+        so its connector is down until then (CS-31), and each latest issue is superseded."""
+        self._journal_file.parent.mkdir(parents=True, exist_ok=True)
+        text = _private_text(self._journal_file, MAX_JOURNAL_BYTES)
+        found = ConnectorJournal.model_validate_json(text) if text is not None else None
+        self._journal = found or ConnectorJournal()
+        for files in self._projects.values():
+            for path in (files.registration, files.token):
+                path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                path.unlink(missing_ok=True)
+        superseded = {
+            project: (*issues[:-1], issues[-1].model_copy(update={"state": "superseded"}))
+            for project, issues in self._journal.projects.items()
+            if issues and issues[-1].state == "issued"
+        }
+        if superseded:
+            self._save(self._journal.projects | superseded)
+
+    def issue(self, request: str, project: str, servers: tuple[str, ...]) -> ConnectorIssued:
+        """Replay the project's latest issue, refuse an older one, or mint its next token."""
+        files = self._projects.get(project)
+        if files is None:
+            raise CredentialsError(
+                "invalid_request", f"{project} is not a project control issues connector tokens for"
+            )
+        if len(set(servers)) != len(servers):
+            raise CredentialsError("invalid_request", "a connector request names each server once")
+        unknown = sorted(set(servers) - set(files.servers))
+        if unknown:
+            raise CredentialsError(
+                "invalid_request",
+                f"servers the deployment does not name for {project}: {', '.join(unknown)}"[:500],
+            )
+        issues = self._journal.projects.get(project, ())
+        latest = issues[-1] if issues else None
+        if latest is not None and latest.request == request and latest.state == "issued":
+            if latest.servers != servers:
+                raise CredentialsError("invalid_request", "the request named other servers")
+            current = self._current(project, files, latest)
+            if current is not None:
+                return current
+            self._replace(project, latest.model_copy(update={"state": "superseded"}))
+            raise CredentialsError("superseded", "the issued token is no longer current")
+        retry = latest is not None and latest.request == request and latest.state == "revoked"
+        if not retry:
+            if any(issue.request == request for issue in issues):
+                raise CredentialsError("superseded", "the request was superseded")
+            if latest is not None:
+                issues = (*issues[:-1], latest.model_copy(update={"state": "superseded"}))
+            issues = (*issues, ConnectorIssue(request=request, state="revoked", servers=servers))
+            self._save(self._journal.projects | {project: issues})
+        token = self._entropy(32).hex() if servers else None
+        digest = _digest(token) if token is not None else None
+        # A crash before the journal write leaves this request revoked, and control's
+        # restart unregisters the project, so this token is never handed out later.
+        if token is not None:
+            _publish(files.token, token.encode() + b"\n")
+        else:
+            files.token.unlink(missing_ok=True)
+        registration = ConnectorRegistrationFile(token_sha256=digest, servers=servers)
+        _publish(files.registration, registration.model_dump_json().encode() + b"\n")
+        self._replace(
+            project,
+            ConnectorIssue(request=request, state="issued", servers=servers, token_sha256=digest),
+        )
+        return ConnectorIssued(project=project, token=token)
+
+    def _current(
+        self, project: str, files: ConnectorFiles, latest: ConnectorIssue
+    ) -> ConnectorIssued | None:
+        """The latest issue's token, while the registration and the token file are still
+        its own; None when either is gone, changed or not a private file."""
+        try:
+            text = _private_text(files.registration, 64 * 1024)
+            if text is None:
+                return None
+            registered = ConnectorRegistrationFile.model_validate_json(text)
+            token = _private_text(files.token, 258) if latest.token_sha256 is not None else None
+        except ValueError:
+            return None
+        if registered.token_sha256 != latest.token_sha256 or registered.servers != latest.servers:
+            return None
+        if latest.token_sha256 is None:
+            return ConnectorIssued(project=project)
+        if token is None or _digest(token) != latest.token_sha256:
+            return None
+        return ConnectorIssued(project=project, token=token)
+
+    def _replace(self, project: str, issue: ConnectorIssue) -> None:
+        issues = self._journal.projects.get(project, ())
+        self._save(self._journal.projects | {project: (*issues[:-1], issue)})
+
+    def _save(self, projects: dict[str, tuple[ConnectorIssue, ...]]) -> None:
+        journal = ConnectorJournal(
+            projects={project: issues[-KEPT_ISSUES:] for project, issues in projects.items()}
+        )
+        _publish(self._journal_file, journal.model_dump_json().encode())
+        self._journal = journal
+
+
+class ConnectorRegistrationFile(Contract):
+    """A registration as control writes it, in the shape the connector listener reads
+    (``connector_hub.ConnectorRegistration``)."""
+
+    token_sha256: Sha256 | None = None
+    servers: tuple[Identifier, ...] = ()

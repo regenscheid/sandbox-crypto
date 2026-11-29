@@ -17,8 +17,15 @@ sandboxes](connector-sandboxes.md) design gives the manager each project's conne
 sandbox too, created without an operator command while the runtime's record exists, with
 its token from the manager listener (`POST /connectors/credentials`, which never answers
 409) and its connection to control's TCP 8445. It amends KRB-1, KRB-3, KRB-4, KRB-7,
-KRB-12, KRB-15, KRB-17 and the non-goals; until it is built, the items below describe the
-behavior.
+KRB-12, KRB-15, KRB-17 and the non-goals. It is built, off by default: with the site's
+`[connectors]` the manager alone also owns the connector sandboxes, acts only on its own
+records of `ss-conn-[0-9a-f]{10}` names too (KRB-1, KRB-3), and makes them through the
+gateway with no further Kubernetes right; the app Pod admits TCP 8445 from
+`network.runtimes` (KRB-4); the manager listener issues each connector project's token
+(KRB-7); connectors follow the runtime's record, so a bootstrap is followed by them and
+`request stop --delete` deletes them too (KRB-12, KRB-15); and an uncertain connector
+record blocks automatic action for its project alone (KRB-17). Without `[connectors]` the
+items below describe the behavior unchanged.
 
 ## Context
 
