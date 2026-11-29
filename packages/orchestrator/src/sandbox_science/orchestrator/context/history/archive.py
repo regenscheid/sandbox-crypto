@@ -720,12 +720,14 @@ class Archive:
         return found
 
     def began(self, project: str, session: str, run: str) -> bool:
-        """Whether ``run`` kept a message of its conversation here: its loop began, and
-        what it did is in its archive, as its task is."""
+        """Whether ``run`` kept a message of its loop's own here: its loop began, and what
+        it did is in its archive, as its task is. The view's blocks, a state block, spill
+        or fold record, are not its loop's: its preparation archives them before the loop
+        begins, as a reopened task's view of its earlier work."""
         with self.control.read() as tx:
             found = tx.sql.execute(
                 "SELECT 1 FROM archive_messages WHERE project = ? AND session = ? AND run = ? "
-                "LIMIT 1",
+                "AND kind NOT IN ('state_block','spill','fold') LIMIT 1",
                 (project, session, run),
             ).fetchone()
         return found is not None

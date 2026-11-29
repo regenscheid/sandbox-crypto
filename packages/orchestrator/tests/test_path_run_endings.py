@@ -63,6 +63,8 @@ from sandbox_science.orchestrator.confinement.transport import Capability, Chann
 from sandbox_science.orchestrator.consistency.models import ReviewConfig
 from sandbox_science.orchestrator.context import agent
 from sandbox_science.orchestrator.context.history import Archive, Entry, RunArchive, body
+from sandbox_science.orchestrator.context.history.delegated import delegated_compaction
+from sandbox_science.orchestrator.context.history.geometry import DEFAULT_SHARES
 from sandbox_science.orchestrator.context.history.operations import ToolJournal
 from sandbox_science.orchestrator.continuity import auto_recovery
 from sandbox_science.orchestrator.continuity.auto_recovery import interruption
@@ -70,7 +72,7 @@ from sandbox_science.orchestrator.continuity.records import Work, WorkRecords
 from sandbox_science.orchestrator.continuity.resources import ResourceRequests
 from sandbox_science.orchestrator.continuity.transient import RetryPolicy
 from sandbox_science.orchestrator.delegation.environments import WALL_TIME
-from sandbox_science.orchestrator.delegation.hook import Child
+from sandbox_science.orchestrator.delegation.hook import Child, ChildEnd
 from sandbox_science.orchestrator.delegation.records import Delegation, DelegationRecords
 from sandbox_science.orchestrator.finalization import PLACEHOLDER, record_and_acknowledge
 from sandbox_science.orchestrator.harness import Admitted, Role, RunRequest, admit
@@ -2578,6 +2580,107 @@ async def test_a_child_whose_attempt_closes_as_its_wall_time_passes_is_interrupt
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(runner.run_child(parent, None, child, asyncio.Event()), 30)
     assert child.deadline.interrupted, "the parent would take the child as never begun"
+
+
+async def test_began_reads_false_for_a_state_block_archived_before_the_loop(
+    harness: Harness,
+) -> None:
+    """A delegated run's view, built as its attempt is prepared, archives its state block
+    under the run's name before its loop begins, as the provider-compaction mode builds it
+    from the start: the run has not begun for that (``Archive.began``), only once its loop
+    keeps a message of its own, as its task."""
+    projects = ProjectStore(harness.state)
+    try:
+        archive = Archive(projects.control)
+        parent = run_name(datetime.now(UTC), new_id("run"))
+        run = run_name(datetime.now(UTC), new_id("run"))
+        await delegated_compaction(
+            archive,
+            harness.context(),
+            run=run,
+            parent=parent,
+            brief=CHILD_TASK,
+            constraints=None,
+            ceiling=400_000,
+            chunk=None,
+            shares=DEFAULT_SHARES,
+            trigger=300_000,
+        )
+        with projects.control.read() as tx:
+            kinds = [
+                str(row[0])
+                for row in tx.sql.execute(
+                    "SELECT kind FROM archive_messages WHERE project=? AND session=? AND run=?",
+                    (PROJECT, SESSION, run),
+                ).fetchall()
+            ]
+        assert kinds == ["state_block"], kinds
+        assert not archive.began(PROJECT, SESSION, run), "its view's block read as its loop"
+        archive.append(PROJECT, SESSION, run, Entry("user", "task", CHILD_TASK), parent=parent)
+        assert archive.began(PROJECT, SESSION, run)
+    finally:
+        projects.close()
+
+
+async def test_a_child_whose_wall_time_passes_before_its_loop_ends_as_its_limit(
+    harness: Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A delegated run in an environment of its own whose view keeps earlier work, as a
+    reopened task's does: its preparation archives the view's state block, and its wall
+    time passes before its loop begins. It ends at its limit (CE-9), never ``interrupted``
+    for a Resume that no wall time would bound."""
+    async with arrangement(harness, tmp_path, "direct") as service:
+        runner = service.harness
+        parent = await admit(
+            runner.client,
+            service.stores.projects,
+            RunRequest(PROJECT, SESSION, TASK),
+            LogSink(),
+            min_isolation_tier=None,
+        )
+        ready = Ready(expires_at=datetime.now(UTC) + timedelta(seconds=0.5))
+
+        class Placement:
+            async def ready(self, environment: str) -> Ready:
+                return ready
+
+            async def stage(self, found: Ready) -> Ready:
+                return found
+
+        async def no_refusal(environment: str) -> None:
+            return None
+
+        async def start(admitted: Admitted, sink: object, **options: object) -> object:
+            name = run_name(admitted.started_at, admitted.run_id)
+            Archive(service.stores.projects.control).append(
+                PROJECT, SESSION, name,
+                Entry("user", "state_block", "Delegated work brief (unchanged):\n" + CHILD_TASK),
+                parent=admitted.request.parent,
+            )  # as its view settles it, before the loop begins  # fmt: skip
+            await asyncio.Event().wait()  # its preparation goes on; the wall time passes
+            raise AssertionError("never reached")
+
+        monkeypatch.setattr(runner, "placement", lambda admitted: Placement())
+        monkeypatch.setattr(runner, "child_tier_refusal", no_refusal)
+        monkeypatch.setattr(runner, "start", start)
+        child = Child(
+            delegation_id=new_id("dlg"),
+            run_id=new_id("run"),
+            started_at=datetime.now(UTC),
+            task=CHILD_TASK,
+            max_turns=3,
+            tokens=10_000,
+            target=None,
+            environment_id="env-own",
+        )
+        end: ChildEnd | None
+        try:
+            end = await asyncio.wait_for(runner.run_child(parent, None, child, asyncio.Event()), 30)
+        except asyncio.CancelledError:
+            end = None
+    assert not child.deadline.interrupted, "ended interrupted, for a Resume, at its wall time"
+    assert end is not None, "ended interrupted, for a Resume, at its wall time"
+    assert end.stopped == WALL_TIME, end
 
 
 async def test_a_stop_as_a_lost_runtimes_attempt_drains_keeps_its_record(
