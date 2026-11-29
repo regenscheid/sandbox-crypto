@@ -323,6 +323,16 @@ class ConnectorHub:
             self._away.setdefault(link.project, self.clock.now())
             self._changed[link.project].set()
 
+    def fence(self, project: str) -> None:
+        """The project's owner unregistered it (``ConnectorCredentials.unregister``): each of
+        its connections is superseded at once, so that it takes no new relay and closes as
+        soon as its relays in flight end, at most ``drain`` seconds from now (CS-30), rather
+        than when something next asks for the project's connection (a call, a canary or a
+        check). A quiet project's fenced connector so ends at once, and its owner's
+        retirement of it with it."""
+        for link in list(self._links.get(project, ())):
+            self._supersede(link)
+
     def _supersede(self, link: Link) -> None:
         """Send the connection no new relay; close it once its relays in flight end, at
         most ``drain`` seconds from now."""

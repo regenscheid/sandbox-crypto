@@ -193,8 +193,11 @@ no placeholder             record; mcp_request(relay)          revision) ─► 
   bound fits a project of 64 servers of 63 characters. The manager's fence, `request stop
   --delete` and `request replace-connector` have control unregister the project on `POST
   /connectors/unregister` (`{"request", "project"}`), journaled as an issue is: its
-  registration and token go at once, and the request becomes the project's latest, so that
-  no replay or late request of an earlier one registers anything again. An unregistered
+  registration and token go at once, the request becomes the project's latest, so that no
+  replay or late request of an earlier one registers anything again, and each connection
+  of the project is superseded at once, closing as soon as its relays in flight end
+  (CS-30), not when a call or a canary next asks for it, so that a quiet project's fenced
+  connector ends, and frees its anchor claim, without waiting. An unregistered
   project's connector is down (CS-34), as after control's restart; only a project its policy
   leaves with no server is registered with none.
 - CS-11. **The handshake**, `ConnectorHello` (image revision, project, servers), is refused
@@ -385,9 +388,12 @@ no placeholder             record; mcp_request(relay)          revision) ─► 
   worker's `creation_grace`) having passed since it was written, and kept until then,
   holding its claim, its deletion tried again so that a sandbox the gateway makes late is
   deleted by its ID. Every connector sandbox is labelled with its project's anchor claims'
-  digest (`sandbox-science.io/connector-claims`) beside its project, and each adopt records
-  and deletes by its ID any sandbox the gateway lists with the manager's name scheme and
-  both labels that no record names. Only a name the gateway reports under another ID, or
+  digest (`sandbox-science.io/connector-claims`) and the claim it mounts
+  (`sandbox-science.io/connector-claim`, `a` or `b`) beside its project, and each adopt
+  records and deletes by its ID any sandbox the gateway lists with the manager's name scheme
+  and those labels that no record names, as holding the claim it names. A listing the
+  manager cannot read skips that sweep, said once, and the connector is made all the same;
+  one longer than 3,200 sandboxes is read that far, and said. Only a name the gateway reports under another ID, or
   without one, blocks, that project alone, which `request replace-connector --project`
   settles without a teardown: answered at once, in the project's own task, which a
   replacement waiting for an anchor claim gives way to, it fences the project, drops that
@@ -553,11 +559,15 @@ no placeholder             record; mcp_request(relay)          revision) ─► 
   tried again with backoff for `DELETE_BOUND` (30 minutes), its claim held meanwhile, then
   kept, shown in status with what to do, and tried again by the next adopt, `request
   replace-connector` or `request stop --delete`; an unbind the worker could not make is
-  journaled and tried at every poll. Status shows each project as running in its sandbox, or
-  to be attached again under a control that restarted; recovering, its attempt of ten and
-  why; given up and why; replaced at the operator's request, or why that stopped; waiting
-  for an anchor claim or for an old sandbox's deletion; blocked and why; or with no
-  connector, and why; and each sandbox of its kept after its deletion's bound.
+  journaled and tried at every poll. A look that finds nothing can be decided for the
+  connector now (its project has no policy revision in force yet, the worker's answer
+  cannot be used, the gateway or control is away) spends no attempt, is backed off as an
+  attempt would be, and is said once for each new reason. Status shows each project as
+  running in its sandbox, or to be attached again under a control that restarted;
+  recovering, its attempt of ten and why; given up and why; replaced at the operator's
+  request, or why that stopped; waiting, and for what; waiting for an anchor claim or for
+  an old sandbox's deletion; blocked and why; or with no connector, and why; and each
+  sandbox of its kept after its deletion's bound.
 ## Cost and failure
 
 - CS-32. **Resources.** In Kubernetes a connector sandbox is a workload Pod under Kata on the

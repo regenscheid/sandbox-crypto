@@ -44,7 +44,9 @@ from sandbox_science.launcher.config import LauncherError
 from sandbox_science.launcher.mcp import OpenShellError
 from sandbox_science.launcher.runtime_manager import RuntimeManager
 from sandbox_science.launcher.runtime_manager.connectors import (
+    CLAIM_LABEL,
     CLAIMS_LABEL,
+    MAX_LIST_PAGES,
     REMOTE,
     ConnectorSandboxes,
     Held,
@@ -540,7 +542,7 @@ async def test_a_retirement_that_failed_to_delete_does_not_hold_its_claim(site: 
     """A replaced connector the gateway does not delete keeps its record and its claim; the
     deletion is tried again, a later replacement, its predecessor still draining, waits for
     it, saying so, and mounts the claim once the gateway confirms the sandbox gone."""
-    site.set_fake(providers=[SERVER])
+    site.set_fake(providers=[SERVER], behaviour="connector-busy")  # relays in flight
     found = worker(site)
     held = manager(site, found, drain=30.0)
     sandboxes = sandboxes_of(held)
@@ -892,7 +894,7 @@ async def test_replace_connector_never_holds_the_serve_loop(site: Site) -> None:
     """``request replace-connector`` while crypto's replacement waits for an anchor claim is
     answered at once, the waiting replacement giving way, and the manager goes on looking
     at control meanwhile: the work is the project's own task."""
-    site.set_fake(providers=[SERVER])
+    site.set_fake(providers=[SERVER], behaviour="connector-busy")  # relays in flight
     found = worker(site)
     held = manager(site, found, drain=30.0)
     async with serving(held):
@@ -948,7 +950,7 @@ async def test_a_replacement_the_operator_asked_for_says_why_it_stopped(site: Si
         await eventually(lambda: successor(site, "crypto", first), timeout=SHORT)
 
 
-def kept_after_its_bound(site: Site, found: Worker) -> RuntimeManager:
+def kept_after_its_bound(site: Site, found: Worker, drain: float = 0.3) -> RuntimeManager:
     """A manager whose deletions give up after a second, its claim wait at its default."""
     return RuntimeManager(
         site.settings(**connector_settings(site)),
@@ -960,7 +962,7 @@ def kept_after_its_bound(site: Site, found: Worker) -> RuntimeManager:
         gateway_backoff=(0.05, 0.2),
         gateway_interval=0.5,
         connector_poll=0.05,
-        connector_drain=0.3,
+        connector_drain=drain,
         connector_delete_delays=(0.2,),
         connector_delete_bound=1.0,
     )
@@ -1001,11 +1003,13 @@ async def test_a_kept_sandbox_does_not_cost_the_next_replacement_its_claim_wait(
     site: Site,
 ) -> None:
     """The kept sandbox holds one claim and the running connector the other: the next
-    revision retires the running one at its fence, so the replacement waits for the claim
-    that frees with it, never its whole claim wait for one that cannot."""
+    revision retires the running one at its fence, which control's unregister closes at
+    once in a quiet project, so the replacement waits only for the claim that frees with
+    it: neither its whole claim wait for one that cannot, nor the predecessor's drain, nor
+    a canary's look."""
     site.set_fake(providers=[SERVER])
     found = worker(site)
-    async with serving(kept_after_its_bound(site, found)) as held:
+    async with serving(kept_after_its_bound(site, found, drain=30.0)) as held:
         first, second = await kept(site, held, found)
         found.policies["crypto"] += b"# a third revision\n"
         seen: set[str] = set()
@@ -1015,7 +1019,7 @@ async def test_a_kept_sandbox_does_not_cost_the_next_replacement_its_claim_wait(
             return successor(site, "crypto", first, second)
 
         try:
-            await eventually(third, timeout=SHORT, describe="crypto's third connector")
+            await eventually(third, timeout=15.0, describe="crypto's third connector")
         except AssertionError as exc:
             raise AssertionError(f"{exc}; status showed {sorted(seen)}") from None
     site.set_fake(providers=[SERVER], undeletable=[])
@@ -1044,6 +1048,197 @@ async def test_a_replacement_whose_claims_are_both_kept_stops_and_says_what_free
         sandboxes.kept[record] = Kept("crypto", f"ss-conn-012345678{suffix}", "not confirmed")
     with pytest.raises(LauncherError, match="kept after their deletion's bound"):
         await asyncio.wait_for(sandboxes._idle_claim("crypto"), 5)
+
+
+# Looks that find nothing can be decided now.
+
+
+class NoRevisionFor(Worker):
+    """The worker with no policy revision in force for the projects ``missing`` names."""
+
+    missing: frozenset[str] = frozenset()
+
+    async def read(self, project: str, servers: Sequence[str]) -> RuntimeClassifications:
+        if project in self.missing:
+            return RuntimeClassifications.model_validate(
+                {
+                    "project_id": project,
+                    "servers": [{"server": server} for server in servers],
+                    "policy": {},
+                }
+            )
+        return await super().read(project, servers)
+
+
+async def test_a_project_with_no_revision_is_not_tried_at_every_tick(
+    site: Site, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A project named before its policy is granted (CS-27): nothing can be decided for its
+    connector yet, so its recovery spends no attempt, backs off, says so once, and status
+    says what it waits for; the other project's connector runs."""
+    site.set_fake(providers=[SERVER])
+    found = NoRevisionFor(two_projects(site))
+    found.missing = frozenset({"lattice"})
+    async with serving(manager(site, found)) as held:
+        assert await site.ask(held, "bootstrap") is None
+        await eventually(lambda: connected(site, "crypto"))
+        capsys.readouterr()
+        await asyncio.sleep(2.0)  # forty of the recovery's looks (a tick of 0.05 s)
+        said = capsys.readouterr().out
+        status = shown(site, "lattice")
+    tries = said.count("automatic project lattice's connector replacement attempt")
+    assert tries <= 3, f"{tries} attempt lines in 2 s; status {status!r}"
+    assert "no policy revision" in status, status
+    assert status.startswith("waiting: "), status
+    assert said.count("project lattice's connector waits") <= 1, said
+
+
+async def test_a_wait_is_backed_off_as_an_attempt_is_and_said_once(site: Site) -> None:
+    """Each look that finds nothing can be decided waits longer before the next, as attempts
+    do, spends none, and is said once while its reason holds; once the reason is gone the
+    attempt is made, and counted."""
+    said: list[str] = []
+    found = NoRevisionFor(two_projects(site))
+    found.missing = frozenset({"crypto"})
+    sandboxes = ConnectorSandboxes(
+        site.settings(**connector_settings(site)),
+        cli=cast(Any, None),
+        env={},
+        control=cast(Any, None),
+        api=found,
+        read=found.read,
+        delays=(1.0, 2.0, 4.0),
+        say=said.append,
+    )
+    sandboxes.allowed = lambda: None
+    sandboxes.directory("crypto")  # as the watch makes it
+    recovery = sandboxes.recovery["crypto"]
+    waits: list[int] = []
+    for _ in range(4):
+        await sandboxes._attempt("crypto", recovery)
+        waits.append(round(recovery.next_at - sandboxes.clock.monotonic()))
+    assert waits == [1, 2, 4, 4]
+    assert recovery.attempts == 0
+    assert len([line for line in said if "crypto's connector waits" in line]) == 1
+    assert sandboxes.status()["crypto"].startswith(
+        "waiting: the worker names no policy revision in force for it"
+    )
+
+
+class UnlistedCli:
+    """The gateway as the sweep meets it: a ``sandbox list`` the manager cannot read."""
+
+    def __init__(self, inner: Any) -> None:
+        self.inner = inner
+        self.listed = 0
+
+    async def run(self, *args: str, timeout: float = 120.0) -> str:
+        if args[:2] == ("sandbox", "list"):
+            self.listed += 1
+            return '{"items": "not the listing the sweep reads"}'
+        return await self.inner.run(*args, timeout=timeout)
+
+    async def sandbox(self, name: str) -> Any:
+        return await self.inner.sandbox(name)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.inner, name)
+
+
+async def test_a_listing_the_sweep_cannot_read_never_stops_a_connector_being_made(
+    site: Site, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The sweep is a backstop: a ``sandbox list`` answer the manager cannot read skips it,
+    said once, and every project's connector is made all the same."""
+    site.set_fake(providers=[SERVER])
+    found = worker(site)
+    held = manager(site, found)
+    unlisted = UnlistedCli(sandboxes_of(held).cli)
+    sandboxes_of(held).cli = cast(Any, unlisted)
+    async with serving(held):
+        await bootstrapped(site, held)
+        assert unlisted.listed >= len(PROJECTS)
+    said = capsys.readouterr().out
+    assert said.count("the sweep of unrecorded connector sandboxes is skipped") == 1, said
+
+
+async def test_the_sweep_takes_only_this_managers_unrecorded_connectors(site: Site) -> None:
+    """Only a sandbox of this manager's name scheme, labelled for this project and this
+    deployment's claims, with an ID and no record, is taken, its labels at the top level or
+    under ``metadata``; one that names the claim it mounts is recorded as holding it alone."""
+    held = manager(site, worker(site))
+    sandboxes = sandboxes_of(held)
+    ours = claims_label(CLAIMS["crypto"])
+    both = {PROJECT_LABEL: "crypto", CLAIMS_LABEL: ours}
+    other = {PROJECT_LABEL: "lattice", CLAIMS_LABEL: ours}
+    listed: list[dict[str, Any]] = [
+        {"name": "ss-conn-0123456789", "id": "taken", "labels": both | {CLAIM_LABEL: "b"}},
+        {"name": "ss-conn-0123456788", "id": "taken-too", "metadata": {"labels": both}},
+        {"name": "ss-orch-0123456789", "id": "runtime", "labels": both},
+        {"name": "ss-0123456789abcdef", "id": "research", "labels": both},
+        {"name": "ss-conn-1111111111", "id": "other-project", "labels": other},
+        {
+            "name": "ss-conn-2222222222",
+            "id": "other-deployment",
+            "labels": {PROJECT_LABEL: "crypto", CLAIMS_LABEL: "0" * 16},
+        },
+        {"name": "ss-conn-3333333333", "id": "no-claims", "labels": {PROJECT_LABEL: "crypto"}},
+        {"name": "ss-conn-33333333333", "id": "long-name", "labels": both},
+        {"name": "SS-CONN-4444444444", "id": "upper-name", "labels": both},
+        {"name": "ss-conn-5555555555", "labels": both},
+        {"name": "ss-conn-6666666666", "id": "recorded", "labels": both},
+    ]
+
+    async def listing() -> list[dict[str, Any]]:
+        return listed
+
+    sandboxes._listed = listing  # type: ignore[method-assign]
+    swept = await sandboxes._sweep("crypto", {"ss-conn-6666666666"})
+    assert sorted(owned.id or "" for _, owned in swept) == ["taken", "taken-too"]
+    records = {owned.id: record.name for record, owned in swept}
+    assert records["taken"].endswith("-b.json")  # holds the claim it names alone
+    assert not records["taken-too"].endswith(("-a.json", "-b.json"))  # either, unnamed
+
+
+async def test_a_listing_longer_than_its_bound_is_said_once(site: Site) -> None:
+    """A gateway that lists more sandboxes than the sweep reads (``MAX_LIST_PAGES``) has
+    the rest left to the next adopt, which is said once, not at every adopt."""
+    said: list[str] = []
+    sandboxes = ConnectorSandboxes(
+        site.settings(**connector_settings(site)),
+        cli=cast(Any, SimpleNamespace(run=endless_pages)),
+        env={},
+        control=cast(Any, None),
+        api=worker(site),
+        read=worker(site).read,
+        say=said.append,
+    )
+    for _ in range(2):
+        entries = await sandboxes._listed()
+        assert len(entries) == MAX_LIST_PAGES
+    assert len([line for line in said if "the gateway lists more than" in line]) == 1
+
+
+async def endless_pages(*args: str, timeout: float = 120.0) -> str:
+    """A ``sandbox list`` page that always names a next one."""
+    page = {"sandboxes": [{"name": "ss-0123456789abcdef", "id": "x"}], "next_page_token": "x"}
+    return json.dumps(page)
+
+
+async def test_a_connector_request_leaves_the_runtimes_failure_note_alone(site: Site) -> None:
+    """A request about the connectors or their provider says nothing of the runtime: the
+    note of an automatic action of the runtime's that failed stays until the runtime's own
+    next action, or a request about the runtime, settles it."""
+    site.set_fake(providers=[SERVER])
+    found = worker(site)
+    async with serving(manager(site, found)) as held:
+        await bootstrapped(site, held)
+        held._noted("action", "action_failed", "automatic action failed: synthetic")
+        await site.ticks()
+        assert site.status()["note"] == "automatic action failed: synthetic"
+        assert await site.ask(held, "refresh-provider") is None
+        await site.ticks()
+        assert site.status()["note"] == "automatic action failed: synthetic"
 
 
 # Creates of unknown outcome.

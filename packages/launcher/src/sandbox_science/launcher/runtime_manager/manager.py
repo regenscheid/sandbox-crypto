@@ -15,9 +15,11 @@ on its own: the first one comes from the operator's ``request bootstrap`` (KRB-1
   replaced only with it too, after a confirmed identity-checked deletion (KRB-14).
 - Every automatic action is journaled pending before any effect, with at most ten
   attempts (``InfrastructureRecovery``); a pending replacement at start, an unknown or
-  changed ID, or a foreign name blocks every automatic action until an operator
-  request succeeds (KRB-16, KRB-17). A pending reattach is retried: it deletes and
-  creates nothing, and control revokes the previous token at each issue.
+  changed ID, or a foreign name blocks every automatic action until an operator request
+  about the runtime (``bootstrap``, ``replace``, ``forget`` or ``stop``) succeeds (KRB-16,
+  KRB-17); one about the connectors or their provider leaves the journal as it is. A
+  pending reattach is retried: it deletes and creates nothing, and control revokes the
+  previous token at each issue.
 - An operator request that created a sandbox but could not attach the runtime leaves
   the attach to the serve loop, under the same journal.
 - The gateway is waited for, never a reason to exit: while ``openshell sandbox get``
@@ -58,7 +60,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Literal, NoReturn, cast
+from typing import Final, Literal, NoReturn, cast
 
 import yaml
 
@@ -143,6 +145,11 @@ _PRIORITY: tuple[NoteKind, ...] = (
     "volumes",
 )
 """Which note ``status.json`` shows when several conditions hold at once."""
+
+
+CONNECTOR_REQUESTS: Final = ("refresh-provider", "replace-connector")
+"""The operator's requests about the connectors or their provider, not the runtime: they
+leave the runtime's recovery journal and its notes as they are."""
 
 
 def request_deadline(settings: RuntimeManagerSettings) -> float:
@@ -689,7 +696,7 @@ class RuntimeManager:
             self._recheck_gateway()
             raise
         if self.alive():
-            self._cleared("action")
+            self._cleared("action", "request")
 
     async def _recover(self) -> None:
         """One automatic action, under the recovery journal: attach, or with the opt-in
@@ -792,7 +799,7 @@ class RuntimeManager:
             self._journal(record.model_copy(update={"started": True}))
         await self._exec(owned.name)
         self.attached, self._exited = instance, False
-        self._cleared("exited", "action")
+        self._cleared("exited", "action", "request")
         say(f"runtime attached in {owned.name} ({issued.generation})")
 
     async def _runtime_mcp(self, owned: Owned) -> dict[str, object] | None:
@@ -1275,12 +1282,12 @@ class RuntimeManager:
                 self._replace_connector(request.project)
             else:
                 await self._teardown()
-            if request.action in ("refresh-provider", "replace-connector"):
-                self._cleared("action")  # the runtime's own recovery is left as it is
+            if request.action in CONNECTOR_REQUESTS:
+                self._cleared("connector-request")  # the runtime's recovery and notes kept
             else:
                 self.recovery.save(RecoveryState())
                 self._wanted = False
-                self._cleared("action", "exited")
+                self._cleared("request", "action", "exited")
             await self._look()  # the retention of a runtime just made, before the receipt
         except (LauncherError, OSError, ValueError) as exc:
             error = error_text(exc)
@@ -1294,7 +1301,11 @@ class RuntimeManager:
                     "to attach the runtime"
                 )
             say(f"operator {request.action} failed: {error}")
-            self._noted("action", "action_failed", f"operator {request.action} failed: {error}")
+            self._noted(
+                "connector-request" if request.action in CONNECTOR_REQUESTS else "request",
+                "action_failed",
+                f"operator {request.action} failed: {error}",
+            )
         finally:
             self._created = False
             self._recheck_gateway()  # the request used the gateway, or found it silent

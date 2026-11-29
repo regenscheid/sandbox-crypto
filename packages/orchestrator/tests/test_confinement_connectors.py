@@ -689,6 +689,50 @@ async def test_a_superseded_connection_closes_at_its_drain_bound(control: Contro
         await eventually(lambda: old.closed)
 
 
+async def test_an_unregistered_projects_idle_connection_closes_without_a_call(
+    control: Control,
+) -> None:
+    """The owner's unregister (the fence) supersedes the project's connection at once: an
+    idle one closes then, without waiting for a call, a canary or a check to ask for the
+    project's connection, so that its owner's retirement of it ends at once."""
+    connector = await control.connect("crypto")
+    other = await control.connect("lattice")
+    control.files["crypto"].unlink()  # what control's unregister leaves
+    control.hub.fence("crypto")  # and what it then does
+    await eventually(lambda: connector.closed, timeout=5.0, describe="its close")
+    assert not other.closed
+    assert control.hub.current("lattice") is not None
+
+
+async def test_an_unregistered_projects_connection_closes_at_once_on_a_call(
+    control: Control,
+) -> None:
+    """Without the fence's own look, the next look at the project's connection supersedes
+    it: a call's, a canary's or a check's."""
+    connector = await control.connect("crypto")
+    control.files["crypto"].unlink()
+    assert control.hub.current("crypto") is None
+    await eventually(lambda: connector.closed, timeout=5.0, describe="its close")
+
+
+async def test_a_fenced_connection_keeps_its_call_in_flight_until_it_ends(
+    control: Control,
+) -> None:
+    """CS-30: the fence takes no relay in flight away: a call the connector holds when its
+    project is unregistered finishes on that connection, which closes once it has."""
+    connector = await control.connect("crypto")
+    connector.hold.clear()
+    async with attempt(control.host, "crypto"):
+        call = asyncio.create_task(relay(control.host, "crypto"))
+        await eventually(lambda: connector.asked)
+        control.files["crypto"].unlink()
+        control.hub.fence("crypto")
+        assert not connector.closed
+        connector.hold.set()
+        await asyncio.wait_for(call, 10)
+        await eventually(lambda: connector.closed, timeout=5.0, describe="its close")
+
+
 async def test_a_registration_superseded_again_while_an_older_connection_drains(
     control: Control,
 ) -> None:

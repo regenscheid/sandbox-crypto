@@ -61,7 +61,9 @@ its sandbox, says ``connector ready``, and with ``connector-exits-once`` ends a 
 later the first time in each sandbox, as one does when control drops its connection. With
 the fake control's ``registrations.json`` beside the state file, it is refused, as control
 refuses a connection, when its token is not its project's current one or another
-connector process holds it.
+connector process holds it, and it ends once its token is no longer registered, as an idle
+connector does when control closes its fenced connection; with ``connector-busy`` it keeps
+running then, as one whose relays are still in flight, until it is stopped.
 With the state's ``connector`` naming a Python, a proxy and each provider's placeholders,
 it runs the real connector instead, from the uploaded settings, with the placeholders of
 its sandbox's providers alone in its environment. With the state's ``runtime`` naming a
@@ -307,6 +309,22 @@ def connector(name: str) -> None:
             marker.unlink(missing_ok=True)
             note(f"connector {name} exits")
             sys.exit(1)
+        if not current(settings.get("project"), digest) and "connector-busy" not in behaviours():
+            # Control closes an idle connection whose token it no longer registers.
+            marker.unlink(missing_ok=True)
+            note(f"connector {name} closed: its token is no longer registered")
+            print("connector stopped: control closed its connection", flush=True)
+            sys.exit(0)
+
+
+def current(project: object, digest: str) -> bool:
+    """Whether the fake control registers ``project`` with the token of SHA-256 ``digest``;
+    true without a registrations file, where nothing is checked."""
+    registrations = state_file.parent / "registrations.json"
+    try:
+        return json.loads(registrations.read_text()).get(str(project)) == digest
+    except FileNotFoundError:
+        return True
 
 
 def refusal(project: object, digest: str) -> str | None:

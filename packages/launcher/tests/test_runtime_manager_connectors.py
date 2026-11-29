@@ -518,7 +518,7 @@ async def test_a_new_policy_revision_fences_the_projects_connector_first(site: S
     """CS-29: within the poll of crypto's new revision, crypto's next token is asked for
     before its successor is created; the old sandbox goes after its drain, unbound, and
     lattice's connector is untouched."""
-    site.set_fake(providers=[SERVER])
+    site.set_fake(providers=[SERVER], behaviour="connector-busy")  # it drains its relays
     found = worker(site)
     async with serving(manager(site, found)) as serving_manager:
         assert await site.ask(serving_manager, "bootstrap") is None
@@ -568,7 +568,7 @@ async def test_a_replacement_waits_while_both_anchor_claims_are_mounted(
     and it is deleted, its successor's successor mounts the claim it held; past the wait's
     bound the replacement fails, said, makes nothing; ``request stop --delete`` ends the
     wait and deletes them all."""
-    site.set_fake(providers=[SERVER])
+    site.set_fake(providers=[SERVER], behaviour="connector-busy")  # relays in flight
     found = worker(site)
     held = manager(site, found, drain=30.0, claim_wait=0.5 if outcome == "bound" else None)
     async with serving(held):

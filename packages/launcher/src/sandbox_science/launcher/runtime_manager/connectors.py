@@ -136,6 +136,9 @@ ATTEMPTS: Final = 10
 CLAIMS_LABEL: Final = "sandbox-science.io/connector-claims"
 """The label of a connector sandbox the manager makes: its project's anchor claims' digest,
 which names this deployment's connectors of that project alone (``claims_label``)."""
+CLAIM_LABEL: Final = "sandbox-science.io/connector-claim"
+"""The label that says which of its project's two anchor claims a connector sandbox mounts
+(``a`` or ``b``), so that one the sweep finds holds that claim alone while it is deleted."""
 LIST_PAGE_SIZE: Final = 100
 MAX_LIST_PAGES: Final = 32
 """A sandbox listing's pages, read at most, of ``LIST_PAGE_SIZE`` each, as the worker reads
@@ -263,6 +266,11 @@ class Recovery:
     """When the next attempt may begin (monotonic)."""
     since: float | None = None
     """Since when it is seen running (monotonic): not while paused or a replacement holds it."""
+    waiting: str | None = None
+    """What the connector waits for, when the last look found nothing could be decided for
+    it now: its project's first policy revision, say; no attempt is spent on it."""
+    waits: int = 0
+    """The looks in a row that found it waiting, which back the next one off."""
 
     def save(self, clock: Clock) -> None:
         wait = max(0.0, self.next_at - clock.monotonic())
@@ -276,6 +284,7 @@ class Recovery:
 
     def reset(self, clock: Clock) -> None:
         self.attempts, self.gave_up, self.error, self.next_at, self.since = 0, False, None, 0, None
+        self.waiting, self.waits = None, 0
         self.save(clock)
 
     def observe(self, state: str, clock: Clock, steady: float) -> None:
@@ -792,6 +801,13 @@ class ConnectorSandboxes:
         connectors takes a relay."""
         self.worker_away: dict[str, str] = {}
         """Why the worker did not answer the last call of each project's connector to it."""
+        self.unread: dict[str, str] = {}
+        """Why the worker's last answer for a project's fence inputs could not be used."""
+        self.unlisted: str | None = None
+        """Why the gateway's last sandbox listing could not be used, or None: the sweep is
+        skipped meanwhile, and the connectors made all the same."""
+        self.listing_cut = False
+        """Whether the last listing stopped at ``MAX_LIST_PAGES``, which is said once."""
         self.locks = {project: asyncio.Lock() for project in self.projects}
         self.recovery = {
             project: Recovery(self.root / project / RECOVERY) for project in self.projects
@@ -987,6 +1003,12 @@ class ConnectorSandboxes:
                 self.say(f"project {project}'s connector recovery failed: {_reason(exc)}")
 
     async def _attempt(self, project: str, recovery: Recovery) -> None:
+        try:
+            answer, fence = await self._looked(project)
+        except NotNowError as exc:
+            self._wait(project, recovery, exc)
+            return
+        recovery.waiting, recovery.waits = None, 0
         recovery.attempts += 1
         recovery.next_at = (
             self.clock.monotonic() + self.delays[min(recovery.attempts, len(self.delays)) - 1]
@@ -997,13 +1019,11 @@ class ConnectorSandboxes:
             f"{recovery.attempts}/{ATTEMPTS}; the other connectors and the runtime retained"
         )
         try:
-            await self._recover(project)
+            await self._recover(project, answer, fence)
         except NotNowError as exc:
-            # The worker, control or the gateway is away: not an attempt.
+            # The worker, control or the gateway went away mid-attempt: not an attempt.
             recovery.attempts -= 1
-            recovery.next_at = 0
-            recovery.error = error_text(exc)
-            recovery.save(self.clock)
+            self._wait(project, recovery, exc)
             return
         except BlockedError:
             recovery.attempts -= 1
@@ -1030,6 +1050,42 @@ class ConnectorSandboxes:
         recovery.error = None
         recovery.save(self.clock)
 
+    def _wait(self, project: str, recovery: Recovery, exc: NotNowError) -> None:
+        """A look that found nothing can be decided for the connector now spends no attempt:
+        the next one is backed off as an attempt would be, what it waits for is shown in
+        status, and said once for each new reason."""
+        why = error_text(exc)
+        recovery.waits += 1
+        recovery.next_at = (
+            self.clock.monotonic() + self.delays[min(recovery.waits, len(self.delays)) - 1]
+        )
+        if why != recovery.waiting:
+            self.say(f"project {project}'s connector waits: {why}; no attempt is spent meanwhile")
+        recovery.waiting = recovery.error = why[:512]
+        recovery.save(self.clock)
+
+    async def _looked(self, project: str) -> tuple[RuntimeClassifications, Fence]:
+        """What an attempt needs before it acts: connectors may be made now, and the worker
+        answers the project's fence inputs, naming its policy revision in force. NotNowError
+        otherwise, which spends no attempt."""
+        why = self.allowed()
+        if why is not None:
+            raise NotNowError(why)
+        answer = await self._read(project)
+        if answer is None:
+            raise NotNowError(
+                self.worker_away.get(project)
+                or (
+                    f"the worker's answer cannot be used: {self.unread[project]}"
+                    if project in self.unread
+                    else "the worker does not answer"
+                )
+            )
+        fence = inputs(answer)
+        if fence is None:
+            raise NotNowError("the worker names no policy revision in force for it")
+        return answer, fence
+
     def _state(self, project: str) -> Literal["running", "paused", "down"]:
         """``running``: its connector runs under control's current instance; ``paused``:
         nothing is the recovery's to do now (blocked, no connector wanted, or connectors
@@ -1045,18 +1101,9 @@ class ConnectorSandboxes:
                 return "running"
         return "down"
 
-    async def _recover(self, project: str) -> None:
+    async def _recover(self, project: str, answer: RuntimeClassifications, fence: Fence) -> None:
         """Attach the connector again while its sandbox is Ready and it is current, else
         fence and make it anew; with none held, take up the one recorded."""
-        why = self.allowed()
-        if why is not None:
-            raise NotNowError(why)
-        answer = await self._read(project)
-        if answer is None:
-            raise NotNowError(self.worker_away.get(project) or "the worker does not answer")
-        fence = inputs(answer)
-        if fence is None:
-            raise NotNowError("the worker names no policy revision in force for it")
         now = made_from(self.settings, project, fence)
         held = self.held.get(project)
         if held is None:
@@ -1160,14 +1207,25 @@ class ConnectorSandboxes:
         """The connector sandboxes the gateway lists with this manager's name scheme and the
         project's labels, its own and ``CLAIMS_LABEL``'s, that none of ``names`` (its
         records) is: such a one came up after its create's record went. Each is recorded
-        as mounting either claim, to be deleted by its ID; one listed without an ID yet is
-        the next adopt's."""
+        as mounting the claim its ``CLAIM_LABEL`` names, or either without one, to be
+        deleted by its ID; one listed without an ID yet is the next adopt's. A listing the
+        manager cannot read skips the sweep, said once for each new reason, and the
+        connector is made all the same: the sweep is a backstop, never a precondition."""
         try:
             label = claims_label(anchor_claims(self.connectors, project))
         except LauncherError:
             return []
+        try:
+            listed = await self._listed()
+        except NotNowError as exc:
+            why = error_text(exc)
+            if why != self.unlisted:
+                self.say(f"the sweep of unrecorded connector sandboxes is skipped: {why}")
+            self.unlisted = why
+            return []
+        self.unlisted = None
         swept: list[tuple[Path, Owned]] = []
-        for entry in await self._listed():
+        for entry in listed:
             name, identity = entry.get("name"), entry.get("id")
             labels = _labels(entry)
             if (
@@ -1181,8 +1239,10 @@ class ConnectorSandboxes:
             ):
                 continue
             owned = Owned(name, identity)
+            suffix = labels.get(CLAIM_LABEL)
+            mounts = f"-{suffix}" if isinstance(suffix, str) and suffix in _CLAIMS else ""
             record = private_dir(self.directory(project) / "records") / (
-                f"{secrets.token_hex(6)}.json"
+                f"{secrets.token_hex(6)}{mounts}.json"
             )
             FileOwnership(record).write(owned)
             self.say(
@@ -1193,8 +1253,9 @@ class ConnectorSandboxes:
         return swept
 
     async def _listed(self) -> list[dict[str, Any]]:
-        """Every sandbox the gateway lists, page by page; NotNowError while it does not
-        answer, or answers what the manager cannot read."""
+        """Every sandbox the gateway lists, page by page, up to ``MAX_LIST_PAGES`` pages,
+        past which what is left is said once and the next adopt's; NotNowError while the
+        gateway does not answer, or answers what the manager cannot read."""
         entries: list[dict[str, Any]] = []
         token = ""
         for _ in range(MAX_LIST_PAGES):
@@ -1215,7 +1276,14 @@ class ConnectorSandboxes:
                 if isinstance(item, dict)
             ]
             if not token:
-                break
+                self.listing_cut = False
+                return entries
+        if not self.listing_cut:
+            self.say(
+                f"the gateway lists more than {MAX_LIST_PAGES * LIST_PAGE_SIZE} sandboxes: "
+                "the sweep reads the first of them, and the next adopt the rest as it lists"
+            )
+        self.listing_cut = True
         return entries
 
     async def _look(self, name: str) -> dict[str, Any] | None:
@@ -1233,10 +1301,14 @@ class ConnectorSandboxes:
         except WorkerUnreachableError as exc:
             self.worker_away[project] = f"the worker answers: {error_text(exc)}"
             return None
-        except Exception as exc:  # whatever it is: said, and the next poll reads again
-            self.say(f"project {project}'s fence inputs were not read: {_reason(exc)}")
+        except Exception as exc:  # whatever it is: said once, and the next poll reads again
+            why = _reason(exc)[:400]
+            if self.unread.get(project) != why:
+                self.say(f"project {project}'s fence inputs were not read: {why}")
+            self.unread[project] = why
             return None
         self.worker_away.pop(project, None)
+        self.unread.pop(project, None)
         return answer
 
     def _records(self, project: str) -> list[tuple[Path, Owned]]:
@@ -1352,7 +1424,7 @@ class ConnectorSandboxes:
                     clock=self.clock,
                     providers=self._providers(project, compiled.egress),
                     project=project,
-                    labels={CLAIMS_LABEL: claims_label(pair)},
+                    labels={CLAIMS_LABEL: claims_label(pair), CLAIM_LABEL: _CLAIMS[index]},
                     prefix=runtime_owner.CONNECTOR_PREFIX,
                     subject=f"project {project}'s connector",
                     shielded=True,
@@ -1900,8 +1972,10 @@ class ConnectorSandboxes:
         """Each project's connector, for ``status.json``: running in its sandbox, or under an
         earlier control; blocked, and why; replaced at the operator's request, or why that
         stopped; waiting for an anchor claim or an old sandbox's deletion; no connector, and
-        why; given up, and why; recovering, its attempt and why; or not made yet, and why.
-        Then each sandbox of the project kept after its deletion's bound, and what to do."""
+        why; given up, and why; waiting for what nothing can be decided without, such as its
+        project's first policy revision; recovering, its attempt and why; or not made yet,
+        and why. Then each sandbox of the project kept after its deletion's bound, and what
+        to do."""
         shown: dict[str, str] = {}
         for project in self.projects:
             held = self.held.get(project)
@@ -1939,6 +2013,12 @@ class ConnectorSandboxes:
                 )
             elif why is not None:
                 text = f"not made: {why}"
+            elif recovery.waiting is not None:
+                text = f"waiting: {recovery.waiting}" + (
+                    f"; {recovery.attempts} of {ATTEMPTS} attempts spent"
+                    if recovery.attempts
+                    else ""
+                )
             elif recovery.attempts:
                 text = f"recovering (attempt {recovery.attempts} of {ATTEMPTS})" + (
                     f": {recovery.error}" if recovery.error else ""

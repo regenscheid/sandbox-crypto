@@ -6,6 +6,8 @@ from __future__ import annotations
 import os
 import runpy
 import stat
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -98,16 +100,42 @@ def test_the_services_own_marker_directory_is_kept_as_found(tmp_path):
     assert provider.stat() == original
 
 
-def test_a_link_at_the_marker_directory_is_refused_without_following(tmp_path):
+def test_a_link_at_the_marker_directory_is_left_without_following(tmp_path, capsys):
+    """A link there is never followed or reset, and it never stops the Pod's start: it is
+    said, with its path, for the manager to warn about (and kubelet to refuse)."""
     outside = tmp_path / "outside"
     outside.mkdir()
     root = tmp_path / "volume"
     (root / "runtime").mkdir(parents=True)
     (root / "runtime" / "provider").symlink_to(outside, target_is_directory=True)
-    with pytest.raises(NotADirectoryError):
-        initialize(root, "runtime-manager")
+    initialize(root, "runtime-manager")
     assert not list(outside.iterdir())
     assert (root / "runtime" / "provider").is_symlink()
+    assert str(root / "runtime" / "provider") in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("stray", ["file", "link"])
+def test_a_stray_entry_at_the_marker_directory_never_stops_the_pod(tmp_path, stray):
+    """The helper is the runtime manager Pod's first init container, on the direct path
+    too, where nothing mounts the marker directory: a file or a link there is said, naming
+    it, and the helper ends well, leaving it for the manager to warn about."""
+    root = tmp_path / "volume"
+    (root / "runtime").mkdir(parents=True, mode=0o700)
+    provider = root / "runtime" / "provider"
+    if stray == "file":
+        provider.write_text("{}")
+    else:
+        (tmp_path / "elsewhere").mkdir()
+        provider.symlink_to(tmp_path / "elsewhere", target_is_directory=True)
+    done = subprocess.run(
+        [sys.executable, "-I", str(HELPER), "--root", str(root), "--component", "runtime-manager"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr
+    assert str(provider) in done.stderr
+    assert provider.is_symlink() if stray == "link" else provider.read_text() == "{}"
 
 
 def test_existing_state_modes_and_contents_are_not_changed(tmp_path):

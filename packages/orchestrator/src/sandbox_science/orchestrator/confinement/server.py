@@ -391,6 +391,7 @@ def _manager_app(
     credentials: RuntimeCredentials,
     health: Callable[[web.Request], Awaitable[web.Response]],
     connectors: ConnectorCredentials | None = None,
+    hub: ConnectorHub | None = None,
 ) -> web.Application:
     """The runtime manager's listener: health and credential issue, the runtime's and, on
     connector sandboxes, each connector project's and its unregister (CS-10), nothing
@@ -462,7 +463,9 @@ def _manager_app(
 
     async def unregister_connector(request: web.Request) -> web.Response:
         """A project unregistered, its token removed at once: its connector is down, never
-        left out by its policy, until the manager's next issue (CS-10, CS-34)."""
+        left out by its policy, until the manager's next issue (CS-10, CS-34), and its
+        connections are superseded at once, each closing as soon as its relays in flight
+        end (CS-30)."""
         assert connectors is not None  # noqa: S101 - routed only with connectors
         body = await body_of(request)
         if isinstance(body, web.Response):
@@ -479,6 +482,8 @@ def _manager_app(
             connectors.unregister(asked.request, asked.project)
         except CredentialsError as error:
             return refused(400 if error.kind == "invalid_request" else 410, error.kind, str(error))
+        if hub is not None:
+            hub.fence(asked.project)
         return web.json_response({"project": asked.project})
 
     app.router.add_get("/health", health)
@@ -951,7 +956,7 @@ def create_app(settings: ControlSettings) -> web.Application:
             placeholder=settings.generation,
         )
         manager = web.AppRunner(
-            _manager_app(digest_file, lifecycle, credentials, health, connector_credentials)
+            _manager_app(digest_file, lifecycle, credentials, health, connector_credentials, hub)
         )
 
         async def start_manager(app: web.Application) -> None:

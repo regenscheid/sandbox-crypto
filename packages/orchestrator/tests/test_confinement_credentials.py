@@ -771,9 +771,10 @@ async def test_the_manager_listener_issues_connector_tokens_never_409(
 async def test_the_manager_listener_unregisters_a_project_at_once(
     tmp_path: Path, unused_tcp_port_factory: Callable[[], int]
 ) -> None:
-    """The fence over the real control service: the project's token opens no connection
-    from then on, and its connection takes no new relay; the request replays, an earlier
-    one is superseded, and it is the manager's alone to ask for."""
+    """The fence over the real control service: the project's connection closes at once,
+    idle as it is, without waiting for a call, a canary or a check to ask for it, and its
+    token opens no connection from then on; the request replays, an earlier one is
+    superseded, and it is the manager's alone to ask for."""
     from .test_confinement_connectors import open_connector
 
     port, listen = unused_tcp_port_factory(), unused_tcp_port_factory()
@@ -803,10 +804,13 @@ async def test_the_manager_listener_unregisters_a_project_at_once(
                     )
                     return reply.status, parsed
 
+            connector = await open_connector(client, url, "crypto", token=str(issued["token"]))
+            await connector.hello(servers=("papers",))
             assert (await unregister(fence, token="test-secret-wrong"))[0] == 404
             assert registered(tmp_path, "crypto") is not None
             assert await unregister(fence) == (200, {"project": "crypto"})
             assert registered(tmp_path, "crypto") is None
+            await eventually(lambda: connector.closed, timeout=5.0, describe="its close")
             with pytest.raises(aiohttp.WSServerHandshakeError) as refused:
                 await open_connector(client, url, "crypto", token=str(issued["token"]))
             assert refused.value.status == 404

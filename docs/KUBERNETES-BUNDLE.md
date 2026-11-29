@@ -613,9 +613,14 @@ were before connector sandboxes, so that an earlier manager reads them. `site` c
 connector project's egress from the site's policy, refuses a bundle whose files do not
 compile, and says which projects get which servers; each project's revision in force in the
 cluster decides its calls. With `[connectors]`, `site` also puts control's Service on the
-research sandboxes' hard floor, beside the gateway's (no research policy may name the
-connector listener), makes no availability check token, which connectors do not use yet,
-and recommends `[runtime_manager.volumes]` when it is off.
+research sandboxes' hard floor, beside the gateway's, in each spelling of its name: no
+research policy may name the connector listener by name. By address one may, where a
+project's policy names it exactly and the pool ceiling admits it: add the Service's address
+to `[openshell] admin_hosts` once the bundle is deployed (`kubectl -n <ns> get svc
+<name>-control -o jsonpath='{.spec.clusterIP}'`) and run `site` again, and the connector
+listener still takes a connector's token alone. It makes no availability check token,
+which connectors do not use yet, and recommends `[runtime_manager.volumes]` when it is
+off.
 
 **Turning connectors on.** At its first start with `[connectors]`, the manager replaces a
 runtime sandbox the direct path made, which holds its provider, project label and MCP
@@ -674,7 +679,7 @@ sandbox-science.io/connector-project=<project>,sandbox-science.io/connector-name
   again, and the manager's fence, `request stop --delete` and `request replace-connector`
   have control unregister a project (`POST /connectors/unregister`): its runs are then offered
   its servers and wait for its connector, as for one that is down, never told its policy
-  leaves every server out.
+  leaves every server out, and its connection closes as soon as its relays in flight end.
 - **The network.** The app Pod admits TCP 8445 from the `network.runtimes` peers alone: a
   sandbox's traffic leaves through its supervisor Pod, whose labels OpenShell fixes, so no
   NetworkPolicy can tell a connector sandbox from the runtime's or a research one. The runtime
@@ -713,8 +718,13 @@ sandbox-science.io/connector-project=<project>,sandbox-science.io/connector-name
   gateway's ID; absent, it is cleared once no sandbox can come up under it any more, 7
   minutes after the create's bound, and holds its claim until then; and each start, and each
   recovery with no connector held, deletes by its ID any connector sandbox the gateway lists
-  with the manager's labels (`sandbox-science.io/project` and
-  `sandbox-science.io/connector-claims`, its anchor claims' digest) that no record names. A
+  with the manager's labels (`sandbox-science.io/project`,
+  `sandbox-science.io/connector-claims`, its anchor claims' digest, and
+  `sandbox-science.io/connector-claim`, the claim it mounts) that no record names; a
+  listing the manager cannot read skips that sweep, said once, and never stops a connector
+  being made. A recovery that finds nothing can be decided now (no policy revision in force
+  yet, a worker answer it cannot use) spends no attempt, backs off, says so once, and
+  status says what it waits for. A
   name the gateway reports under another ID blocks that project's connector alone: `request
   replace-connector --project <project>`, answered at once and carried out in the project's
   own task, fences it, drops that record, leaving the sandbox alone, deletes the project's
@@ -729,8 +739,13 @@ sandbox-science.io/connector-project=<project>,sandbox-science.io/connector-name
   attached again and takes the new value; the registering init container mounts only the
   marker's directory of the manager's PVC (`runtime/provider`), which the state helper makes
   first, mode 700: kubelet would make a missing one as root, which the manager refuses, so
-  the helper makes an empty one that is not the manager's own again. Without `[connectors]` it
-  creates or updates the provider at each start of the Pod, as before
+  the helper makes an empty one that is not the manager's own again, and leaves a file or
+  a link there, saying so with its path, for the manager to warn about. Check it by number,
+  since the images name uid 1000 `sandbox`: `kubectl -n <ns> exec
+  deploy/<name>-runtime-manager -- stat -c '%u:%g %a' /var/lib/sandbox-science/runtime/provider`
+  shows `1000:1000 2700` (`700` on a storage driver that applies no `fsGroup`). Without
+  `[connectors]` the init container creates or updates the provider at each start of the
+  Pod, as before
   ([prep](KUBERNETES-PREP.md#the-direct-mcp-paths-provider)).
 - **Resources.** Each connector sandbox's workload Pod requests 0.1 CPU, 256 MiB of memory and
   256 MiB of ephemeral storage, limited to 1 CPU, 768 MiB and 512 MiB unless `[connectors]`

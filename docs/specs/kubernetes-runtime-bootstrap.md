@@ -231,7 +231,10 @@ The host steps keep their order; placement, storage, credentials and trigger cha
 - KRB-16. **One journal for every automatic action.** The existing `RecoveryState`:
   at most 10 attempts, delays of 2 to 60 s, reset after 60 s of steady health, pending
   turns into blocked at startup. Every automatic Attach or Replace is saved as pending
-  before any effect. Explicit operator requests reset it, as `_manage` does today.
+  before any effect. Explicit operator requests about the runtime (`bootstrap`,
+  `replace`, `forget` and `stop`) reset it, as `_manage` does today; those about the
+  connectors or their provider (`replace-connector`, `refresh-provider`) leave it, and the
+  runtime's own notes, as they are.
   *Amended 2026-10-25 (B3 defects):* `status.json`'s `note` describes the current
   condition only, with `note_kind` (`blocked`, `gateway_unreachable`,
   `control_unreachable` or `action_failed`, shown in that order of precedence when
