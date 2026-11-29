@@ -491,6 +491,17 @@ no placeholder             record; mcp_request(relay)          revision) ─► 
   unregistered once, and its current record fenced as soon as what it was made from is no
   longer wanted, so that a process of the previous manager's that outlived its exec
   (KRB-11) takes no relay under inputs no longer in force.
+  On a host the fence comes first the same way: before the compile, the project's
+  registration file goes, so that control sends the old connector nothing more and the
+  project's runs wait for a connector as for one that is down, and the old connector is
+  retired at once; a revision that does not compile then leaves the project unregistered,
+  its calls `connector_unavailable`, and `status` says why, and one that leaves every
+  server out has it registered with none. What a host connector is made from, for the
+  poll and for its recovery, is its fence inputs and the digests of the pool ceiling and
+  the targets its fence applies; the rest is the config's, from which each `up` makes its
+  connectors anew. Its recovery reads the inputs before each attempt, attaches a connector
+  again only while it is current, spends no attempt while the worker or the gateway does
+  not answer, and begins its bound anew at each new set of inputs, as at each `up`.
 - CS-30. **Calls in flight.** A replaced connector's calls finish on its old connection,
   whose replies and callbacks control takes until they end (CS-10). A permission request is
   keyed by project, caller, policy revision and call, not by sandbox, and no answer's scope

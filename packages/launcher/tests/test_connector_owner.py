@@ -4,11 +4,14 @@ CS-28 to CS-31; fixtures F9 and F10), with the OpenShell CLI's stand-in
 (fake_openshell.py), a worker that answers each project's fence inputs as the test says,
 and the launcher's supervisor:
 
-- a new policy revision fences the project's connector first, its next token registered
-  before its successor is bound, and a classification revision binds and installs the
-  successor first; the old one goes after its drain, and the other project's is untouched;
-- a fence read that fails changes nothing, and a connector whose sandbox keeps failing is
-  tried ten times at most;
+- any change of what a connector is made from, a policy or a classification revision or
+  the pool ceiling, fences it first, its registration gone before anything that can fail;
+  a revision that does not compile then gives its project no connector, its runs waiting
+  as for one that is down, and one that leaves every server out has them told so; the old
+  one goes after its drain, and the other project's is untouched;
+- a fence read that fails changes nothing, a connector whose sandbox keeps failing is
+  tried ten times at most, a new revision begins that bound anew, and the worker away
+  spends none of it; a connector is attached again only while it is current;
 - with the real connector process, run from the settings the owner installed, behind a
   fake proxy for each sandbox in front of the real policy middleware, over control's real
   hub: a run's call leaves its own project's connector sandbox and is decided and recorded
@@ -48,8 +51,10 @@ from sandbox_science.event_store import EventStore, StoreReader
 from sandbox_science.launcher import connectors, orchestrator, parts
 from sandbox_science.launcher.config import LauncherConfig, LauncherError, load_config
 from sandbox_science.launcher.infrastructure import RecoveryState
+from sandbox_science.launcher.sandboxes import WorkerUnreachableError
 from sandbox_science.launcher.state import Layout
 from sandbox_science.launcher.supervise import Supervisor
+from sandbox_science.orchestrator.confinement.connector_access import ConnectorAccess
 from sandbox_science.orchestrator.confinement.connector_hub import ConnectorHub
 from sandbox_science.orchestrator.confinement.listings import WorkerListings
 from sandbox_science.orchestrator.confinement.wire import (
@@ -216,9 +221,20 @@ class Site:
         )
 
     def registered(self, project: str) -> dict[str, Any]:
-        return json.loads(
-            (self.layout.root / "connectors" / project / "registration.json").read_text()
-        )
+        """The project's registration, as control reads it; empty while it has none."""
+        path = self.layout.root / "connectors" / project / "registration.json"
+        return json.loads(path.read_text()) if path.exists() else {}
+
+    def told(self, project: str) -> dict[str, object] | None:
+        """What control's connector access tells a run of ``project`` that starts now, from
+        its registration: None for one offered its servers, which waits for its connector
+        while it is down (CS-34); ``{"offered": False, "reason": "policy"}`` for one its
+        policy leaves every server out."""
+        path = self.layout.root / "connectors" / project / "registration.json"
+        hub = ConnectorHub({project: path}, image_revision=REVISION)
+        named = tuple(self.config.connector_servers(project))
+        access = ConnectorAccess(cast(Any, None), hub, named, configured={project: named})
+        return access.withheld(project)
 
 
 Sites = Callable[..., Site]
@@ -269,12 +285,18 @@ async def sites(
         policies = {"crypto": (files / "policy.yaml").read_bytes(), "lattice": lattice.encode()}
         worker = Worker(policies, store)
         real = connectors.register
+        real_unregister = connectors.unregister
 
         def register(path: Path, token: str | None, servers: Sequence[str] = ()) -> None:
             worker.events.append(("register", path.parent.name, token or ""))
             real(path, token, servers)
 
+        def unregister(path: Path) -> None:
+            worker.events.append(("unregister", path.parent.name, ""))
+            real_unregister(path)
+
         monkeypatch.setattr(connectors, "register", register)
+        monkeypatch.setattr(connectors, "unregister", unregister)
         stop = asyncio.Event()
         supervisor = Supervisor(layout, stop, stop_timeout=5)
         site = Site(config, layout, worker, supervisor, stop, state, tmp_path / "journal",
@@ -313,7 +335,7 @@ async def test_every_change_of_a_connectors_fence_inputs_fences_first(
     await owner.start()
     first = owner.held["crypto"].owned.name
     lattice = owner.held["lattice"].owned
-    token = site.registered("lattice")["token_sha256"]
+    token = site.registered("lattice").get("token_sha256")
     site.worker.events.clear()
     async with keeping(site, owner):
 
@@ -324,20 +346,20 @@ async def test_every_change_of_a_connectors_fence_inputs_fences_first(
         site.worker.policies["crypto"] += b"# a revision granted later\n"
         await eventually(lambda: replaced(first), timeout=60)
         crypto = [kind for kind, project, _ in site.worker.events if project == "crypto"]
-        assert crypto == ["register", "bind"]  # fenced first
+        assert crypto == ["unregister", "register", "bind"]  # fenced first
         assert site.worker.events[-1][2] == digest(site.worker.policies["crypto"])
         second = owner.held["crypto"].owned.name
         site.worker.events.clear()
         site.worker.classifications["crypto"] = {SERVER: classification({READ_TOOL: "read"})}
         await eventually(lambda: replaced(second), timeout=60)
         crypto = [kind for kind, project, _ in site.worker.events if project == "crypto"]
-        assert crypto == ["register", "bind"]  # fenced first too
+        assert crypto == ["unregister", "register", "bind"]  # fenced first too
         assert any("classification revision" in line for line in site.said)
         # The other project's connector: the same sandbox and token, never bound again.
         assert owner.held["lattice"].owned == lattice
         assert not any(project == "lattice" for _, project, _ in site.worker.events)
         assert lattice.name in site.sandboxes()
-        assert site.registered("lattice")["token_sha256"] == token
+        assert site.registered("lattice").get("token_sha256") == token
 
 
 @pytest.mark.parametrize(
@@ -387,7 +409,8 @@ async def test_a_connector_that_never_started_is_made_again_within_the_bound(
 ) -> None:
     """CS-31 and CS-28: each connector's process fails at its start. Its recovery makes it
     again ten times at most; the poll, which reads the same inputs, adds no attempt, and
-    makes one more for a new revision, which may mend it."""
+    tries a new revision once, which may mend it, and which begins the recovery's bound
+    anew, as new inputs do."""
     site = sites()
     site.change(behaviour="exec-fails")
     clock = FakeClock()
@@ -422,10 +445,12 @@ async def test_a_connector_that_never_started_is_made_again_within_the_bound(
         assert made() == 22
         site.worker.policies["crypto"] += b"# a revision granted later\n"
         await advance(lambda: made() == 23)
+        await advance(lambda: blocked("crypto") and made() == 23 + 10)
         for _ in range(5):
             clock.advance(61)
             await asyncio.sleep(0.1)
-        assert made() == 23
+        assert made() == 33
+        assert blocked("lattice")  # lattice's bound is its own
     made_again = [line for line in site.said if "its connector is made again" in line]
     assert made_again == [
         "project crypto's revisions in force changed: its connector is made again"
@@ -545,8 +570,9 @@ async def test_one_projects_unexpected_error_leaves_every_project_watched(sites:
 async def test_one_projects_unexpected_recovery_error_leaves_every_project_watched(
     sites: Sites,
 ) -> None:
-    """Review of C4, must-fix 1, for the recovery: crypto's replacement fails with what no
-    handler names; the attempt counts, it is said, and lattice's poll goes on."""
+    """Review of C4, must-fix 1, for the recovery: crypto's read before its replacement
+    fails with what no handler names; it is said, it spends no attempt, and lattice's poll
+    goes on."""
     site = sites()
     clock = FakeClock()
     owner = site.owner(clock=clock, poll=1)
@@ -564,11 +590,12 @@ async def test_one_projects_unexpected_recovery_error_leaves_every_project_watch
     del owner.held["crypto"]  # as if its sandbox were gone: its recovery replaces it
     async with keeping(site, owner):
         deadline = time.monotonic() + 60
-        while calls["lattice"] < 5:
+        while calls["lattice"] < 5 or calls["crypto"] < 3:
             assert time.monotonic() < deadline, f"lattice's poll stopped at {calls}"
             clock.advance(61)
             await asyncio.sleep(0.05)
-    assert any("replacement failed" in line and "IncompleteRead" in line for line in site.said)
+    # A read that does not answer is no attempt of crypto's: said, and looked at again.
+    assert any("recovered once" in line and "IncompleteRead" in line for line in site.said)
 
 
 def test_a_worker_answer_cut_short_is_a_launcher_error(
@@ -617,7 +644,7 @@ async def test_a_policy_revision_fences_its_connector_even_when_no_successor_can
     owner = site.owner(poll=0.05, drain=0.3)
     await owner.start()
     first = owner.held["crypto"].owned
-    token = site.registered("crypto")["token_sha256"]
+    token = site.registered("crypto").get("token_sha256")
     site.change(behaviour="create-fails")
     async with keeping(site, owner):
         site.worker.policies["crypto"] += b"# a revision granted later\n"
@@ -625,7 +652,7 @@ async def test_a_policy_revision_fences_its_connector_even_when_no_successor_can
             lambda: any("crypto's connector was not replaced" in line for line in site.said),
             timeout=30,
         )
-        assert site.registered("crypto")["token_sha256"] != token
+        assert site.registered("crypto").get("token_sha256") != token
         await eventually(lambda: first.name not in site.sandboxes(), timeout=30)
 
 
@@ -642,7 +669,7 @@ async def test_a_replacement_that_keeps_failing_is_the_polls_once_then_the_recov
     owner = site.owner(clock=clock)
     await owner.start()
     first = owner.held["crypto"].owned
-    token = site.registered("crypto")["token_sha256"]
+    token = site.registered("crypto").get("token_sha256")
     records = site.layout.root / "connectors" / "crypto" / "records"
     journal = site.layout.root / "connectors" / "crypto" / "infrastructure-recovery.json"
     site.change(behaviour="create-fails")
@@ -671,7 +698,7 @@ async def test_a_replacement_that_keeps_failing_is_the_polls_once_then_the_recov
         assert len(said("connector replacement attempt")) == 10  # then the recovery's
         assert len(said("replacement stopped after 10 attempts")) == 1
         assert len(list(records.glob("*.json"))) <= 1 + 10
-        assert site.registered("crypto")["token_sha256"] != token  # fenced all along
+        assert site.registered("crypto").get("token_sha256") != token  # fenced all along
         assert first.name not in site.sandboxes()
         lattice = owner.held["lattice"].running
         assert lattice is not None
@@ -714,6 +741,216 @@ async def test_the_stop_leaves_no_connector_token(sites: Sites) -> None:
     assert all(path.exists() for path in tokens)
     await owner.stop()
     assert not any(path.exists() for path in tokens)
+
+
+NO_COMPILE = b"not: [a policy"
+"""A revision of crypto's policy that does not compile into a fence."""
+NO_SERVERS = (
+    b"apiVersion: sandbox-science/v0alpha1\nkind: ProjectPolicy\nmetadata: {name: crypto}\n"
+)
+"""A revision of crypto's policy that declares no MCP server."""
+
+
+async def test_a_revision_that_does_not_compile_fences_and_retires_its_connector(
+    sites: Sites,
+) -> None:
+    """CS-29: crypto's new revision does not compile into a fence. Its connector is fenced
+    first, its registration gone, so that nothing goes out under the superseded revision
+    and its runs wait for a connector, ``connector_unavailable`` meanwhile, never told its
+    policy leaves every server out; the old one is retired, status says why, and the next
+    revision that compiles has it made again. Lattice's runs throughout."""
+    site = sites()
+    owner = site.owner(poll=0.05, drain=0.3)
+    await owner.start()
+    first = owner.held["crypto"].owned
+    lattice = owner.held["lattice"].owned
+    policy = site.worker.policies["crypto"]
+    async with keeping(site, owner):
+        site.worker.policies["crypto"] = NO_COMPILE
+        refused = "project crypto gets no connector: its policy revision does not compile"
+        await eventually(lambda: any(line.startswith(refused) for line in site.said), timeout=30)
+        assert site.registered("crypto") == {}  # fenced: control has no registration of it
+        assert site.told("crypto") is None  # offered its servers, which wait: down
+        await eventually(lambda: first.name not in site.sandboxes(), timeout=30)
+        assert "crypto" not in owner.held
+        shown = connectors.states(site.config, site.layout)
+        assert shown["crypto"].startswith("no connector: its policy revision does not compile")
+        site.worker.policies["crypto"] = policy + b"# a revision that compiles\n"
+        await eventually(lambda: "crypto" in owner.held, timeout=30)
+        made = owner.held["crypto"].owned
+        assert made.name != first.name
+        assert site.registered("crypto").get("servers") == [SERVER]
+        assert connectors.states(site.config, site.layout)["crypto"] == f"running in {made.name}"
+        assert owner.held["lattice"].owned == lattice
+        assert site.told("lattice") is None
+
+
+async def test_a_revision_that_leaves_every_server_out_retires_its_connector_saying_so(
+    sites: Sites,
+) -> None:
+    """CS-22 and CS-29: fenced first, then registered with no server, so that crypto's
+    runs are told its policy leaves every server out; the old connector is retired."""
+    site = sites()
+    owner = site.owner(poll=0.05, drain=0.3)
+    await owner.start()
+    first = owner.held["crypto"].owned
+    site.worker.events.clear()
+    async with keeping(site, owner):
+        site.worker.policies["crypto"] = NO_SERVERS
+        await eventually(
+            lambda: site.told("crypto") == {"offered": False, "reason": "policy"}, timeout=30
+        )
+        await eventually(lambda: first.name not in site.sandboxes(), timeout=30)
+    crypto = [kind for kind, project, _ in site.worker.events if project == "crypto"]
+    assert crypto[:2] == ["unregister", "register"]  # fenced first
+    shown = connectors.states(site.config, site.layout)
+    assert shown["crypto"] == "no connector: its policy leaves every server out"
+
+
+async def test_a_pool_ceiling_change_reaches_the_connectors(sites: Sites) -> None:
+    """What a connector's fence applies is part of what it is made from: a pool ceiling that
+    now rules crypto's server out fences crypto's connector, and the new compile gives it
+    none, its runs told so; lattice's, whose server the ceiling keeps, is made anew under
+    it."""
+    site = sites()
+    owner = site.owner(poll=0.05, drain=0.3)
+    await owner.start()
+    first = owner.held["crypto"].owned
+    lattice = owner.held["lattice"].owned
+    ceiling = Path(site.config.openshell.environments.ceiling)
+    async with keeping(site, owner):
+        ceiling.write_text(
+            "apiVersion: sandbox-science/v0alpha1\nkind: PoolCeiling\nmcp_servers: [papers]\n"
+        )
+        await eventually(
+            lambda: site.told("crypto") == {"offered": False, "reason": "policy"}, timeout=30
+        )
+        await eventually(lambda: first.name not in site.sandboxes(), timeout=30)
+        await eventually(
+            lambda: (
+                (held := owner.held.get("lattice")) is not None and held.owned.name != lattice.name
+            ),
+            timeout=30,
+        )
+    assert any("project crypto's pool ceiling changed" in line for line in site.said)
+
+
+def unanswered(owner: connectors.ConnectorOwner, project: str, away: list[bool]) -> None:
+    """The worker does not answer ``project``'s reads while ``away`` holds True."""
+    read = owner.read
+
+    async def reading(asked: str, servers: Sequence[str]) -> RuntimeClassifications:
+        if away[0] and asked == project:
+            raise WorkerUnreachableError(
+                "the worker did not answer GET /v1/runtime-classifications: refused"
+            )
+        return await read(asked, servers)
+
+    owner.read = reading
+
+
+async def test_the_worker_away_uses_no_attempt_of_a_connectors_recovery(sites: Sites) -> None:
+    """CS-31: crypto's connector process ends while the worker does not answer. Nothing
+    confirms what it should be made from, so it is not attached again, and its recovery
+    waits, saying so, and spends none of its ten attempts; once the worker answers it is
+    attached again in its sandbox."""
+    site = sites()
+    clock = FakeClock()
+    owner = site.owner(clock=clock, poll=10**6)
+    await owner.start()
+    held = owner.held["crypto"]
+    first = held.running
+    assert first is not None
+    journal = site.layout.root / "connectors" / "crypto" / "infrastructure-recovery.json"
+    away = [True]
+    unanswered(owner, "crypto", away)
+
+    def attempts() -> int:
+        try:
+            return RecoveryState.model_validate_json(journal.read_bytes()).attempts
+        except (OSError, ValidationError):
+            return 0
+
+    async def advance(until: Callable[[], bool]) -> None:
+        deadline = time.monotonic() + 60
+        while not until():
+            assert time.monotonic() < deadline, site.said[-3:]
+            clock.advance(31)
+            await asyncio.sleep(0.05)
+
+    async with keeping(site, owner):
+        first.process.terminate()
+        await advance(lambda: any("recovered once the worker" in line for line in site.said))
+        for _ in range(10):
+            clock.advance(61)
+            await asyncio.sleep(0.05)
+        assert attempts() == 0
+        assert owner.held["crypto"].running is first  # not attached under unconfirmed inputs
+        away[0] = False
+
+        def attached() -> bool:
+            running = owner.held["crypto"].running
+            return (
+                running is not first and running is not None and running.process.returncode is None
+            )
+
+        await advance(attached)
+        assert owner.held["crypto"].owned == held.owned  # its sandbox, attached again
+        assert attempts() == 1
+
+
+async def test_a_connector_is_never_attached_again_under_inputs_it_was_not_made_from(
+    sites: Sites,
+) -> None:
+    """Crypto's connector process ends, and a new revision is granted before any poll reads
+    it: its recovery reads the inputs first, and fences and replaces it rather than attach
+    it again under the superseded revision."""
+    site = sites()
+    clock = FakeClock()
+    owner = site.owner(clock=clock, poll=10**6)
+    await owner.start()
+    held = owner.held["crypto"]
+    first = held.running
+    assert first is not None
+    site.worker.policies["crypto"] += b"# a revision granted later\n"
+    async with keeping(site, owner):
+        first.process.terminate()
+        deadline = time.monotonic() + 60
+        while (now := owner.held.get("crypto")) is None or now.owned == held.owned:
+            assert time.monotonic() < deadline, site.said[-3:]
+            clock.advance(31)
+            await asyncio.sleep(0.05)
+    assert ("bind", "crypto", digest(site.worker.policies["crypto"])) in site.worker.events
+    attached = [
+        line
+        for line in site.journal.read_text().splitlines()
+        if line.startswith(f"openshell connector {held.owned.name} token ")
+    ]
+    assert len(attached) == 1  # its first exec alone: never attached again
+    assert any("crypto's policy revision in force changed" in line for line in site.said)
+
+
+async def test_up_deletes_the_connectors_of_projects_no_longer_named(sites: Sites) -> None:
+    """A connector sandbox an earlier launcher made for a project the configuration no
+    longer names is deleted at the start, by its identity, and its registration goes."""
+    site = sites()
+    directory = site.layout.root / "connectors" / "retired"
+    records = directory / "records"
+    for path in (directory.parent, directory, records):
+        path.mkdir(mode=0o700, exist_ok=True)
+        path.chmod(0o700)
+    record = records / "earlier.json"
+    record.write_text(json.dumps({"name": "ss-conn-0000000000", "id": "a" * 32}) + "\n")
+    record.chmod(0o600)
+    connectors.register(directory / "registration.json", "test-secret-retired-token", [SERVER])
+    site.change(sandboxes={"ss-conn-0000000000": {"id": "a" * 32, "phase": "Ready"}})
+    owner = site.owner()
+    await owner.start()
+    assert "ss-conn-0000000000" not in site.sandboxes()
+    assert not record.exists()
+    assert not (directory / "registration.json").exists()
+    assert "a" * 32 in site.worker.unbound
+    assert set(owner.held) == set(PROJECTS)
 
 
 def test_a_classification_that_becomes_readable_changes_the_fence() -> None:
@@ -806,7 +1043,7 @@ async def test_a_classification_that_takes_tools_away_fences_its_connector_first
         assert all(connected.hub.available(project) for project in PROJECTS), site.said
         first = owner.held["crypto"]
         before = set(first.compiled.egress.servers[SERVER]["tools"]["allow"])
-        token = site.registered("crypto")["token_sha256"]
+        token = site.registered("crypto").get("token_sha256")
         narrower = {SERVER: classification({READ_TOOL: "read"})}
         site.worker.classifications["crypto"] = narrower
         answer = await site.worker.read("crypto", [SERVER])
@@ -816,7 +1053,9 @@ async def test_a_classification_that_takes_tools_away_fences_its_connector_first
         site.change(behaviour="create-fails")
         async with keeping(site, owner):
             site.worker.classifications["crypto"] = narrower
-            await eventually(lambda: site.registered("crypto")["token_sha256"] != token, timeout=30)
+            await eventually(
+                lambda: site.registered("crypto").get("token_sha256") != token, timeout=30
+            )
             link = connected.hub._link
             asked = asyncio.Event()
 
@@ -1079,8 +1318,8 @@ async def test_a_call_made_once_its_connector_is_fenced_goes_out_under_the_new_r
         assert all(connected.hub.available(project) for project in PROJECTS), site.said
         first = owner.held["crypto"].owned
         other = owner.held["lattice"].owned
-        token = site.registered("crypto")["token_sha256"]
-        other_token = site.registered("lattice")["token_sha256"]
+        token = site.registered("crypto").get("token_sha256")
+        other_token = site.registered("lattice").get("token_sha256")
         go = asyncio.Event()
         run = owner._run  # held back until the test has made its call
 
@@ -1094,7 +1333,9 @@ async def test_a_call_made_once_its_connector_is_fenced_goes_out_under_the_new_r
         second = store.add_policy(granted)
         async with keeping(site, owner):
             site.worker.policies["crypto"] = granted
-            await eventually(lambda: site.registered("crypto")["token_sha256"] != token, timeout=60)
+            await eventually(
+                lambda: site.registered("crypto").get("token_sha256") != token, timeout=60
+            )
             link = connected.hub._link
             asked = asyncio.Event()
 
@@ -1124,5 +1365,5 @@ async def test_a_call_made_once_its_connector_is_fenced_goes_out_under_the_new_r
             await eventually(lambda: first.id in site.worker.unbound, timeout=60)
             assert first.name not in site.sandboxes()
             assert owner.held["lattice"].owned == other
-            assert site.registered("lattice")["token_sha256"] == other_token
+            assert site.registered("lattice").get("token_sha256") == other_token
             assert connected.hub.available("lattice")
