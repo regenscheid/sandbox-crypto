@@ -311,7 +311,9 @@ class Prepared:
         (``ABANDONED``)."""
         self._abandoned = False
         """Whether the run's Stop came (``abandon``): a request of a kind it abandons that
-        crosses it, sent before the runtime heard of it, ends at once as it comes."""
+        crosses it, sent before the runtime heard of it, ends at once as it comes, as does
+        a main or delegated model call's intent (``HostLoops.capability``), unanswered,
+        until the Stop's cancel ends the runtime's loop."""
         self.gating: asyncio.Task[Any] | None = None
         """The tool call waiting at the job notices' gate, which has had no effect yet."""
         self._close_task: asyncio.Task[None] | None = None
@@ -321,6 +323,12 @@ class Prepared:
         """Whether the attempt has taken its turns and its report round, as the host counts
         its committed answers."""
         return self.reported and self.answers >= self.max_turns
+
+    @property
+    def abandoned(self) -> bool:
+        """Whether the run's Stop came (``abandon``): no call of its loop starts after it,
+        a tool's or a model's."""
+        return self._abandoned
 
     def _notified(self, notices: Sequence[Notice]) -> None:
         """The toolbox loads the tool groups the notices entering the conversation make
@@ -850,7 +858,8 @@ class Prepared:
         command the worker runs to its end), and its intent is left without a result, for
         the run's end to close (``loop.close_stopped``). A request of such a kind that
         comes after it, crossing the Stop on its way, ends at once (``_abandoned``), before
-        it reaches the toolbox, so that its call did not run."""
+        it reaches the toolbox, so that its call did not run, and so does a model call's
+        intent that crosses it."""
         self._abandoned = True
         self.interrupt()
         if self._abandonable is not None:
@@ -1032,6 +1041,11 @@ class HostLoops:
                     ):
                         raise TransportError("denied", "model profile is outside the admitted role")
                     if request.kind in ("main", "delegated"):
+                        if prepared is not None and prepared.abandoned:
+                            # The run's Stop came first: the loop's model call that crossed
+                            # it on its way starts no paid call, as a tool call crossing it
+                            # starts nothing (``Prepared._active``).
+                            raise asyncio.CancelledError
                         expected = (
                             "delegated"
                             if prepared is not None and prepared.toolbox.delegated

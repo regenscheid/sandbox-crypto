@@ -51,6 +51,7 @@ from sandbox_science.contracts.worker import TERMINAL_STATES
 from sandbox_science.orchestrator import environment_claim
 from sandbox_science.orchestrator.agent_messages import WAIT_MAX
 from sandbox_science.orchestrator.chat import salvage_of, session_lease
+from sandbox_science.orchestrator.confinement import paid
 from sandbox_science.orchestrator.confinement.host import REPLY_SECONDS, HostLoops, Prepared
 from sandbox_science.orchestrator.confinement.models import (
     CallbackGateway,
@@ -2525,6 +2526,67 @@ async def test_a_stop_as_a_lost_runtimes_attempt_drains_keeps_its_record(
     assert record.summaries.get("ended_on_control"), record.summaries
     said = stopped_in(record, "shell")
     assert said is None, said
+
+
+async def test_a_stop_crossing_the_runtimes_next_model_call_starts_none(
+    harness: Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The runtime's next model call crosses the user's Stop: its intent reaches the host
+    after the Stop abandoned the attempt there, before the runtime heard of it. The host
+    begins no paid call for it, so the gateway is never asked, and the run ends
+    ``cancelled``."""
+    before_intent, crossed = asyncio.Event(), asyncio.Event()
+    original = paid.begin
+    asked: list[str] = []
+
+    async def held(channel: Channel, attempt: str, alias: str, kind: str, *args: Any) -> str:
+        if kind == "main":
+            asked.append(alias)
+            if len(asked) == 2:
+                before_intent.set()
+                await crossed.wait()  # until the Stop abandoned the attempt at the host
+        return await original(channel, attempt, alias, cast(Any, kind), *args)
+
+    monkeypatch.setattr(paid, "begin", held)
+    received: list[tuple[Capability, JsonValue]] = []
+
+    def given_intents() -> int:
+        return sum(1 for kind, _ in received if kind is Capability.MODEL_INTENT)
+
+    async def forged(kind: Capability, value: JsonValue, runtime: Relay) -> JsonValue:
+        """The runtime hears of the Stop once its next model call's intent crossed it, and
+        that call had its chance to reach the gateway."""
+        if kind is Capability.CANCEL:
+            before = given_intents()
+            crossed.set()
+            await eventually(lambda: given_intents() > before, timeout=30)
+            with contextlib.suppress(AssertionError):
+                await eventually(lambda: len(harness.gateway.main) >= 2, timeout=2)
+        return await runtime(kind, value)
+
+    script = [Reply(calls=[call("shell", script="echo quick")])]
+
+    async def stop(case: Case) -> None:
+        await eventually(before_intent.is_set, timeout=30, describe="the next model call")
+        lease = case.service.runs.lease(PROJECT, SESSION)
+        assert lease is not None
+        active = case.service.active[PROJECT, SESSION]
+        case.service.runs.cancel(PROJECT, SESSION, lease.run)
+        await case.service.maintenance_tick()  # the service reads the user's cancel
+        await eventually(
+            lambda: active.task is not None and active.task.done(),
+            timeout=2 * STOP_WITHIN,
+            describe="the stopped run's end",
+        )
+
+    async with arrangement(
+        harness, tmp_path, "confined", runtime_forge=forged, received=received
+    ) as service:
+        run = await run_one(Case(harness, service, monkeypatch), script, during=stop)
+        record = saved(harness, run)
+    assert len(harness.gateway.main) == 1, "a model call started after the Stop"
+    assert record is not None
+    assert record.stopped == "cancelled", record.stopped
 
 
 def test_every_notice_id_a_hook_can_produce_is_an_identifier() -> None:

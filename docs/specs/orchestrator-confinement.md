@@ -59,12 +59,13 @@ context error, such as its wait at the wall for a fold still running, which the 
 lifecycle's lease exit then settles as a local run's does, or a hook's work at a safe
 point, a gate, a halt, a closing or its finishing; such a request that crosses the Stop on
 its way, sent before the runtime heard of it, ends as it comes, unanswered until the
-Stop's `cancel` ends the loop, so that no command starts after a Stop. A call the Stop
-cut off ran only where it reached the host's toolbox; one whose intent was saved but
-whose request never reached it, or ended as it came, did not run, and its result says
-so. What a call started goes on (a job, a command the worker runs to its end), and the
-host's bookkeeping of what the loop committed (its archive, leases and intents) always
-finishes. The host then asks the runtime to
+Stop's `cancel` ends the loop, so that no command starts after a Stop, and so does the
+intent of a main or delegated model call that crosses it, so that no paid call starts
+either. A call the Stop cut off ran only where it reached the host's toolbox; one whose
+intent was saved but whose request never reached it, or ended as it came, did not run, and
+its result says so. What a call started goes on (a job, a command the worker runs to its
+end), and the host's bookkeeping of what the loop committed (its archive, leases and
+intents) always finishes. The host then asks the runtime to
 stop the loop (an explicit `cancel`), and the runtime's reply to `run`, the loop's state
 as it stopped, ends the run as any other reply does; a reply the runtime gave before the
 Stop stands. The host waits as long as the runtime says it is ending the loop (the
