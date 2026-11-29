@@ -43,6 +43,15 @@ architecture = "arm64"
 storage_gib = 1
 openshell_gateway = "research-gateway"
 
+# Optional, needs [sandboxes] and Kubernetes 1.30: the manager keeps the newest previous
+# runtime volume after each runtime it creates, deletes the older ones and checks room before
+# each create, through a service account whose one write, a PV patch, an admission policy
+# narrows (docs/KUBERNETES-BUNDLE.md#the-runtimes-workspace-volumes; run its checks first).
+# [runtime_manager.volumes]
+# kubernetes_api = [{ peer = { cidr = "192.0.2.10/32" }, ports = [6443] }]  # the API server's endpoints
+# openshell_workspace = "default"   # the instance's OpenShell workspace, as its claims name it
+# keep = 1
+
 # Where OpenShell creates sandboxes (the chart's server.sandboxNamespace), for the objects
 # the bundle puts there (the checkpoint Jobs' NetworkPolicy, with [checkpoint]). Remove
 # this section to render nothing outside `namespace`.

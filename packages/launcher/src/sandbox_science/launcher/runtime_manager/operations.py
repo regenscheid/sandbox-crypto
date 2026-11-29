@@ -16,7 +16,9 @@ deploy/runtime-manager -- sandbox-science-runtime-manager request bootstrap``:
   ID, whose name the gateway answers it does not have. Absence observed without an
   identity is no proof that nothing was made, so this is the operator's decision; it
   refuses any other record.
-- ``request status`` shows the serving process, the record and the recovery journal.
+- ``request status`` shows the serving process, the record, the recovery journal and the
+  last look at the runtime's workspace volumes (``volumes``): what it deleted and kept and
+  why, and the room on each node the runtime may run on.
 
 A request reaches only the serving process that ``status.json`` names, bound to its
 random instance nonce as the host launcher's replacement requests are bound to the
@@ -119,11 +121,13 @@ def status(settings: RuntimeManagerSettings) -> dict[str, object]:
     check_private(root)
     serving = _serving(root)
     recovery = read_bounded(root / "infrastructure-recovery.json")
+    volumes = read_bounded(root / "volumes.json", 1024 * 1024)
     return {
         "serving": serving is not None and _alive(serving.pid),
         "manager": serving.model_dump(mode="json") if serving is not None else None,
         "sandbox": ManagerOwnership(root / "sandbox.json").document(),
         "recovery": json.loads(recovery) if recovery is not None else None,
+        "volumes": json.loads(volumes) if volumes is not None else None,
     }
 
 
