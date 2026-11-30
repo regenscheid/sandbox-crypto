@@ -72,7 +72,7 @@ from sandbox_science.orchestrator.wraps import STREAK
 
 from .binaries import CallBinaries
 from .connector_calls import failure
-from .connector_hub import RELAY_SECONDS, ConnectorHub
+from .connector_hub import RELAY_SECONDS, UNSENT, ConnectorHub
 from .listings import WorkerListings, report
 from .models import CallbackModel
 from .requests import confirm
@@ -257,9 +257,15 @@ class Prepared:
         log: MessageLog,
         folds: Folds | None,
         on_tool: Callable[[str, str, ToolOutcome], Awaitable[None]] | None,
+        *,
+        relayed: bool = False,
     ) -> None:
         self.given, self.toolbox, self.hooks = given, toolbox, tuple(hooks)
         self.owner = owner
+        self.relayed = relayed
+        """Whether its connector calls go out through control's hub, which says when the
+        frame of each of their requests is written (``sending``): such a call has begun only
+        from then (docs/specs/connector-sandboxes.md, CS-34)."""
         self.model_profiles = dict(PROFILES.get() or {})
         self.log, self.folds, self.on_tool = log, folds, on_tool
         self.leases: dict[int, AbstractAsyncContextManager[None]] = {}
@@ -319,6 +325,14 @@ class Prepared:
         until the Stop's cancel ends the runtime's loop."""
         self.gating: asyncio.Task[Any] | None = None
         """The tool call waiting at the job notices' gate, which has had no effect yet."""
+        self.unsent: asyncio.Task[Any] | None = None
+        """The connector call relayed through control's hub that has nothing at its project's
+        connector now: its request waits for the connector or a slot of it, or the call,
+        held for the user's answer, waits between its tries. It owns no effect, so its
+        runtime's loss ends it (``interrupt``), as it ends a call at the job notices' gate."""
+        self._unbegun: str | None = None
+        """The operation of the connector call in progress through the hub that no frame of
+        its has carried yet: it has not begun (``sending``)."""
         self._close_task: asyncio.Task[None] | None = None
 
     @property
@@ -332,6 +346,27 @@ class Prepared:
         """Whether the run's Stop came (``abandon``): no call of its loop starts after it,
         a tool's or a model's."""
         return self._abandoned
+
+    @property
+    def closing(self) -> bool:
+        """Whether the attempt closes (``close``): its loop ended, its Stop came or its
+        runtime went, and no new request of its goes out to a connector."""
+        return self._closing
+
+    def sending(self) -> None:
+        """Control's hub writes the frame of one of the attempt's ``tools/call`` requests
+        now (``RelayTarget.sending``): from here on the connector call in progress may have
+        begun (``loop.close_stopped``), and has something at its connector (``unsent``).
+        Nothing awaits between this and the write."""
+        if self._unbegun is not None and self.shadow is not None:
+            self.shadow.dispatched.add(self._unbegun)
+        self._unbegun = None
+        self.unsent = None
+
+    def _through_hub(self, call: ToolCall) -> bool:
+        """Whether ``call`` is a connector call this attempt relays through control's hub."""
+        connectors = self.toolbox.connectors
+        return self.relayed and connectors is not None and call.name in connectors.tools
 
     def _notified(self, notices: Sequence[Notice]) -> None:
         """The toolbox loads the tool groups the notices entering the conversation make
@@ -450,14 +485,22 @@ class Prepared:
                         "conflict", "tool dispatch has no matching unexecuted intent"
                     )
                 self.tool_notices = []
-                if self.shadow is not None:
+                if self.shadow is not None and self._through_hub(request.call):
+                    # It has begun once the hub writes its request's frame (``sending``):
+                    # till then nothing of it is at its connector.
+                    self._unbegun = request.operation
+                elif self.shadow is not None:
                     # From here on the call may have begun: what its stopped result says
                     # (``loop.close_stopped``); nothing awaits between this and the call.
                     self.shadow.dispatched.add(request.operation)
-                # Original authority, offered tools and trusted gates come from preparation.
-                outcome = await self.toolbox.call(
-                    request.call, request.operation, model=request.model, gates=self._gates()
-                )
+                try:
+                    # Original authority, offered tools and trusted gates come from
+                    # preparation.
+                    outcome = await self.toolbox.call(
+                        request.call, request.operation, model=request.model, gates=self._gates()
+                    )
+                finally:
+                    self._unbegun = self.unsent = None
                 self.tool, self.tool_call = outcome, request
                 return payload(
                     ToolReply(outcome=remote_outcome(outcome), toolbox=toolbox_given(self.toolbox))
@@ -846,14 +889,17 @@ class Prepared:
     def interrupt(self) -> None:
         """End a call that only waits (``PASSIVE``), one still waiting at the job notices'
         gate, which has had no effect yet, the job notices' own wait for their notices at
-        a point or a closing, or a wait for children (``wait_delegations``, or the
-        delegations' closing or finishing): as the run stops or its runtime goes, nothing
-        waits for its result. None owns an effect that must finish: what a job wait
+        a point or a closing, a wait for children (``wait_delegations``, or the
+        delegations' closing or finishing), or a connector call that has nothing at its
+        connector (``unsent``): one whose request waits for the connector or a slot of it,
+        which was not sent, or one held for the user's answer between its tries, whose
+        request the policy middleware held unmade. As the run stops or its runtime goes,
+        nothing waits for its result. None owns an effect that must finish: what a job wait
         records is the artifact publisher's own work, which goes on, a watcher's call keeps
         its reservation, and the children are their delegation lease's, whose exit stops
         them. Otherwise such a call holds the attempt's lock, and the run's end, for as long
-        as its wait lasts."""
-        for waiting in (self._passive_wait, self.gating):
+        as its wait lasts: a held call's, up to ``MAX_APPROVAL_WAIT``."""
+        for waiting in {self._passive_wait, self.gating, self.unsent}:  # each task once
             if waiting is not None:
                 waiting.cancel()
 
@@ -1234,7 +1280,9 @@ class HostLoops:
         """One MCP request of the current attempt's connectors, made by the connector
         sandbox of ``project`` (docs/specs/connector-sandboxes.md, CS-13), the project the
         run's client was made for. It goes out only for an attempt whose durable owner is of
-        that project, and only to that project's connector; nothing is sent otherwise."""
+        that project, and only to that project's connector; nothing is sent otherwise, nor
+        for an attempt that closes, whose runtime went, say. A call's request has nothing at
+        the connector until the hub writes its frame (``Prepared.unsent``)."""
         hub = self.hub
         try:
             identity = self.model_capability()
@@ -1249,18 +1297,32 @@ class HostLoops:
             )
 
         async def send(call: str | None) -> McpAnswer:
-            return await hub.request(
-                project,
-                identity,
-                owner,
-                lambda: self.attempts.get(identity),
-                server=server,
-                method=method,
-                params=params,
-                session=session,
-                run=run,
-                call=call,
-            )
+            prepared = self.attempts.get(identity)
+            if prepared is not None and prepared.closing:
+                raise ConnectorError(
+                    "connector_unavailable",
+                    "the attempt is closing, its runtime gone; nothing was sent",
+                    UNSENT,
+                )
+            waiting = asyncio.current_task() if prepared is not None and call is not None else None
+            if prepared is not None and waiting is not None:
+                prepared.unsent = waiting
+            try:
+                return await hub.request(
+                    project,
+                    identity,
+                    owner,
+                    lambda: self.attempts.get(identity),
+                    server=server,
+                    method=method,
+                    params=params,
+                    session=session,
+                    run=run,
+                    call=call,
+                )
+            finally:
+                if prepared is not None and waiting is not None and prepared.unsent is waiting:
+                    prepared.unsent = None
 
         return await self._relayed(identity, server, method, params, send)
 
@@ -1297,6 +1359,16 @@ class HostLoops:
                 else None
             )
             confirmed = held is not None and held == _relayed(held.project, server, method, params)
+            if (
+                self.hub is not None
+                and prepared is not None
+                and call is not None
+                and confirmed
+                and answer.failure.kind == "approval_required"
+            ):
+                # Held for the user's answer, its request unmade: nothing of the call is at
+                # its connector until it is tried again (``Prepared.unsent``).
+                prepared.unsent = asyncio.current_task()
             raise failure(answer.failure, confirmed)
         return cast(dict[str, Any], answer.result)
 
@@ -1371,7 +1443,14 @@ class HostLoops:
             raise TransportError("denied", "confined attempt has no durable ownership")
         stop = cast(asyncio.Event | None, options.get("stop"))
         prepared = Prepared(
-            given, owner, toolbox, hooks, log, options.get("folds"), options.get("on_tool")
+            given,
+            owner,
+            toolbox,
+            hooks,
+            log,
+            options.get("folds"),
+            options.get("on_tool"),
+            relayed=self.hub is not None,
         )
         self.attempts[identity] = prepared
         ending = asyncio.ensure_future(

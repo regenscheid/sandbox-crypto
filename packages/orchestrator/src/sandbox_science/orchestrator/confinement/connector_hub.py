@@ -150,11 +150,17 @@ def read_registration(path: Path) -> ConnectorRegistration | None:
 
 class RelayTarget(Protocol):
     """What a relay's callbacks reach of the attempt: the requests the host confirmed for
-    it, and the publication of a relayed call's binary items (``host.Prepared``)."""
+    it, and the publication of a relayed call's binary items (``host.Prepared``); and what
+    the hub tells it of its calls."""
 
     confirmed: dict[int, HeldCall]
 
     async def publish(self, value: JsonValue, *, source: str = "runtime") -> JsonValue: ...
+
+    def sending(self) -> None:
+        """The hub writes the frame of one of the attempt's ``tools/call`` requests now:
+        the call may have begun from here on, and never before (CS-34)."""
+        ...
 
 
 @dataclass(eq=False)
@@ -446,8 +452,9 @@ class ConnectorHub:
     async def list_tools(self, project: str, server: str) -> Listing:
         """One bounded listing of ``server``'s tools by ``project``'s connector, for a canary
         or the user's check: never a tool call, sent only on a connection that is current
-        now, and in no relay, so the connector's report of it is bound to its project and
-        servers. Every failure is a status, as the runtime's (``RuntimeSource``)."""
+        as it is sent, a wait for a slot of it included, and in no relay, so the
+        connector's report of it is bound to its project and servers. Every failure is a
+        status, as the runtime's (``RuntimeSource``)."""
         link = self.current(project)
         if link is None or link.channel is None:
             return Listing("unavailable", error_kind="connector_unavailable")
@@ -457,6 +464,11 @@ class ConnectorHub:
         # said to be so, not to be slow to list.
         if not await _acquire(self.clock, link.slots, LIST_SECONDS):
             return Listing("unavailable", error_kind="connector_busy")
+        if self.current(project) is not link:
+            # Fenced, superseded or gone as it waited: nothing goes out on a connection
+            # that only drains (CS-30), and nothing was sent.
+            link.slots.release()
+            return Listing("unavailable", error_kind="connector_unavailable")
         try:
             try:
                 async with asyncio.timeout(LIST_SECONDS + MARGIN):
@@ -468,6 +480,9 @@ class ConnectorHub:
             listed = typed(ToolsListed, value)
         except TimeoutError:
             return Listing("timeout", error_kind="timeout")
+        except (ConnectionError, RuntimeError):
+            # The write failed once the frame was being written, as a call's can.
+            return Listing("unavailable", error_kind="connector_lost")
         except TransportError:
             return Listing(
                 "unavailable", error_kind="connector_lost" if link.closed else "connector_refused"
@@ -556,9 +571,11 @@ class ConnectorHub:
     ) -> McpAnswer:
         """One MCP request of ``attempt`` (of ``owner.project``) on its project's
         connector, within one ``wait`` for a connector and a slot of it. Nothing is sent
-        while no connector of the project is connected and current; a request whose answer
-        is lost once its frame was being written is ``connector_lost`` when the connection
-        went, else, for a call, ``no_usable_answer``."""
+        while no connector of the project is connected and current; a call has begun only
+        once its frame is written, which the attempt hears just before
+        (``RelayTarget.sending``); a request whose answer is lost once its frame was being
+        written is ``connector_lost`` when the connection went, else, for a call,
+        ``no_usable_answer``."""
         if owner.project != project:
             raise ConnectorError("denied", "the attempt is not this connector's project")
         deadline = self.clock.monotonic() + self.wait
@@ -601,6 +618,9 @@ class ConnectorHub:
             if call is not None:
                 relay.calls.add(call)
             assert link.channel is not None  # noqa: S101 - set before the link is current
+            if method == "tools/call" and (sent := target()) is not None:
+                # The call has begun only from here: the channel writes its frame at once.
+                sent.sending()
             try:
                 answered = await link.channel.request(
                     Capability.MCP_REQUEST, payload(asked), timeout=RELAY_SECONDS
@@ -735,17 +755,27 @@ def _named(value: JsonValue) -> str | None:
 
 
 async def _acquire(clock: Clock, slots: asyncio.Semaphore, seconds: float) -> bool:
-    """Take one of ``slots`` within ``seconds`` of ``clock`` time; a slot taken as the wait
-    ends is kept, never leaked."""
+    """Take one of ``slots`` within ``seconds`` of ``clock`` time: True when the caller
+    holds one, which it releases. A slot is held only by a request that took it and has
+    not ended, whatever ends the wait (CS-14): one taken as the wait runs out is the
+    caller's, and when the caller is cancelled as it waits (a Stop, a listing's own bound),
+    what the wait took or was granted goes back, and the cancel goes on, never taken for
+    the wait running out."""
     if not slots.locked():
-        await slots.acquire()
+        await slots.acquire()  # at once: a free slot is taken without a wait
         return True
     task = asyncio.ensure_future(slots.acquire())
     done = asyncio.Event()
     task.add_done_callback(lambda _: done.set())
-    await wait_or_sleep(clock, done, seconds)
-    if not task.done():
-        task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
-    return task.done() and not task.cancelled()
+    try:
+        await wait_or_sleep(clock, done, seconds)
+    except BaseException:
+        if not task.done():
+            task.cancel()  # a slot granted to it but not yet taken goes back with it
+        elif not task.cancelled():
+            slots.release()
+        raise
+    if task.done():
+        return not task.cancelled()
+    task.cancel()  # its wait ran out: as above, a slot granted to it goes back
+    return False

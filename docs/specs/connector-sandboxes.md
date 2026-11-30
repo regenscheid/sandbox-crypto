@@ -250,7 +250,11 @@ no placeholder             record; mcp_request(relay)          revision) ─► 
   most `CONNECTOR_CALLS` (8) requests at once, and another waits for a slot within
   `CONNECTOR_WAIT` (CS-34): with the client's bound of `MAX_ANSWER_BYTES` (8 MiB,
   `orchestrator/connectors.py:105`) an answer, a connector holds at most 64 MiB of answers
-  at once, its copies included within its memory limit (CS-32).
+  at once, its copies included within its memory limit (CS-32). A slot is held only by a
+  request that took it and has not ended: whatever ends a wait for one, its own bound or
+  its caller's cancel (a Stop, or a run's listing bound), what the wait took goes back, and
+  a cancel goes on as one, never taken for the wait running out. A canary's or a check's
+  listing that waited for a slot is sent only if its connection is still current then.
 
 ## Trust
 
@@ -660,6 +664,19 @@ no placeholder             record; mcp_request(relay)          revision) ─► 
     (reads are free, D95, and asking again can only repeat a read); any other lost answer is
     an unknown effect (`no_usable_answer`, or `connector_lost` for a call that is not a
     read), which the attempt stops to reconcile.
+  - A connector call has begun only once the hub writes its request's frame
+    (`Prepared.sending`), nothing awaited between the two: a Stop that meets it while it
+    waits for its connector or a slot of it says it did not run (RS-11), and one that meets
+    it after, a call held for approval included, says what it did is not known.
+  - A call relayed through the hub that has nothing at its connector, whose request waits
+    for the connector or a slot of it, or which, held for the user's answer, waits between
+    its tries, owns no effect: its runtime's loss ends it at once (`Prepared.unsent`), as it
+    ends a call at the job notices' gate, and no request of an attempt that closes goes out.
+    The run ends interrupted, its call left open for the Resume to reconcile, and the
+    toolbox's end of the wait clears its card: nothing asks the connector again, so a later
+    answer makes no call, and nothing the lost runtime left holds control's runtime
+    connection for the next runtime. A call in flight at its connector drains to its answer,
+    as an effect does.
   - `load_tools` is unaffected. The no-connectors notice is only for a project that gets no
     server (CS-22), never for one whose connector is down.
 

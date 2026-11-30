@@ -379,7 +379,16 @@ async def attempt(host: HostLoops, project: str, run: str = RUNS[0]) -> AsyncIte
                 confirmed={},
                 published=published,
                 publish=publish,
+                closing=False,
+                unsent=None,
+                sent=0,
             )
+
+            def sending() -> None:
+                state.sent += 1  # the frames of its calls' requests the hub wrote
+                state.unsent = None
+
+            state.sending = sending
             host.attempts[identity] = cast(Any, state)
             try:
                 yield state
@@ -1140,6 +1149,128 @@ async def test_a_busy_connector_is_said_busy_to_a_listing_not_slow(control: Cont
     assert crypto.listed == []
     crypto.hold.set()
     await asyncio.wait_for(asyncio.gather(*asked), 10)
+
+
+def free_slots(control: Control) -> int:
+    """How many of crypto's current connection's slots no request holds."""
+    link = control.hub.current("crypto")
+    assert link is not None
+    return link.slots._value
+
+
+async def test_a_call_stopped_while_it_waits_for_a_slot_keeps_none(control: Control) -> None:
+    """CS-14: the run's Stop abandons a call that waits for a slot of its project's busy
+    connector (``Prepared.abandon`` cancels the host's handler of the call, whose relay
+    waits in the hub). Its wait takes no slot: once the connector's other requests end,
+    ``CONNECTOR_CALLS`` of them reach it at once again."""
+    crypto = await control.connect("crypto")
+    crypto.hold.clear()
+    busy = [listing_of(control, index) for index in range(CONNECTOR_CALLS)]
+    await eventually(lambda: len(crypto.asked) == CONNECTOR_CALLS)
+    async with attempt(control.host, "crypto") as state:
+        calling(state, "call-stopped")
+        stopped = asyncio.create_task(relay(control.host, "crypto", query="stopped"))
+        await eventually(lambda: control.clock.sleepers == CONNECTOR_CALLS + 1)
+        stopped.cancel()  # the Stop
+        with pytest.raises(asyncio.CancelledError):
+            await stopped
+    crypto.hold.set()
+    await asyncio.wait_for(asyncio.gather(*busy), 10)
+    assert [asked for asked in crypto.asked if asked["method"] == "tools/call"] == []
+    assert free_slots(control) == CONNECTOR_CALLS
+    crypto.hold.clear()
+    again = [listing_of(control, 100 + index) for index in range(CONNECTOR_CALLS)]
+    try:
+        await eventually(lambda: len(crypto.asked) == 2 * CONNECTOR_CALLS, timeout=3)
+    finally:
+        crypto.hold.set()
+        await asyncio.wait_for(asyncio.gather(*again), 10)
+
+
+async def test_a_listing_past_its_bound_while_it_waits_for_a_slot_keeps_none(
+    control: Control,
+) -> None:
+    """The same wait cut off by a run's own listing bound (``Connectors.list_seconds``,
+    here 0.2 s), with no Stop: the listing fails, and its wait holds no slot once the
+    connector's other requests end."""
+    crypto = await control.connect("crypto")
+    crypto.hold.clear()
+    busy = [listing_of(control, index) for index in range(CONNECTOR_CALLS)]
+    await eventually(lambda: len(crypto.asked) == CONNECTOR_CALLS)
+    async with attempt(control.host, "crypto"):
+        found = Connectors(
+            ConnectorMcpClient(control.host, "crypto"),
+            [SERVER],
+            session="s-1",
+            run=RUNS[0],
+            list_seconds=0.2,
+        )
+        await found.load()
+        assert SERVER in found.failed, found.failed
+    crypto.hold.set()
+    await asyncio.wait_for(asyncio.gather(*busy), 10)
+    await eventually(lambda: free_slots(control) == CONNECTOR_CALLS, timeout=2)
+    assert len(crypto.asked) == CONNECTOR_CALLS  # the listing was never sent
+
+
+@pytest.mark.parametrize("ends", ["one relay", "the last relay"])
+async def test_a_listing_that_waited_for_a_slot_is_never_sent_on_a_fenced_connection(
+    control: Control, ends: str
+) -> None:
+    """A canary's or a check's listing waits for a slot of its project's busy connector,
+    and the project is fenced meanwhile: it is not sent on that connection, which only
+    drains (CS-30), whether a slot frees while the connection drains its other relays or
+    the connection closes as its last relay ends. Nothing was sent: the connector is
+    unavailable, never lost."""
+    crypto = await control.connect("crypto")
+    gates = [asyncio.Event() for _ in range(CONNECTOR_CALLS)]
+
+    async def gated(asked: dict[str, Any]) -> JsonValue:
+        position = next(index for index, seen in enumerate(crypto.asked) if seen is asked)
+        await gates[position].wait()
+        return answered(crypto.project, asked)
+
+    crypto.answer = gated
+    asked = [listing_of(control, index) for index in range(CONNECTOR_CALLS)]
+    await eventually(lambda: len(crypto.asked) == CONNECTOR_CALLS)
+    listing = asyncio.create_task(control.hub.list_tools("crypto", SERVER))
+    await eventually(lambda: control.clock.sleepers == CONNECTOR_CALLS + 1)
+    control.files["crypto"].unlink()  # what control's unregister leaves
+    control.hub.fence("crypto")  # and what it then does
+    try:
+        for gate in gates if ends == "the last relay" else gates[:1]:
+            gate.set()
+        found = await asyncio.wait_for(listing, 10)
+        assert crypto.listed == []
+        assert (found.status, found.error_kind) == ("unavailable", "connector_unavailable")
+    finally:
+        for gate in gates:
+            gate.set()
+        await asyncio.wait_for(asyncio.gather(*asked), 10)
+
+
+async def test_a_listing_whose_write_failed_once_its_frame_was_taken_is_lost(
+    control: Control,
+) -> None:
+    """A canary's or a check's listing whose write fails once the transport took its frame,
+    as a drain after it can, is ``connector_lost``: a status, as every failure of a listing
+    is, never an error of the route or the canary loop."""
+    await control.connect("crypto")
+    link = control.hub.current("crypto")
+    assert link is not None
+    writer = link.socket._writer
+    assert writer is not None
+    protocol = writer.protocol
+    lost: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    lost.set_exception(ClientConnectionResetError("Connection lost"))
+    limit = writer._limit
+    writer._limit, protocol._paused, protocol._drain_waiter = 0, True, lost
+    try:
+        found = await asyncio.wait_for(control.hub.list_tools("crypto", SERVER), 10)
+    finally:
+        writer._limit, protocol._paused, protocol._drain_waiter = limit, False, None
+    assert (found.status, found.error_kind) == ("unavailable", "connector_lost")
+    assert free_slots(control) == CONNECTOR_CALLS
 
 
 async def test_a_request_waits_once_for_its_projects_connector(control: Control) -> None:
