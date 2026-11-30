@@ -736,7 +736,11 @@ sandbox-science.io/connector-project=<project>,sandbox-science.io/connector-name
   listing the manager cannot read skips that sweep, said once, and never stops a connector
   being made. A recovery that finds nothing can be decided now (no policy revision in force
   yet, a worker answer it cannot use) spends no attempt, backs off, says so once, and
-  status says what it waits for. A
+  status says what it waits for. While the worker does not answer the manager's calls for a
+  project, refuses them or answers what it cannot use, the manager notes
+  `connector_waiting`, naming the project and why, and `SandboxScienceManagerUnreachable`
+  fires once that has held 10 minutes ([alert rules](#alert-rules)); a project with no
+  policy revision yet is not noted. A
   name the gateway reports under another ID blocks that project's connector alone: `request
   replace-connector --project <project>`, answered at once and carried out in the project's
   own task, fences it, drops that record, leaving the sandbox alone, deletes the project's
@@ -1942,7 +1946,7 @@ The ConfigMap carries `configmap_labels` and the annotation `k8s-sidecar-target-
 | Alert | Fires when | Grouped by |
 | --- | --- | --- |
 | `SandboxScienceServiceErrors` | One service logged more than `error_threshold` records at `error` or `critical` within 5 minutes | `service` |
-| `SandboxScienceManagerUnreachable` (critical) | The runtime manager has noted `gateway_unreachable` or `control_unreachable` for over 10 minutes: it logs `event: runtime_manager_note` with the note's `kind` and `since` when the note starts and every 5 minutes while it holds, and the rule asks for a record within each 8 minutes, held for 10 (`for: 10m`). It resolves up to 8 minutes after the note clears | `service`, `kind` |
+| `SandboxScienceManagerUnreachable` (critical) | The runtime manager has noted `gateway_unreachable`, `control_unreachable` or `connector_waiting` (a project's connector waiting for the worker, which does not answer the manager's calls for the project, refuses them or answers what it cannot use) for over 10 minutes: it logs `event: runtime_manager_note` with the note's `kind` and `since` when the note starts and every 5 minutes while it holds, and the rule asks for a record within each 8 minutes, held for 10 (`for: 10m`). It resolves up to 8 minutes after the note clears | `service`, `kind` |
 | `SandboxScienceCreationUnknown` | The worker's reconciliation read a creation with an unknown outcome past `creation_grace` and could not yet confirm the sandbox present or absent: it logs `event: environment_creation_unknown` at each pass (every `creation_recheck`, 30 s by default), with the environment and project. The window is 15 minutes, longer than `creation_recheck`, so a creation unknown at every pass stays in it from one pass to the next; with a `creation_recheck` over 15 minutes, widen it. A creation it settles is `environment_creation_reconciled` instead | `service`, `project`, `environment` |
 | `SandboxScienceMcpCanaryChanged` | A scheduled [MCP canary](MCP-CONNECTORS.md#canaries) changed from `listed` (or no earlier result) to `unavailable`, `denied` or `timeout` (`event: mcp_canary_changed`): the notification. It resolves 20 minutes after the change | `service`, `server`, `status` |
 | `SandboxScienceMcpCanaryFailing` | Every canary of a server within `canary_window_minutes` (20) failed (`event: mcp_canary`, `status` not `listed`, and no listed one): it holds while the server keeps failing and resolves at its first listed result. The window must exceed the canaries' interval (15 minutes by default). With `[mcp_direct]` the bundle's control runs the canaries (`[mcp_direct.canaries]`): both canary rules fire from their logs where Alloy collects them | `service`, `server` |
@@ -2014,8 +2018,11 @@ OpenShell release or a second manager on the same volume.
 
 `request status` shows the serving process under `manager`. Its `note` says what needs
 attention now, and only now: `note_kind` is `blocked` (automatic action needs the
-operator), `gateway_unreachable`, `control_unreachable` or `action_failed`, the first
-of these that holds, and `note_since` when it began. A note clears itself when its
+operator), `gateway_unreachable`, `control_unreachable`, `action_failed` or, with
+`[connectors]`, `connector_waiting` (a project's connector waits for the worker, which
+does not answer the manager's calls for the project, refuses them or answers what the
+manager cannot use; the note names the project and why), the first of these that holds,
+and `note_since` when it began. A note clears itself when its
 condition ends, such as control or the gateway answering again or an action that
 succeeds after a failed one. A failed request's answer, and the note, name what failed:
 for an OpenShell command, its name, exit code and the last line it wrote (`openshell

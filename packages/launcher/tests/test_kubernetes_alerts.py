@@ -104,7 +104,7 @@ def test_each_rule_reads_the_event_its_service_logs() -> None:
     assert manager["for"] == "10m"
     assert 'service="runtime-manager"' in manager["expr"]
     assert '`"event":"runtime_manager_note"`' in manager["expr"]
-    assert 'kind=~"gateway_unreachable|control_unreachable"' in manager["expr"]
+    assert 'kind=~"gateway_unreachable|control_unreachable|connector_waiting"' in manager["expr"]
     creation = rules["SandboxScienceCreationUnknown"]["expr"]
     assert '`"event":"environment_creation_unknown"`' in creation
     assert "sum by (service, project, environment)" in creation

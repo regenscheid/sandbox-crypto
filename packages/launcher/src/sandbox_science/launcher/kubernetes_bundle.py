@@ -1317,11 +1317,15 @@ def alert_rules(config: BundleConfig, alerts: Alerts) -> dict[str, object]:
         rule(
             ALERTS[1],
             f"sum by (service, kind) (count_over_time({manager} {_event('runtime_manager_note')}"
-            ' | json kind="kind" | kind=~"gateway_unreachable|control_unreachable" [8m])) > 0',
+            ' | json kind="kind" | kind=~"gateway_unreachable|control_unreachable|'
+            'connector_waiting" [8m])) > 0',
             "the runtime manager has noted {{ $labels.kind }} for over 10 minutes",
-            "The runtime manager has noted gateway_unreachable or control_unreachable "
-            "continuously for 10 minutes: it logs the note when it starts and every 5 "
-            "minutes while it holds. It takes no automatic action meanwhile.",
+            "The runtime manager has noted gateway_unreachable, control_unreachable or "
+            "connector_waiting continuously for 10 minutes: it logs the note when it starts "
+            "and every 5 minutes while it holds. It takes no automatic action meanwhile: "
+            "connector_waiting is a project's connector waiting for the worker, which does "
+            "not answer the manager's calls for the project, refuses them or answers what "
+            "the manager cannot use.",
             severity="critical",
             hold="10m",
         ),

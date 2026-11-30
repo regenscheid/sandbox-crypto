@@ -237,7 +237,8 @@ The host steps keep their order; placement, storage, credentials and trigger cha
   runtime's own notes, as they are.
   *Amended 2026-10-25 (B3 defects):* `status.json`'s `note` describes the current
   condition only, with `note_kind` (`blocked`, `gateway_unreachable`,
-  `control_unreachable` or `action_failed`, shown in that order of precedence when
+  `control_unreachable`, `action_failed` or, with connector sandboxes, `connector_waiting`,
+  a project's connector waiting for the worker, shown in that order of precedence when
   several hold) and `note_since`, when the condition began, kept while it lasts. A note
   is cleared when its condition ends: control's or the gateway's next answer, an action
   that succeeds after a failed one (an attach, or an operator request), a journal no

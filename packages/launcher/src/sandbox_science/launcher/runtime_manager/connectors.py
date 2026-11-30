@@ -761,8 +761,14 @@ class ConnectorSandboxes:
         delete_bound: float = DELETE_BOUND,
         executor: Executor | None = None,
         say: Callable[[str], None] = _say,
+        note: Callable[[str, str | None], None] | None = None,
     ) -> None:
         self.settings, self.connectors = settings, _configured(settings)
+        self.note: Callable[[str, str | None], None] = note or (lambda project, why: None)
+        """Notes that a project's connector waits for the worker's side alone, or no longer
+        does (``Manager._connector_note``)."""
+        self.noted: dict[str, str] = {}
+        """What each project's connector waits for that is noted now (``_lasting``)."""
         self.cli, self.env, self.control, self.api, self.read = cli, env, control, api, read
         self.clock, self.poll, self.drain, self.say = clock, poll, drain, say
         self.tick = min(1.0, poll)
@@ -992,6 +998,7 @@ class ConnectorSandboxes:
                         return
                     state = self._state(project)
                     recovery.observe(state, self.clock, self.steady)
+                    self._lasting(project)
                     if state != "down" or recovery.gave_up:
                         continue
                     if self.clock.monotonic() < recovery.next_at:
@@ -1049,6 +1056,27 @@ class ConnectorSandboxes:
             return
         recovery.error = None
         recovery.save(self.clock)
+
+    def _lasting(self, project: str) -> None:
+        """While the worker does not answer the manager's calls for the project, refuses them
+        (a scope its client lacks, say), or answers what cannot be used, the project's
+        connector waits for the worker's side alone, which nothing of the runtime's notes:
+        the manager notes it (``connector_waiting``) for as long as it holds, so that the
+        alert on its notes fires once the wait lasts. The runtime's own conditions, control
+        or the gateway away, have notes of their own, and a project with no policy revision
+        in force yet waits as it should (CS-27), unnoted."""
+        why = self.worker_away.get(project) or (
+            f"the worker's answer cannot be used: {self.unread[project]}"
+            if project in self.unread
+            else None
+        )
+        if why == self.noted.get(project):
+            return
+        if why is None:
+            self.noted.pop(project, None)
+        else:
+            self.noted[project] = why
+        self.note(project, why)
 
     def _wait(self, project: str, recovery: Recovery, exc: NotNowError) -> None:
         """A look that found nothing can be decided for the connector now spends no attempt:

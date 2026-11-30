@@ -141,6 +141,7 @@ _PRIORITY: tuple[NoteKind, ...] = (
     "gateway_unreachable",
     "control_unreachable",
     "action_failed",
+    "connector_waiting",
     "replacing",
     "volumes",
 )
@@ -338,6 +339,7 @@ class RuntimeManager:
                 delete_bound=connector_delete_bound,
                 executor=self.connector_threads,
                 say=say,
+                note=self._connector_note,
             )
             if settings.connectors is not None and api is not None and read is not None
             else None
@@ -448,6 +450,20 @@ class RuntimeManager:
         for source in sources:
             self._notes.pop(source, None)
             self._note_logged.pop(source, None)
+
+    def _connector_note(self, project: str, why: str | None) -> None:
+        """A project's connector waits for the worker's side alone (``connector_waiting``),
+        or no longer does (None): noted as the runtime's conditions are, so that the alert
+        on the manager's notes fires once the wait lasts (CS-31)."""
+        source = f"connector-wait:{project}"
+        if why is None:
+            self._cleared(source)
+            return
+        self._noted(
+            source,
+            "connector_waiting",
+            f"project {project}'s connector waits: {why}; no attempt is spent meanwhile",
+        )
 
     def _attachable(self) -> bool:
         """A sandbox is recorded that an automatic action may attach: not one whose

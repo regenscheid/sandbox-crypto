@@ -608,7 +608,11 @@ no placeholder             record; mcp_request(relay)          revision) ─► 
   journaled and tried at every poll. A look that finds nothing can be decided for the
   connector now (its project has no policy revision in force yet, the worker's answer
   cannot be used, the gateway or control is away) spends no attempt, is backed off as an
-  attempt would be, and is said once for each new reason. On a host the
+  attempt would be, and is said once for each new reason. While the worker does not answer
+  the manager's calls for a project, refuses them or answers what cannot be used, the
+  manager notes it (`connector_waiting`, with the project and why), as it notes the
+  runtime's own conditions, so that the alert on its notes fires once the wait has lasted
+  its 10 minutes; a project with no policy revision yet waits unnoted. On a host the
   owner's poll and recovery say a reason once for each new one, and the recovery journals
   what it waits for, so that `status`, in another process, says the connector waits, and
   for what (the worker or the gateway to answer, or a policy revision in force), rather

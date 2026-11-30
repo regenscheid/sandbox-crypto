@@ -1428,6 +1428,39 @@ def unserved(site: Site, found: Worker) -> ConnectorSandboxes:
     return sandboxes
 
 
+async def test_a_wait_for_the_worker_is_noted_so_that_the_managers_alert_fires(
+    site: Site, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """CS-31: the worker stops answering the manager's calls for lattice, and lattice's
+    connector waits, spending no attempt, for as long as that lasts. The manager notes it
+    (``connector_waiting``, the kind the alert on its notes reads), with its project and
+    why, logged as its notes are; crypto's runs on. Once the worker answers again the note
+    clears. A project with no policy revision yet waits unnoted (CS-27)."""
+    site.set_fake(providers=[SERVER])
+    found = AwayFor(two_projects(site))
+    async with serving(manager(site, found)) as held:
+        assert await site.ask(held, "bootstrap") is None
+        await eventually(lambda: connected(site, "crypto", "lattice"))
+        capsys.readouterr()
+        found.away = frozenset({"lattice"})
+        await eventually(lambda: site.status().get("note_kind") == "connector_waiting", timeout=10)
+        noted = site.status()
+        said = capsys.readouterr().out
+        assert "project lattice's connector waits: the worker" in str(noted["note"]), noted
+        assert "note connector_waiting since " in said, said  # logged, for the alert
+        assert connected(site, "crypto")
+        found.away = frozenset()
+        await eventually(lambda: site.status().get("note_kind") is None, timeout=10)
+    missing = NoRevisionFor(two_projects(site))
+    missing.missing = frozenset({"lattice"})
+    sandboxes = unserved(site, missing)
+    heard: list[tuple[str, str | None]] = []
+    sandboxes.note = lambda project, why: heard.append((project, why))
+    assert await sandboxes._read("lattice") is not None
+    sandboxes._lasting("lattice")
+    assert heard == []
+
+
 async def test_one_projects_unread_inputs_never_pause_anothers_recovery(site: Site) -> None:
     """The worker not answering crypto's read pauses crypto's recovery alone: lattice's
     goes on, and status gives the worker's absence as crypto's reason alone."""

@@ -60,7 +60,13 @@ PROVIDER_REFRESHED = REFRESHED
 ROLLED_BACK = "create_rolled_back"
 """``sandbox.json``'s ``outcome`` for a create the gateway rolled back."""
 NoteKind = Literal[
-    "gateway_unreachable", "control_unreachable", "action_failed", "blocked", "volumes", "replacing"
+    "gateway_unreachable",
+    "control_unreachable",
+    "action_failed",
+    "blocked",
+    "volumes",
+    "replacing",
+    "connector_waiting",
 ]
 """What a status note is about, so that it is cleared when that condition ends."""
 MAX_RUNTIMES = 256
