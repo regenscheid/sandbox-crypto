@@ -615,11 +615,13 @@ no placeholder             record; mcp_request(relay)          revision) ─► 
   manager notes it (`connector_waiting`, with the project and why), as it notes the
   runtime's own conditions, so that the alert on its notes fires once the wait has lasted
   its 10 minutes; a project with no policy revision yet waits unnoted. On a host the
-  owner's poll and recovery say a reason once for each new one, and the recovery journals
-  what it waits for, so that `status`, in another process, says the connector waits, and
-  for what (the worker or the gateway to answer, or a policy revision in force), rather
-  than that it runs; a project with no revision in force at `up` waits for one the same
-  way, and is never said to have a revision that does not compile. Status shows each project as
+  owner's poll and recovery say a reason once for each new one, and the owner writes
+  what it waits for beside the recovery's journal (`waiting.json`, apart from the journal
+  the runtime's recovery shares), so that `status`, in another process, says the
+  connector waits, and for what (the worker or the gateway to answer, or a policy
+  revision in force), rather than that it runs; a project with no revision in force at
+  `up` waits for one the same way, and is never said to have a revision that does not
+  compile. Status shows each project as
   running in its sandbox, or to be attached again under a control that restarted;
   recovering, its attempt of ten and why; given up and why; replaced at the operator's
   request, or why that stopped; waiting, and for what; waiting for an anchor claim or for

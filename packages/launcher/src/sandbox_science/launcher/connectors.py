@@ -44,7 +44,7 @@ run once Ready. A connector whose process ends is attached again, while its sand
 and it is current, and replaced otherwise, within ``InfrastructureRecovery``'s ten-attempt
 bound, whatever ``recover_infrastructure`` says, since it holds no state (CS-31): a worker
 or a gateway that does not answer, and a project with no policy revision in force yet, use
-no attempt, each said once and journaled for ``status`` (``RecoveryState.waiting``), and a
+no attempt, each said once and written for ``status`` (``WAITING``), and a
 new set of inputs begins the bound anew, as each ``up`` does. The stop of ``up``, and
 ``down`` after a launcher that was
 killed, delete each by its identity and unbind it; ``up`` first deletes what an earlier
@@ -101,6 +101,10 @@ SETTINGS: Final = "connector.json"
 NO_CONNECTOR: Final = "no-connector.json"
 """Why a project's inputs give it no connector, for ``status``: its revision does not
 compile, or leaves every server out."""
+WAITING: Final = "waiting.json"
+"""What a project's connector waits for while its recovery spends no attempt, for
+``status``, which reads it from another process: kept apart from the recovery's journal,
+whose shape the runtime's recovery shares."""
 NO_REVISION: Final = "the worker names no policy revision in force for it"
 """What a project's connector waits for while its policy has no revision in force yet
 (CS-27): it is made once one is, and its recovery spends no attempt meanwhile."""
@@ -360,7 +364,7 @@ async def delete_recorded(
                 continue
             if gone:
                 deleted.names.append(owned.name)
-        for name in ("registration.json", TOKEN, NO_CONNECTOR):
+        for name in ("registration.json", TOKEN, NO_CONNECTOR, WAITING):
             with contextlib.suppress(FileNotFoundError):
                 (directory / name).unlink()
     return deleted
@@ -391,9 +395,11 @@ def states(config: LauncherConfig, layout: Layout) -> dict[str, str]:
             shown[project] = f"no connector: {none}"
         elif _registered_none(directory / "registration.json"):
             shown[project] = "no connector: its policy leaves every server out"
-        elif found is not None and found.waiting is not None and not found.pending:
-            spent = f"; {found.attempts} of 10 attempts spent" if found.attempts else ""
-            shown[project] = f"waiting: {found.waiting}{spent}"
+        elif (waiting := _waiting(directory / WAITING)) is not None and not (
+            found is not None and found.pending
+        ):
+            spent = f"; {found.attempts} of 10 attempts spent" if found and found.attempts else ""
+            shown[project] = f"waiting: {waiting}{spent}"
         elif found is not None and found.attempts and (found.pending or found.error):
             where = f" in {names}" if names else ""
             why = f": {found.error}" if found.error else ""
@@ -409,6 +415,13 @@ def _no_connector(path: Path) -> str | None:
     """Why the project's inputs give it no connector, as the owner wrote it, or None."""
     with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
         return str(json.loads(path.read_text())["why"])[:400]
+    return None
+
+
+def _waiting(path: Path) -> str | None:
+    """What the project's connector waits for, as the owner wrote it, or None."""
+    with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+        return str(json.loads(path.read_text())["why"])[:512]
     return None
 
 
@@ -517,6 +530,7 @@ class ConnectorOwner:
         for project in self.projects:
             journal = self.directory(project) / "infrastructure-recovery.json"
             journal.unlink(missing_ok=True)  # each up starts the connectors' bound anew
+            (self.directory(project) / WAITING).unlink(missing_ok=True)
             if project in deleted.blocked:
                 why = deleted.blocked[project]
                 self.blocked[project] = why
@@ -672,7 +686,7 @@ class ConnectorOwner:
         gateway reports it, or None while the worker or the gateway does not answer, or the
         worker names no policy revision in force for it: nothing can be decided for the
         connector then, and no attempt is spent. Each new reason is said once, and
-        journaled for ``status`` (``RecoveryState.waiting``)."""
+        written for ``status`` (``WAITING``)."""
         try:
             answer = await self.read(project, self._servers(project))
             if inputs(answer) is None:
@@ -693,7 +707,7 @@ class ConnectorOwner:
     def _waits(self, project: str, why: str) -> None:
         """The project's connector waits, for ``why``, spending no attempt: said once for
         each new reason, and journaled, so that ``status``, in another process, says what
-        it waits for rather than that it runs (``RecoveryState.waiting``)."""
+        it waits for rather than that it runs (``WAITING``)."""
         if self.away.get(project) != why:
             if why == NO_REVISION:
                 self.say(
@@ -710,19 +724,13 @@ class ConnectorOwner:
         self._journal_wait(project, why)
 
     def _journal_wait(self, project: str, why: str | None) -> None:
-        """The project's recovery journal with what it waits for, or none, its attempts and
-        the rest left as they are."""
-        recovery = self.recoveries.get(project)
-        journal = self.directory(project) / "infrastructure-recovery.json"
-        if recovery is not None:
-            if recovery.state.waiting != why:
-                recovery.save(recovery.state.model_copy(update={"waiting": why}))
-            return
-        found = RecoveryState()
-        with contextlib.suppress(OSError, ValueError):
-            found = RecoveryState.model_validate_json(journal.read_bytes())
-        if found.waiting != why:
-            write_private(journal, found.model_copy(update={"waiting": why}).model_dump_json())
+        """What the project's connector waits for, for ``status`` (``WAITING``), or no wait;
+        the recovery's journal is left as it is."""
+        path = self.directory(project) / WAITING
+        if why is None:
+            path.unlink(missing_ok=True)
+        else:
+            write_private(path, json.dumps({"why": why[:512]}) + "\n")
 
     def _alive(self, project: str) -> bool:
         """Whether the project's connector runs (True) or has ended or is missing although it

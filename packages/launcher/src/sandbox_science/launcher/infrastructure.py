@@ -28,10 +28,6 @@ class RecoveryState(Contract):
     restart may retry; one that may delete or create is never replayed."""
     blocked: bool = False
     error: str | None = Field(default=None, max_length=512)
-    waiting: str | None = Field(default=None, max_length=512)
-    """What a connector's recovery waits for while it spends no attempt: the worker or the
-    gateway to answer, or a policy revision in force for its project (CS-31), for
-    ``status``, which reads it from another process."""
 
 
 def _print(text: str) -> None:
