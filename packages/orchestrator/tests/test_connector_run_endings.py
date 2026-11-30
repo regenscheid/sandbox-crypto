@@ -380,6 +380,47 @@ async def test_a_stop_once_the_calls_request_was_sent_says_what_it_did_is_not_kn
     assert stopped_in(record, READ_TOOL) is None  # "while this call ran", effect unknown
 
 
+async def test_a_stop_while_the_call_is_held_for_approval_says_what_it_did_is_not_known(
+    harness: Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The other side again: a call held for the user's answer reached its connector, whose
+    policy middleware held it, so a Stop that meets it waiting between its tries never says
+    it did not run: it was abandoned as it ran, its effect unknown, and its card ends."""
+    monkeypatch.setattr(connectors_module, "APPROVAL_POLL", (0.05, 0.05))
+    waiting = asyncio.Event()
+    box: dict[str, SimpleNamespace] = {}
+    tries: list[float] = []
+
+    async def answer(value: dict[str, Any]) -> JsonValue:
+        if value["method"] != "tools/call":
+            return answered(PROJECT, value)
+        tries.append(asyncio.get_running_loop().time())
+        if len(tries) >= 2:
+            waiting.set()  # asked again: the call waits for the user between its tries
+        return await held(value, box["found"].connectors[0])
+
+    async with connector_run(
+        harness,
+        tmp_path,
+        Reply(calls=[call(READ_TOOL, query="SNOVA")]),
+        Reply("Done."),
+        answer=answer,
+    ) as found:
+        box["found"] = found
+        task, run = await start(found)
+        await asyncio.wait_for(waiting.wait(), 30)
+        took = await stop(found, task, run)
+        record = saved(harness, run)
+        events = all_events(harness, run)
+    assert took < STOP_WITHIN, f"the Stop took {took:.1f} s"
+    assert record is not None
+    assert record.stopped == "cancelled", record
+    assert stopped_in(record, READ_TOOL) is None  # "while this call ran", effect unknown
+    cards = [e.data["permission_request"] for e in events
+             if e.kind == "waiting" and "permission_request" in e.data]  # fmt: skip
+    assert cards == [7, None], cards
+
+
 async def test_a_lost_runtime_ends_its_approval_held_call_at_once(
     harness: Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
