@@ -451,13 +451,15 @@ no placeholder             record; mcp_request(relay)          revision) ─► 
   sandboxes' Kata placement (`runtime_class_name`, `node_selector`, `requests`, `limits`; by
   default the runtime's class and selector and the sizes of CS-32) and their anchor claims
   (`[connectors.anchor]`, CS-39), without which the site is refused. The site generator
-  writes control's `connectors` in place of `direct` (`launcher/kubernetes_site.py:262-296`), gives the
-  manager's `binding_only` worker client every connector project instead of one
-  (`launcher/kubernetes_site.py:355-367`, `launcher/runtime_manager/settings.py:69-82`), adds
-  TCP 8445 to the control Service and to the app Pod's ingress from `network.runtimes`
-  (`launcher/kubernetes_bundle.py:187`), gives the workspace the services and control's
-  routes without `--mcp-project` (`launcher/kubernetes_bundle.py:597-604`, CS-20), and says
-  in its notices which projects get which servers (`launcher/kubernetes_site.py:571-583`).
+  writes control's `connectors` in place of `direct` (`kubernetes_site.control_settings`
+  and `_control_connectors`), gives the manager's `binding_only` worker client every
+  connector project instead of one (`kubernetes_site.manager_settings`,
+  `runtime_manager.settings.WorkerLink`), adds TCP 8445 to the control Service and to the
+  app Pod's ingress from `network.runtimes` (`kubernetes_bundle`'s `_service` of the app and
+  its network policy, `CONNECTOR_PORT`), gives the workspace the services and control's
+  routes without `--mcp-project` (`kubernetes_bundle._mcp_services`, CS-20), and says in its
+  notices which projects get which servers (`kubernetes_site.site_notices` and
+  `connector_egress`).
   The manager compiles each connector's fence from the revision the worker answers (CS-28),
   so a new policy revision no longer needs the Secrets generated again for the connectors'
   sake.
