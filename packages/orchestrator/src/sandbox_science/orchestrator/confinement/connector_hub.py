@@ -330,14 +330,19 @@ class ConnectorHub:
             self._changed[link.project].set()
 
     def fence(self, project: str) -> None:
-        """The project's owner unregistered it (``ConnectorCredentials.unregister``): each of
-        its connections is superseded at once, so that it takes no new relay and closes as
-        soon as its relays in flight end, at most ``drain`` seconds from now (CS-30), rather
-        than when something next asks for the project's connection (a call, a canary or a
-        check). A quiet project's fenced connector so ends at once, and its owner's
-        retirement of it with it."""
+        """The project's owner unregistered it or replaced its token: the runtime manager's
+        unregister (``ConnectorCredentials.unregister``), or the host launcher's fence,
+        which removes or replaces the registration itself. The registration is read now,
+        and each of the project's connections that does not hold the token it names is
+        superseded at once, so that it takes no new relay and closes as soon as its relays
+        in flight end, at most ``drain`` seconds from now (CS-30), rather than when
+        something next asks for the project's connection (a call, a canary, a check or a
+        status). A quiet project's fenced connector so ends at once, and its owner's
+        retirement of it with it; a connection the registration names is left as it is."""
+        registration = self.registration(project)
         for link in list(self._links.get(project, ())):
-            self._supersede(link)
+            if registration is None or not registration.presented(link.token):
+                self._supersede(link)
 
     def _supersede(self, link: Link) -> None:
         """Send the connection no new relay; close it once its relays in flight end, at

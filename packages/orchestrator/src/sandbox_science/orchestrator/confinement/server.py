@@ -202,6 +202,12 @@ class CheckRequest(Contract):
     project: Identifier | None = None
 
 
+class FenceRequest(Contract):
+    """``POST /connectors/fence``'s body: the connector project the host launcher fenced."""
+
+    project: Identifier
+
+
 class CanaryStatus(Contract):
     status: Literal["listed", "unavailable", "denied", "timeout"]
     at: AwareDatetime
@@ -305,6 +311,11 @@ class ControlSettings(Contract):
     """The SHA-256 of the workspace's token for ``POST /mcp-check``, the user's "Check
     availability" of a ``direct`` server: one listing by the runtime's client, as a canary's
     (``list_mcp_tools``). Without it, or without ``direct``, the route answers 404."""
+    fence_token_sha256_file: Path | None = None
+    """The SHA-256 of the host launcher's token for ``POST /connectors/fence``: its fence of
+    a connector project whose registration it removed or replaced reaches control at once,
+    as the runtime manager's unregister does on Kubernetes (CS-10, CS-29). Only with
+    ``connectors`` whose owner registers them itself; without it, the route answers 404."""
 
     @field_validator("listen", "manager_listen")
     @classmethod
@@ -329,6 +340,8 @@ class ControlSettings(Contract):
         of control's, its listener a port of its own (CS-9, CS-38)."""
         connectors = self.connectors
         if connectors is None:
+            if self.fence_token_sha256_file is not None:
+                raise ValueError("fence_token_sha256_file needs connectors")
             return self
         if self.direct is not None or self.canaries is not None:
             raise ValueError("connectors replace direct and its canaries: name one path")
@@ -345,6 +358,11 @@ class ControlSettings(Contract):
             raise ValueError(
                 "control issues every connector project's token through the manager "
                 "listener, or none: give each a token_file, with manager_token_sha256_file"
+            )
+        if any(issued) and self.fence_token_sha256_file is not None:
+            raise ValueError(
+                "fence_token_sha256_file is for an owner that registers its connectors "
+                "itself: the runtime manager's unregister fences on its own listener"
             )
         return self
 
@@ -855,13 +873,10 @@ def create_app(settings: ControlSettings) -> web.Application:
     """One check at a time for each project's connector, and for the runtime's client."""
     listings = RuntimeSource(lambda: lifecycle.channel if lifecycle.handshaken else None)
 
-    def checked(request: web.Request) -> None:
-        """The workspace's check token, its digest read at each request so that a Secret can
-        rotate; while it cannot be read (missing, not private, not a digest) the routes
-        answer 404, as without one."""
-        digest_file = settings.check_token_sha256_file
-        if digest_file is None or (settings.direct is None and hub is None):
-            raise web.HTTPNotFound()
+    def bearer(request: web.Request, digest_file: Path) -> None:
+        """The request's token against ``digest_file``'s digest, read at each request so that
+        a Secret can rotate; while it cannot be read (missing, not private, not a digest),
+        or the token is not its, the route answers 404, as without one."""
         header = request.headers.get("Authorization", "")
         supplied = header.removeprefix("Bearer ") if header.startswith("Bearer ") else ""
         try:
@@ -870,6 +885,36 @@ def create_app(settings: ControlSettings) -> web.Application:
             raise web.HTTPNotFound() from None
         if not hmac.compare_digest(hashlib.sha256(supplied.encode()).hexdigest(), expected):
             raise web.HTTPNotFound()
+
+    def checked(request: web.Request) -> None:
+        """The workspace's check token (``bearer``)."""
+        digest_file = settings.check_token_sha256_file
+        if digest_file is None or (settings.direct is None and hub is None):
+            raise web.HTTPNotFound()
+        bearer(request, digest_file)
+
+    async def fence_connector(request: web.Request) -> web.Response:
+        """The host launcher's fence of a connector project whose registration it removed
+        or replaced (CS-10, CS-29), with its own token: the registration is read now, and
+        each of the project's connections that does not hold the token it names is
+        superseded at once, closing as soon as its relays in flight end (CS-30), as the
+        runtime manager's unregister does on Kubernetes, rather than when a call, a canary,
+        a check or a status next asks for the project's connection. A call that comes late,
+        or again, fences nothing the registration names."""
+        digest_file = settings.fence_token_sha256_file
+        if digest_file is None or hub is None:
+            raise web.HTTPNotFound()
+        bearer(request, digest_file)
+        if request.content_length is None or request.content_length > MAX_REQUEST_BYTES:
+            raise web.HTTPBadRequest(text="a fence is one small JSON object")
+        try:
+            asked = FenceRequest.model_validate_json(await request.read())
+        except ValidationError:
+            raise web.HTTPBadRequest(text='expected {"project": "<project>"}') from None
+        if asked.project not in hub.projects:
+            raise web.HTTPNotFound(text="not a connector project")
+        hub.fence(asked.project)
+        return web.json_response({"project": asked.project})
 
     async def mcp_check(request: web.Request) -> web.Response:
         """The workspace user's availability check of one server: one bounded listing, never
@@ -933,6 +978,7 @@ def create_app(settings: ControlSettings) -> web.Application:
     app.router.add_get("/control", control)
     app.router.add_post("/mcp-check", mcp_check)
     app.router.add_get("/mcp-status", mcp_status)
+    app.router.add_post("/connectors/fence", fence_connector)
     if settings.canaries is not None:
         _canaries(app, settings, settings.canaries, lifecycle, runtime_seen)
     _slot_reports(app, settings)

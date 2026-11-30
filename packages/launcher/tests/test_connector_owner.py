@@ -52,7 +52,7 @@ from sandbox_science.launcher import connectors, orchestrator, parts
 from sandbox_science.launcher.config import LauncherConfig, LauncherError, load_config
 from sandbox_science.launcher.infrastructure import RecoveryState
 from sandbox_science.launcher.sandboxes import WorkerUnreachableError
-from sandbox_science.launcher.state import Layout
+from sandbox_science.launcher.state import Layout, ensure_token
 from sandbox_science.launcher.supervise import Supervisor
 from sandbox_science.orchestrator.confinement.connector_access import ConnectorAccess
 from sandbox_science.orchestrator.confinement.connector_hub import ConnectorHub
@@ -198,9 +198,18 @@ class Site:
     journal: Path
     cli: Path
     said: list[str] = field(default_factory=list[str])
+    fenced: list[tuple[str, dict[str, Any]]] = field(
+        default_factory=list[tuple[str, dict[str, Any]]]
+    )
+    """Each fence the owner told control of, with the project's registration as control
+    then read it."""
 
     def sandboxes(self) -> dict[str, dict[str, Any]]:
         return json.loads(self.state.read_text())["sandboxes"]
+
+    async def fence(self, project: str) -> None:
+        """Control's fence route, as the owner tells it (``fence_control``)."""
+        self.fenced.append((project, self.registered(project)))
 
     def change(self, **values: Any) -> None:
         """Change the OpenShell stand-in's state (its ``behaviour``, its ``connector``)."""
@@ -217,7 +226,7 @@ class Site:
             read=self.worker.read,
             api=self.worker,
             say=self.said.append,
-            **options,
+            **{"fence": self.fence, **options},
         )
 
     def registered(self, project: str) -> dict[str, Any]:
@@ -255,12 +264,15 @@ async def sites(
         servers: dict[str, Any] | None = None,
         listen: int | None = None,
         store: PolicyStore | None = None,
+        control: int | None = None,
     ) -> Site:
         files = direct_files(tmp_path)
         state = tmp_path / "openshell.json"
         state.write_text(json.dumps({"providers": list(providers), "sandboxes": {}}))
         (tmp_path / "journal").touch()
         listener = {"connector_listen": f"127.0.0.1:{listen}"} if listen is not None else {}
+        if control is not None:
+            listener["control_listen"] = f"127.0.0.1:{control}"
         config = load_config(
             make_config(
                 {
@@ -899,6 +911,156 @@ async def test_the_worker_away_uses_no_attempt_of_a_connectors_recovery(sites: S
         assert attempts() == 1
 
 
+async def test_status_says_a_connector_waiting_for_the_worker_waits_and_never_that_it_runs(
+    sites: Sites,
+) -> None:
+    """CS-31: crypto's connector process ends while the worker does not answer, and its
+    recovery waits, spending no attempt. ``status``, which reads the state directory from
+    another process, says what it waits for, as the Kubernetes manager's status does, not
+    that it runs; once the worker answers and it is attached again, it runs."""
+    site = sites()
+    clock = FakeClock()
+    owner = site.owner(clock=clock, poll=10**6)
+    await owner.start()
+    first = owner.held["crypto"].running
+    assert first is not None
+    away = [True]
+    unanswered(owner, "crypto", away)
+
+    async def advance(until: Callable[[], bool]) -> None:
+        deadline = time.monotonic() + 60
+        while not until():
+            assert time.monotonic() < deadline, site.said[-3:]
+            clock.advance(31)
+            await asyncio.sleep(0.05)
+
+    async with keeping(site, owner):
+        first.process.terminate()
+        await advance(lambda: any("recovered once the worker" in line for line in site.said))
+        shown = connectors.states(site.config, site.layout)["crypto"]
+        assert shown.startswith("waiting: the worker or the gateway does not answer"), shown
+        assert "GET /v1/runtime-classifications" in shown
+        away[0] = False
+        name = owner.held["crypto"].owned.name
+        await advance(
+            lambda: connectors.states(site.config, site.layout)["crypto"] == f"running in {name}"
+        )
+
+
+async def test_a_project_with_no_revision_yet_waits_and_never_reads_as_not_compiling(
+    sites: Sites,
+) -> None:
+    """CS-27: lattice is named before its policy has a revision in force. At ``up`` it
+    gets no connector yet, and ``status`` says it waits for a revision, never that its
+    revision does not compile; once the worker names one, the poll makes it."""
+    site = sites()
+    owner = site.owner(poll=0.05)
+    read = owner.read
+    granted = [False]
+
+    async def reading(project: str, servers: Sequence[str]) -> RuntimeClassifications:
+        if project == "lattice" and not granted[0]:
+            return RuntimeClassifications.model_validate(
+                {
+                    "project_id": project,
+                    "servers": [{"server": server} for server in servers],
+                    "policy": {},
+                }
+            )
+        return await read(project, servers)
+
+    owner.read = reading
+    await owner.start()
+    assert "lattice" not in owner.held
+    shown = connectors.states(site.config, site.layout)["lattice"]
+    assert shown == f"waiting: {connectors.NO_REVISION}", shown
+    waits = [line for line in site.said if line.startswith("project lattice's connector waits")]
+    assert len(waits) == 1, site.said
+    assert not any("does not compile" in line for line in site.said)
+    async with keeping(site, owner):
+        granted[0] = True
+        await eventually(lambda: "lattice" in owner.held, timeout=30)
+        name = owner.held["lattice"].owned.name
+        await eventually(
+            lambda: connectors.states(site.config, site.layout)["lattice"] == f"running in {name}",
+            timeout=10,
+        )
+
+
+@pytest.mark.parametrize("error", [WorkerUnreachableError("refused"), LauncherError("refused")])
+async def test_the_poll_says_once_that_it_cannot_read_a_projects_fence_inputs(
+    sites: Sites, error: Exception
+) -> None:
+    """A read that fails changes nothing (CS-28), and is said once while it lasts, not at
+    every poll, and once more when the inputs are read again."""
+    site = sites()
+    owner = site.owner(poll=0.05)
+    await owner.start()
+    read = owner.read
+    failing = [True]
+
+    async def reading(project: str, servers: Sequence[str]) -> RuntimeClassifications:
+        if project == "crypto" and failing[0]:
+            raise error
+        return await read(project, servers)
+
+    owner.read = reading
+    async with keeping(site, owner):
+        polls = len([line for line in site.said if "fence inputs" in line])
+        await asyncio.sleep(1.0)  # some twenty polls
+        failing[0] = False
+        await eventually(
+            lambda: any("crypto's fence inputs are read again" in line for line in site.said),
+            timeout=10,
+        )
+    said = [line for line in site.said if "crypto's fence inputs" in line]
+    assert polls == 0
+    assert len(said) == 2, said  # not read, once; then read again
+    assert said[0].startswith("project crypto's fence inputs were not read: ")
+
+
+async def test_a_fence_reaches_control_at_once_once_the_registration_is_gone(
+    sites: Sites,
+) -> None:
+    """CS-10, CS-29: a fence of crypto's connector tells control at once, so that control
+    closes the old connection as soon as its relays end rather than when something next
+    asks for crypto's connection; control is told once the registration is gone, before
+    the next is written, and only of a project that had a connector. A fence control does
+    not take is said, and the replacement goes on."""
+    site = sites()
+    owner = site.owner(poll=0.05, drain=0.3)
+    await owner.start()
+    assert site.fenced == []  # nothing to fence at the start
+    first = owner.held["crypto"].owned
+    refused: list[str] = []
+
+    async def not_taken(project: str) -> None:
+        refused.append(project)
+        raise LauncherError("control did not take the fence: refused")
+
+    async with keeping(site, owner):
+        site.worker.policies["crypto"] += b"# a revision granted later\n"
+        await eventually(
+            lambda: (held := owner.held.get("crypto")) is not None and held.owned != first,
+            timeout=30,
+        )
+        assert site.fenced == [("crypto", {})]  # told with the registration gone
+        assert site.registered("crypto").get("servers") == [SERVER]  # the next, after
+        second = owner.held["crypto"].owned
+        owner.fence = not_taken
+        site.worker.policies["crypto"] += b"# and another\n"
+        await eventually(
+            lambda: (held := owner.held.get("crypto")) is not None and held.owned != second,
+            timeout=30,
+        )
+    assert refused == ["crypto"]
+    assert any(
+        line.startswith("control was not told of project crypto's fence at once")
+        for line in site.said
+    )
+    assert not any(project == "lattice" for project, _ in site.fenced)
+
+
 async def test_a_connector_is_never_attached_again_under_inputs_it_was_not_made_from(
     sites: Sites,
 ) -> None:
@@ -1367,3 +1529,59 @@ async def test_a_call_made_once_its_connector_is_fenced_goes_out_under_the_new_r
             assert owner.held["lattice"].owned == other
             assert site.registered("lattice").get("token_sha256") == other_token
             assert connected.hub.available("lattice")
+
+
+async def test_a_torn_down_projects_quiet_connector_ends_at_once_with_nothing_asking(
+    sites: Sites, tmp_path: Path
+) -> None:
+    """CS-10, CS-29, CS-30 with the real connector over control's real hub: crypto's new
+    revision leaves every server out, so that its runs ask nothing, its check is refused
+    and its canaries are skipped, and no Connectors page need be open. The owner's fence
+    reaches control's fence route at once (``fence_control``, with the launcher's token),
+    and the old connector's quiet connection closes then, so that its process ends and its
+    sandbox goes within seconds, not at its drain; lattice's is untouched."""
+    store = PolicyStore(tmp_path / "middleware" / "state")
+    lattice = bound_to(SERVER)
+    listen = free_port({18100, 18200, 18201})
+    control = free_port({18100, 18200, 18201, listen})
+    site = sites(
+        lattice=lattice,
+        servers=dict(DIRECT["servers"]),
+        listen=listen,
+        store=store,
+        control=control,
+    )
+    store.add_policy((tmp_path / "site" / "policy.yaml").read_bytes())
+    store.add_policy(lattice.encode())
+    token = site.layout.token(parts.FENCE_CALLER)
+    ensure_token(token)
+    told: list[str] = []
+    async with real_connectors(site, store, tmp_path) as connected:
+
+        async def fence_route(request: web.Request) -> web.Response:
+            """Control's fence route in front of its real hub (``POST /connectors/fence``)."""
+            if request.headers.get("Authorization") != "Bearer " + token.read_text().strip():
+                raise web.HTTPNotFound()
+            project = (await request.json())["project"]
+            told.append(project)
+            connected.hub.fence(project)
+            return web.json_response({"project": project})
+
+        route = web.Application()
+        route.router.add_post("/connectors/fence", fence_route)
+        async with TestServer(route, host="127.0.0.1", port=control):
+            owner = site.owner(poll=0.05, drain=600, fence=None)  # the launcher's own call
+            await owner.start()
+            assert all(connected.hub.available(project) for project in PROJECTS), site.said
+            first = owner.held["crypto"].owned
+            other = owner.held["lattice"].owned
+            async with keeping(site, owner):
+                site.worker.policies["crypto"] = NO_SERVERS
+                await eventually(
+                    lambda: site.told("crypto") == {"offered": False, "reason": "policy"},
+                    timeout=30,
+                )
+                await eventually(lambda: first.name not in site.sandboxes(), timeout=15)
+                assert told == ["crypto"]
+                assert owner.held["lattice"].owned == other
+                assert connected.hub.available("lattice")

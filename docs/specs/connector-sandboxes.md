@@ -198,7 +198,15 @@ no placeholder             record; mcp_request(relay)          revision) ─► 
   replay or late request of an earlier one registers anything again, and each connection
   of the project is superseded at once, closing as soon as its relays in flight end
   (CS-30), not when a call or a canary next asks for it, so that a quiet project's fenced
-  connector ends, and frees its anchor claim, without waiting. An unregistered
+  connector ends, and frees its anchor claim, without waiting. On a host the launcher's
+  fence reaches control the same way: once it removed or replaced the registration, it
+  calls `POST /connectors/fence` (`{"project"}`) on control's listener with a token of its
+  own, whose digest `control.json` names (`fence_token_sha256_file`). Either way control's
+  fence reads the project's registration then and supersedes each of its connections that
+  does not hold the token it names, so that a late or repeated call fences nothing the
+  registration names, and a teardown that leaves every server out, which nothing asks
+  about, still ends the old connector at once. A fence control does not take is said, and
+  control fences the connection at its next read of the registration. An unregistered
   project's connector is down (CS-34), as after control's restart; only a project its policy
   leaves with no server is registered with none.
 - CS-11. **The handshake**, `ConnectorHello` (image revision, project, servers), is refused
@@ -600,7 +608,12 @@ no placeholder             record; mcp_request(relay)          revision) ─► 
   journaled and tried at every poll. A look that finds nothing can be decided for the
   connector now (its project has no policy revision in force yet, the worker's answer
   cannot be used, the gateway or control is away) spends no attempt, is backed off as an
-  attempt would be, and is said once for each new reason. Status shows each project as
+  attempt would be, and is said once for each new reason. On a host the
+  owner's poll and recovery say a reason once for each new one, and the recovery journals
+  what it waits for, so that `status`, in another process, says the connector waits, and
+  for what (the worker or the gateway to answer, or a policy revision in force), rather
+  than that it runs; a project with no revision in force at `up` waits for one the same
+  way, and is never said to have a revision that does not compile. Status shows each project as
   running in its sandbox, or to be attached again under a control that restarted;
   recovering, its attempt of ten and why; given up and why; replaced at the operator's
   request, or why that stopped; waiting, and for what; waiting for an anchor claim or for

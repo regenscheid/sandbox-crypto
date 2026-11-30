@@ -33,17 +33,20 @@ and the targets its fence applies; the image, the servers, their settings, the p
 and control's listener are the configuration's, which each ``up`` makes its connectors
 from anew. Any change fences the old connector first, before anything that can fail, the
 read of what changed aside: its registration goes, so control sends it nothing more and
-the project's runs wait for its connector, as for one that is down (CS-34), and it is
-retired at once, deleted once its process ends, which control makes it do once its relays
-in flight end, and at most ``DRAIN`` seconds later (CS-29, CS-30). Only then is the new
+the project's runs wait for its connector, as for one that is down (CS-34), control is
+told at once (``fence_control``), and it is retired at once, deleted once its process
+ends, which control's close of its connection makes it do once its relays in flight end,
+and at most ``DRAIN`` seconds later (CS-10, CS-29, CS-30). Only then is the new
 fence compiled: a revision that does not compile gives the project no connector, its calls
 ``connector_unavailable``, one that leaves every server out has control told so, and any
 other gets a new connector, its next token registered before its sandbox is made, bound and
 run once Ready. A connector whose process ends is attached again, while its sandbox is Ready
 and it is current, and replaced otherwise, within ``InfrastructureRecovery``'s ten-attempt
 bound, whatever ``recover_infrastructure`` says, since it holds no state (CS-31): a worker
-or a gateway that does not answer uses no attempt, and a new set of inputs begins the bound
-anew, as each ``up`` does. The stop of ``up``, and ``down`` after a launcher that was
+or a gateway that does not answer, and a project with no policy revision in force yet, use
+no attempt, each said once and journaled for ``status`` (``RecoveryState.waiting``), and a
+new set of inputs begins the bound anew, as each ``up`` does. The stop of ``up``, and
+``down`` after a launcher that was
 killed, delete each by its identity and unbind it; ``up`` first deletes what an earlier
 launcher left, of every project, named still or not.
 """
@@ -54,12 +57,14 @@ import asyncio
 import contextlib
 import functools
 import hashlib
+import http.client
 import json
 import secrets
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, Literal
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel
 
@@ -96,6 +101,9 @@ SETTINGS: Final = "connector.json"
 NO_CONNECTOR: Final = "no-connector.json"
 """Why a project's inputs give it no connector, for ``status``: its revision does not
 compile, or leaves every server out."""
+NO_REVISION: Final = "the worker names no policy revision in force for it"
+"""What a project's connector waits for while its policy has no revision in force yet
+(CS-27): it is made once one is, and its recovery spends no attempt meanwhile."""
 
 Reader = Callable[[str, Sequence[str]], Awaitable[RuntimeClassifications]]
 """Reads a project's fence inputs for the servers named (``WorkerApi.runtime_classifications``)."""
@@ -278,6 +286,34 @@ def unregister(path: Path) -> None:
     path.unlink(missing_ok=True)
 
 
+def fence_control(url: str, token_file: Path, project: str, *, timeout: float = 5.0) -> None:
+    """Tell control at ``url``, its listener on this host, that the launcher fenced
+    ``project`` (``POST /connectors/fence``, with the launcher's token), so that control
+    reads its registration at once and supersedes each connection it no longer names,
+    which closes as soon as its relays in flight end (CS-30). Raises LauncherError unless
+    control took it."""
+    parsed = urlsplit(url)
+    if parsed.scheme != "http" or parsed.hostname is None:
+        raise LauncherError("the connector fence needs control's http:// listener")
+    token = token_file.read_text(encoding="utf-8").strip()
+    connection = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=timeout)
+    try:
+        connection.request(
+            "POST",
+            "/connectors/fence",
+            body=json.dumps({"project": project}),
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+        )
+        response = connection.getresponse()
+        response.read(4096)
+        if response.status != 200:
+            raise LauncherError(f"control answered the fence with {response.status}")
+    except (OSError, http.client.HTTPException) as exc:
+        raise LauncherError(f"control did not take the fence: {exc}") from None
+    finally:
+        connection.close()
+
+
 @dataclass
 class Deleted:
     """What ``delete_recorded`` did: the sandboxes deleted, and the projects whose record of
@@ -333,9 +369,11 @@ async def delete_recorded(
 def states(config: LauncherConfig, layout: Layout) -> dict[str, str]:
     """Each connector project's connector as the state directory shows it, for ``status``:
     blocked, and why; with no connector, its revision not compiling or leaving every server
-    out; recovering, while an attempt is under way or the last one failed, in the sandbox
-    recorded if one is, and why; running in its recorded sandbox, an attempt that succeeded
-    included, which the bound counts until it has run a minute; or not running."""
+    out; waiting, spending no attempt, for the worker or the gateway to answer or for a
+    policy revision in force, and what for; recovering, while an attempt is under way or the
+    last one failed, in the sandbox recorded if one is, and why; running in its recorded
+    sandbox, an attempt that succeeded included, which the bound counts until it has run a
+    minute; or not running."""
     shown: dict[str, str] = {}
     sandboxes_of = recorded(layout)
     for project in config.connector_projects():
@@ -353,6 +391,9 @@ def states(config: LauncherConfig, layout: Layout) -> dict[str, str]:
             shown[project] = f"no connector: {none}"
         elif _registered_none(directory / "registration.json"):
             shown[project] = "no connector: its policy leaves every server out"
+        elif found is not None and found.waiting is not None and not found.pending:
+            spent = f"; {found.attempts} of 10 attempts spent" if found.attempts else ""
+            shown[project] = f"waiting: {found.waiting}{spent}"
         elif found is not None and found.attempts and (found.pending or found.error):
             where = f" in {names}" if names else ""
             why = f": {found.error}" if found.error else ""
@@ -417,6 +458,7 @@ class ConnectorOwner:
         read: Reader | None = None,
         api: BindingApi | None = None,
         say: Callable[[str], None] = _say,
+        fence: Callable[[str], Awaitable[None]] | None = None,
     ) -> None:
         self.config, self.layout, self.supervisor = config, layout, supervisor
         self.clock, self.poll, self.drain, self.say = clock, poll, drain, say
@@ -424,6 +466,15 @@ class ConnectorOwner:
         worker = sandboxes.WorkerApi(parts.worker_url(config), layout.token("launcher-worker"))
         self.api: BindingApi = api or worker
         self.read: Reader = read or worker.runtime_classifications
+        control = f"http://{orchestrator.configured(config).control_listen}"
+        token = layout.token(parts.FENCE_CALLER)
+        self.fence: Callable[[str], Awaitable[None]] = fence or (
+            lambda project: asyncio.to_thread(fence_control, control, token, project)
+        )
+        """Tells control of a fence at once (``fence_control``)."""
+        self.unread: dict[str, str] = {}
+        """Why the poll could not read a project's fence inputs, while it cannot: said once
+        for each new reason."""
         self.projects = config.connector_projects()
         self.held: dict[str, Held] = {}
         self.made: dict[str, MadeFrom] = {}
@@ -549,9 +600,14 @@ class ConnectorOwner:
     async def _poll(self, project: str) -> None:
         try:
             answer = await self.read(project, self._servers(project))
-        except Exception as exc:  # whatever it is: said, and the next poll reads again
-            self.say(f"project {project}'s fence inputs were not read: {_reason(exc)}")
+        except Exception as exc:  # whatever it is: said once, and the next poll reads again
+            why = _reason(exc)
+            if self.unread.get(project) != why:
+                self.say(f"project {project}'s fence inputs were not read: {why}")
+            self.unread[project] = why
             return  # a read that fails changes nothing (CS-28)
+        if self.unread.pop(project, None) is not None:
+            self.say(f"project {project}'s fence inputs are read again")
         fence = inputs(answer)
         if fence is None:
             return
@@ -613,28 +669,60 @@ class ConnectorOwner:
         self, project: str
     ) -> tuple[RuntimeClassifications, dict[str, Any] | None] | None:
         """Before a recovery attempt: the project's fence inputs, and its held sandbox as the
-        gateway reports it, or None, said once, while the worker or the gateway does not
-        answer, or the worker names no policy revision in force for it: nothing can be
-        decided for the connector then, and no attempt is spent."""
+        gateway reports it, or None while the worker or the gateway does not answer, or the
+        worker names no policy revision in force for it: nothing can be decided for the
+        connector then, and no attempt is spent. Each new reason is said once, and
+        journaled for ``status`` (``RecoveryState.waiting``)."""
         try:
             answer = await self.read(project, self._servers(project))
             if inputs(answer) is None:
-                raise LauncherError("the worker names no policy revision in force for it")
+                self._waits(project, NO_REVISION)
+                return None
             held = self.held.get(project)
             found = await self.cli.sandbox(held.owned.name) if held is not None else None
         except StopRequested:
             raise
         except Exception as exc:  # the worker or the gateway is away: not an attempt
-            if project not in self.away:
-                self.say(
-                    f"project {project}'s connector is recovered once the worker and the "
-                    f"gateway answer: {_reason(exc)}; no attempt is spent meanwhile"
-                )
-            self.away[project] = _reason(exc)
+            self._waits(project, f"the worker or the gateway does not answer: {_reason(exc)}")
             return None
         if self.away.pop(project, None) is not None:
             self.say(f"project {project}'s connector recovery goes on: the worker answers")
+            self._journal_wait(project, None)
         return answer, found
+
+    def _waits(self, project: str, why: str) -> None:
+        """The project's connector waits, for ``why``, spending no attempt: said once for
+        each new reason, and journaled, so that ``status``, in another process, says what
+        it waits for rather than that it runs (``RecoveryState.waiting``)."""
+        if self.away.get(project) != why:
+            if why == NO_REVISION:
+                self.say(
+                    f"project {project}'s connector waits: {why}; it is made once one is in "
+                    "force, and no attempt is spent meanwhile"
+                )
+            else:
+                reason = why.removeprefix("the worker or the gateway does not answer: ")
+                self.say(
+                    f"project {project}'s connector is recovered once the worker and the "
+                    f"gateway answer: {reason}; no attempt is spent meanwhile"
+                )
+        self.away[project] = why
+        self._journal_wait(project, why)
+
+    def _journal_wait(self, project: str, why: str | None) -> None:
+        """The project's recovery journal with what it waits for, or none, its attempts and
+        the rest left as they are."""
+        recovery = self.recoveries.get(project)
+        journal = self.directory(project) / "infrastructure-recovery.json"
+        if recovery is not None:
+            if recovery.state.waiting != why:
+                recovery.save(recovery.state.model_copy(update={"waiting": why}))
+            return
+        found = RecoveryState()
+        with contextlib.suppress(OSError, ValueError):
+            found = RecoveryState.model_validate_json(journal.read_bytes())
+        if found.waiting != why:
+            write_private(journal, found.model_copy(update={"waiting": why}).model_dump_json())
 
     def _alive(self, project: str) -> bool:
         """Whether the project's connector runs (True) or has ended or is missing although it
@@ -685,22 +773,28 @@ class ConnectorOwner:
         revision that does not compile gives the project no connector, its calls
         ``connector_unavailable``, rather than going out under looser rules; one that leaves
         every server out has control told so (CS-22); any other gets a new connector, its
-        next token registered before its sandbox is made, and bound and run once Ready."""
-        self._fence(project)
+        next token registered before its sandbox is made, and bound and run once Ready. A
+        project whose policy has no revision in force yet waits for one, which the poll
+        makes it from, and shows as waiting, never as one whose revision does not compile."""
+        await self._fence(project)
         if answer is None:
             answer = await self.read(project, self._servers(project))
         fence = inputs(answer)
-        now = made_from(self.config, fence) if fence is not None else None
-        if now is not None:
-            self.tried[project] = now
+        if fence is None:
+            self.wanted.discard(project)  # the poll's, once a revision is in force
+            (self.directory(project) / NO_CONNECTOR).unlink(missing_ok=True)
+            self._waits(project, NO_REVISION)
+            return
+        if self.away.pop(project, None) is not None:
+            self._journal_wait(project, None)  # the worker answers, with a revision
+        now = made_from(self.config, fence)
+        self.tried[project] = now
         try:
             compiled = await asyncio.to_thread(compile_fence, self.config, project, answer)
         except LauncherError as exc:
-            if now is not None:
-                self.made[project] = now
+            self.made[project] = now
             self._none(project, f"its policy revision does not compile: {error_text(exc)}")
             return
-        assert now is not None  # noqa: S101 - its revision compiled, so the worker named it
         for warning in compiled.egress.warnings():
             self.say(f"project {project}'s connector: {warning}")
         for note in compiled.egress.fence_notes():
@@ -743,14 +837,30 @@ class ConnectorOwner:
         self.held[project] = fresh
         self.made[project] = now
 
-    def _fence(self, project: str) -> None:
+    async def _fence(self, project: str) -> None:
         """The fence: the project's registration and token go (``unregister``), and its
-        connector, if it has one, is retired at once, taking no new relay (CS-10, CS-29)."""
+        connector, if it has one, is retired at once, taking no new relay (CS-10, CS-29),
+        and control is told at once (``fence``), so that the old connection closes as soon
+        as its relays in flight end (CS-30), as on Kubernetes, whether or not anything
+        asks for the project's connection then: a teardown whose revision leaves every
+        server out asks nothing. Control's own reads of the registration, at a connection,
+        a relay, a canary, a check and a status, fence it later should control not take
+        the call."""
         unregister(self.registration(project))
         self._token_file(project).unlink(missing_ok=True)
         old = self.held.pop(project, None)
-        if old is not None:
-            self._retire(project, old)
+        if old is None:
+            return  # no connector of this up's to fence at control
+        self._retire(project, old)
+        try:
+            await self.fence(project)
+        except StopRequested:
+            raise
+        except Exception as exc:  # said; control fences it at its next read instead
+            self.say(
+                f"control was not told of project {project}'s fence at once: {_reason(exc)}; "
+                "it fences the old connection when it next reads the registration"
+            )
 
     def _none(self, project: str, why: str) -> None:
         """The project's inputs give it no connector: said, and shown by ``status``."""

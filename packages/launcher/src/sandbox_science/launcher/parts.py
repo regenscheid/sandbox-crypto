@@ -40,6 +40,10 @@ WORKSPACE = "sandbox-science-workspace"
 CHECK_CALLER = "workspace-control"
 """The workspace's token for the control service's availability check, by its file's name
 in tokens/: the control service holds its digest (orchestrator.py)."""
+FENCE_CALLER = "launcher-fence"
+"""The launcher's token for the control service's connector fence (``POST
+/connectors/fence``), by its file's name in tokens/: the control service holds its digest
+(orchestrator.py)."""
 CLIENTS = ("harness", "workspace", "launcher")
 """The worker's clients, each with a token limited to the config's projects: the launcher's
 own lists and suspends the projects' research sandboxes (sandboxes.py)."""

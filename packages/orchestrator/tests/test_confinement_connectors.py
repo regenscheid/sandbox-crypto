@@ -1553,6 +1553,92 @@ async def test_control_serves_connectors_on_their_own_listener(tmp_path: Path) -
                 await session.close()
 
 
+LAUNCHER = "test-secret-launcher-fence-capability-0123456789"
+
+
+async def test_the_host_launchers_fence_closes_a_torn_down_projects_quiet_connection_at_once(
+    tmp_path: Path,
+) -> None:
+    """On a host the owner writes the registrations itself (CS-10). Its fence of a project
+    reaches control at once (``POST /connectors/fence``, with the launcher's token), and the
+    project's quiet connection closes then, with no call, canary, check or status to ask for
+    it: here a teardown, whose revision leaves every server out, so that the project's runs
+    ask nothing, its check is refused before control looks and its canaries are skipped.
+    A fence that names a project whose registration still names its connection, as a late
+    call would, leaves it as it is; without the launcher's token the route is not there."""
+
+    async def worker_route(request: web.Request) -> web.Response:
+        del request
+        return web.json_response(
+            {"protocol": PROTOCOL_VERSION, "ready": True},
+            headers={PROTOCOL_HEADER: str(PROTOCOL_VERSION)},
+        )
+
+    fence = tmp_path / "launcher-fence.sha256"
+    fence.write_text(hashlib.sha256(LAUNCHER.encode()).hexdigest() + "\n")
+    fence.chmod(0o600)
+    worker = web.Application()
+    worker.router.add_route("*", "/{tail:.*}", worker_route)
+    port = unused_port()
+    async with TestServer(worker) as backend:
+        connectors = connector_settings(tmp_path, f"127.0.0.1:{port}")
+        settings = control_settings(
+            tmp_path,
+            worker=str(backend.make_url("")),
+            fence_token_sha256_file=fence,
+            **connectors,
+        )
+        files = {
+            project: entry.registration_file
+            for project, entry in connectors["connectors"].projects.items()
+        }
+        async with TestClient(TestServer(create_app(settings))) as client:
+            session = aiohttp.ClientSession()
+            url = f"http://127.0.0.1:{port}/connector"
+            crypto = await open_connector(session, url, "crypto")
+            lattice = await open_connector(session, url, "lattice")
+            try:
+                await crypto.hello()
+                await lattice.hello()
+                register(files["crypto"], None, ())  # the teardown, as the launcher writes it
+                for token in (None, RUNTIME, TOKENS["crypto"]):
+                    headers = {"Authorization": f"Bearer {token}"} if token is not None else {}
+                    refused = await client.post(
+                        "/connectors/fence", json={"project": "crypto"}, headers=headers
+                    )
+                    assert refused.status == 404
+                launcher = {"Authorization": "Bearer " + LAUNCHER}
+                for project in ("lattice", "crypto"):
+                    fenced = await client.post(
+                        "/connectors/fence", json={"project": project}, headers=launcher
+                    )
+                    assert fenced.status == 200
+                await eventually(lambda: crypto.closed, timeout=5, describe="its close")
+                await asyncio.sleep(0.2)
+                assert not lattice.closed  # its registration still names its connection
+                unknown = await client.post(
+                    "/connectors/fence", json={"project": "other"}, headers=launcher
+                )
+                assert unknown.status == 404
+                assert crypto.asked == []
+            finally:
+                await crypto.close()
+                await lattice.close()
+                await session.close()
+
+
+def test_the_fence_token_is_for_an_owner_that_registers_its_connectors(tmp_path: Path) -> None:
+    """The host launcher's fence token comes with connectors whose owner registers them
+    itself; the runtime manager's unregister fences on its own listener."""
+    fence = tmp_path / "launcher-fence.sha256"
+    with pytest.raises(ValidationError, match="needs connectors"):
+        control_settings(tmp_path, fence_token_sha256_file=fence)
+    found = control_settings(
+        tmp_path, fence_token_sha256_file=fence, **connector_settings(tmp_path)
+    )
+    assert found.fence_token_sha256_file == fence
+
+
 async def test_the_connector_listener_holds_no_unauthenticated_connection_for_long(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

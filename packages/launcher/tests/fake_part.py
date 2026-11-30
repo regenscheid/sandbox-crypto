@@ -246,6 +246,25 @@ class ControlHealth(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def do_POST(self) -> None:
+        """Control's connector fence (``POST /connectors/fence``), as the launcher tells it:
+        noted, with its project, for a bearer token alone."""
+        body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        if self.path != "/connectors/fence" or not self.headers.get("Authorization", "").startswith(
+            "Bearer "
+        ):
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        project = json.loads(body or b"{}").get("project")
+        note(f"control fence {project}")
+        data = json.dumps({"project": project}).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
     def log_message(self, format: str, *args: object) -> None:
         pass
 

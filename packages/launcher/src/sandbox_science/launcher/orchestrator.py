@@ -257,6 +257,11 @@ def prepare(config: LauncherConfig, layout: Layout) -> tuple[Path, Path]:
         check = directory / "workspace-check.sha256"
         write_private(check, ensure_token(layout.token(parts.CHECK_CALLER)) + "\n")
         host["check_token_sha256_file"] = str(check)
+        # The launcher's fence of a project reaches control at once (POST /connectors/fence),
+        # with a token of its own (CS-10, CS-29).
+        fence = directory / "launcher-fence.sha256"
+        write_private(fence, ensure_token(layout.token(parts.FENCE_CALLER)) + "\n")
+        host["fence_token_sha256_file"] = str(fence)
     aliases = tuple(
         dict.fromkeys(
             alias
