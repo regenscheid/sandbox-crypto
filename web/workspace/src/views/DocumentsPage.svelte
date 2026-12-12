@@ -129,7 +129,13 @@
         <a href={documentHref(projectId, chosen.document_id)}>Open the full page ↗</a>
       </div>
       {#key chosen.document_id}
-        <DocumentView {projectId} documentId={chosen.document_id} revision={null} compact />
+        <DocumentView
+          {projectId}
+          documentId={chosen.document_id}
+          revision={null}
+          observedHead={chosen.head}
+          compact
+        />
       {/key}
     {:else if view.data}
       <p class="empty-note">

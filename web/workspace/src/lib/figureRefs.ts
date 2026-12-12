@@ -245,3 +245,40 @@ export function placeCharts(
   }
   return placed;
 }
+
+/**
+ * The pin of the `nth` image of `path` in a text, counted in order as `placeReferences`
+ * takes them, for a view that holds each image as a thing of its own (the editor's Rich
+ * view); null when the text has no such pin.
+ */
+export function imagePin(pins: readonly Pin[], path: string, nth: number): Pin | null {
+  const found = pins.filter((pin) => text(pin.kind) === 'image' && text(pin.path) === path);
+  return found[nth] ?? null;
+}
+
+/**
+ * A chart of a text for the same view: its data paths' pins, each occurrence in order,
+ * after those the charts written before it (`earlier`) took. It has no check: a check is
+ * of a saved revision's block, which a draft's chart need not be.
+ */
+export function chartOf(
+  pins: readonly Pin[],
+  source: string,
+  earlier: readonly string[],
+): Omit<PlacedChart, 'target'> {
+  const queues = new Map<string, Pin[]>();
+  for (const pin of pins) {
+    if (text(pin.kind) !== 'chart_data') continue;
+    queues.set(text(pin.path), [...(queues.get(text(pin.path)) ?? []), pin]);
+  }
+  const next = (path: string): Pin | undefined => queues.get(path)?.shift();
+  for (const before of earlier) for (const path of chartPaths(before)) next(path);
+  const data: ChartData[] = [];
+  const broken: { path: string; reason: string }[] = [];
+  for (const path of chartPaths(source)) {
+    const view = pinView(next(path) ?? { path, unresolved: 'no_file' });
+    if (view.shown === 'broken') broken.push({ path, reason: view.reason ?? '' });
+    else data.push({ path, artifact: view.artifact, revision: view.revision, sha256: view.sha256 });
+  }
+  return { source, data, broken, drawn: earlier.length < FIGURES_PER_TEXT, check: null };
+}

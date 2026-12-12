@@ -2472,6 +2472,19 @@ a.button-link:hover {
 }
 
 /* Comment threads beside a document, as cards. */
+/* A thread's words, in a line or two: the whole of them is in its details. */
+.document-inspector .thread-quote {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
+}
+.document-inspector article.thread.focused {
+  outline: 2px solid var(--warn-dot);
+  outline-offset: 4px;
+  border-radius: 6px;
+}
 .document-inspector article.thread {
   border: 1px solid var(--border);
   border-radius: 10px;

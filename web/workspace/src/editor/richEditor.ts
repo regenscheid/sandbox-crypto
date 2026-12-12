@@ -70,7 +70,13 @@ import {
 } from '@milkdown/preset-gfm';
 import { InputRule } from '@milkdown/prose/inputrules';
 import { Fragment, type Node as ProseNode } from '@milkdown/prose/model';
-import { EditorState, NodeSelection, TextSelection, type Transaction } from '@milkdown/prose/state';
+import {
+  EditorState,
+  NodeSelection,
+  Selection,
+  TextSelection,
+  type Transaction,
+} from '@milkdown/prose/state';
 import { ReplaceStep } from '@milkdown/prose/transform';
 import { Decoration, DecorationSet, type EditorView, type NodeView } from '@milkdown/prose/view';
 import { ParserState, type MarkdownNode } from '@milkdown/transformer';
@@ -131,6 +137,30 @@ export interface RichCallbacks {
   onEquation(): void;
   /** The macros formulas render with (LD-28). */
   macros(): MacroSet;
+  /** The user chose marked text: the comment thread it belongs to. */
+  onThread?(id: string): void;
+  /**
+   * Draw the recorded file a path image names, the `nth` such image of that path, in the
+   * place the returned function is given, which returns what takes it away again; null
+   * when the path names no file to draw, and the image shows as its description.
+   */
+  figure?(path: string, nth: number, alt: string): Draw | null;
+  /**
+   * Draw a `vega-lite` chart below its text, given the charts written before it, whose
+   * data comes first; null when charts are not drawn.
+   */
+  chart?(source: string, earlier: readonly string[]): Draw | null;
+}
+
+/** Draws into a place, and returns what removes the drawing. */
+export type Draw = (target: HTMLElement) => () => void;
+
+/** Text a comment thread is on, in the source; `active` for the thread being read. */
+export interface Mark {
+  id: string;
+  start: number;
+  end: number;
+  whole: boolean;
 }
 
 export interface RichEditor {
@@ -143,8 +173,11 @@ export interface RichEditor {
   flush(): void;
   /** The passage of the source the selection covers, or null without a selection. */
   selection(): SourceRange | null;
-  /** Select what shows a passage of the source; a caret when the passage is empty. */
-  selectRange(start: number, end: number): void;
+  /**
+   * Select what shows a passage of the source; a caret when the passage is empty. With
+   * `show`, the view takes the focus, so the selection is seen and scrolled to.
+   */
+  selectRange(start: number, end: number, show?: boolean): void;
   format(name: FormatName, level?: number): void;
   /** The selected formula, when the selection is one. */
   equation(): Equation | null;
@@ -153,6 +186,11 @@ export interface RichEditor {
   /** Put text in place of the selection, as typing it does. */
   insertText(text: string): void;
   setEditable(editable: boolean): void;
+  /**
+   * Mark the text of comment threads, the `active` one more strongly. The marks are
+   * places in the source the view was last given or made, and show while that stands.
+   */
+  setMarks(marks: readonly Mark[], active: string | null): void;
   fidelity(): Fidelity;
   focus(): void;
   destroy(): Promise<void>;
@@ -162,6 +200,8 @@ const LINK = /^(?:https?:\/\/|mailto:)/i;
 /** What stands, in the text an input rule reads, for a node that is not text (U+FFFC). */
 const OBJECT = '\uFFFC';
 const FORMULAS: ReadonlySet<string> = new Set(['inlineMath', 'math']);
+/** Blocks the view shows and does not edit. */
+const SHOWN_ONLY: ReadonlySet<string> = new Set(['frontMatter', 'containerMarker']);
 
 /** The plugins left out of the presets, each for a reason given where it is used. */
 function without<T>(list: readonly T[], ...left: readonly (readonly T[])[]): T[] {
@@ -231,6 +271,69 @@ const inertLink = linkSchema.extendSchema((prev) => (ctx) => ({
     },
   ],
 }));
+
+/** How many images of `path` come before `position` in the document. */
+function imagesBefore(doc: ProseNode, position: number, path: string): number {
+  let count = 0;
+  doc.nodesBetween(0, Math.min(position, doc.content.size), (node, at) => {
+    if (node.type.name === 'image' && at < position && node.attrs.src === path) count += 1;
+    return !node.isTextblock || at < position;
+  });
+  return count;
+}
+
+/**
+ * An image: its description and address, never loaded from here, or, where it names a
+ * recorded file of the project, that file as the renderer draws it (`figure`).
+ */
+class ImageView implements NodeView {
+  readonly dom: HTMLElement;
+  private remove: (() => void) | null = null;
+
+  constructor(
+    private node: ProseNode,
+    private readonly nth: () => number,
+    private readonly figure: RichCallbacks['figure'],
+  ) {
+    this.dom = document.createElement('span');
+    this.dom.contentEditable = 'false';
+    this.draw();
+  }
+
+  private draw(): void {
+    this.remove?.();
+    this.remove = null;
+    const src = String(this.node.attrs.src);
+    const alt = String(this.node.attrs.alt);
+    this.dom.replaceChildren();
+    this.dom.title = src;
+    const draw = this.figure?.(src, this.nth(), alt) ?? null;
+    this.dom.className = draw ? 'rich-figure' : 'rich-image';
+    if (draw) this.remove = draw(this.dom);
+    else this.dom.textContent = `image: ${alt || src}`;
+  }
+
+  update(node: ProseNode): boolean {
+    if (node.type !== this.node.type) return false;
+    const changed = !node.sameMarkup(this.node);
+    this.node = node;
+    if (changed) this.draw();
+    return true;
+  }
+
+  ignoreMutation(): boolean {
+    return true;
+  }
+
+  // A drawn file's own controls take their clicks.
+  stopEvent(event: Event): boolean {
+    return event.target instanceof Element && event.target.closest('a, button, iframe') !== null;
+  }
+
+  destroy(): void {
+    this.remove?.();
+  }
+}
 
 const inlineMath = $nodeSchema('inlineMath', () => ({
   group: 'inline',
@@ -555,6 +658,27 @@ function unpadded(node: ProseNode): ProseNode {
   return changed ? node.copy(Fragment.fromArray(kept)) : node;
 }
 
+/** A chart below its text: drawn once for the same text in the same place among charts. */
+function chartWidget(position: number, source: string, nth: number, draw: Draw): Decoration {
+  const removals = new WeakMap<Node, () => void>();
+  return Decoration.widget(
+    position,
+    () => {
+      const place = document.createElement('div');
+      place.className = 'rich-chart';
+      place.contentEditable = 'false';
+      removals.set(place, draw(place));
+      return place;
+    },
+    {
+      key: `chart:${nth}:${source}`,
+      side: 1,
+      ignoreSelection: true,
+      destroy: (node) => removals.get(node)?.(),
+    },
+  );
+}
+
 interface Read {
   tree: Root;
   doc: ProseNode;
@@ -579,6 +703,11 @@ interface Typed {
   start: number;
   end: number;
   text: string;
+}
+
+/** The selection a document opens with: a caret in its first text, not a block selected. */
+function firstCaret(doc: ProseNode): Selection {
+  return Selection.findFrom(doc.resolve(0), 1, true) ?? Selection.atStart(doc);
 }
 
 /** A transaction that only puts text in place of a range, as typing and erasing do. */
@@ -610,6 +739,8 @@ export async function createRichEditor(
   let source = initial;
   // Until the view stands: its plugins' first transactions are no edits of the user's.
   let replacing = true;
+  /** The view and what it keeps of the document are set up: it may be decorated. */
+  let standing = false;
   let editable = true;
   const reading: Reading = { dialect: null };
 
@@ -661,20 +792,21 @@ export async function createRichEditor(
         dispatchTransaction(this: EditorView, transaction) {
           dispatch(this, transaction);
         },
-        // What stands between a theorem-like block's marker lines is set off as its body.
-        decorations(state) {
-          const marks: Decoration[] = [];
-          let depth = 0;
-          state.doc.forEach((node, offset) => {
-            if (node.type.name === 'containerMarker') depth += node.attrs.open ? 1 : depth ? -1 : 0;
-            else if (depth > 0)
-              marks.push(
-                Decoration.node(offset, offset + node.nodeSize, { class: 'rich-in-theorem' }),
-              );
-          });
-          return marks.length ? DecorationSet.create(state.doc, marks) : DecorationSet.empty;
+        decorations: (state) => (standing ? decorate(state.doc) : DecorationSet.empty),
+        // Front matter and a theorem-like block's marker lines are edited in the Source
+        // view: text typed while one is selected does not take its place.
+        handleTextInput(shown) {
+          const selection = shown.state.selection;
+          return selection instanceof NodeSelection && SHOWN_ONLY.has(selection.node.type.name);
         },
         handleDOMEvents: {
+          // Choosing marked text names its thread; the click still places the caret.
+          click(_view, event) {
+            const target = event.target instanceof Element ? event.target : null;
+            const id = target?.closest('[data-thread]')?.getAttribute('data-thread');
+            if (id) callbacks.onThread?.(id);
+            return false;
+          },
           dblclick(view, event) {
             const target = event.target instanceof Element ? event.target : null;
             const formula = target?.closest('.rich-formula');
@@ -730,6 +862,17 @@ export async function createRichEditor(
     .use(displayMath)
     .use(frontMatter)
     .use(containerMarker)
+    .use(
+      $view(
+        inertImage.node,
+        () => (node, shown, getPos) =>
+          new ImageView(
+            node,
+            () => imagesBefore(shown.state.doc, getPos() ?? 0, String(node.attrs.src)),
+            callbacks.figure,
+          ),
+      ),
+    )
     .use($view(inlineMath.node, () => formulaView))
     .use($view(displayMath.node, () => formulaView))
     .use(inlineRule)
@@ -902,6 +1045,61 @@ export async function createRichEditor(
     return true;
   }
 
+  let marks: readonly Mark[] = [];
+  let activeMark: string | null = null;
+  /** The source the marks are places in: they show while the document still reads as it. */
+  let marked: ProseNode | null = null;
+  let decorated: { doc: ProseNode; version: number; set: DecorationSet } | null = null;
+  let version = 0;
+
+  /**
+   * What the view shows beyond the document: the body of a theorem-like block set off,
+   * the text of comment threads marked, and each chart drawn below its text.
+   */
+  function decorate(doc: ProseNode): DecorationSet {
+    if (decorated?.doc === doc && decorated.version === version) return decorated.set;
+    const found: Decoration[] = [];
+    let depth = 0;
+    doc.forEach((node, offset) => {
+      if (node.type.name === 'containerMarker') depth += node.attrs.open ? 1 : depth ? -1 : 0;
+      else if (depth > 0)
+        found.push(Decoration.node(offset, offset + node.nodeSize, { class: 'rich-in-theorem' }));
+    });
+    if (marks.length > 0 && typed === null && marked === doc && settled.doc === doc) {
+      const map = settledMap();
+      for (const mark of marks) {
+        const range = map.richRange(mark.start, mark.end);
+        if (!range) continue;
+        const attrs = {
+          class: `rich-comment${mark.whole ? ' rich-comment-whole' : ''}${mark.id === activeMark ? ' active' : ''}`,
+          'data-thread': mark.id,
+        };
+        found.push(Decoration.inline(range.from, range.to, attrs));
+        // A displayed equation is a block of its own, which no mark on text covers.
+        doc.nodesBetween(range.from, range.to, (node, at) => {
+          if (node.isBlock && node.isAtom && at >= range.from && at + node.nodeSize <= range.to)
+            found.push(Decoration.node(at, at + node.nodeSize, attrs));
+          return !node.isTextblock;
+        });
+      }
+    }
+    if (callbacks.chart) {
+      const earlier: string[] = [];
+      doc.descendants((node, at) => {
+        if (node.type.name !== 'code_block') return !node.isTextblock;
+        if (node.attrs.language !== 'vega-lite') return false;
+        const source = node.textContent;
+        const draw = callbacks.chart?.(source, [...earlier]) ?? null;
+        earlier.push(source);
+        if (draw) found.push(chartWidget(at + node.nodeSize, source, earlier.length, draw));
+        return false;
+      });
+    }
+    const set = found.length ? DecorationSet.create(doc, found) : DecorationSet.empty;
+    decorated = { doc, version, set };
+    return set;
+  }
+
   function dispatch(shown: EditorView, transaction: Transaction): void {
     const prior = shown.state;
     if (!transaction.docChanged || replacing) {
@@ -954,26 +1152,48 @@ export async function createRichEditor(
   }
 
   // The view stands: what its plugins made of the first text is the settled document.
+  view.updateState(view.state.apply(view.state.tr.setSelection(firstCaret(view.state.doc))));
   settled = { doc: view.state.doc, source, map: null };
   replacing = false;
+  standing = true;
+  view.updateState(view.state);
 
   return {
     setSource(value) {
       if (value === source) return;
       if (timer !== null) clearTimeout(timer);
       timer = null;
+      // Where the caret is in the text now, to put it there again in the text shown next:
+      // the same place when the text changed after it, and near it otherwise.
+      const { head } = view.state.selection;
+      const kept =
+        typed === null && settled.doc === view.state.doc
+          ? (settledMap().sourceRange(head - 1, head)?.end ??
+            settledMap().sourceRange(head, head + 1)?.start ??
+            null)
+          : null;
       typed = null;
       const { doc } = read(value);
       replacing = true;
       try {
         const options = editor.ctx.get(editorStateOptionsCtx);
         const plugins = editor.ctx.get(prosePluginsCtx);
-        view.updateState(EditorState.create(options({ schema, doc, plugins })));
+        const state = EditorState.create(options({ schema, doc, plugins }));
+        view.updateState(state.apply(state.tr.setSelection(firstCaret(state.doc))));
+        source = value;
+        settled = { doc: view.state.doc, source, map: null };
+        const map = settledMap();
+        const at =
+          kept === null
+            ? undefined
+            : (map.richRange(kept - 1, kept)?.to ?? map.richRange(kept, kept + 1)?.from);
+        if (at !== undefined) {
+          const caret = TextSelection.near(view.state.doc.resolve(at));
+          view.updateState(view.state.apply(view.state.tr.setSelection(caret)));
+        }
       } finally {
         replacing = false;
       }
-      source = value;
-      settled = { doc: view.state.doc, source, map: null };
     },
     flush() {
       settle();
@@ -983,8 +1203,9 @@ export async function createRichEditor(
       if (empty || !settle()) return null;
       return settledMap().sourceRange(from, to);
     },
-    selectRange(start, end) {
+    selectRange(start, end, show = false) {
       if (!settle()) return;
+      if (show) view.focus();
       const map = settledMap();
       const { doc, tr } = view.state;
       if (start === end) {
@@ -1038,6 +1259,14 @@ export async function createRichEditor(
     setEditable(next) {
       editable = next;
       view.setProps({ editable: () => editable });
+    },
+    setMarks(next, active) {
+      marks = next;
+      activeMark = active;
+      marked = next.length > 0 && settle() ? view.state.doc : null;
+      version += 1;
+      // Decorations are read again from the same state.
+      view.updateState(view.state);
     },
     fidelity() {
       settle();

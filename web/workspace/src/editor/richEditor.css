@@ -241,3 +241,37 @@
 .rich-editor .ProseMirror-hideselection {
   caret-color: transparent;
 }
+
+/* The text of a comment thread, and the one being read; a thread on a whole block is
+   marked more lightly, its words being none in particular. */
+.rich-editor .rich-comment {
+  border-bottom: 2px solid var(--warn-dot);
+  background: var(--warn-soft);
+  cursor: pointer;
+}
+
+.rich-editor .rich-comment-whole {
+  border-bottom-style: dotted;
+  background: none;
+}
+
+.rich-editor .rich-comment.active {
+  background: var(--warn-line);
+}
+
+.rich-editor div.rich-formula.rich-comment {
+  border-bottom: 0;
+  border-left: 3px solid var(--warn-dot);
+  padding-left: 0.5rem;
+}
+
+/* A recorded file an image names, and a chart, drawn as the renderer draws them. */
+.rich-editor .rich-figure {
+  display: inline-block;
+  max-width: 100%;
+  vertical-align: top;
+}
+
+.rich-editor .rich-chart {
+  margin: 0 0 0.85em;
+}
