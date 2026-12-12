@@ -688,7 +688,7 @@ async def test_no_replacement_without_confirmed_absence(site: Site, trouble: str
             # A gateway that does not answer is waited for: no attempt is made or used.
             await eventually(lambda: site.status()["note_kind"] == "gateway_unreachable")
             await site.ticks()
-            assert "Unavailable" in site.status()["note"]
+            assert "The service is currently unavailable" in site.status()["note"]
             assert site.recovery()["attempts"] == 0
         else:
             await eventually(lambda: settled(site.recovery()), timeout=WAIT)

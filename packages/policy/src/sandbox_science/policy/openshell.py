@@ -998,7 +998,9 @@ def admission_refusal(
     not name (through a wildcard rule or a non-deny default), the port is one the
     compiled policy admits, and some request to the host there could be allowed or
     escalated. The policy middleware still decides every request. A host the policy
-    names (``names_host``) passes too; admitting it changes nothing.
+    names passes too; admitting it changes nothing. Since OpenShell 0.1.11 a refused
+    connection to another port of a host the policy names is drafted as well, so a
+    refusal for a port says which ports the policy admits.
     """
     try:
         name = normalize_host(host)
@@ -1009,7 +1011,11 @@ def admission_refusal(
     ports = sorted(_ports(reachable) - CONTROL_PLANE_PORTS)
     other_port = port not in ports
     if not _open_internet(project, reachable) and not (other_port and _any_port(reachable)):
-        return "the policy reaches only the hosts it names, which are admitted already"
+        named = "the policy reaches only the hosts it names, which are admitted already"
+        if other_port:
+            admits = ", ".join(map(str, ports))
+            return f"{named}, on ports {admits}; port {port} is not among them"
+        return named
     if other_port and (port in CONTROL_PLANE_PORTS or not _any_port(reachable)):
         return f"port {port} is not admitted; the policy admits ports {', '.join(map(str, ports))}"
     return _admission_refusal(

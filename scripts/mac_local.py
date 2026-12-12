@@ -429,6 +429,13 @@ def earlier_gateway_configs(settings: Settings, driver_dir: Path, previous: str)
     }
 
 
+def gateway_command(gateway: str, gateway_file: Path) -> list[str]:
+    """The gateway's command line: the generated config, and no drop-in directory. A
+    ``gateway.d`` beside the file would be merged over it (OpenShell 0.1.12), and a list
+    there replaces the middleware's registration whole."""
+    return [gateway, "--config", str(gateway_file), "--config-dir", ""]
+
+
 def write_gateway_config(settings: Settings, driver_dir: Path) -> None:
     """Write the pinned config, migrating only our exact previous generated text."""
     target = config_path(settings)
@@ -1205,9 +1212,7 @@ def run_with_gateway(settings: Settings, *, app: bool) -> None:
         log_path = settings.root / "gateway/gateway.log"
         with log_path.open("ab") as log:
             process = subprocess.Popen(  # noqa: S603 - pinned local gateway executable.
-                # No drop-in directory: a gateway.d beside the file would be merged over
-                # it (OpenShell 0.1.12), and a list there replaces the middleware's whole.
-                [gateway, "--config", str(gateway_file), "--config-dir", ""],
+                gateway_command(gateway, gateway_file),
                 env=gateway_env(settings),
                 stdout=log,
                 stderr=subprocess.STDOUT,

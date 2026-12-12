@@ -90,9 +90,14 @@ def test_a_link_in_place_of_the_pins_directory_is_not_followed(tmp_path: Path) -
 
 @pytest.mark.parametrize("name", ["", ".", "..", "a/b", "../a", "a.b", "*", "ss-a\n", "-a"])
 def test_a_name_that_is_not_one_of_ours_removes_nothing(tmp_path: Path, name: str) -> None:
-    kept = pin(tmp_path, "openshell", "ss-a")
+    kept = [pin(tmp_path, "openshell", "ss-a")]
+    # The file the name would delete were it taken as it is. A name with a slash is the
+    # start of no directory entry, so there is none to plant for it.
+    if "/" not in name:
+        kept.append(tmp_path / PINS / "openshell" / f"openshell-{name}.default")
+        kept[-1].write_text("# openshell\n")
     assert forget({"XDG_CONFIG_HOME": str(tmp_path)}, name) == 0
-    assert kept.exists()
+    assert all(path.exists() for path in kept)
 
 
 def test_no_pins_and_no_home_are_not_errors(tmp_path: Path) -> None:

@@ -131,7 +131,7 @@ def save():
 
 def fail(message):
     save()
-    print("Error:   x " + message, file=sys.stderr)
+    print("Error:   \u00d7 " + message, file=sys.stderr)
     sys.exit(1)
 
 
@@ -192,7 +192,7 @@ if command == ["sandbox", "create"]:
         fcntl.flock(lock, fcntl.LOCK_UN)
         waited = int(limit or 300)
         time.sleep(state.get("create_waits_for", waited))
-        print(f"Error:   x sandbox provisioning timed out after {waited}s", file=sys.stderr)
+        print(f"Error:   \u00d7 sandbox provisioning timed out after {waited}s", file=sys.stderr)
         sys.exit(1)
     out = "created"
 elif command == ["sandbox", "get"]:
@@ -796,13 +796,20 @@ async def test_an_accepted_deletion_still_pending_at_the_bound_is_unavailable(
 ) -> None:
     setup = Setup(tmp_path, clock=FakeClock(datetime.now(UTC)), delete_timeout=5.0)
     clock = setup.fake_clock()
+    home = setup.tmp / "xdg"
+    setup.environments.cli.env["XDG_CONFIG_HOME"] = str(home)
     info, _ = await setup.environments.create(setup.request())
     assert info.sandbox_id is not None
+    pin = home / openshell_host_keys.PINS / "openshell" / f"openshell-{info.sandbox}.default"
+    pin.parent.mkdir(parents=True)
+    pin.write_text("# openshell\n")
     setup.fake.update(delete_pending=True)
     with pytest.raises(WorkerError, match="deletion was not confirmed") as unconfirmed:
         await _polled(clock, asyncio.create_task(setup.environments.delete("env-1")))
     assert unconfirmed.value.kind is ErrorKind.UNAVAILABLE
     assert clock.elapsed == 5.0
+    # The sandbox may still be there, and reached again: its host-key pin stays.
+    assert pin.exists()
     kept = setup.environments.get("env-1")
     assert kept.state is EnvironmentState.READY
     assert not setup.environments.records.deletion_confirmed(kept)
@@ -2052,7 +2059,12 @@ async def test_create_and_revise_start_a_suspended_environment(setup: Setup) -> 
 
 
 async def test_a_sandbox_that_comes_back_as_another_is_refused(setup: Setup) -> None:
-    await setup.environments.create(setup.request())
+    home = setup.tmp / "xdg"
+    setup.environments.cli.env["XDG_CONFIG_HOME"] = str(home)
+    info, _ = await setup.environments.create(setup.request())
+    pin = home / openshell_host_keys.PINS / "openshell" / f"openshell-{info.sandbox}.default"
+    pin.parent.mkdir(parents=True)
+    pin.write_text("# openshell\n")
     setup.environments.release_idle = always
     await setup.environments.suspend("env-1", time.monotonic())
     setup.fake.update(new_id_on_start=True)
@@ -2061,6 +2073,8 @@ async def test_a_sandbox_that_comes_back_as_another_is_refused(setup: Setup) -> 
     assert refused.value.kind is ErrorKind.UNAVAILABLE
     assert "create the environment again" in refused.value.message
     assert setup.environments.get("env-1").state is EnvironmentState.DELETED
+    # The environment is made again under another name: the CLI's pin for this one goes.
+    assert not pin.exists()
     assert len(setup.fake.calls("sandbox", "stop")) == 1
     # The replacement remains healthy under its name; recreating uses a fresh name.
     again, created = await setup.environments.create(setup.request())

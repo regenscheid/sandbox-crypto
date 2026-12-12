@@ -21,7 +21,10 @@ from sandbox_science.launcher.mcp import OpenShell, OpenShellError, SandboxMissi
 from sandbox_science.launcher.runtime_owner import FileOwnership, Owned
 from sandbox_science.testing.mcp import SERVER_HOST, make_tls
 
-GATEWAY_DOWN = 'openshell sandbox get failed: status: Unavailable, self: "sandbox not found"'
+GATEWAY_DOWN = (
+    "openshell sandbox get failed: code: 'The service is currently unavailable',"
+    ' message: "sandbox not found"'
+)
 """A gateway failure whose text mentions "not found" without being the NotFound status."""
 
 
@@ -418,7 +421,7 @@ async def test_only_the_gateways_missing_sandbox_is_absence(
 ) -> None:
     store.write(Owned("ss-orch-0123456789", "id-first"))
     cli.gateway_down = True
-    with pytest.raises(OpenShellError, match="Unavailable"):
+    with pytest.raises(OpenShellError, match="currently unavailable"):
         await delete(store, cli)
     assert store.read() == ("ss-orch-0123456789", "id-first")
     cli.gateway_down = False

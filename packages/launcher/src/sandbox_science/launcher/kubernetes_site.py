@@ -235,7 +235,7 @@ def _identity(identity: Identity, what: str) -> dict[str, bytes]:
 
 
 def _cli_tree(gateway: str, endpoint: str, identity: dict[str, bytes]) -> dict[str, bytes]:
-    """The OpenShell 0.1.10 CLI's profile tree, as ``openshell gateway add`` writes it
+    """The OpenShell 0.1.12 CLI's profile tree, as ``openshell gateway add`` writes it
     (``gateway_port`` 0 when the endpoint's URL carries the port)."""
     metadata = {
         "name": gateway,

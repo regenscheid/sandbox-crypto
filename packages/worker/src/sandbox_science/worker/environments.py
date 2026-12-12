@@ -149,12 +149,15 @@ babbage, OpenShell 0.1.3 to 0.1.12, prints ``code: 'Some requested entity was no
 message: "sandbox not found"`` (2026-12-12); ``self:`` is a form this has accepted since
 2026-10-22. Other NotFound answers, such as a missing service endpoint, gateway or file,
 do not match."""
-_STATUS: Final = re.compile(r"(?:code|status): ('.*?'(?=[,\s]|$)|[A-Za-z]+)")
-"""A gRPC status as the OpenShell CLI reports it, at the head of its report: the code's
-description in quotes after ``code:`` (every CLI on babbage, 0.1.3 to 0.1.12, 2026-12-12),
-or after ``status:``, or the code's bare name, the forms this accepted before. A
-description may hold an apostrophe, as FailedPrecondition's does, so it ends at the quote
-that a comma, a space or the end of the report follows."""
+_STATUS: Final = re.compile(r"(?:^|(?:^|\s)Error: )(?:code|status): ('.*?'(?=[,\s]|$)|[A-Za-z]+)")
+"""A gRPC status as the OpenShell CLI reports it, at the head of its report: the start of
+what it wrote, or what follows ``Error:`` (0.1.11's ``sandbox create`` writes its tries of
+a busy gateway before the report). It is the code's description in quotes after ``code:``
+(every CLI on babbage, 0.1.3 to 0.1.12, 2026-12-12), or after ``status:``, or the code's
+bare name, the forms this accepted before. A description may hold an apostrophe, as
+FailedPrecondition's does, so it ends at the quote that a comma, a space or the end of the
+report follows. A status anywhere else is not the report's: one a message quotes, or what
+follows a word that ends in ``code:``."""
 REFUSALS: Final = frozenset(
     {
         "'Client specified an invalid argument'",
@@ -2168,6 +2171,9 @@ class Environments:
         if info.sandbox_id is not None:
             with contextlib.suppress(StoreError):
                 self.store.unbind(info.sandbox_id)
+        # The environment is created again under another name, so the CLI's host-key pin
+        # for this one is never read again, whatever holds the name now.
+        openshell_host_keys.forget(self.cli.env, info.sandbox)
         self.records.forget(info.environment_id)
         self.records.save(
             info.model_copy(
@@ -2354,8 +2360,10 @@ class Environments:
             # Since OpenShell 0.1.11 the command tries again by itself when the gateway's
             # mutation lock was busy, for up to 60 s and the gateway's own 10 s wait of the
             # try in flight, under the same name, which the gateway gives one sandbox at
-            # most. The bounds below cover those tries; a create that gives up on them ends
-            # without a refusal's status, so its outcome is unknown, as it was before.
+            # most. The bounds below leave those tries room at their defaults (600 s, and a
+            # profile's 1,800 s); a shorter one ends the command during them, as it ends any
+            # create. A create that gives up on its tries ends without a refusal's status,
+            # so its outcome is unknown, as it was before.
             try:
                 if timeout is None:
                     await self.cli.run(*args, timeout=self.settings.create_timeout)

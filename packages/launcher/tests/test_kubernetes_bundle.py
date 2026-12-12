@@ -898,6 +898,7 @@ def test_the_manager_may_write_its_clis_host_key_pins_and_nothing_else_under_pri
     mounts = {mount["mountPath"]: mount for mount in manager["volumeMounts"]}
     assert mounts["/private"]["readOnly"] is True
     assert mounts[pins] == {"name": "runtime-manager-host-keys", "mountPath": pins}
+    assert {path for path in mounts if f"{path}/".startswith("/private/")} == {"/private", pins}
     # A runtime makes no mount point in a read-only mount: the copy init makes it, in the
     # credentials' volume, and mounts nothing there itself.
     copy = next(init for init in spec["initContainers"] if init["name"] == "copy-runtime-manager")

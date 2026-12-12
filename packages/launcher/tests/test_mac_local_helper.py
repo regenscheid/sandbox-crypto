@@ -591,6 +591,23 @@ def app_config(chosen: Any, **changes: str) -> dict[str, Any]:
     }
 
 
+def test_the_gateway_runs_the_generated_configuration_and_no_drop_ins(tmp_path: Path) -> None:
+    """A ``gateway.d`` beside the config file is merged over it since OpenShell 0.1.12, a
+    list there replacing the middleware's registration: the helper gives none."""
+    config = mac.config_path(settings(tmp_path))
+    assert mac.gateway_command("/opt/homebrew/bin/openshell-gateway", config) == [
+        "/opt/homebrew/bin/openshell-gateway",
+        "--config",
+        str(config),
+        "--config-dir",
+        "",
+    ]
+    # The one place the helper starts a gateway uses it.
+    source = SCRIPT.read_text(encoding="utf-8")
+    assert source.count("gateway_command(gateway, gateway_file)") == 1
+    assert source.count("[gateway,") == 1  # the command's own list, and no other start
+
+
 def test_launch_requires_the_helpers_state_and_services(tmp_path: Path) -> None:
     chosen = settings(tmp_path)
     source = tmp_path / "private/sandbox-science.toml"

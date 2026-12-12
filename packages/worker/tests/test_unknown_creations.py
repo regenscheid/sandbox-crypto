@@ -227,6 +227,9 @@ DRIVER_REFUSAL = (
         "code: 'The system is not in a state required for the\n  │ operation's execution'",
         "code: 'The caller does not have permission to execute the specified operation'",
         "code: 'The request does not have valid authentication credentials', message: \"x\"",
+        # 0.1.11's create writes its tries of a busy gateway before the report.
+        "gateway busy (MUTATION_LOCK_TIMEOUT); retrying in 2s (attempt 1, budget 58s left)\n"
+        "Error:   \u00d7 code: 'Client specified an invalid argument', message: \"x\"",
         # Forms accepted before, which no CLI on babbage prints.
         "status: 'Client specified an invalid argument', self: \"invalid kubernetes\"",
         "status: FailedPrecondition, message: \"provider 'x' not found\"",
@@ -265,8 +268,17 @@ async def test_a_creation_the_gateway_refused_is_rolled_back_at_once(
         "Error:   \u00d7 connect error: transport error",
         "Error:   \u00d7 sandbox 'up10' already exists\n  │\n  │ hint: delete it first with:"
         " openshell sandbox delete <name>\n  │ or use a different name",
-        # A create that gave up on its own retries of a busy gateway (0.1.11) has no status.
-        "Error:   \u00d7 mutation lock timed out (create retry stopped after 5 create attempts)",
+        # A create that gave up on its own retries of a busy gateway (0.1.11) has no status:
+        # the report is the last status's message and the count (create_retry.rs).
+        "Error:   \u00d7 acquire sandbox mutation lock timed out waiting for a concurrent"
+        " mutation; retry the request (create retry stopped after 5 create attempts)",
+        # A status is the report's only at its head: not one a report without a status
+        # quotes, nor what follows a word that ends in "code:".
+        "Error:   \u00d7 sandbox 'x' already exists (holder status unavailable: code: 'Client"
+        ' specified an invalid argument\', message: "x")',
+        "Error:   \u00d7 the driver exited with code: PermissionDenied",
+        "Error:   \u00d7 bad unicode: InvalidArgument",
+        "gateway busy; status: FailedPrecondition is not what the gateway said",
         "status: 'The service is currently unavailable'",
         "status: 'Internal error', self: \"status: 'Client specified an invalid argument'\"",
         "status: 'Deadline expired before operation could complete'",

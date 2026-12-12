@@ -719,6 +719,14 @@ def test_a_closed_policy_refuses_every_admission() -> None:
     refusal = admission_refusal(policy, TARGETS.sandbox, "x.example.org", 443, ceiling=OPEN)
     assert refusal is not None
     assert "reaches only the hosts it names" in refusal
+    assert "port" not in refusal
+    # Another port of a host it names, which OpenShell drafts too since 0.1.11: the refusal
+    # says which ports the policy admits.
+    other = admission_refusal(policy, TARGETS.sandbox, "api.example.org", 8443, ceiling=OPEN)
+    assert other == (
+        "the policy reaches only the hosts it names, which are admitted already, on ports "
+        "80, 443; port 8443 is not among them"
+    )
 
 
 def test_admission_follows_the_most_specific_rule() -> None:
