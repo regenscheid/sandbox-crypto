@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 from aiohttp import web
 
+from sandbox_science.contracts.openshell_host_keys import PINS
 from sandbox_science.launcher import runtime_owner
 from sandbox_science.launcher.config import LauncherError
 from sandbox_science.launcher.mcp import OpenShell, OpenShellError, SandboxMissingError
@@ -356,6 +357,40 @@ async def test_delete_confirms_absence_before_forgetting(
     assert await delete(store, cli)
     assert ("sandbox", "delete", "ss-orch-0123456789") in cli.calls
     assert store.read() is None
+
+
+def host_key_pin(cli: FakeCli, home: Path, name: str) -> Path:
+    """The pin OpenShell's CLI keeps for a sandbox it reached over SSH (0.1.11)."""
+    cli.env = {"XDG_CONFIG_HOME": str(home)}
+    path = home / PINS / "openshell" / f"openshell-{name}.default"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("# openshell\n")
+    return path
+
+
+async def test_a_deleted_sandboxes_host_key_pin_goes_with_it(
+    store: FileOwnership, cli: FakeCli, tmp_path: Path
+) -> None:
+    mine = host_key_pin(cli, tmp_path / "xdg", "ss-orch-0123456789")
+    other = host_key_pin(cli, tmp_path / "xdg", "ss-orch-aaaaaaaaaa")
+    store.write(Owned("ss-orch-0123456789", "id-first"))
+    cli.sandboxes["ss-orch-0123456789"] = {"id": "id-first", "phase": "Ready"}
+    assert await delete(store, cli)
+    # Each sandbox is named anew, so the pin's name is never used again.
+    assert not mine.exists()
+    assert other.exists()
+
+
+async def test_a_sandbox_that_is_not_confirmed_gone_keeps_its_host_key_pin(
+    store: FileOwnership, cli: FakeCli, tmp_path: Path
+) -> None:
+    pin = host_key_pin(cli, tmp_path / "xdg", "ss-orch-0123456789")
+    store.write(Owned("ss-orch-0123456789", "id-first"))
+    cli.sandboxes["ss-orch-0123456789"] = {"id": "id-first", "phase": "Ready"}
+    cli.deletes = False
+    with pytest.raises(LauncherError, match="not confirmed"):
+        await delete(store, cli, timeout=0)
+    assert pin.exists()
 
 
 async def test_another_id_under_the_recorded_name_is_never_deleted(

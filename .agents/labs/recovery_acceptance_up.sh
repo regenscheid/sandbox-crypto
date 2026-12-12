@@ -56,6 +56,7 @@ bind_address   = "127.0.0.1:${PORT_GATEWAY}"
 log_level      = "info"
 compute_driver = "vm"
 guest_tls_ca   = "$L/tls/ca.crt"
+driver_dir     = "$OS_BIN"
 
 [openshell.gateway.tls]
 cert_path      = "$L/tls/server/tls.crt"
@@ -72,7 +73,6 @@ kid_path         = "$L/tls/jwt/kid"
 gateway_id       = "openshell"
 
 [openshell.drivers.vm]
-driver_dir       = "$OS_BIN"
 state_dir        = "$L/vm-driver"
 grpc_endpoint    = "https://127.0.0.1:${PORT_GATEWAY}"
 default_image    = "nvcr.io/nvidia/base/ubuntu:24.04"
@@ -102,7 +102,7 @@ systemd-run --user --unit=${LAB_UNIT}-cache --collect -q -p LimitNOFILE=65536 --
 systemd-run --user --unit=${LAB_UNIT}-middleware --collect -q --working-directory="$LAB/middleware" "$R/.venv/bin/sandbox-science-policy-middleware" serve --settings "$LAB/middleware/middleware.toml" --log-level INFO
 for _ in $(seq 1 40); do ss -ltn | grep -q "127.0.0.1:${PORT_MIDDLEWARE}" && ss -ltn | grep -q "127.0.0.1:${PORT_CACHE}" && break; sleep 0.5; done
 systemd-run --user --unit=${LAB_UNIT}-gateway --collect -q -p KillMode=mixed -p TimeoutStopSec=90 --working-directory="$LAB" "${OS_RUN_ENV[@]}" \
-  "$OS_BIN/openshell-gateway" --config "$LAB/gateway.toml"
+  "$OS_BIN/openshell-gateway" --config "$LAB/gateway.toml" --config-dir ""
 for _ in $(seq 1 40); do ss -ltn | grep -q "127.0.0.1:${PORT_GATEWAY}" && break; sleep 0.5; done
 openshell gateway add https://127.0.0.1:${PORT_GATEWAY} --local --name openshell >/dev/null 2>&1
 systemctl --user is-active ${LAB_UNIT}-cache ${LAB_UNIT}-middleware ${LAB_UNIT}-gateway | tr '\n' ' '; echo

@@ -15,6 +15,7 @@ from pathlib import Path, PurePosixPath
 MAX_FILE_BYTES = 1024**2
 MAX_TOTAL_BYTES = 8 * 1024**2
 MAX_FILES = 32
+MAX_DIRECTORIES = 8
 
 
 def _relative(value: object) -> str:
@@ -58,9 +59,9 @@ def _sync(path: Path) -> None:
         os.close(descriptor)
 
 
-def _parents(root: Path, relative: str) -> Path:
+def _directory(root: Path, parts: tuple[str, ...]) -> None:
     parent = root
-    for name in PurePosixPath(relative).parts[:-1]:
+    for name in parts:
         child = parent / name
         try:
             child.mkdir(mode=0o700)
@@ -70,6 +71,10 @@ def _parents(root: Path, relative: str) -> Path:
         else:
             _sync(parent)
         parent = child
+
+
+def _parents(root: Path, relative: str) -> Path:
+    _directory(root, PurePosixPath(relative).parts[:-1])
     return root / relative
 
 
@@ -120,16 +125,34 @@ def copy_files(source: Path, destination: Path, pairs: object) -> None:
             Path(temporary).unlink(missing_ok=True)
 
 
+def make_directories(destination: Path, names: object) -> None:
+    """Make empty private directories under the destination root, idempotently.
+
+    Each is where the service's Pod mounts a writable volume inside this tree, which its
+    container otherwise mounts read-only: a mount point must be there already. A literal
+    directory already there is kept; a file or link in its place is refused.
+    """
+    if not isinstance(names, list) or len(names) > MAX_DIRECTORIES:
+        raise ValueError("invalid service-directory list")
+    relatives = [_relative(name) for name in names]
+    if not stat.S_ISDIR(destination.lstat().st_mode):
+        raise ValueError("service-file roots must be directories")
+    for relative in relatives:
+        _directory(destination, PurePosixPath(relative).parts)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source-root", type=Path, required=True)
     parser.add_argument("--destination-root", type=Path, required=True)
     parser.add_argument("--files", required=True)
+    parser.add_argument("--directories", default="[]")
     args = parser.parse_args()
     try:
-        if len(args.files) > 8192:
+        if len(args.files) > 8192 or len(args.directories) > 2048:
             raise ValueError("service-file mapping exceeds its bound")
         copy_files(args.source_root, args.destination_root, json.loads(args.files))
+        make_directories(args.destination_root, json.loads(args.directories))
     except (OSError, ValueError, RecursionError):
         print(
             "private service-file initialization failed; check projection and private volumes",

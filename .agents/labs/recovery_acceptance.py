@@ -512,7 +512,7 @@ class OwnedRoot:
 
             def deleted(identity=identity):
                 # The gateway may accept a deletion and finish it afterwards (OpenShell
-                # 0.1.10: "deletion accepted; cleanup is pending"), so the ID is awaited.
+                # 0.1.12: "deletion accepted; cleanup is pending"), so the ID is awaited.
                 remaining = json.loads(self.cli("sandbox", "list", "-o", "json").stdout)
                 return not any(item["id"] == identity for item in remaining["sandboxes"])
 

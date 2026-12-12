@@ -24,7 +24,7 @@ What the policy adds for packages ([policy](POLICY.md), "Packages"):
 
 ## URL layout
 
-The policy library (`classify_package_request`) and the cache's adapters share this layout. Anything else is refused. Paths are matched as received, still percent-encoded where noted.
+The policy library (`classify_package_request`) and the cache's adapters share this layout. Anything else is refused. Paths are matched as received, still percent-encoded where noted. The two receive different spellings since OpenShell 0.1.12: the middleware classifies OpenShell's canonical form of a path, in which the escapes of URL-safe characters are decoded, and the cache is sent the client's own percent-encoding of `! $ & ' ( ) * + , = : @` (0.1.10 sent it the canonical form). The adapters read what the package managers send a cache they reach directly: conda's `%21` and `%2B` and Go's `%21` beside the plain characters. An adapter that takes a character only plain refuses its escape: a PyPI file with an epoch (`1!2.0`), which pip asks for as `%21`, is the known case (backlog).
 
 | Path | Kind | Upstream |
 | --- | --- | --- |

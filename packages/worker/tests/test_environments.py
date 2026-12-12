@@ -43,6 +43,7 @@ from sandbox_science.contracts import (
     ProvisionRequest,
     ProvisionState,
     new_id,
+    openshell_host_keys,
 )
 from sandbox_science.orchestrator.worker_client import WorkerAPIError, WorkerClient
 from sandbox_science.policy import HardFloor
@@ -183,7 +184,7 @@ if command == ["sandbox", "create"]:
     if state.get("fail_create_after"):
         fail("synthetic creation response lost")
     if state.get("create_waits") and sandboxes[name]["phase"] != "Ready":
-        # As OpenShell 0.1.10's command does, --detach or not: it waits for the sandbox
+        # As OpenShell 0.1.12's command does, --detach or not: it waits for the sandbox
         # to be provisioned until its own idle deadline, OPENSHELL_PROVISION_TIMEOUT.
         limit = os.environ.get("OPENSHELL_PROVISION_TIMEOUT")
         state.setdefault("provision_timeouts", []).append(limit)
@@ -238,7 +239,7 @@ elif command == ["sandbox", "delete"]:
     if state.get("fail_delete"):
         fail("synthetic deletion failed")
     if state.get("delete_pending") or "delete_pending_reads" in state:
-        # As OpenShell 0.1.10 does: "deletion accepted; cleanup is pending". The sandbox
+        # As OpenShell 0.1.12 does: "deletion accepted; cleanup is pending". The sandbox
         # stays, Deleting, for good or for that many reads.
         sandboxes[argv[2]]["phase"] = "Deleting"
         if "delete_pending_reads" in state:
@@ -274,7 +275,8 @@ elif command == ["rule", "get"]:
     if not drafts:
         out = f"No network rules for sandbox '{name}'"
     else:
-        # The text of OpenShell v0.1.3's sandbox_draft_get, colors off.
+        # The text of OpenShell's sandbox_draft_get, colors off: v0.1.3's, with an endpoint
+        # that has no HTTP rules as 0.1.11 and later print it ("[L4]" before).
         lines = [f"Network Rules:  (version 3, {len(drafts)} chunks)", ""]
         for d in drafts:
             lines += [f"  Chunk: {d['id']}", f"  Status: {d['status']}",
@@ -283,7 +285,11 @@ elif command == ["rule", "get"]:
                       f"  Rationale: Allow {d['binary']} to connect to {d['endpoint']} (HTTPS)."]
             if d.get("security"):
                 lines.append(f"  Security: {d['security']}")
-            lines += [f"  Endpoints: {d['endpoint']} [L4]", f"  Binaries: {d['binary']}", ""]
+            lines += [
+                f"  Endpoints: {d['endpoint']} [L4, no HTTP method/path filter]",
+                f"  Binaries: {d['binary']}",
+                "",
+            ]
         out = "\n".join(lines)
 elif command == ["rule", "reject"]:
     name, chunk = argv[2], option("--chunk-id")
@@ -743,6 +749,23 @@ async def test_delete_stops_the_executor_unbinds_and_allows_a_new_sandbox(setup:
     assert created
     assert again.state is EnvironmentState.READY
     assert again.sandbox_id != info.sandbox_id
+
+
+async def test_delete_drops_the_clis_host_key_pin_for_the_sandbox(setup: Setup) -> None:
+    # Where OpenShell's CLI keeps the key of each sandbox it reached over SSH (0.1.11): one
+    # file a sandbox name, which it never removes, and the worker names each sandbox anew.
+    home = setup.tmp / "xdg"
+    setup.environments.cli.env["XDG_CONFIG_HOME"] = str(home)
+    info, _ = await setup.environments.create(setup.request())
+    pins = home / openshell_host_keys.PINS / "openshell"
+    pins.mkdir(parents=True)
+    mine = pins / f"openshell-{info.sandbox}.default"
+    other = pins / "openshell-ss-another-sandbox.default"
+    for path in (mine, other):
+        path.write_text("# openshell\n")
+    await setup.environments.delete("env-1")
+    assert not mine.exists()
+    assert other.exists()
 
 
 async def _polled[T](clock: FakeClock, work: asyncio.Task[T]) -> T:
@@ -1269,7 +1292,7 @@ async def test_other_failures_never_count_as_absence(setup: Setup, said: str) ->
 
 
 async def test_sandbox_names_fit_openshells_limit_and_are_random() -> None:
-    # OpenShell refuses names over 19 characters (v0.1.3 in lab 12, unchanged in v0.1.10),
+    # OpenShell refuses names over 19 characters (v0.1.3 in lab 12, unchanged in v0.1.12),
     # and uses "--" itself.
     # A name derived from the ID had room for 32 bits of a hash, so another ID could be
     # found to share it (review of D78); 64 random bits cannot be matched.
@@ -1539,6 +1562,30 @@ async def test_a_real_gateways_draft_is_read() -> None:
     ]
 
 
+async def test_a_gateways_drafts_are_read_as_openshell_0_1_12_prints_them() -> None:
+    # Captured on babbage on 2026-12-12: OpenShell v0.1.12 refused python3.14's connections
+    # to two hosts the sandbox's policy does not name and drafted these proposals. Since
+    # 0.1.11 an endpoint without HTTP rules says so inside its brackets.
+    text = (
+        Path(__file__).parent / "fixtures" / "openshell-rule-get-pending-0.1.12.txt"
+    ).read_text()
+    assert "www.iana.org:443 [L4, no HTTP method/path filter]" in text
+    assert parse_drafts(text) == [
+        Draft(
+            chunk_id="48d2804f-c5af-4a12-9b28-0e8c26f5b99e",
+            status="pending",
+            endpoints=(("example.org", 8443),),
+            address_check=False,
+        ),
+        Draft(
+            chunk_id="2948daf7-50af-40ed-a3b4-21c722031a0f",
+            status="pending",
+            endpoints=(("www.iana.org", 443),),
+            address_check=False,
+        ),
+    ]
+
+
 async def test_drafts_are_read_from_the_clis_text() -> None:
     text = (
         "\x1b[36mNetwork Rules:\x1b[0m  (version 7, 4 chunks)\n\n"
@@ -1556,6 +1603,29 @@ async def test_drafts_are_read_from_the_clis_text() -> None:
         ("l7", "approved", (("api.example.org", 443), ("other.example.org", 80))),
     ]
     assert parse_drafts("No network rules for sandbox 'ss-env-1'\n") == []
+
+
+async def test_drafts_are_read_as_openshell_0_1_11_and_later_print_them() -> None:
+    # An endpoint without HTTP rules says so inside its brackets (OpenShell 0.1.11,
+    # `format_endpoint` in the CLI's run.rs): a comma that joins no endpoint.
+    text = (
+        "Network Rules:  (version 4, 3 chunks)\n\n"
+        "  Chunk: one\n  Status: pending\n  Rule: allow_docs_example_org_443\n"
+        "  Binary: /usr/bin/curl\n  Confidence: 65%\n"
+        "  Endpoints: docs.example.org:443 [L4, no HTTP method/path filter]\n"
+        "  Binaries: /usr/bin/curl\n\n"
+        "  Chunk: two\n  Status: pending\n"
+        "  Endpoints: a.example.org:443 [tcp, no HTTP method/path filter], "
+        "2001:db8::1:8443 [L4, no HTTP method/path filter], "
+        "api.example.org:443 [L7 rest, access=read-only, allow GET /a]\n\n"
+        "  Chunk: three\n  Status: pending\n"
+        "  Endpoints: no.port.example.org [L4, no HTTP method/path filter]\n"
+    )
+    assert [(draft.chunk_id, draft.endpoints) for draft in parse_drafts(text)] == [
+        ("one", (("docs.example.org", 443),)),
+        ("two", (("a.example.org", 443), ("2001:db8::1", 8443), ("api.example.org", 443))),
+        ("three", ()),
+    ]
 
 
 async def test_a_crafted_program_path_only_adds_hosts_to_decide() -> None:

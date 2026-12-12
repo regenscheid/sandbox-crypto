@@ -821,7 +821,7 @@ def _json(document: object) -> bytes:
 def _gateway_values(site: Site, bundle: BundleConfig) -> str:
     """The OpenShell chart's values that register the middleware with the gateway. The
     gateway reads ``tls_ca_cert_path`` itself and ships the PEM to the supervisors inside
-    their configuration (OpenShell 0.1.10 ``openshell-server/src/config_file.rs``), so only
+    their configuration (OpenShell 0.1.12 ``openshell-server/src/config_file/mod.rs``), so only
     the gateway's Pod mounts the CA, from a ConfigMap. The chart takes literal dotted keys
     under ``gatewayConfig``; a nested ``openshell:`` map renders invalid TOML. Every value
     is a validated name, so none needs quoting."""
@@ -1013,7 +1013,9 @@ token, generate a new directory, replace every Secret and recreate the Pods.
 1. `sh secrets.sh`, then render and apply the bundle (docs/KUBERNETES-PREP.md step 8).
    Then register the middleware with the gateway. The gateway restarts, and it connects to
    the middleware at startup and exits if it cannot, so the bundle's pool must be running
-   first:
+   first. The command names OpenShell {OPENSHELL_VERSION}'s chart: on a gateway that runs
+   an earlier release it is that release's upgrade too, which migrates the gateway's
+   database, so follow the upgrade's order first (docs/KUBERNETES-PREP.md step 5):
 
 {fence}sh
 kubectl -n {gateway_ns} create configmap {name}-middleware-ca \\

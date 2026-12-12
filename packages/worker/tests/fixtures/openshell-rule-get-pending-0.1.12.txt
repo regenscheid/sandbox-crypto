@@ -1,0 +1,23 @@
+Network Rules:  (version 1, 2 chunks)
+
+  Chunk: 48d2804f-c5af-4a12-9b28-0e8c26f5b99e
+  Status: pending
+  Rule: allow_example_org_8443
+  Binary: /opt/sandbox-science-base/bin/python3.14
+  Confidence: 65%
+  Rationale: Allow python3.14 to connect to example.org:8443 (HTTPS-alt).
+  Prover: prover: no new findings
+  Candidate: 6dd1a1de88d7
+  Endpoints: example.org:8443 [L4, no HTTP method/path filter]
+  Binaries: /opt/sandbox-science-base/bin/python3.14
+
+  Chunk: 2948daf7-50af-40ed-a3b4-21c722031a0f
+  Status: pending
+  Rule: allow_www_iana_org_443
+  Binary: /opt/sandbox-science-base/bin/python3.14
+  Confidence: 65%
+  Rationale: Allow python3.14 to connect to www.iana.org:443 (HTTPS).
+  Prover: prover: no new findings
+  Candidate: 91301eb5863d
+  Endpoints: www.iana.org:443 [L4, no HTTP method/path filter]
+  Binaries: /opt/sandbox-science-base/bin/python3.14

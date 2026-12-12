@@ -168,7 +168,9 @@ def test_gateway_config_keeps_image_state_on_volume_and_refuses_overwrite(
     mac.write_gateway_config(chosen, driver_dir)
     data = tomllib.loads(mac.config_path(chosen).read_text())
     assert data["openshell"]["drivers"]["vm"]["state_dir"] == str(chosen.root / "vm")
-    assert data["openshell"]["drivers"]["vm"]["driver_dir"] == str(driver_dir)
+    # The gateway launches the driver and finds it by its own table (OpenShell 0.1.11).
+    assert data["openshell"]["gateway"]["driver_dir"] == str(driver_dir)
+    assert "driver_dir" not in data["openshell"]["drivers"]["vm"]
     assert data["openshell"]["gateway"]["compute_driver"] == "vm"
     mac.config_path(chosen).write_text("local modification\n")
     with pytest.raises(mac.SetupError, match="differs"):
@@ -185,7 +187,9 @@ def test_gateway_admits_only_clients_with_its_certificates(
     mac.prepare_dirs(chosen)
     target = mac.config_path(chosen)
     # A plaintext config from before listener TLS migrates.
-    target.write_text(mac.gateway_config(chosen, driver_dir, mac.DEFAULT_BOOTSTRAP_IMAGE))
+    target.write_text(
+        mac.gateway_config(chosen, driver_dir, mac.DEFAULT_BOOTSTRAP_IMAGE, driver_table=True)
+    )
     mac.write_gateway_config(chosen, driver_dir)
     data = tomllib.loads(target.read_text())
     gateway = data["openshell"]["gateway"]
@@ -250,7 +254,7 @@ def test_nvcr_bootstrap_config_migrates_to_the_ghcr_mirror(
     monkeypatch.setattr(mac.os.path, "ismount", lambda _path: True)
     mac.prepare_dirs(chosen)
     target = mac.config_path(chosen)
-    target.write_text(mac.gateway_config(chosen, driver_dir))
+    target.write_text(mac.gateway_config(chosen, driver_dir, driver_table=True))
     mac.write_gateway_config(chosen, driver_dir)
     vm = tomllib.loads(target.read_text())["openshell"]["drivers"]["vm"]
     assert vm["bootstrap_image"] == vm["default_image"] == mac.DEFAULT_BOOTSTRAP_IMAGE
@@ -266,14 +270,57 @@ def test_config_for_an_earlier_homebrew_driver_migrates_but_not_another_path(
     mac.prepare_dirs(chosen)
     target = mac.config_path(chosen)
     old_driver = Path("/opt/homebrew/Cellar/openshell/0.1.3/libexec")
-    target.write_text(mac.gateway_config(chosen, old_driver, mac.DEFAULT_BOOTSTRAP_IMAGE))
-    mac.write_gateway_config(chosen, driver_dir)
-    vm = tomllib.loads(target.read_text())["openshell"]["drivers"]["vm"]
-    assert vm["driver_dir"] == str(driver_dir)
     elsewhere = Path("/tmp/openshell/libexec")
-    target.write_text(mac.gateway_config(chosen, elsewhere, mac.DEFAULT_BOOTSTRAP_IMAGE))
+
+    def named() -> object:
+        return tomllib.loads(target.read_text())["openshell"]["gateway"]["driver_dir"]
+
+    # As the helper wrote it up to OpenShell 0.1.10, in the driver's table.
+    target.write_text(
+        mac.gateway_config(chosen, old_driver, mac.DEFAULT_BOOTSTRAP_IMAGE, driver_table=True)
+    )
+    mac.write_gateway_config(chosen, driver_dir)
+    assert named() == str(driver_dir)
+    target.write_text(
+        mac.gateway_config(chosen, elsewhere, mac.DEFAULT_BOOTSTRAP_IMAGE, driver_table=True)
+    )
     with pytest.raises(mac.SetupError, match="differs"):
         mac.write_gateway_config(chosen, driver_dir)
+    # And as it writes it since, in the gateway's table.
+    target.write_text(mac.gateway_config(chosen, old_driver, mac.DEFAULT_BOOTSTRAP_IMAGE, tls=True))
+    mac.write_gateway_config(chosen, driver_dir)
+    assert named() == str(driver_dir)
+    target.write_text(mac.gateway_config(chosen, elsewhere, mac.DEFAULT_BOOTSTRAP_IMAGE, tls=True))
+    with pytest.raises(mac.SetupError, match="differs"):
+        mac.write_gateway_config(chosen, driver_dir)
+
+
+def test_the_config_of_the_earlier_release_moves_the_driver_to_the_gateways_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    chosen = settings(tmp_path)
+    driver_dir = Path("/opt/homebrew/Cellar/openshell/0.1.5/libexec")
+    monkeypatch.setattr(mac.os.path, "ismount", lambda _path: True)
+    mac.prepare_dirs(chosen)
+    target = mac.config_path(chosen)
+    # What the helper generated for OpenShell 0.1.10: the same driver, named in its own
+    # table, which 0.1.11 deprecates there.
+    earlier = mac.gateway_config(
+        chosen, driver_dir, mac.DEFAULT_BOOTSTRAP_IMAGE, tls=True, driver_table=True
+    )
+    assert tomllib.loads(earlier)["openshell"]["drivers"]["vm"]["driver_dir"] == str(driver_dir)
+    assert "driver_dir" not in tomllib.loads(earlier)["openshell"]["gateway"]
+    target.write_text(earlier)
+    target.chmod(0o600)
+    mac.write_gateway_config(chosen, driver_dir)
+    written = tomllib.loads(target.read_text())["openshell"]
+    assert written["gateway"]["driver_dir"] == str(driver_dir)
+    assert "driver_dir" not in written["drivers"]["vm"]
+    assert target.stat().st_mode & 0o777 == 0o600
+    # Nothing else changed.
+    moved = tomllib.loads(earlier)["openshell"]
+    moved["gateway"]["driver_dir"] = moved["drivers"]["vm"].pop("driver_dir")
+    assert written == moved
 
 
 def test_bootstrap_mirror_workflow_copies_the_digest_the_helper_boots() -> None:

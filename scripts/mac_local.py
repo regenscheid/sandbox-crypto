@@ -50,7 +50,7 @@ INSTALLER = (
     f"https://raw.githubusercontent.com/ai-openshell/openshell/v{OPEN_SHELL_VERSION}/install.sh"
 )
 # The digest of that release's installer: a new release needs its own.
-INSTALLER_SHA256 = "2cd0e9ac0e53c24abb16d88ae2e4fd5d522b9c8507eb1f2f3212775f804a7fc1"
+INSTALLER_SHA256 = "83d3bdc5ef140ccfa4cdbca02a0777b8754ebf560d44645b626022db975f97d8"
 DEFAULT_IMAGE = "ghcr.io/regenscheid/sandbox-crypto/crypto-base:6bb73871"
 # OpenShell's VM driver sends its one registry credential to every pull, so the
 # bootstrap image is NVIDIA's index mirrored beside crypto-base with its digest kept.
@@ -208,7 +208,9 @@ def require_mac(settings: Settings, *, space: bool = True) -> None:
         raise SetupError(f"Volume is not mounted: {settings.volume}")
     if settings.root.is_symlink():
         raise SetupError(f"Storage directory must not be a symlink: {settings.root}")
-    socket_path = settings.root / "vm/run/compute-driver.sock"
+    # The gateway binds the VM driver's socket in a directory it makes for each launch,
+    # named by six characters (OpenShell 0.1.11).
+    socket_path = settings.root / "vm/run" / ("x" * 6) / "driver.sock"
     if len(os.fsencode(socket_path)) >= 104:
         raise SetupError(
             f"OpenShell VM socket path is too long for macOS: {socket_path}; "
@@ -314,16 +316,25 @@ def gateway_config(
     bootstrap: str | None = None,
     *,
     tls: bool = False,
+    driver_table: bool = False,
 ) -> str:
-    """Render the VM config; None and False reproduce only former generated configs.
+    """Render the VM config; None, False and ``driver_table`` reproduce only former
+    generated configs.
 
     With ``tls``, the listener uses the gateway's own certificate and admits only
     clients with a certificate from its CA (the CLI's, which `gateway add --local`
     copies), and the host supervisors reach it over TLS as well.
+
+    The gateway launches the VM driver and finds it by ``driver_dir`` in its own table
+    (OpenShell 0.1.11). With ``driver_table`` the directory is in the driver's table, where
+    this helper wrote it for earlier releases.
     """
     tls_dir = settings.root / "gateway/tls"
     driver_location = (
         f"driver_dir = {json.dumps(str(driver_dir))}\n" if driver_dir is not None else ""
+    )
+    gateway_location, table_location = (
+        ("", driver_location) if driver_table else (driver_location, "")
     )
     images = (
         f"bootstrap_image = {json.dumps(bootstrap)}\ndefault_image = {json.dumps(bootstrap)}\n"
@@ -355,11 +366,11 @@ version = 2
 
 [openshell.gateway]
 compute_driver = "vm"
-{plaintext}bind_address = "127.0.0.1:{settings.gateway_port}"
+{gateway_location}{plaintext}bind_address = "127.0.0.1:{settings.gateway_port}"
 image_preparation_timeout_seconds = 3600
 {listener}
 [openshell.drivers.vm]
-{driver_location}state_dir = {json.dumps(str(settings.root / "vm"))}
+{table_location}state_dir = {json.dumps(str(settings.root / "vm"))}
 {endpoint}{images}vcpus = 4
 mem_mib = 8192
 overlay_disk_mib = 16384
@@ -392,21 +403,29 @@ def earlier_gateway_configs(settings: Settings, driver_dir: Path, previous: str)
     """Configs this helper generated before, which it may replace without asking.
 
     An earlier config may name the VM driver of an earlier Homebrew OpenShell, which an
-    upgrade removes; only a driver directory of that exact form is accepted.
+    upgrade removes; only a driver directory of that exact form is accepted. Up to
+    OpenShell 0.1.10 the helper named the directory in the driver's table; since, in the
+    gateway's, and only with the bootstrap image and listener TLS.
     """
-    drivers: list[Path | None] = [None, driver_dir]
+    named: list[Path] = [driver_dir]
     try:
-        named = tomllib.loads(previous)["openshell"]["drivers"]["vm"].get("driver_dir")
+        tables = tomllib.loads(previous)["openshell"]
+        found = [tables["gateway"].get("driver_dir"), tables["drivers"]["vm"].get("driver_dir")]
     except (tomllib.TOMLDecodeError, KeyError, TypeError, AttributeError):
-        named = None
-    if isinstance(named, str) and HOMEBREW_DRIVER_RE.fullmatch(named):
-        drivers.append(Path(named))
-    return {
-        gateway_config(settings, driver, bootstrap, tls=tls)
+        found = []
+    named += [
+        Path(item) for item in found if isinstance(item, str) and HOMEBREW_DRIVER_RE.fullmatch(item)
+    ]
+    drivers: list[Path | None] = [None, *named]
+    former = {
+        gateway_config(settings, driver, bootstrap, tls=tls, driver_table=True)
         for driver in drivers
         for bootstrap in (None, settings.bootstrap_image)
         for tls in (False, True)
         if not (driver is None and bootstrap is not None) and not (bootstrap is None and tls)
+    }
+    return former | {
+        gateway_config(settings, driver, settings.bootstrap_image, tls=True) for driver in named
     }
 
 
@@ -427,8 +446,9 @@ def write_gateway_config(settings: Settings, driver_dir: Path) -> None:
                 f"Gateway config differs from this setup: {target}; inspect it before changing it"
             )
         # Replace only an exact earlier helper-generated config, which lacked the
-        # driver's Homebrew location, the GHCR bootstrap or listener TLS, or named an
-        # earlier Homebrew OpenShell's driver. A crash cannot leave half a TOML.
+        # driver's Homebrew location, the GHCR bootstrap or listener TLS, named an
+        # earlier Homebrew OpenShell's driver, or named the driver in the driver's own
+        # table (OpenShell 0.1.10 and earlier). A crash cannot leave half a TOML.
         with tempfile.NamedTemporaryFile(
             mode="w", prefix=".gateway-", suffix=".toml", dir=target.parent, delete=False
         ) as stream:
@@ -1185,7 +1205,9 @@ def run_with_gateway(settings: Settings, *, app: bool) -> None:
         log_path = settings.root / "gateway/gateway.log"
         with log_path.open("ab") as log:
             process = subprocess.Popen(  # noqa: S603 - pinned local gateway executable.
-                [gateway, "--config", str(gateway_file)],
+                # No drop-in directory: a gateway.d beside the file would be merged over
+                # it (OpenShell 0.1.12), and a list there replaces the middleware's whole.
+                [gateway, "--config", str(gateway_file), "--config-dir", ""],
                 env=gateway_env(settings),
                 stdout=log,
                 stderr=subprocess.STDOUT,

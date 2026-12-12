@@ -746,6 +746,12 @@ def test_the_gateway_values_mount_the_ca_and_register_the_middleware(tmp_path):
         f"  --version {OPENSHELL_VERSION} -n openshell"
     ) in readme
     assert "ghcr.io/nvidia" not in readme
+    # On a gateway of an earlier release that command is its upgrade, which migrates the
+    # gateway's database: the README says so before the command.
+    upgrade = readme.index("helm upgrade openshell")
+    warning = readme.index(f"The command names OpenShell {OPENSHELL_VERSION}'s chart")
+    assert warning < upgrade
+    assert "docs/KUBERNETES-PREP.md step 5" in readme[warning:upgrade]
 
 
 def test_a_cluster_domain_qualifies_every_name_a_sandbox_resolves(tmp_path):

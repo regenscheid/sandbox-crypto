@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
+from sandbox_science.contracts import openshell_host_keys
 from sandbox_science.launcher import toml, unit
 from sandbox_science.launcher.kubernetes_bundle import (
     RUNTIME_CLAIM,
@@ -33,7 +34,7 @@ from sandbox_science.launcher.kubernetes_config import (
 from sandbox_science.launcher.runtime_manager.settings import (
     SERVICE_ACCOUNT as MANAGER_SERVICE_ACCOUNT,
 )
-from sandbox_science.launcher.runtime_manager.settings import ManagerVolumes
+from sandbox_science.launcher.runtime_manager.settings import ManagerOpenShell, ManagerVolumes
 
 from .cluster_support import POLICY_MESSAGE as FAKE_POLICY_MESSAGE
 
@@ -878,6 +879,47 @@ def test_only_the_manager_projects_the_gateway_profile_into_its_cli_tree():
     }
 
 
+def test_the_manager_may_write_its_clis_host_key_pins_and_nothing_else_under_private():
+    """OpenShell's CLI pins a sandbox's SSH host key beside its profile at every ``sandbox
+    upload`` (0.1.11), which is how the manager installs the runtime's settings and
+    credentials, and fails the upload when it cannot write the pin."""
+    items = objects()
+    spec = pod(items, "runtime-manager")
+    pins = "/private/xdg/openshell/known_hosts"
+    assert f"/private/xdg/{openshell_host_keys.PINS}" == pins
+    # The manager's CLI looks there: its XDG_CONFIG_HOME is /private/xdg unless given.
+    assert ManagerOpenShell().env == {"XDG_CONFIG_HOME": "/private/xdg"}
+    volumes = {volume["name"]: volume for volume in spec["volumes"]}
+    assert volumes["runtime-manager-host-keys"] == {
+        "name": "runtime-manager-host-keys",
+        "emptyDir": {"medium": "Memory", "sizeLimit": "4Mi"},
+    }
+    (manager,) = spec["containers"]
+    mounts = {mount["mountPath"]: mount for mount in manager["volumeMounts"]}
+    assert mounts["/private"]["readOnly"] is True
+    assert mounts[pins] == {"name": "runtime-manager-host-keys", "mountPath": pins}
+    # A runtime makes no mount point in a read-only mount: the copy init makes it, in the
+    # credentials' volume, and mounts nothing there itself.
+    copy = next(init for init in spec["initContainers"] if init["name"] == "copy-runtime-manager")
+    assert copy["args"][:6] == [
+        "--source-root",
+        "/source",
+        "--destination-root",
+        "/private",
+        "--directories",
+        '["xdg/openshell/known_hosts"]',
+    ]
+    assert copy["args"][6] == "--files"
+    for init in spec["initContainers"]:
+        assert "runtime-manager-host-keys" not in {m["name"] for m in init["volumeMounts"]}
+    # No other service runs the CLI from a read-only tree: the worker's is on its PVC.
+    for component in ("app", "pool"):
+        other = pod(items, component)
+        assert "host-keys" not in json.dumps(other)
+        for init in other["initContainers"]:
+            assert "--directories" not in init["args"]
+
+
 def test_control_no_longer_needs_a_static_runtime_token():
     items = objects()
     assert "control-token" not in json.dumps(items)
@@ -1699,7 +1741,7 @@ def test_no_sandboxes_section_renders_nothing_outside_the_bundle_namespace():
 
 
 def test_no_budget_is_rendered_for_job_sandboxes_whose_pods_carry_no_label_of_ours():
-    """OpenShell 0.1.10 puts no label the worker chooses on a job sandbox's Pods, so a
+    """OpenShell 0.1.12 puts no label the worker chooses on a job sandbox's Pods, so a
     PodDisruptionBudget would select nothing; the key stays loadable when false."""
     for items in (with_sandboxes(), with_sandboxes(job_budget=False)):
         assert "PodDisruptionBudget" not in {item["kind"] for item in items}
