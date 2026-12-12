@@ -1481,7 +1481,7 @@ async def test_a_job_sandbox_the_gateway_refused_is_released_at_once(pool: Pool)
     refusal is definite, so the job's record is released when the job fails, not kept
     retained through the creation grace."""
     pool.fake.update(
-        create_refused="status: 'Client specified an invalid argument', self: \"invalid"
+        create_refused="code: 'Client specified an invalid argument', message: \"invalid"
         ' kubernetes driver_config: unknown field `labels`"'
     )
     ended = await pool.run(pool.request())

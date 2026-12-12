@@ -203,17 +203,33 @@ async def test_delete_succeeds_by_the_same_rule(paused: Setup) -> None:
 
 
 DRIVER_REFUSAL = (
-    "status: 'Client specified an invalid argument', self: \"invalid kubernetes"
+    "code: 'Client specified an invalid argument', message: \"invalid kubernetes"
     " driver_config: unknown field `labels`, expected one of `node_selector`,"
     ' `runtime_class_name`, `tolerations`, `priority_class_name`"'
 )
+"""A refusal as OpenShell's CLI reports one: ``code: '<the code's description>', message:
+"<the gateway's>"``, the form of every CLI on babbage from 0.1.3 to 0.1.12 (2026-12-12)."""
 
 
 @pytest.mark.parametrize(
     "refusal",
     [
-        DRIVER_REFUSAL,  # tonic 0.14, OpenShell 0.1.5 and later
-        "status: FailedPrecondition, message: \"provider 'x' not found\"",  # older tonic
+        DRIVER_REFUSAL,
+        # Two refusals 0.1.12's CLI printed on babbage, framed and wrapped by miette: a name
+        # over 19 characters, and a message with apostrophes of its own.
+        "\x1b[31mError:\x1b[0m   \u00d7 code: 'Client specified an invalid argument',"
+        ' message: "name exceeds\n  │ maximum length (22 > 19)"',
+        "Error:   \u00d7 code: 'Client specified an invalid argument', message: \"filesystem\n"
+        "  │ read_only path '/var/log' cannot be removed on a live sandbox\"",
+        # FailedPrecondition's description has an apostrophe.
+        "code: 'The system is not in a state required for the operation's execution',"
+        " message: \"provider 'x' not found\"",
+        "code: 'The system is not in a state required for the\n  │ operation's execution'",
+        "code: 'The caller does not have permission to execute the specified operation'",
+        "code: 'The request does not have valid authentication credentials', message: \"x\"",
+        # Forms accepted before, which no CLI on babbage prints.
+        "status: 'Client specified an invalid argument', self: \"invalid kubernetes\"",
+        "status: FailedPrecondition, message: \"provider 'x' not found\"",
         "status: 'The caller does not have permission to execute the specified operation'",
     ],
 )
@@ -239,6 +255,18 @@ async def test_a_creation_the_gateway_refused_is_rolled_back_at_once(
 @pytest.mark.parametrize(
     "failure",
     [
+        "code: 'The service is currently unavailable', message: \"x\"",
+        # The status at the head of the report decides, not one a message quotes.
+        "code: 'Internal error', message: \"code: 'Client specified an invalid argument',"
+        ' message: \\"x\\""',
+        "code: 'Deadline expired before operation could complete'",
+        "code: 'Some entity that we attempted to create already exists', message: \"x\"",
+        # As 0.1.12's CLI says them on babbage: a stopped gateway, and a name already taken.
+        "Error:   \u00d7 connect error: transport error",
+        "Error:   \u00d7 sandbox 'up10' already exists\n  │\n  │ hint: delete it first with:"
+        " openshell sandbox delete <name>\n  │ or use a different name",
+        # A create that gave up on its own retries of a busy gateway (0.1.11) has no status.
+        "Error:   \u00d7 mutation lock timed out (create retry stopped after 5 create attempts)",
         "status: 'The service is currently unavailable'",
         "status: 'Internal error', self: \"status: 'Client specified an invalid argument'\"",
         "status: 'Deadline expired before operation could complete'",

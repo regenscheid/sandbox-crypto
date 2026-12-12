@@ -143,12 +143,17 @@ _ANSI: Final = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 _FRAME: Final = re.compile(r"[\s\u2500-\u257f\u00d7]+")
 """Whitespace and the box drawing miette frames and wraps a report with."""
 _MISSING: Final = re.compile(r'(?:message|self): "sandbox not found"')
-"""The gateway's NotFound for a sandbox name, as tonic shows a status: ``message:`` in
-the OpenShell 0.1.3 labs, ``self:`` from tonic 0.14 (OpenShell 0.1.5 and later). Other NotFound
-answers, such as a missing service endpoint, gateway or file, do not match."""
-_STATUS: Final = re.compile(r"status: ('[^']*'|[A-Za-z]+)")
-"""A gRPC status as the OpenShell CLI reports it: tonic 0.14 (OpenShell 0.1.5 and later) writes the
-code's description in quotes, older tonic its name."""
+"""The gateway's NotFound for a sandbox name, as tonic shows a status. Every CLI on
+babbage, OpenShell 0.1.3 to 0.1.12, prints ``code: 'Some requested entity was not found',
+message: "sandbox not found"`` (2026-12-12); ``self:`` is a form this has accepted since
+2026-10-22. Other NotFound answers, such as a missing service endpoint, gateway or file,
+do not match."""
+_STATUS: Final = re.compile(r"(?:code|status): ('.*?'(?=[,\s]|$)|[A-Za-z]+)")
+"""A gRPC status as the OpenShell CLI reports it, at the head of its report: the code's
+description in quotes after ``code:`` (every CLI on babbage, 0.1.3 to 0.1.12, 2026-12-12),
+or after ``status:``, or the code's bare name, the forms this accepted before. A
+description may hold an apostrophe, as FailedPrecondition's does, so it ends at the quote
+that a comma, a space or the end of the report follows."""
 REFUSALS: Final = frozenset(
     {
         "'Client specified an invalid argument'",

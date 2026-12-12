@@ -42,9 +42,11 @@ _FRAME = re.compile(r"[\s\u2500-\u257f\u25b6\u00d7]+")
 """Whitespace and the box drawing, arrows and crosses miette frames and wraps a report
 with."""
 _MISSING = re.compile(r'(?:message|self): "sandbox not found"')
-"""The gateway's NotFound for a sandbox name, as tonic shows a status: ``message:`` in
-the OpenShell 0.1.3 labs, ``self:`` from tonic 0.14 (OpenShell 0.1.5 and later). Other NotFound
-answers, such as a missing service endpoint, gateway or file, do not match."""
+"""The gateway's NotFound for a sandbox name, as tonic shows a status. Every CLI on
+babbage, OpenShell 0.1.3 to 0.1.12, prints ``code: 'Some requested entity was not found',
+message: "sandbox not found"`` (2026-12-12); ``self:`` is a form this has accepted since
+2026-10-22. Other NotFound answers, such as a missing service endpoint, gateway or file,
+do not match."""
 
 
 class OpenShellError(LauncherError):
