@@ -371,6 +371,15 @@ const documentMd = configured(true);
 export const documentParser: MarkdownIt = documentMd;
 
 /**
+ * Another parser for living documents, with the same rules, for a reader that adds
+ * records of its own to the rules (the editor's Rich view, `editor/dialect.ts`): the
+ * renderer's parser stays as it is.
+ */
+export function newDocumentParser(): MarkdownIt {
+  return configured(true);
+}
+
+/**
  * KaTeX for the repairs, with the renderer's settings, within the text's budget for
  * repaired math and the go's time (`OutOfTime` when it has none left).
  */
@@ -519,6 +528,38 @@ function renderFormula(
     rendering.waiting.add(repairKey(tex, display, macros.key));
   }
   return recoveredHtml(recovery, tag, display, written, label);
+}
+
+/** One formula, as a view that holds formulas as nodes of its own gives it. */
+export interface LoneFormula {
+  /** The LaTeX KaTeX is to render. */
+  tex: string;
+  display: boolean;
+  /** A displayed equation's label, or nothing. */
+  label?: string;
+}
+
+/** markdown-it's token class, which a formula outside any parse is given as. */
+const LoneToken = new md.core.State('', md, {}).Token;
+
+/**
+ * One formula as the renderer shows it in a text, for the editor's Rich view, whose
+ * formulas are nodes of its own: KaTeX's settings and the macros in force, the limit on a
+ * formula's length, the rule on definitions, the repairs' rules and their marks, and the
+ * go's time. `unfinished` asks the caller to render it again in a later go
+ * (`whenMathTime`). No model repair is asked for, and a copy gives the formula in dollars.
+ */
+export function renderFormulaAlone(
+  formula: LoneFormula,
+  macros: MacroSet = NO_MACROS,
+): { html: string; unfinished: boolean } {
+  const rendering = newRendering(null, null, macros, DOCUMENT_LIMITS);
+  const token = new LoneToken(formula.display ? 'math_block' : 'math_inline', 'math', 0);
+  token.content = formula.tex;
+  token.markup = formula.display ? '$$' : '$';
+  token.info = formula.label ?? '';
+  const html = renderMath(token, formula.display ? 'div' : 'span', formula.display, rendering);
+  return { html, unfinished: rendering.unfinished };
 }
 
 /** Math shown as written, with why it is not rendered, side by side; `message` is HTML. */

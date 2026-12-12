@@ -1,0 +1,1066 @@
+// SPDX-License-Identifier: MIT
+/**
+ * The document editor's Rich view: a living document's Markdown, edited as it reads.
+ *
+ * The draft stays Markdown, and the server still takes it as a source edit (living
+ * documents, LD-13). This view is Milkdown, ProseMirror over a remark syntax tree, laid
+ * over that text: it shows the draft as a document, and writes each edit back as the
+ * smallest change to the source that gives the document the editor holds (sourceMap.ts),
+ * so that a save touches only the blocks the user changed. Where no such change can be
+ * proved, the edit is refused and the Source view is named, never a guess saved.
+ *
+ * What it shows was written by agents as well as the user, so it is untrusted, and the
+ * renderer's rules hold here too (workspace, "showing untrusted text"):
+ *
+ * - raw HTML is text; an image is its description and address, never loaded; a link is
+ *   its text with its address in a tooltip, and is never followed from here;
+ * - formulas are the ones the renderer's own parser reads, where it reads them
+ *   (dialect.ts), drawn by the renderer's KaTeX with its settings, limits and macros
+ *   (`renderFormulaAlone`), a go at a time;
+ * - GitHub's additions are the renderer's alone: tables and double-tilde strikethrough.
+ *   Bare addresses, task lists and footnotes stay text.
+ *
+ * Adapted from the owner's cscience-crypto (`native/editor/writing-editor.js`, MIT).
+ */
+import {
+  Editor,
+  defaultValueCtx,
+  editorStateOptionsCtx,
+  editorViewCtx,
+  editorViewOptionsCtx,
+  prosePluginsCtx,
+  remarkCtx,
+  rootCtx,
+  schemaCtx,
+  serializerCtx,
+} from '@milkdown/core';
+import { history } from '@milkdown/plugin-history';
+import {
+  commonmark,
+  imageSchema,
+  linkSchema,
+  remarkPreserveEmptyLinePlugin,
+  syncHeadingIdPlugin,
+  toggleEmphasisCommand,
+  toggleInlineCodeCommand,
+  toggleStrongCommand,
+  turnIntoTextCommand,
+  wrapInBlockquoteCommand,
+  wrapInBulletListCommand,
+  wrapInHeadingCommand,
+  wrapInOrderedListCommand,
+} from '@milkdown/preset-commonmark';
+import {
+  autoInsertSpanPlugin,
+  commands as tableCommands,
+  insertTableInputRule,
+  keepTableAlignPlugin,
+  strikethroughAttr,
+  strikethroughInputRule,
+  strikethroughKeymap,
+  strikethroughSchema,
+  tableCellSchema,
+  tableEditingPlugin,
+  tableHeaderRowSchema,
+  tableHeaderSchema,
+  tableKeymap,
+  tablePasteRule,
+  tableRowSchema,
+  tableSchema,
+} from '@milkdown/preset-gfm';
+import { InputRule } from '@milkdown/prose/inputrules';
+import { Fragment, type Node as ProseNode } from '@milkdown/prose/model';
+import { EditorState, NodeSelection, TextSelection, type Transaction } from '@milkdown/prose/state';
+import { ReplaceStep } from '@milkdown/prose/transform';
+import { Decoration, DecorationSet, type EditorView, type NodeView } from '@milkdown/prose/view';
+import { ParserState, type MarkdownNode } from '@milkdown/transformer';
+import { $inputRule, $nodeSchema, $remark, $view, callCommand } from '@milkdown/utils';
+import type { Root } from 'mdast';
+import {
+  gfmStrikethroughFromMarkdown,
+  gfmStrikethroughToMarkdown,
+} from 'mdast-util-gfm-strikethrough';
+import { gfmTableFromMarkdown, gfmTableToMarkdown } from 'mdast-util-gfm-table';
+import { gfmStrikethrough } from 'micromark-extension-gfm-strikethrough';
+import { gfmTable } from 'micromark-extension-gfm-table';
+import type { Processor } from 'unified';
+import type { MacroSet } from '../lib/macros';
+import { renderFormulaAlone, whenMathTime } from '../lib/markdown';
+import { MAX_RICH_SOURCE, type FormatName } from '../lib/richDraft';
+import { readDialect, type Dialect } from './dialect';
+import {
+  dialectFromMarkdown,
+  dialectSyntax,
+  dialectToMarkdown,
+  type ContainerMarkerNode,
+  type InlineMathNode,
+  type MathNode,
+  type Reading,
+  type YamlNode,
+} from './dialectSyntax';
+import {
+  passageMap,
+  projectEdit,
+  replaceChangedBlocks,
+  type PassageMap,
+  type SourceRange,
+} from './sourceMap';
+import './richEditor.css';
+
+export interface Equation {
+  value: string;
+  display: boolean;
+}
+
+/** How far the view's formulas are the renderer's. */
+export interface Fidelity {
+  /** The formulas the renderer reads in the draft. */
+  formulas: number;
+  /** Those the view does not show as that formula. */
+  differing: number;
+}
+
+export interface RichCallbacks {
+  /** The draft after an edit made here. */
+  onChange(source: string): void;
+  /** An edit was refused, and why. */
+  onError(message: string): void;
+  /** The selection or the document changed. */
+  onSelect(): void;
+  /** The user asked to edit the selected formula. */
+  onEquation(): void;
+  /** The macros formulas render with (LD-28). */
+  macros(): MacroSet;
+}
+
+export interface RichEditor {
+  /** Show another text, as after an edit of the source or a newer revision. */
+  setSource(value: string): void;
+  /**
+   * Check what was typed since typing last rested, now: after it, the draft given to
+   * `onChange` reads as the document shown. A save calls it first.
+   */
+  flush(): void;
+  /** The passage of the source the selection covers, or null without a selection. */
+  selection(): SourceRange | null;
+  /** Select what shows a passage of the source; a caret when the passage is empty. */
+  selectRange(start: number, end: number): void;
+  format(name: FormatName, level?: number): void;
+  /** The selected formula, when the selection is one. */
+  equation(): Equation | null;
+  /** Put a formula in place of the selection. */
+  insertEquation(value: string, display: boolean): void;
+  /** Put text in place of the selection, as typing it does. */
+  insertText(text: string): void;
+  setEditable(editable: boolean): void;
+  fidelity(): Fidelity;
+  focus(): void;
+  destroy(): Promise<void>;
+}
+
+const LINK = /^(?:https?:\/\/|mailto:)/i;
+/** What stands, in the text an input rule reads, for a node that is not text (U+FFFC). */
+const OBJECT = '\uFFFC';
+const FORMULAS: ReadonlySet<string> = new Set(['inlineMath', 'math']);
+
+/** The plugins left out of the presets, each for a reason given where it is used. */
+function without<T>(list: readonly T[], ...left: readonly (readonly T[])[]): T[] {
+  const out = new Set(left.flat());
+  return list.filter((item) => !out.has(item));
+}
+
+// An image is never loaded: text here cannot make the browser ask for an address.
+const inertImage = imageSchema.extendSchema((prev) => (ctx) => ({
+  ...prev(ctx),
+  draggable: false,
+  toDOM: (node) => [
+    'span',
+    {
+      class: 'rich-image',
+      title: String(node.attrs.src),
+      'data-src': String(node.attrs.src),
+      'data-alt': String(node.attrs.alt),
+      'data-title': String(node.attrs.title),
+    },
+    `image: ${String(node.attrs.alt || node.attrs.src)}`,
+  ],
+  parseDOM: [
+    {
+      tag: 'span.rich-image[data-src]',
+      getAttrs: (dom) => ({
+        src: dom.getAttribute('data-src') ?? '',
+        alt: dom.getAttribute('data-alt') ?? '',
+        title: dom.getAttribute('data-title') ?? '',
+      }),
+    },
+  ],
+}));
+
+// A link has no address to follow here; an address the renderer would refuse is marked.
+const inertLink = linkSchema.extendSchema((prev) => (ctx) => ({
+  ...prev(ctx),
+  toDOM: (mark) => {
+    const href = String(mark.attrs.href ?? '');
+    const admitted = LINK.test(href.trim());
+    return [
+      'a',
+      {
+        class: admitted ? 'rich-link' : 'rich-link rich-link-refused',
+        title: admitted ? href : `Not a link in the document: ${href}`,
+        'data-href': href,
+        'data-title': mark.attrs.title === null ? '' : String(mark.attrs.title),
+      },
+      0,
+    ];
+  },
+  parseDOM: [
+    {
+      tag: 'a.rich-link[data-href]',
+      getAttrs: (dom) => ({
+        href: dom.getAttribute('data-href') ?? '',
+        title: dom.getAttribute('data-title') || null,
+      }),
+    },
+    // Pasted from elsewhere: the address is kept as text of the link, never followed.
+    {
+      tag: 'a[href]',
+      getAttrs: (dom) => ({
+        href: dom.getAttribute('href') ?? '',
+        title: dom.getAttribute('title'),
+      }),
+    },
+  ],
+}));
+
+const inlineMath = $nodeSchema('inlineMath', () => ({
+  group: 'inline',
+  inline: true,
+  atom: true,
+  selectable: true,
+  marks: '',
+  attrs: { value: { default: '' }, display: { default: false } },
+  toDOM: (node) => [
+    'span',
+    {
+      class: 'rich-formula',
+      'data-tex': String(node.attrs.value),
+      'data-display': String(node.attrs.display),
+    },
+  ],
+  parseDOM: [
+    {
+      tag: 'span.rich-formula[data-tex]',
+      getAttrs: (dom) => ({
+        value: dom.getAttribute('data-tex') ?? '',
+        display: dom.getAttribute('data-display') === 'true',
+      }),
+    },
+  ],
+  leafText: (node) =>
+    node.attrs.display ? `$$${String(node.attrs.value)}$$` : `$${String(node.attrs.value)}$`,
+  parseMarkdown: {
+    match: (node) => node.type === 'inlineMath',
+    runner: (state, node, type) => {
+      const math = node as unknown as InlineMathNode;
+      state.addNode(type, { value: math.value, display: math.data.display });
+    },
+  },
+  toMarkdown: {
+    match: (node) => node.type.name === 'inlineMath',
+    runner: (state, node) => {
+      state.addNode('inlineMath', undefined, String(node.attrs.value), {
+        data: { display: Boolean(node.attrs.display) },
+      });
+    },
+  },
+}));
+
+const displayMath = $nodeSchema('math', () => ({
+  group: 'block',
+  atom: true,
+  selectable: true,
+  attrs: { value: { default: '' }, label: { default: '' } },
+  toDOM: (node) => [
+    'div',
+    {
+      class: 'rich-formula',
+      'data-tex': String(node.attrs.value),
+      'data-label': String(node.attrs.label),
+    },
+  ],
+  parseDOM: [
+    {
+      tag: 'div.rich-formula[data-tex]',
+      getAttrs: (dom) => ({
+        value: dom.getAttribute('data-tex') ?? '',
+        label: dom.getAttribute('data-label') ?? '',
+      }),
+    },
+  ],
+  leafText: (node) => `$$\n${String(node.attrs.value)}\n$$`,
+  parseMarkdown: {
+    match: (node) => node.type === 'math',
+    runner: (state, node, type) => {
+      const math = node as unknown as MathNode;
+      state.addNode(type, { value: math.value, label: math.meta ?? '' });
+    },
+  },
+  toMarkdown: {
+    match: (node) => node.type.name === 'math',
+    runner: (state, node) => {
+      state.addNode('math', undefined, String(node.attrs.value), {
+        meta: String(node.attrs.label) || null,
+      });
+    },
+  },
+}));
+
+// Front matter is YAML, and has no rich form: it is shown, and edited in the Source view.
+const frontMatter = $nodeSchema('frontMatter', () => ({
+  group: 'block',
+  atom: true,
+  selectable: true,
+  attrs: { value: { default: '' } },
+  toDOM: (node) => [
+    'div',
+    { class: 'rich-front-matter', 'data-value': String(node.attrs.value) },
+    ['span', { class: 'rich-note' }, 'Front matter · edit it in Source'],
+    ['pre', {}, String(node.attrs.value)],
+  ],
+  parseDOM: [
+    {
+      tag: 'div.rich-front-matter[data-value]',
+      getAttrs: (dom) => ({ value: dom.getAttribute('data-value') ?? '' }),
+    },
+  ],
+  parseMarkdown: {
+    match: (node) => node.type === 'yaml',
+    runner: (state, node, type) => {
+      state.addNode(type, { value: (node as unknown as YamlNode).value });
+    },
+  },
+  toMarkdown: {
+    match: (node) => node.type.name === 'frontMatter',
+    runner: (state, node) => {
+      state.addNode('yaml', undefined, String(node.attrs.value));
+    },
+  },
+}));
+
+/** A theorem-like block's heading, as the renderer words it: "Lemma (bound)." */
+function theoremHead(label: string): string {
+  const [kind = '', ...rest] = label.split(' ');
+  const name = rest.join(' ').trim();
+  return `${kind.charAt(0).toUpperCase()}${kind.slice(1)}${name ? ` ${name}` : ''}.`;
+}
+
+// A theorem-like block's marker lines stand at its start and end; what is between them
+// is edited as any other text.
+const containerMarker = $nodeSchema('containerMarker', () => ({
+  group: 'block',
+  atom: true,
+  selectable: true,
+  attrs: { value: { default: ':::' }, open: { default: false }, label: { default: '' } },
+  toDOM: (node) => [
+    'div',
+    {
+      class: node.attrs.open ? 'rich-theorem rich-theorem-head' : 'rich-theorem rich-theorem-end',
+      title: String(node.attrs.value),
+      'data-value': String(node.attrs.value),
+      'data-open': String(node.attrs.open),
+      'data-label': String(node.attrs.label),
+    },
+    node.attrs.open ? theoremHead(String(node.attrs.label)) : '',
+  ],
+  parseDOM: [
+    {
+      tag: 'div.rich-theorem[data-value]',
+      getAttrs: (dom) => ({
+        value: dom.getAttribute('data-value') ?? ':::',
+        open: dom.getAttribute('data-open') === 'true',
+        label: dom.getAttribute('data-label') ?? '',
+      }),
+    },
+  ],
+  parseMarkdown: {
+    match: (node) => node.type === 'containerMarker',
+    runner: (state, node, type) => {
+      const marker = node as unknown as ContainerMarkerNode;
+      state.addNode(type, {
+        value: marker.value,
+        open: marker.data.open,
+        label: marker.data.label,
+      });
+    },
+  },
+  toMarkdown: {
+    match: (node) => node.type.name === 'containerMarker',
+    runner: (state, node) => {
+      state.addNode('containerMarker', undefined, String(node.attrs.value), {
+        data: { open: Boolean(node.attrs.open), label: String(node.attrs.label) },
+      });
+    },
+  },
+}));
+
+// Typing a formula between dollars makes it one, as the renderer would read it: no space
+// just inside either dollar.
+const inlineRule = $inputRule(
+  () =>
+    new InputRule(
+      /(?:^|[^\\$])(\$((?:\\.|[^\s\\$])(?:\\.|[^$\n])*?)\$)$/,
+      (state, match, start, end) => {
+        const [whole, written = '', tex = ''] = match;
+        const from = start + whole.length - written.length;
+        if (state.doc.resolve(from).parent.type.spec.code || /\s$/.test(tex)) return null;
+        // Only text may lie between the dollars: another formula there stays its own.
+        if (tex.includes(OBJECT)) return null;
+        const type = state.schema.nodes.inlineMath;
+        return type ? state.tr.replaceWith(from, end, type.create({ value: tex })) : null;
+      },
+    ),
+);
+const displayRule = $inputRule(
+  () =>
+    new InputRule(/^\$\$(.+?)\$\$$/, (state, match, start, end) => {
+      const type = state.schema.nodes.math;
+      if (!type || state.doc.resolve(start).parent.type.name !== 'paragraph') return null;
+      return state.tr.replaceRangeWith(start, end, type.create({ value: (match[1] ?? '').trim() }));
+    }),
+);
+
+const COMMANDS = {
+  bold: toggleStrongCommand,
+  italic: toggleEmphasisCommand,
+  code: toggleInlineCodeCommand,
+  heading: wrapInHeadingCommand,
+  paragraph: turnIntoTextCommand,
+  bullets: wrapInBulletListCommand,
+  numbers: wrapInOrderedListCommand,
+  quote: wrapInBlockquoteCommand,
+} as const;
+
+/** A formula, drawn by the renderer: again when its LaTeX changes, or its go comes. */
+class FormulaView implements NodeView {
+  readonly dom: HTMLElement;
+  private waiting: (() => void) | null = null;
+
+  constructor(
+    private node: ProseNode,
+    private readonly macros: () => MacroSet,
+  ) {
+    this.dom = document.createElement(node.type.name === 'math' ? 'div' : 'span');
+    this.dom.className = 'rich-formula';
+    this.draw();
+  }
+
+  private draw(): void {
+    this.waiting?.();
+    this.waiting = null;
+    const { node } = this;
+    const block = node.type.name === 'math';
+    const tex = String(node.attrs.value);
+    this.dom.dataset.tex = tex;
+    if (block) this.dom.dataset.label = String(node.attrs.label);
+    else this.dom.dataset.display = String(node.attrs.display);
+    const { html, unfinished } = renderFormulaAlone(
+      {
+        tex,
+        display: block || Boolean(node.attrs.display),
+        label: block ? String(node.attrs.label) : '',
+      },
+      this.macros(),
+    );
+    // markdown.ts's HTML, which escapes all of the formula and is what every text shows.
+    this.dom.innerHTML = html;
+    if (unfinished) this.waiting = whenMathTime(() => this.draw());
+  }
+
+  update(node: ProseNode): boolean {
+    if (node.type !== this.node.type) return false;
+    const changed = !node.sameMarkup(this.node);
+    this.node = node;
+    if (changed) this.draw();
+    return true;
+  }
+
+  ignoreMutation(): boolean {
+    return true;
+  }
+
+  destroy(): void {
+    this.waiting?.();
+  }
+}
+
+/**
+ * A document without its blank paragraphs, which Markdown cannot say: the paragraph a
+ * new line opens is in the editor before anything is typed in it, and in the source only
+ * once it holds text. A list item keeps its first paragraph, which it must have, and
+ * nothing is left without a block.
+ */
+function solid(node: ProseNode): ProseNode {
+  if (node.isTextblock || node.isLeaf || node.type.name === 'table') return node;
+  const kept: ProseNode[] = [];
+  let changed = false;
+  node.forEach((child, _offset, index) => {
+    const blank = child.type.name === 'paragraph' && child.content.size === 0;
+    if (blank && !(node.type.name === 'list_item' && index === 0)) {
+      changed = true;
+      return;
+    }
+    const next = solid(child);
+    if (next !== child) changed = true;
+    kept.push(next);
+  });
+  if (!changed || (kept.length === 0 && node.type.name !== 'doc')) return node;
+  return node.copy(Fragment.fromArray(kept));
+}
+
+/**
+ * A document without the spaces Markdown does not keep: those that end a block or a
+ * line of one, and those that begin the next line. Typing puts one there before the
+ * word that follows it, and the source that holds it reads without it.
+ */
+function unpadded(node: ProseNode): ProseNode {
+  if (node.isLeaf || node.type.spec.code) return node;
+  if (!node.isTextblock) {
+    const children: ProseNode[] = [];
+    let changed = false;
+    node.forEach((child) => {
+      const next = unpadded(child);
+      if (next !== child) changed = true;
+      children.push(next);
+    });
+    return changed ? node.copy(Fragment.fromArray(children)) : node;
+  }
+  const soft = (item: ProseNode | null) => item?.type.name === 'hardbreak' && item.attrs.isInline;
+  const kept: ProseNode[] = [];
+  let changed = false;
+  node.forEach((child, _offset, index) => {
+    if (!child.isText) {
+      kept.push(child);
+      return;
+    }
+    let text = child.text ?? '';
+    if (index === 0 || soft(node.child(index - 1))) text = text.replace(/^[ \t]+/, '');
+    if (index === node.childCount - 1 || soft(node.child(index + 1)))
+      text = text.replace(/[ \t]+$/, '');
+    if (text === child.text) kept.push(child);
+    else {
+      changed = true;
+      if (text) kept.push(child.type.schema.text(text, child.marks));
+    }
+  });
+  return changed ? node.copy(Fragment.fromArray(kept)) : node;
+}
+
+interface Read {
+  tree: Root;
+  doc: ProseNode;
+  dialect: Dialect;
+}
+
+/** A document and the source that reads as it, with where each character lies. */
+interface Settled {
+  doc: ProseNode;
+  source: string;
+  map: PassageMap | null;
+}
+
+/**
+ * Text typed since the document last settled: in the settled document it replaces the
+ * range `from` to `to`, which lies within one stretch of text, and in the settled source
+ * the same characters, `start` to `end`.
+ */
+interface Typed {
+  from: number;
+  to: number;
+  start: number;
+  end: number;
+  text: string;
+}
+
+/** A transaction that only puts text in place of a range, as typing and erasing do. */
+function textChange(transaction: Transaction): { from: number; to: number; text: string } | null {
+  const step = transaction.steps.length === 1 ? transaction.steps[0] : null;
+  if (!(step instanceof ReplaceStep)) return null;
+  const { slice } = step;
+  if (slice.openStart !== 0 || slice.openEnd !== 0) return null;
+  let text = '';
+  let plain = true;
+  slice.content.forEach((node) => {
+    if (node.isText) text += node.text ?? '';
+    else plain = false;
+  });
+  return plain ? { from: step.from, to: step.to, text } : null;
+}
+
+/** How long typing rests before what was typed is checked against the source. */
+const SETTLE_AFTER = 250;
+/** The longest that typing goes on unchecked. */
+const SETTLE_WITHIN = 2000;
+
+/** Open the Rich view on `initial` in `root`. */
+export async function createRichEditor(
+  root: HTMLElement,
+  initial: string,
+  callbacks: RichCallbacks,
+): Promise<RichEditor> {
+  let source = initial;
+  // Until the view stands: its plugins' first transactions are no edits of the user's.
+  let replacing = true;
+  let editable = true;
+  const reading: Reading = { dialect: null };
+
+  // The renderer's own reading of each text goes before the parse that takes it.
+  const dialect = $remark(
+    'documentDialect',
+    () =>
+      function attach(this: Processor) {
+        const data = this.data();
+        (data.micromarkExtensions ??= []).push(
+          gfmTable(),
+          gfmStrikethrough({ singleTilde: false }),
+          dialectSyntax(reading),
+        );
+        (data.fromMarkdownExtensions ??= []).push(
+          gfmTableFromMarkdown(),
+          gfmStrikethroughFromMarkdown(),
+          dialectFromMarkdown(reading),
+        );
+        (data.toMarkdownExtensions ??= []).push(
+          gfmTableToMarkdown(),
+          gfmStrikethroughToMarkdown(),
+          dialectToMarkdown,
+        );
+        const parse = this.parser;
+        if (parse === undefined) throw new Error('the Markdown parser is not set up');
+        this.parser = (document, file) => {
+          reading.dialect = readDialect(document);
+          return parse(document, file);
+        };
+      },
+  );
+
+  const formulaView = (node: ProseNode): NodeView => new FormulaView(node, callbacks.macros);
+
+  const editor = Editor.make()
+    .config((ctx) => {
+      ctx.set(rootCtx, root);
+      ctx.set(defaultValueCtx, initial);
+      ctx.set(editorViewOptionsCtx, {
+        attributes: {
+          class: 'markdown',
+          role: 'textbox',
+          'aria-label': 'Rich document editor',
+          'aria-multiline': 'true',
+          spellcheck: 'true',
+        },
+        editable: () => editable,
+        dispatchTransaction(this: EditorView, transaction) {
+          dispatch(this, transaction);
+        },
+        // What stands between a theorem-like block's marker lines is set off as its body.
+        decorations(state) {
+          const marks: Decoration[] = [];
+          let depth = 0;
+          state.doc.forEach((node, offset) => {
+            if (node.type.name === 'containerMarker') depth += node.attrs.open ? 1 : depth ? -1 : 0;
+            else if (depth > 0)
+              marks.push(
+                Decoration.node(offset, offset + node.nodeSize, { class: 'rich-in-theorem' }),
+              );
+          });
+          return marks.length ? DecorationSet.create(state.doc, marks) : DecorationSet.empty;
+        },
+        handleDOMEvents: {
+          dblclick(view, event) {
+            const target = event.target instanceof Element ? event.target : null;
+            const formula = target?.closest('.rich-formula');
+            if (!formula) return false;
+            const position = view.posAtDOM(formula, 0);
+            const node = view.state.doc.nodeAt(position);
+            if (!node || !FORMULAS.has(node.type.name)) return false;
+            event.preventDefault();
+            view.dispatch(
+              view.state.tr.setSelection(NodeSelection.create(view.state.doc, position)),
+            );
+            callbacks.onEquation();
+            return true;
+          },
+        },
+      });
+    })
+    // A blank paragraph is no Markdown: the preset would write one as `<br />`, which
+    // the renderer shows as text. Images and links are replaced by their inert forms.
+    // Headings get no anchor names here: nothing links to them, and a document that is
+    // read again must equal the one being edited.
+    .use(
+      without(commonmark, remarkPreserveEmptyLinePlugin, imageSchema, linkSchema, [
+        syncHeadingIdPlugin,
+      ]),
+    )
+    .use(inertImage)
+    .use(inertLink)
+    // Of GitHub's additions, only the renderer's: tables and strikethrough.
+    .use(
+      [
+        tableSchema,
+        tableHeaderRowSchema,
+        tableRowSchema,
+        tableHeaderSchema,
+        tableCellSchema,
+        strikethroughAttr,
+        strikethroughSchema,
+        insertTableInputRule,
+        strikethroughInputRule,
+        tablePasteRule,
+        strikethroughKeymap,
+        tableKeymap,
+        tableCommands,
+        keepTableAlignPlugin,
+        autoInsertSpanPlugin,
+        tableEditingPlugin,
+      ].flat(),
+    )
+    .use(history)
+    .use(dialect)
+    .use(inlineMath)
+    .use(displayMath)
+    .use(frontMatter)
+    .use(containerMarker)
+    .use($view(inlineMath.node, () => formulaView))
+    .use($view(displayMath.node, () => formulaView))
+    .use(inlineRule)
+    .use(displayRule);
+  await editor.create();
+
+  const view = editor.ctx.get(editorViewCtx);
+  const schema = editor.ctx.get(schemaCtx);
+  const remark = editor.ctx.get(remarkCtx);
+  const serialize = editor.ctx.get(serializerCtx);
+
+  /** The last few texts read: a check reads the text before an edit, and the one after. */
+  const reads = new Map<string, Read>();
+  function read(text: string): Read {
+    let found = reads.get(text);
+    if (found) {
+      reads.delete(text);
+    } else {
+      const tree = remark.parse(text) as Root;
+      if (reading.dialect === null) throw new Error('the document was not read');
+      // The tree as parsed keeps each character's place; the preset's own passes, which
+      // rewrite it, run on a copy.
+      const shown = remark.runSync(structuredClone(tree), text) as MarkdownNode;
+      const state = new ParserState(schema);
+      state.next(shown);
+      found = { tree, doc: state.toDoc(), dialect: reading.dialect };
+      if (reads.size >= 4) reads.delete(reads.keys().next().value!);
+    }
+    reads.set(text, found);
+    return found;
+  }
+
+  const spelled = new WeakMap<ProseNode, string>();
+  /** The editor's own spelling of a document, without its blank paragraphs. */
+  function serialized(doc: ProseNode): string {
+    let text = spelled.get(doc);
+    if (text === undefined) {
+      text = serialize(solid(doc));
+      spelled.set(doc, text);
+    }
+    return text;
+  }
+
+  /**
+   * Whether `text` reads as `doc`. Markdown spells one document in many ways, so a
+   * candidate is judged by what it reads as, not by how it is written: as the document
+   * itself, or as what the document's own spelling reads as.
+   */
+  function readsAs(text: string, doc: ProseNode): boolean {
+    const got = read(text).doc;
+    const held = solid(doc);
+    if (got.eq(held) || unpadded(got).eq(unpadded(held))) return true;
+    const own = serialized(doc);
+    return text === own || got.eq(read(own).doc);
+  }
+
+  let settled: Settled = { doc: view.state.doc, source, map: null };
+  let typed: Typed | null = null;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let typingSince = 0;
+
+  function settledMap(): PassageMap {
+    settled.map ??= passageMap(settled.doc, read(settled.source).tree, settled.source);
+    return settled.map;
+  }
+
+  /**
+   * The source for `next`, made from `before`, which `from` reads as: the smallest change
+   * that can be proved, or null. Three ways are tried (sourceMap.ts), and a candidate is
+   * taken only when it reads as `next`, whatever it leaves as written.
+   */
+  function rewrite(
+    before: ProseNode,
+    next: ProseNode,
+    from: string,
+    map: PassageMap,
+  ): string | null {
+    const previous = serialized(before);
+    const current = serialized(next);
+    if (previous === current) return from;
+    const taken = (candidate: string | null): candidate is string =>
+      candidate !== null && readsAs(candidate, next);
+    let value: string | null = null;
+    const start = before.content.findDiffStart(next.content);
+    const end = before.content.findDiffEnd(next.content);
+    if (start !== null && end) {
+      const overlap = Math.max(0, start - Math.min(end.a, end.b));
+      const a = end.a + overlap;
+      const b = end.b + overlap;
+      if (
+        before.resolve(start).sameParent(before.resolve(a)) &&
+        next.resolve(start).sameParent(next.resolve(b))
+      ) {
+        // Text changed within one block: the same characters change in the source.
+        const left = map.sourcePoint(start);
+        const right = map.sourcePoint(a);
+        const text = next.textBetween(start, b, '\n', '\0');
+        if (left !== null && right !== null && !text.includes('\0'))
+          value = from.slice(0, left) + text + from.slice(right);
+      }
+    }
+    if (!taken(value)) value = projectEdit(previous, current, from);
+    if (!taken(value))
+      value = replaceChangedBlocks(from, read(from).tree, solid(before), solid(next), serialized);
+    return taken(value) ? value : null;
+  }
+
+  const REFUSED = 'This change needs the Source view, to keep the Markdown around it as written.';
+
+  /**
+   * Check what was typed since the document settled: the source must read as the
+   * document. Where it does not, as when a typed `*` would begin emphasis, the source is
+   * made again from the settled one; and where that cannot be proved either, the
+   * document goes back to the settled one, and the text typed is given back in the error.
+   */
+  function settle(): boolean {
+    if (timer !== null) clearTimeout(timer);
+    timer = null;
+    if (typed === null) return true;
+    const pending = typed;
+    typed = null;
+    const doc = view.state.doc;
+    let value: string | null = source;
+    if (!readsAs(value, doc)) value = rewrite(settled.doc, doc, settled.source, settledMap());
+    if (value === null) {
+      source = settled.source;
+      replacing = true;
+      try {
+        const { tr } = view.state;
+        view.updateState(
+          view.state.apply(tr.replaceWith(0, doc.content.size, settled.doc.content)),
+        );
+      } finally {
+        replacing = false;
+      }
+      settled = { doc: view.state.doc, source, map: null };
+      callbacks.onChange(source);
+      callbacks.onError(`${REFUSED} Not kept: “${pending.text}”.`);
+      return false;
+    }
+    if (value !== source) {
+      source = value;
+      callbacks.onChange(source);
+    }
+    settled = { doc, source, map: null };
+    return true;
+  }
+
+  /** Take a change of text as typed, if it joins what is being typed or begins it. */
+  function type(change: { from: number; to: number; text: string }): boolean {
+    let from = change.from;
+    let to = change.to;
+    let text = change.text;
+    if (typed !== null) {
+      // In the document as it is now, the typed text lies from `head` to `tail`.
+      const head = typed.from;
+      const tail = typed.from + typed.text.length;
+      if (change.to < head || change.from > tail) return false;
+      from = Math.min(change.from, head);
+      to = change.to > tail ? typed.to + (change.to - tail) : typed.to;
+      text =
+        typed.text.slice(0, Math.max(0, change.from - head)) +
+        change.text +
+        typed.text.slice(Math.max(0, Math.min(typed.text.length, change.to - head)));
+    }
+    const span = settledMap().sourceSpan(from, to);
+    if (span === null) return false;
+    typed = { from, to, start: span.start, end: span.end, text };
+    source = settled.source.slice(0, span.start) + text + settled.source.slice(span.end);
+    return true;
+  }
+
+  function dispatch(shown: EditorView, transaction: Transaction): void {
+    const prior = shown.state;
+    if (!transaction.docChanged || replacing) {
+      shown.updateState(prior.apply(transaction));
+      if (transaction.selectionSet) callbacks.onSelect();
+      return;
+    }
+    // Typing is taken at once, and checked when it rests (`settle`).
+    const change = textChange(transaction);
+    if (change !== null) {
+      if (
+        typed !== null &&
+        (change.to < typed.from || change.from > typed.from + typed.text.length)
+      )
+        if (!settle()) return;
+      const began = typed === null;
+      if (type(change)) {
+        shown.updateState(prior.apply(transaction));
+        callbacks.onChange(source);
+        const now = performance.now();
+        if (began) typingSince = now;
+        if (timer !== null) clearTimeout(timer);
+        if (now - typingSince > SETTLE_WITHIN) settle();
+        else timer = setTimeout(settle, SETTLE_AFTER);
+        callbacks.onSelect();
+        return;
+      }
+    }
+    // Any other change is written at once, from a settled document.
+    if (!settle()) return;
+    const next = prior.apply(transaction);
+    const value = rewrite(prior.doc, next.doc, source, settledMap());
+    if (value === null || value.length > MAX_RICH_SOURCE) {
+      // The edit is not kept; what the browser already drew of it is drawn over.
+      shown.updateState(prior);
+      callbacks.onError(
+        value === null
+          ? REFUSED
+          : `The Rich view edits at most ${MAX_RICH_SOURCE.toLocaleString()} characters.`,
+      );
+      return;
+    }
+    shown.updateState(next);
+    settled = { doc: next.doc, source: value, map: null };
+    if (value !== source) {
+      source = value;
+      callbacks.onChange(source);
+    }
+    callbacks.onSelect();
+  }
+
+  // The view stands: what its plugins made of the first text is the settled document.
+  settled = { doc: view.state.doc, source, map: null };
+  replacing = false;
+
+  return {
+    setSource(value) {
+      if (value === source) return;
+      if (timer !== null) clearTimeout(timer);
+      timer = null;
+      typed = null;
+      const { doc } = read(value);
+      replacing = true;
+      try {
+        const options = editor.ctx.get(editorStateOptionsCtx);
+        const plugins = editor.ctx.get(prosePluginsCtx);
+        view.updateState(EditorState.create(options({ schema, doc, plugins })));
+      } finally {
+        replacing = false;
+      }
+      source = value;
+      settled = { doc: view.state.doc, source, map: null };
+    },
+    flush() {
+      settle();
+    },
+    selection() {
+      const { from, to, empty } = view.state.selection;
+      if (empty || !settle()) return null;
+      return settledMap().sourceRange(from, to);
+    },
+    selectRange(start, end) {
+      if (!settle()) return;
+      const map = settledMap();
+      const { doc, tr } = view.state;
+      if (start === end) {
+        // A caret: after the character before it, or before the one after.
+        const at = map.richRange(start - 1, start)?.to ?? map.richRange(start, start + 1)?.from;
+        if (at !== undefined)
+          view.dispatch(tr.setSelection(TextSelection.near(doc.resolve(at))).scrollIntoView());
+        return;
+      }
+      const range = map.richRange(start, end);
+      if (!range) return;
+      const node = doc.nodeAt(range.from);
+      const whole = node?.isAtom && !node.isText && node.nodeSize === range.to - range.from;
+      const selection = whole
+        ? NodeSelection.create(doc, range.from)
+        : TextSelection.between(doc.resolve(range.from), doc.resolve(range.to));
+      view.dispatch(tr.setSelection(selection).scrollIntoView());
+    },
+    format(name, level) {
+      editor.action(callCommand(COMMANDS[name].key, name === 'heading' ? (level ?? 2) : undefined));
+      view.focus();
+    },
+    equation() {
+      const selection = view.state.selection;
+      const node = selection instanceof NodeSelection ? selection.node : null;
+      if (!node || !FORMULAS.has(node.type.name)) return null;
+      return {
+        value: String(node.attrs.value),
+        display: node.type.name === 'math' || Boolean(node.attrs.display),
+      };
+    },
+    insertEquation(value, display) {
+      const type = view.state.schema.nodes[display ? 'math' : 'inlineMath'];
+      if (!type) return;
+      view.dispatch(
+        view.state.tr.replaceSelectionWith(type.create({ value: value.trim() })).scrollIntoView(),
+      );
+      view.focus();
+    },
+    insertText(text) {
+      // A character at a time, through the rules typing goes through.
+      for (const character of text) {
+        const { from, to } = view.state.selection;
+        const made = () => view.state.tr.insertText(character, from, to);
+        const handled = view.someProp('handleTextInput', (handle) =>
+          handle(view, from, to, character, made),
+        );
+        if (!handled) view.dispatch(made().scrollIntoView());
+      }
+    },
+    setEditable(next) {
+      editable = next;
+      view.setProps({ editable: () => editable });
+    },
+    fidelity() {
+      settle();
+      const { tree, dialect: found } = read(source);
+      let whole = 0;
+      const walk = (node: { type: string; children?: unknown[]; position?: Root['position'] }) => {
+        const start = node.position?.start.offset;
+        if (FORMULAS.has(node.type) && start !== undefined) {
+          const placed = found.spans.get(start) ?? found.blocks.get(start);
+          if (placed?.end === node.position?.end.offset) whole += 1;
+        }
+        for (const child of node.children ?? []) walk(child as Parameters<typeof walk>[0]);
+      };
+      walk(tree);
+      return { formulas: found.formulas.length, differing: found.formulas.length - whole };
+    },
+    focus() {
+      view.focus();
+    },
+    destroy() {
+      if (timer !== null) clearTimeout(timer);
+      timer = null;
+      return editor.destroy().then(() => undefined);
+    },
+  };
+}
