@@ -155,10 +155,7 @@ it('keeps document drafts across switching, closing and reopening tabs even with
   root.querySelector<HTMLButtonElement>('.document-card')!.click();
   await settle();
   const firstId = root.querySelector('.document-tabs [role="tab"][aria-selected="true"]')!.id;
-  [...root.querySelectorAll<HTMLButtonElement>('.document-actions button')]
-    .find((el) => el.textContent === 'Edit')!
-    .click();
-  await settle();
+  // The document opens in its editor; its Markdown is the draft.
   const draft = root.querySelector<HTMLTextAreaElement>('[aria-label="Markdown draft"]')!;
   draft.value = 'Unsaved $x^2$';
   draft.dispatchEvent(new Event('input', { bubbles: true }));
@@ -202,22 +199,15 @@ const modeButton = (root: HTMLElement, name: string) =>
     (button) => button.textContent === name,
   )!;
 
-it('gives editing the full document view and restores reading without losing the draft', async () => {
+it('opens a document in its editor and restores reading without losing the draft', async () => {
   documentDrafts.clear('p1:doc-a');
   localStorage.removeItem('document-editor-mode');
   const root = await render();
   root.querySelector<HTMLButtonElement>('.document-card')!.click();
   await settle();
-  expect(root.querySelector('.document-reading')?.textContent).toContain('Notebook text');
-
-  const edit = [...root.querySelectorAll<HTMLButtonElement>('.document-actions button')].find(
-    (button) => button.textContent === 'Edit',
-  )!;
-  edit.click();
-  await settle();
+  // The document opens to write on, in the Rich view, with no reading view beside it.
   expect(root.querySelector('.document-reading')).toBeNull();
   expect(root.querySelector('.document-workspace')?.classList.contains('editing')).toBe(true);
-  // Edit opens the whole document to write on, in the Rich view.
   expect(modeButton(root, 'Rich').getAttribute('aria-pressed')).toBe('true');
   const rich = await shown(() =>
     root.querySelector<HTMLElement>('[aria-label="Rich document editor"]'),
@@ -235,13 +225,14 @@ it('gives editing the full document view and restores reading without losing the
   draft.dispatchEvent(new Event('input', { bubbles: true }));
   await settle();
 
-  const comments = [...root.querySelectorAll<HTMLButtonElement>('.document-actions button')].find(
-    (button) => button.textContent === 'Done editing',
-  )!;
-  comments.click();
+  const action = (name: string) =>
+    [...root.querySelectorAll<HTMLButtonElement>('.document-actions button')].find(
+      (button) => button.textContent === name,
+    )!;
+  action('Reading view').click();
   await settle();
   expect(root.querySelector('.document-reading')?.textContent).toContain('Notebook text');
-  edit.click();
+  action('Edit').click();
   await settle();
   expect(root.querySelector('[aria-label="Markdown draft"]')).toBe(draft);
   expect(draft.value).toBe('Unsaved source');
@@ -255,4 +246,5 @@ it('gives editing the full document view and restores reading without losing the
   expect(root.querySelector('[aria-label="Rich document editor"]')?.textContent).toContain(
     'Unsaved source',
   );
+  documentDrafts.clear('p1:doc-a');
 });

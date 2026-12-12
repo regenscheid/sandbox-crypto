@@ -18,9 +18,15 @@
 </script>
 
 <script lang="ts">
-  import { onDestroy, untrack } from 'svelte';
+  import { mount, onDestroy, unmount, untrack } from 'svelte';
+  import {
+    placeRevision,
+    selectionAnchor,
+    threadMark,
+    type CommentMark,
+  } from '../editor/commentMarks';
   import type { RichEditor } from '../editor/richEditor';
-  import { api, type DocumentRevision, type DocumentChange } from '../lib/api';
+  import { api, type CommentThread, type DocumentRevision, type DocumentChange } from '../lib/api';
   import { describeAuthor } from '../lib/authors';
   import {
     documentAction,
@@ -29,7 +35,9 @@
     saved,
     startDraft,
   } from '../lib/documentEdit';
+  import type { ReaderAnchor } from '../lib/documentSelection';
   import { documentDrafts } from '../lib/drafts';
+  import { chartOf, chartPaths, imagePin } from '../lib/figureRefs';
   import { macroSet } from '../lib/macros';
   import Markdown from '../lib/Markdown.svelte';
   import { guardedWrite } from '../lib/mutation';
@@ -48,6 +56,8 @@
   import { visible } from '../lib/text';
   import ConfirmText from './ConfirmText.svelte';
   import ErrorMessage from './ErrorMessage.svelte';
+  import FigureChart from './FigureChart.svelte';
+  import FigureRef from './FigureRef.svelte';
   import HiddenBanner from './HiddenBanner.svelte';
   let {
     projectId,
@@ -56,14 +66,38 @@
     request = null,
     consumeRequest = () => {},
     close = () => {},
+    auto = false,
+    adopted = () => {},
+    dirty = $bindable(false),
+    comment = null,
+    threads = [],
+    activeThread = null,
+    shownThread = null,
+    onthread = () => {},
   }: {
     projectId: string;
     found: DocumentRevision;
     refreshed: () => void;
     request?: EditRequest | null;
     consumeRequest?: () => void;
-    /** Back to reading: after a save, a discard or a cancelled confirmation. */
+    /** Back to reading: after a cancelled confirmation, or a discard that was asked for. */
     close?: () => void;
+    /** Open on the whole document whenever no draft is open: the page lands here. */
+    auto?: boolean;
+    /** The revision a save made, read again: the page may show it without reading it. */
+    adopted?: (fresh: DocumentRevision) => void;
+    /** Whether the draft differs from the revision it was made from. */
+    dirty?: boolean;
+    /** Make a comment on an anchor; `ask` addresses it to the document's agent. */
+    comment?: ((anchor: ReaderAnchor, ask: boolean) => void) | null;
+    /** The comment threads on the revision shown, to mark their text in the Rich view. */
+    threads?: readonly CommentThread[];
+    /** The thread being read, marked more strongly. */
+    activeThread?: string | null;
+    /** A thread to bring into view in the Rich view, each time it is asked for. */
+    shownThread?: { id: string; asked: number } | null;
+    /** The user chose marked text in the Rich view. */
+    onthread?: (id: string) => void;
   } = $props();
   const id = $derived(found.document.document_id);
   const scope = $derived(`${projectId}:${id}`);
@@ -77,6 +111,30 @@
   let reason = $state(restored?.reason ?? '');
   let block = $state<string | null>(restored?.block ?? null);
   let retained = $state(restored?.retained ?? '');
+  /** The text of the revision the draft was made from, when this page has read it. */
+  let baseText = $state<string | null>(
+    restored === null || restored.base === initial.revision.number ? initial.text : null,
+  );
+  /** The revision a save here made, until the page shows it too. */
+  let adoptedRevision = $state.raw<DocumentRevision | null>(null);
+  /** Nothing changed yet: the draft is its revision's text, to follow that revision. */
+  const pristine = $derived(
+    open && block === null && retained === '' && baseText !== null && text === baseText,
+  );
+  $effect(() => {
+    dirty = open && !pristine;
+  });
+  /** The revision the draft is the text of, with its block map: comments anchor in it. */
+  const anchored = $derived.by(() => {
+    if (!pristine) return null;
+    if (found.revision.number === base && found.text === text) return found;
+    return adoptedRevision?.revision.number === base && adoptedRevision.text === text
+      ? adoptedRevision
+      : null;
+  });
+  const placement = $derived(anchored ? placeRevision(anchored) : null);
+  /** Where the toolbar for selected text shows, in the Rich view; null hides it. */
+  let selectionAt = $state<{ top: number; left: number } | null>(null);
   /** The view of the draft: to write on, its Markdown, both, or as it will read. */
   let mode = $state<EditorMode>(readMode());
   /** The Rich view, once its code has loaded and it stands on the draft. */
@@ -135,7 +193,7 @@
       consumeRequest();
       if (asked.kind === 'promote' || asked.kind === 'revert') void ask(asked.kind);
       // A draft in progress is kept: the request shows it instead of starting another.
-      else if (!open && editable) begin(asked.kind === 'block' ? asked.block : null);
+      else if ((!open || pristine) && editable) begin(asked.kind === 'block' ? asked.block : null);
     });
   });
   async function ask(action: 'promote' | 'revert') {
@@ -154,7 +212,25 @@
     }
   }
   $effect(() => {
-    if (open) persisted = documentDrafts.save(scope, { base, text, reason, block, retained });
+    if (!open) return;
+    // An untouched draft is kept nowhere: it is the document, and follows it.
+    if (pristine) {
+      documentDrafts.clear(scope);
+      persisted = true;
+    } else persisted = documentDrafts.save(scope, { base, text, reason, block, retained });
+  });
+  // The page lands in the editor: the whole document opens when no draft is open.
+  $effect(() => {
+    if (!auto || open || confirming !== null || busy || !editable) return;
+    untrack(() => begin(null, false));
+  });
+  // An untouched draft follows the document: a newer revision is shown as it comes.
+  $effect(() => {
+    const next = found;
+    untrack(() => {
+      if (!open || next.revision.number === base) return;
+      if (pristine && next.revision.number === next.document.head) begin(null, false);
+    });
   });
 
   // The Rich view opens when first shown: its code is a part of the app loaded then.
@@ -175,9 +251,28 @@
           },
           onSelect() {
             side = 'rich';
+            placeSelectionTools();
           },
           onEquation: editEquation,
           macros: () => macros,
+          onThread: (thread) => onthread(thread),
+          figure(path, nth, alt) {
+            // A block's draft counts its images from its own start, not the document's.
+            const pin = block === null ? imagePin(found.pins ?? [], path, nth) : null;
+            if (!pin) return null;
+            return (place) => {
+              const shown = mount(FigureRef, { target: place, props: { projectId, pin, alt } });
+              return () => void unmount(shown);
+            };
+          },
+          chart(source, earlier) {
+            if (block !== null || chartPaths(source).length === 0) return null;
+            const chart = chartOf(found.pins ?? [], source, earlier);
+            return (place) => {
+              const shown = mount(FigureChart, { target: place, props: { projectId, chart } });
+              return () => void unmount(shown);
+            };
+          },
         }),
       )
       .then((made) => {
@@ -235,6 +330,68 @@
     }, 1000);
     return () => clearTimeout(timer);
   });
+  // The text of comment threads is marked while the draft is the revision they are on.
+  const marks = $derived.by((): CommentMark[] => {
+    const place = placement;
+    if (!place) return [];
+    return threads.flatMap((thread) => threadMark(place, thread) ?? []);
+  });
+  $effect(() => {
+    const editor = rich;
+    const list = marks;
+    const active = activeThread;
+    void text;
+    if (!editor || !showsRich) return;
+    // After the draft is shown there: the marks are places in that text.
+    queueMicrotask(() => {
+      if (shownInRich === untrack(() => text)) editor.setMarks(list, active);
+    });
+  });
+  $effect(() => {
+    const asked = shownThread;
+    const editor = rich;
+    if (!asked || !editor) return;
+    const mark = untrack(() => marks).find((item) => item.id === asked.id);
+    if (mark) editor.selectRange(mark.start, mark.end, true);
+  });
+  /** Show the tools for selected text beside it, when a comment can be made on it. */
+  function placeSelectionTools() {
+    const pane = richHost;
+    const selection = window.getSelection();
+    if (!comment || !pane || !selection || selection.isCollapsed || selection.rangeCount === 0) {
+      selectionAt = null;
+      return;
+    }
+    const range = selection.getRangeAt(0);
+    if (!pane.contains(range.commonAncestorContainer)) {
+      selectionAt = null;
+      return;
+    }
+    const box = range.getBoundingClientRect();
+    const frame = pane.getBoundingClientRect();
+    selectionAt = {
+      top: box.bottom - frame.top + pane.scrollTop + 6,
+      left: Math.max(4, Math.min(box.left - frame.left, frame.width - 250)),
+    };
+  }
+  /** A comment on the selected text: on a saved revision, so the draft is saved first. */
+  async function commentOn(ask: boolean) {
+    const editor = rich;
+    if (!editor || !comment) return;
+    selectionAt = null;
+    if (!pristine) {
+      await save();
+      if (!pristine) return;
+    }
+    const range = editor.selection();
+    const place = placement;
+    const anchor = range && place ? selectionAnchor(place, range) : null;
+    if (!anchor) {
+      richNotice = 'Select text within one block to comment on it.';
+      return;
+    }
+    comment(anchor, ask);
+  }
   // A draft that ends takes its Rich view with it; the next one opens its own.
   $effect(() => {
     if (open) return;
@@ -293,9 +450,10 @@
     if (target === 'rich') rich?.insertEquation(tex, display);
     else if (target === 'source') write(equationSource(edited(), tex, display));
   }
-  function begin(selectedBlock: string | null) {
+  function begin(selectedBlock: string | null, focus = true) {
     // The whole new draft: an earlier resolution's retained text does not carry over.
     ({ base, text, reason, block, retained } = startDraft(found, selectedBlock, ''));
+    baseText = found.text;
     preview = text;
     current = null;
     result = null;
@@ -303,7 +461,7 @@
     // Editing replaces a move or restore the user was asked to confirm.
     confirming = null;
     open = true;
-    if (view === 'source') queueMicrotask(() => field?.focus());
+    if (focus && view === 'source') queueMicrotask(() => field?.focus());
   }
   async function save() {
     // What was typed in the Rich view is checked against the Markdown before it is sent.
@@ -323,9 +481,16 @@
       );
       if (saved(result)) {
         documentDrafts.clear(scope);
-        open = false;
+        result = null;
+        current = null;
+        // The editor stays, on the revision now current: its text is what the server
+        // kept, which may write a formula's delimiters otherwise than the draft did.
+        const fresh = await api.document(projectId, id);
+        adoptedRevision = fresh;
+        ({ base, text, reason, block, retained } = startDraft(fresh, null, ''));
+        baseText = fresh.text;
+        adopted(fresh);
         refreshed();
-        close();
       } else current = await api.document(projectId, id);
     } catch (caught) {
       error = caught;
@@ -347,6 +512,7 @@
       { base, text, reason, block, retained },
       current,
     ));
+    baseText = current.text;
     result = null;
   }
   async function action(action: 'promote' | 'revert') {
@@ -373,7 +539,8 @@
     result = null;
     current = null;
     retained = '';
-    close();
+    // Where the page lands in the editor, the document opens again as it is saved.
+    if (!auto) close();
   }
   function wholeSource() {
     if (text !== (editedBlock?.source ?? '') && !confirm('Discard the changes to this block?'))
@@ -525,6 +692,29 @@
         {#if view === 'split'}<span class="pane-label">Document</span>{/if}
         <div class="rich-editor" bind:this={richHost}>
           {#if rich === null}<p class="muted rich-loading">Opening the Rich view…</p>{/if}
+          {#if selectionAt && comment}
+            <div
+              class="selection-tools"
+              role="toolbar"
+              aria-label="Selected text"
+              style:top={`${selectionAt.top}px`}
+              style:left={`${selectionAt.left}px`}
+            >
+              <button
+                type="button"
+                class="primary"
+                disabled={busy}
+                onmousedown={(event) => event.preventDefault()}
+                onclick={() => void commentOn(false)}
+                >{pristine ? 'Comment' : 'Save and comment'}</button
+              ><button
+                type="button"
+                disabled={busy}
+                onmousedown={(event) => event.preventDefault()}
+                onclick={() => void commentOn(true)}>Ask the agent</button
+              >
+            </div>
+          {/if}
         </div>
       </div>
       <label class="write-pane" hidden={!showsSource}
@@ -741,7 +931,34 @@
     flex-direction: column;
     min-width: 0;
   }
+  .selection-tools {
+    position: absolute;
+    z-index: 6;
+    display: flex;
+    gap: 2px;
+    padding: 4px;
+    border-radius: 8px;
+    background: var(--primary);
+    box-shadow: 0 4px 12px rgb(23 52 72 / 25%);
+  }
+  .selection-tools button {
+    min-height: 28px;
+    padding: 0 10px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--on-primary);
+    font-size: 13px;
+    white-space: nowrap;
+  }
+  .selection-tools button:hover:not(:disabled) {
+    background: rgb(255 255 255 / 15%);
+  }
+  .selection-tools button.primary {
+    background: var(--accent);
+  }
   .rich-editor {
+    position: relative;
     flex: 1 1 auto;
     min-height: 24rem;
     border: 1px solid var(--border);

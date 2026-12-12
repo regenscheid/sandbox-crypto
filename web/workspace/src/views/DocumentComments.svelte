@@ -21,7 +21,16 @@
     requestedSession = null,
     consumeAnchor,
     collapse = null,
+    listed = null,
+    focused = null,
+    show = null,
   }: {
+    /** Told the threads read so far, whenever they change: the editor marks their text. */
+    listed?: ((threads: CommentThread[]) => void) | null;
+    /** The thread whose text was chosen in the document. */
+    focused?: string | null;
+    /** Bring a thread's text into view in the document, where the page can. */
+    show?: ((thread: CommentThread) => void) | null;
     projectId: string;
     found: DocumentRevision;
     requestedAnchor?: ReaderAnchor | null;
@@ -100,6 +109,17 @@
         sessionsError = null;
       })
       .catch((caught) => (sessionsError = caught));
+  });
+  $effect(() => {
+    const items = [...threads.items];
+    untrack(() => listed?.(items));
+  });
+  $effect(() => {
+    const id = focused;
+    if (!id) return;
+    void tick().then(() =>
+      document.getElementById(`thread-${id}`)?.scrollIntoView({ block: 'nearest' }),
+    );
   });
   async function create(anchored: DocumentRevision) {
     const posted = await submit(posting, async () => {
@@ -267,6 +287,8 @@
       {sessions}
       {macros}
       changed={() => list.reload()}
+      focused={focused === thread.thread_id}
+      show={show ? () => show(thread) : null}
     />
   {/each}
   {#if threads.next}<button disabled={threads.loading} onclick={() => list.more()}

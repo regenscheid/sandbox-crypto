@@ -2,7 +2,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { NO_MACROS } from '../lib/macros';
 import { readDialect } from './dialect';
-import { createRichEditor, type RichEditor } from './richEditor';
+import { createRichEditor, type RichCallbacks, type RichEditor } from './richEditor';
 
 interface Opened {
   editor: RichEditor;
@@ -23,7 +23,7 @@ interface Opened {
 
 const open: RichEditor[] = [];
 
-async function edit(initial: string): Promise<Opened> {
+async function edit(initial: string, more: Partial<RichCallbacks> = {}): Promise<Opened> {
   const root = document.createElement('div');
   document.body.append(root);
   let source = initial;
@@ -36,6 +36,7 @@ async function edit(initial: string): Promise<Opened> {
     onSelect: () => {},
     onEquation: () => {},
     macros: () => NO_MACROS,
+    ...more,
   });
   open.push(editor);
   const place = (text: string): number => {
@@ -370,5 +371,147 @@ describe('an edit changes only what it touched in the source', () => {
     });
     select('$x+1$');
     expect(editor.selection()?.quote).toBe('$x+1$');
+  });
+});
+
+describe('comments on the text', () => {
+  const text = 'A claim about $x+1$ here.\n\n$$\na = b\n$$\n\nLast words.\n';
+  const at = (words: string) => ({
+    start: text.indexOf(words),
+    end: text.indexOf(words) + words.length,
+  });
+
+  it('marks the text of threads, the one being read more strongly', async () => {
+    const { editor, root } = await edit(text);
+    editor.setMarks(
+      [
+        { id: 't1', ...at('claim about'), whole: false },
+        { id: 't2', ...at('$x+1$'), whole: false },
+        { id: 't3', ...at('$$\na = b\n$$'), whole: false },
+        { id: 't4', ...at('Last words.'), whole: true },
+      ],
+      't2',
+    );
+    const marked = (id: string) => [...root.querySelectorAll(`[data-thread="${id}"]`)];
+    expect(marked('t1').map((item) => item.textContent)).toEqual(['claim about']);
+    expect(marked('t2')[0]?.querySelector('.rich-formula, .katex')).not.toBeNull();
+    expect(marked('t2')[0]?.className).toContain('active');
+    expect(marked('t3').some((item) => item.matches('div.rich-formula'))).toBe(true);
+    expect(marked('t4')[0]?.className).toContain('rich-comment-whole');
+    editor.setMarks([], null);
+    expect(root.querySelector('[data-thread]')).toBeNull();
+  });
+
+  it('takes the marks away once the text is edited, since their places are no longer its', async () => {
+    const { editor, root, after } = await edit(text);
+    editor.setMarks([{ id: 't1', ...at('claim about'), whole: false }], null);
+    expect(root.querySelector('[data-thread]')).not.toBeNull();
+    after('here');
+    editor.insertText('!');
+    expect(root.querySelector('[data-thread]')).toBeNull();
+  });
+
+  it('says which thread marked text belongs to when it is chosen', async () => {
+    const chosen: string[] = [];
+    const { editor, root } = await edit(text, { onThread: (id) => chosen.push(id) });
+    editor.setMarks([{ id: 't1', ...at('claim about'), whole: false }], null);
+    const mark = root.querySelector<HTMLElement>('[data-thread="t1"]')!;
+    mark.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    expect(chosen).toEqual(['t1']);
+  });
+});
+
+describe('recorded files and charts', () => {
+  it('draws a path image where a file is recorded for it, by its place among such images', async () => {
+    const asked: [string, number, string][] = [];
+    let removed = 0;
+    const { root, editor } = await edit(
+      'See ![first](plots/t.svg) and ![second](plots/t.svg), and ![web](https://example.org/a.png).\n',
+      {
+        figure(path, nth, alt) {
+          asked.push([path, nth, alt]);
+          if (!path.startsWith('plots/')) return null;
+          return (target) => {
+            target.textContent = `drawn ${alt}`;
+            return () => {
+              removed += 1;
+            };
+          };
+        },
+      },
+    );
+    expect(asked).toEqual([
+      ['plots/t.svg', 0, 'first'],
+      ['plots/t.svg', 1, 'second'],
+      ['https://example.org/a.png', 0, 'web'],
+    ]);
+    expect([...root.querySelectorAll('.rich-figure')].map((item) => item.textContent)).toEqual([
+      'drawn first',
+      'drawn second',
+    ]);
+    expect(root.querySelector('.rich-image')?.textContent).toBe('image: web');
+    expect(root.querySelector('img[src]')).toBeNull();
+    await editor.destroy();
+    open.splice(0);
+    expect(removed).toBe(2);
+  });
+
+  it('draws each chart below its text, given the charts before it', async () => {
+    const asked: [string, readonly string[]][] = [];
+    const chart = (name: string) => ['```vega-lite', `{"mark":"${name}"}`, '```'].join('\n');
+    const { root } = await edit(
+      `${chart('bar')}\n\nBetween.\n\n${chart('line')}\n\n\`\`\`python\nx = 1\n\`\`\`\n`,
+      {
+        chart(source, earlier) {
+          asked.push([source, earlier]);
+          return (target) => {
+            target.textContent = `chart of ${source}`;
+            return () => {};
+          };
+        },
+      },
+    );
+    expect(asked.at(-2)).toEqual(['{"mark":"bar"}', []]);
+    expect(asked.at(-1)).toEqual(['{"mark":"line"}', ['{"mark":"bar"}']]);
+    expect([...root.querySelectorAll('.rich-chart')].map((item) => item.textContent)).toEqual([
+      'chart of {"mark":"bar"}',
+      'chart of {"mark":"line"}',
+    ]);
+  });
+});
+
+describe('where the caret is put', () => {
+  it('opens with a caret in the text, so that typing never replaces front matter', async () => {
+    const text = '---\ntitle: T\n---\n\nFirst words.\n';
+    const { editor, source, errors } = await edit(text);
+    editor.insertText('Typed. ');
+    expect(source()).toBe('---\ntitle: T\n---\n\nTyped. First words.\n');
+    expect(errors).toEqual([]);
+  });
+
+  it('takes no typing for front matter or a marker line that is selected', async () => {
+    const text = '---\ntitle: T\n---\n\n::: lemma (bound)\nFor $n$.\n:::\n';
+    const { editor, source, select, root } = await edit(text);
+    select('---\ntitle: T\n---');
+    editor.insertText('x');
+    select('::: lemma (bound)');
+    editor.insertText('y');
+    expect(source()).toBe(text);
+    expect(root.querySelector('.rich-front-matter')).not.toBeNull();
+    expect(root.querySelector('.rich-theorem-head')).not.toBeNull();
+  });
+
+  it('keeps the caret in its place when another text is shown', async () => {
+    const before = '# Title\n\nFirst paragraph.\n\nSecond paragraph.\n';
+    const { editor, source, after } = await edit(before);
+    after('Second');
+    // Another author's revision, which changed text after the caret, and then before it.
+    editor.setSource(before.replace('Second paragraph.', 'Second paragraph, changed.'));
+    editor.insertText('!');
+    expect(source()).toContain('Second! paragraph, changed.');
+    editor.setSource(source().replace('# Title', '# A longer title'));
+    editor.insertText('?');
+    // Near where it was: after the first paragraph, not at the start of the document.
+    expect(source().indexOf('?')).toBeGreaterThan(source().indexOf('First paragraph.'));
   });
 });
