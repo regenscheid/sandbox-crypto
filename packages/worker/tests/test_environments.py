@@ -43,6 +43,7 @@ from sandbox_science.contracts import (
     ProvisionRequest,
     ProvisionState,
     new_id,
+    openshell_host_keys,
 )
 from sandbox_science.orchestrator.worker_client import WorkerAPIError, WorkerClient
 from sandbox_science.policy import HardFloor
@@ -130,7 +131,7 @@ def save():
 
 def fail(message):
     save()
-    print("Error:   x " + message, file=sys.stderr)
+    print("Error:   \u00d7 " + message, file=sys.stderr)
     sys.exit(1)
 
 
@@ -183,7 +184,7 @@ if command == ["sandbox", "create"]:
     if state.get("fail_create_after"):
         fail("synthetic creation response lost")
     if state.get("create_waits") and sandboxes[name]["phase"] != "Ready":
-        # As OpenShell 0.1.10's command does, --detach or not: it waits for the sandbox
+        # As OpenShell 0.1.12's command does, --detach or not: it waits for the sandbox
         # to be provisioned until its own idle deadline, OPENSHELL_PROVISION_TIMEOUT.
         limit = os.environ.get("OPENSHELL_PROVISION_TIMEOUT")
         state.setdefault("provision_timeouts", []).append(limit)
@@ -191,7 +192,7 @@ if command == ["sandbox", "create"]:
         fcntl.flock(lock, fcntl.LOCK_UN)
         waited = int(limit or 300)
         time.sleep(state.get("create_waits_for", waited))
-        print(f"Error:   x sandbox provisioning timed out after {waited}s", file=sys.stderr)
+        print(f"Error:   \u00d7 sandbox provisioning timed out after {waited}s", file=sys.stderr)
         sys.exit(1)
     out = "created"
 elif command == ["sandbox", "get"]:
@@ -238,7 +239,7 @@ elif command == ["sandbox", "delete"]:
     if state.get("fail_delete"):
         fail("synthetic deletion failed")
     if state.get("delete_pending") or "delete_pending_reads" in state:
-        # As OpenShell 0.1.10 does: "deletion accepted; cleanup is pending". The sandbox
+        # As OpenShell 0.1.12 does: "deletion accepted; cleanup is pending". The sandbox
         # stays, Deleting, for good or for that many reads.
         sandboxes[argv[2]]["phase"] = "Deleting"
         if "delete_pending_reads" in state:
@@ -274,7 +275,8 @@ elif command == ["rule", "get"]:
     if not drafts:
         out = f"No network rules for sandbox '{name}'"
     else:
-        # The text of OpenShell v0.1.3's sandbox_draft_get, colors off.
+        # The text of OpenShell's sandbox_draft_get, colors off: v0.1.3's, with an endpoint
+        # that has no HTTP rules as 0.1.11 and later print it ("[L4]" before).
         lines = [f"Network Rules:  (version 3, {len(drafts)} chunks)", ""]
         for d in drafts:
             lines += [f"  Chunk: {d['id']}", f"  Status: {d['status']}",
@@ -283,7 +285,11 @@ elif command == ["rule", "get"]:
                       f"  Rationale: Allow {d['binary']} to connect to {d['endpoint']} (HTTPS)."]
             if d.get("security"):
                 lines.append(f"  Security: {d['security']}")
-            lines += [f"  Endpoints: {d['endpoint']} [L4]", f"  Binaries: {d['binary']}", ""]
+            lines += [
+                f"  Endpoints: {d['endpoint']} [L4, no HTTP method/path filter]",
+                f"  Binaries: {d['binary']}",
+                "",
+            ]
         out = "\n".join(lines)
 elif command == ["rule", "reject"]:
     name, chunk = argv[2], option("--chunk-id")
@@ -745,6 +751,23 @@ async def test_delete_stops_the_executor_unbinds_and_allows_a_new_sandbox(setup:
     assert again.sandbox_id != info.sandbox_id
 
 
+async def test_delete_drops_the_clis_host_key_pin_for_the_sandbox(setup: Setup) -> None:
+    # Where OpenShell's CLI keeps the key of each sandbox it reached over SSH (0.1.11): one
+    # file a sandbox name, which it never removes, and the worker names each sandbox anew.
+    home = setup.tmp / "xdg"
+    setup.environments.cli.env["XDG_CONFIG_HOME"] = str(home)
+    info, _ = await setup.environments.create(setup.request())
+    pins = home / openshell_host_keys.PINS / "openshell"
+    pins.mkdir(parents=True)
+    mine = pins / f"openshell-{info.sandbox}.default"
+    other = pins / "openshell-ss-another-sandbox.default"
+    for path in (mine, other):
+        path.write_text("# openshell\n")
+    await setup.environments.delete("env-1")
+    assert not mine.exists()
+    assert other.exists()
+
+
 async def _polled[T](clock: FakeClock, work: asyncio.Task[T]) -> T:
     """Await ``work``, moving the clock on by a poll whenever it sleeps."""
     while not work.done():
@@ -773,13 +796,20 @@ async def test_an_accepted_deletion_still_pending_at_the_bound_is_unavailable(
 ) -> None:
     setup = Setup(tmp_path, clock=FakeClock(datetime.now(UTC)), delete_timeout=5.0)
     clock = setup.fake_clock()
+    home = setup.tmp / "xdg"
+    setup.environments.cli.env["XDG_CONFIG_HOME"] = str(home)
     info, _ = await setup.environments.create(setup.request())
     assert info.sandbox_id is not None
+    pin = home / openshell_host_keys.PINS / "openshell" / f"openshell-{info.sandbox}.default"
+    pin.parent.mkdir(parents=True)
+    pin.write_text("# openshell\n")
     setup.fake.update(delete_pending=True)
     with pytest.raises(WorkerError, match="deletion was not confirmed") as unconfirmed:
         await _polled(clock, asyncio.create_task(setup.environments.delete("env-1")))
     assert unconfirmed.value.kind is ErrorKind.UNAVAILABLE
     assert clock.elapsed == 5.0
+    # The sandbox may still be there, and reached again: its host-key pin stays.
+    assert pin.exists()
     kept = setup.environments.get("env-1")
     assert kept.state is EnvironmentState.READY
     assert not setup.environments.records.deletion_confirmed(kept)
@@ -1222,16 +1252,22 @@ async def test_policy_check_reports_a_stored_revision_a_fresh_add_refuses(
     )
 
 
-MISSING = "status: 'Some requested entity was not found', self: \"sandbox not found\""
-"""How OpenShell 0.1.10's CLI (tonic 0.14) shows the gateway's NotFound for a name."""
+MISSING = "code: 'Some requested entity was not found', message: \"sandbox not found\""
+"""How OpenShell's CLI shows the gateway's NotFound for a name: 0.1.12's on babbage on
+2026-12-12, and each earlier one's there back to 0.1.3."""
 
 
 @pytest.mark.parametrize(
     "said",
     [
         MISSING,
+        "\x1b[31mError:\x1b[0m   \u00d7 " + MISSING,
         MISSING + ", metadata: " + "x" * 600,
+        "code: 'Some requested entity was not found', message: \"sandbox not\n  │ found\"",
+        # Forms accepted before, which no CLI on babbage prints.
+        "status: 'Some requested entity was not found', self: \"sandbox not found\"",
         "status: 'Some requested entity was not found', self: \"sandbox not\n  │ found\"",
+        'status: NotFound, message: "sandbox not found"',
     ],
 )
 async def test_only_the_gateways_not_found_for_the_name_means_absent(
@@ -1244,7 +1280,11 @@ async def test_only_the_gateways_not_found_for_the_name_means_absent(
 @pytest.mark.parametrize(
     "said",
     [
+        "code: 'Some requested entity was not found', message: \"service endpoint not found\"",
         "status: 'Some requested entity was not found', self: \"service endpoint not found\"",
+        # As 0.1.12's CLI says them on babbage: a stopped gateway, and a name already taken.
+        "Error:   \u00d7 connect error: transport error",
+        "Error:   \u00d7 sandbox 'ss-0123456789abcdef' already exists",
         "gateway 'babbage' not found",
         "error: /home/user/.config/openshell/client.pem: file not found",
         "sandbox research-1 not found",
@@ -1259,7 +1299,7 @@ async def test_other_failures_never_count_as_absence(setup: Setup, said: str) ->
 
 
 async def test_sandbox_names_fit_openshells_limit_and_are_random() -> None:
-    # OpenShell refuses names over 19 characters (v0.1.3 in lab 12, unchanged in v0.1.10),
+    # OpenShell refuses names over 19 characters (v0.1.3 in lab 12, unchanged in v0.1.12),
     # and uses "--" itself.
     # A name derived from the ID had room for 32 bits of a hash, so another ID could be
     # found to share it (review of D78); 64 random bits cannot be matched.
@@ -1529,6 +1569,30 @@ async def test_a_real_gateways_draft_is_read() -> None:
     ]
 
 
+async def test_a_gateways_drafts_are_read_as_openshell_0_1_12_prints_them() -> None:
+    # Captured on babbage on 2026-12-12: OpenShell v0.1.12 refused python3.14's connections
+    # to two hosts the sandbox's policy does not name and drafted these proposals. Since
+    # 0.1.11 an endpoint without HTTP rules says so inside its brackets.
+    text = (
+        Path(__file__).parent / "fixtures" / "openshell-rule-get-pending-0.1.12.txt"
+    ).read_text()
+    assert "www.iana.org:443 [L4, no HTTP method/path filter]" in text
+    assert parse_drafts(text) == [
+        Draft(
+            chunk_id="48d2804f-c5af-4a12-9b28-0e8c26f5b99e",
+            status="pending",
+            endpoints=(("example.org", 8443),),
+            address_check=False,
+        ),
+        Draft(
+            chunk_id="2948daf7-50af-40ed-a3b4-21c722031a0f",
+            status="pending",
+            endpoints=(("www.iana.org", 443),),
+            address_check=False,
+        ),
+    ]
+
+
 async def test_drafts_are_read_from_the_clis_text() -> None:
     text = (
         "\x1b[36mNetwork Rules:\x1b[0m  (version 7, 4 chunks)\n\n"
@@ -1546,6 +1610,29 @@ async def test_drafts_are_read_from_the_clis_text() -> None:
         ("l7", "approved", (("api.example.org", 443), ("other.example.org", 80))),
     ]
     assert parse_drafts("No network rules for sandbox 'ss-env-1'\n") == []
+
+
+async def test_drafts_are_read_as_openshell_0_1_11_and_later_print_them() -> None:
+    # An endpoint without HTTP rules says so inside its brackets (OpenShell 0.1.11,
+    # `format_endpoint` in the CLI's run.rs): a comma that joins no endpoint.
+    text = (
+        "Network Rules:  (version 4, 3 chunks)\n\n"
+        "  Chunk: one\n  Status: pending\n  Rule: allow_docs_example_org_443\n"
+        "  Binary: /usr/bin/curl\n  Confidence: 65%\n"
+        "  Endpoints: docs.example.org:443 [L4, no HTTP method/path filter]\n"
+        "  Binaries: /usr/bin/curl\n\n"
+        "  Chunk: two\n  Status: pending\n"
+        "  Endpoints: a.example.org:443 [tcp, no HTTP method/path filter], "
+        "2001:db8::1:8443 [L4, no HTTP method/path filter], "
+        "api.example.org:443 [L7 rest, access=read-only, allow GET /a]\n\n"
+        "  Chunk: three\n  Status: pending\n"
+        "  Endpoints: no.port.example.org [L4, no HTTP method/path filter]\n"
+    )
+    assert [(draft.chunk_id, draft.endpoints) for draft in parse_drafts(text)] == [
+        ("one", (("docs.example.org", 443),)),
+        ("two", (("a.example.org", 443), ("2001:db8::1", 8443), ("api.example.org", 443))),
+        ("three", ()),
+    ]
 
 
 async def test_a_crafted_program_path_only_adds_hosts_to_decide() -> None:
@@ -1972,7 +2059,12 @@ async def test_create_and_revise_start_a_suspended_environment(setup: Setup) -> 
 
 
 async def test_a_sandbox_that_comes_back_as_another_is_refused(setup: Setup) -> None:
-    await setup.environments.create(setup.request())
+    home = setup.tmp / "xdg"
+    setup.environments.cli.env["XDG_CONFIG_HOME"] = str(home)
+    info, _ = await setup.environments.create(setup.request())
+    pin = home / openshell_host_keys.PINS / "openshell" / f"openshell-{info.sandbox}.default"
+    pin.parent.mkdir(parents=True)
+    pin.write_text("# openshell\n")
     setup.environments.release_idle = always
     await setup.environments.suspend("env-1", time.monotonic())
     setup.fake.update(new_id_on_start=True)
@@ -1981,6 +2073,8 @@ async def test_a_sandbox_that_comes_back_as_another_is_refused(setup: Setup) -> 
     assert refused.value.kind is ErrorKind.UNAVAILABLE
     assert "create the environment again" in refused.value.message
     assert setup.environments.get("env-1").state is EnvironmentState.DELETED
+    # The environment is made again under another name: the CLI's pin for this one goes.
+    assert not pin.exists()
     assert len(setup.fake.calls("sandbox", "stop")) == 1
     # The replacement remains healthy under its name; recreating uses a fresh name.
     again, created = await setup.environments.create(setup.request())

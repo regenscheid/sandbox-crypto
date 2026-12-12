@@ -62,7 +62,7 @@ def _running(name):
     with open(os.environ["FAKE_OPENSHELL_STATE"]) as handle:
         box = json.load(handle)["sandboxes"].get(name)
     if box is None or box.get("phase", "Ready") != "Ready":
-        print("Error:   x sandbox not found or not running", file=sys.stderr)
+        print("Error:   \u00d7 sandbox not found or not running", file=sys.stderr)
         sys.exit(1)
 
 

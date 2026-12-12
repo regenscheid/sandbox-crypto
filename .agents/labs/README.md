@@ -8,7 +8,7 @@ transient units, its own gateway/TLS/provider state, and a synthetic streamed mo
 peer. It does not read the owner's credential directory or use a paid endpoint.
 Do not run the historical shared `lab_up.sh`/`lab_down.sh` alongside an existing lab.
 
-Prerequisites are OpenShell 0.1.3 at the path below, working KVM and Docker image
+Prerequisites are the pinned OpenShell release at the path below, working KVM and Docker image
 access, `uv sync --locked`, and a built workspace UI. Build the `minimal`,
 `crypto-base` and `orchestrator` images from the intended committed image inputs;
 `prepare` verifies their recipe revision labels and refuses dirty inputs. Images
@@ -222,7 +222,7 @@ Some scripts are historical: they exercise code since removed, and run only at t
 
 ## Prerequisites
 
-- OpenShell 0.1.10 unpacked at `~/.local/opt/openshell-0.1.10/bin` (gateway, driver, supervisor, sandbox runtime and CLI, all from that release; `lab_up.sh` and `recovery_acceptance.py` take the release from `OPENSHELL_VERSION`).
+- OpenShell 0.1.12 unpacked at `~/.local/opt/openshell-0.1.12/bin` (gateway, driver, supervisor, sandbox runtime and CLI, all from that release; `lab_up.sh` and `recovery_acceptance.py` take the release from `OPENSHELL_VERSION`).
 - The images in the local Docker store, which OpenShell's VM driver reads directly: `sandbox-science/minimal:02f85b3`, `sandbox-science/crypto-base:02f85b3` and `sandbox-science/orchestrator:174e72e` (the retired `sandbox-science/mcp-proxy:d27e41a` may still be there) (built from `images/`; see [images](../../docs/IMAGES.md)). Only create, tag or remove `sandbox-science/*` images: the Docker store is shared with the user's own projects, and is never pruned.
 - `uv sync --locked` in the repository, whose `.venv` the scripts run (`R`, by default the repository these scripts are in).
 

@@ -162,7 +162,8 @@ def runtime(name: str) -> None:
     """The runtime's exec: the stand-in's, or the real runtime from the uploaded settings."""
     sandbox = load()["sandboxes"].get(name)
     if sandbox is None:
-        print('Error: status: NotFound, self: "sandbox not found"', file=sys.stderr)
+        said = "code: 'Some requested entity was not found', message: \"sandbox not found\""
+        print(f"Error:   \u00d7 {said}", file=sys.stderr)
         sys.exit(1)
     if "exec-fails" in behaviours():
         print("error: exec failed", file=sys.stderr)
@@ -307,7 +308,10 @@ match args:
             print("error: the gateway is not reachable", file=sys.stderr)
             sys.exit(1)
         if "get-gateway-not-found" in behaviours():
-            said = "status: 'Unavailable', self: \"tcp connect error: gateway endpoint not found\""
+            said = (
+                "code: 'The service is currently unavailable', message: "
+                '"tcp connect error: gateway endpoint not found"'
+            )
             print(f"\x1b[31mError:\x1b[0m   \u00d7 {said}", file=sys.stderr)
             sys.exit(1)
         state = load()
@@ -316,8 +320,8 @@ match args:
             del state["sandboxes"][name]  # this answer is the last before the rollback
             save(state)
         if found is None:
-            # As OpenShell 0.1.10 reports the gateway's NotFound (tonic 0.14's status).
-            said = "status: 'Some requested entity was not found', self: \"sandbox not found\""
+            # As OpenShell 0.1.12's CLI reports the gateway's NotFound (babbage, 2026-12-12).
+            said = "code: 'Some requested entity was not found', message: \"sandbox not found\""
             print(f"\x1b[31mError:\x1b[0m   \u00d7 {said}", file=sys.stderr)
             sys.exit(1)
         print(json.dumps({"name": name, **found}))

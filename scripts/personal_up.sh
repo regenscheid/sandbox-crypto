@@ -277,6 +277,7 @@ bind_address   = "127.0.0.1:$GATEWAY_PORT"
 log_level      = "info"
 compute_driver = "vm"
 guest_tls_ca   = "$L/tls/ca.crt"
+driver_dir     = "$OS_BIN"
 
 [openshell.gateway.tls]
 cert_path      = "$L/tls/server/tls.crt"
@@ -294,7 +295,6 @@ gateway_id       = "openshell"
 
 # The VM driver's state is kept short, at $ROOT/vm: its sockets' paths must fit SUN_LEN.
 [openshell.drivers.vm]
-driver_dir       = "$OS_BIN"
 state_dir        = "$ROOT/vm"
 grpc_endpoint    = "https://127.0.0.1:$GATEWAY_PORT"
 default_image    = "nvcr.io/nvidia/base/ubuntu:24.04"
@@ -326,7 +326,7 @@ done
 systemd-run --user --unit="$UNIT-gateway" --collect -q -p KillMode=mixed -p TimeoutStopSec=90 --working-directory="$OS" \
   --setenv=XDG_CONFIG_HOME="$XDG_CONFIG_HOME" --setenv=XDG_STATE_HOME="$XDG_STATE_HOME" --setenv=XDG_DATA_HOME="$XDG_DATA_HOME" \
   --setenv=OPENSHELL_LOCAL_TLS_DIR="$OPENSHELL_LOCAL_TLS_DIR" --setenv=OPENSHELL_TELEMETRY_ENABLED=false \
-  "$OS_BIN/openshell-gateway" --config "$OS/gateway.toml"
+  "$OS_BIN/openshell-gateway" --config "$OS/gateway.toml" --config-dir ""
 for _ in $(seq 1 40); do listening "$GATEWAY_PORT" && break; sleep 0.5; done
 if ! "$OS_BIN/openshell" gateway list 2>/dev/null | grep -q "127.0.0.1:$GATEWAY_PORT"; then
   "$OS_BIN/openshell" gateway add "https://127.0.0.1:$GATEWAY_PORT" --local --name openshell >/dev/null 2>&1

@@ -11,6 +11,7 @@ from typing import cast
 
 import yaml
 
+from sandbox_science.contracts import openshell_host_keys
 from sandbox_science.contracts.slots import HELD_SECONDS, LIVE_HELD_SECONDS, SLOT_EVENT
 
 from . import kubernetes_checkpoint, toml
@@ -43,6 +44,14 @@ DATA = "/var/lib/sandbox-science"
 MANAGER = "runtime-manager"
 XDG = f"{PRIVATE}/xdg"
 """The manager's OpenShell CLI tree (``XDG_CONFIG_HOME``), built by its copy init."""
+HOST_KEYS = f"{XDG}/{openshell_host_keys.PINS}"
+"""Where the manager's OpenShell CLI pins the SSH host key of each sandbox it uploads to
+(OpenShell 0.1.11; ``sandbox upload`` runs over SSH, and fails where it cannot write the
+pin): the one place under ``/private`` the manager's container may write, a memory volume
+of its own whose mount point the copy init makes. A pin is a cache of what the gateway
+publishes, not a secret, and the manager drops a sandbox's when it has deleted the sandbox
+(``runtime_owner``)."""
+HOST_KEYS_VOLUME = f"{MANAGER}-host-keys"
 RUNTIME_CREDENTIALS = "/run/sandbox-science/runtime-credentials"
 """Control's memory volume for the runtime token it mints; no other container mounts it."""
 WORKSPACE_LOGIN = "/run/sandbox-science/workspace-login"
@@ -486,6 +495,12 @@ def _credentials(
             "/source",
             "--destination-root",
             PRIVATE,
+            # A mount point in a tree the service's container mounts read-only.
+            *(
+                ["--directories", json.dumps([HOST_KEYS.removeprefix(f"{PRIVATE}/")])]
+                if name == MANAGER
+                else []
+            ),
             "--files",
             json.dumps(
                 [[file, _destination(config, name, file)] for file in files],
@@ -741,6 +756,8 @@ def _container(
     ]
     if name == "control":
         mounts.append({"name": "runtime-credentials", "mountPath": RUNTIME_CREDENTIALS})
+    if name == MANAGER:
+        mounts.append({"name": HOST_KEYS_VOLUME, "mountPath": HOST_KEYS})
     if name == MANAGER and config.runtime_manager.volumes is not None:
         mounts.append({"name": API_VOLUME, "mountPath": SERVICE_ACCOUNT, "readOnly": True})
     if name == "workspace" and _login_volume(config):
@@ -840,6 +857,9 @@ def _deployment(config: BundleConfig, component: str) -> dict[str, object]:
         if name == MANAGER:
             # The runtime token passes through a private file in /tmp before upload.
             scratch = {"medium": "Memory", **scratch}
+            volumes.append(
+                {"name": HOST_KEYS_VOLUME, "emptyDir": {"medium": "Memory", "sizeLimit": "4Mi"}}
+            )
         volumes.append({"name": f"{name}-scratch", "emptyDir": scratch})
         containers.append(_container(config, name, image, capacity))
         if name == MANAGER and config.mcp_direct is not None:

@@ -236,8 +236,9 @@ def test_a_proxy_sandbox_name_another_sandbox_reused_is_left_alone(
     assert not (layout.mcp / "sandbox.json").exists()
 
 
-MISSING = "status: 'Some requested entity was not found', self: \"sandbox not found\""
-"""How OpenShell 0.1.10's CLI (tonic 0.14) shows the gateway's NotFound for a name."""
+MISSING = "code: 'Some requested entity was not found', message: \"sandbox not found\""
+"""How OpenShell's CLI shows the gateway's NotFound for a name: 0.1.12's on babbage on
+2026-12-12, and each earlier one's there back to 0.1.3."""
 
 
 def saying(tmp_path: Path, said: str) -> OpenShell:
@@ -255,8 +256,10 @@ def saying(tmp_path: Path, said: str) -> OpenShell:
     [
         "\x1b[31mError:\x1b[0m   \u00d7 " + MISSING,
         MISSING + ", metadata: " + "x" * 600,
+        "  \u00d7 code: 'Some requested entity was not found', message: \"sandbox not\n  │ found\"",
+        # Forms accepted before, which no CLI on babbage prints.
+        "status: 'Some requested entity was not found', self: \"sandbox not found\"",
         "  \u00d7 status: 'Some requested entity was not found', self: \"sandbox not\n  │ found\"",
-        "code: 'Some requested entity was not found', message: \"sandbox not found\"",
     ],
 )
 async def test_only_the_gateways_not_found_for_the_name_means_absent(
@@ -268,7 +271,11 @@ async def test_only_the_gateways_not_found_for_the_name_means_absent(
 @pytest.mark.parametrize(
     "said",
     [
+        "code: 'Some requested entity was not found', message: \"service endpoint not found\"",
         "status: 'Some requested entity was not found', self: \"service endpoint not found\"",
+        # As 0.1.12's CLI says them on babbage: a stopped gateway, and a name already taken.
+        "Error:   \u00d7 connect error: transport error",
+        "Error:   \u00d7 sandbox 'ss-orch-0123456789' already exists",
         "error: gateway 'babbage' not found",
         "error: /home/user/.config/openshell/client.pem: file not found",
         "Error: sandbox ss-orch-0123456789 not found",

@@ -25,7 +25,12 @@ from pathlib import Path
 from typing import Any, NamedTuple, Protocol, cast
 from urllib.parse import urlsplit
 
-from sandbox_science.contracts import SYSTEM_CLOCK, Clock, project_id_label_problem
+from sandbox_science.contracts import (
+    SYSTEM_CLOCK,
+    Clock,
+    openshell_host_keys,
+    project_id_label_problem,
+)
 
 from .config import LauncherError
 from .mcp import DEAD_PHASES
@@ -113,6 +118,11 @@ class SandboxCli(Protocol):
     """The OpenShell CLI as the owner uses it (``mcp.OpenShell``)."""
 
     cli: str
+
+    @property
+    def env(self) -> Mapping[str, str]:
+        """What the CLI runs with, which names its config home."""
+        ...
 
     async def run(self, *args: str, timeout: float = ...) -> str:
         """The command's output; any failure raises."""
@@ -232,6 +242,8 @@ async def _delete_recorded(
                 "orchestrator deletion was not confirmed; ownership record retained"
             )
         await clock.sleep(poll)
+    # The CLI's host-key pins for the name, which no later sandbox takes.
+    openshell_host_keys.forget(cli.env, name)
     if binding is not None:
         await binding.unbind(identity)
     store.remove()

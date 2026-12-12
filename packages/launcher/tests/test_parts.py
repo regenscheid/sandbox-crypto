@@ -17,7 +17,7 @@ from typing import Any
 import pytest
 
 from sandbox_science.contracts.openshell_version import OPENSHELL_VERSION
-from sandbox_science.launcher import openshell_version, orchestrator, parts, skills
+from sandbox_science.launcher import cli, openshell_version, orchestrator, parts, skills
 from sandbox_science.launcher.config import LauncherError, load_config
 from sandbox_science.launcher.state import (
     Layout,
@@ -348,6 +348,26 @@ def test_check_refuses_an_openshell_cli_of_another_release(
         parts.check(config)
     assert f"needs OpenShell {OPENSHELL_VERSION}" in str(error.value)
     assert config.openshell.cli in str(error.value)
+
+
+def test_prepare_refuses_an_openshell_cli_of_another_release_before_it_writes(
+    make_config: Any, commands: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A script starts the unit and its gateway after ``prepare``: the gateway migrates its
+    database for good, so the config's CLI is checked before, not by ``up`` afterwards."""
+    config = load_config(make_config({"bin_dir": str(commands)}))
+    layout = Layout(config.state_dir)
+    _openshell(config, "echo openshell 0.1.3")
+    with pytest.raises(LauncherError) as error:
+        cli.prepare(config)
+    assert f"needs OpenShell {OPENSHELL_VERSION}" in str(error.value)
+    assert config.openshell.cli in str(error.value)
+    assert not layout.worker_settings.exists()
+    assert capsys.readouterr().out == ""
+    _openshell(config, f"echo openshell {OPENSHELL_VERSION}")
+    assert cli.prepare(config) == 0
+    assert layout.worker_settings.is_file()
+    assert f"worker_settings={layout.worker_settings}" in capsys.readouterr().out
 
 
 def test_check_accepts_the_pinned_openshell_cli_and_names_a_missing_one(

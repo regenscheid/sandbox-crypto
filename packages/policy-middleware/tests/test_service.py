@@ -94,11 +94,11 @@ by requiring the capability, and this one does not."""
 
 
 def gateway_metadata(**overrides: object) -> ext.PeerMetadata:
-    """A gateway's metadata as OpenShell 0.1.10 sends it at Describe."""
+    """A gateway's metadata as OpenShell 0.1.12 sends it at Describe."""
     fields: dict[str, object] = {
         "protocol_version": ext.ProtocolVersion(major=1, minor=0),
         "implementation_name": "openshell/gateway",
-        "implementation_version": "0.1.10",
+        "implementation_version": "0.1.12",
         "supported_capabilities": [CONTRACT_CAPABILITY, HTTP_HOOKS],
         "required_capabilities": [CONTRACT_CAPABILITY],
     }
@@ -178,7 +178,7 @@ def test_describe_returns_the_manifest(channel: grpc.Channel) -> None:
 
 def test_a_gateway_without_http_hooks_is_served_the_legacy_hooks(channel: grpc.Channel) -> None:
     # An OpenShell 0.1.7 gateway knows no HTTP hooks; the manifest requires none, so it
-    # and a 0.1.10 gateway (gateway_metadata) both call EvaluateHttpRequest.
+    # and a 0.1.12 gateway (gateway_metadata) both call EvaluateHttpRequest.
     request = pb.MiddlewareDescribeRequest(
         gateway=gateway_metadata(
             implementation_version="0.1.7", supported_capabilities=[CONTRACT_CAPABILITY]

@@ -19,7 +19,7 @@ from sandbox_science.contracts.openshell_version import (
 
 ROOT = Path(__file__).resolve().parents[3]
 DEFINITION = "packages/contracts/src/sandbox_science/contracts/openshell_version.py"
-STRAY = re.compile(r"(?<![\w.])0\.1\.(?:[357]|10)(?![0-9])")
+STRAY = re.compile(r"(?<![\w.])0\.1\.(?:[357]|1[02])(?![0-9])")
 """The releases the code has known: a literal of any, in code, is a pin that the constant
 does not move."""
 ALLOWED = {
@@ -150,8 +150,11 @@ def test_the_scan_catches_a_literal() -> None:
     assert string_literals(docs) == []
     assert STRAY.search("openshell-0.1.5/bin")
     assert STRAY.search("openshell-0.1.10/bin")
+    assert STRAY.search("openshell-0.1.12/bin")
     assert not STRAY.search("0.1.50")
     assert not STRAY.search("0.1.100")
+    assert not STRAY.search("0.1.120")
+    assert not STRAY.search("0.1.11")
     assert not STRAY.search("10.1.5")
 
 
