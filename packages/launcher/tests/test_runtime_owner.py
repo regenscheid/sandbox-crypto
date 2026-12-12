@@ -23,9 +23,10 @@ from sandbox_science.testing.mcp import SERVER_HOST, make_tls
 
 GATEWAY_DOWN = (
     "openshell sandbox get failed: code: 'The service is currently unavailable',"
-    ' message: "sandbox not found"'
+    ' message: "tcp connect error: gateway endpoint not found"'
 )
-"""A gateway failure whose text mentions "not found" without being the NotFound status."""
+"""A gateway failure whose text mentions "not found" without being the gateway's NotFound
+for the sandbox, which is read from the message alone (``mcp._MISSING``)."""
 
 
 class FakeCli(OpenShell):
