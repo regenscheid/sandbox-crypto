@@ -8,7 +8,7 @@ transient units, its own gateway/TLS/provider state, and a synthetic streamed mo
 peer. It does not read the owner's credential directory or use a paid endpoint.
 Do not run the historical shared `lab_up.sh`/`lab_down.sh` alongside an existing lab.
 
-Prerequisites are OpenShell 0.1.3 at the path below, working KVM and Docker image
+Prerequisites are the pinned OpenShell release at the path below, working KVM and Docker image
 access, `uv sync --locked`, and a built workspace UI. Build the `minimal`,
 `crypto-base` and `orchestrator` images from the intended committed image inputs;
 `prepare` verifies their recipe revision labels and refuses dirty inputs. Images

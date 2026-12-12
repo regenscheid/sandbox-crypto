@@ -424,7 +424,12 @@ or was inconsistent:
 - **Two more Secret keys.** `control-models.json` carries the model part KRB-19 puts in
   the Secret, and `active-gateway` becomes the CLI's `openshell/active_gateway`, since
   the copy init only copies keys. The profile lands under `/private/xdg`, read-only,
-  and `runtime-manager.json` names it in `openshell.env.XDG_CONFIG_HOME`.
+  and `runtime-manager.json` names it in `openshell.env.XDG_CONFIG_HOME`. Since
+  OpenShell 0.1.11 the CLI keeps the SSH host key of each sandbox it uploads to under
+  that tree, so the copy init also makes one empty directory there
+  (`xdg/openshell/known_hosts`), on which the manager's container mounts a memory
+  volume of its own, the one place under `/private` it may write
+  ([bundle](../KUBERNETES-BUNDLE.md)).
 - **Workspace still mounts `control/`.** It is the harness's state directory, which the
   workspace reads and writes (the W4 exception in the conventions), so it cannot lack
   it. Each app container mounts only `control/` and its own managed home/config
