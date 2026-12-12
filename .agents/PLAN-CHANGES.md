@@ -1,5 +1,9 @@
 # Plan changes
 
+## 2026-12-12
+
+- The document editor gains a Rich view (owner: Milkdown, as in `cscience-crypto`), beside Source, Split and Preview: edits there are written into the stored Markdown as the smallest change that reads as the document shown, and its math, front matter and theorem-like blocks are the renderer's own reading (D107; [the editor's views](../docs/WORKSPACE.md#the-editors-views)). Merged into `k8s-sync` at the owner's word, without a pull request or an independent review. Rich-text editing leaves "not built"; comments in the Rich view join it.
+
 ## 2026-11-01
 
 - CI divides the test tiers into shards by test module (`tiers.py run --shard I/N`): three each for the fast and slow tiers on pull requests, four for the serial suite on each Python, and five for the nightly slow-tier repeat, which runs each slow test four times; before, each of the five jobs ran the whole tier twice ([conventions](CONVENTIONS.md#testing)).

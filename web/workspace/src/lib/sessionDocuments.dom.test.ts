@@ -188,8 +188,23 @@ it('keeps document drafts across switching, closing and reopening tabs even with
   expect(root.querySelector('#document-tab-library')!.getAttribute('aria-selected')).toBe('true');
 });
 
-it('gives source editing the full document view and restores reading without losing the draft', async () => {
+/** Wait for what a part of the app loaded on demand shows, such as the Rich view. */
+async function shown<T>(look: () => T | null | undefined): Promise<T> {
+  for (let i = 0; i < 200; i++) {
+    const found = look();
+    if (found) return found;
+    await settle();
+  }
+  throw new Error('not shown in time');
+}
+const modeButton = (root: HTMLElement, name: string) =>
+  [...root.querySelectorAll<HTMLButtonElement>('[aria-label="Editor view"] button')].find(
+    (button) => button.textContent === name,
+  )!;
+
+it('gives editing the full document view and restores reading without losing the draft', async () => {
   documentDrafts.clear('p1:doc-a');
+  localStorage.removeItem('document-editor-mode');
   const root = await render();
   root.querySelector<HTMLButtonElement>('.document-card')!.click();
   await settle();
@@ -202,9 +217,20 @@ it('gives source editing the full document view and restores reading without los
   await settle();
   expect(root.querySelector('.document-reading')).toBeNull();
   expect(root.querySelector('.document-workspace')?.classList.contains('editing')).toBe(true);
-  // Edit opens the whole source at once, with its preview beside it.
-  expect(root.querySelector('.preview-pane')?.textContent).toContain('Notebook text');
+  // Edit opens the whole document to write on, in the Rich view.
+  expect(modeButton(root, 'Rich').getAttribute('aria-pressed')).toBe('true');
+  const rich = await shown(() =>
+    root.querySelector<HTMLElement>('[aria-label="Rich document editor"]'),
+  );
+  expect(rich.textContent).toContain('Notebook text');
+  expect(root.querySelector('.preview-pane')).toBeNull();
+
+  // Its Markdown is the draft, in the Source view.
+  modeButton(root, 'Source').click();
+  await settle();
   const draft = root.querySelector<HTMLTextAreaElement>('[aria-label="Markdown draft"]')!;
+  expect(draft.closest('[hidden]')).toBeNull();
+  expect(draft.value).toBe('Notebook text');
   draft.value = 'Unsaved source';
   draft.dispatchEvent(new Event('input', { bubbles: true }));
   await settle();
@@ -219,4 +245,14 @@ it('gives source editing the full document view and restores reading without los
   await settle();
   expect(root.querySelector('[aria-label="Markdown draft"]')).toBe(draft);
   expect(draft.value).toBe('Unsaved source');
+
+  // The other views show the same draft: as it will read, and to write on.
+  modeButton(root, 'Preview').click();
+  await settle();
+  expect(root.querySelector('.preview-pane')?.textContent).toContain('Unsaved source');
+  modeButton(root, 'Rich').click();
+  await settle();
+  expect(root.querySelector('[aria-label="Rich document editor"]')?.textContent).toContain(
+    'Unsaved source',
+  );
 });
