@@ -14,8 +14,10 @@ import contextlib
 import json
 import os
 import secrets
+import shutil
 import subprocess
 import sys
+import tempfile
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -58,6 +60,19 @@ def _in(area: str | None = None) -> dict[str, str]:
 async def worker(tmp_path: Path) -> AsyncIterator[Harness]:
     async with await Harness.start(tmp_path) as started:
         yield started
+
+
+@pytest_asyncio.fixture
+async def short_worker() -> AsyncIterator[Harness]:
+    """A worker whose environment's root is short: a process pool binds a Unix socket in
+    a temporary directory, and pytest's base temp with the harness's tree is longer than
+    a socket path may be (107 bytes). In a sandbox the root is ``/sandbox/project``."""
+    root = Path(tempfile.mkdtemp(prefix="ss-", dir="/tmp"))
+    try:
+        async with await Harness.start(root) as started:
+            yield started
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
 
 
 @pytest_asyncio.fixture
@@ -172,7 +187,10 @@ for target in $KERNEL $EXECUTOR; do
 done
 kill -0 -- -$KERNEL_GROUP 2>/dev/null && echo "ESCAPE group"
 timeout 1 sleep 10; echo "timeout $?"
-python3 - <<'PY'
+# A file, not standard input: since Python 3.14 a pool starts its workers from a forkserver
+# (Linux's default; the research images' Python is 3.14), which imports __main__ from the
+# file. The forkserver's socket goes in the write area, whose path is the shorter here.
+cat > pools.py <<'PY'
 import concurrent.futures, multiprocessing, subprocess
 def square(x):
     return x * x
@@ -189,13 +207,15 @@ if __name__ == "__main__":
     child.kill()
     print("kill", child.wait())
 PY
+mkdir -p t && TMPDIR=$PWD/t python3 pools.py
 echo done
 """
 
 
 async def test_a_childs_shell_signals_its_own_processes_and_nothing_else(
-    worker: Harness,
+    short_worker: Harness,
 ) -> None:
+    worker = short_worker
     """DA-20's signal rule with the signal shim: the shell's ``kill``, ``timeout``, a
     multiprocessing pool and its terminate, a process pool and ``Popen.kill`` reach the
     child's own processes; ``kill`` of the parent's kernel, the executor or the kernel's

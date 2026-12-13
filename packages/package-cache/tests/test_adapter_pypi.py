@@ -799,6 +799,10 @@ def test_json_hashes_and_fragment_must_agree() -> None:
         b'{"meta": {"api-version": "1.4"}, "name": "sampleproject", "files": [], "x": NaN}',
         b'{"meta": {"api-version": "1.4"}, "name": "sampleproject", "files": [], "x": Infinity}',
         b"[" * 100_000 + b"]" * 100_000,
+        b'{"meta": {"api-version": "1.4"}, "name": "sampleproject", "files": [], "x": '
+        + b"[" * 512
+        + b"]" * 512
+        + b"}",
         json_page(meta=...),
         json_page(meta={"api-version": "2.0"}),
         json_page(meta={"api-version": "1"}),
