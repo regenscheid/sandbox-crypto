@@ -51,11 +51,13 @@ from urllib.parse import unquote, urlsplit
 # The ignore is needed until package_cache ships a py.typed marker; strict pyright
 # otherwise treats the contract module as an untyped library.
 from sandbox_science.package_cache.adapter import (
+    MAX_JSON_DEPTH,
     Digest,
     Fetch,
     Kind,
     Rewrite,
     Route,
+    json_too_deep,
 )
 
 __all__ = [
@@ -417,7 +419,10 @@ def _sha512_hex(integrity: object, context: str) -> str | None:
 
 def _parse_json(body: bytes) -> object:
     try:
-        document: object = json.loads(body.decode("utf-8"), parse_constant=_reject_constant)
+        text = body.decode("utf-8")
+        if json_too_deep(text):
+            raise NpmMetadataError(f"metadata nests more than {MAX_JSON_DEPTH} levels deep")
+        document: object = json.loads(text, parse_constant=_reject_constant)
     except NpmMetadataError:
         raise
     except RecursionError as error:

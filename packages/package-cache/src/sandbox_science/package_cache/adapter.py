@@ -29,6 +29,34 @@ GZIP_MAGIC: Final = b"\x1f\x8b"
 MAX_MAGIC: Final = 16
 """The longest ``Fetch.magic`` the cache checks."""
 
+MAX_JSON_DEPTH: Final = 512
+"""How deeply the JSON documents adapters parse and write may nest arrays and objects. No
+registry's metadata comes near it; it keeps parsing and writing them well inside the
+interpreter's recursion limit, whose own guard depends on the release and the thread's
+stack (Python 3.14.8 on a CI runner parsed 100,000 levels)."""
+
+_JSON_STRING: Final = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"', re.DOTALL)
+_NOT_BRACKET: Final = re.compile(r"[^\[\]{}]+")
+_DEPTH_STEP: Final = str.maketrans({"[": "(", "{": "(", "]": ")", "}": ")"})
+
+
+def json_too_deep(text: str, limit: int = MAX_JSON_DEPTH) -> bool:
+    """Whether ``text`` opens more than ``limit`` arrays and objects inside one another.
+
+    Brackets inside strings do not count; the strings are lexed as JSON lexes them, so for
+    any text the JSON parser would recurse into, the count is at least its depth. Linear,
+    and in C but for one pass over the brackets alone.
+    """
+    if text.count("[") + text.count("{") <= limit:
+        return False
+    structure = _NOT_BRACKET.sub("", _JSON_STRING.sub("", text)).translate(_DEPTH_STEP)
+    depth = 0
+    for step in structure:
+        depth += 1 if step == "(" else -1
+        if depth > limit:
+            return True
+    return False
+
 
 def check_base_url(url: str, what: str) -> str:
     """Return ``url`` if it is an https base URL an adapter can append paths to.

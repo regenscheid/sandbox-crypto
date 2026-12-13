@@ -1179,6 +1179,8 @@ def test_malformed_metadata_fails_the_rewrite(document: object) -> None:
         b'{"name":"demo","versions":{},"x":1e999}',
         b'{"name":"demo","versions":{},"x":' + b"1" * 5000 + b"}",
         b'{"name":"demo","versions":{},"x":' + b"[" * 100_000 + b"]" * 100_000 + b"}",
+        # Refused by the cache's own bound, whatever the interpreter's recursion guard allows.
+        b'{"name":"demo","versions":{},"x":' + b"[" * 512 + b"]" * 512 + b"}",
         b'{"name":"demo","versions":{}} trailing',
         b'{"name":"demo","versions":{}}{}',
         b'{"name":"demo","versions":{},}',
