@@ -403,9 +403,17 @@ async def test_a_job_sandbox_lost_while_the_worker_was_down_is_lost_and_not_reru
     status = await _status(api, execution_id)
     assert status["manifest"]["outcome"] == "lost"
     assert status["manifest"]["reason"] == "sandbox_lost"
-    assert status["execution"]["job"]["sandbox"]["phase"] == "released"
+    # A lost job's sandbox is released only once the gateway confirms it gone; the
+    # restarted worker's log says what it saw, should it be kept instead.
+    assert status["execution"]["job"]["sandbox"]["phase"] == "released", _log_tail(site)
     assert len(_created(site)) == 2  # no sandbox was made for it again
     await _delete_session(site, api)
+
+
+def _log_tail(site: Site, lines: int = 60) -> str:
+    """The end of the latest worker's log, for a failure's message."""
+    log = site.root / f"worker-{site.started}.log"
+    return "\n".join(log.read_text(errors="replace").splitlines()[-lines:])
 
 
 async def test_deleting_the_session_environment_releases_a_running_job_sandbox(
