@@ -6,11 +6,15 @@ from __future__ import annotations
 import hashlib
 import os
 import sqlite3
+import time
 import tracemalloc
+from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from sandbox_science.orchestrator import artifact_blobs
 from sandbox_science.orchestrator.artifact_blobs import ArtifactBlobs, Blob
 from sandbox_science.orchestrator.artifacts import ArtifactInventory, ArtifactLimits
 from sandbox_science.orchestrator.documents import DocumentError, DocumentStore
@@ -97,6 +101,72 @@ def test_corrupt_and_symlink_blobs_fail_closed(tmp_path: Path):
         inventory.content("p1", receipt.revision)
     assert outside.read_bytes() == b"trusted"
     inventory.documents.close()
+
+
+def _while_hashing(monkeypatch: pytest.MonkeyPatch, action: Callable[[], object]) -> None:
+    """Run ``action`` once while the store hashes a blob it verifies, after the clock has
+    moved on, so that what it changes gets a new ctime."""
+
+    class Digest:
+        def __init__(self) -> None:
+            self.inner, self.pending = hashlib.sha256(), True
+
+        def update(self, data: bytes) -> None:
+            self.inner.update(data)
+            if self.pending:
+                self.pending = False
+                time.sleep(0.05)
+                action()
+
+        def hexdigest(self) -> str:
+            return self.inner.hexdigest()
+
+    monkeypatch.setattr(artifact_blobs, "hashlib", SimpleNamespace(sha256=Digest))
+
+
+def test_a_blob_verifies_while_its_installer_removes_its_staging_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # Two keepers of the same bytes: one links its staged file into place and then removes
+    # the staging name; the other, finding the blob in place, verifies it meanwhile. The
+    # removal changes the inode's ctime, not its bytes.
+    store = ArtifactBlobs(tmp_path / "control.sqlite3")
+    data = b"kept twice"
+    blob = Blob(hashlib.sha256(data).hexdigest(), len(data))
+    target = store.path(blob.sha256)
+    target.parent.mkdir(parents=True)
+    staged = tmp_path / "staged"
+    staged.write_bytes(data)
+    staged.chmod(0o400)
+    os.link(staged, target)
+    linked = target.stat().st_ctime_ns
+    _while_hashing(monkeypatch, staged.unlink)
+    with store.open(blob) as stream:
+        assert stream.read() == data
+    assert target.stat().st_ctime_ns != linked  # the case this covers did arise
+
+
+def test_a_blob_rewritten_while_verified_is_refused_though_its_mtime_is_put_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    store = ArtifactBlobs(tmp_path / "control.sqlite3")
+    data = b"trusted"
+    blob = Blob(hashlib.sha256(data).hexdigest(), len(data))
+    writer = store.writer(blob)
+    writer.write(data)
+    writer.commit()
+    target = store.path(blob.sha256)
+
+    def rewrite() -> None:
+        # After the bytes were read, so that the hash still matches; only the ctime tells.
+        kept = target.stat()
+        target.chmod(0o600)
+        target.write_bytes(b"changed")
+        os.utime(target, ns=(kept.st_atime_ns, kept.st_mtime_ns))
+
+    _while_hashing(monkeypatch, rewrite)
+    with pytest.raises(DocumentError, match="corrupt"), store.open(blob):
+        pass
 
 
 def test_reservations_bound_concurrent_bytes_and_keep_installed_orphans_charged(tmp_path: Path):

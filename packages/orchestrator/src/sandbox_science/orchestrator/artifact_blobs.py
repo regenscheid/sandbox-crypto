@@ -129,7 +129,12 @@ class ArtifactBlobs:
 
     @staticmethod
     def _verify_local(stream: BinaryIO, blob: Blob) -> None:
-        """Verify the original descriptor before yielding any bytes."""
+        """Verify the original descriptor before yielding any bytes.
+
+        The file must not change while it is hashed: its size, its mtime, and its ctime
+        unless its link count changed too. A link added or removed changes the ctime
+        alone, as when the writer that installed the blob removes its staging name while
+        another keeper of the same bytes, finding the blob in place, verifies it."""
         before = os.fstat(stream.fileno())
         if not stat.S_ISREG(before.st_mode) or before.st_size != blob.size:
             raise ValueError("artifact blob size/type differs")
@@ -137,11 +142,10 @@ class ArtifactBlobs:
         while chunk := stream.read(CHUNK_BYTES):
             digest.update(chunk)
         after = os.fstat(stream.fileno())
-        if digest.hexdigest() != blob.sha256 or (
-            before.st_size,
-            before.st_mtime_ns,
-            before.st_ctime_ns,
-        ) != (after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+        changed = (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns) or (
+            before.st_nlink == after.st_nlink and before.st_ctime_ns != after.st_ctime_ns
+        )
+        if digest.hexdigest() != blob.sha256 or changed:
             raise ValueError("artifact blob hash changed")
         stream.seek(0)
 

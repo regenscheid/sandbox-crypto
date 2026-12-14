@@ -1016,16 +1016,25 @@ async def test_a_keeping_that_slips_past_an_expired_claim_ends_as_a_reproduction
             gate.set()
         done = await asyncio.gather(first, second)
         await publisher.aclose()
+    with recording.documents.control.read() as tx:
+        # Every keeping operation as it ended, so that a failure says which ended how.
+        operations = tx.sql.execute(
+            "SELECT operation,state,receipt FROM artifact_operations "
+            "WHERE operation GLOB 'rec-*' ORDER BY rowid"
+        ).fetchall()
+    ended = "; ".join(
+        f"{op[:12]} {state} {(receipt or '')[:400]}" for op, state, receipt in operations
+    )
     kept = [entry for recorded in done for entry in recorded.kept_later]
-    assert [entry["path"] for entry in kept] == ["table.txt"]
-    assert pinned() == 0
+    assert [entry["path"] for entry in kept] == ["table.txt"], ended
+    assert pinned() == 0, ended
     with recording.documents.control.read() as tx:
         receipts = tx.sql.execute(
             "SELECT json_extract(receipt,'$.state'),json_extract(receipt,'$.reproduced') "
             "FROM artifact_operations WHERE operation GLOB 'rec-*' AND json_extract("
             "receipt,'$.worker_snapshot') IS NOT NULL ORDER BY rowid"
         ).fetchall()
-    assert sorted(receipts) == [("recorded", 0), ("recorded", 1)]
+    assert sorted(receipts) == [("recorded", 0), ("recorded", 1)], ended
 
 
 @pytest.mark.parametrize("change", ["rewritten", "gone"])
