@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import fcntl
 import json
 import os
 import re
@@ -248,10 +249,18 @@ class Site:
 
     def lose(self, sandbox: str) -> None:
         """The sandbox's pod goes while the worker is down: gone from the gateway, and
-        its processes with it."""
-        state = self.gateway()
-        del state["sandboxes"][sandbox]
-        self.state.write_text(json.dumps(state))
+        its processes with it.
+
+        Under the fake CLI's lock, as its commands change the state: a command the killed
+        worker left running (its poll of the sandbox, say) would otherwise write the
+        state it read back over this change, and the sandbox with it."""
+        with self.state.with_name(self.state.name + ".lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            state = self.gateway()
+            del state["sandboxes"][sandbox]
+            temporary = self.state.with_name(self.state.name + ".lose.tmp")
+            temporary.write_text(json.dumps(state))
+            temporary.replace(self.state)
         end_left_behind(self.boxes / sandbox, 0.0)
 
 
