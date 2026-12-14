@@ -1,9 +1,12 @@
 <!-- SPDX-License-Identifier: MIT -->
 <!--
-  Editing a document: its Markdown beside a live preview, the whole source or one block, with
-  the reason and Save in a bar below. It also asks the user to confirm a move into the
-  project or a restore, with the exact text either adopts. It stays mounted while hidden,
-  so a draft outlives switching back to reading.
+  Editing a document, the whole source or one block: as a document to write on (the Rich
+  view, editor/richEditor.ts), as its Markdown (Source), as both side by side (Split), or
+  as it will read (Preview), with the reason and Save in a bar above. The draft is the
+  Markdown in every view: the Rich view writes each edit into it, and shows it again when
+  it changes elsewhere. It also asks the user to confirm a move into the project or a
+  restore, with the exact text either adopts. It stays mounted while hidden, so a draft
+  outlives switching back to reading.
 -->
 <script lang="ts" module>
   /** What the page asks the editor for: an edit, a move into the project, or a restore. */
@@ -15,8 +18,15 @@
 </script>
 
 <script lang="ts">
-  import { untrack } from 'svelte';
-  import { api, type DocumentRevision, type DocumentChange } from '../lib/api';
+  import { mount, onDestroy, unmount, untrack } from 'svelte';
+  import {
+    placeRevision,
+    selectionAnchor,
+    threadMark,
+    type CommentMark,
+  } from '../editor/commentMarks';
+  import type { RichEditor } from '../editor/richEditor';
+  import { api, type CommentThread, type DocumentRevision, type DocumentChange } from '../lib/api';
   import { describeAuthor } from '../lib/authors';
   import {
     documentAction,
@@ -25,14 +35,29 @@
     saved,
     startDraft,
   } from '../lib/documentEdit';
+  import type { ReaderAnchor } from '../lib/documentSelection';
   import { documentDrafts } from '../lib/drafts';
+  import { chartOf, chartPaths, imagePin } from '../lib/figureRefs';
   import { macroSet } from '../lib/macros';
   import Markdown from '../lib/Markdown.svelte';
   import { guardedWrite } from '../lib/mutation';
+  import {
+    EDITOR_MODES,
+    equationRefusal,
+    equationSource,
+    formatSource,
+    keepMode,
+    readMode,
+    richRefusal,
+    type EditorMode,
+    type FormatName,
+  } from '../lib/richDraft';
   import { documentHref } from '../lib/router';
   import { visible } from '../lib/text';
   import ConfirmText from './ConfirmText.svelte';
   import ErrorMessage from './ErrorMessage.svelte';
+  import FigureChart from './FigureChart.svelte';
+  import FigureRef from './FigureRef.svelte';
   import HiddenBanner from './HiddenBanner.svelte';
   let {
     projectId,
@@ -41,14 +66,38 @@
     request = null,
     consumeRequest = () => {},
     close = () => {},
+    auto = false,
+    adopted = () => {},
+    dirty = $bindable(false),
+    comment = null,
+    threads = [],
+    activeThread = null,
+    shownThread = null,
+    onthread = () => {},
   }: {
     projectId: string;
     found: DocumentRevision;
     refreshed: () => void;
     request?: EditRequest | null;
     consumeRequest?: () => void;
-    /** Back to reading: after a save, a discard or a cancelled confirmation. */
+    /** Back to reading: after a cancelled confirmation, or a discard that was asked for. */
     close?: () => void;
+    /** Open on the whole document whenever no draft is open: the page lands here. */
+    auto?: boolean;
+    /** The revision a save made, read again: the page may show it without reading it. */
+    adopted?: (fresh: DocumentRevision) => void;
+    /** Whether the draft differs from the revision it was made from. */
+    dirty?: boolean;
+    /** Make a comment on an anchor; `ask` addresses it to the document's agent. */
+    comment?: ((anchor: ReaderAnchor, ask: boolean) => void) | null;
+    /** The comment threads on the revision shown, to mark their text in the Rich view. */
+    threads?: readonly CommentThread[];
+    /** The thread being read, marked more strongly. */
+    activeThread?: string | null;
+    /** A thread to bring into view in the Rich view, each time it is asked for. */
+    shownThread?: { id: string; asked: number } | null;
+    /** The user chose marked text in the Rich view. */
+    onthread?: (id: string) => void;
   } = $props();
   const id = $derived(found.document.document_id);
   const scope = $derived(`${projectId}:${id}`);
@@ -62,8 +111,57 @@
   let reason = $state(restored?.reason ?? '');
   let block = $state<string | null>(restored?.block ?? null);
   let retained = $state(restored?.retained ?? '');
-  /** The pane shown where the editor is too narrow for both side by side. */
-  let pane = $state<'write' | 'preview'>('write');
+  /** The text of the revision the draft was made from, when this page has read it. */
+  let baseText = $state<string | null>(
+    restored === null || restored.base === initial.revision.number ? initial.text : null,
+  );
+  /** The revision a save here made, until the page shows it too. */
+  let adoptedRevision = $state.raw<DocumentRevision | null>(null);
+  /** Nothing changed yet: the draft is its revision's text, to follow that revision. */
+  const pristine = $derived(
+    open && block === null && retained === '' && baseText !== null && text === baseText,
+  );
+  $effect(() => {
+    dirty = open && !pristine;
+  });
+  /** The revision the draft is the text of, with its block map: comments anchor in it. */
+  const anchored = $derived.by(() => {
+    if (!pristine) return null;
+    if (found.revision.number === base && found.text === text) return found;
+    return adoptedRevision?.revision.number === base && adoptedRevision.text === text
+      ? adoptedRevision
+      : null;
+  });
+  const placement = $derived(anchored ? placeRevision(anchored) : null);
+  /** Where the toolbar for selected text shows, in the Rich view; null hides it. */
+  let selectionAt = $state<{ top: number; left: number } | null>(null);
+  /** The view of the draft: to write on, its Markdown, both, or as it will read. */
+  let mode = $state<EditorMode>(readMode());
+  /** The Rich view, once its code has loaded and it stands on the draft. */
+  let rich = $state.raw<RichEditor | null>(null);
+  let richHost: HTMLDivElement | undefined = $state();
+  /** The text the Rich view holds; another draft text is shown there again. */
+  let shownInRich: string | null = null;
+  let opening = false;
+  /** Why the Rich view is not shown, or what it last refused. */
+  let richNotice = $state('');
+  /** The draft's formulas that the Rich view does not show as the document will. */
+  let differing = $state(0);
+  /** Which of Split's two sides the toolbar writes to: the one used last. */
+  let side = $state<'rich' | 'source'>('rich');
+  /** The equation form, open on a formula or a new one. */
+  let equation = $state<{ tex: string; display: boolean; fresh: boolean } | null>(null);
+  const refusal = $derived(open ? richRefusal(text) : null);
+  /** The view shown: Source stands in where the Rich view cannot take the draft. */
+  const view = $derived<EditorMode>(
+    refusal !== null && (mode === 'rich' || mode === 'split') ? 'source' : mode,
+  );
+  const showsRich = $derived(view === 'rich' || view === 'split');
+  const showsSource = $derived(view === 'source' || view === 'split');
+  /** Where the toolbar writes. */
+  const target = $derived<'rich' | 'source' | null>(
+    view === 'rich' ? 'rich' : view === 'source' ? 'source' : view === 'split' ? side : null,
+  );
   let busy = $state(false);
   let error = $state<unknown>(null);
   let result = $state<DocumentChange | null>(null);
@@ -71,6 +169,7 @@
   let persisted = $state(true);
   let projectName = $state(initial.document.name);
   let field: HTMLTextAreaElement | undefined = $state();
+  let section: HTMLElement | undefined = $state();
   /** The move or restore the user is asked to confirm, with the text it adopts shown. */
   let confirming = $state<{ action: 'promote' | 'revert'; before: string | null } | null>(null);
   const editable = $derived(
@@ -94,7 +193,7 @@
       consumeRequest();
       if (asked.kind === 'promote' || asked.kind === 'revert') void ask(asked.kind);
       // A draft in progress is kept: the request shows it instead of starting another.
-      else if (!open && editable) begin(asked.kind === 'block' ? asked.block : null);
+      else if ((!open || pristine) && editable) begin(asked.kind === 'block' ? asked.block : null);
     });
   });
   async function ask(action: 'promote' | 'revert') {
@@ -113,11 +212,248 @@
     }
   }
   $effect(() => {
-    if (open) persisted = documentDrafts.save(scope, { base, text, reason, block, retained });
+    if (!open) return;
+    // An untouched draft is kept nowhere: it is the document, and follows it.
+    if (pristine) {
+      documentDrafts.clear(scope);
+      persisted = true;
+    } else persisted = documentDrafts.save(scope, { base, text, reason, block, retained });
   });
-  function begin(selectedBlock: string | null) {
+  // The page lands in the editor: the whole document opens when no draft is open.
+  $effect(() => {
+    if (!auto || open || confirming !== null || busy || !editable) return;
+    untrack(() => begin(null, false));
+  });
+  // An untouched draft follows the document: a newer revision is shown as it comes.
+  $effect(() => {
+    const next = found;
+    untrack(() => {
+      if (!open || next.revision.number === base) return;
+      if (pristine && next.revision.number === next.document.head) begin(null, false);
+    });
+  });
+
+  // The Rich view opens when first shown: its code is a part of the app loaded then.
+  $effect(() => {
+    const host = richHost;
+    if (!open || !showsRich || !host || rich !== null || opening) return;
+    opening = true;
+    const first = untrack(() => text);
+    void import('../editor/richEditor')
+      .then(({ createRichEditor }) =>
+        createRichEditor(host, first, {
+          onChange(value) {
+            shownInRich = value;
+            text = value;
+          },
+          onError(message) {
+            richNotice = message;
+          },
+          onSelect() {
+            side = 'rich';
+            placeSelectionTools();
+          },
+          onEquation: editEquation,
+          macros: () => macros,
+          onThread: (thread) => onthread(thread),
+          figure(path, nth, alt) {
+            // A block's draft counts its images from its own start, not the document's.
+            const pin = block === null ? imagePin(found.pins ?? [], path, nth) : null;
+            if (!pin) return null;
+            return (place) => {
+              const shown = mount(FigureRef, { target: place, props: { projectId, pin, alt } });
+              return () => void unmount(shown);
+            };
+          },
+          chart(source, earlier) {
+            if (block !== null || chartPaths(source).length === 0) return null;
+            const chart = chartOf(found.pins ?? [], source, earlier);
+            return (place) => {
+              const shown = mount(FigureChart, { target: place, props: { projectId, chart } });
+              return () => void unmount(shown);
+            };
+          },
+        }),
+      )
+      .then((made) => {
+        // The draft ended, or another began, while the view was opening.
+        if (!open || richHost !== host) {
+          void made.destroy();
+          return;
+        }
+        shownInRich = first;
+        rich = made;
+        richNotice = '';
+      })
+      .catch((caught: unknown) => {
+        richNotice = `The Rich view could not open: ${caught instanceof Error ? caught.message : String(caught)}`;
+        mode = 'source';
+      })
+      .finally(() => {
+        opening = false;
+      });
+  });
+  // A draft changed elsewhere, as in the Source view or by a conflict's resolution, is
+  // shown again in the Rich view: at once when it alone is shown, and after a pause in
+  // typing beside it.
+  $effect(() => {
+    const editor = rich;
+    const next = text;
+    if (!editor || !showsRich || next === shownInRich) return;
+    const show = () => {
+      try {
+        editor.setSource(next);
+        shownInRich = next;
+        richNotice = '';
+      } catch (caught) {
+        richNotice = `The Rich view could not show this draft: ${caught instanceof Error ? caught.message : String(caught)}`;
+        mode = 'source';
+      }
+    };
+    if (untrack(() => view) !== 'split') {
+      show();
+      return;
+    }
+    const timer = setTimeout(show, 150);
+    return () => clearTimeout(timer);
+  });
+  $effect(() => {
+    rich?.setEditable(!busy);
+  });
+  // How far the Rich view's formulas are the document's, once typing has rested.
+  $effect(() => {
+    const editor = rich;
+    void text;
+    if (!editor || !showsRich) return;
+    const timer = setTimeout(() => {
+      if (shownInRich === untrack(() => text)) differing = editor.fidelity().differing;
+    }, 1000);
+    return () => clearTimeout(timer);
+  });
+  // The text of comment threads is marked while the draft is the revision they are on.
+  const marks = $derived.by((): CommentMark[] => {
+    const place = placement;
+    if (!place) return [];
+    return threads.flatMap((thread) => threadMark(place, thread) ?? []);
+  });
+  $effect(() => {
+    const editor = rich;
+    const list = marks;
+    const active = activeThread;
+    void text;
+    if (!editor || !showsRich) return;
+    // After the draft is shown there: the marks are places in that text.
+    queueMicrotask(() => {
+      if (shownInRich === untrack(() => text)) editor.setMarks(list, active);
+    });
+  });
+  $effect(() => {
+    const asked = shownThread;
+    const editor = rich;
+    if (!asked || !editor) return;
+    const mark = untrack(() => marks).find((item) => item.id === asked.id);
+    if (mark) editor.selectRange(mark.start, mark.end, true);
+  });
+  /** Show the tools for selected text beside it, when a comment can be made on it. */
+  function placeSelectionTools() {
+    const pane = richHost;
+    const selection = window.getSelection();
+    if (!comment || !pane || !selection || selection.isCollapsed || selection.rangeCount === 0) {
+      selectionAt = null;
+      return;
+    }
+    const range = selection.getRangeAt(0);
+    if (!pane.contains(range.commonAncestorContainer)) {
+      selectionAt = null;
+      return;
+    }
+    const box = range.getBoundingClientRect();
+    const frame = pane.getBoundingClientRect();
+    selectionAt = {
+      top: box.bottom - frame.top + pane.scrollTop + 6,
+      left: Math.max(4, Math.min(box.left - frame.left, frame.width - 250)),
+    };
+  }
+  /** A comment on the selected text: on a saved revision, so the draft is saved first. */
+  async function commentOn(ask: boolean) {
+    const editor = rich;
+    if (!editor || !comment) return;
+    selectionAt = null;
+    if (!pristine) {
+      await save();
+      if (!pristine) return;
+    }
+    const range = editor.selection();
+    const place = placement;
+    const anchor = range && place ? selectionAnchor(place, range) : null;
+    if (!anchor) {
+      richNotice = 'Select text within one block to comment on it.';
+      return;
+    }
+    comment(anchor, ask);
+  }
+  // A draft that ends takes its Rich view with it; the next one opens its own.
+  $effect(() => {
+    if (open) return;
+    closeRich();
+  });
+  onDestroy(closeRich);
+  function closeRich() {
+    const editor = untrack(() => rich);
+    rich = null;
+    shownInRich = null;
+    differing = 0;
+    equation = null;
+    void editor?.destroy();
+  }
+  function choose(next: EditorMode) {
+    // What was typed in the Rich view is checked before another view shows the draft.
+    rich?.flush();
+    mode = next;
+    keepMode(next);
+    equation = null;
+    // As it will read, now: not as it read before the last pause in typing.
+    if (next === 'preview') preview = text;
+    if (next === 'source') queueMicrotask(() => field?.focus());
+    else if (next === 'rich') queueMicrotask(() => rich?.focus());
+  }
+  /** The Source view's text box, as the toolbar's functions take it. */
+  function edited() {
+    const start = field?.selectionStart ?? text.length;
+    return { value: text, start, end: field?.selectionEnd ?? start };
+  }
+  function write(next: { value: string; start: number; end: number }) {
+    text = next.value;
+    queueMicrotask(() => {
+      field?.focus();
+      field?.setSelectionRange(next.start, next.end);
+    });
+  }
+  function format(name: FormatName) {
+    richNotice = '';
+    if (target === 'rich') rich?.format(name);
+    else if (target === 'source') write(formatSource(edited(), name));
+  }
+  function editEquation() {
+    const found = target === 'rich' ? (rich?.equation() ?? null) : null;
+    const selected =
+      target === 'source' && field ? text.slice(field.selectionStart, field.selectionEnd) : '';
+    equation = found
+      ? { tex: found.value, display: found.display, fresh: false }
+      : { tex: selected, display: false, fresh: true };
+  }
+  const equationProblem = $derived(equation ? equationRefusal(equation.tex) : null);
+  function applyEquation() {
+    if (!equation || equationProblem !== null) return;
+    const { tex, display } = equation;
+    equation = null;
+    if (target === 'rich') rich?.insertEquation(tex, display);
+    else if (target === 'source') write(equationSource(edited(), tex, display));
+  }
+  function begin(selectedBlock: string | null, focus = true) {
     // The whole new draft: an earlier resolution's retained text does not carry over.
     ({ base, text, reason, block, retained } = startDraft(found, selectedBlock, ''));
+    baseText = found.text;
     preview = text;
     current = null;
     result = null;
@@ -125,10 +461,11 @@
     // Editing replaces a move or restore the user was asked to confirm.
     confirming = null;
     open = true;
-    pane = 'write';
-    queueMicrotask(() => field?.focus());
+    if (focus && view === 'source') queueMicrotask(() => field?.focus());
   }
   async function save() {
+    // What was typed in the Rich view is checked against the Markdown before it is sent.
+    rich?.flush();
     busy = true;
     error = null;
     try {
@@ -144,9 +481,16 @@
       );
       if (saved(result)) {
         documentDrafts.clear(scope);
-        open = false;
+        result = null;
+        current = null;
+        // The editor stays, on the revision now current: its text is what the server
+        // kept, which may write a formula's delimiters otherwise than the draft did.
+        const fresh = await api.document(projectId, id);
+        adoptedRevision = fresh;
+        ({ base, text, reason, block, retained } = startDraft(fresh, null, ''));
+        baseText = fresh.text;
+        adopted(fresh);
         refreshed();
-        close();
       } else current = await api.document(projectId, id);
     } catch (caught) {
       error = caught;
@@ -168,6 +512,7 @@
       { base, text, reason, block, retained },
       current,
     ));
+    baseText = current.text;
     result = null;
   }
   async function action(action: 'promote' | 'revert') {
@@ -194,7 +539,8 @@
     result = null;
     current = null;
     retained = '';
-    close();
+    // Where the page lands in the editor, the document opens again as it is saved.
+    if (!auto) close();
   }
   function wholeSource() {
     if (text !== (editedBlock?.source ?? '') && !confirm('Discard the changes to this block?'))
@@ -207,8 +553,16 @@
   onbeforeunload={(event) => {
     if (open && !persisted) event.preventDefault();
   }}
+  onkeydown={(event) => {
+    // Save from the keyboard, while the editor has the focus.
+    if (!open || busy || !(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 's')
+      return;
+    if (!section?.contains(document.activeElement)) return;
+    event.preventDefault();
+    void save();
+  }}
 />
-<section class="editor" aria-label="Edit the document">
+<section class="editor" aria-label="Edit the document" bind:this={section}>
   {#if open}
     <div class="editor-head">
       <div class="editor-title">
@@ -224,21 +578,6 @@
       {#if block !== null}<button type="button" class="link-button" onclick={wholeSource}
           >Edit the whole document instead</button
         >{/if}
-      <div class="segmented panes" role="tablist" aria-label="Editor view">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={pane === 'write'}
-          onclick={() => (pane = 'write')}>Write</button
-        ><button
-          type="button"
-          role="tab"
-          aria-selected={pane === 'preview'}
-          onclick={() => (pane = 'preview')}>Preview</button
-        >
-      </div>
-    </div>
-    <div class="save-bar">
       <label class="reason"
         ><span class="sr-only">Reason</span><input
           bind:value={reason}
@@ -255,24 +594,149 @@
     {#if !persisted}<p role="alert">
         Browser storage is unavailable. Keep this tab open or copy your draft before closing it.
       </p>{/if}
-    <div class="edit-panes show-{pane}">
-      <label class="write-pane"
+    <div class="format-bar">
+      <div class="segmented" role="group" aria-label="Editor view">
+        {#each EDITOR_MODES as item (item)}
+          <button
+            type="button"
+            aria-pressed={view === item}
+            disabled={refusal !== null && (item === 'rich' || item === 'split')}
+            onclick={() => choose(item)}>{item.charAt(0).toUpperCase()}{item.slice(1)}</button
+          >
+        {/each}
+      </div>
+      <div class="formats" role="toolbar" aria-label="Formatting" hidden={view === 'preview'}>
+        {#each [['bold', 'B', 'Bold'], ['italic', 'I', 'Italic'], ['code', '</>', 'Code'], ['heading', 'H', 'Heading'], ['paragraph', '¶', 'Plain paragraph'], ['bullets', '• List', 'Bulleted list'], ['numbers', '1. List', 'Numbered list'], ['quote', '❝', 'Quote']] as const as [name, label, title] (name)}
+          <button
+            type="button"
+            class="format format-{name}"
+            aria-label={title}
+            {title}
+            disabled={busy || (target === 'rich' && rich === null)}
+            onmousedown={(event) => event.preventDefault()}
+            onclick={() => format(name)}>{label}</button
+          >
+        {/each}
+        <button
+          type="button"
+          class="format"
+          aria-expanded={equation !== null}
+          disabled={busy || (target === 'rich' && rich === null)}
+          onmousedown={(event) => event.preventDefault()}
+          onclick={() => (equation ? (equation = null) : editEquation())}>∑ Equation</button
+        >
+      </div>
+      {#if view === 'split'}<span class="muted format-target"
+          >Formats the {side === 'rich' ? 'document' : 'Markdown'} side</span
+        >{/if}
+    </div>
+    {#if equation}
+      <form
+        class="equation-form"
+        aria-label={equation.fresh ? 'Insert an equation' : 'Edit the equation'}
+        onsubmit={(event) => {
+          event.preventDefault();
+          applyEquation();
+        }}
+      >
+        <label class="equation-tex"
+          ><span class="pane-label">LaTeX</span><textarea
+            aria-label="LaTeX"
+            rows="3"
+            spellcheck="false"
+            bind:value={equation.tex}></textarea></label
+        >
+        <div class="equation-side">
+          <label
+            ><span class="pane-label">Layout</span><select
+              aria-label="Equation layout"
+              bind:value={equation.display}
+            >
+              <option value={false}>Inline</option>
+              <option value={true}>Display</option>
+            </select></label
+          >
+          <div class="equation-actions">
+            <button type="button" onclick={() => (equation = null)}>Cancel</button>
+            <button type="submit" class="primary-button" disabled={equationProblem !== null}
+              >{equation.fresh ? 'Insert' : 'Apply'}</button
+            >
+          </div>
+        </div>
+        <div class="equation-preview document" aria-label="Equation preview">
+          {#if equationProblem === null}<Markdown
+              source={equation.display
+                ? `$$\n${equation.tex.trim()}\n$$`
+                : `$${equation.tex.trim()}$`}
+              {macros}
+            />{:else}<span class="muted">{equationProblem}</span>{/if}
+        </div>
+      </form>
+    {/if}
+    {#if refusal !== null && (mode === 'rich' || mode === 'split')}<p role="status" class="muted">
+        {refusal} It is edited as Markdown.
+      </p>{/if}
+    {#if richNotice}<p role="alert" class="rich-notice">
+        {richNotice}
+        <button type="button" class="link-button" onclick={() => (richNotice = '')}>Dismiss</button>
+      </p>{/if}
+    {#if differing > 0 && showsRich}<p role="status" class="rich-notice">
+        The Rich view shows {differing}
+        {differing === 1 ? 'formula' : 'formulas'} of this draft differently from the document: where
+        one is laid out in a way only the document's own parser reads. Check {differing === 1
+          ? 'it'
+          : 'them'} in Preview, and edit {differing === 1 ? 'it' : 'them'} in Source.
+      </p>{/if}
+    <div class="edit-panes view-{view}">
+      <div class="rich-pane" hidden={!showsRich}>
+        {#if view === 'split'}<span class="pane-label">Document</span>{/if}
+        <div class="rich-editor" bind:this={richHost}>
+          {#if rich === null}<p class="muted rich-loading">Opening the Rich view…</p>{/if}
+          {#if selectionAt && comment}
+            <div
+              class="selection-tools"
+              role="toolbar"
+              aria-label="Selected text"
+              style:top={`${selectionAt.top}px`}
+              style:left={`${selectionAt.left}px`}
+            >
+              <button
+                type="button"
+                class="primary"
+                disabled={busy}
+                onmousedown={(event) => event.preventDefault()}
+                onclick={() => void commentOn(false)}
+                >{pristine ? 'Comment' : 'Save and comment'}</button
+              ><button
+                type="button"
+                disabled={busy}
+                onmousedown={(event) => event.preventDefault()}
+                onclick={() => void commentOn(true)}>Ask the agent</button
+              >
+            </div>
+          {/if}
+        </div>
+      </div>
+      <label class="write-pane" hidden={!showsSource}
         ><span class="pane-label">Markdown</span><textarea
           aria-label="Markdown draft"
           bind:this={field}
           bind:value={text}
           disabled={busy}
           rows={block === null ? 24 : 10}
-          spellcheck="false"></textarea></label
+          spellcheck="false"
+          onfocus={() => (side = 'source')}></textarea></label
       >
-      <div class="preview-pane">
-        <span class="pane-label">Preview</span>
-        <div class="preview-body document">
-          {#if preview.trim()}<Markdown source={preview} {macros} />{:else}<p class="muted">
-              Nothing to show yet.
-            </p>{/if}
+      {#if view === 'preview'}
+        <div class="preview-pane">
+          <span class="pane-label">As the document will read</span>
+          <div class="preview-body document">
+            {#if preview.trim()}<Markdown source={preview} {macros} />{:else}<p class="muted">
+                Nothing to show yet.
+              </p>{/if}
+          </div>
         </div>
-      </div>
+      {/if}
     </div>
     <HiddenBanner {text} />
     {#if result}
@@ -350,7 +814,7 @@
     margin: 4px 0 12px;
   }
   .editor-title {
-    flex: 1 1 320px;
+    flex: 1 1 280px;
     display: flex;
     flex-direction: column;
     gap: 2px;
@@ -359,14 +823,154 @@
   .editor-title .muted {
     font-size: 12px;
   }
-  .panes {
-    display: none;
+  .format-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 10px;
+    margin: 0 0 10px;
+    padding: 4px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--panel);
+  }
+  .format-bar .segmented {
+    flex: 0 0 auto;
+    background: var(--subtle);
+  }
+  .formats {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 2px;
+    padding-left: 10px;
+    border-left: 1px solid var(--border);
+  }
+  .format {
+    min-height: 28px;
+    padding: 0 9px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--body-text);
+    font-size: 13px;
+  }
+  .format-bold {
+    font-weight: 700;
+  }
+  .format-italic {
+    font-style: italic;
+    font-family: Georgia, 'Times New Roman', serif;
+  }
+  .format-code {
+    font-family: ui-monospace, Menlo, monospace;
+    font-size: 12px;
+  }
+  .format[aria-expanded='true'] {
+    background: var(--accent-soft);
+    color: var(--text);
+  }
+  .format-target {
+    margin-left: auto;
+    padding-right: 8px;
+    font-size: 12px;
+  }
+  .equation-form {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 10px 14px;
+    margin: 0 0 10px;
+    padding: 12px;
+    border: 1px solid var(--accent-line);
+    border-radius: 10px;
+    background: var(--accent-soft);
+  }
+  .equation-form textarea {
+    min-height: 0;
+    resize: vertical;
+  }
+  .equation-side {
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .equation-actions {
+    display: flex;
+    gap: 6px;
+  }
+  .equation-preview {
+    grid-column: 1 / -1;
+    min-height: 2rem;
+    margin: 0;
+    padding: 8px 12px;
+    border-radius: 8px;
+    background: var(--surface);
+    overflow-x: auto;
+  }
+  .rich-notice {
+    margin: 0 0 10px;
+    padding: 8px 12px;
+    border: 1px solid var(--warn-line);
+    border-radius: 10px;
+    background: var(--warn-soft);
+    color: var(--warn-text);
+    font-size: 13px;
   }
   .edit-panes {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    grid-template-columns: minmax(0, 1fr);
     gap: 16px;
     align-items: stretch;
+  }
+  .edit-panes.view-split {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
+  .rich-pane {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+  .selection-tools {
+    position: absolute;
+    z-index: 6;
+    display: flex;
+    gap: 2px;
+    padding: 4px;
+    border-radius: 8px;
+    background: var(--primary);
+    box-shadow: 0 4px 12px rgb(23 52 72 / 25%);
+  }
+  .selection-tools button {
+    min-height: 28px;
+    padding: 0 10px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--on-primary);
+    font-size: 13px;
+    white-space: nowrap;
+  }
+  .selection-tools button:hover:not(:disabled) {
+    background: rgb(255 255 255 / 15%);
+  }
+  .selection-tools button.primary {
+    background: var(--accent);
+  }
+  .rich-editor {
+    position: relative;
+    flex: 1 1 auto;
+    min-height: 24rem;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--surface);
+  }
+  .view-split .rich-editor {
+    max-height: 75vh;
+    overflow: auto;
+  }
+  .rich-loading {
+    padding: 1.75rem clamp(1rem, 4vw, 3rem);
   }
   .pane-label {
     display: block;
@@ -405,15 +1009,9 @@
     border-radius: 10px;
     background: var(--panel);
   }
-  .save-bar {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 8px;
-    margin: 0 0 12px;
-  }
   .reason {
-    flex: 1 1 260px;
+    flex: 1 1 220px;
+    max-width: 26rem;
   }
   .reason input {
     width: 100%;
@@ -438,15 +1036,17 @@
     overflow-wrap: anywhere;
   }
   @container (max-width: 760px) {
-    .panes {
-      display: flex;
-    }
-    .edit-panes {
+    .edit-panes.view-split {
       grid-template-columns: minmax(0, 1fr);
     }
-    .edit-panes.show-write .preview-pane,
-    .edit-panes.show-preview .write-pane {
-      display: none;
+    .view-split .rich-editor {
+      max-height: 45vh;
+    }
+    .view-split textarea {
+      min-height: 14rem;
+    }
+    .equation-form {
+      grid-template-columns: minmax(0, 1fr);
     }
   }
 </style>

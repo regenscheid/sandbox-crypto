@@ -344,7 +344,7 @@ def test_a_pack_the_user_named_builtin_is_renamed_by_the_migration(
     (tmp_path / "old").mkdir()
     old = tmp_path / "old/control.sqlite3"
     older_store(tmp_path / "current/control.sqlite3", old, BUILTIN_SKILLS - 1)
-    with sqlite3.connect(old) as db:  # as a K1-era import under the name would have it
+    with sqlite3.connect(old) as db:  # as an import of that name before version 42 has it
         guards = db.execute(
             "SELECT name,sql FROM sqlite_master WHERE name IN "
             "('skill_imports_no_update','project_skill_pins_forward')"

@@ -418,3 +418,40 @@ async def test_a_failing_store_never_leaves_a_publication_owning_its_environment
         monkeypatch.setattr(store, "capture_leases", leases)
         await worker.close()
         store.close()
+
+
+@pytest.mark.asyncio
+async def test_a_lease_whose_completion_the_store_failed_to_record_is_settled_at_admission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The class of the third run's fault: a lease the code's own failure left active
+    took an environment's two slots for good. Once no publication owns it, the next
+    admission that finds the slots full settles it as a stopped worker's would be: held,
+    then released by the same executor's cleanup proof."""
+    store = Store(tmp_path / "worker.sqlite3")
+    worker = manager(store, tmp_path)
+    await worker.start()
+    await worker.capabilities("env1")
+    recorded = store.finish_capture
+
+    def locked(lease: Any, *, certain: bool) -> bool:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(store, "finish_capture", locked)
+    try:
+        for _ in range(2):
+            with pytest.raises(WorkerError):
+                await worker.publish(PublishRequest(context=CONTEXT, path="missing.txt"))
+        await asyncio.sleep(0)
+        assert view(worker).captures() == 0
+        assert [lease.phase for lease in store.capture_leases()] == ["active", "active"]
+        monkeypatch.setattr(store, "finish_capture", recorded)
+        with pytest.raises(WorkerError) as refused:
+            await worker.publish(PublishRequest(context=CONTEXT, path="missing.txt"))
+        assert refused.value.kind == ErrorKind.NOT_FOUND  # admitted: the file is missing
+        await asyncio.sleep(0)
+        assert store.capture_leases() == ()
+    finally:
+        monkeypatch.setattr(store, "finish_capture", recorded)
+        await worker.close()
+        store.close()

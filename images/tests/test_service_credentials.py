@@ -103,3 +103,79 @@ def test_duplicate_destinations_and_excess_mapping_are_refused(roots):
     for mapping in ([["a", "b"], ["c", "b"]], [["a", str(i)] for i in range(33)]):
         with pytest.raises(ValueError, match="service-file"):
             copy.copy_files(source, target, mapping)
+
+
+def test_a_mount_point_is_made_private_beside_the_copied_files_and_repeats(roots):
+    source, target = roots
+    (source / "ca.crt").write_text("test-secret-certificate-000000")
+    mapping = [["ca.crt", "xdg/openshell/gateways/site/mtls/ca.crt"]]
+    copy.copy_files(source, target, mapping)
+    copy.make_directories(target, ["xdg/openshell/known_hosts"])
+    made = target / "xdg/openshell/known_hosts"
+    assert made.is_dir()
+    assert not made.is_symlink()
+    assert made.stat().st_mode & 0o777 == 0o700
+    assert list(made.iterdir()) == []
+    assert (target / "xdg/openshell").stat().st_mode & 0o777 == 0o700
+    # An interrupted init runs again: what is there is kept, the copied file too.
+    copy.copy_files(source, target, mapping)
+    copy.make_directories(target, ["xdg/openshell/known_hosts"])
+    assert (target / "xdg/openshell/gateways/site/mtls/ca.crt").read_text() == (
+        "test-secret-certificate-000000"
+    )
+    copy.make_directories(target, [])
+
+
+def test_a_mount_point_is_never_made_through_a_link_or_over_a_file(roots, tmp_path):
+    _, target = roots
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (target / "escape").symlink_to(outside)
+    with pytest.raises(ValueError, match="literal directory"):
+        copy.make_directories(target, ["escape/known_hosts"])
+    assert list(outside.iterdir()) == []
+    (target / "taken").write_text("test-secret-value-000000")
+    with pytest.raises(ValueError, match="literal directory"):
+        copy.make_directories(target, ["taken"])
+    assert (target / "taken").read_text() == "test-secret-value-000000"
+
+
+@pytest.mark.parametrize(
+    "names",
+    [
+        "xdg",
+        [["xdg"]],
+        ["../xdg"],
+        ["/xdg"],
+        ["a//b"],
+        ["a/./b"],
+        [f"d{number}" for number in range(9)],
+    ],
+)
+def test_a_directory_list_that_is_not_literal_relative_paths_makes_nothing(roots, names):
+    _, target = roots
+    with pytest.raises(ValueError, match="invalid service"):
+        copy.make_directories(target, names)
+    assert list(target.iterdir()) == []
+
+
+def test_the_command_makes_the_directories_it_is_given_and_none_by_default(roots, monkeypatch):
+    source, target = roots
+    (source / "token").write_text("test-secret-value-000000")
+    command = ["copy", "--source-root", str(source), "--destination-root", str(target)]
+    monkeypatch.setattr(copy.sys, "argv", [*command, "--files", '[["token","token"]]'])
+    assert copy.main() == 0
+    assert sorted(path.name for path in target.iterdir()) == ["token"]
+    monkeypatch.setattr(
+        copy.sys,
+        "argv",
+        [*command, "--files", '[["token","token"]]', "--directories", '["xdg/known_hosts"]'],
+    )
+    assert copy.main() == 0
+    assert (target / "xdg/known_hosts").is_dir()
+    monkeypatch.setattr(
+        copy.sys,
+        "argv",
+        [*command, "--files", '[["token","token"]]', "--directories", '["token"]'],
+    )
+    assert copy.main() == 1

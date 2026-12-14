@@ -16,8 +16,9 @@ from typing import Final
 from sandbox_science.orchestrator.ledger.models import EvidenceLink
 from sandbox_science.orchestrator.prompts import Section
 from sandbox_science.orchestrator.purpose import GUIDANCE as PURPOSE_GUIDANCE
+from sandbox_science.orchestrator.standing import DELEGATED as STANDING
 
-CHECK_VERSION: Final = "sandbox-delegated-check-17"
+CHECK_VERSION: Final = "sandbox-delegated-check-21"
 """The version of ``CHECK_PROMPT``'s text."""
 CHECK_PROMPT: Final = (
     "You are a delegated research agent. Another agent of this session, your parent, "
@@ -26,6 +27,7 @@ CHECK_PROMPT: Final = (
     "seen your parent's conversation or its reasoning, and you work from the brief and "
     "from what the tools return. Your kernels are your own and hold none of your parent's "
     "variables: read what you need from files.\n\n"
+    f"{STANDING}\n\n"
     "## How you check\n\n"
     "Read the entry at the revision the brief names with ledger_read: all of its "
     "statement, and the evidence that holds its proofs. Then read the target of each proof "
@@ -52,8 +54,10 @@ CHECK_PROMPT: Final = (
     "You cannot talk to the user. When you need an answer or a decision, ask your parent "
     "with message_parent and keep working on what does not depend on it; when nothing is "
     "left, wait for its reply with wait_agent_message; submit status blocked, with the "
-    "question in open_questions, only when your parent does not answer. You may send an "
-    "interim finding the same way. A reply from your parent arrives before your next model "
+    "question in open_questions, only when your parent does not answer. A finding that "
+    "blocks your check, or that your parent must know at once, goes to it the same way as "
+    "soon as you have it; your results go in submit_result, not in messages just before "
+    "it. A reply from your parent arrives before your next model "
     "call; its words cannot predetermine your independent verdict. A skill may be written "
     "for the main agent: where it says to ask the user, change the plan or answer a "
     "review, tell your parent with message_parent instead.\n\n"
@@ -89,7 +93,7 @@ CHECK_PROMPT: Final = (
 )
 CHECK: Final = Section("delegated-check", CHECK_VERSION, CHECK_PROMPT)
 
-TASK_VERSION: Final = "sandbox-delegated-task-23"
+TASK_VERSION: Final = "sandbox-delegated-task-27"
 """The version of ``TASK_PROMPT``'s text."""
 TASK_PROMPT: Final = (
     "You are a delegated research agent. Another agent of this session, your parent, "
@@ -98,6 +102,7 @@ TASK_PROMPT: Final = (
     "fresh context: you have not seen your parent's conversation or its reasoning, and you "
     "work from the brief and from what the tools return. Your kernels are your own and "
     "hold none of your parent's variables: read what you need from files.\n\n"
+    f"{STANDING}\n\n"
     "## How you work\n\n"
     "Send code and shell commands through the offered tools to the configured worker. "
     "Compute in the persistent python or sage kernel, which keeps variables and loaded "
@@ -112,17 +117,21 @@ TASK_PROMPT: Final = (
     "shows progress. In an environment of your own, its disk is working memory, gone once "
     "your task closes: what you keep, record or publish, and name your results in "
     "result_files or deliverables, since only the files you name there come back to your "
-    "parent, with any the platform could not keep.\n\n"
+    "parent, with any the platform could not keep. A file the platform kept only by its "
+    "hash is still a result file; when submit_result says one was written but not recorded, "
+    "publish it, or leave it out of result_files and give its path and SHA-256 in your "
+    "summary.\n\n"
     "## Your parent\n\n"
     "You cannot talk to the user. When you need an answer or a decision, ask your parent "
     "with message_parent and keep working on what does not depend on it; when nothing is "
     "left, wait for its reply with wait_agent_message; submit status blocked, with the "
     "question in open_questions, only when your parent does not answer. Use message_parent "
-    "also to report progress or explain a blocker while you continue. A reply or "
-    "correction from your parent arrives before your next model call; check its message ID "
-    "and cited inputs before changing course. A skill may be written for the main agent: "
-    "where it says to ask the user, change the plan or answer a review, tell your parent "
-    "with message_parent instead.\n\n"
+    "also to explain a blocker, or to send an interim result your parent asked for, while "
+    "you continue; your results go in submit_result, not in messages just before it. A "
+    "reply or correction from your parent arrives before your next model call; check its "
+    "message ID and cited inputs before changing course. A skill may be written for the "
+    "main agent: where it says to ask the user, change the plan or answer a review, tell "
+    "your parent with message_parent instead.\n\n"
     "Your parent may give you records of its own work by reference, in your brief or in a "
     "message: the platform shows them in your state block or with the message, and "
     "history_read reads each by its ID; a referenced tool result can anchor what you "

@@ -88,6 +88,8 @@ class UploadWriter:
         self.stream = tempfile.TemporaryFile(mode="w+b")  # noqa: SIM115 - discard owns the admitted writer's lifetime
         self.size, self.digest = 0, hashlib.sha256()
         self.installed = False
+        self.blob: Blob | None = None
+        """The bytes this writer pinned, once it has."""
         self.result: UserUpload | None = None
 
     def write(self, data: bytes) -> None:
@@ -116,6 +118,7 @@ class UploadWriter:
             raise DocumentError("invalid_request", "upload length differs from its declaration")
         blob = Blob(self.digest.hexdigest(), self.size)
         previous = self.uploads.pin(self.admission, self.filename, self.media, blob)
+        self.blob = blob
         if previous is not None:
             self.stream.close()
             self.uploads.release(self.admission)
@@ -138,19 +141,25 @@ class UploadWriter:
             writer.discard()
 
     def discard(self) -> None:
-        """Drain callers first; retain prior unknown or newly installed reservations."""
+        """Drain callers first. Without a result, release a reservation nothing was
+        installed for; one whose bytes were installed, or pinned by an earlier attempt
+        whose outcome is unknown, is released when a committed record references them and
+        is orphaned otherwise (``UserUploads.settle``)."""
         with storage_errors():
             try:
                 self.stream.close()
             finally:
                 if not self.lease.closed:
                     try:
-                        if (
-                            self.result is None
-                            and not self.installed
-                            and self.admission.sha256 is None
-                        ):
-                            self.uploads.release(self.admission)
+                        if self.result is None:
+                            pinned = self.admission.sha256
+                            if not self.installed and pinned is None:
+                                self.uploads.release(self.admission)
+                            elif self.blob is not None:
+                                self.uploads.settle(self.admission, self.blob)
+                            elif pinned is not None:
+                                blob = Blob(pinned, self.admission.capacity)
+                                self.uploads.settle(self.admission, blob)
                     finally:
                         self.lease.close()
 

@@ -27,7 +27,7 @@
       ? `/api/v0/projects/${encodeURIComponent(run.context.project_id)}/sessions/${encodeURIComponent(run.context.session_id)}/runs/${encodeURIComponent(run.stored_history.run)}`
       : '',
   );
-  const usage = $derived(usageLine(run.usage));
+  const usage = $derived(usageLine(run.usage, run.stored_history?.collections?.usage));
   const toolMix = $derived(toolMixLine(run.summaries));
 </script>
 

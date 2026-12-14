@@ -65,6 +65,14 @@ core API, pinned by SHA-256 in `pdfjsRuntime`, and the worker's `?url` import: a
 import of the scripting sandbox, the viewer components or the legacy build fails
 the build. The GUI's own build refuses PDF.js entirely.
 
+The document editor's Rich view is a part of the GUI's build loaded when the view
+is first shown. Its 83 packages (Milkdown, ProseMirror, the unified Markdown parser
+and `diff`) are pinned in `packages` like the others, each by its version, declared
+license and the SHA-256 of the license file in its package root; all are MIT but
+`diff`, which is BSD-3-Clause. None ships a stylesheet, a font or another asset:
+the view's stylesheet is the project's own. `@milkdown/utils` carries its own
+`nanoid`, pinned as `@milkdown/utils/node_modules/nanoid`.
+
 When updating npm packages, review their primary notice files and any bundled
 components before updating these pins. Review any new stylesheet, copied asset,
 virtual runtime helper or public-directory content explicitly.

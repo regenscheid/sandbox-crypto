@@ -119,6 +119,7 @@ const tree: RunTree = {
   delegations: [delegation('del-1', 'child'), delegation('del-0', 'gone')],
   delegations_total: 3,
   earlier: [],
+  handovers: [],
 };
 
 describe('the run tree', () => {

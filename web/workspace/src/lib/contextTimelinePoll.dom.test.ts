@@ -41,6 +41,7 @@ const tree = (): RunTree => ({
   delegations: [],
   delegations_total: 0,
   earlier: [],
+  handovers: [],
 });
 
 it('reads the timeline once across polls of the run tree', async () => {

@@ -37,6 +37,8 @@ function observed(plan = `plan-${++index}`): PlanObservation {
         progress_cursor: 0,
         status: 'active',
         outcome: null,
+        unaccounted: [],
+        carried: [],
       },
       version: {
         scope: { project_id: 'p', session_id: 's' },

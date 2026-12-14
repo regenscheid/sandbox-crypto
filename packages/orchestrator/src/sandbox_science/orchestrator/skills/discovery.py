@@ -34,7 +34,7 @@ from sandbox_science.orchestrator.hooks import Notice, Point, RunView, TurnHook
 from sandbox_science.orchestrator.notices import SKILLS, SKILLS_WORDS
 
 from .embeddings import EmbeddingError
-from .index import shown, written_by
+from .index import capped, own_skill, shown, written_by
 from .store import Entry
 from .tool import SkillTool, hybrid, rank, words
 
@@ -44,6 +44,7 @@ T = TypeVar("T")
 WAIT_SECONDS: Final = 5.0
 """How long a model call waits for the score by default (question 12)."""
 MAX_SHOWN: Final = 5
+"""The most skills of the packs a notice shows, and the most built-in skills beside them."""
 MIN_WORDS: Final = 3
 
 
@@ -51,7 +52,10 @@ def matches(
     tool: SkillTool, text: str, skip: set[str], similar: dict[str, float] | None = None
 ) -> list[Entry]:
     """The run's skills that match ``text``, best first, without those in ``skip``: by its
-    words, or, with ``similar``, by its meaning (SK-29)."""
+    words, or, with ``similar``, by its meaning (SK-29). The built-in skills are scored
+    against each other, a word match needing half the best of theirs, and shown up to
+    ``MAX_SHOWN`` beside as many of the packs', so that a large pack's matches cannot
+    crowd the platform's own out of the notice."""
     query = words(text)
     if len(set(query)) < MIN_WORDS:
         return []
@@ -60,14 +64,16 @@ def matches(
         for entry, matched, score in rank(tool.skills.entries, query)
         if len(matched) >= 2
     ]
-    best = lexical[0][1] if lexical else 0.0
-    by_words = {entry.qualified for entry, score in lexical if score >= best / 2}
+    best: dict[bool, float] = {}
+    for entry, score in lexical:  # best first
+        best.setdefault(own_skill(entry), score)
+    by_words = {e.qualified for e, score in lexical if score >= best[own_skill(e)] / 2}
     shown = [
         entry
         for entry, _, meaning in hybrid(tool.skills.entries, text, similar or {}, tool.cutoff)
         if (entry.qualified in by_words or meaning is not None) and entry.qualified not in skip
     ]
-    return shown[:MAX_SHOWN]
+    return capped(shown, MAX_SHOWN, lambda entry: entry)
 
 
 def shown_in(notices: Iterable[str]) -> set[str]:

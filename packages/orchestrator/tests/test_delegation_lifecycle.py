@@ -24,7 +24,7 @@ from sandbox_science.orchestrator.context.history import body
 from sandbox_science.orchestrator.delegation import hook
 from sandbox_science.orchestrator.delegation.fence import ChildFence
 from sandbox_science.orchestrator.delegation.hook import Child, ChildEnd, Delegations
-from sandbox_science.orchestrator.delegation.outcome import Outcome
+from sandbox_science.orchestrator.delegation.outcome import FAILURE_OBSTACLE, Outcome
 from sandbox_science.orchestrator.delegation.records import (
     Delegation,
     DelegationRecords,
@@ -65,9 +65,12 @@ Message = dict[str, Any]
 
 
 @pytest.mark.parametrize("failure", ["save", "acknowledge"])
-async def test_child_persistence_failure_never_advertises_a_successful_result(
+async def test_child_persistence_failure_keeps_its_submitted_result_marked_failed(
     delegating: Harness, monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
+    """A check that submitted a valid result and whose record then could not be saved
+    ends failed: its result is kept, marked by the platform as a failed run's, never
+    advertised as returned (PD-19, as amended 2026-11-28)."""
     original = ProjectStore.save_run
 
     def save(store, record):
@@ -92,7 +95,12 @@ async def test_child_persistence_failure_never_advertises_a_successful_result(
     (delegation_id,) = started(root)
     outcome = delegation(delegating, delegation_id)
     assert (outcome.ended, outcome.stopped) == ("failed", "persistence_error")
-    assert outcome.result is None
+    assert outcome.result is not None
+    assert outcome.result["obstacle"] == FAILURE_OBSTACLE.format(stop="persistence_error")
+    marks = outcome.result["set_by"]
+    assert isinstance(marks, dict), outcome.result
+    assert marks.get("obstacle") == "platform", marks
+    assert outcome.result["verdict"] != "confirmed"
     assert outcome.report == CLOSED
     assert "could not be saved" in outcome.errors[0]
     assert len(children(delegating, root)) == (0 if failure == "save" else 1)

@@ -143,12 +143,18 @@ def test_an_acceptance_records_which_files_its_run_read_after_the_return(store: 
         "files": [
             {"path": f"{AREA}/table.txt", "revision": 1, "deliverables": ["d1"], "read": True},
             {"path": f"{AREA}/check.py", "revision": 1, "read": False},
-            {"path": f"{AREA}/notes.md", "revision": 1, "deliverables": ["d2"], "read": False},
+            {
+                "path": f"{AREA}/notes.md",
+                "revision": 1,
+                "deliverables": ["d2"],
+                "read": False,
+                "read_in_part": True,
+            },
         ],
         "unread": 2,
     }
     assert unread_text(closed.review_reads) == (
-        f"accepted unread: {AREA}/check.py (revision 1), {AREA}/notes.md (revision 1)"
+        f"accepted unread: {AREA}/check.py (revision 1), {AREA}/notes.md (revision 1, read in part)"
     )
     # It is kept as written, and never written again.
     assert records.get(PROJECT, SESSION, DELEGATION).review_reads == closed.review_reads
@@ -179,7 +185,7 @@ def test_accept_delegation_returns_the_acceptance_not_the_outcome(store: Any) ->
     assert isinstance(files, list)
     assert [f["read"] for f in files] == [True, True, True]
     assert "unread" not in shown
-    assert "Accepted, which is final" in str(shown["closed"])
+    assert "Accepted: you took this result" in str(shown["closed"])
 
 
 def test_a_cancel_records_no_reads(store: Any) -> None:

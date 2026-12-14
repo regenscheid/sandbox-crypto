@@ -11,9 +11,15 @@ from typing import cast
 from pydantic import JsonValue
 
 from sandbox_science.orchestrator.confinement.host import Prepared
-from sandbox_science.orchestrator.confinement.runtime_loop import RemoteHook
+from sandbox_science.orchestrator.confinement.runtime_loop import RemoteHook, state
 from sandbox_science.orchestrator.confinement.transport import Capability, Channel
-from sandbox_science.orchestrator.confinement.wire import HookGiven, RunGiven, ToolboxGiven
+from sandbox_science.orchestrator.confinement.wire import (
+    FoldRequest,
+    HookGiven,
+    RunGiven,
+    ToolboxGiven,
+    payload,
+)
 from sandbox_science.orchestrator.context.agent import AgentContext
 from sandbox_science.orchestrator.context.history import Archive, RunArchive
 from sandbox_science.orchestrator.hooks import DECISION_WAIT_SECONDS, HALT_TIMEOUT_SECONDS
@@ -77,6 +83,9 @@ async def test_an_unanswered_check_in_gets_the_automatic_decision_before_the_tim
         max_turns=10,
         turns=1,  # at the child's soft turn cap of one
     )
+    # The attempt's first request, as a runtime's: its state carries the system message.
+    initial = FoldRequest(attempt=ATTEMPT, state=state(run, system=True))
+    await prepared.call(Capability.LOG_INIT, payload(initial))
     proxy = RemoteHook(runtime, ATTEMPT, 0, given.hooks[0])
     halted = asyncio.create_task(proxy.halt(run))
     try:

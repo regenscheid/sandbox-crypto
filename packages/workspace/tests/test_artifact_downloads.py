@@ -140,7 +140,9 @@ def external_artifact(state_dir):
     operation = "external-download"
     inventory.begin(SOURCE, operation, worker.source_path, None)
     inventory.pin(SOURCE, operation, worker.source_path, None, worker)
-    transfer = inventory.reserve_transfer("p1", size, worker.sha256)
+    transfer = inventory.reserve_transfer(
+        "p1", size, worker.sha256, actor="s1", operation=operation
+    )
     writer = inventory.blobs.writer(Blob(worker.sha256, size))
     try:
         for _ in range(9):

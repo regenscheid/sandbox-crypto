@@ -14,6 +14,7 @@ import os
 import stat
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 from typing import Any
 
@@ -358,6 +359,37 @@ def test_the_units_config_is_a_valid_one_with_the_launchers_worker_settings(
     # What the gateway registers is the middleware the unit serves.
     gateway = (instance.openshell / "gateway.toml").read_text()
     assert 'grpc_endpoint     = "https://127.0.0.1:50061"' in gateway
+
+
+def test_the_gateway_runs_the_configuration_the_script_wrote_and_no_other(
+    instance: Instance,
+) -> None:
+    assert instance.run("personal_up.sh").returncode == 0
+    path = instance.openshell / "gateway.toml"
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    written = tomllib.loads(path.read_text())["openshell"]
+    # The gateway launches the VM driver itself and looks for it where its own table says
+    # (OpenShell 0.1.11); the driver's table goes to the driver, which takes no such key.
+    assert written["gateway"]["driver_dir"] == str(instance.os_bin)
+    assert "driver_dir" not in written["drivers"]["vm"]
+    assert [item["name"] for item in written["supervisor"]["middleware"]] == [
+        "sandbox-science-policy"
+    ]
+    (definition,) = [
+        item
+        for item in instance.log()
+        if item["call"] == "systemd-run" and item["unit"].endswith("-gateway")
+    ]
+    # An empty --config-dir: no gateway.d beside the file is merged over it (0.1.12), where
+    # a drop-in's list would replace the middleware's registration whole.
+    assert definition["argv"] == [
+        str(instance.os_bin / "openshell-gateway"),
+        "--config",
+        str(path),
+        "--config-dir",
+        "",
+    ]
+    assert "KillMode=mixed" in definition["props"]
 
 
 def test_ports_come_from_the_environment_into_the_units_config(instance: Instance) -> None:

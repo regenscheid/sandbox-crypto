@@ -110,14 +110,16 @@ async def test_a_check_that_never_read_its_entry_says_so(delegating: Harness) ->
         ("resource_report", False, True),
         ("cancelled", False, False),
         ("interrupted", False, False),
-        ("answered", True, False),
+        ("answered", True, True),
+        ("model_refused", False, True),
+        ("gateway_budget", False, True),
     ],
 )
 async def test_a_result_stands_for_a_run_that_ended_with_it_or_at_a_limit(
     stopped: str, failed: bool, kept: bool
 ) -> None:
-    """A valid submission, then a limit, keeps its result (PD-19); a cancel, an interruption
-    or a failure keeps none."""
+    """A valid submission, then a limit or a failure, keeps its result (PD-19, as amended
+    2026-11-28); a cancel or an interruption keeps none."""
     outcome = Outcome(TARGET)
     text, _ = await outcome.submit(REPORT)
     assert "recorded" in text
@@ -127,33 +129,45 @@ async def test_a_result_stands_for_a_run_that_ended_with_it_or_at_a_limit(
     assert (result_of(outcome, stopped, failed) is not None) == kept
 
 
-def test_a_result_is_kept_only_for_a_delegation_that_returned_or_reached_a_limit(
+def test_a_result_is_kept_with_any_ending_but_a_cancel_or_an_interruption(
     tmp_path: Path,
 ) -> None:
+    """The store keeps the result its outcome is written with, whatever the ending but a
+    cancel or an interruption, which keep none however they are written (control store
+    version 96, PD-19): the outcome decides which keep one (``Outcome.kept``), and the
+    records and the store's checks hold to it. A result that is no
+    JSON object is still refused."""
+
     async def unused(child: Child, stop: asyncio.Event) -> ChildEnd:
         raise AssertionError
 
     _, records, projects, documents = _delegations(tmp_path, unused)
+    endings = ("cancelled", "interrupted", "returned", "limit_reached", "failed")
     try:
-        for n, ended in enumerate(("cancelled", "returned", "limit_reached")):
+        for n, ended in enumerate(endings):
             records.start(PROJECT, SESSION, _made(n))
             found = records.end(
                 PROJECT, SESSION, _made(n).delegation_id, Ending(ended, "x", result=RESULT)
             )
-            assert (found.result is not None) == (ended != "cancelled")
-            if ended == "cancelled":
-                assert found.errors[-1].startswith("the result was not kept")
+            dropped = ended in ("cancelled", "interrupted")
+            assert (found.result is None) == dropped, ended
+            if dropped:
+                assert found.errors[-1].startswith("the result was not kept"), found.errors
             kept = records.results(PROJECT, SESSION, _made(n).delegation_id)
-            assert [r.result is not None for r in kept] == [ended != "cancelled"]
-        records.start(PROJECT, SESSION, _made(3))
-        with (
-            pytest.raises(sqlite3.IntegrityError, match="CHECK constraint failed: delegations"),
-            projects.control.write() as tx,
+            assert [r.result is not None for r in kept] == [not dropped]
+        for n, (ended, result) in enumerate(
+            (("cancelled", "{}"), ("interrupted", "{}"), ("failed", "[]")), start=len(endings)
         ):
-            tx.sql.execute(
-                "UPDATE delegations SET ended = 'failed', stopped = 'error', ended_at = 'now', "
-                "result = '{}', results = results + 1 WHERE ended IS NULL"
-            )
+            records.start(PROJECT, SESSION, _made(n))
+            with (
+                pytest.raises(sqlite3.IntegrityError, match="CHECK constraint failed: delegations"),
+                projects.control.write() as tx,
+            ):
+                tx.sql.execute(
+                    "UPDATE delegations SET ended = ?, stopped = 'x', ended_at = 'now', "
+                    "result = ?, results = results + 1 WHERE ended IS NULL",
+                    (ended, result),
+                )
     finally:
         documents.close()
         projects.close()

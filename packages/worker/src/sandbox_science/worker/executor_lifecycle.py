@@ -18,6 +18,14 @@ if TYPE_CHECKING:
     from .sandbox_processes import Leader, Process
 
 
+def _exited(
+    process: asyncio.subprocess.Process, exited: asyncio.Future[None] | None
+) -> Awaitable[object]:
+    """A command's own exit: ``Process.wait`` waits for its pipes too, which a process it
+    left running that escaped its ending can hold open."""
+    return asyncio.shield(exited) if exited is not None else process.wait()
+
+
 async def owned[T](work: Awaitable[T], cancelled: Callable[[], None] | None = None) -> T:
     """Retain a launch or cleanup until completion through repeated cancellation."""
     task = asyncio.ensure_future(work)
@@ -156,7 +164,7 @@ class Lifecycle:
         await self.signal(owner, leader)
         started = self.clock.monotonic()
         with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(process.wait(), self.term_grace)
+            await asyncio.wait_for(_exited(process, running.exited), self.term_grace)
         while True:
             left, in_turn = await asyncio.to_thread(self.leftovers, owner, leader)
             grace = self.package_grace if in_turn else self.term_grace
@@ -165,7 +173,7 @@ class Lifecycle:
             await self.clock.sleep(0.1)
         if left or process.returncode is None:
             await self.collect(owner, leader)
-        await process.wait()
+        await _exited(process, running.exited)
 
     async def restart(
         self,

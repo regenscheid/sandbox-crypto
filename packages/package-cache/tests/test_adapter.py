@@ -1,17 +1,20 @@
 # SPDX-License-Identifier: MIT
 """The adapter contract's own checks: digests, fetches and base URLs."""
 
+import json
 import math
 
 import pytest
 
 from sandbox_science.package_cache.adapter import (
     GZIP_MAGIC,
+    MAX_JSON_DEPTH,
     MAX_MAGIC,
     Digest,
     Fetch,
     Kind,
     check_base_url,
+    json_too_deep,
 )
 
 URL = "https://registry.test/file"
@@ -121,3 +124,49 @@ def test_base_urls_are_https_without_anything_to_resolve(url: str) -> None:
 def test_other_base_urls_are_refused(url: str) -> None:
     with pytest.raises(ValueError, match="a repository must be an absolute https URL"):
         check_base_url(url, "a repository")
+
+
+def nested(depth: int, inner: str = "1") -> str:
+    """``depth`` arrays and objects inside one another, alternating."""
+    text = inner
+    for level in range(depth):
+        text = f'{{"k":{text}}}' if level % 2 else f"[{text}]"
+    return text
+
+
+def test_json_deeper_than_the_bound_is_refused_whatever_the_interpreter_allows() -> None:
+    assert MAX_JSON_DEPTH == 512
+    assert not json_too_deep(nested(MAX_JSON_DEPTH))
+    assert json_too_deep(nested(MAX_JSON_DEPTH + 1))
+    assert json_too_deep("[" * 100_000 + "]" * 100_000)
+    assert json.loads(nested(MAX_JSON_DEPTH))  # the bound's own depth parses
+    assert not json_too_deep(nested(3), limit=3)
+    assert json_too_deep(nested(4), limit=3)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        json.dumps({"s": "[" * 2_000}),
+        json.dumps({"s": '\\"' + "{" * 2_000}),  # an escaped quote, then brackets
+        json.dumps(["]" * 2_000, "[" * 2_000]),
+        json.dumps({"[" * 600: "{" * 600}),
+    ],
+)
+def test_brackets_in_strings_do_not_count(text: str) -> None:
+    assert not json_too_deep(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '"' + "[" * 600,  # an unterminated string: what follows counts
+        '"\\"' + "[" * 600,
+        "[" * 600,
+        "[" * 600 + "]" * 600 + "trailing",
+    ],
+)
+def test_text_that_is_not_json_counts_its_brackets(text: str) -> None:
+    """Brackets the lexer cannot place in a string count, so no text the JSON parser
+    would recurse into is let through; such text is refused by the parser anyway."""
+    assert json_too_deep(text)

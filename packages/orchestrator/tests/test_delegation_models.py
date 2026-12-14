@@ -171,6 +171,7 @@ async def test_a_delegation_runs_on_the_alias_its_brief_chose(delegating: Harnes
     assert refused["message"].startswith("model_not_allowed")
     (child,) = children(delegating, root)
     assert child.alias == "checker-b"
+    assert child.usage is not None
     assert {usage.model for usage in child.usage} == {"scripted-checker-b"}
     (delegation_id,) = started(root)
     outcome = delegation(delegating, delegation_id)
@@ -236,6 +237,7 @@ async def test_a_fallback_replaces_an_unlisted_alias_and_is_recorded(
     assert answer(root, 0)["model"] == recorded
     (child,) = children(delegating, root)
     assert child.alias == "main"
+    assert child.usage is not None
     assert {usage.model for usage in child.usage} == {"scripted-main"}
     (delegation_id,) = started(root)
     outcome = delegation(delegating, delegation_id)

@@ -277,8 +277,8 @@ class SkillStore:
             matches = [
                 found
                 for found in _imports(db, source)
-                # The built-in source pins built-in imports only (a K1-era pack of that
-                # name was renamed by version 42).
+                # The built-in source pins built-in imports only (a pack of that name
+                # imported before version 42 was renamed by it).
                 if (found.kind == BUILTIN) == (source == BUILTIN)
                 and (
                     revision is None

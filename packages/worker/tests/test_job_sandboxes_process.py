@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import fcntl
 import json
 import os
 import re
@@ -62,7 +63,7 @@ def _running(name):
     with open(os.environ["FAKE_OPENSHELL_STATE"]) as handle:
         box = json.load(handle)["sandboxes"].get(name)
     if box is None or box.get("phase", "Ready") != "Ready":
-        print("Error:   x sandbox not found or not running", file=sys.stderr)
+        print("Error:   \u00d7 sandbox not found or not running", file=sys.stderr)
         sys.exit(1)
 
 
@@ -248,10 +249,18 @@ class Site:
 
     def lose(self, sandbox: str) -> None:
         """The sandbox's pod goes while the worker is down: gone from the gateway, and
-        its processes with it."""
-        state = self.gateway()
-        del state["sandboxes"][sandbox]
-        self.state.write_text(json.dumps(state))
+        its processes with it.
+
+        Under the fake CLI's lock, as its commands change the state: a command the killed
+        worker left running (its poll of the sandbox, say) would otherwise write the
+        state it read back over this change, and the sandbox with it."""
+        with self.state.with_name(self.state.name + ".lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            state = self.gateway()
+            del state["sandboxes"][sandbox]
+            temporary = self.state.with_name(self.state.name + ".lose.tmp")
+            temporary.write_text(json.dumps(state))
+            temporary.replace(self.state)
         end_left_behind(self.boxes / sandbox, 0.0)
 
 
@@ -403,9 +412,17 @@ async def test_a_job_sandbox_lost_while_the_worker_was_down_is_lost_and_not_reru
     status = await _status(api, execution_id)
     assert status["manifest"]["outcome"] == "lost"
     assert status["manifest"]["reason"] == "sandbox_lost"
-    assert status["execution"]["job"]["sandbox"]["phase"] == "released"
+    # A lost job's sandbox is released only once the gateway confirms it gone; the
+    # restarted worker's log says what it saw, should it be kept instead.
+    assert status["execution"]["job"]["sandbox"]["phase"] == "released", _log_tail(site)
     assert len(_created(site)) == 2  # no sandbox was made for it again
     await _delete_session(site, api)
+
+
+def _log_tail(site: Site, lines: int = 60) -> str:
+    """The end of the latest worker's log, for a failure's message."""
+    log = site.root / f"worker-{site.started}.log"
+    return "\n".join(log.read_text(errors="replace").splitlines()[-lines:])
 
 
 async def test_deleting_the_session_environment_releases_a_running_job_sandbox(

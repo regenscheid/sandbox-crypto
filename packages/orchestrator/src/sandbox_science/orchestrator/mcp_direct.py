@@ -25,7 +25,10 @@ that any server can write, with no header of its own. So a refusal that names a 
 trusted only when the control side confirms it (``RequestCheck``): the request exists,
 stands as the code says, and is this call's, by project, server, method, tool and the
 digest of the parameters. Anything else is the server's error (``server_error``), never a
-hold: no card, no wait, and the number it named is kept only as ``unconfirmed_request``.
+hold: no card, no wait, and the number it named is kept only as ``unconfirmed_request``. A
+held try's request can be answered between the middleware's refusal and the check: a
+denial or a timeout since, which the check confirms, ends the call as that answer (an
+approval since confirms the hold, and the next try proceeds).
 
 The production check reads the middleware's own records, the way the workspace reaches
 them: through the worker, which holds the middleware's event store (``WorkerRequestCheck``,
@@ -86,6 +89,12 @@ _HELD: Final = re.compile(
     r"(approval_required|approval_denied|escalation_timed_out)_r([0-9]{1,18})"
 )
 _HELD_KINDS: Final = frozenset({"approval_required", "approval_denied", "escalation_timed_out"})
+_HELD_MESSAGES: Final = {
+    "approval_required": "the call waits for approval",
+    "approval_denied": "the call was denied",
+    "escalation_timed_out": "nobody answered the call's permission request in time",
+}
+"""What a refusal that concerns a request says, by its reason."""
 _CODE: Final = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _PLACEHOLDER: Final = re.compile(r"openshell:resolve:env:[\x21-\x7e]{1,512}")
 
@@ -316,15 +325,16 @@ class DirectClient:
             raise _unconfirmed(error.kind, request) from None
         if self._check is None:
             raise _unconfirmed(error.kind, request)
-        try:
-            confirmed = await self._check(request, error.kind, call)
-        except Exception as exc:
-            raise ConnectorError(
-                "unavailable",
-                f"permission request {request} could not be checked ({type(exc).__name__})",
-            ) from None
-        if confirmed is not True:
-            raise _unconfirmed(error.kind, request)
+        if await _confirmed(self._check, request, error.kind, call):
+            return
+        if error.kind == "approval_required":
+            # Answered between the middleware's refusal and this check: the answer the
+            # control side confirms is the one the call's next try would get. An approval
+            # since confirms the hold itself, and the next try proceeds.
+            for since in ("approval_denied", "escalation_timed_out"):
+                if await _confirmed(self._check, request, since, call):
+                    raise _held(since, request)
+        raise _unconfirmed(error.kind, request)
 
     async def _start(self, server: str, session: str, run: str | None) -> str | None:
         """Start an MCP session with ``server``; the server's session ID, if it issued one.
@@ -446,6 +456,25 @@ def _reported(code: str) -> str:
     return f"the server reported a refusal ({code}), unconfirmed by the platform"
 
 
+async def _confirmed(check: RequestCheck, request: int, reason: str, call: HeldCall) -> bool:
+    """Whether the control side confirms that ``request`` stands as ``reason`` for ``call``;
+    a check that cannot answer leaves the call unavailable rather than waiting."""
+    try:
+        return await check(request, reason, call) is True
+    except Exception as exc:
+        raise ConnectorError(
+            "unavailable",
+            f"permission request {request} could not be checked ({type(exc).__name__})",
+        ) from None
+
+
+def _held(reason: str, request: int) -> ConnectorError:
+    """A refusal that concerns ``request``, as OpenShell's ``reason`` code says it."""
+    return ConnectorError(
+        reason, f"{_HELD_MESSAGES[reason]} (permission request {request})", {"request": request}
+    )
+
+
 def _unconfirmed(code: str, request: int) -> ConnectorError:
     """A refusal naming a request the control side does not confirm: the server's words."""
     return ConnectorError(
@@ -535,12 +564,4 @@ def _refusal(body: bytes) -> None:
     held = _HELD.fullmatch(code)
     if held is None:
         raise ConnectorError(code, _reported(code))
-    reason, request = held.group(1), int(held.group(2))
-    messages = {
-        "approval_required": "the call waits for approval",
-        "approval_denied": "the call was denied",
-        "escalation_timed_out": "nobody answered the call's permission request in time",
-    }
-    raise ConnectorError(
-        reason, f"{messages[reason]} (permission request {request})", {"request": request}
-    )
+    raise _held(held.group(1), int(held.group(2)))

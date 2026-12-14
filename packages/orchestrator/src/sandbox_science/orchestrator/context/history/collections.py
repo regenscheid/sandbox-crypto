@@ -5,12 +5,15 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Iterable, Iterator, MutableSequence, MutableSet, Sequence
-from typing import Any, cast, overload
+from typing import Any, Final, cast, overload
 
 from sandbox_science.orchestrator.control import ControlError, ControlStore
 from sandbox_science.orchestrator.documents import DocumentStore
 
 from .operations import CHUNK_BYTES, RecordChunk
+
+SPAN: Final = 64
+"""The values one read of a run's history takes at most (``Collection.values``)."""
 
 
 class Slice[T](MutableSequence[T]):
@@ -99,6 +102,35 @@ class Collection[T](MutableSequence[T]):
         if row is None:
             raise IndexError(index)
         return self.decode(json.loads(row[0]))
+
+    def values(self, start: int, stop: int) -> Iterator[T]:
+        """The values from position ``start`` up to ``stop``, read ``SPAN`` at a time in
+        one transaction each (``span``), so that only that many are held at once."""
+        stop = min(stop, self.length)
+        for first in range(max(start, 0), stop, SPAN):
+            yield from self.span(first, min(first + SPAN, stop))
+
+    def span(self, start: int, stop: int) -> list[T]:
+        """The values from position ``start`` up to ``stop``, read in one transaction,
+        where indexing reads one value in each."""
+        start, stop = max(start, 0), min(stop, self.length)
+        if start >= stop:
+            return []
+        with self.control.read() as tx:
+            rows = tx.sql.execute(
+                "SELECT position,item FROM run_collections WHERE project=? AND session=? "
+                "AND run=? AND collection=? AND position>=? AND position<? ORDER BY position",
+                (*self.scope, self.name, start, stop),
+            ).fetchall()
+        if [position for position, _ in rows] != list(range(start, stop)):
+            raise IndexError(start)
+        current = self.current
+        return [
+            current[1]
+            if current is not None and current[0] == position
+            else self.decode(json.loads(item))
+            for position, item in rows
+        ]
 
     def _index(self, index: int) -> int:
         position = index if index >= 0 else self.length + index

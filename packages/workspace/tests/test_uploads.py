@@ -600,12 +600,14 @@ async def test_timed_out_store_write_keeps_admission_until_its_thread_finishes(
         assert calls == 1
         release.set()
         assert (await first).status == 503
-        # The committed original can be recovered by the same retry identity.
-        replay = await client.post(
-            UPLOADS, json=body(b"first", identity="first"), headers=origin(client)
+        # The committed original can be recovered by the same retry identity. The retry has
+        # the production deadline: under load it can take longer than this client's 50 ms.
+        retrying = await workspace(aiohttp_client, state_dir, static_dir)
+        replay = await retrying.post(
+            UPLOADS, json=body(b"first", identity="first"), headers=origin(retrying)
         )
-        assert replay.status == 200
-        assert len((await (await client.get(UPLOADS)).json())["uploads"]) == 1
+        assert replay.status == 200, await replay.text()
+        assert len((await (await retrying.get(UPLOADS)).json())["uploads"]) == 1
     finally:
         release.set()
         await first

@@ -241,6 +241,12 @@ incomplete original still scan scoped row metadata, so their work grows with the
 scoped archive; there is no persisted coverage cursor. Within a batch, indexing
 continues from the last selected position rather than rescanning that prefix.
 
+Within an attempt each part's text travels once. A later dispatch names a part that an
+earlier admitted dispatch of the attempt carried whole by its SHA-256 alone; the host
+stores the same ordered part rows for it, pointing at the body the project holds. A
+part that names a body the project does not hold leaves that dispatch's capture
+without parts, with an omission receipt saying so, and the dispatch goes on.
+
 Diagnostic capture is capped at 8 MiB **after JSON serialization**, below the
 confined transport's frame bound. A larger valid model request still dispatches:
 its intent receives an immutable omission receipt explaining the size limit,

@@ -97,7 +97,7 @@ class ModelIntents:
                     (owner.project, owner.session, owner.run),
                 ).fetchone()
                 tx.sql.execute(
-                    "INSERT INTO run_events VALUES (?,?,?,?,?,'notice',?)",
+                    "INSERT INTO run_events VALUES (?,?,?,?,?,'model_profile',?)",
                     (
                         owner.project,
                         owner.session,
@@ -194,10 +194,14 @@ class IntentModel:
     ) -> None:
         self.model, self.intents, self.owner, self.alias = model, intents, owner, alias
         self.kind = kind
+        self.carried: set[str] = set()
+        """The capture parts the run's admitted intents carried whole, by digest: a later
+        intent names them by digest alone (``capture.request``)."""
 
     async def complete(self, messages: Sequence[Message], tools: Sequence[ToolSpec]) -> ModelTurn:
         if isinstance(self.model, GatewayModel):
             self.model.validate_profile()
+        captured = capture.request(messages, tools, carried=self.carried)
         try:
             identity = await threaded(
                 self.intents.begin,
@@ -206,11 +210,12 @@ class IntentModel:
                 alias=self.alias,
                 profile=getattr(self.model, "requested_profile", None),
                 role=getattr(self.model, "_model_role", None),
-                captured=capture.request(messages, tools),
+                captured=captured,
             )
         except ControlError as exc:
             if exc.message.startswith("model_budget:"):
                 raise GatewayBudgetError(exc.message) from None
             raise
+        self.carried |= capture.carried(captured)
         reply = await timed(self.model.complete(messages, tools), self.intents.clock)
         return replace(reply, intent_id=identity)

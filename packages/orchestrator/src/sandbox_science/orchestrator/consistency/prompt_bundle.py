@@ -38,7 +38,9 @@ from .rubric import RECHECK, RECHECK_VERSION
 
 MAX_SYSTEM_BYTES = 64 * 1024
 MAX_SCHEMA_BYTES = 512 * 1024
-MAX_PROVENANCE_BYTES = 16 * 1024
+MAX_PROVENANCE_BYTES = 32 * 1024
+"""The largest provenance pin, as JSON: the rubric and re-check texts whole, escaped, with
+the other pins; a review records it once, with its first call."""
 ASSEMBLY_VERSION = "sandbox-reviewer-bundle-1"
 MEMORY_ASSEMBLY = "sandbox-reviewer-bundle-2"
 """The assembly whose system message is the rubric, then the project memory section."""

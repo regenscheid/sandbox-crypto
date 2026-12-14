@@ -38,6 +38,20 @@ def _next(sql: sqlite3.Connection, table: str, index: str, after: str) -> Blob |
     return blob
 
 
+def referenced(sql: sqlite3.Connection, blob: Blob) -> bool:
+    """Whether a committed artifact revision or upload references ``blob``, and so
+    charges its bytes: a transfer reservation of it need not."""
+    return any(
+        sql.execute(
+            f"SELECT 1 FROM {table} INDEXED BY {index} "  # noqa: S608 - fixed internal names
+            "WHERE sha256=? AND size=? LIMIT 1",
+            (blob.sha256, blob.size),
+        ).fetchone()
+        is not None
+        for table, index in _SOURCES
+    )
+
+
 def reference_page(database: Path, *, after: str = "", limit: int = 100) -> tuple[Blob, ...]:
     """Return only external retained references; no transfers, inline data or orphans."""
     if after:

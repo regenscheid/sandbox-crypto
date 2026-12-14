@@ -52,6 +52,7 @@ from . import (
     instance,
     mcp,
     migrate_mcp,
+    openshell_version,
     orchestrator,
     parts,
     replacement,
@@ -189,7 +190,13 @@ def prepare(config: LauncherConfig) -> int:
     For a worker that runs apart in the unit (``[worker] unit``): the unit starts before
     ``up`` and needs the settings file ``up`` would write. Prints the settings file's path
     and the unit config's, or ``none``, as ``key=value`` lines for a script to read.
+
+    The unit's worker runs the config's OpenShell CLI, and what a script starts next may
+    not be undone: a gateway of the pinned release migrates its database, which an earlier
+    release then refuses. So a CLI of another release stops here, before anything is
+    written or started, where ``up`` would refuse it only afterwards.
     """
+    openshell_version.require(config.openshell.cli)
     layout = Layout(config.state_dir)
     layout.make()
     held = instance.try_lock(layout)

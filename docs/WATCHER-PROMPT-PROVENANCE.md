@@ -101,10 +101,11 @@ route, GUI response field or authority grant.
 
 `finish_call` changes only the existing outcome/model/usage columns. The reserved
 pin survives successful, invalid, missing, oversized and tool-returning replies,
-ordinary model failure, timeout and cancellation. Ordinary failure retains the
-existing behavior: first write `invalid_or_failed`, then replace the outcome
-with fixed needs-attention JSON. Cancellation records the failure marker and
-propagates. This outcome column remains mutable call accounting, not an
+ordinary model failure, timeout and cancellation. Ordinary failure writes the
+outcome once, as needs-attention JSON whose note says why the check failed and
+that the job is not affected (`jobs.check_failure`: the kind of failure, never
+an error's text). Cancellation records the failure marker `invalid_or_failed`
+and propagates. This outcome column remains mutable call accounting, not an
 append-only history of every intermediate outcome.
 
 Cancellation while the reservation thread is running retains the existing

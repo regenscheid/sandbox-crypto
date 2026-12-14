@@ -44,11 +44,13 @@ from urllib.parse import urljoin, urlsplit
 # The ignore is needed until package_cache ships a py.typed marker; strict pyright
 # otherwise treats the contract module as an untyped library.
 from sandbox_science.package_cache.adapter import (
+    MAX_JSON_DEPTH,
     Digest,
     Fetch,
     Kind,
     Route,
     Static,
+    json_too_deep,
 )
 from sandbox_science.policy.names import pep503
 
@@ -428,9 +430,12 @@ def _reject_constant(name: str) -> object:
 
 
 def _load_json(body: bytes) -> object:
+    text = body.decode("utf-8")
+    if json_too_deep(text):
+        raise ValueError(f"JSON nests more than {MAX_JSON_DEPTH} levels deep")
     try:
         loaded: object = json.loads(
-            body.decode("utf-8"),
+            text,
             object_pairs_hook=_reject_duplicate_keys,
             parse_constant=_reject_constant,
         )

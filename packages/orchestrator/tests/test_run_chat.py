@@ -9,6 +9,8 @@ record, the events and the messages.
 from __future__ import annotations
 
 import asyncio
+import sqlite3
+import threading
 from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
@@ -22,19 +24,23 @@ from sandbox_science.orchestrator import cli
 from sandbox_science.orchestrator.chat import RunChat, session_lease
 from sandbox_science.orchestrator.context.history import Archive, body
 from sandbox_science.orchestrator.control import ControlError
+from sandbox_science.orchestrator.control.errors import BUSY, CONFLICT, LAPSED, UNAVAILABLE
 from sandbox_science.orchestrator.jobstate import JobState
-from sandbox_science.orchestrator.notices import REDELIVERED
+from sandbox_science.orchestrator.notices import PLANS, REDELIVERED
 from sandbox_science.orchestrator.projects import ProjectStore
 from sandbox_science.orchestrator.runstate import RunState
+from sandbox_science.orchestrator.session_plans import PlanBody, SessionPlans
 from sandbox_science.orchestrator.worker_client import WorkerClient
 from sandbox_science.testing import FakeClock, eventually
 
 from .loop_harness import (
     API_KEY,
+    PLAN,
     PROJECT,
     SESSION,
     TASK,
     TOKEN,
+    USER_PLANS,
     Harness,
     Reply,
     call,
@@ -96,20 +102,24 @@ async def test_a_run_writes_its_events_as_it_goes(harness: Harness) -> None:
     state = runs(harness)
     (entry,) = ProjectStore(harness.state).runs(PROJECT, SESSION)
     events = state.events(PROJECT, SESSION, entry.name)
-    # The tool call's result was an event before the second model call returned.
+    # The tool call's result was an event before the second model call returned. Each
+    # call's model profile is an event of its own kind, never a notice (R13).
     assert seen == [
-        ["started", "user", "model", "notice"],
-        ["started", "user", "model", "notice", "assistant", "tool", "model", "notice"],
-    ]
+        ["started", "user", "model", "model_profile"],
+        [
+            "started", "user", "model", "model_profile", "assistant", "tool", "model",
+            "model_profile",
+        ],
+    ]  # fmt: skip
     assert [e.kind for e in events] == [
         "started",
         "user",
         "model",
-        "notice",
+        "model_profile",
         "assistant",
         "tool",
         "model",
-        "notice",
+        "model_profile",
         "assistant",
         "stopped",
     ]
@@ -122,6 +132,7 @@ async def test_a_run_writes_its_events_as_it_goes(harness: Harness) -> None:
     assert started["prompt_provenance"] is not None
     assert user == {"message_id": None, "text": TASK}
     assert cast(list[dict[str, str]], asked["tool_calls"])[0]["name"] == "plan_read"
+    assert record.usage is not None
     assert asked["usage"] == record.usage[0].model_dump(mode="json")
     assert (tool["name"], tool["turn"]) == ("plan_read", 1)
     assert answered["text"] == "Done."
@@ -132,6 +143,24 @@ async def test_a_run_writes_its_events_as_it_goes(harness: Harness) -> None:
         "record": entry.name,
     }
     assert state.lease(PROJECT, SESSION) is None
+
+
+async def test_a_plan_notice_names_no_ids_and_is_an_event(harness: Harness) -> None:
+    """R13: a notice that names no IDs, such as the plan the run had not seen, is
+    recorded as a notice event each time the run is given one, so notices can be
+    counted."""
+    documents = harness.documents()
+    try:
+        SessionPlans(documents).publish(
+            USER_PLANS, "p1", PlanBody.model_validate(PLAN), "The user's plan."
+        )
+    finally:
+        documents.close()
+    await harness.run("run-1", [Reply(calls=[call("plan_read")]), Reply("Done.")])
+    state = runs(harness)
+    (entry,) = ProjectStore(harness.state).runs(PROJECT, SESSION)
+    notices = [e.data for e in state.events(PROJECT, SESSION, entry.name) if e.kind == "notice"]
+    assert notices == [{"source": "plans", "ids": [], "framing": PLANS.version}]
 
 
 async def test_a_message_during_a_run_reaches_the_next_model_call(harness: Harness) -> None:
@@ -274,30 +303,105 @@ async def test_a_lease_renewed_on_the_injected_clock_outlives_its_first_minute(
     projects.close()
 
 
-@pytest.mark.parametrize("kind", ["conflict", "busy"])
-async def test_a_lost_lease_stops_the_run_that_held_it(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+async def test_a_holder_cancelled_as_it_leaves_still_releases_the_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """RS-5: another holder took the session (conflict), or no renewal succeeded for
-    half the lease (busy): the holder stops, and its release leaves the session free."""
-    projects = ProjectStore(tmp_path)
-    projects.create("p", "minimal", "sha256:" + "a" * 64)
-    projects.open_session("p", "s", dedicated=False)
-    state = RunState(projects.control, lease_seconds=0.4)
+    """RS-5: a run cancelled while it leaves its lease, as a service that stops cancels a
+    run that is just ending, still releases it, so the session's next run does not wait
+    for the lease to expire. The cancel lands while a renewal is in progress, which
+    leaving waits for."""
+    clock = FakeClock(datetime.now(UTC))
+    projects, state = store(tmp_path, clock)
+    renewing, renewed = threading.Event(), threading.Event()
+    renew = RunState.renew
 
-    def lost(*args: object) -> None:
-        raise ControlError(kind, "the lease is gone")
+    def slow(self: RunState, *args: str) -> None:
+        renewing.set()
+        renewed.wait(10)
+        renew(self, *args)
+
+    monkeypatch.setattr(RunState, "renew", slow)
+    leaving = asyncio.Event()
 
     async def hold() -> None:
-        async with session_lease(state, CONTEXT, "run-a"):
-            monkeypatch.setattr(RunState, "renew", lost)
-            await asyncio.sleep(30)
+        async with session_lease(state, CONTEXT, "run-a", clock=clock):
+            await eventually(lambda: clock.sleepers > 0)
+            clock.advance(state.lease_seconds / 4)
+            await eventually(renewing.is_set)
+            leaving.set()
+        # Leaving waits for the renewal; nothing above suspends before it does.
 
-    with pytest.raises(ControlError) as stopped:
-        await asyncio.wait_for(hold(), 5)
-    assert stopped.value.kind == "conflict"
-    assert "lost the lease" in stopped.value.message
+    task = asyncio.create_task(hold())
+    await leaving.wait()
+    task.cancel()
+    renewed.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
     assert state.lease("p", "s") is None
+    assert not state.leased("p", "s")
+    projects.close()
+
+
+@pytest.mark.parametrize(
+    ("refusal", "kind", "renewals"),
+    [
+        (ControlError(CONFLICT, "the lease is gone"), CONFLICT, 1),
+        (ControlError(BUSY, "another change held the store"), LAPSED, 2),
+        (sqlite3.OperationalError("database is locked"), LAPSED, 2),
+        (ControlError(UNAVAILABLE, "not a store this version can use"), LAPSED, 2),
+        (RuntimeError("synthetic: the renewal's own failure"), CONFLICT, 2),
+        (None, CONFLICT, 0),
+    ],
+    ids=["taken", "busy", "locked", "unavailable", "another-failure", "suspended"],
+)
+async def test_a_lease_no_renewal_keeps_stops_its_run_as_its_renewals_failed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    refusal: BaseException | None,
+    kind: str,
+    renewals: int,
+) -> None:
+    """RS-5: a run stops once no renewal of its lease went through for half of it. When
+    another holder took the session, when a renewal failed for another reason than the
+    store's, or when none was tried (a suspend: the lease loop wakes past half the
+    lease), it lost the lease (``conflict``). When the store refused the renewals, busy,
+    locked or unavailable, the lease lapsed (``lapsed``): a transient loss, which the run
+    service marks for recovery to retry. Either way its release frees the session."""
+    clock = FakeClock(datetime.now(UTC))
+    projects, state = store(tmp_path, clock)
+    tried: list[None] = []
+
+    def renew(self: RunState, *args: str) -> None:
+        tried.append(None)
+        assert refusal is not None
+        raise refusal
+
+    async def hold() -> None:
+        async with session_lease(state, CONTEXT, "run-a", clock=clock):
+            await asyncio.Event().wait()  # the run, until its lease loop stops it
+
+    task = asyncio.create_task(hold())
+    try:
+        await eventually(lambda: clock.sleepers > 0, describe="the lease loop's wait")
+        monkeypatch.setattr(RunState, "renew", renew)
+        if refusal is None:
+            clock.advance(state.lease_seconds)  # it wakes past half the lease
+        while not task.done():
+            seen = len(tried)
+            clock.advance(state.lease_seconds / 4)  # the next renewal is due, and fails
+            await eventually(
+                lambda seen=seen: task.done() or (len(tried) > seen and clock.sleepers > 0),
+                describe="the failed renewal",
+            )
+        with pytest.raises(ControlError) as stopped:
+            await task
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    said = "refused the renewals" if kind == LAPSED else "lost the lease"
+    assert (stopped.value.kind, said in stopped.value.message) == (kind, True)
+    assert len(tried) == renewals  # tried at 15 s and 30 s; past half the lease at 45 s
+    assert not state.leased("p", "s")
     projects.close()
 
 

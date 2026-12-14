@@ -77,6 +77,18 @@ export interface QueuedRecheck {
   queued: number;
   attempts: number;
 }
+/** How a re-check try that ran out a finding's tries ended (CR-42 as amended). */
+export type TryEnding = 'undecided' | 'did_not_fit' | 'hour' | 'limit' | 'failure' | 'restart';
+/**
+ * A queued re-check whose tries in its session ran out: no re-check of the finding runs
+ * there again. The tries that ran them out, oldest first, each with how it ended.
+ */
+export interface RecheckEnded {
+  session: string;
+  bound: 'verdicts' | 'stopped';
+  attempts: number;
+  tries: { review: string; ended: TryEnding; limit?: string }[];
+}
 export interface Finding {
   finding_id: string;
   review_id: string | null;
@@ -94,6 +106,8 @@ export interface Finding {
   dismissal?: Dismissal | null;
   /** A queued re-check. */
   recheck?: QueuedRecheck | null;
+  /** The queued re-check's tries ran out: it is not tried again in its session. */
+  recheck_ended?: RecheckEnded | null;
   /** Open at its re-flag bound: not offered to the agent again. */
   at_bound?: boolean;
   revision: number;
@@ -246,7 +260,7 @@ export function parseRevisionReferences(value: string): [string, number][] {
  * A run's final review as one line (CR-48): how it ended, the open findings by severity,
  * whether the answer went out before it, and what is left unreviewed, by feed position:
  * "Final review: findings, after the answer; the agent answered its findings. Open: 1 fail.
- * Unreviewed: positions 1–40 (reviewed through 96 of 101)." Null for a record without one.
+ * Unreviewed: positions 1–40 (60 of 90 items reviewed)." Null for a record without one.
  */
 export function finalReviewLine(final: FinalReviewSummary | undefined): string | null {
   if (!final) return null;
@@ -266,16 +280,20 @@ export function finalReviewLine(final: FinalReviewSummary | undefined): string |
       : 'No open findings.',
   );
   if (final.fixes_claimed) parts.push(`${final.fixes_claimed} fix claimed, its re-check pending.`);
+  const ended = final.rechecks_ended_count ?? final.rechecks_ended?.length ?? 0;
+  if (ended)
+    parts.push(
+      `${ended} ${ended === 1 ? 're-check' : 're-checks'} no longer tried: the tries ran out.`,
+    );
   const left = final.unreviewed ?? [];
   if (final.complete || !left.length) parts.push('All work reviewed.');
   else {
     const ranges = left.map((r) => (r.start === r.end ? `${r.start}` : `${r.start}–${r.end}`));
     const more = (final.unreviewed_ranges ?? left.length) - left.length;
+    const items = final.items;
     parts.push(
       `Unreviewed: positions ${ranges.join(', ')}${more > 0 ? ` and ${more} more ${more === 1 ? 'range' : 'ranges'}` : ''}` +
-        (final.feed_end !== undefined
-          ? ` (reviewed through ${final.reviewed_through ?? 0} of ${final.feed_end}).`
-          : '.'),
+        (items ? ` (${items.reviewed} of ${items.total} items reviewed whole).` : '.'),
     );
   }
   if (final.not_recorded_through)
@@ -288,6 +306,9 @@ const UNREVIEWED_REASONS: Record<string, string> = {
   final_budget: "the final review's budget left it out",
   backlog: 'a checkpoint skipped it to reach the newest work',
   deadline: 'a review was ended at its time limit',
+  final_inconclusive: 'the final review could not decide it',
+  dispatch_failed: 'a review of it could not start',
+  final_capped: "the final review's budget ended before it",
   answering_turn: "it is the work of the turn that answered the final review's findings",
   not_reached: 'no review has reached it yet',
 };
@@ -319,6 +340,44 @@ function reason(name: string): string {
   return name.replace(/_/g, ' ');
 }
 
+/** How a re-check try that ran out a finding's tries ended, in plain words. */
+const ENDINGS: Record<string, string> = {
+  undecided: 'reached a verdict without deciding it',
+  did_not_fit: "too large for a review's snapshot",
+  hour: "cut short by the project's hourly reviewer calls",
+  limit: 'ended by a limit of the review',
+  failure: 'failed',
+  restart: 'lost to a restart',
+};
+
+/**
+ * Why a finding's re-check is no longer tried, and what the owner can do, in plain words
+ * (CR-42 as amended): `how` its tries ended, by how many ended each way, and `owner`:
+ * decide the finding, and for later re-checks raise the limit that ended them.
+ */
+export function triesEnded(
+  ended: readonly string[],
+  limits: readonly string[] = [],
+): { how: string; owner: string } {
+  const counts = new Map<string, number>();
+  for (const ending of ended) counts.set(ending, (counts.get(ending) ?? 0) + 1);
+  const named = limits.length ? ` (${limits.join(', ')})` : '';
+  const each = [...counts]
+    .map(([ending, n]) => `${n} ${ENDINGS[ending] ?? ending}${ending === 'limit' ? named : ''}`)
+    .join(', ');
+  const later = [
+    counts.has('hour') ? "raise the project's hourly reviewer calls" : '',
+    counts.has('limit') ? `raise the review limit that ended them${named}` : '',
+    counts.has('failure') ? "read the failed reviews' summaries for why the reviewer failed" : '',
+  ].filter(Boolean);
+  return {
+    how: `its ${ended.length} ${ended.length === 1 ? 'try' : 'tries'} ran out (${each})`,
+    owner:
+      'Decide it yourself: set it fixed if the fix holds, or dismiss it with a reason.' +
+      (later.length ? ` For later re-checks, ${later.join('; ')}.` : ''),
+  };
+}
+
 /**
  * How a run's review ended, as plain lines for its section in the session view (CR-48):
  * why no final review ran, or the items it could not read by name (a file by its path)
@@ -338,6 +397,32 @@ export function finalReviewEnd(
     const what = unread.path ?? UNREAD_KINDS[unread.kind] ?? `an item (${unread.kind})`;
     lines.push(`Not read: ${what}${unread.why ? `, ${unread.why}` : ''}.`);
   }
+  for (const file of final.by_hash ?? []) {
+    const how = file.agent_reads_given
+      ? "given the agent's own reads of it, as it reported them"
+      : 'read by reference';
+    lines.push(`${file.path ?? 'A file'}: ${file.why || 'recorded by hash'}; ${how}.`);
+  }
+  const items = final.items;
+  if (items && items.total > 0) {
+    const rest = [
+      [items.read_in_part ?? 0, 'read in part'],
+      [items.agent_reads_given ?? 0, "given the agent's own reads, as it reported them"],
+      [items.read_by_reference ?? 0, 'recorded by hash only, read by reference'],
+      [items.not_read ?? 0, 'with nothing to read'],
+      [items.unreviewed, 'not reviewed'],
+    ] as const;
+    const said = rest.filter(([n]) => n > 0).map(([n, words]) => `${n} ${words}`);
+    lines.push(
+      `Reviewed whole: ${items.reviewed} of ${items.total} items of the session's work` +
+        (said.length ? `; ${said.join(', ')}.` : '.'),
+    );
+  }
+  const working = final.working_files_deleted ?? 0;
+  if (working > 0)
+    lines.push(
+      `${working} working ${working === 1 ? 'file' : 'files'} the run made and deleted had nothing to read.`,
+    );
   const ranges = final.unreviewed_ranges ?? final.unreviewed?.length ?? 0;
   if (ranges > 0) {
     const why = Object.entries(final.unreviewed_reasons ?? {})
@@ -354,6 +439,18 @@ export function finalReviewEnd(
       ? `Open findings: ${open.map(([severity, n]) => `${n} ${severity}`).join(', ')}.`
       : 'No open findings.',
   );
+  // A re-check whose tries ran out is never silent: which finding, why, and what to do.
+  const ended = final.rechecks_ended ?? [];
+  for (const found of ended) {
+    const { how, owner } = triesEnded(found.ended, found.limits ?? []);
+    lines.push(
+      `The re-check of the ${found.severity} finding "${found.statement}" is no longer ` +
+        `tried: ${how}. ${owner}`,
+    );
+  }
+  const more = (final.rechecks_ended_count ?? ended.length) - ended.length;
+  if (more > 0)
+    lines.push(`${more} more ${more === 1 ? 're-check is' : 're-checks are'} no longer tried.`);
   const findings = final.findings ?? [];
   if (findings.length) {
     const answered = final.answered

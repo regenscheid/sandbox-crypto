@@ -129,6 +129,7 @@ const tree: RunTree = {
   ],
   delegations_total: 2,
   earlier: [],
+  handovers: [],
 };
 
 describe('an agent message row', () => {
@@ -448,6 +449,7 @@ describe("a returned task's review (PD-46)", () => {
         environment: null,
       },
     ],
+    handovers: [],
   };
 
   it('shows the outcome block awaiting review, its number and its earlier result folded', () => {

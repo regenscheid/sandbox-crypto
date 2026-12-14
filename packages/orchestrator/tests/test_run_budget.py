@@ -136,6 +136,7 @@ async def test_a_run_within_its_limit_goes_on(harness: Harness) -> None:
     async with serving(harness, *replies, run_share=0.5):
         (record,) = await ended(harness)
     assert (record.stopped, record.final_text) == ("answered", "Done.")
+    assert record.usage is not None
     assert [usage.cost for usage in record.usage] == [0.1, 0.1]
 
 

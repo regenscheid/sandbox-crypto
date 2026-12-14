@@ -1,12 +1,16 @@
 <!-- SPDX-License-Identifier: MIT -->
 <!--
-  A revision of a living document, read-only: its facts, its warnings, and its text
-  rendered with the server's block and math IDs and its front matter's macros (living
-  documents, LD-9, LD-26, LD-28). Where the browser's parse and the server's block map
-  disagree, the view says so and leaves those parts without IDs.
+  A living document: its current revision to write on, in the editor, with its comments
+  beside it; or a revision read, with its facts, its warnings, and its text rendered
+  with the server's block and math IDs and its front matter's macros (living documents,
+  LD-9, LD-26, LD-28). The page lands in the editor on a document's current revision, and
+  in the reading view on an earlier one or on a block a link names. Where the browser's
+  parse and the server's block map disagree, the reading view says so and leaves those
+  parts without IDs. A newer revision is shown in place: the editor and its draft stay.
 -->
 <script lang="ts">
-  import { api, type DocumentRevision } from '../lib/api';
+  import { untrack } from 'svelte';
+  import { api, type CommentThread, type DocumentRevision } from '../lib/api';
   import { guardedWrite } from '../lib/mutation';
   import type { Mismatch } from '../lib/attach';
   import { describeAuthor } from '../lib/authors';
@@ -14,6 +18,7 @@
   import { anchorFromSelection, type ReaderAnchor } from '../lib/documentSelection';
   import { macroSet } from '../lib/macros';
   import Markdown from '../lib/Markdown.svelte';
+  import { Poller } from '../lib/poller';
   import { documentHref, historyHref, projectHref } from '../lib/router';
   import ErrorMessage from './ErrorMessage.svelte';
   import DocumentEditor, { type EditRequest } from './DocumentEditor.svelte';
@@ -72,12 +77,82 @@
   const project = $derived(projectId);
   const documentName = $derived(documentId);
   const wanted = $derived(revision);
-  const loading = $derived.by(() => {
-    refresh;
-    return api.document(project, documentName, wanted);
+  /** The revision shown. A newer reading takes its place where it stands, so that the
+   * editor, its draft and the comments beside it are not made again. */
+  let found = $state.raw<DocumentRevision | null>(null);
+  let failure = $state<unknown>(null);
+  let shownKey = '';
+  $effect(() => {
+    const key = `${project}\n${documentName}\n${wanted}`;
+    void refresh;
+    if (key !== shownKey) {
+      shownKey = key;
+      found = null;
+      failure = null;
+    }
+    let live = true;
+    api.document(project, documentName, wanted).then(
+      (value) => {
+        if (!live) return;
+        found = value;
+        failure = null;
+      },
+      (caught: unknown) => {
+        if (live) failure = caught;
+      },
+    );
+    return () => {
+      live = false;
+    };
   });
   let mismatches: Mismatch[] = $state([]);
-  let inspector = $state<'comments' | 'edit'>('comments');
+  /** Reading or editing, once chosen here; until then, where the page lands. */
+  let chosen = $state<'read' | 'edit' | null>(null);
+  const editableNow = $derived(
+    found !== null &&
+      !found.revision.tombstone &&
+      found.matched &&
+      found.revision.number === found.document.head,
+  );
+  const editing = $derived(
+    chosen !== null ? chosen === 'edit' : revision === null && block === null && editableNow,
+  );
+  /** Whether the editor's draft differs from its revision: then nothing is read over it. */
+  let editorDirty = $state(false);
+  /** The comment threads read beside the document, whose text the editor marks. */
+  let threads = $state.raw<CommentThread[]>([]);
+  /** The thread chosen, in the text or in the list. */
+  let activeThread = $state<string | null>(null);
+  let shownThread = $state<{ id: string; asked: number } | null>(null);
+  const shownRevision = $derived(found?.revision.number ?? null);
+  $effect(() => {
+    // Another revision's threads are read anew; the old ones mark nothing meanwhile.
+    void shownRevision;
+    threads = [];
+    activeThread = null;
+  });
+  /** The document's current revision number, as the page's caller or its own look has it. */
+  let polledHead = $state<number | null>(null);
+  $effect(() => {
+    if (observedHead !== null || revision !== null) return;
+    const from = project;
+    const name = documentName;
+    return new Poller(
+      (signal) => api.documents(from, signal),
+      (value) => {
+        const item = value.data?.find((doc) => doc.document_id === name || doc.name === name);
+        if (item) polledHead = item.head;
+      },
+      { intervalMs: 5000 },
+    ).watch();
+  });
+  const head = $derived(observedHead ?? polledHead);
+  // A page with nothing unsaved follows the document: an agent's revision shows as it comes.
+  $effect(() => {
+    const shown = found?.revision.number;
+    if (revision !== null || head === null || shown === undefined) return;
+    if (head > shown && !editorDirty) untrack(() => (refresh += 1));
+  });
   let selectedAnchor = $state<ReaderAnchor | null>(null);
   let requestedAnchor = $state<ReaderAnchor | null>(null);
   let requestedSession = $state<string | null>(null);
@@ -153,9 +228,16 @@
     if (!selectedAnchor) return;
     requestedSession = session;
     requestedAnchor = { ...selectedAnchor };
-    inspector = 'comments';
     setCommentsOpen(true);
     toolbarAt = null;
+  }
+
+  /** A comment on text selected in the editor: its anchor, in the revision it shows. */
+  async function commentFromEditor(anchor: ReaderAnchor, ask: boolean) {
+    const session = ask && found ? await agentSession(found) : null;
+    requestedSession = session;
+    requestedAnchor = anchor;
+    setCommentsOpen(true);
   }
 
   /** The session a document's agent works in: a workbook's own, or the open one. */
@@ -186,7 +268,7 @@
   /** Open the editor for an edit, a move into the project or a restore. */
   function edit(request: EditRequest) {
     editRequest = request;
-    inspector = 'edit';
+    chosen = 'edit';
     toolbarAt = null;
     exportMenu = false;
     moreMenu = false;
@@ -222,9 +304,8 @@
     <a href="#/">Projects</a> / <a href={projectHref(projectId)}>{projectId}</a> / documents /
   </nav>{/if}
 
-{#await loading}
-  <p class="muted">Loading…</p>
-{:then found}
+{#if found}
+  {@const read = found}
   {@const info = found.document}
   {@const shown = found.revision}
   {@const macros = macroSet(
@@ -251,17 +332,13 @@
     <div class="document-actions">
       <button
         type="button"
-        aria-pressed={inspector === 'comments' && commentsOpen}
+        aria-pressed={commentsOpen}
         onclick={() => {
-          inspector = 'comments';
           setCommentsOpen(true);
-          if (selectedAnchor) commentOnSelection();
+          if (!editing && selectedAnchor) commentOnSelection();
         }}>Comment</button
       >
-      {#if inspector === 'edit'}<button
-          type="button"
-          aria-pressed="true"
-          onclick={() => (inspector = 'comments')}>Done editing</button
+      {#if editing}<button type="button" onclick={() => (chosen = 'read')}>Reading view</button
         >{:else if editable}<button
           type="button"
           onclick={() => {
@@ -344,7 +421,8 @@
       {/if}
     {/if}
   {/await}
-  {#if revision === null && observedHead !== null && observedHead > shown.number}
+  {#if failure}<ErrorMessage error={failure} />{/if}
+  {#if revision === null && head !== null && head > shown.number && editorDirty}
     <p role="status">
       A newer revision is available. Your unsaved draft will be kept. <button
         onclick={() => {
@@ -395,106 +473,128 @@
   </details>
 
   <div class="document-shell">
-    <div
-      class="document-workspace"
-      class:compact
-      class:editing={inspector === 'edit'}
-      class:collapsed={inspector === 'comments' && !commentsOpen}
-    >
-      {#if inspector === 'comments'}
-        <div class="document-reading">
-          {#if shown.warnings.length > 0}
-            <h2>Warnings</h2>
-            <ul class="warnings">
-              {#each shown.warnings as warning, index (index)}
-                <li>
-                  <code>{warning.kind}</code>
-                  {#if warning.block}<span class="muted"
-                      >in {warning.block}{warning.math ? `, ${warning.math}` : ''}</span
-                    >{/if}:
-                  {warning.message}
-                </li>
-              {/each}
-            </ul>
-          {/if}
-
-          {#if macros.problems.length > 0}
-            <p class="problem">
-              Some of the front matter's macros are not used: {macros.problems.join('; ')}.
-            </p>
-          {/if}
-
-          {#if !found.matched}
-            <p class="problem">
-              The server could not parse this revision as its block map was made, with a parser of
-              another version, so its formulas are shown without their IDs.
-            </p>
-          {/if}
-
-          {#if mismatches.length > 0}
-            <div class="mismatch" role="note">
-              <p>
-                The browser reads this revision differently from the server in {mismatches.length}
-                {mismatches.length === 1 ? 'place' : 'places'} (LD-9). Those parts are shown without their
-                IDs, outlined:
-              </p>
-              <ul>
-                {#each mismatches as mismatch, index (index)}
-                  <li>{lines(mismatch)}: {mismatch.message}</li>
+    <div class="document-workspace" class:compact class:editing class:collapsed={!commentsOpen}>
+      <div class="document-main">
+        <div hidden={!editing}>
+          {#key `${info.document_id}:${revision ?? 'current'}`}
+            <DocumentEditor
+              {projectId}
+              {found}
+              request={editRequest}
+              consumeRequest={() => (editRequest = null)}
+              close={() => (chosen = 'read')}
+              refreshed={() => (refresh += 1)}
+              auto={editing && editable}
+              adopted={(fresh) => {
+                if (revision === null) found = fresh;
+              }}
+              bind:dirty={editorDirty}
+              comment={(anchor, ask) => void commentFromEditor(anchor, ask)}
+              {threads}
+              {activeThread}
+              {shownThread}
+              onthread={(id) => {
+                activeThread = id;
+                setCommentsOpen(true);
+              }}
+            />
+          {/key}
+        </div>
+        {#if !editing}
+          <div class="document-reading">
+            {#if shown.warnings.length > 0}
+              <h2>Warnings</h2>
+              <ul class="warnings">
+                {#each shown.warnings as warning, index (index)}
+                  <li>
+                    <code>{warning.kind}</code>
+                    {#if warning.block}<span class="muted"
+                        >in {warning.block}{warning.math ? `, ${warning.math}` : ''}</span
+                      >{/if}:
+                    {warning.message}
+                  </li>
                 {/each}
               </ul>
-            </div>
-          {/if}
+            {/if}
 
-          {#if shown.tombstone}
-            <p>The document was deleted in this revision. Its earlier revisions remain.</p>
-          {:else}
-            <!-- Only a block of this revision is looked for; another is said to be missing. -->
-            {@const known = block !== null && found.blocks.some((item) => item.id === block)}
-            {#if block !== null && !known}<p role="status">
-                Block {block} is not in this revision; the link may name an earlier one.
-              </p>{/if}
-            <!-- Only when the document hides something from its rendering (threat model, A3). -->
-            <HiddenBanner text={found.text} quiet />
-            <div class="document-frame">
-              {#if toolbarAt && selectedAnchor}
-                <div
-                  class="selection-toolbar"
-                  role="toolbar"
-                  aria-label="Selected text"
-                  style:top={`${toolbarAt.top}px`}
-                  style:left={`${toolbarAt.left}px`}
-                >
-                  <button type="button" class="primary" onclick={() => commentOnSelection()}
-                    >Comment</button
-                  ><button type="button" onclick={() => void askTheAgent(found)}
-                    >Ask the agent</button
-                  ><button type="button" onclick={editSelectedBlock}>Edit</button><button
-                    type="button"
-                    onclick={() => void copySelection()}>{copied ? 'Copied' : 'Copy'}</button
+            {#if macros.problems.length > 0}
+              <p class="problem">
+                Some of the front matter's macros are not used: {macros.problems.join('; ')}.
+              </p>
+            {/if}
+
+            {#if !found.matched}
+              <p class="problem">
+                The server could not parse this revision as its block map was made, with a parser of
+                another version, so its formulas are shown without their IDs.
+              </p>
+            {/if}
+
+            {#if mismatches.length > 0}
+              <div class="mismatch" role="note">
+                <p>
+                  The browser reads this revision differently from the server in {mismatches.length}
+                  {mismatches.length === 1 ? 'place' : 'places'} (LD-9). Those parts are shown without
+                  their IDs, outlined:
+                </p>
+                <ul>
+                  {#each mismatches as mismatch, index (index)}
+                    <li>{lines(mismatch)}: {mismatch.message}</li>
+                  {/each}
+                </ul>
+              </div>
+            {/if}
+
+            {#if shown.tombstone}
+              <p>The document was deleted in this revision. Its earlier revisions remain.</p>
+            {:else}
+              <!-- Only a block of this revision is looked for; another is said to be missing. -->
+              {@const known = block !== null && found.blocks.some((item) => item.id === block)}
+              {#if block !== null && !known}<p role="status">
+                  Block {block} is not in this revision; the link may name an earlier one.
+                </p>{/if}
+              <!-- Only when the document hides something from its rendering (threat model, A3). -->
+              <HiddenBanner text={found.text} quiet />
+              <div class="document-frame">
+                {#if toolbarAt && selectedAnchor}
+                  <div
+                    class="selection-toolbar"
+                    role="toolbar"
+                    aria-label="Selected text"
+                    style:top={`${toolbarAt.top}px`}
+                    style:left={`${toolbarAt.left}px`}
                   >
-                </div>
-              {/if}
-              <article
-                class="document"
-                use:focusBlock={known ? block : null}
-                use:watchSelection={found}
-              >
-                <Markdown
-                  source={found.text}
-                  document={input}
-                  bind:mismatches
-                  pins={found.pins ?? []}
-                  checks={found.figure_checks ?? []}
-                  {projectId}
-                  repin={shown.number === info.head ? (b, p, r) => repin(found, b, p, r) : null}
-                />
-              </article>
-            </div>
-          {/if}
-        </div>
-      {/if}
-      {#if inspector === 'comments' && !commentsOpen}
+                    <button type="button" class="primary" onclick={() => commentOnSelection()}
+                      >Comment</button
+                    ><button type="button" onclick={() => void askTheAgent(read)}
+                      >Ask the agent</button
+                    ><button type="button" onclick={editSelectedBlock}>Edit</button><button
+                      type="button"
+                      onclick={() => void copySelection()}>{copied ? 'Copied' : 'Copy'}</button
+                    >
+                  </div>
+                {/if}
+                <article
+                  class="document"
+                  use:focusBlock={known ? block : null}
+                  use:watchSelection={found}
+                >
+                  <Markdown
+                    source={found.text}
+                    document={input}
+                    bind:mismatches
+                    pins={found.pins ?? []}
+                    checks={found.figure_checks ?? []}
+                    {projectId}
+                    repin={shown.number === info.head ? (b, p, r) => repin(read, b, p, r) : null}
+                  />
+                </article>
+              </div>
+            {/if}
+          </div>
+        {/if}
+      </div>
+      {#if !commentsOpen}
         <button
           type="button"
           class="comments-rail"
@@ -503,48 +603,39 @@
           onclick={() => setCommentsOpen(true)}>« Comments</button
         >
       {/if}
-      <aside
-        class="document-inspector"
-        class:editing={inspector === 'edit'}
-        hidden={inspector === 'comments' && !commentsOpen}
-        aria-label="Document tools"
-      >
-        <div hidden={inspector !== 'edit'}>
-          {#key `${info.document_id}:${shown.number}`}
-            <DocumentEditor
+      <aside class="document-inspector" hidden={!commentsOpen} aria-label="Document comments">
+        {#key `${info.document_id}:${shown.number}`}
+          {#await commentComponent then component}
+            {@const Comments = component.default}
+            <Comments
               {projectId}
               {found}
-              request={editRequest}
-              consumeRequest={() => (editRequest = null)}
-              close={() => (inspector = 'comments')}
-              refreshed={() => (refresh += 1)}
+              {requestedAnchor}
+              {requestedSession}
+              consumeAnchor={() => {
+                requestedAnchor = null;
+                requestedSession = null;
+              }}
+              collapse={() => setCommentsOpen(false)}
+              listed={(items) => (threads = items)}
+              focused={activeThread}
+              show={editing
+                ? (thread) => {
+                    activeThread = thread.thread_id;
+                    shownThread = { id: thread.thread_id, asked: (shownThread?.asked ?? 0) + 1 };
+                  }
+                : null}
             />
-          {/key}
-        </div>
-        <div hidden={inspector !== 'comments'}>
-          {#key `${info.document_id}:${shown.number}`}
-            {#await commentComponent then component}
-              {@const Comments = component.default}
-              <Comments
-                {projectId}
-                {found}
-                {requestedAnchor}
-                {requestedSession}
-                consumeAnchor={() => {
-                  requestedAnchor = null;
-                  requestedSession = null;
-                }}
-                collapse={() => setCommentsOpen(false)}
-              />
-            {:catch error}<ErrorMessage {error} />{/await}
-          {/key}
-        </div>
+          {:catch error}<ErrorMessage {error} />{/await}
+        {/key}
       </aside>
     </div>
   </div>
-{:catch error}
-  <ErrorMessage {error} />
-{/await}
+{:else if failure}
+  <ErrorMessage error={failure} />
+{:else}
+  <p class="muted">Loading…</p>
+{/if}
 
 <style>
   .document-bar {
@@ -688,6 +779,9 @@
   .document-workspace.collapsed {
     grid-template-columns: minmax(0, 1fr) auto;
   }
+  .document-main {
+    min-width: 0;
+  }
 
   .document-details {
     margin-bottom: 1rem;
@@ -704,9 +798,6 @@
     gap: 1rem;
     align-items: start;
   }
-  .document-workspace.editing {
-    grid-template-columns: minmax(0, 1fr);
-  }
   .document-reading {
     min-width: 0;
   }
@@ -718,10 +809,6 @@
     top: 0.5rem;
     max-height: calc(100vh - 5rem);
     overflow: auto;
-  }
-  .document-inspector.editing {
-    position: static;
-    max-height: none;
   }
 
   @container document-shell (max-width: 790px) {

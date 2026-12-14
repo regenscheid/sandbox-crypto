@@ -10,8 +10,10 @@ the agent's statement: a file is keyed by its SHA-256, so a read of the handed-b
 of the per-return copy under ``.handback/returned/<n>/`` or of the path the result names
 counts alike, and its reads together are whole when one showed every byte, or their byte
 ranges, or a PDF's pages, cover it (``merged``), as a delegated run's whole read of a
-check's proof is counted (PD-18). Only the reads of the accepting run and of the task's
-parent run count, made at or after the task's return.
+check's proof is counted (PD-18). A file they read, but not whole, is read in part: a
+range of it, or a result the toolbox cut to its head and tail before the model saw it.
+Only the reads of the accepting run and of the
+task's parent run count, made at or after the task's return.
 """
 
 from __future__ import annotations
@@ -24,7 +26,7 @@ from typing import Any, Final, cast
 
 from pydantic import JsonValue
 
-from sandbox_science.orchestrator.context.history.reads import Read, merged
+from sandbox_science.orchestrator.context.history.reads import EXTENTS, Read, merged
 
 from .outcome import asked_of
 
@@ -109,19 +111,20 @@ def accounted_files(
     return found
 
 
-def _whole(
+def _extents(
     db: sqlite3.Connection,
     project: str,
     session: str,
     runs: Sequence[str],
     digests: Sequence[str],
     since: datetime,
-) -> set[str]:
-    """The SHA-256s among ``digests`` that the reads of ``runs`` in the session, archived
-    at or after ``since``, showed whole together: the register's kinds keyed by a file's
-    digest, a file read with ``read_file`` and a PDF read by its pages."""
+) -> dict[str, str]:
+    """How much of each SHA-256 among ``digests`` the reads of ``runs`` in the session,
+    archived at or after ``since``, showed together (``merged``), for each they read: the
+    register's kinds keyed by a file's digest, a file read with ``read_file`` and a PDF
+    read by its pages; of a digest read as both, the more."""
     if not digests or not runs:
-        return set()
+        return {}
     rows = db.execute(
         "SELECT s.kind, s.source, s.extent, s.detail, a.created FROM source_reads s "
         "JOIN archive_messages a ON a.project = s.project AND a.message_id = s.message_id "
@@ -141,11 +144,13 @@ def _whole(
         reads.setdefault((str(kind), str(source)), []).append(
             Read(str(kind), str(source), str(extent), cast(Json, json.loads(detail)))
         )
-    return {
-        source
-        for (_, source), found in reads.items()
-        if (read := merged(found)) is not None and read.extent == "whole"
-    }
+    extents: dict[str, str] = {}
+    for (_, source), found in reads.items():
+        read = merged(found)
+        best = extents.get(source)
+        if read is not None and (best is None or EXTENTS.index(read.extent) < EXTENTS.index(best)):
+            extents[source] = read.extent
+    return extents
 
 
 def acceptance_reads(
@@ -161,18 +166,23 @@ def acceptance_reads(
 ) -> dict[str, JsonValue]:
     """What an acceptance records of its reads, read in the open transaction ``db``:
     ``files``, each accounted file with whether ``runs`` read it whole after
-    ``returned`` (``read``); ``unread``, how many they did not; and ``cut``, how many
-    were left out to stay within ``READS_BYTES``. A file whose revision the task's calls
-    did not record is never shown read."""
+    ``returned`` (``read``), and, for one they read but not whole, ``read_in_part``;
+    ``unread``, how many they did not read whole; and ``cut``, how many were left out to
+    stay within ``READS_BYTES``. A file whose revision the task's calls did not record is
+    never shown read."""
     found = accounted_files(files, brief, result)
     digests = sorted({f["sha256"] for f in found if isinstance(f.get("sha256"), str)})
-    read = _whole(db, project, session, runs, digests, returned)
+    extents = _extents(db, project, session, runs, digests, returned)
     listed: list[JsonValue] = []
     for item in found:
         shown: Json = {"path": item["path"], "revision": item["revision"]}
         if item.get("deliverables"):
             shown["deliverables"] = item["deliverables"]
-        shown["read"] = isinstance(item.get("sha256"), str) and item["sha256"] in read
+        digest = item.get("sha256")
+        extent = extents.get(digest) if isinstance(digest, str) else None
+        shown["read"] = extent == "whole"
+        if extent == "partial":
+            shown["read_in_part"] = True
         listed.append(cast(JsonValue, shown))
     cut = 0
     while listed and len(json.dumps(listed).encode()) > READS_BYTES - 64:
@@ -187,12 +197,11 @@ def acceptance_reads(
 
 def unread_text(reads: Mapping[str, JsonValue] | None) -> str | None:
     """``accepted unread: …``, naming the files an acceptance's runs did not read whole,
-    each with its revision; ``None`` when they read every one."""
+    each with its revision and whether they read it in part; ``None`` when they read
+    every one."""
     listed = cast(list[object], (reads or {}).get("files") or [])
     named = [
-        f"{item.get('path')} (revision {item.get('revision')})"
-        if item.get("revision") is not None
-        else str(item.get("path"))
+        _unread(item)
         for item in (cast(Json, i) for i in listed if isinstance(i, dict))
         if item.get("read") is not True
     ]
@@ -200,3 +209,11 @@ def unread_text(reads: Mapping[str, JsonValue] | None) -> str | None:
     if isinstance(cut, int) and cut:
         named.append(f"{cut} more not listed")
     return f"accepted unread: {', '.join(named)}" if named else None
+
+
+def _unread(item: Json) -> str:
+    """A file accepted unread, as ``unread_text`` names it."""
+    said = [f"revision {item['revision']}"] if item.get("revision") is not None else []
+    if item.get("read_in_part") is True:
+        said.append("read in part")
+    return f"{item.get('path')} ({', '.join(said)})" if said else str(item.get("path"))

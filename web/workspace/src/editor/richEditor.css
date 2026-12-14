@@ -1,0 +1,277 @@
+/* SPDX-License-Identifier: MIT */
+/* The document editor's Rich view (richEditor.ts): the draft as a page to write on. Its
+   text takes the renderer's styles (`.markdown`), so that what is written here looks as
+   it will read. */
+
+.rich-editor {
+  min-width: 0;
+}
+
+.rich-editor .milkdown {
+  min-height: 100%;
+}
+
+.rich-editor .ProseMirror {
+  box-sizing: border-box;
+  min-height: 24rem;
+  max-width: 46rem;
+  margin: 0 auto;
+  padding: 1.75rem clamp(1rem, 4vw, 3rem) 4rem;
+  outline: none;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 1.07rem;
+  line-height: 1.7;
+  color: var(--body-text);
+  /* A formula may be wider than the page; the renderer's own box is not clipped here,
+     where the caret and a selection's outline must show. */
+  contain: none;
+}
+
+.rich-editor .ProseMirror:focus-visible {
+  outline: none;
+}
+
+.rich-editor .ProseMirror > :first-child {
+  margin-top: 0;
+}
+
+/* A long document's blocks are laid out and painted as they come near the view: with
+   a few hundred formulas a page holds hundreds of thousands of elements, and painting
+   them all again at every keystroke made typing lag. A block keeps the height it last
+   had, so the scroll bar holds its place. */
+.rich-editor .ProseMirror > * {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 3em;
+}
+
+.rich-editor .ProseMirror p {
+  margin: 0 0 0.85em;
+}
+
+.rich-editor .ProseMirror :is(h1, h2, h3, h4, h5, h6) {
+  margin: 1.2em 0 0.45em;
+  line-height: 1.25;
+  color: var(--text);
+  letter-spacing: -0.01em;
+}
+
+.rich-editor .ProseMirror h1 {
+  font-size: 1.7rem;
+}
+
+.rich-editor .ProseMirror h2 {
+  font-size: 1.35rem;
+}
+
+.rich-editor .ProseMirror h3 {
+  font-size: 1.13rem;
+}
+
+.rich-editor .ProseMirror :is(ul, ol) {
+  margin: 0 0 0.85em;
+  padding-left: 1.5rem;
+}
+
+.rich-editor .ProseMirror li > p {
+  margin-bottom: 0.3em;
+}
+
+.rich-editor .ProseMirror blockquote {
+  margin: 0 0 0.85em;
+  padding-left: 0.9rem;
+  border-left: 3px solid var(--border-strong);
+  color: var(--muted);
+}
+
+.rich-editor .ProseMirror pre {
+  margin: 0 0 0.85em;
+  padding: 0.7rem 0.9rem;
+  border-radius: 8px;
+  background: var(--code);
+  white-space: pre-wrap;
+  font-size: 0.87rem;
+  line-height: 1.55;
+}
+
+.rich-editor .ProseMirror code {
+  padding: 0.08em 0.3em;
+  border-radius: 4px;
+  background: var(--code);
+  font-size: 0.9em;
+}
+
+.rich-editor .ProseMirror pre code {
+  padding: 0;
+  background: none;
+  font-size: inherit;
+}
+
+.rich-editor .ProseMirror hr {
+  margin: 1.4em 0;
+  border: 0;
+  border-top: 1px solid var(--border-strong);
+}
+
+.rich-editor .ProseMirror table {
+  margin: 0 0 0.85em;
+  border-collapse: collapse;
+}
+
+.rich-editor .ProseMirror :is(th, td) {
+  padding: 0.3rem 0.7rem;
+  border: 1px solid var(--border-strong);
+  vertical-align: top;
+}
+
+.rich-editor .ProseMirror :is(th, td) > p {
+  margin: 0;
+}
+
+.rich-editor .ProseMirror th {
+  background: var(--subtle);
+  font-weight: 600;
+  text-align: left;
+}
+
+.rich-editor .ProseMirror .selectedCell {
+  background: var(--accent-soft);
+}
+
+/* A new document says where to begin. */
+.rich-editor .ProseMirror > p:only-child:has(> br.ProseMirror-trailingBreak:only-child)::before {
+  content: 'Start writing…';
+  float: left;
+  height: 0;
+  color: var(--muted);
+  pointer-events: none;
+}
+
+/* A link is not followed from the editor: its address shows on hover. */
+.rich-editor .rich-link {
+  color: var(--link);
+  text-decoration: underline;
+  text-decoration-color: var(--accent-line);
+  text-underline-offset: 2px;
+  cursor: text;
+}
+
+.rich-editor .rich-link-refused {
+  color: inherit;
+  text-decoration-style: dotted;
+  text-decoration-color: var(--muted);
+}
+
+/* An image is never loaded: its description and its address stand for it. */
+.rich-editor .rich-image {
+  padding: 0.05em 0.4em;
+  border: 1px solid var(--border-strong);
+  border-radius: 5px;
+  background: var(--subtle);
+  color: var(--muted);
+  font-size: 0.88em;
+}
+
+.rich-editor span.rich-formula {
+  cursor: pointer;
+}
+
+.rich-editor div.rich-formula {
+  margin: 0 0 0.85em;
+  cursor: pointer;
+}
+
+.rich-editor .rich-formula.ProseMirror-selectednode,
+.rich-editor .rich-image.ProseMirror-selectednode,
+.rich-editor .rich-front-matter.ProseMirror-selectednode,
+.rich-editor .rich-theorem.ProseMirror-selectednode {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.rich-editor .rich-front-matter {
+  margin: 0 0 1.1em;
+  padding: 0.5rem 0.75rem;
+  border: 1px dashed var(--border-strong);
+  border-radius: 8px;
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+.rich-editor .rich-front-matter .rich-note {
+  display: block;
+  font-weight: 600;
+}
+
+.rich-editor .rich-front-matter pre {
+  margin: 0.35rem 0 0;
+  padding: 0;
+  background: none;
+  font-size: 0.8rem;
+}
+
+/* A theorem-like block: its heading where it opens, and what stands between its marker
+   lines, written as any other text, set off as the renderer sets a theorem off. */
+.rich-editor .rich-theorem-head {
+  margin: 1em 0 0;
+  padding: 0 0 0.3em 0.8rem;
+  border-left: 3px solid var(--border-strong);
+  color: var(--text);
+  font-weight: 600;
+}
+
+.rich-editor .ProseMirror .rich-in-theorem {
+  margin-top: 0;
+  margin-bottom: 0;
+  padding: 0 0 0.6em 0.8rem;
+  border-left: 3px solid var(--border-strong);
+}
+
+.rich-editor .rich-theorem-end {
+  height: 0.2rem;
+  margin: 0 0 1em;
+  border-left: 3px solid var(--border-strong);
+}
+
+.rich-editor .ProseMirror-hideselection *::selection {
+  background: transparent;
+}
+
+.rich-editor .ProseMirror-hideselection {
+  caret-color: transparent;
+}
+
+/* The text of a comment thread, and the one being read; a thread on a whole block is
+   marked more lightly, its words being none in particular. */
+.rich-editor .rich-comment {
+  border-bottom: 2px solid var(--warn-dot);
+  background: var(--warn-soft);
+  cursor: pointer;
+}
+
+.rich-editor .rich-comment-whole {
+  border-bottom-style: dotted;
+  background: none;
+}
+
+.rich-editor .rich-comment.active {
+  background: var(--warn-line);
+}
+
+.rich-editor div.rich-formula.rich-comment {
+  border-bottom: 0;
+  border-left: 3px solid var(--warn-dot);
+  padding-left: 0.5rem;
+}
+
+/* A recorded file an image names, and a chart, drawn as the renderer draws them. */
+.rich-editor .rich-figure {
+  display: inline-block;
+  max-width: 100%;
+  vertical-align: top;
+}
+
+.rich-editor .rich-chart {
+  margin: 0 0 0.85em;
+}

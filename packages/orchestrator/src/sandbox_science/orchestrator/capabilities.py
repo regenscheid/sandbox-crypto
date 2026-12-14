@@ -354,7 +354,11 @@ def plans(tool: PlanTools) -> Capability:
         group(
             tool.specs,
             lambda name, call: tool.call(
-                name, call.call.arguments, call_id=call.call.id, model=call.model
+                name,
+                call.call.arguments,
+                call_id=call.call.id,
+                model=call.model,
+                operation=call.operation,
             ),
             {spec.name: "plan" for spec in tool.specs},
             raw=True,

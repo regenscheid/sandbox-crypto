@@ -65,7 +65,7 @@ from sandbox_science.orchestrator.notices import (
 from sandbox_science.orchestrator.projects import ProjectError
 from sandbox_science.orchestrator.replay_payload import replay_native
 from sandbox_science.orchestrator.skills.discovery import shown_in
-from sandbox_science.orchestrator.skills.tool import given
+from sandbox_science.orchestrator.skills.tool import given, given_at
 from sandbox_science.orchestrator.tokens import DEFAULT_CHARS, estimate, view_tokens
 from sandbox_science.orchestrator.worker_client import dump
 
@@ -169,6 +169,11 @@ class View:
     """The user's chat messages whose text the view holds: each one's archive ID."""
     loaded: Mapping[str, tuple[str, int]] = field(default_factory=dict[str, tuple[str, int]])
     """The skills whose bodies the view holds: each one's SHA-256 and characters."""
+    removed: tuple[tuple[str, str], ...] = ()
+    """The skills the ``skills`` tool gave in the view's scope whose latest body the view
+    no longer holds, each with the revision it was given at, by ID: a fold or a stub took
+    it out, at this rebuild or an earlier one, in this run or an earlier one, and no load
+    since gave it again. Every state block names them (``settle``, CM-29b)."""
     discovered: frozenset[str] = frozenset()
     """The skills the view's discovery notices showed."""
     cells: Mapping[str, tuple[Json, ...]] = field(default_factory=dict[str, tuple[Json, ...]])
@@ -369,6 +374,25 @@ def session_view(
     texts = [p.row.entry for p in kept if p.row is not None and p.kind != "stub"]
     results = [e.content or "" for e in texts if e.kind == "tool_result" and e.source == "skills"]
     notices = [e.content or "" for e in texts if e.kind == "notice" and e.source == "skills"]
+    held = given(results)
+    # Every body the skills tool gave in the view's scope, folded, stubbed or not: one whose
+    # latest the view does not hold is named until a load gives it again (CM-29b).
+    loads = given_at(
+        row.entry.content or ""
+        for row in archive.scan(
+            context.project_id,
+            context.session_id,
+            run=scope_run,
+            main_only=scope_run is None,
+            kinds=("tool_result",),
+            source="skills",
+        )
+    )
+    removed = tuple(
+        (skill, revision)
+        for skill, (revision, sha256) in sorted(loads.items())
+        if held.get(skill, ("", 0))[0] != sha256
+    )
     return View(
         parts=tuple(kept),
         per_token=per_token,
@@ -394,7 +418,8 @@ def session_view(
         unarchived=len(before),
         recorded=len(recorded),
         shown=shown,
-        loaded=given(results),
+        loaded=held,
+        removed=removed,
         discovered=frozenset(shown_in(notices)),
         cells={run: tuple(found) for run, found in cells.items() if found},
     )
@@ -525,6 +550,7 @@ async def settle(
     run: str,
     kernels: Sequence[KernelInfo] | None,
     parent: str | None = None,
+    skills: Sequence[tuple[str, str]] | None = None,
     patience: float = PATIENCE,
     clock: Clock = SYSTEM_CLOCK,
 ) -> View:
@@ -534,7 +560,9 @@ async def settle(
     is among ``kernels``, those running as ``run`` started (``None``: unknown). A
     rebuild during ``run`` adds none before its own part. The state block holds the
     research-state digest too, when the view has one; a delegated run's (``parent``)
-    holds what CM-37a gives it."""
+    holds what CM-37a gives it. It names ``skills``, by default the view's ``removed``,
+    by ID and revision: the loaded skills whose text a fold or a stub took out of the
+    view, at any rebuild and in any run, which load whole again (CM-29b)."""
     parts: list[Part] = []
     text = ""
     if view.words is not None:
@@ -542,6 +570,13 @@ async def settle(
         if view.folded is not None:
             first, last = view.folded
             folded = f"Folded: the messages at positions {first} to {last}. "
+        taken = view.removed if skills is None else skills
+        if taken:
+            named = ", ".join(f"{skill} at {revision}" for skill, revision in taken)
+            folded += (
+                f"Loaded skills whose text a fold took out of the conversation: {named}; "
+                "the skills tool's load gives each whole again. "
+            )
         if view.folds_left_out:
             folded += (
                 f"Left out of the fold region, over its budget: the fold records "

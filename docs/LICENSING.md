@@ -30,7 +30,7 @@ for embedded subcomponents.
 
 | Component | License | Tier / action |
 | --- | --- | --- |
-| OpenShell | Apache-2.0 | Trusted runtime boundary; trusted-worker and trusted-app recipes bundle the exact native v0.1.10 CLI and upstream LICENSE, independently of gateway/driver installation |
+| OpenShell | Apache-2.0 | Trusted runtime boundary; trusted-worker and trusted-app recipes bundle the exact native v0.1.12 CLI and upstream LICENSE, independently of gateway/driver installation |
 | kubernetes-sigs/agent-sandbox | Apache-2.0 | Tier 1 dependency candidate |
 | gVisor, Kata Containers | Apache-2.0 | Runtime candidates |
 | Podman, Lima | Apache-2.0 | Local runtime candidates |
@@ -88,6 +88,7 @@ for embedded subcomponents.
 | IBM mcp-context-forge | Apache-2.0 | Reference for the retired MCP proxy (D67); not used |
 | markdown-it-py, mdit-py-plugins, mdurl, markdown-it | MIT | Living-document parsing (D65): the orchestrator parses documents with markdown-it-py 4.2.0 and mdit-py-plugins 0.6.1, pinned exactly, and mdurl, which markdown-it-py requires; markdown-it renders the workspace GUI's text (D80). The GUI's math rules are a port of mdit-py-plugins' `dollarmath` (MIT, Copyright (c) 2020 ExecutableBookProject, v0.6.1 at `da70e05`), credited in the ported file, and its rules for living documents' front matter and theorem-like containers are ports of the same package's `front_matter` and `container`, credited in `documentrules.ts`. The server's code span rule is a port of markdown-it 15.0.2's (MIT, Copyright (c) 2014 Vitaly Puzrin, Alex Kocharin), credited in `documents/parser.py`, so that both sides find the same code spans. The rules for LaTeX's own delimiters, on both sides, are adapted from the user's `cscience-crypto`, contributed under the MIT License |
 | Svelte | MIT | Workspace GUI framework (D80); its runtime is compiled into the app |
+| Milkdown 7.23.1 (`@milkdown/core`, `ctx`, `exception`, `prose`, `transformer`, `utils`, `preset-commonmark`, `preset-gfm`, `plugin-history`); ProseMirror (`prosemirror-*` with `orderedmap`, `rope-sequence` and `w3c-keyname`); the unified Markdown parser (`unified`, `remark-parse`, `remark-stringify`, `remark-inline-links`, `mdast-util-*`, `micromark` and its `micromark-*` packages, `unist-util-*`, `vfile`, and their small helpers); `diff` 9.0.0 | MIT; `diff` BSD-3-Clause | Tier 1. The document editor's Rich view (D107, [the editor's views](WORKSPACE.md#the-editors-views)), a part of the GUI loaded when the view is first shown: 83 packages, each with its version, license and notice pinned in `web/workspace/licenses/manifest.json` and shipped in the build's notices. The view and its mapping of edits onto the Markdown are adapted from the owner's `cscience-crypto` (MIT), credited in `web/workspace/src/editor/`. Milkdown's GitHub preset imports `remark-gfm` with its autolink, footnote and task-list packages, so they are in the bundle; the view uses only its tables and strikethrough. `remark-math` is not used: the view takes its math from the renderer's parser |
 | Vite, @sveltejs/vite-plugin-svelte, rolldown | MIT | Build only: bundle the workspace app |
 | lightningcss | MPL-2.0 | Build only: Vite's CSS processing, unmodified |
 | TypeScript | Apache-2.0 | Development and CI only: type checks |
@@ -97,7 +98,7 @@ for embedded subcomponents.
 | typing-extensions | PSF-2.0 | Required by pydantic; PSF-2.0 is permissive and GPL-compatible |
 | PyYAML | MIT | Policy file parsing; living documents' front matter |
 | google-re2 (RE2's Python binding, wheels for CPython 3.12, 3.13 and 3.14 on manylinux x86_64 and aarch64) | BSD-3-Clause | Tier 1: MCP traffic inspection's patterns, which RE2 matches in time linear in the answer ([policy middleware](POLICY-MIDDLEWARE.md#mcp-traffic-inspection)) |
-| OpenShell protobuf contracts (`supervisor_middleware.proto`, `extension.proto`, v0.1.10) | Apache-2.0 | Vendored unmodified in `packages/policy-middleware/proto` with the upstream license; the generated Python code carries the same license, and the middleware package declares `MIT AND Apache-2.0` |
+| OpenShell protobuf contracts (`supervisor_middleware.proto`, `extension.proto`, v0.1.12) | Apache-2.0 | Vendored unmodified in `packages/policy-middleware/proto` with the upstream license; the generated Python code carries the same license, and the middleware package declares `MIT AND Apache-2.0` |
 | grpcio | Apache-2.0 | Policy middleware gRPC server |
 | protobuf | BSD-3-Clause | Policy middleware messages |
 | PyJWT | MIT | Policy middleware: verifies OpenShell extension tokens; workspace: verifies Authentik's forward-auth tokens against the provider's JWKS (D104) |

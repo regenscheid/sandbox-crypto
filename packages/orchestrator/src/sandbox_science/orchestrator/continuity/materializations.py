@@ -90,13 +90,16 @@ def link(db: sqlite3.Connection, table: Table, row: int, identity: str | None) -
 
 
 def fallback(table: Table, alias: str) -> str:
-    """A fixed SQL fragment; suppression is independent of the requested time window."""
+    """A fixed SQL fragment, whose one parameter is the project of the rows it filters;
+    suppression is independent of the requested time window. The rows an observed call
+    holds the charge of are found once for the query, not once for each row: a
+    correlated search would read the project's observations for every row in the window."""
     return (
-        "NOT EXISTS (SELECT 1 FROM research_observations paid "  # noqa: S608 - fixed table/alias
-        "JOIN research_model_calls canonical ON canonical.project=paid.project "
-        "AND canonical.session=paid.session "
+        f"{alias}.rowid NOT IN (SELECT json_extract(paid.detail,'$.row') "  # noqa: S608 - fixed
+        "FROM research_observations paid JOIN research_model_calls canonical "
+        "ON canonical.project=paid.project AND canonical.session=paid.session "
         "AND canonical.run=json_extract(paid.detail,'$.run') AND canonical.identity=paid.identity "
-        f"WHERE paid.project={alias}.project AND paid.kind='model_materialization' "
+        "WHERE paid.project=? AND paid.kind='model_materialization' "
         f"AND json_extract(paid.detail,'$.table')='{table}' "
-        f"AND json_extract(paid.detail,'$.row')={alias}.rowid AND canonical.usage IS NOT NULL)"
+        "AND json_extract(paid.detail,'$.row') IS NOT NULL AND canonical.usage IS NOT NULL)"
     )

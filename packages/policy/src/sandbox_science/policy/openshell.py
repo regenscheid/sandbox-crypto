@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Compile a project policy into OpenShell v0.1.10 network policy.
+"""Compile a project policy into OpenShell v0.1.12 network policy.
 
 Two sandboxes need OpenShell policy (docs/POLICY.md, "Mapping to enforcement"):
 
@@ -155,7 +155,7 @@ them writable."""
 BASELINE_READ_ONLY: Final = ("/usr", "/lib", "/etc", "/proc", "/var/log", "/dev/urandom")
 BASELINE_READ_WRITE: Final = ("/tmp", "/dev/null")  # noqa: S108 - a Landlock path, not a temporary file
 """OpenShell's baseline paths for a sandbox with network rules (``PROXY_BASELINE_*`` in its
-supervisor, unchanged from v0.1.3 to v0.1.10), less ``/app``, which the images lack. The
+supervisor, unchanged from v0.1.3 to v0.1.12), less ``/app``, which the images lack. The
 supervisor adds each one only if it exists where the supervisor runs. With the macOS VM
 driver that is the host, which has no ``/lib`` or ``/proc``, so every compiled section
 lists them itself; on Linux the supervisor then adds nothing it would not have added."""
@@ -998,7 +998,9 @@ def admission_refusal(
     not name (through a wildcard rule or a non-deny default), the port is one the
     compiled policy admits, and some request to the host there could be allowed or
     escalated. The policy middleware still decides every request. A host the policy
-    names (``names_host``) passes too; admitting it changes nothing.
+    names passes too; admitting it changes nothing. Since OpenShell 0.1.11 a refused
+    connection to another port of a host the policy names is drafted as well, so a
+    refusal for a port says which ports the policy admits.
     """
     try:
         name = normalize_host(host)
@@ -1009,7 +1011,11 @@ def admission_refusal(
     ports = sorted(_ports(reachable) - CONTROL_PLANE_PORTS)
     other_port = port not in ports
     if not _open_internet(project, reachable) and not (other_port and _any_port(reachable)):
-        return "the policy reaches only the hosts it names, which are admitted already"
+        named = "the policy reaches only the hosts it names, which are admitted already"
+        if other_port:
+            admits = ", ".join(map(str, ports))
+            return f"{named}, on ports {admits}; port {port} is not among them"
+        return named
     if other_port and (port in CONTROL_PLANE_PORTS or not _any_port(reachable)):
         return f"port {port} is not admitted; the policy admits ports {', '.join(map(str, ports))}"
     return _admission_refusal(
@@ -1403,7 +1409,7 @@ _UNAPPLIED: Final = {
     ),
 }
 """Why the pool applies neither, with or without a Kubernetes placement: OpenShell
-0.1.10's driver configuration has no field for either (``kubernetes.PLACED_LIMITS``)."""
+0.1.12's driver configuration has no field for either (``kubernetes.PLACED_LIMITS``)."""
 
 
 _WALL_TIME: Final = (
@@ -1511,8 +1517,8 @@ def compile_orchestrator(target: OrchestratorTarget) -> OpenShellPolicy:
             # Control's capability channel is one WebSocket (``/control``), which a
             # ``rest`` endpoint refuses with 403 (OpenShell 0.1.8 and later). A
             # ``websocket`` endpoint would bound each client text message at 4 MiB, below
-            # the channel's frames (``MAX_FRAME_BYTES``), and close it at every policy
-            # change, so the connection is relayed as on Kubernetes.
+            # the channel's frames (``MAX_FRAME_BYTES``), so the connection is relayed as
+            # on Kubernetes.
             endpoint = Endpoint(host=service.host, ports=(service.port,), protocol="tcp")
         elif key == "model-gateway":
             endpoint = Endpoint(

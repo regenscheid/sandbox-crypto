@@ -81,7 +81,9 @@ def _response_usage(project: str, since: datetime | None) -> tuple[str, tuple[ob
         "AND (c.usage IS NULL OR c.kind IN ('main','delegated')) "
         "UNION ALL SELECT coalesce(json_extract(r.record,'$.role'),'main'), usage.value, "
         "r.session_id, r.name FROM runs r, json_each(r.record,'$.usage') usage "
-        "WHERE r.project_id=? AND r.name>=? AND NOT EXISTS ("
+        # json_each reads a null as one row: a record's usage counts only as a list.
+        "WHERE r.project_id=? AND r.name>=? AND json_type(r.record,'$.usage')='array' "
+        "AND NOT EXISTS ("
         "SELECT 1 FROM archive_model_usage j WHERE j.project=r.project_id "
         "AND j.session=r.session_id AND j.run=r.name AND j.ordinal=CAST(usage.key AS INTEGER)+1) "
         "UNION ALL SELECT coalesce((SELECT json_extract(s.data,'$.role') "
@@ -139,7 +141,7 @@ def _run_usage(project: str, since: datetime | None) -> tuple[str, tuple[object,
             f" UNION ALL SELECT '{role}',{usage},{scope} FROM {table} legacy "  # noqa: S608 - fixed
             f"WHERE project=? AND {made}>=? AND {fallback(table, 'legacy')}"
         )
-        values += (project, after)
+        values += (project, after, project)
 
     # Fold usage is copied into collection, saved-summary and event forms. Preserve
     # their old precedence. A linked intent suppresses its copy only after observation
@@ -195,7 +197,16 @@ PAGE: Final = 200
 
 MessageState = Literal["queued", "delivered", "refused", "held"]
 EventKind = Literal[
-    "started", "user", "model", "assistant", "tool", "notice", "waiting", "stopped", "fold"
+    "started",
+    "user",
+    "model",
+    "assistant",
+    "tool",
+    "notice",
+    "waiting",
+    "stopped",
+    "fold",
+    "model_profile",
 ]
 
 

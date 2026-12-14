@@ -43,7 +43,7 @@ from sandbox_science.contracts.worker import Language
 from . import capabilities as caps
 from . import figurechecks, mathchecks
 from .agent_messages import AgentMailbox, AgentMessageStore
-from .aio import threaded
+from .aio import stopping, threaded
 from .artifact_publisher import ArtifactPublisher
 from .artifacts import ArtifactInventory
 from .chat import EventLog, RunChat, SessionHeld, UserMessages
@@ -56,15 +56,18 @@ from .context.agent import AgentContext
 from .context.folding import FoldLifecycle
 from .context.history import (
     CEILING,
+    Archive,
     View,
     ViewMeter,
     ceiling,
 )
 from .context.history.geometry import DEFAULT_SHARES, TRIGGER, Shares
 from .context.history.limits import WorkingMemoryLimitError
+from .context.history.operations import ToolJournal
 from .context.history.retention import fits
 from .context.history.snapshot import inline
 from .context.preparation import FoldLimits, HistoryScope, PreparedContext, prepare_context
+from .continuity.auto_recovery import mark_interrupted, mark_transient
 from .continuity.blueprints import Blueprint, Blueprints
 from .continuity.child_settlement import ChildSettlement
 from .continuity.hook import WorkHook
@@ -72,7 +75,8 @@ from .continuity.kernels import KernelJournal, LostKernels
 from .continuity.models import IntentModel, ModelIntents
 from .continuity.records import Ownership, WorkRecords, authority
 from .continuity.resources import ResourceRequests
-from .control import ControlError
+from .continuity.transient import classify
+from .control import ControlError, ControlStore
 from .control.errors import NOT_FOUND
 from .delegation import prompt as delegated_prompt
 from .delegation.child_inputs import InventoryContent
@@ -89,15 +93,15 @@ from .delegation.narrowing import Narrowing, of_brief
 from .delegation.outcome import Asked, Outcome, Target, asked_of, result_of
 from .delegation.records import DelegationRecords
 from .delegation.requests import ChildApproval, ChildRequests
-from .delegation.tracks import TrackTools, grant, stated_outputs
+from .delegation.tracks import TrackGrant, TrackTools, grant, regrant, stated_outputs
 from .documents import DocumentError, DocumentStore, DocumentTool
 from .documents.tool import REQUESTS_TASK, WorkRequests
-from .environment_claim import environment_claim
+from .environment_claim import UNREACHABLE, ClaimLostError, environment_claim
 from .file_settings import ProjectFiles
 from .finalization import AttemptCompletion, AttemptFinalizer
 from .finalization import save as save
-from .hooks import Refusal, TurnHook
-from .jobs import JobTools, cancel_closed_jobs
+from .hooks import Refusal, TurnHook, contribute
+from .jobs import JobTools, cancel_closed_jobs, with_notices
 from .jobstate import JobState
 from .kernel_check import KernelCheck
 from .ledger import Ledger
@@ -110,6 +114,7 @@ from .loop import (
     TURNS_CEILING,
     Interruption,
     Transcript,
+    close_stopped,
     run_task,
     user_cancelled,
 )
@@ -146,6 +151,7 @@ from .projects import (
 from .question_tool import QuestionTool
 from .questions import Questions
 from .recording import FileRecorder, RecordedFiles
+from .repeated_notices import NoticesMayRepeat, repeated_after
 from .resource_hooks import Resources
 from .run_inputs import RecordInputs, RunInputs
 from .runstate import RunState
@@ -439,6 +445,11 @@ WITHHELD: Final = {"offered": False, "reason": "other_project"}
 deployment's connectors serve another project, which neither names."""
 
 
+NOT_OFFERED_CONNECTORS: Final = {"offered": False, "reason": "none"}
+"""What a run's record's ``summaries.connectors`` says when the run had no connector
+tools: the deployment has none, or none could be listed."""
+
+
 def withheld(mcp: McpAccess | None, project: str) -> bool:
     """Whether a run of ``project`` gets no connectors although the deployment has them:
     they serve another project. Its model is told so, and its records say why; a
@@ -569,6 +580,79 @@ async def admit(
     )
 
 
+class ClaimWatch:
+    """What a root's environment claim tells of the worker (``environment_claim``): that it
+    is away and until when the run waits for it, as the run's events say; and why the claim
+    was lost, which the run's ``stopped`` event says. Only a worker that did not answer
+    within the outage window, or a cause that is itself transient, marks the interruption
+    transient (D100), for automatic recovery to take up once the worker answers; a claim
+    the worker ended or refused leaves the tree to the user's Resume. A user's stop wins:
+    a run being stopped is marked neither way."""
+
+    def __init__(
+        self,
+        stores: Stores | None,
+        context: ExecutionContext,
+        name: str,
+        stop: asyncio.Event | None,
+        note: Callable[[str], None] | None = None,
+    ) -> None:
+        """``name`` is the run's, or a Resume's, which the interruption is recorded for;
+        ``note`` tells of an outage where there are no run events (a tree's Resume)."""
+        self.stores, self.context, self.name, self.stop = stores, context, name, stop
+        self.note = note
+        self.chat: RunChat | None = None
+        self.away: tuple[datetime, datetime | None] | None = None
+        """The outage the claim told of last, while it lasts."""
+        self._writes: set[asyncio.Task[None]] = set()
+
+    def attach(self, chat: RunChat | None) -> None:
+        """The run's events, once they can be written: an outage still on, and not told
+        yet, is told now."""
+        told, self.chat = self.chat is not None, chat
+        if self.away is not None and not told:
+            self.outage(*self.away)
+
+    def outage(self, since: datetime | None, until: datetime | None) -> None:
+        self.away = (since, until) if since is not None else None
+        if self.chat is None:
+            if self.note is not None:
+                self.note(
+                    f"the worker does not answer since {since.isoformat()}; waiting for it until "
+                    f"{until.isoformat() if until is not None else 'the window ends'}"
+                    if since is not None
+                    else "the worker answers again"
+                )
+            return
+        task = asyncio.get_running_loop().create_task(self.chat.worker_away(since, until))
+        self._writes.add(task)
+        task.add_done_callback(self._writes.discard)
+
+    async def join(self) -> None:
+        """Wait for the events ``outage`` began writing, at the run's end."""
+        if self._writes:
+            await asyncio.gather(*self._writes, return_exceptions=True)
+
+    def lost(self, reason: str, why: str, error: Exception) -> None:
+        if self.stores is None or (self.stop is not None and self.stop.is_set()):
+            return
+        context, name = self.context, self.name
+        control = self.stores.projects.control
+        kind = "worker_loss" if reason == UNREACHABLE else classify(error)
+        try:
+            if kind is not None:
+                mark_transient(
+                    control, context.project_id, context.session_id, name, kind,
+                    why=why, reason=reason,
+                )  # fmt: skip
+            else:
+                mark_interrupted(
+                    control, context.project_id, context.session_id, name, reason, why=why
+                )
+        except Exception:
+            _log.exception("the loss of run %s's environment claim was not recorded", name)
+
+
 @dataclass
 class Finished:
     """A run that reached the tool loop, with the hooks that acknowledge its record."""
@@ -602,6 +686,10 @@ class Finished:
             else transcript.context.messages
         )
         tools = inline(transcript.tool_records) if memory is not None else transcript.tool_records
+        # Usage past the inline bound is an empty list, as messages and tools are: the
+        # stored history keeps every call, and ``stored_history`` counts them
+        # (``collections.usage``), which readers take with the empty list. Never null:
+        # SQLite's json_each reads a null as one call, and older code rejects it.
         usage = (
             inline(transcript.context.usage)
             if memory is not None
@@ -888,7 +976,10 @@ class Harness:
         context = admitted.context
         role = self.role(admitted.request)
         model = self._reserved(
-            cached_for(role.model, context.project_id, context.session_id), role.alias
+            cached_for(
+                role.model, context.project_id, context.session_id, _cached_as(admitted.request)
+            ),
+            role.alias,
         )
         if self.stores is None or self.loop_runner is not run_task:
             return model
@@ -929,6 +1020,7 @@ class Harness:
         *,
         stop: asyncio.Event | None = None,
         wait_children: Callable[[], Awaitable[bool]] | None = None,
+        stopped_as: Callable[[], str] | None = None,
     ) -> Finished:
         """Run an admitted task to its end, with its project, session, environment and run
         on every log record it makes (``log_context``). See ``_run``."""
@@ -939,7 +1031,9 @@ class Harness:
             environment=context.environment_id,
             run=admitted.run_id,
         ):
-            return await self._run(admitted, sink, stop=stop, wait_children=wait_children)
+            return await self._run(
+                admitted, sink, stop=stop, wait_children=wait_children, stopped_as=stopped_as
+            )
 
     async def _run(
         self,
@@ -948,13 +1042,15 @@ class Harness:
         *,
         stop: asyncio.Event | None = None,
         wait_children: Callable[[], Awaitable[bool]] | None = None,
+        stopped_as: Callable[[], str] | None = None,
     ) -> Finished:
         """Run an admitted task to its end.
 
         A failure in the run or in closing what it made is recorded in the transcript;
         the first cancellation or exit propagates, except one while ``stop`` is set: the
         user's, which ends the run ``cancelled``, or, once its loop has ended, leaves the
-        run's own outcome.
+        run's own outcome. ``stopped_as`` says what a stop ends the run as instead, when
+        it is not the user's: a delegated run's parent gives it (``run_child``).
         """
         admitted = dataclasses.replace(
             admitted,
@@ -963,7 +1059,7 @@ class Harness:
             ),
         )
         if self.stores is None:
-            return await self._start(admitted, sink, stop=stop)
+            return await self._start(admitted, sink, stop=stop, stopped_as=stopped_as)
         request = admitted.request
         records = WorkRecords(self.stores.projects.control, clock=self.clock)
         owner = await threaded(
@@ -1000,6 +1096,7 @@ class Harness:
                     admitted,
                     sink,
                     stop=stop,
+                    stopped_as=stopped_as,
                     recovering=wait_children is not None,
                     work=WorkHook(
                         records,
@@ -1022,6 +1119,7 @@ class Harness:
         sink: RunSink,
         *,
         stop: asyncio.Event | None = None,
+        stopped_as: Callable[[], str] | None = None,
         recovering: bool = False,
         work: WorkHook | None = None,
     ) -> Finished:
@@ -1034,6 +1132,17 @@ class Harness:
             async with AsyncExitStack() as stack:
                 stack.enter_context(profiles(admitted.request.model_profiles or {}))
                 with interruption.protect():
+                    watch = ClaimWatch(
+                        self.stores,
+                        admitted.context,
+                        run_name(admitted.started_at, admitted.run_id),
+                        stop,
+                    )
+                    # Its events tell of a worker away from the claim's first grant on: the
+                    # run's chat as admitted writes them until its view's is made.
+                    watch.attach(self.chat(admitted))
+                    # Its events are written before the run ends, after the claim's release.
+                    stack.push_async_callback(watch.join)
                     if (
                         admitted.stateful
                         and admitted.request.parent is None
@@ -1050,6 +1159,8 @@ class Harness:
                                     f"the project's policy changed to {revision}; "
                                     "this run continues under it"
                                 ),
+                                outage=watch.outage,
+                                lost=watch.lost,
                             )
                         )
                     if self.prepare_attempt is not None:
@@ -1064,6 +1175,7 @@ class Harness:
                         request = dataclasses.replace(admitted.request, history=view.messages)
                         admitted = dataclasses.replace(admitted, request=request)
                     chat = self.chat(admitted)
+                    watch.attach(chat)
                     if chat is not None and view is not None:
                         chat.shown = view.shown
                     delegations = await self._delegations(
@@ -1095,7 +1207,26 @@ class Harness:
                             toolbox.mailbox.reopener = delegations
                         if work is not None:
                             work.wake = child_wake
+                    if delegations is not None and toolbox.jobs is not None:
+                        # Job notices a tool result went on without end a wait_delegations
+                        # call too, as they end a wait on jobs (``JobTools.wait``); the
+                        # closing's wait for the children goes on (PD-36).
+                        delegations.call_wake = with_notices(toolbox.jobs, delegations.wake)
                     hooks = toolbox.turn_hooks()
+                    if (
+                        self.stores is not None
+                        and admitted.request.parent is None
+                        and (
+                            previous := await threaded(
+                                repeated_after,
+                                self.stores.projects.control,
+                                admitted.context.project_id,
+                                admitted.context.session_id,
+                            )
+                        )
+                    ):
+                        # Its first notice: the last run's notices may come again.
+                        hooks = (NoticesMayRepeat(previous), *hooks)
                     if work is not None:
                         owner = work.owner
                         for hook in hooks:
@@ -1146,6 +1277,7 @@ class Harness:
                                 discovery,
                                 connectors=toolbox.connectors,
                                 outcome=toolbox.outcome,
+                                grant=toolbox.tracks.grant if toolbox.tracks is not None else None,
                             ),
                         )
                     if view is not None:
@@ -1155,6 +1287,7 @@ class Harness:
                         chat.context_stop = lambda: folder.stopped
                         folder.events = functools.partial(chat.write, "fold")
                         folder.refit = functools.partial(_refit, toolbox, discovery)
+                        folder.unheld = functools.partial(_unheld, toolbox)
                         folder.specs = lambda: toolbox.specs
                     log = prepared.log if prepared is not None else None
                     if self.stores is not None and chat is not None:
@@ -1232,9 +1365,27 @@ class Harness:
                         log=log,
                         folds=folder,
                     )
+                    if transcript.stopped == "cancelled" and stopped_as is not None:
+                        transcript.stopped = stopped_as()
+                    if transcript.stopped in ("cancelled", WALL_TIME):
+                        # The stop that ended it cut off the calls it was in: each is kept,
+                        # with a result that says so (RS-11), a cancel meanwhile, such as a
+                        # drain behind the Stop, waiting for them all. The stop stands if
+                        # that fails: the calls then stay without one, which a later view
+                        # gives (CM-29a).
+                        try:
+                            await stopping(self._close_stopped(admitted, transcript), stop)
+                        except Exception:
+                            _log.exception(
+                                "the calls run %s's Stop cut off stay without a result",
+                                admitted.run_id,
+                            )
         except BaseException as error:
             if transcript is not None and user_cancelled(error, stop):
                 pass  # it came as the run closed: the run's own outcome stands
+            elif isinstance(error, ClaimLostError) and transcript is None:
+                # The claim cancelled the run's work to stop it: the loss is its end.
+                raise
             elif interruption.error is not None:
                 raise interruption.error from None
             elif isinstance(error, WorkingMemoryLimitError):
@@ -1246,7 +1397,9 @@ class Harness:
             else:
                 transcript.fail("cleanup")
         if withheld(self.mcp, admitted.context.project_id):
-            transcript.summaries["connectors"] = dict(WITHHELD)
+            contribute(transcript.summaries, "connectors", dict(WITHHELD))
+        else:
+            transcript.summaries.setdefault("connectors", dict(NOT_OFFERED_CONNECTORS))
         return Finished(
             admitted.run_id,
             admitted.context,
@@ -1260,6 +1413,27 @@ class Harness:
             alias=self.role(admitted.request).alias,
             limits=self._limits(admitted.request),
         )
+
+    async def _close_stopped(self, admitted: Admitted, transcript: Transcript) -> None:
+        """Give each call the run's stop cut off a result that says so (``close_stopped``),
+        as the run ends ``cancelled`` or at its wall time, the intents it left without a
+        result settled with them; an interrupted run keeps its calls open, for a Resume to
+        reconcile them."""
+        by = (
+            "the run's wall time ended it"
+            if transcript.stopped == WALL_TIME
+            else "the run was stopped"
+        )
+        intents: dict[str, str] = {}
+        if self.stores is not None:
+            context = admitted.context
+            intents = await threaded(
+                ToolJournal(self.stores.projects.control).unanswered,
+                context.project_id,
+                context.session_id,
+                run_name(admitted.started_at, admitted.run_id),
+            )
+        await close_stopped(transcript, intents, by=by)
 
     async def _compaction(self, request: RunRequest) -> int | None:
         """The run's provider-compaction trigger in input tokens, in that context mode
@@ -1297,7 +1471,12 @@ class Harness:
         def former(alias: str) -> ChatModel | None:
             if self.gateway is None or self.settings.skeleton_only:
                 return None
-            return cached_for(self.gateway.model(alias, role="fold").for_former(), project, session)
+            return cached_for(
+                self.gateway.model(alias, role="fold").for_former(),
+                project,
+                session,
+                _cached_as(request),
+            )
 
         name = run_name(admitted.started_at, admitted.run_id)
         return await prepare_context(
@@ -1392,9 +1571,13 @@ class Harness:
             role = self.role(request)
             if not isinstance(role.model, GatewayModel):
                 return None
-            own = cached_for(role.model, context.project_id, context.session_id)
+            own = cached_for(
+                role.model, context.project_id, context.session_id, _cached_as(request)
+            )
             return cast(GatewayModel, self._reserved(own, role.alias)).for_role("fold")
-        return self._reserved(cached_for(model, context.project_id, context.session_id), alias)
+        return self._reserved(
+            cached_for(model, context.project_id, context.session_id, _cached_as(request)), alias
+        )
 
     def _narrator(self, project: str, session: str, request: RunRequest) -> ChatModel | None:
         """The model that writes MAIN's folds' narratives: the setting's alias through
@@ -1449,13 +1632,15 @@ class Harness:
         recovering: bool = False,
         connectors: Connectors | None = None,
         outcome: Outcome | None = None,
+        grant: TrackGrant | None = None,
     ) -> tuple[TurnHook, ...]:
         """The user's messages, which reach the model last, and the run's events, which
         come last. No hook keeps a budget (D102): a configured project cost limit is the
         model-call journal's, and a delegated run's tokens are a soft cap its resource
         check-ins keep. A delegated run's calls that may change something need its root's
         lease and the plan's leave (PD-34); the user writes to the root. A delegated run's
-        ``outcome`` is the one its ``submit_result`` records into (``_outcome``)."""
+        ``outcome`` is the one its ``submit_result`` records into (``_outcome``), and
+        ``grant`` the grant on its track its track tools hold, which its fence shares."""
         request = admitted.request
         if request.parent is not None and self.stores is not None:
             fence = await threaded(
@@ -1464,7 +1649,7 @@ class Harness:
                 self.stores.projects,
                 admitted.context,
                 run_id=admitted.run_id,
-                granted=request.track[0] if request.track is not None else None,
+                grant=grant,
                 # It reads each connector tool's class as the host takes it at each call
                 # (D99, DA-7).
                 connectors=connectors.classed if connectors is not None else None,
@@ -1589,6 +1774,11 @@ class Harness:
                 if depth == 0
                 else None
             ),
+            track_regrant=(
+                functools.partial(threaded, regrant, SessionPlans(stores.documents), context)
+                if depth == 0
+                else None
+            ),
             stated_outputs=functools.partial(
                 threaded, stated_outputs, SessionPlans(stores.documents), context
             ),
@@ -1600,6 +1790,7 @@ class Harness:
             placement=self.placement(admitted),
             release_kernel=release_kernel,
             notify=accepted if depth == 0 else None,
+            tier_refusal=self.child_tier_refusal,
         )
 
     async def child_tier_refusal(self, environment_id: str) -> str | None:
@@ -1793,7 +1984,17 @@ class Harness:
             expires = found.expires_at
         expired = asyncio.Event()
         watch: asyncio.Task[None] | None = None
-        running = asyncio.ensure_future(self.start(admitted, sink, stop=stop))
+
+        def stopped_as() -> str:
+            # Its parent's cleanup after a failure or a loss leaves it for a Resume, and its
+            # wall time ends it as a limit (CE-9); only an explicit Stop cancels it.
+            if child.deadline.interrupted:
+                return "interrupted"
+            return WALL_TIME if expired.is_set() else "cancelled"
+
+        running = asyncio.ensure_future(
+            self.start(admitted, sink, stop=stop, stopped_as=stopped_as)
+        )
         if expires is not None:
             # Its profile's wall time ends the run as a limit (CE-9): the watch sets the
             # child's own stop and cancels the run, as its parent's cancel does, so that
@@ -1805,11 +2006,22 @@ class Harness:
         except asyncio.CancelledError:
             current = asyncio.current_task()
             if not expired.is_set() or current is None or current.cancelling():
+                raise  # its parent's own cancel, or one its wall time had no part in
+            name = run_name(admitted.started_at, admitted.run_id)
+            if await threaded(
+                Archive(self.stores.projects.control).began,
+                admitted.context.project_id,
+                admitted.context.session_id,
+                name,
+            ):
+                # Its loop began, and something else ended it, such as its runtime's lost
+                # connection, its wall time passing only as its attempt closed: it is
+                # interrupted, for a Resume, as its parent's cleanup leaves it (PD-39).
+                child.deadline.interrupted = True
                 raise
             # Its environment's wall time passed before its loop began: nothing ran, and it
             # ends as a limit; its parent's hook ends the environment with what earlier
             # results left to hand back (CE-9, PD-46).
-            name = run_name(admitted.started_at, admitted.run_id)
             await threaded(
                 WorkRecords(self.stores.projects.control).end_unstarted,
                 admitted.context.project_id,
@@ -1828,10 +2040,6 @@ class Harness:
         finally:
             if watch is not None:
                 watch.cancel()
-        if finished.transcript.stopped == "cancelled" and child.deadline.interrupted:
-            finished.transcript.stopped = "interrupted"
-        elif finished.transcript.stopped == "cancelled" and expired.is_set():
-            finished.transcript.stopped = WALL_TIME
         completed = await self.finalize(finished, error=sink.error)
         if completed.child is None:
             raise RuntimeError("a delegated run completed without a child settlement")
@@ -1978,25 +2186,30 @@ class Harness:
     def child_outcome(self, finished: Finished, saved_status: int) -> ChildEnd:
         """Typed durable handback shared by first and continued child attempts."""
         transcript = finished.transcript
+        found = next((hook for hook in finished.hooks if isinstance(hook, Outcome)), None)
         if saved_status == 1 and transcript.failure is None:
             # Saving or acknowledging failed after the child computed its answer.
-            # Preserve its report, but never advertise an unsettled result as returned.
+            # Preserve its report and a result it submitted, marked as a failed run's,
+            # but never advertise an unsettled result as returned.
+            kept = result_of(found, "persistence_error", True) if found is not None else None
             return ChildEnd(
                 "persistence_error",
                 True,
                 transcript.final_text,
+                result=kept,
                 errors=("the child's record or delivery acknowledgements could not be saved",),
                 alias=finished.alias or self.delegated.alias,
+                files=_recorded(finished.hooks, found.pinned if found is not None and kept else []),
             )
         fence = next((hook for hook in finished.hooks if isinstance(hook, ChildFence)), None)
-        found = next((hook for hook in finished.hooks if isinstance(hook, Outcome)), None)
         failed = transcript.failure is not None
         errors = tuple(found.errors) if found is not None else ()
         if transcript.failure is not None:
             # The exception may contain gateway data or credentials. Hand the parent
             # the trusted failure phase, not an exception string or a false result.
             errors = (*errors, f"the child's {transcript.failure} phase failed")
-        # A result stands for a run that ended with its answer or at a limit (PD-19).
+        # A result stands for a run that ended with its answer, at a limit, or by a failure
+        # after it submitted one, which no longer discards it (PD-19).
         result = result_of(found, transcript.stopped, failed) if found is not None else None
         return ChildEnd(
             transcript.stopped,
@@ -2307,6 +2520,11 @@ class Harness:
                 context,
                 run_id=run_id,
                 alias=alias,
+                clock=self.clock,
+                artifacts=inventory,
+                # A path given as evidence is hashed as the workspace holds it, and its
+                # file recorded again when its latest revision is not that file.
+                publisher=artifacts,
             )
             bundles.append(caps.plans(plans))
         # A main run asks the user and waits in the call; a delegated run that needs
@@ -2321,13 +2539,15 @@ class Harness:
                 clock=self.clock,
             )
             bundles.append(caps.questions(questions))
+            if reviews is not None:
+                reviews.asks = True  # its final review is told the run could ask the user
         # A delegated run's cells run in kernels of its own, which stop when it ends
         # (PD-37); a main run uses the session's, and its kernel check closes those its
         # session's earlier runs left (PD-40) at its first observation of a connected
         # executor.
         # A task on a track records its progress on that track's steps only (PD-9).
         tracks = None
-        if (track := admitted.request.track) is not None:
+        if (grant := await threaded(_running_grant, stores, admitted)) is not None:
             tracks = await threaded(
                 TrackTools,
                 SessionPlans(stores.documents),
@@ -2335,8 +2555,7 @@ class Harness:
                 context,
                 run_id=run_id,
                 alias=alias,
-                granted=track[0],
-                track=track[1],
+                grant=grant,
             )
             bundles.append(caps.tracks(tracks))
         kernel_run = (
@@ -2385,8 +2604,11 @@ class Harness:
             bundles.append(caps.resources(resources))
         bundles.append(caps.history(prepared.retrieval))
         if delegated:
-            # Its result goes to its parent through submit_result (PD-17, PD-18).
-            bundles.append(caps.result(await self._outcome(admitted)))
+            # Its result goes to its parent through submit_result (PD-17, PD-18), which
+            # first keeps the bytes of files a busy transfer slot left with only a hash.
+            result = await self._outcome(admitted)
+            result.keeper = recorder.keep_now
+            bundles.append(caps.result(result))
         selected = (
             caps.main(bundles, read_only_records=admitted.request.target is not None)
             if not delegated
@@ -2470,6 +2692,17 @@ def _refit(toolbox: Toolbox, discovery: SkillDiscovery | None, view: View) -> No
         discovery.shown.update(view.discovered)
 
 
+def _unheld(toolbox: Toolbox, view: View) -> tuple[tuple[str, str], ...]:
+    """The skills a fold or a stub took out of ``view``, a rebuilt one, and no load gave
+    again, at any rebuild and in any run (``View.removed``), each with its revision, but
+    those the system message gives: its state block names them (CM-29b). None for a run
+    without the skills tool, whose load the line names."""
+    if toolbox.skills is None:
+        return ()
+    start = toolbox.skills.start
+    return tuple((skill, revision) for skill, revision in view.removed if skill not in start)
+
+
 def _skills(
     stores: Stores,
     project: str,
@@ -2545,6 +2778,50 @@ async def _entry_made(ledger: Ledger, project: str, reference: str, work: frozen
         return any(record.record_id in work for record in page.records)
 
     return await threaded(look)
+
+
+def _granted_track(control: ControlStore, admitted: Admitted) -> tuple[PlanRef, str] | None:
+    """A task's plan version and track: the latest its track was granted again at when
+    its parent reopened it (``delegation_track_grants``), so that a resumed run keeps it,
+    or else its brief's. Call it in a thread."""
+    request = admitted.request
+    if request.track is None or request.delegation is None:
+        return request.track
+    context = admitted.context
+    stored = DelegationRecords(control).track_grant(
+        context.project_id, context.session_id, request.delegation
+    )
+    if stored is None or stored[2] != request.track[1]:
+        return request.track
+    return PlanRef(plan_id=stored[0], version=stored[1]), stored[2]
+
+
+def _running_grant(stores: Stores, admitted: Admitted) -> TrackGrant | None:
+    """A task's grant on its track, as the plan now stands for it (``TrackGrant``), from
+    the grant it starts under (``_granted_track``); ``None`` for a run on no track. Call
+    it in a thread."""
+    track = _granted_track(stores.projects.control, admitted)
+    if track is None:
+        return None
+    # The run was shown its request's grant, its brief's or its reopening's first
+    # message's: a later one written back while a predecessor ran, which that predecessor
+    # may never have been told of, is told to this run.
+    requested = admitted.request.track
+    return TrackGrant(
+        SessionPlans(stores.documents),
+        DelegationRecords(stores.projects.control),
+        admitted.context,
+        delegation_id=admitted.request.delegation,
+        granted=track[0],
+        track=track[1],
+        shown=requested[0] if requested is not None and requested[1] == track[1] else None,
+    )
+
+
+def _cached_as(request: RunRequest) -> str | None:
+    """The delegation a run's calls share the prompt cache as, for a delegated run; a main
+    run's calls share the session's (CM-32)."""
+    return request.delegation if request.parent is not None else None
 
 
 async def _track_grant(plans: SessionPlans, context: ExecutionContext, track: str) -> PlanRef:

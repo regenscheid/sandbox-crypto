@@ -596,8 +596,10 @@ async def test_a_run_rides_out_a_rate_limit_and_records_its_usage(harness: Harne
     # One entry per answered call; the scripted gateway counts messages as input tokens.
     first, _, last = (len(messages) for messages in harness.gateway.main)
     # Each call's time is its own (test_run_timing): present, not compared.
+    assert record.usage is not None
     assert all(usage.duration_ms is not None and usage.started_at for usage in record.usage)
-    timing = {"characters", "started_at", "duration_ms"}
+    assert all(usage.prepared_ms is not None for usage in record.usage)
+    timing = {"characters", "started_at", "duration_ms", "prepared_ms", "recorded_ms"}
     assert [usage.model_dump(exclude=timing) for usage in record.usage] == [
         {
             "intent_id": None,  # the main response intent is journaled separately
@@ -609,6 +611,7 @@ async def test_a_run_rides_out_a_rate_limit_and_records_its_usage(harness: Harne
             "cost": None,
             "cost_source": None,  # the scripted gateway gives no prices either
             "gateway_version": GATEWAY_VERSION,  # each call's, as the run record keeps it
+            "upstream": None,  # the scripted gateway names no deployment
             "thinking_replay": None,  # chat completions sends no thinking back
             "retried": retried,
             "refusals": [],  # no call was declined (CM-42a)
@@ -636,6 +639,7 @@ async def test_a_run_rides_out_a_gateway_timeout_and_counts_only_the_answered_ca
         None,
         "The answer.",
     )
+    assert record.usage is not None
     assert [(usage.retried, usage.cost) for usage in record.usage] == [
         ([], None),
         (["HTTP 524"], 0.0021),
@@ -646,6 +650,7 @@ async def test_a_run_records_each_calls_cost_beside_its_tokens(harness: Harness)
     record = await harness.run(
         "run-1", [Reply(calls=[call("plan_read")], cost="0.0021"), Reply("The answer.")]
     )
+    assert record.usage is not None
     assert [usage.cost for usage in record.usage] == [0.0021, None]  # none is made up
     assert record.usage[0].input_tokens is not None
 
@@ -659,6 +664,7 @@ async def test_the_gateways_context_error_stops_the_run_without_an_answer(
         status=3,
     )
     assert (record.stopped, record.failure, record.final_text) == ("context_limit", None, None)
+    assert record.usage is not None
     assert len(record.usage) == 1
 
 
@@ -671,6 +677,7 @@ async def test_a_spent_gateway_budget_stops_the_run_where_it_refused(harness: Ha
     assert (record.stopped, record.failure, record.final_text) == ("gateway_budget", None, None)
     assert len(harness.gateway.main) == 2  # the refused call was not tried again
     assert [tool["tool"] for tool in record.tools] == ["plan_read"]
+    assert record.usage is not None
     assert len(record.usage) == 1
 
 

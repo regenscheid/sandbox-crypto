@@ -200,7 +200,9 @@ async def test_the_host_holds_the_runtime_to_the_hooks_turn_limit(projects: Proj
     )
 
     def asked(slot: int) -> JsonValue:
-        return payload(HookRequest(attempt=given.attempt, slot=slot, state=state(run)))
+        # Any of them may be the attempt's first state, which carries the system message.
+        first = state(run, system=True)
+        return payload(HookRequest(attempt=given.attempt, slot=slot, state=first))
 
     assert await prepared.call(Capability.TURN_LIMIT, asked(1)) is None  # no override
     run.max_turns = 9
@@ -240,7 +242,8 @@ async def test_the_host_admits_a_report_round_only_at_a_limit_it_knows(
         max_turns=3,
     )
     await prepared.call(
-        Capability.LOG_INIT, payload(FoldRequest(attempt=attempt, state=state(run)))
+        Capability.LOG_INIT,
+        payload(FoldRequest(attempt=attempt, state=state(run, system=True))),
     )
 
     async def report(limit: str) -> JsonValue:

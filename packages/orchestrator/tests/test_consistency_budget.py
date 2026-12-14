@@ -346,7 +346,7 @@ async def test_a_final_review_its_budget_cut_names_the_oldest_work_unreviewed(st
     """At a run's close, a final review whose budget ran out covers the newest work it
     read and names the rest unreviewed: no further review walks on (CR-48)."""
     reviews, _, _ = store
-    reviews.defaults = ReviewConfig(token_budget=28000)
+    reviews.defaults = ReviewConfig(token_budget=30000)
     seqs = claims(reviews, 12)
     controller = ReviewController(
         reviews, context_for(reviews), run_id="author-1", model=Reviewer(1), alias="reviewer"

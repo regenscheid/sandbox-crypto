@@ -215,5 +215,18 @@ describe("a run's model usage", () => {
   it('says nothing for a record with no usage, as older records have', () => {
     expect(usageLine(undefined)).toBeNull();
     expect(usageLine([])).toBeNull();
+    expect(usageLine([], 0)).toBeNull();
+    expect(usageLine(null)).toBeNull();
+  });
+  it('counts the calls only the stored history keeps, rather than saying there were none', () => {
+    // A record past its inline bound, as the third test run's: an empty usage beside the
+    // count its stored history keeps.
+    const kept =
+      "336 model calls, their usage kept in the run's stored history, which Context management shows";
+    expect(usageLine([], 336)).toBe(kept);
+    expect(usageLine(null, 336)).toBe(kept); // as no writer makes it now
+    expect(usageLine([], 1)).toBe(
+      "1 model call, its usage kept in the run's stored history, which Context management shows",
+    );
   });
 });

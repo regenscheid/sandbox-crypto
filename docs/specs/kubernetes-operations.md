@@ -114,7 +114,10 @@ one block-backed metadata PVC. A singleton worker pool Pod co-locates worker and
 policy middleware over their policy/event/state files on another block-backed PVC.
 These SQLite processes cannot be independently scheduled across RWX/NFS volumes.
 Use Recreate strategy, one replica and the existing process/state locks. Application
-and worker Pods have no Kubernetes service-account token or administrative RBAC.
+and worker Pods have no Kubernetes service-account token or administrative RBAC. The
+runtime manager has one only with the opt-in `[runtime_manager.volumes]`, for the
+runtime's workspace volumes, its one write narrowed by an admission policy
+([the runtime's workspace volumes](../KUBERNETES-BUNDLE.md#the-runtimes-workspace-volumes), D106).
 Only the separately installed OpenShell gateway has its required cluster authority.
 
 The orchestrator runtime and research workloads remain separate OpenShell

@@ -203,6 +203,7 @@ async def test_each_call_measures_its_view_and_a_model_calibrates_its_own(
     summary = cast(Json, second.summaries["view"])
     assert isinstance(summary, dict)
     first_call, next_call = summary["calls"]
+    assert second.usage is not None
     usage = second.usage[0]
     assert [call["reported"] for call in summary["calls"]] == [
         call.input_tokens for call in second.usage

@@ -9,7 +9,7 @@ from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any, cast
 
-from pydantic import JsonValue, TypeAdapter
+from pydantic import JsonValue
 
 from sandbox_science.contracts.model import Counter
 from sandbox_science.orchestrator.aio import owned
@@ -56,15 +56,19 @@ from .wire import (
     ToolRequest,
     WireMessage,
     WireTurn,
+    adapter,
     json_value,
     payload,
     typed,
 )
 
 
-def state(run: Transcript) -> LoopState:
+def state(run: Transcript, *, system: bool = False) -> LoopState:
+    """The loop's state as the host is told it; with ``system``, as only the attempt's
+    first (``log_init``) and its last (the run's reply) are, its system message, which the
+    host keeps from the first it gets."""
     return LoopState(
-        system=WireMessage.of(run.context.messages[0]),
+        system=WireMessage.of(run.context.messages[0]) if system else None,
         turns=run.turns,
         max_turns=run.max_turns,
         max_input_chars=run.context.max_input_chars,
@@ -81,6 +85,7 @@ def state(run: Transcript) -> LoopState:
         withheld=run.withheld,
         holding=run.holding,
         pending=run.pending,
+        carried=run.carried,
         room=run.room,
         response_rounds=run.response_rounds,
         held=run.held,
@@ -101,6 +106,9 @@ class RemoteHook(TurnHook):
         self.name, self.veto = given.name, given.veto
         self.limits_turns = given.turn_limit
         self.holds = given.holds
+        self.asks = frozenset(given.asks)
+        """The methods the host's hook has of its own: the others do nothing, and the
+        runtime does not ask for them."""
         self._holding = False
         """The host's hook's ``holds_answers``, as last asked: when its lease is entered,
         after each closing, and before a turn while an answer held for its round is kept,
@@ -112,9 +120,7 @@ class RemoteHook(TurnHook):
 
     async def _refresh(self) -> None:
         if self.holds:
-            self._holding = TypeAdapter(bool).validate_python(
-                await self.ask(Capability.HOLDS_ANSWERS)
-            )
+            self._holding = adapter(bool).validate_python(await self.ask(Capability.HOLDS_ANSWERS))
 
     async def ask(
         self,
@@ -147,9 +153,11 @@ class RemoteHook(TurnHook):
             await owned(self.ask(Capability.HOOK_EXIT))
 
     async def notices(self, point: Point, run: RunView) -> Sequence[Notice]:
-        found = TypeAdapter(tuple[Notice, ...]).validate_python(
-            await self.ask(Capability.NOTICES, run, point=point)
-        )
+        found: tuple[Notice, ...] = ()
+        if "notices" in self.asks:
+            found = adapter(tuple[Notice, ...]).validate_python(
+                await self.ask(Capability.NOTICES, run, point=point)
+            )
         if point == "turn" and run.holding:
             await self._refresh()  # a hold's limit can pass between closings (CR-48)
         return found
@@ -157,53 +165,85 @@ class RemoteHook(TurnHook):
     async def turn_limit(self, run: RunView) -> int | None:
         if not self.limits_turns:
             return None
-        return TypeAdapter(Counter | None).validate_python(
-            await self.ask(Capability.TURN_LIMIT, run)
-        )
+        return adapter(Counter | None).validate_python(await self.ask(Capability.TURN_LIMIT, run))
 
     async def halt(self, run: RunView) -> str | None:
+        if "halt" not in self.asks:
+            return None
         # A check-in waits here for its parent's decision, and the automatic one after
         # ``DECISION_WAIT_SECONDS``: this waits longer, so that decision answers first.
-        return TypeAdapter(str | None).validate_python(
+        return adapter(str | None).validate_python(
             await self.ask(Capability.HALT, run, timeout=HALT_TIMEOUT_SECONDS)
         )
 
     async def last_call(self, run: RunView) -> str | None:
-        return TypeAdapter(str | None).validate_python(await self.ask(Capability.LAST_CALL, run))
+        if "last_call" not in self.asks:
+            return None
+        return adapter(str | None).validate_python(await self.ask(Capability.LAST_CALL, run))
 
     async def report_notices(self, run: RunView, limit: str) -> Sequence[Notice]:
-        return TypeAdapter(tuple[Notice, ...]).validate_python(
+        if "report_notices" not in self.asks:
+            return ()
+        return adapter(tuple[Notice, ...]).validate_python(
             await self.ask(Capability.REPORT_NOTICES, run, stopped=limit)
         )
 
     async def consumption(self) -> Sequence[str]:
+        if "consumption" not in self.asks:
+            return ()
         return typed(Consumed, await self.ask(Capability.CONSUMPTION)).ids
 
     async def model_returned(self, run: RunView) -> None:
+        if "model_returned" not in self.asks:
+            return
         await self.ask(Capability.MODEL_RETURNED, run)
 
     async def gate(self, effect: Effect) -> Refusal | None:
-        return TypeAdapter(Refusal | None).validate_python(
+        return adapter(Refusal | None).validate_python(
             await self.ask(Capability.GATE, effect=effect)
         )
 
     async def observe_tool(self, run: RunView, record: dict[str, Any]) -> None:
+        if "observe_tool" not in self.asks:
+            return
         await self.ask(Capability.OBSERVE_TOOL, run, record=record)
 
+    async def goes_on(self, run: RunView, answer: str) -> Sequence[Notice]:
+        if "goes_on" not in self.asks:
+            return ()
+        return adapter(tuple[Notice, ...]).validate_python(
+            await self.ask(Capability.GOES_ON, run, answer=answer)
+        )
+
+    async def went_on(self, run: RunView, notices: Sequence[Notice]) -> bool:
+        # The host commits the offer it keeps, never notices the runtime sends back.
+        if "went_on" not in self.asks:
+            return False
+        return adapter(bool).validate_python(await self.ask(Capability.WENT_ON, run))
+
     async def closing(self, run: RunView, answer: str | None) -> Closing:
-        closing = TypeAdapter(Closing).validate_python(
-            await self.ask(Capability.CLOSING, run, answer=answer)
+        closing = (
+            adapter(Closing).validate_python(await self.ask(Capability.CLOSING, run, answer=answer))
+            if "closing" in self.asks
+            else Closing()
         )
         await self._refresh()
         return closing
 
     async def accept(self, run: RunView) -> None:
+        if "accept" not in self.asks:
+            return
         await self.ask(Capability.ACCEPT, run)
 
     async def finishing(self, run: RunView, stopped: str) -> str | None:
-        return TypeAdapter(str | None).validate_python(
+        if "finishing" not in self.asks:
+            return None
+        return adapter(str | None).validate_python(
             await self.ask(Capability.FINISHING, run, stopped=stopped)
         )
+
+    def summary(self) -> object | None:
+        return None  # the host's hook keeps the run's record of it
 
 
 class RemotePlans(RemoteHook, Plans):
@@ -277,7 +317,8 @@ class RemoteLog(MessageLog):
     async def started(self, run: Transcript) -> None:
         self.run = run
         await self.channel.request(
-            Capability.LOG_INIT, payload(FoldRequest(attempt=self.attempt, state=state(run)))
+            Capability.LOG_INIT,
+            payload(FoldRequest(attempt=self.attempt, state=state(run, system=True))),
         )
 
     async def start_tool(self, call: ToolCall, operation_id: str) -> None:
@@ -346,13 +387,16 @@ class RemoteFolds(Folds):
                 patience=PATIENCE,
             ),
         )
-        point.context.restore(
-            [message.message() for message in result.rebuilt]
-            if result.rebuilt is not None
-            else None,
-            base=result.base,
-            since=result.since,
-        )
+        if result.kept:
+            # The host's view is the one it sent last: what was made of it stays.
+            if point.context.rebuilt is None:
+                raise TransportError("conflict", "the host keeps a view the runtime never had")
+            view = point.context.rebuilt
+        elif result.rebuilt is not None:
+            view = [message.message() for message in result.rebuilt]
+        else:
+            view = None
+        point.context.restore(view, base=result.base, since=result.since)
         return result.proceed
 
     async def before_call(self, point: FoldPoint) -> bool:
@@ -440,7 +484,9 @@ class RuntimeLoops:
             return payload(
                 RunReply(
                     attempt=given.attempt,
-                    state=state(run),
+                    # With the system message: an attempt whose first request failed before
+                    # the host kept it still ends with its transcript.
+                    state=state(run, system=True),
                     summaries=cast(dict[str, JsonValue], json_value(run.summaries)),
                 )
             )

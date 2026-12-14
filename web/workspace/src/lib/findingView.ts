@@ -6,6 +6,7 @@
  */
 import type { Json } from './api';
 import { locatorText, when } from './reviewText';
+import { triesEnded } from './reviews';
 import type { Finding, Review, ReviewedRevision, Transition } from './reviews';
 import { documentHref, findingHref, ledgerEntryHref, messageHref } from './router';
 import { visible } from './text';
@@ -100,10 +101,26 @@ export function decisions(status: string): Decision[] {
   return list;
 }
 
-/** A finding's re-check queue in words: a queued re-check, and the re-flag bound. */
-export function queuedText(finding: Pick<Finding, 'recheck' | 'at_bound'>): string[] {
+/**
+ * A finding's re-check queue in words: a queued re-check, or one whose tries ran out,
+ * which is not tried again in its session, with why and what the owner can do (CR-42 as
+ * amended); and the re-flag bound.
+ */
+export function queuedText(
+  finding: Pick<Finding, 'recheck' | 'at_bound' | 'recheck_ended'>,
+): string[] {
   const lines: string[] = [];
-  if (finding.recheck)
+  const ended = finding.recheck_ended;
+  if (ended) {
+    const limits = [
+      ...new Set(ended.tries.flatMap((t) => (t.ended === 'limit' && t.limit ? [t.limit] : []))),
+    ];
+    const { how, owner } = triesEnded(
+      ended.tries.map((t) => t.ended),
+      limits,
+    );
+    lines.push(`Its re-check is no longer tried in this session: ${how}.`, owner);
+  } else if (finding.recheck)
     lines.push(
       `A re-check is queued (${finding.recheck.cause === 'fix' ? 'after a claimed fix' : 'after a revision'}).`,
     );

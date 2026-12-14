@@ -6,6 +6,10 @@ directory, replaced in one step and synced:
 <state_dir>/
     sandbox.json                  the owned sandbox: name, ID, image, revision, placement,
                                   and ``outcome`` when the gateway rolled its create back
+    runtimes.json                 every runtime sandbox name the manager has recorded, with
+                                  its claim, volume and node once seen (``RuntimeHistory``)
+    volume-journal.json           each runtime volume deletion: intent, then done or failed
+    volumes.json                  the last look at the runtime's volumes (``VolumeReport``)
     infrastructure-recovery.json  the journal of automatic actions (``RecoveryState``)
     credentials.json              the in-flight credentials request, and whether an exec used it
     request.json, result.json     an operator request and its receipt
@@ -24,23 +28,36 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
-from typing import Literal, NamedTuple, Self, cast
+from typing import Annotated, Literal, NamedTuple, Self, cast
 
-from pydantic import AwareDatetime, Field, ValidationError, model_validator
+from pydantic import AwareDatetime, Field, StringConstraints, ValidationError, model_validator
 
+from sandbox_science.contracts import SYSTEM_CLOCK, Clock
 from sandbox_science.contracts.model import Contract
 from sandbox_science.launcher import replacement
-from sandbox_science.launcher.config import LauncherError
+from sandbox_science.launcher.config import LauncherError, error_text
 from sandbox_science.launcher.runtime_owner import Owned
 from sandbox_science.launcher.state import write_private
 
 _RECORD_BYTES = 16 * 1024
 ROLLED_BACK = "create_rolled_back"
 """``sandbox.json``'s ``outcome`` for a create the gateway rolled back."""
-NoteKind = Literal["gateway_unreachable", "control_unreachable", "action_failed", "blocked"]
+NoteKind = Literal[
+    "gateway_unreachable", "control_unreachable", "action_failed", "blocked", "volumes"
+]
 """What a status note is about, so that it is cleared when that condition ends."""
+MAX_RUNTIMES = 256
+"""The runtime sandboxes ``runtimes.json`` keeps, the newest; an older one's volume is no
+longer the manager's to delete."""
+MAX_JOURNAL = 256
+"""The entries ``volume-journal.json`` keeps, the newest."""
+_LIST_BYTES = 1024 * 1024
+ObjectName = Annotated[str, StringConstraints(min_length=1, max_length=253)]
+"""A Kubernetes object's name, as a record keeps it."""
+Why = Annotated[str, StringConstraints(max_length=512)]
 
 
 class RolledBack(NamedTuple):
@@ -85,10 +102,13 @@ class ManagerOwnership:
     """``runtime_owner``'s record as ``sandbox.json``, with the placement beside today's
     ``{name, id}`` keys, so ``FileOwnership`` reads the same file."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, history: RuntimeHistory | None = None) -> None:
         self.path = path
         self.creating: Placement | None = None
         """The placement a create in progress records with the new name."""
+        self.history = history
+        """Where each name written is recorded first, so the manager knows its runtimes'
+        volumes after their records are gone (``volumes``)."""
 
     def _document(self) -> dict[str, object] | None:
         data = read_bounded(self.path, _RECORD_BYTES)
@@ -125,6 +145,12 @@ class ManagerOwnership:
             kept = {key: document[key] for key in Placement.model_fields if key in document}
         else:
             kept = self.creating.model_dump() if self.creating is not None else {}
+        if self.history is not None:
+            try:
+                self.history.recorded(owned, self.read())
+            except (LauncherError, ValueError) as exc:
+                # Only the volume care decides with it, and it refuses to while it is unread.
+                self.history.warn(f"warning: {error_text(exc)}; {owned.name} is not recorded in it")
         record = {"name": owned.name, "id": owned.id, **kept}
         write_private(self.path, json.dumps(record) + "\n")
 
@@ -208,3 +234,192 @@ class ManagerRequest(replacement.Request):
 
 
 Result = replacement.Result
+
+
+class RuntimeEntry(Contract):
+    """One runtime sandbox the manager recorded: its name before its create, its ID once
+    the gateway gave one, and its workspace claim, volume and node once a look at the
+    cluster found them (``volumes``)."""
+
+    name: str = Field(pattern=r"^ss-orch-[0-9a-f]{10}$")
+    id: str | None = Field(default=None, min_length=1, max_length=256)
+    recorded_at: AwareDatetime | None = None
+    """None for the sandbox recorded before the manager kept this history."""
+    claim: ObjectName | None = None
+    volume: ObjectName | None = None
+    node: ObjectName | None = None
+
+
+class History(Contract):
+    """``runtimes.json``."""
+
+    since: AwareDatetime
+    """When the manager began to keep it: a runtime volume created before then has no entry
+    and is the manager's only by its claim (``volumes``)."""
+    runtimes: tuple[RuntimeEntry, ...] = Field(default=(), max_length=MAX_RUNTIMES)
+
+
+class RuntimeHistory:
+    """Every runtime sandbox name the manager has recorded, oldest first, beside
+    ``sandbox.json``, which holds only the current one."""
+
+    def __init__(
+        self, path: Path, clock: Clock = SYSTEM_CLOCK, warn: Callable[[str], None] = print
+    ) -> None:
+        self.path, self.clock, self.warn = path, clock, warn
+
+    def read(self) -> History | None:
+        try:
+            data = read_bounded(self.path, _LIST_BYTES)
+            return None if data is None else History.model_validate_json(data)
+        except (LauncherError, ValueError) as exc:
+            raise LauncherError(f"runtimes.json cannot be read: {error_text(exc, 300)}") from None
+
+    def _save(self, history: History) -> None:
+        write_private(self.path, history.model_dump_json() + "\n")
+
+    def start(self, current: Owned | None) -> History:
+        """The history, begun now with ``current``, the sandbox recorded before it, if
+        there is none yet."""
+        found = self.read()
+        if found is not None:
+            return found
+        runtimes = () if current is None else (RuntimeEntry(name=current.name, id=current.id),)
+        begun = History(since=self.clock.now(), runtimes=runtimes)
+        self._save(begun)
+        return begun
+
+    def recorded(self, owned: Owned, previous: Owned | None) -> None:
+        """Record ``owned`` as ``sandbox.json`` is about to: a new name at the end, a known
+        one's ID. ``previous`` is the record it replaces."""
+        history = self.start(previous)
+        entries = list(history.runtimes)
+        for index, entry in enumerate(entries):
+            if entry.name == owned.name:
+                if owned.id is None or entry.id == owned.id:
+                    return
+                entries[index] = entry.model_copy(update={"id": owned.id})
+                break
+        else:
+            entries.append(RuntimeEntry(name=owned.name, id=owned.id, recorded_at=self.clock.now()))
+        self._save(history.model_copy(update={"runtimes": tuple(entries[-MAX_RUNTIMES:])}))
+
+    def observed(self, name: str, claim: str, volume: str, node: str | None) -> None:
+        """Note a recorded runtime's claim, volume and node, once seen in the cluster."""
+        history = self.read()
+        if history is None:
+            return
+        entries = list(history.runtimes)
+        for index, entry in enumerate(entries):
+            if entry.name != name:
+                continue
+            seen = {"claim": claim, "volume": volume, "node": node or entry.node}
+            if any(getattr(entry, key) != value for key, value in seen.items()):
+                entries[index] = RuntimeEntry.model_validate(entry.model_dump() | seen)
+                self._save(history.model_copy(update={"runtimes": tuple(entries)}))
+            return
+
+
+class VolumeEntry(Contract):
+    """One step of a runtime volume's deletion, journaled as the operator's cleanup
+    journals its own: the intent before the change, then done or failed."""
+
+    at: AwareDatetime
+    by: str = Field(min_length=1, max_length=256)
+    phase: Literal["intent", "done", "failed"]
+    volume: ObjectName
+    claim: ObjectName | None = None
+    claim_uid: ObjectName | None = None
+    sandbox: str | None = Field(default=None, pattern=r"^ss-orch-[0-9a-f]{10}$")
+    size: str = Field(default="", max_length=64)
+    why: Why = ""
+    without_checkpoint: bool = True
+    """A runtime volume needs none: it holds only replaceable scratch and configuration."""
+
+
+class Journal(Contract):
+    """``volume-journal.json``."""
+
+    entries: tuple[VolumeEntry, ...] = Field(default=(), max_length=MAX_JOURNAL)
+
+
+class VolumeJournal:
+    """The newest ``MAX_JOURNAL`` steps of runtime volume deletions, each written in one
+    synced step before the next effect, so that an intent survives a crash before its
+    end and the next look settles it (``volumes.settle``)."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+
+    def entries(self) -> tuple[VolumeEntry, ...]:
+        data = read_bounded(self.path, _LIST_BYTES)
+        return () if data is None else Journal.model_validate_json(data).entries
+
+    def add(self, entry: VolumeEntry) -> None:
+        kept = (*self.entries(), entry)[-MAX_JOURNAL:]
+        write_private(self.path, Journal(entries=kept).model_dump_json() + "\n")
+
+    def open(self) -> list[VolumeEntry]:
+        """The intents that no done or failed has followed."""
+        pending: dict[str, VolumeEntry] = {}
+        for entry in self.entries():
+            if entry.phase == "intent":
+                pending[entry.volume] = entry
+            else:
+                pending.pop(entry.volume, None)
+        return list(pending.values())
+
+
+class VolumeLine(Contract):
+    """A runtime volume in a report, and why it went or stays."""
+
+    volume: ObjectName
+    claim: ObjectName | None = None
+    size: str = Field(default="", max_length=64)
+    created: AwareDatetime | None = None
+    node: ObjectName | None = None
+    why: Why
+
+
+class NodeRoom(Contract):
+    """Room for runtime volumes on a node the runtime may run on."""
+
+    node: ObjectName
+    fits: int | None = Field(default=None, ge=0)
+    """How many more runtime volumes Longhorn can place there; None when it is not known."""
+    schedulable: int | None = Field(default=None, ge=0)
+    """The bytes Longhorn can still schedule there."""
+    previous: int = Field(default=0, ge=0)
+    """The previous runtime volumes on it."""
+
+
+class VolumeReport(Contract):
+    """``volumes.json``: the manager's last look at its runtime's volumes, which ``request
+    status`` shows."""
+
+    at: AwareDatetime
+    current: ObjectName | None = None
+    """The current runtime's volume."""
+    retained: str | None = Field(default=None, pattern=r"^ss-orch-[0-9a-f]{10}$")
+    """The runtime sandbox after whose create a look deleted the old runtime volumes: until
+    it is the current one, every look deletes."""
+    size: int | None = Field(default=None, ge=0)
+    """A runtime volume's bytes, which room is counted in."""
+    deleted: tuple[VolumeLine, ...] = Field(default=(), max_length=MAX_RUNTIMES)
+    kept: tuple[VolumeLine, ...] = Field(default=(), max_length=MAX_RUNTIMES)
+    pending: tuple[VolumeLine, ...] = Field(default=(), max_length=MAX_RUNTIMES)
+    """Older runtime volumes this look would have deleted, but did not: it was not one
+    that deletes, it was blocked or a deletion failed."""
+    rooms: tuple[NodeRoom, ...] = Field(default=(), max_length=MAX_RUNTIMES)
+    room: Why | None = None
+    """Why room is not known on some node, when it is not."""
+    blocked: Why | None = None
+    """Why this look deleted nothing it would have."""
+    waiting: Why | None = None
+    """The previous runtime sandboxes whose claims still exist (their deletion under way, or
+    stuck): until they are gone the retention is not over, and the next look decides."""
+    error: Why | None = None
+    """What failed, when the look itself failed."""
+    confirmed: AwareDatetime | None = None
+    """When a look that deletes last found the admission policy in force (``guarded``);
+    None once one did not. A look that does not check it keeps the last one's."""

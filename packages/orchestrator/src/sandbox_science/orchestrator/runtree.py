@@ -30,7 +30,12 @@ from sandbox_science.contracts import Identifier
 from sandbox_science.contracts.model import Contract
 
 from .control import ControlStore
-from .delegation.records import Delegation, DelegationRecords, DelegationResult
+from .delegation.records import (
+    Delegation,
+    DelegationHandover,
+    DelegationRecords,
+    DelegationResult,
+)
 from .documents import DocumentStore
 from .projects import ProjectStore, RunRole, run_id_of, run_started
 from .runstate import RunState
@@ -76,6 +81,10 @@ class RunTree(Contract):
     earlier: list[DelegationResult] = Field(default_factory=list[DelegationResult])
     """The listed delegations' earlier results, before each one's latest: a reopened
     task's (PD-46), at most ``EARLIER`` of each, oldest first."""
+    handovers: list[DelegationHandover] = Field(default_factory=list[DelegationHandover])
+    """The listed delegations' hand-overs, oldest first: a task a later main run took
+    over, which each listed delegation's ``parent`` names now, its earlier runs under the
+    run that held it (PD-46 as built 2026-11-28)."""
 
 
 class RunTrees:
@@ -101,8 +110,13 @@ class RunTrees:
         earlier = records.earlier(
             project, session, [d.delegation_id for d in delegations if d.results > 1]
         )
+        handovers = records.handed_over(project, session, [d.delegation_id for d in delegations])
         return RunTree(
-            runs=shown, delegations=delegations, delegations_total=total, earlier=earlier
+            runs=shown,
+            delegations=delegations,
+            delegations_total=total,
+            earlier=earlier,
+            handovers=handovers,
         )
 
     def state(self, project: str, session: str, run: str) -> TreeState:

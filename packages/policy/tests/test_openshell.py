@@ -74,7 +74,7 @@ RANGES = admission_ranges(EXAMPLE, OPEN)
 """The public ranges less the floor's public metadata address, as compiled for EXAMPLE."""
 HEADER = "apiVersion: sandbox-science/v0alpha1\nkind: ProjectPolicy\nmetadata: {name: test}\n"
 
-# Fields of OpenShell's authored schema (v0.1.10) that the compiler may emit. OpenShell
+# Fields of OpenShell's authored schema (v0.1.12) that the compiler may emit. OpenShell
 # rejects unknown fields, so a typo here would break policy loads.
 ALLOWED_KEYS = {
     "version",
@@ -719,6 +719,14 @@ def test_a_closed_policy_refuses_every_admission() -> None:
     refusal = admission_refusal(policy, TARGETS.sandbox, "x.example.org", 443, ceiling=OPEN)
     assert refusal is not None
     assert "reaches only the hosts it names" in refusal
+    assert "port" not in refusal
+    # Another port of a host it names, which OpenShell drafts too since 0.1.11: the refusal
+    # says which ports the policy admits.
+    other = admission_refusal(policy, TARGETS.sandbox, "api.example.org", 8443, ceiling=OPEN)
+    assert other == (
+        "the policy reaches only the hosts it names, which are admitted already, on ports "
+        "80, 443; port 8443 is not among them"
+    )
 
 
 def test_admission_follows_the_most_specific_rule() -> None:
@@ -1472,7 +1480,7 @@ def test_credentials_are_not_bound_where_the_library_forbids() -> None:
     )
 
 
-# OpenShell v0.1.10 refuses a policy whose endpoints are ambiguous
+# OpenShell v0.1.12 refuses a policy whose endpoints are ambiguous
 # (openshell-policy/src/ambiguity.rs): endpoints that overlap on host and port
 # must agree on their connection settings, and where neither has the more
 # specific path, on how requests are handled, including the credential binding.

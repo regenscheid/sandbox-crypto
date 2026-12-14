@@ -51,6 +51,13 @@ a later direction (backlog), not this design.
   `automountServiceAccountToken: false`, no Service or listener. It alone creates,
   attaches to, replaces or deletes the runtime sandbox, and runs no agent loop or
   model call. The app Pod (control and workspace) never sees the gateway credential.
+  *Amended 2026-11-28 (D106):* with the opt-in `[runtime_manager.volumes]` the Pod runs
+  as a service account of its own, whose token is projected into the manager's container
+  alone, to look after the runtime's workspace volumes and nothing else; its one write, a
+  PV patch, is narrowed by an admission policy, which the manager confirms by a dry run
+  before it deletes ([the runtime's workspace volumes](../KUBERNETES-BUNDLE.md#the-runtimes-workspace-volumes)).
+  This amends the non-goal "no Kubernetes API use by the manager" for that care alone;
+  `automountServiceAccountToken` stays false.
 - KRB-2. **Its gateway credential.** The manager Secret holds an OpenShell CLI profile
   with its own mTLS client certificate, the model key, the control CA, its control
   bearer token and `runtime-manager.json`; a copy init builds the CLI's XDG tree
@@ -417,7 +424,12 @@ or was inconsistent:
 - **Two more Secret keys.** `control-models.json` carries the model part KRB-19 puts in
   the Secret, and `active-gateway` becomes the CLI's `openshell/active_gateway`, since
   the copy init only copies keys. The profile lands under `/private/xdg`, read-only,
-  and `runtime-manager.json` names it in `openshell.env.XDG_CONFIG_HOME`.
+  and `runtime-manager.json` names it in `openshell.env.XDG_CONFIG_HOME`. Since
+  OpenShell 0.1.11 the CLI keeps the SSH host key of each sandbox it uploads to under
+  that tree, so the copy init also makes one empty directory there
+  (`xdg/openshell/known_hosts`), on which the manager's container mounts a memory
+  volume of its own, the one place under `/private` it may write
+  ([bundle](../KUBERNETES-BUNDLE.md)).
 - **Workspace still mounts `control/`.** It is the harness's state directory, which the
   workspace reads and writes (the W4 exception in the conventions), so it cannot lack
   it. Each app container mounts only `control/` and its own managed home/config

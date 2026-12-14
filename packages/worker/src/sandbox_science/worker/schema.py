@@ -41,6 +41,8 @@ from .artifact_retention import create_schema as _artifact_retention
 from .child_records import create_schema as _child_environments
 from .classification_receipts import create_schema as _classification_receipts
 from .errors import WorkerError
+from .job_records import create_acceptance_schema as _job_acceptance
+from .job_records import create_attempt_schema as _job_attempts
 from .job_records import create_progress_schema as _job_progress
 from .job_records import create_schema as _job_sandboxes
 from .listing_reports import create_schema as _listing_reports
@@ -264,6 +266,18 @@ def _workspace_prefixes(db: sqlite3.Connection) -> None:
     )
 
 
+def _capture_lease_times(db: sqlite3.Connection) -> None:
+    """Version 15: when each capture lease was reserved, which ``captures`` shows and by
+    which the worker's reports of the leases it holds say how long the oldest is held;
+    a lease from before has the time of this upgrade."""
+    db.execute(
+        "ALTER TABLE artifact_capture_leases ADD COLUMN reserved_at TEXT NOT NULL DEFAULT ''"
+    )
+    db.execute(
+        "UPDATE artifact_capture_leases SET reserved_at = ?", (datetime.now(UTC).isoformat(),)
+    )
+
+
 MIGRATIONS: list[Migration] = [
     _admission_checks,
     _nul_checks_and_clears,
@@ -276,6 +290,9 @@ MIGRATIONS: list[Migration] = [
     _classification_receipts,
     _child_environments,
     _listing_reports,
+    _job_attempts,
+    _job_acceptance,
+    _capture_lease_times,
 ]
 """Steps after the baseline: the one at index ``i`` takes a store to ``BASELINE + i + 1``."""
 

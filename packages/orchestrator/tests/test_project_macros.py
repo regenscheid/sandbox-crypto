@@ -825,6 +825,8 @@ def lifecycle(answers: dict[str, Any], expected: dict[str, Any]) -> None:
         before["status"] = legacy[before["status"]]
         for column in _FINDING_LIFECYCLE[:-1]:
             after.pop(column)
+        # Whether its re-check's tries ran out (CR-42 as amended), said since: none here.
+        assert after.pop("recheck_ended") is None
         for old, new in zip(before["history"], after["history"], strict=True):
             former = old["status"]
             old["status"] = legacy[former]

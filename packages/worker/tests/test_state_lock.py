@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import re
 import secrets
 import signal
 import socket
@@ -13,6 +14,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -127,8 +129,9 @@ def test_captures_lists_and_clears_leases_only_with_the_worker_stopped(
     path = settings_file(tmp_path)
     state = tmp_path / "state"
     store = Store(state / "worker.sqlite3")
+    reserved = datetime.now(UTC).isoformat()
     lease = store.dispatch_capture(
-        store.reserve_capture(new_id("pub"), "env1"), "inc-" + "1" * 24, new_id("cap")
+        store.reserve_capture(new_id("pub"), "env1", reserved), "inc-" + "1" * 24, new_id("cap")
     )
     store.finish_capture(lease, certain=False)
     store.close()
@@ -136,7 +139,9 @@ def test_captures_lists_and_clears_leases_only_with_the_worker_stopped(
         assert main(["captures", "--settings", str(path)]) == 1
         assert "another worker uses the state directory" in capsys.readouterr().err
     assert main(["captures", "--settings", str(path)]) == 0
-    assert f"{lease.publication_id} env1 held" in capsys.readouterr().out
+    listed = capsys.readouterr().out
+    assert f"{lease.publication_id} env1 held" in listed
+    assert re.search(rf"{lease.publication_id} env1 held .* held \d+ s since \d{{4}}-", listed)
     assert main(["captures", "--settings", str(path), "--clear", lease.publication_id]) == 0
     printed = capsys.readouterr().out
     assert f"cleared CaptureLease(publication_id='{lease.publication_id}'" in printed

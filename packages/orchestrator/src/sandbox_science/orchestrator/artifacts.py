@@ -3,10 +3,10 @@
 
 Revisions come from explicit publication and from the files executions report
 (research artifacts, RA-27 to RA-39): with their bytes, with only their hash and size
-when the bytes are too large or the budget is full, or as tombstones. Source paths and
-worker last-writer hints never prove a producing execution or observed input. Rich
-bytes are stored and hashed, never parsed. Unresolved publication intents are retained
-rather than replayed.
+when the bytes are too large, the budget is full or no transfer is admitted, or as
+tombstones. Source paths and worker last-writer hints never prove a producing execution
+or observed input. Rich bytes are stored and hashed, never parsed. Unresolved
+publication intents are retained rather than replayed.
 """
 
 from __future__ import annotations
@@ -23,9 +23,10 @@ from typing import BinaryIO, Final, Literal
 
 from pydantic import Field, TypeAdapter
 
-from sandbox_science.contracts import ArtifactRef, Identifier, new_id
+from sandbox_science.contracts import SYSTEM_CLOCK, ArtifactRef, Clock, Identifier, new_id
 from sandbox_science.contracts.artifact_inventory import (
     MAX_ARTIFACT_BYTES,
+    NOT_KEPT,
     ArtifactEvent,
     ArtifactEventPage,
     ArtifactLink,
@@ -35,20 +36,35 @@ from sandbox_science.contracts.artifact_inventory import (
     ArtifactRevision,
     ArtifactRevisionRef,
     ArtifactSnapshot,
+    ContentNote,
     artifact_path,
 )
 from sandbox_science.contracts.model import MAX_COUNTER, Contract
+from sandbox_science.contracts.slots import HELD_SECONDS, since
 
 from .artifact_blobs import INLINE_BYTES, ArtifactBlobs, Blob
+from .artifact_references import referenced
 from .artifact_retention import enqueue
+from .control.migrations import WAITING_REVISION, WAITING_SESSION
 from .documents.errors import CONFLICT, INTERNAL, INVALID_REQUEST, NOT_FOUND, DocumentError
 from .documents.store import DocumentStore
+from .runstate import LEASE_SECONDS
 
 _IDENTIFIER = TypeAdapter[str](Identifier)
+KEEP_CLAIM_SECONDS: Final = 3600.0
+"""How long a run's claim to keep a waiting file's bytes lives unless it gives it up:
+longer than a publication's whole transfer may take, so that it outlives only a run that
+stopped while keeping, after which another run of the session takes it over."""
 _MAX_RECORD: Final = 16 * 1024
 _MAX_REQUEST: Final = 8 * 1024
 _EMPTY: Final = hashlib.sha256(b"").hexdigest()
 _GiB: Final = 1024**3
+
+RELEASED: Final = "released by an operator: "
+"""How a publication's failed receipt starts when an operator released the transfer it
+held, so that a retry of it starts fresh (``sandbox-science-artifacts transfers``)."""
+_ADMISSION: Final = ((None, 4, 4 * _GiB), ("project", 2, 2 * _GiB))
+"""Transfers at once and their staged bytes, overall and per project."""
 
 
 _RESULT_KINDS: Final = "('agent_publication','declared_result')"
@@ -72,8 +88,32 @@ def _result(objects: str) -> str:
     )
 
 
-Room = Literal["content", "metadata", "full"]
-"""What the budget leaves for a new revision: its bytes, only its hash and size, or nothing."""
+Room = Literal["content", "metadata", "admission", "full"]
+"""What the budget leaves for a new revision: its bytes, only its hash and size, only its
+hash and size because no transfer of its bytes would be admitted now, or nothing."""
+
+
+class TransferRefusedError(DocumentError):
+    """The store's transfer admission or retention quota refused new bytes. ``note`` is
+    what a revision without them says (``admission`` or ``quota``); ``retry`` whether
+    retrying can succeed without an operator: only while the slots are held by transfers
+    still in progress. The message names the cause and says which."""
+
+    def __init__(self, message: str, *, note: ContentNote, retry: bool) -> None:
+        super().__init__(INVALID_REQUEST, message, {"note": note, "retry": retry})
+        self.note: ContentNote = note
+        self.retry = retry
+
+
+@dataclass(frozen=True)
+class Reserved:
+    """A scope's transfer reservations: ``active`` ones take a slot and stage ``staged``
+    bytes; ``charged`` are the bytes of all of them, orphaned ones included, which count
+    against the retention quota until they are released."""
+
+    active: int
+    staged: int
+    charged: int
 
 
 class ArtifactLimits(Contract):
@@ -134,10 +174,18 @@ def _json(value: Contract, limit: int = _MAX_RECORD) -> str:
 class ArtifactInventory:
     """Project-scoped internal ingestion/read boundary sharing DocumentStore ownership."""
 
-    def __init__(self, documents: DocumentStore, *, limits: ArtifactLimits | None = None) -> None:
+    def __init__(
+        self,
+        documents: DocumentStore,
+        *,
+        limits: ArtifactLimits | None = None,
+        clock: Clock = SYSTEM_CLOCK,
+    ) -> None:
         self.documents = documents
         self.limits = limits or ArtifactLimits()
         self.blobs = ArtifactBlobs(documents.control.path)
+        self.clock = clock
+        """When a transfer reservation is made, and how long the ones it meets are held."""
 
     def pressure(self, project: str) -> tuple[RetentionPressure, ...]:
         """Report the existing hard quota counters without reading artifact contents."""
@@ -166,8 +214,8 @@ class ArtifactInventory:
                 ),
             ):
                 revisions, size, operations, metadata = self._usage(tx.sql, scope)
-                pending, staged = self._reserved(tx.sql, scope)
-                used = (revisions + pending, size + staged, operations, metadata)
+                reserved = self._reserved(tx.sql, scope)
+                used = (revisions + reserved.active, size + reserved.charged, operations, metadata)
                 for resource, current, maximum in zip(
                     (
                         "retention_revisions",
@@ -187,51 +235,220 @@ class ArtifactInventory:
                         )
         return tuple(found)
 
-    def _reserved(self, db: sqlite3.Connection, project: str | None) -> tuple[int, int]:
+    def _reserved(
+        self, db: sqlite3.Connection, project: str | None, own: tuple[str, Blob] | None = None
+    ) -> Reserved:
+        """The reservations of ``project`` (``None``: of all projects). ``own`` is a
+        transfer's project and blob: its project's orphaned reservations of the same
+        bytes are not charged against it, since its commit releases them."""
+        mine, blob = own if own is not None else ("", Blob(_EMPTY, 0))
         row = db.execute(
-            "SELECT count(*),coalesce(sum(bytes),0) FROM artifact_transfers "
-            "WHERE (? IS NULL OR project=?)",
-            (project, project),
+            "SELECT coalesce(sum(state='active'),0),"
+            "coalesce(sum(CASE WHEN state='active' THEN bytes ELSE 0 END),0),"
+            "coalesce(sum(CASE WHEN state='orphaned' AND project=? AND sha256=? AND bytes=? "
+            "THEN 0 ELSE bytes END),0) FROM artifact_transfers WHERE (? IS NULL OR project=?)",
+            (mine, blob.sha256, blob.size, project, project),
         ).fetchone()
-        return row[0], row[1]
+        return Reserved(row[0], row[1], row[2])
 
-    def reserve_transfer(self, project: str, size: int, sha256: str) -> str:
-        """Hold staging/retention headroom until the actual owned transfer finishes.
+    def _fits_after(self, db: sqlite3.Connection, project: str, blob: Blob) -> bool:
+        """Whether a transfer of ``blob`` would fit the retention quotas once the
+        transfers in progress have finished, their bytes released: then retrying helps."""
+        for scope, limit in ((None, self.limits.total_bytes), (project, self.limits.project_bytes)):
+            reserved = self._reserved(db, scope, (project, blob))
+            kept = self._usage(db, scope)[1]
+            if kept + reserved.charged - self._in_progress(db, scope) + blob.size > limit:
+                return False
+        return True
 
-        Crash reservations remain held for explicit operator recovery; a timeout is
-        never evidence that another process stopped writing its temporary file.
+    def _in_progress(self, db: sqlite3.Connection, project: str | None) -> int:
+        """The bytes of the active reservations of ``project`` (``None``: of all
+        projects) whose transfers may still finish (``stale_transfer``)."""
+        now = self.clock.now()
+        rows = db.execute(
+            "SELECT project,actor,holder,operation,created_at,bytes FROM artifact_transfers "
+            "WHERE state='active' AND (? IS NULL OR project=?)",
+            (project, project),
+        ).fetchall()
+        return sum(
+            size
+            for held, actor, holder, operation, created, size in rows
+            if not stale_transfer(db, held, actor, holder, operation, created, now)
+        )
+
+    def _admits(self, db: sqlite3.Connection, project: str, size: int) -> bool:
+        """Whether a transfer of ``size`` bytes would get a slot now."""
+        for scope, count_limit, stage_limit in _ADMISSION:
+            reserved = self._reserved(db, project if scope else None)
+            if reserved.active >= count_limit or reserved.staged + size > stage_limit:
+                return False
+        return True
+
+    def reserve_transfer(
+        self, project: str, size: int, sha256: str, *, actor: str, operation: str
+    ) -> str:
+        """Hold a transfer slot, and staging and retention headroom, for the operation
+        ``actor`` and ``operation`` name, until its transfer commits or fails
+        (``release_transfer``).
+
+        A crash leaves the reservation active, for an operator to release
+        (``sandbox-science-artifacts transfers``): a timeout is never evidence that
+        another process stopped writing its temporary file. A refusal is a
+        ``TransferRefusedError`` that names the cause and says whether retrying helps.
         """
         self._scope(project)
         self.blobs.path(sha256)
         if type(size) is not int or not 0 <= size <= self.limits.artifact_bytes:
             raise DocumentError(INVALID_REQUEST, "artifact transfer exceeds its size limit")
+        for name in (actor, operation):
+            _IDENTIFIER.validate_python(name)
         identity = new_id("transfer")
+        now = self.clock.now()
         with self.documents.control.write() as tx:
-            self._budget(tx.sql, project)
-            for scope, count_limit, stage_limit, retained_limit in (
-                (None, 4, 4 * _GiB, self.limits.total_bytes),
-                (project, 2, 2 * _GiB, self.limits.project_bytes),
-            ):
-                count, staged = self._reserved(tx.sql, scope)
-                if (
-                    count >= count_limit
-                    or staged + size > stage_limit
-                    or self._usage(tx.sql, scope)[1] + staged + size > retained_limit
-                ):
-                    raise DocumentError(
-                        INVALID_REQUEST, "artifact transfer admission or quota is full"
+            db = tx.sql
+            try:
+                self._budget(db, project)
+            except DocumentError as error:
+                try:  # full only for the bytes of transfers in progress?
+                    self._budget(db, project, in_progress=False)
+                    retry = self._fits_after(db, project, Blob(sha256, size))
+                except DocumentError:
+                    retry = False
+                raise TransferRefusedError(
+                    f"{error.message}: {_quota_advice(retry)}", note="quota", retry=retry
+                ) from None
+            for scope, count_limit, stage_limit in _ADMISSION:
+                scoped = project if scope else None
+                reserved = self._reserved(db, scoped, (project, Blob(sha256, size)))
+                if reserved.active >= count_limit or reserved.staged + size > stage_limit:
+                    raise self._refusal(db, scoped, size, count_limit, stage_limit, now)
+                kept = self._usage(db, scoped)[1]
+                limit = self.limits.project_bytes if scoped else self.limits.total_bytes
+                if kept + reserved.charged + size > limit:
+                    retry = self._fits_after(db, project, Blob(sha256, size))
+                    raise TransferRefusedError(
+                        f"the artifact retention quota {_whose(scoped)} has no room for "
+                        f"{size} more bytes: {kept} kept and {reserved.charged} reserved of "
+                        f"{limit}, {reserved.staged} of them by transfers in progress; "
+                        f"{_quota_advice(retry)}",
+                        note="quota",
+                        retry=retry,
                     )
-            tx.sql.execute(
-                "INSERT INTO artifact_transfers VALUES (?,?,?,?)", (identity, project, size, sha256)
+            # The run holding the session's lease is the one whose process does the
+            # transfer, a delegated run's included: its lease says whether it lives.
+            lease = db.execute(
+                "SELECT run FROM run_leases WHERE project_id=? AND session_id=? AND renewed_at>?",
+                (project, actor, now.timestamp() - LEASE_SECONDS),
+            ).fetchone()
+            db.execute(
+                "INSERT INTO artifact_transfers"
+                "(identity,project,bytes,sha256,actor,operation,holder,created_at,state) "
+                "VALUES (?,?,?,?,?,?,?,?,'active')",
+                (
+                    identity,
+                    project,
+                    size,
+                    sha256,
+                    actor,
+                    operation,
+                    lease[0] if lease is not None else "",
+                    now.isoformat(),
+                ),
             )
         return identity
 
-    def release_transfer(self, project: str, identity: str) -> None:
-        """Release this caller's drained staging reservation; never remove content."""
-        with self.documents.control.write() as tx:
-            tx.sql.execute(
-                "DELETE FROM artifact_transfers WHERE identity=? AND project=?", (identity, project)
+    def _refusal(
+        self,
+        db: sqlite3.Connection,
+        project: str | None,
+        size: int,
+        count_limit: int,
+        stage_limit: int,
+        now: datetime,
+    ) -> TransferRefusedError:
+        """A transfer the slots of ``project`` (``None``: of all projects) have no room
+        for: who holds them, since when, and whether retrying helps, which it does only
+        once those still in progress have finished (``stale_transfer``)."""
+        rows = db.execute(
+            "SELECT identity,operation,created_at,bytes,project,actor,holder "
+            "FROM artifact_transfers WHERE state='active' AND (? IS NULL OR project=?) "
+            "ORDER BY created_at,identity",
+            (project, project),
+        ).fetchall()
+        times = [_moment(row[2]) for row in rows]
+        stale = [
+            row for row in rows if stale_transfer(db, row[4], row[5], row[6], row[1], row[2], now)
+        ]
+        retry = len(stale) < count_limit and sum(row[3] for row in stale) + size <= stage_limit
+        owners = ", ".join(
+            op or f"{identity} (no recorded operation)" for identity, op, *_ in rows[:2]
+        )
+        if len(rows) > 2:
+            owners += f" and {len(rows) - 2} more"
+        known = [at for at in times if at is not None]
+        when = f" since {since(min(known))}" if known else ""
+        staged = sum(row[3] for row in rows)
+        count = f"{len(rows)} transfer{'' if len(rows) == 1 else 's'}"
+        held = (
+            f"{count} {_whose(project)} held{when} by operations {owners}"
+            if rows
+            else f"the transfers {_whose(project)}"
+        )
+        if len(rows) < count_limit:
+            held += f", staging {staged} of {stage_limit} bytes, so {size} more do not fit"
+        if retry:
+            return TransferRefusedError(
+                f"{held}; they are in progress: retry when they finish",
+                note="admission",
+                retry=True,
             )
+        return TransferRefusedError(
+            f"{held}; retrying will not help until they are released",
+            note="admission",
+            retry=False,
+        )
+
+    def release_transfer(
+        self, project: str, identity: str, *, installed: Blob | None = None
+    ) -> Literal["released", "orphaned"] | None:
+        """Release this caller's reservation once its own transfer has drained, after a
+        failure before its commit: delete it when nothing was ``installed``, or when the
+        blob installed is referenced by a committed revision or upload, or an orphan of
+        the project already charges its bytes; otherwise mark it ``orphaned``, which keeps
+        its bytes charged but takes no slot. Content is never removed. ``None`` when there
+        is no such reservation."""
+        with self.documents.control.write() as tx:
+            db = tx.sql
+            if (
+                db.execute(
+                    "SELECT 1 FROM artifact_transfers WHERE identity=? AND project=?",
+                    (identity, project),
+                ).fetchone()
+                is None
+            ):
+                return None
+            # An orphan of the same bytes charges them already: a second would charge
+            # them again.
+            if (
+                installed is None
+                or referenced(db, installed)
+                or db.execute(
+                    "SELECT 1 FROM artifact_transfers WHERE project=? AND sha256=? AND bytes=? "
+                    "AND state='orphaned' AND identity!=?",
+                    (project, installed.sha256, installed.size, identity),
+                ).fetchone()
+                is not None
+            ):
+                db.execute(
+                    "DELETE FROM artifact_transfers WHERE identity=? AND project=?",
+                    (identity, project),
+                )
+                return "released"
+            db.execute(
+                "UPDATE artifact_transfers SET state='orphaned' WHERE identity=? AND project=?",
+                (identity, project),
+            )
+            return "orphaned"
 
     def _scope(self, project: str) -> None:
         _IDENTIFIER.validate_python(project)
@@ -245,16 +462,20 @@ class ArtifactInventory:
         ).fetchone()
         return (0, 0, 0, 0) if row is None else (row[0], row[1], row[2], row[3])
 
-    def _budget(self, db: sqlite3.Connection, project: str) -> None:
+    def _budget(self, db: sqlite3.Connection, project: str, *, in_progress: bool = True) -> None:
+        """Refuse when a quota is over its limit; without ``in_progress``, as if the bytes
+        of the transfers in progress were not reserved."""
         limits = self.limits
         for scope, byte_limit, revision_limit, operation_limit in (
             (None, limits.total_bytes, limits.total_revisions, limits.total_operations),
             (project, limits.project_bytes, limits.project_revisions, limits.project_operations),
         ):
             count, size, operations, _ = self._usage(db, scope)
+            reserved = self._reserved(db, scope)
+            charged = reserved.charged - (0 if in_progress else self._in_progress(db, scope))
             if (
                 count > revision_limit
-                or size + self._reserved(db, scope)[1] > byte_limit
+                or size + charged > byte_limit
                 or operations > operation_limit
             ):
                 raise DocumentError(
@@ -268,7 +489,9 @@ class ArtifactInventory:
 
     def room(self, project: str, size: int, *, requires_operation: bool = False) -> Room:
         """Whether a new revision of ``size`` bytes can keep them (``content``), only its
-        hash and size (``metadata``), or cannot be recorded (``full``) (RA-31, RA-32)."""
+        hash and size (``metadata``), only its hash and size because the transfer slots
+        would admit no transfer of its bytes now (``admission``), or cannot be recorded
+        (``full``) (RA-31, RA-32)."""
         self._scope(project)
         limits = self.limits
         with self.documents.control.read() as tx:
@@ -294,10 +517,12 @@ class ArtifactInventory:
                 if requires_operation and operations >= operation_limit:
                     return "full"
                 if (
-                    held + size + self._reserved(db, scope)[1] > byte_limit
+                    held + size + self._reserved(db, scope).charged > byte_limit
                     or operations >= operation_limit
                 ):
                     room = "metadata"
+            if room == "content" and not self._admits(db, project, size):
+                room = "admission"
             return room
 
     def publication_request(
@@ -368,18 +593,30 @@ class ArtifactInventory:
                         and worker.source_path == path
                     )
                     or (
-                        worker is None
-                        and receipt.worker_snapshot is None
+                        receipt.worker_snapshot is None
                         and (not revision.content_retained or receipt.reproduced)
+                        and (
+                            worker is None
+                            # A pinned transfer recorded by its snapshot's hash and size
+                            # when its bytes could not be kept (``finish_unretained``).
+                            or (
+                                receipt.revision.sha256 == worker.sha256
+                                and receipt.revision.size == worker.size
+                                and worker.project_id == source.context.project_id
+                                and worker.source_path == path
+                            )
+                        )
                     )
                 )
             )
             valid_noop = (
-                worker is None
-                and receipt.state == "failed"
+                receipt.state == "failed"
                 and receipt.revision is None
                 and receipt.worker_snapshot is None
-                and receipt.message == "no live artifact to delete"
+                and (
+                    (worker is None and receipt.message == "no live artifact to delete")
+                    or receipt.message.startswith(RELEASED)
+                )
             )
             if receipt.operation_id != operation or not (valid_record or valid_noop):
                 raise DocumentError(INTERNAL, "stored artifact acknowledgement identity differs")
@@ -547,21 +784,11 @@ class ArtifactInventory:
         *,
         blob: Blob | None = None,
         transfer: str | None = None,
+        replaces: ArtifactRevisionRef | None = None,
     ) -> ArtifactReceipt:
-        """Commit bytes, immutable revision, head, event and operation receipt atomically."""
-        _, digest = self.publication_request(source, path, media_type)
-        snapshot = ArtifactSnapshot.model_validate(worker.model_dump())
-        project, session = source.context.project_id, source.context.session_id
-        if (
-            snapshot.project_id != project
-            or snapshot.source_path != path
-            or (media_type is not None and snapshot.media_type != media_type)
-        ):
-            raise DocumentError(
-                INVALID_REQUEST, "worker snapshot does not match publication scope/path/media"
-            )
-        if snapshot.size > self.limits.artifact_bytes:
-            raise DocumentError(INVALID_REQUEST, "artifact exceeds its byte quota")
+        """Commit bytes, immutable revision, head, event and operation receipt atomically;
+        with ``replaces``, only while that revision is still its path's head."""
+        snapshot = self._snapshot(source, path, media_type, worker)
         if blob is not None:
             if data or (blob.sha256, blob.size) != (snapshot.sha256, snapshot.size):
                 raise DocumentError(INVALID_REQUEST, "artifact blob differs from pinned snapshot")
@@ -575,18 +802,148 @@ class ArtifactInventory:
             raise DocumentError(
                 INVALID_REQUEST, "artifact bytes exceed quota or fail exact size/hash verification"
             )
+        with self.documents.control.write() as tx:
+            return self.finish_in(
+                tx.sql,
+                source,
+                operation,
+                path,
+                media_type,
+                worker,
+                data,
+                blob=blob,
+                transfer=transfer,
+                replaces=replaces,
+            )
+
+    def _snapshot(
+        self,
+        source: ArtifactPublicationSource,
+        path: str,
+        media_type: str | None,
+        worker: ArtifactRef,
+    ) -> ArtifactSnapshot:
+        snapshot = ArtifactSnapshot.model_validate(worker.model_dump())
+        if (
+            snapshot.project_id != source.context.project_id
+            or snapshot.source_path != path
+            or (media_type is not None and snapshot.media_type != media_type)
+        ):
+            raise DocumentError(
+                INVALID_REQUEST, "worker snapshot does not match publication scope/path/media"
+            )
+        if snapshot.size > self.limits.artifact_bytes:
+            raise DocumentError(INVALID_REQUEST, "artifact exceeds its byte quota")
+        return snapshot
+
+    def finish_in(
+        self,
+        db: sqlite3.Connection,
+        source: ArtifactPublicationSource,
+        operation: str,
+        path: str,
+        media_type: str | None,
+        worker: ArtifactRef,
+        data: bytes,
+        *,
+        blob: Blob | None = None,
+        transfer: str | None = None,
+        replaces: ArtifactRevisionRef | None = None,
+    ) -> ArtifactReceipt:
+        """``finish`` inside the caller's open write, its bytes or ``blob`` verified first.
+
+        The revision references the blob, so the project's orphaned reservations of the
+        same bytes, which charged them meanwhile, are released with it."""
+        _, digest = self.publication_request(source, path, media_type)
+        snapshot = self._snapshot(source, path, media_type, worker)
+        project, session = source.context.project_id, source.context.session_id
         logical_path = _logical(path, session)
+        found = self.find_operation(db, source, operation, digest)
+        if transfer is not None:
+            row = db.execute(
+                "SELECT bytes,sha256 FROM artifact_transfers WHERE identity=? AND project=?",
+                (transfer, project),
+            ).fetchone()
+            if row != (snapshot.size, snapshot.sha256):
+                raise DocumentError(CONFLICT, "artifact transfer reservation differs")
+            db.execute("DELETE FROM artifact_transfers WHERE identity=?", (transfer,))
+        if found is not None and found.state == "done" and found.receipt is not None:
+            return found.receipt
+        if (
+            found is None
+            or found.state != "transfer"
+            or found.worker is None
+            or found.worker.model_dump() != worker.model_dump()
+        ):
+            raise DocumentError(
+                CONFLICT, "artifact transfer no longer matches its pinned worker outcome"
+            )
+        self._follows(db, project, logical_path, replaces)
+        self._budget(db, project)
+        appended = self._append(
+            db,
+            source,
+            logical_path,
+            sha256=snapshot.sha256,
+            size=snapshot.size,
+            media_type=snapshot.media_type,
+            snapshot=snapshot,
+            data=data,
+            blob=blob,
+        )
+        assert appended is not None  # noqa: S101 - only a deletion appends nothing
+        reference, reproduced = appended
+        if blob is not None:
+            # A reproduction of legacy inline content can use the durable
+            # blob too, without rewriting the original immutable revision.
+            db.execute(
+                "INSERT OR IGNORE INTO artifact_revision_blobs VALUES (?,?,?,?,?)",
+                (reference.artifact_id, reference.revision, project, blob.sha256, blob.size),
+            )
+            db.execute(
+                "DELETE FROM artifact_transfers "
+                "WHERE project=? AND sha256=? AND bytes=? AND state='orphaned'",
+                (project, blob.sha256, blob.size),
+            )
+        receipt = ArtifactReceipt(
+            state="recorded",
+            operation_id=operation,
+            worker_snapshot=snapshot,
+            revision=reference,
+            reproduced=reproduced,
+        )
+        db.execute(
+            "UPDATE artifact_operations SET state='done',receipt=? "
+            "WHERE project=? AND actor=? AND operation=?",
+            (_json(receipt), project, session, operation),
+        )
+        enqueue(db, source, receipt)
+        self._budget(db, project)
+        return receipt
+
+    def finish_unretained(
+        self,
+        source: ArtifactPublicationSource,
+        operation: str,
+        path: str,
+        media_type: str | None,
+        worker: ArtifactRef,
+        note: ContentNote,
+        *,
+        replaces: ArtifactRevisionRef | None = None,
+    ) -> ArtifactReceipt:
+        """Commit a pinned transfer whose bytes the store could not keep (``note``) as a
+        revision with the hash and size its worker snapshot gave, and its receipt, so that
+        the file exists in the record (RA-31, RA-32): what recording does when no transfer
+        is admitted. Its hash is the sandbox's, which the control store did not check.
+        With ``replaces``, only while that revision is still its path's head."""
+        _, digest = self.publication_request(source, path, media_type)
+        snapshot = self._snapshot(source, path, media_type, worker)
+        project, session = source.context.project_id, source.context.session_id
+        logical_path = self._recording(source, path)
         with self.documents.control.write() as tx:
             db = tx.sql
             found = self.find_operation(db, source, operation, digest)
-            if transfer is not None:
-                row = db.execute(
-                    "SELECT bytes,sha256 FROM artifact_transfers WHERE identity=? AND project=?",
-                    (transfer, project),
-                ).fetchone()
-                if row != (snapshot.size, snapshot.sha256):
-                    raise DocumentError(CONFLICT, "artifact transfer reservation differs")
-                db.execute("DELETE FROM artifact_transfers WHERE identity=?", (transfer,))
             if found is not None and found.state == "done" and found.receipt is not None:
                 return found.receipt
             if (
@@ -598,6 +955,7 @@ class ArtifactInventory:
                 raise DocumentError(
                     CONFLICT, "artifact transfer no longer matches its pinned worker outcome"
                 )
+            self._follows(db, project, logical_path, replaces)
             self._budget(db, project)
             appended = self._append(
                 db,
@@ -606,32 +964,18 @@ class ArtifactInventory:
                 sha256=snapshot.sha256,
                 size=snapshot.size,
                 media_type=snapshot.media_type,
-                snapshot=snapshot,
-                data=data,
-                blob=blob,
+                note=note,
             )
             assert appended is not None  # noqa: S101 - only a deletion appends nothing
             reference, reproduced = appended
-            if blob is not None:
-                # A reproduction of legacy inline content can use the durable
-                # blob too, without rewriting the original immutable revision.
-                db.execute(
-                    "INSERT OR IGNORE INTO artifact_revision_blobs VALUES (?,?,?,?,?)",
-                    (reference.artifact_id, reference.revision, project, blob.sha256, blob.size),
-                )
             receipt = ArtifactReceipt(
-                state="recorded",
-                operation_id=operation,
-                worker_snapshot=snapshot,
-                revision=reference,
-                reproduced=reproduced,
+                state="recorded", operation_id=operation, revision=reference, reproduced=reproduced
             )
             db.execute(
                 "UPDATE artifact_operations SET state='done',receipt=? "
                 "WHERE project=? AND actor=? AND operation=?",
                 (_json(receipt), project, session, operation),
             )
-            enqueue(db, source, receipt)
             self._budget(db, project)
             return receipt
 
@@ -647,12 +991,14 @@ class ArtifactInventory:
         snapshot: ArtifactSnapshot | None = None,
         data: bytes = b"",
         blob: Blob | None = None,
-        note: Literal["too_large", "quota"] | None = None,
+        note: ContentNote | None = None,
         deleted: bool = False,
     ) -> tuple[ArtifactRevisionRef, bool] | None:
         """Append a revision and its event, or only a reproduction event when the head
-        holds the same content. A deletion of a missing or deleted artifact appends
-        nothing (``None``)."""
+        holds the same content: the same hash and size and, for kept bytes, the same
+        media type, so that a receipt and its worker snapshot always agree (a publication
+        naming another media type for the same bytes is a new revision). A deletion of a
+        missing or deleted artifact appends nothing (``None``)."""
         project = source.context.project_id
         row = db.execute(
             "SELECT id,head FROM artifact_objects WHERE project=? AND path=?",
@@ -670,6 +1016,9 @@ class ArtifactInventory:
             and not previous.deleted
             and (previous.content_retained or snapshot is None)
             and (previous.reference.sha256, previous.reference.size) == (sha256, size)
+            # Kept bytes reproduce only under the same media type, which their worker
+            # acknowledgement repeats; a hash-only observation's type is a guess.
+            and (snapshot is None or previous.reference.media_type == media_type)
         )
         now = datetime.now(UTC)
         if reproduced:
@@ -734,6 +1083,164 @@ class ArtifactInventory:
         )
         return reference, reproduced
 
+    def waiting(
+        self, project: str, session: str, *, after: int = 0, limit: int
+    ) -> list[tuple[int, ArtifactRevision]]:
+        """Up to ``limit`` of the session's files whose latest revision kept only their
+        hash and size for want of a transfer slot or quota (``admission``, ``quota``),
+        after row ``after``, the earliest first, each with its row: those whose bytes a
+        later recording point of any run of the session keeps once there is room
+        (``FileRecorder``). One another run has claimed to keep (``claim_keeping``), or
+        that can no longer be kept, is left out."""
+        self._scope(project)
+        with self.documents.control.read() as tx:
+            rows = tx.sql.execute(
+                "SELECT r.rowid,r.record FROM artifact_revisions r JOIN artifact_objects o "  # noqa: S608 - fixed text
+                "ON o.id=r.artifact AND o.head=r.number "
+                f"WHERE r.project=? AND {WAITING_SESSION}=? AND {WAITING_REVISION} "
+                "AND NOT EXISTS (SELECT 1 FROM artifact_keeping k WHERE k.project=r.project "
+                "AND k.artifact=r.artifact AND k.revision=r.number "
+                "AND (k.state='unkept' OR k.at>?)) "
+                "AND r.rowid>? ORDER BY r.rowid LIMIT ?",
+                (
+                    project,
+                    session,
+                    self.clock.now().timestamp() - KEEP_CLAIM_SECONDS,
+                    after,
+                    limit,
+                ),
+            ).fetchall()
+        return [
+            (int(rowid), ArtifactRevision.model_validate_json(record)) for rowid, record in rows
+        ]
+
+    def claim_keeping(self, project: str, reference: ArtifactRevisionRef, run: str) -> bool:
+        """Claim, for ``run``, the keeping of the bytes of ``reference``, a revision that
+        kept only its file's hash: refused while another run's claim lives
+        (``KEEP_CLAIM_SECONDS``) or once the bytes can no longer be kept, so that no two
+        runs of the session capture, transfer and hold slots for the same file at once."""
+        now = self.clock.now().timestamp()
+        with self.documents.control.write() as tx:
+            db = tx.sql
+            row = db.execute(
+                "SELECT state,run,at FROM artifact_keeping "
+                "WHERE project=? AND artifact=? AND revision=?",
+                (project, reference.artifact_id, reference.revision),
+            ).fetchone()
+            if row is not None and (
+                row[0] == "unkept" or (row[1] != run and row[2] > now - KEEP_CLAIM_SECONDS)
+            ):
+                return False
+            db.execute(
+                "INSERT OR REPLACE INTO artifact_keeping VALUES (?,?,?,'keeping',?,?,'')",
+                (project, reference.artifact_id, reference.revision, run, now),
+            )
+        return True
+
+    def release_keeping(self, project: str, reference: ArtifactRevisionRef, run: str) -> None:
+        """Give up ``run``'s claim to keep the bytes of ``reference``."""
+        with self.documents.control.write() as tx:
+            tx.sql.execute(
+                "DELETE FROM artifact_keeping WHERE project=? AND artifact=? AND revision=? "
+                "AND state='keeping' AND run=?",
+                (project, reference.artifact_id, reference.revision, run),
+            )
+
+    def fits_after(self, project: str, blob: Blob) -> bool:
+        """Whether a transfer of ``blob`` would fit the quota once the transfers in
+        progress have finished (``_fits_after``): when not, only an operator frees room."""
+        self._scope(project)
+        with self.documents.control.read() as tx:
+            return self._fits_after(tx.sql, project, blob)
+
+    def unkeepable(
+        self, project: str, reference: ArtifactRevisionRef, run: str, reason: str
+    ) -> None:
+        """Say that the bytes of ``reference``, a revision that kept only its file's hash,
+        can no longer be kept, and why: the file is gone, or no longer holds them. It is
+        no longer listed as waiting; the revision stays hash-only."""
+        with self.documents.control.write() as tx:
+            tx.sql.execute(
+                "INSERT OR REPLACE INTO artifact_keeping VALUES (?,?,?,'unkept',?,?,?)",
+                (
+                    project,
+                    reference.artifact_id,
+                    reference.revision,
+                    run,
+                    self.clock.now().timestamp(),
+                    reason.encode()[:512].decode(errors="ignore"),
+                ),
+            )
+
+    def unkept_reason(self, project: str, reference: ArtifactRevisionRef) -> str | None:
+        """Why the bytes of ``reference`` can no longer be kept; ``None`` while they may."""
+        with self.documents.control.read() as tx:
+            row = tx.sql.execute(
+                "SELECT reason FROM artifact_keeping WHERE project=? AND artifact=? "
+                "AND revision=? AND state='unkept'",
+                (project, reference.artifact_id, reference.revision),
+            ).fetchone()
+        return None if row is None else str(row[0])
+
+    def abandon(
+        self,
+        source: ArtifactPublicationSource,
+        operation: str,
+        path: str,
+        media_type: str | None,
+        message: str,
+    ) -> ArtifactReceipt:
+        """End a publication that keeps a file's bytes and cannot now: done and failed,
+        with why, so that no operation stays pinned, as a held one would, for a keeping a
+        later point or run does under an operation of its own."""
+        _, digest = self.publication_request(source, path, media_type)
+        receipt = ArtifactReceipt(state="failed", operation_id=operation, message=message[:512])
+        with self.documents.control.write() as tx:
+            db = tx.sql
+            found = self.find_operation(db, source, operation, digest)
+            if found is None:
+                raise DocumentError(NOT_FOUND, "no reserved artifact publication intent")
+            if found.state == "done":
+                assert found.receipt is not None  # noqa: S101 - done validated above
+                return found.receipt
+            db.execute(
+                "UPDATE artifact_operations SET state='done',receipt=? "
+                "WHERE project=? AND actor=? AND operation=? AND state!='done'",
+                (_json(receipt), source.context.project_id, source.context.session_id, operation),
+            )
+            return receipt
+
+    def _follows(
+        self,
+        db: sqlite3.Connection,
+        project: str,
+        logical_path: str,
+        replaces: ArtifactRevisionRef | None,
+    ) -> None:
+        """Refuse a commit meant to follow ``replaces`` once another revision has followed
+        it at its path, unless that one kept the same bytes, as another run that kept them
+        first did: then the commit is a reproduction of it. A recorder keeping the bytes
+        of a file it recorded by their hash only never puts older bytes back at the head."""
+        if replaces is None:
+            return
+        row = db.execute(
+            "SELECT id,head FROM artifact_objects WHERE project=? AND path=?",
+            (project, logical_path),
+        ).fetchone()
+        if row is not None and tuple(row) == (replaces.artifact_id, replaces.revision):
+            return
+        if row is not None and row[0] == replaces.artifact_id:
+            head = self._revision(db, project, row[0], row[1])
+            if (
+                head.content_retained
+                and not head.deleted
+                and (head.reference.sha256, head.reference.size) == (replaces.sha256, replaces.size)
+            ):
+                return
+        raise DocumentError(
+            CONFLICT, f"revision {replaces.revision} of {logical_path} is no longer its head"
+        )
+
     def _recording(self, source: ArtifactPublicationSource, path: str) -> str:
         artifact_path(path)
         if source.context.actor.casefold() == "user":
@@ -748,7 +1255,7 @@ class ArtifactInventory:
         sha256: str,
         size: int,
         media_type: str,
-        note: Literal["too_large", "quota"],
+        note: ContentNote,
     ) -> tuple[ArtifactRevisionRef, bool]:
         """Record a file's hash and size without its bytes (RA-31, RA-32); the same
         hash and size as the head only adds a reproduction."""
@@ -772,7 +1279,7 @@ class ArtifactInventory:
         sha256: str,
         size: int,
         media_type: str,
-        note: Literal["too_large", "quota"],
+        note: ContentNote,
     ) -> ArtifactReceipt:
         """Commit a hash-only observation and its operation receipt together."""
         if source.kind != "execution_record" or source.execution_id is None:
@@ -957,7 +1464,7 @@ class ArtifactInventory:
                     NOT_FOUND,
                     "the file was deleted"
                     if revision.deleted
-                    else f"the revision's bytes were not kept ({revision.content_note})",
+                    else f"the revision's bytes were not kept: {_not_kept(revision)}",
                 )
             if reference.size > bound:
                 raise DocumentError(INVALID_REQUEST, "artifact content exceeds consumer bound")
@@ -1226,3 +1733,65 @@ def _checked(path: str) -> str:
 def _logical(path: str, session: str) -> str:
     """The artifact path of a workspace path: ``shared/…`` as it is, any other in its session."""
     return path if path.startswith("shared/") else f"sessions/{session}/{path}"
+
+
+def _not_kept(revision: ArtifactRevision) -> str:
+    """Why a revision's bytes were not kept, in words."""
+    note = revision.content_note
+    return NOT_KEPT.get(note, "the store did not keep them") if note else "they were not kept"
+
+
+def live_holder(
+    db: sqlite3.Connection, project: str, actor: str, holder: str, now: datetime
+) -> bool:
+    """Whether the run ``holder`` still holds session ``actor``'s run lease, renewed within
+    ``LEASE_SECONDS``: the transfer it holds a reservation for may still be in progress."""
+    if not holder:
+        return False
+    found = db.execute(
+        "SELECT 1 FROM run_leases WHERE project_id=? AND session_id=? AND run=? AND renewed_at>?",
+        (project, actor, holder, now.timestamp() - LEASE_SECONDS),
+    ).fetchone()
+    return found is not None
+
+
+def stale_transfer(
+    db: sqlite3.Connection,
+    project: str,
+    actor: str,
+    holder: str,
+    operation: str,
+    created: str,
+    now: datetime,
+) -> bool:
+    """Whether an active reservation will not free by itself, so that retrying will not
+    help until it is released: one made before its owner was recorded, or one whose run is
+    gone, however long a transfer takes; one made with no run holding its session's lease
+    by its age (``HELD_SECONDS``)."""
+    if not operation:
+        return True
+    if holder:
+        return not live_holder(db, project, actor, holder, now)
+    at = _moment(created)
+    return at is None or (now - at).total_seconds() >= HELD_SECONDS
+
+
+def _quota_advice(retry: bool) -> str:
+    """Whether retrying a transfer the retention quota refused can help: once the
+    transfers in progress finish, it may, though they may commit new bytes rather than
+    free any."""
+    if retry:
+        return "they are in progress: retrying may help once they finish"
+    return "retrying will not help until an operator frees space or raises the quota"
+
+
+def _whose(project: str | None) -> str:
+    return f"of project {project}" if project else "of all projects"
+
+
+def _moment(text: str) -> datetime | None:
+    """When a reservation was made; ``None`` for one that kept no time."""
+    try:
+        return datetime.fromisoformat(text) if text else None
+    except ValueError:
+        return None

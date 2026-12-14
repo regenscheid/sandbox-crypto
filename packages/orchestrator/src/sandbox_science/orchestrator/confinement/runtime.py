@@ -17,6 +17,7 @@ from sandbox_science.contracts.clock import SYSTEM_CLOCK, Clock
 from sandbox_science.contracts.logs import configure_logging
 from sandbox_science.contracts.model import Contract, Identifier
 from sandbox_science.orchestrator.control.migrations import VERSION
+from sandbox_science.orchestrator.looks import Looks
 from sandbox_science.orchestrator.messages import ThinkingReplay
 from sandbox_science.orchestrator.model import DEFAULT_API, ModelGateway
 from sandbox_science.orchestrator.model_profiles import ApiKind, Effort, ModelRole
@@ -224,9 +225,9 @@ async def serve(settings: RuntimeSettings, *, clock: Clock = SYSTEM_CLOCK) -> No
                     lambda: len(loops.active) < 64,
                 )
                 print("confined agent runtime ready", flush=True)
-                while not reader.done():
-                    await scheduling.poll()
-                    await clock.sleep(2)
+                ended = asyncio.Event()
+                reader.add_done_callback(lambda _: ended.set())
+                await scheduling.serve(ended, clock, Looks(clock))
                 await reader
                 raise TransportError("unavailable", "control connection ended")
             finally:

@@ -24,7 +24,13 @@
     sessions,
     macros,
     changed,
+    focused = false,
+    show = null,
   }: {
+    /** The thread whose text was chosen in the document: it is brought into view. */
+    focused?: boolean;
+    /** Bring the thread's text into view in the document, where the page can. */
+    show?: (() => void) | null;
     projectId: string;
     documentId: string;
     thread: CommentThread;
@@ -95,24 +101,37 @@
     if (draft.body && !persisted) event.preventDefault();
   }}
 />
-<article class="thread">
+<article class="thread" class:focused id={`thread-${thread.thread_id}`}>
   <h3>
     {thread.anchor.block}{thread.anchor.math ? ` / ${thread.anchor.math}` : ''} · {thread.attachment
       .status} · {thread.status}
   </h3>
-  <p class="muted">
-    Anchored to <a href={documentHref(projectId, documentId, thread.anchor.revision)}
-      >revision {thread.anchor.revision}</a
-    >; thread revision {thread.revision}. {describeAuthor(thread.opener)}
-  </p>
-  <p class="muted">
-    Thread history uses the displayed document's macro context for diagnostic rendering. Immutable
-    math-check evidence retains the exact context checked.
-  </p>
+  {#if show && thread.status === 'open' && (thread.attachment.status === 'current' || thread.attachment.status === 'moved')}<button
+      type="button"
+      class="link-button"
+      onclick={show}>Show in the text</button
+    >{/if}
+  <!-- What the thread is on, first: its words or its formula, as the text has them. -->
+  {#if thread.anchor.kind !== 'block' && thread.anchor.quote}<blockquote
+      class="anchor-quote thread-quote"
+    >
+      {visible(thread.anchor.quote)}
+    </blockquote>{/if}
   <details open={thread.attachment.status === 'stale' || thread.attachment.status === 'orphaned'}>
     <summary
-      >Original quoted context{thread.anchor.quote_truncated ? ' (bounded excerpt)' : ''}</summary
+      >Anchor and original context{thread.anchor.quote_truncated
+        ? ' (bounded excerpt)'
+        : ''}</summary
     >
+    <p class="muted">
+      Anchored to <a href={documentHref(projectId, documentId, thread.anchor.revision)}
+        >revision {thread.anchor.revision}</a
+      >; thread revision {thread.revision}. {describeAuthor(thread.opener)}
+    </p>
+    <p class="muted">
+      Thread history uses the displayed document's macro context for diagnostic rendering. Immutable
+      math-check evidence retains the exact context checked.
+    </p>
     {#if thread.anchor.before}<pre>{visible(thread.anchor.before)}</pre>{/if}
     <blockquote><pre>{visible(thread.anchor.quote)}</pre></blockquote>
     {#if thread.anchor.after}<pre>{visible(thread.anchor.after)}</pre>{/if}

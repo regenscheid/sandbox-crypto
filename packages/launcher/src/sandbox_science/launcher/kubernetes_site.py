@@ -53,6 +53,8 @@ from .kubernetes_bundle import (
     POD_NETWORK,
     PRIVATE,
     RUNTIME_CREDENTIALS,
+    data_claim,
+    volume_objects,
 )
 from .kubernetes_checkpoint import storage_settings
 from .kubernetes_config import (
@@ -70,7 +72,12 @@ from .kubernetes_config import (
 from .kubernetes_site_config import Identity, Site
 from .orchestrator import checks, control_models, run_settings, runtime_target
 from .parts import worker_client
-from .runtime_manager.settings import ManagerMcp, RuntimeManagerSettings, WorkerLink
+from .runtime_manager.settings import (
+    ManagerMcp,
+    ManagerVolumes,
+    RuntimeManagerSettings,
+    WorkerLink,
+)
 
 WORKER_PORT = 8100
 MIDDLEWARE_PORT = 50051
@@ -228,7 +235,7 @@ def _identity(identity: Identity, what: str) -> dict[str, bytes]:
 
 
 def _cli_tree(gateway: str, endpoint: str, identity: dict[str, bytes]) -> dict[str, bytes]:
-    """The OpenShell 0.1.10 CLI's profile tree, as ``openshell gateway add`` writes it
+    """The OpenShell 0.1.12 CLI's profile tree, as ``openshell gateway add`` writes it
     (``gateway_port`` 0 when the endpoint's URL carries the port)."""
     metadata = {
         "name": gateway,
@@ -479,9 +486,26 @@ def manager_settings(site: Site, bundle: BundleConfig) -> RuntimeManagerSettings
         if direct is not None
         else None
     )
+    # The runtime's workspace volumes, through the service account the bundle mounts.
+    care, sandboxes = bundle.runtime_manager.volumes, bundle.sandboxes
+    volumes = (
+        ManagerVolumes(
+            namespace=sandboxes.namespace,
+            admission_policy=volume_objects(bundle),
+            manager_namespace=bundle.namespace,
+            manager_claim=data_claim(bundle, MANAGER),
+            keep=care.keep,
+            size=care.size,
+            longhorn_namespace=care.longhorn_namespace,
+            openshell_workspace=care.openshell_workspace,
+        )
+        if care is not None and sandboxes is not None
+        else None
+    )
     return RuntimeManagerSettings(
         worker=link,
         mcp=mcp,
+        volumes=volumes,
         control_url=f"{control}:{CONTROL_PORT}",
         manager_url=f"{control}:{MANAGER_PORT}",
         control_ca_file=Path(PRIVATE, "control-ca.crt"),
@@ -797,7 +821,7 @@ def _json(document: object) -> bytes:
 def _gateway_values(site: Site, bundle: BundleConfig) -> str:
     """The OpenShell chart's values that register the middleware with the gateway. The
     gateway reads ``tls_ca_cert_path`` itself and ships the PEM to the supervisors inside
-    their configuration (OpenShell 0.1.10 ``openshell-server/src/config_file.rs``), so only
+    their configuration (OpenShell 0.1.12 ``openshell-server/src/config_file/mod.rs``), so only
     the gateway's Pod mounts the CA, from a ConfigMap. The chart takes literal dotted keys
     under ``gatewayConfig``; a nested ``openshell:`` map renders invalid TOML. Every value
     is a validated name, so none needs quoting."""
@@ -989,7 +1013,9 @@ token, generate a new directory, replace every Secret and recreate the Pods.
 1. `sh secrets.sh`, then render and apply the bundle (docs/KUBERNETES-PREP.md step 8).
    Then register the middleware with the gateway. The gateway restarts, and it connects to
    the middleware at startup and exits if it cannot, so the bundle's pool must be running
-   first:
+   first. The command names OpenShell {OPENSHELL_VERSION}'s chart: on a gateway that runs
+   an earlier release it is that release's upgrade too, which migrates the gateway's
+   database, so follow the upgrade's order first (docs/KUBERNETES-PREP.md step 5):
 
 {fence}sh
 kubectl -n {gateway_ns} create configmap {name}-middleware-ca \\

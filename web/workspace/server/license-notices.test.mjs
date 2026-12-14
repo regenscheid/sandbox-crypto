@@ -4,7 +4,7 @@ import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } f
 import { tmpdir } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterEach, expect, test } from 'vitest';
+import { afterEach, expect, test, vi } from 'vitest';
 import { build } from 'vite';
 import { collectNotices, licenseNotices } from './license-notices.mjs';
 
@@ -53,17 +53,47 @@ function fixture() {
 
 test('real production builds ship every runtime notice and exact copied font with deterministic coverage', async () => {
   const options = { root, logLevel: 'silent', build: { write: false } };
+  // As `npm run build` resolves packages: the test runner's own environment would take
+  // their development builds, which a distribution never holds.
+  vi.stubEnv('NODE_ENV', 'production');
   const first = (await build(options)).output;
   const second = (await build(options)).output;
+  vi.unstubAllEnvs();
   const contents = output => new Map(output.map(item => [item.fileName, item.type === 'chunk' ? item.code : item.source]));
   const a = contents(first), b = contents(second);
   expect([...a.keys()].sort()).toEqual([...b.keys()].sort());
   for (const [name, bytes] of a) expect(hash(bytes)).toBe(hash(b.get(name)));
   const notice = a.get('THIRD-PARTY-NOTICES.txt');
   const report = JSON.parse(a.get('license-manifest.json'));
+  // The app's own packages, and those of the document editor's Rich view, a part of the
+  // app loaded when it is first shown: Milkdown, ProseMirror and the remark parser.
+  const editor = [
+    '@milkdown/core', '@milkdown/ctx', '@milkdown/exception', '@milkdown/plugin-history',
+    '@milkdown/preset-commonmark', '@milkdown/preset-gfm', '@milkdown/prose', '@milkdown/transformer',
+    '@milkdown/utils', '@milkdown/utils/node_modules/nanoid', 'bail', 'ccount', 'decode-named-character-reference',
+    'devlop', 'diff', 'escape-string-regexp', 'extend', 'is-plain-obj', 'longest-streak', 'markdown-table',
+    'mdast-util-definitions', 'mdast-util-find-and-replace', 'mdast-util-from-markdown', 'mdast-util-gfm',
+    'mdast-util-gfm-autolink-literal', 'mdast-util-gfm-footnote', 'mdast-util-gfm-strikethrough',
+    'mdast-util-gfm-table', 'mdast-util-gfm-task-list-item', 'mdast-util-phrasing', 'mdast-util-to-markdown',
+    'mdast-util-to-string', 'micromark', 'micromark-core-commonmark', 'micromark-extension-gfm',
+    'micromark-extension-gfm-autolink-literal', 'micromark-extension-gfm-footnote',
+    'micromark-extension-gfm-strikethrough', 'micromark-extension-gfm-table',
+    'micromark-extension-gfm-task-list-item', 'micromark-factory-destination', 'micromark-factory-label',
+    'micromark-factory-space', 'micromark-factory-title', 'micromark-factory-whitespace', 'micromark-util-character',
+    'micromark-util-chunked', 'micromark-util-classify-character', 'micromark-util-combine-extensions',
+    'micromark-util-decode-numeric-character-reference', 'micromark-util-decode-string', 'micromark-util-edit-map',
+    'micromark-util-html-tag-name', 'micromark-util-normalize-identifier', 'micromark-util-resolve-all',
+    'micromark-util-subtokenize', 'orderedmap', 'prosemirror-commands', 'prosemirror-history',
+    'prosemirror-inputrules', 'prosemirror-keymap', 'prosemirror-model', 'prosemirror-safari-ime-span',
+    'prosemirror-schema-list', 'prosemirror-state', 'prosemirror-tables', 'prosemirror-transform', 'prosemirror-view',
+    'remark-gfm', 'remark-inline-links', 'remark-parse', 'remark-stringify', 'rope-sequence', 'trough', 'unified',
+    'unist-util-is', 'unist-util-stringify-position', 'unist-util-visit', 'unist-util-visit-parents', 'vfile',
+    'vfile-message', 'w3c-keyname', 'zwitch',
+  ];
   expect(report.packages.map(p => p.name)).toEqual([
     'entities', 'katex', 'linkify-it', 'markdown-it', 'mdurl', 'punycode.js', 'rolldown', 'svelte', 'uc.micro', 'vite',
-  ]);
+    ...editor,
+  ].sort());
   for (const packageInfo of report.packages) {
     for (const file of Object.keys(packageInfo.notices)) {
       expect(notice).toContain(readFileSync(resolve(root, `node_modules/${packageInfo.name}/${file}`), 'utf8'));

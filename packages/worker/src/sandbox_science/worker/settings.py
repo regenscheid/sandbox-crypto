@@ -121,7 +121,7 @@ JOB_WALL_TIME_MAX: Final = 7 * 24 * 3600.0
 JOB_SANDBOX_LABEL: Final = ("sandbox-science.io/job-sandbox", "true")
 """The label on every job sandbox, set as the direct MCP path labels its runtime sandbox
 (``openshell sandbox create --label``): it marks the OpenShell sandbox, so ``openshell
-sandbox list --selector`` finds running jobs before a node is drained. OpenShell 0.1.10
+sandbox list --selector`` finds running jobs before a node is drained. OpenShell 0.1.12
 copies no such label onto the sandbox's Pods: a Pod's own labels come only from a
 sandbox template's labels, which its CLI never sets."""
 _KATA: Final = re.compile(r"^kata(?:-[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)?$")
@@ -201,7 +201,7 @@ class EnvironmentSettings(_Model):
     """How long a sandbox may take to become ready."""
     creation_grace: Annotated[float, Field(ge=300, le=86400)] = 420.0
     """Seconds after an environment's record before a creation with an unknown outcome may
-    be found absent: OpenShell's bootstrap grace of 300 s (0.1.10's default, which the
+    be found absent: OpenShell's bootstrap grace of 300 s (0.1.12's default, which the
     deployments keep), after which its driver rolls a sandbox back, plus a margin. Never
     shorter than that grace."""
     creation_recheck: Annotated[float, Field(ge=1, le=3600)] = 30.0
@@ -387,6 +387,15 @@ class Settings(_Model):
     """Keep each project's ``shared/`` area in step across its environments (D79)."""
     document_catalog: CatalogLimits = Field(default_factory=CatalogLimits)
     """Durable catalog budgets; environment publication remains disabled."""
+    job_restarts: bool = True
+    """Start a lost background job that asked for ``restart`` again (job restarts). Off,
+    ``start_job`` with ``restart`` is refused, and a job's attempt that waits for its
+    environment ends ``lost`` when it would be dispatched, after a restart of the worker too."""
+    job_restarts_unisolated: bool = False
+    """On the local backend, allow ``restart`` for development: a lost attempt's process
+    that left its session and cleared its environment can outlive the daemon there, and run
+    beside the next attempt. Elsewhere the platform recycles the sandbox's VM, which ends
+    every process of a lost daemon."""
     kernel_idle_timeout: Annotated[float, Field(gt=0)] | None = None
     """Stop a kernel nobody has used for this many seconds; its session's next cell reports
     the lost state. Unset keeps kernels until they are closed, restarted or die."""

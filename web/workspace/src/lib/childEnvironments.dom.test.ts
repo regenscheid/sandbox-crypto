@@ -180,6 +180,7 @@ it("shows each subagent's own environment and its kernels on the Compute tab", a
     delegations: [],
     delegations_total: 0,
     earlier: [],
+    handovers: [],
   };
   const target = show(SessionCompute, {
     projectId: 'p',
