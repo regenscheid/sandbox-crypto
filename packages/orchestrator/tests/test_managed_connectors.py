@@ -506,11 +506,12 @@ def test_an_observation_is_no_operation_and_is_recorded_off_the_loop(tmp_path: P
 def test_an_approval_whose_event_cannot_be_written_is_said_all_the_same(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Review note 2: a store that refuses the observation's event, as one made at version
-    100 before the way ``owner`` was admitted does, loses the event, not the approval's
-    line, and control logs that it could not record it."""
+    """Review note 2: a store that refuses the observations' events, as one made at version
+    100 before the way ``owner`` was admitted does, loses the events, not the approvals'
+    lines: the one whose event failed is said, control says it keeps the rest in memory
+    until it restarts, and an approval it then sees is said from there, as M2 said it."""
     state = tmp_path / "state"
-    assign(state, {"crypto": ("web",)})
+    assign(state, {"crypto": ("web", "wiki")})
     control = ControlStore(store_path(state))
     observe(control, "crypto", (), {"web": "awaiting_ceiling"}, X)
 
@@ -519,14 +520,26 @@ def test_an_approval_whose_event_cannot_be_written_is_said_all_the_same(
 
     monkeypatch.setattr(approvals, "event", refused)
     caplog.set_level(logging.INFO)
-    assert Observations(control).record("crypto", ("web",), {}, Y) == []
+    observations = Observations(control)
+    assert observations.record("crypto", ("web",), {}, Y) == []
+    observations.record("crypto", ("web",), {"wiki": "awaiting_policy"}, Y)
+    (approved,) = observations.record("crypto", ("web", "wiki"), {}, X)
+    assert (approved.server, approved.before) == ("wiki", "awaiting_policy")
     messages = [r.getMessage() for r in caplog.records]
-    assert (
+    said = [message for message in messages if "approval observed" in message]
+    assert said == [
         f"managed approval observed: crypto/web served under the policy revision {Y}, "
-        "awaiting_ceiling before" in messages
-    )
-    assert any("could not be recorded" in message for message in messages)
+        "awaiting_ceiling before",
+        f"managed approval observed: crypto/wiki served under the policy revision {X}, "
+        "awaiting_policy before",
+    ]
+    assert any("kept in memory until control restarts" in message for message in messages)
+    assert [o for o, name, _ in observations_of(control) if name == "crypto/wiki"] == []
     control.close()
+
+
+def observations_of(control: ControlStore) -> list[tuple[str, str, dict[str, object]]]:
+    return observations(ManagedRecords(control))
 
 
 def test_observations_of_a_flapping_registration_pause_for_an_hour(tmp_path: Path) -> None:

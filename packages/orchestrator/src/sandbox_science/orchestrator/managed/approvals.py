@@ -228,15 +228,43 @@ def listed(db: sqlite3.Connection) -> dict[str, frozenset[str]]:
     return {project: frozenset(servers) for project, servers in found.items()}
 
 
+def said_only(
+    memory: dict[str, Seen],
+    project: str,
+    servers: Collection[str],
+    left_out: Mapping[str, str],
+    policy: str | None,
+) -> list[Approved]:
+    """``observe``'s approvals, kept in ``memory`` alone, as M2 said them, for a store that
+    refuses the observations' events: each approval is said, and nothing is recorded."""
+    found: list[Approved] = []
+    for server in sorted({*servers, *left_out}):
+        shown = state(server, servers, left_out)
+        name = f"{project}/{server}"
+        due = change(memory.get(name), shown, policy) if shown is not None else None
+        if due is None:
+            continue
+        memory[name] = Seen(*due)
+        if due[0] == "approved":
+            found.append(Approved(project, server, policy, str(due[1]["before"]), str(shown)))
+    for approval in found:
+        said_approved(approval)
+    return found
+
+
 class Observations:
     """The registrations control reads, each recorded (``observe``) in the order read, on a
     thread of its own, so that no store write waits on the event loop. A write that fails
     is logged, and the next change of the project's registration, or control's next start,
-    tries again."""
+    tries again; a store whose events refuse the way ``owner`` (one made at version 100
+    before it was admitted) leaves them in memory until control restarts, each approval
+    still said (``said_only``)."""
 
     def __init__(self, control: ControlStore, *, clock: Clock = SYSTEM_CLOCK) -> None:
         self.control, self.clock = control, clock
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="managed-observed")
+        self._memory: dict[str, Seen] | None = None
+        """What was observed, once the store refused the events: None until then."""
 
     def __call__(
         self,
@@ -258,8 +286,19 @@ class Observations:
         left_out: Mapping[str, str],
         policy: str | None,
     ) -> list[Approved]:
+        if self._memory is not None:
+            return said_only(self._memory, project, servers, left_out, policy)
         try:
             return observe(self.control, project, servers, left_out, policy, clock=self.clock)
+        except sqlite3.IntegrityError as exc:
+            # The store's events refuse these: say them from memory from now on.
+            _log.error(
+                "the control store refuses control's observations (%s): from now on they are "
+                "kept in memory until control restarts, each approval only said",
+                exc,
+            )
+            self._memory = {}
+            return said_only(self._memory, project, servers, left_out, policy)
         except (ControlError, sqlite3.Error) as exc:
             _log.error(
                 "what %s's connector registration shows could not be recorded: %s", project, exc

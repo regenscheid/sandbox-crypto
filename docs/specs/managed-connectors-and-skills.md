@@ -1398,8 +1398,9 @@ event, then mended after its adversarial review, under these limits.
   (`policy_denied`), and none has an undo. **Version 100's own definition** now admits
   `owner` in `managed_events.way`, since versions 100 and 101 are unreleased: there is no
   migration of the lane's own. A store made at version 100 before this change keeps the
-  old check and refuses these events, which control logs at error, going on; the
-  approvals' lines are still said.
+  old check and refuses these events: control logs that at error and keeps what it
+  observes in memory until it restarts, each approval still said in its line, as M2 said
+  them, and nothing recorded.
 - **Not built:** a draft by the drafting model from the app (MC-32's second way). Control
   makes model calls only within a run's attempt (`HostLoops.model_capability`), as lane M5
   found for a fetch's pass, and the tools' descriptions and schemas a model drafts from
