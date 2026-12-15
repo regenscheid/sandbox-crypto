@@ -929,9 +929,10 @@ async def runtime_classifications_in_force(request: web.Request) -> web.Response
         raise WorkerError(ErrorKind.INVALID_REQUEST, "name one project and its servers")
     project = _identifier(request.query["project"], "project")
     servers = request.query.getall("server", [])
-    if not 1 <= len(servers) <= MAX_RUNTIME_SERVERS or len(set(servers)) != len(servers):
+    # No server reads the policy alone: a helper sandbox's owner compiles from it (MC-35).
+    if len(servers) > MAX_RUNTIME_SERVERS or len(set(servers)) != len(servers):
         raise WorkerError(
-            ErrorKind.INVALID_REQUEST, f"name 1 to {MAX_RUNTIME_SERVERS} distinct servers"
+            ErrorKind.INVALID_REQUEST, f"name at most {MAX_RUNTIME_SERVERS} distinct servers"
         )
     for server in servers:
         if not _SERVER_RE.fullmatch(server):

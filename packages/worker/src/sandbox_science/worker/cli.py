@@ -6,6 +6,7 @@ sandbox-science-worker serve --settings worker.toml [--log-level info]
 sandbox-science-worker token --out worker.token     # prints the new token's SHA-256
 sandbox-science-worker token --sha256 client.token  # the SHA-256 of an existing token
 sandbox-science-worker policy add --settings worker.toml [--project p1] policy.yaml
+sandbox-science-worker policy add --settings worker.toml --helpers helpers.yaml
 sandbox-science-worker policy check --settings worker.toml
 sandbox-science-worker environments list --settings worker.toml [--state creating]
 sandbox-science-worker environments reconcile --settings worker.toml [--no-wait] ENVIRONMENT_ID
@@ -16,7 +17,9 @@ sandbox-science-worker checkpoint plan|verify|inventory|... (checkpoint_jobs_cli
 
 ``policy add`` is the operator's way to put a project policy revision into the pool's
 policy store, where environments can then use it (D73); the worker API cannot. With
-``--project``, clients limited to that project may use the revision too (D78).
+``--project``, clients limited to that project may use the revision too (D78). With
+``--helpers``, the file must be a helper policy (``policy.helpers``), and is granted to the
+helper sandboxes' project (docs/specs/managed-connectors-and-skills.md, MC-35).
 ``policy check`` reports each project's revision in force that ``policy add`` would now
 refuse, such as one stored before a setting retired, which the store still loads.
 """
@@ -43,6 +46,8 @@ from sandbox_science.contracts import SYSTEM_CLOCK, ErrorKind, Identifier
 from sandbox_science.contracts.child_environments import ChildPhase
 from sandbox_science.contracts.logs import configure_logging
 from sandbox_science.contracts.slots import since
+from sandbox_science.policy import PolicyLoadError, parse_policy
+from sandbox_science.policy.helpers import HELPERS, helper_hosts
 from sandbox_science.policy.openshell import CompileError, compile_sandbox
 from sandbox_science.policy.store import FreshRead, StoreError
 
@@ -133,11 +138,20 @@ async def serve(settings: Settings) -> None:
         await parts.close()
 
 
-def add_policies(settings: Settings, paths: list[Path], projects: Sequence[str] = ()) -> int:
+def add_policies(
+    settings: Settings, paths: list[Path], projects: Sequence[str] = (), *, helpers: bool = False
+) -> int:
     """Store project policy revisions for environments, after compiling each to check it.
 
-    Each revision is granted to ``projects``, whose limited clients may then use it.
+    Each revision is granted to ``projects``, whose limited clients may then use it. With
+    ``helpers``, each must be a helper policy (MC-35), and is granted to ``HELPERS``, the
+    project its helper sandboxes are bound for; no other way grants to that project.
     """
+    if HELPERS in projects:
+        print(f"error: give --helpers, not --project {HELPERS}", file=sys.stderr)
+        return 1
+    if helpers:
+        projects = (*projects, HELPERS)
     openshell = settings.openshell
     if openshell is None or openshell.environments is None:
         print("error: the settings have no [openshell.environments] table", file=sys.stderr)
@@ -151,6 +165,10 @@ def add_policies(settings: Settings, paths: list[Path], projects: Sequence[str] 
     try:
         for path in paths:
             try:
+                if helpers:
+                    hosts = helper_hosts(parse_policy(path.read_bytes(), source=str(path)))
+                    listed = f"skill sources {sorted(hosts.sources)}, auth {sorted(hosts.auth)}"
+                    print(f"{path}: a helper policy: {listed}")
                 loaded = environments.store.add_policy(path.read_bytes())
                 compiled = compile_sandbox(
                     loaded,
@@ -159,7 +177,7 @@ def add_policies(settings: Settings, paths: list[Path], projects: Sequence[str] 
                     floor=environments.floor,
                     kubernetes_placement=bool(environments.settings.kubernetes),
                 )
-            except (OSError, StoreError, CompileError) as exc:
+            except (OSError, StoreError, CompileError, PolicyLoadError) as exc:
                 print(f"error: {path}: {exc}", file=sys.stderr)
                 status = 1
                 continue
@@ -568,6 +586,11 @@ def main(argv: list[str] | None = None) -> int:
         default=[],
         help="let clients limited to this project use the revisions (repeatable)",
     )
+    add_parser.add_argument(
+        "--helpers",
+        action="store_true",
+        help="a helper policy: the hosts fetch and auth sandboxes may reach (MC-35)",
+    )
     add_parser.add_argument("policies", type=Path, nargs="+")
     check_parser = policy_commands.add_parser(
         "check",
@@ -683,7 +706,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "policy" and args.policy_command == "check":
             return check_policies(settings)
         if args.command == "policy":
-            return add_policies(settings, args.policies, args.projects)
+            return add_policies(settings, args.policies, args.projects, helpers=args.helpers)
         if args.command == "captures":
             return show_captures(settings, args.clear)
         if args.command == "child-environments" and args.children_command == "list":
