@@ -368,6 +368,38 @@ def test_an_unbound_sandbox_is_refused(
     assert verdict.reason_code == "sandbox_unbound"
 
 
+@pytest.mark.parametrize("bound_for", [None, "lattice"])
+def test_a_sandbox_bound_for_another_project_than_its_config_names_is_refused(
+    middleware: PolicyMiddleware,
+    store: PolicyStore,
+    example: LoadedPolicy,
+    facts: Callable[..., HttpRequestFacts],
+    bound_for: str | None,
+) -> None:
+    """Connector sandboxes, CS-5 (F11): an MCP sandbox's binding and its compiled config
+    name one project, or nothing is decided: one bound for no project, or for another, is
+    refused before its call is classified or recorded."""
+    store.bind("sbx-connector", example.digest, project=bound_for)
+    verdict = middleware.evaluate_http(facts(tool_call(READ_TOOL), sandbox_id="sbx-connector"))
+    assert verdict.reason_code == "config_invalid"
+    assert ("no project" if bound_for is None else "project lattice") in verdict.reason
+    store.bind("sbx-connector", example.digest, project="crypto")
+    assert middleware.evaluate_http(facts(tool_call(READ_TOOL), sandbox_id="sbx-connector")).allowed
+
+
+def test_a_research_sandboxs_binding_needs_no_project(
+    middleware: PolicyMiddleware, store: PolicyStore, example: LoadedPolicy, make_facts: Any
+) -> None:
+    """A research sandbox is decided as before: its binding records no project, and its
+    config names none."""
+    store.bind("sbx-research", example.digest)
+    config = {"policy": {"name": example.policy.metadata.name, "digest": example.digest}}
+    verdict = middleware.evaluate_http(
+        make_facts(sandbox_id="sbx-research", config=config, host="example.org", path="/")
+    )
+    assert verdict.reason_code != "config_invalid"
+
+
 def test_pins_load_from_a_file(tmp_path: Path) -> None:
     path = tmp_path / "pins.json"
     path.write_text(json.dumps({SERVER: ["a"]}))

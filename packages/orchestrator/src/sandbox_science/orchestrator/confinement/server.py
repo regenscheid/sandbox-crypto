@@ -10,15 +10,25 @@ import hashlib
 import hmac
 import secrets
 import stat
-from collections.abc import AsyncGenerator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import asdict
 from functools import partial
 from pathlib import Path
+from typing import Final, Literal
 
 from aiohttp import WSCloseCode, web
-from pydantic import Field, JsonValue, ValidationError, field_validator, model_validator
+from pydantic import (
+    AwareDatetime,
+    Field,
+    JsonValue,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
+from sandbox_science.contracts import SYSTEM_CLOCK, Clock
+from sandbox_science.contracts.clock import wait_or_sleep
 from sandbox_science.contracts.logs import configure_logging
 from sandbox_science.contracts.model import Contract, Identifier
 from sandbox_science.orchestrator import deployment_scope
@@ -38,7 +48,12 @@ from sandbox_science.orchestrator.harness import (
 )
 from sandbox_science.orchestrator.jobstate import JobState
 from sandbox_science.orchestrator.mathcheck import MathChecker
-from sandbox_science.orchestrator.mcp_canaries import INTERVAL, CanaryRunner, CanaryStore
+from sandbox_science.orchestrator.mcp_canaries import (
+    INTERVAL,
+    CanaryResult,
+    CanaryRunner,
+    CanaryStore,
+)
 from sandbox_science.orchestrator.mcp_direct import WorkerRequestCheck
 from sandbox_science.orchestrator.model import DEFAULT_API
 from sandbox_science.orchestrator.model_profiles import ApiKind, Effort, ModelRole
@@ -51,11 +66,26 @@ from sandbox_science.orchestrator.skills.store import SkillStore
 from sandbox_science.orchestrator.slot_report import SlotReport
 from sandbox_science.orchestrator.worker_client import WorkerClient
 
+from . import connector_hub
 from .canaries import RuntimeSource
+from .connector_access import ConnectorAccess
 from .connector_calls import RuntimeMcpClient
+from .connector_hub import (
+    CONNECTOR_WAIT,
+    ConnectorHub,
+    ConnectorRegistration,
+    ConnectorSource,
+    ProjectConnector,
+)
 from .credentials import (
+    CONNECTOR_JOURNAL,
     JOURNAL,
+    MAX_CONNECTOR_REQUEST_BYTES,
     MAX_REQUEST_BYTES,
+    ConnectorCredentials,
+    ConnectorCredentialsRequest,
+    ConnectorFiles,
+    ConnectorUnregisterRequest,
     CredentialsError,
     CredentialsRequest,
     RefusalKind,
@@ -84,7 +114,6 @@ from .wire import (
     ListingReportRequest,
     ModelAlias,
     Ready,
-    ToolListing,
     ToolsListed,
     payload,
     typed,
@@ -103,6 +132,122 @@ class DirectAccessSettings(Contract):
     servers: tuple[Identifier, ...] = Field(min_length=1, max_length=64)
     about: dict[str, str] = Field(default_factory=dict[str, str])
     index: tuple[str, ...] | None = None
+
+
+MAX_CONNECTORS: Final = 32
+"""Projects one deployment gives connector sandboxes (docs/specs/connector-sandboxes.md,
+CS-1); a site names at most as many, 8 by default."""
+
+
+class ConnectorProject(Contract):
+    """One project's connector sandbox, as control finds its owner's registration."""
+
+    registration_file: Path
+    """The owner's registration of the project's connector: its token and servers (CS-10)."""
+    token_file: Path | None = None
+    """Where control keeps the project's current connector token when it issues them itself,
+    to the Kubernetes runtime manager (``POST /connectors/credentials`` on the manager
+    listener), and then writes ``registration_file`` too: a memory volume's file. None where
+    the owner registers the connector itself, as the host launcher does."""
+    servers: tuple[Identifier, ...] = Field(max_length=64)
+    """The servers the deployment's config names for the project, before its policy leaves
+    any out: what its runs are offered, waiting, while its connector is not registered
+    (CS-34)."""
+
+
+class ConnectorCanaries(Contract):
+    """Each connector project's canaries (CS-19): the servers its connector serves, listed
+    through it every ``interval`` seconds, the first time once the connectors have had
+    ``CONNECTOR_WAIT`` to connect."""
+
+    interval: float = Field(default=INTERVAL, ge=60, le=86400)
+
+
+class ConnectorAccessSettings(Contract):
+    """The run service's connectors on connector sandboxes (docs/specs/connector-sandboxes.md):
+    the deployment's servers, what the index says of them, the listener connectors reach
+    control on, the projects that get connectors, and their canaries."""
+
+    listen: str
+    """Control's connector listener, a port of its own (CS-9)."""
+    servers: tuple[Identifier, ...] = Field(min_length=1, max_length=64)
+    about: dict[str, str] = Field(default_factory=dict[str, str])
+    index: tuple[str, ...] | None = None
+    projects: dict[Identifier, ConnectorProject] = Field(min_length=1, max_length=MAX_CONNECTORS)
+    canaries: ConnectorCanaries | None = None
+
+    @field_validator("listen")
+    @classmethod
+    def valid_listen(cls, value: str) -> str:
+        bind_address(value)
+        return value
+
+    @model_validator(mode="after")
+    def projects_name_deployment_servers(self) -> ConnectorAccessSettings:
+        for project, entry in self.projects.items():
+            unknown = sorted(set(entry.servers) - set(self.servers))
+            if unknown:
+                raise ValueError(
+                    f"project {project}'s connector names servers the deployment does not name: "
+                    + ", ".join(unknown)
+                )
+        return self
+
+
+class CheckRequest(Contract):
+    """``POST /mcp-check``'s body: the server, and on connector sandboxes the project whose
+    connector lists it (CS-20)."""
+
+    server: Identifier
+    project: Identifier | None = None
+
+
+class FenceRequest(Contract):
+    """``POST /connectors/fence``'s body: the connector project the host launcher fenced."""
+
+    project: Identifier
+
+
+class CanaryStatus(Contract):
+    status: Literal["listed", "unavailable", "denied", "timeout"]
+    at: AwareDatetime
+    tool_count: int | None = None
+    error_kind: str | None = None
+
+
+class ServerStatus(Contract):
+    """A server of a connector project, as control finds it (CS-20): ``served`` by the
+    project's connector, ``not_in_policy`` when the project's revision in force, the floor
+    or the ceiling leaves it out, or ``connector_unavailable`` since ``since``."""
+
+    state: Literal["served", "not_in_policy", "connector_unavailable"]
+    since: AwareDatetime | None = None
+    canary: CanaryStatus | None = None
+
+
+class DrainingStatus(Contract):
+    since: AwareDatetime
+    requests: int = Field(ge=0)
+
+
+class ConnectorStatus(Contract):
+    connected: bool
+    since: AwareDatetime | None = None
+    """Since when it is connected, or since when none has been."""
+    draining: tuple[DrainingStatus, ...] = ()
+    """The superseded connections still in use, with their requests in flight."""
+
+
+class ProjectStatus(Contract):
+    connector: ConnectorStatus
+    servers: dict[Identifier, ServerStatus]
+
+
+class McpStatus(Contract):
+    """``GET /mcp-status``: each connector project's connector and the servers the
+    deployment names for it (CS-20, CS-21)."""
+
+    projects: dict[Identifier, ProjectStatus]
 
 
 class CanarySettings(Contract):
@@ -151,8 +296,10 @@ class ControlSettings(Contract):
     agent_models: tuple[ModelAlias, ...] = Field(default_factory=tuple, max_length=64)
     settings: Settings = Field(default_factory=Settings)
     direct: DirectAccessSettings | None = None
-    """The run service's connectors on the direct MCP path (D98), the only one since the
-    MCP proxy retired (2026-10-26)."""
+    """The run service's connectors on the direct MCP path (D98), made by the runtime."""
+    connectors: ConnectorAccessSettings | None = None
+    """The run service's connectors on connector sandboxes, one for each project that gets
+    them (docs/specs/connector-sandboxes.md); never with ``direct``."""
     embedding: ModelAlias | None = None
     metadata: ModelAlias | None = None
     checks: CheckSettings | None = None
@@ -164,6 +311,11 @@ class ControlSettings(Contract):
     """The SHA-256 of the workspace's token for ``POST /mcp-check``, the user's "Check
     availability" of a ``direct`` server: one listing by the runtime's client, as a canary's
     (``list_mcp_tools``). Without it, or without ``direct``, the route answers 404."""
+    fence_token_sha256_file: Path | None = None
+    """The SHA-256 of the host launcher's token for ``POST /connectors/fence``: its fence of
+    a connector project whose registration it removed or replaced reaches control at once,
+    as the runtime manager's unregister does on Kubernetes (CS-10, CS-29). Only with
+    ``connectors`` whose owner registers them itself; without it, the route answers 404."""
 
     @field_validator("listen", "manager_listen")
     @classmethod
@@ -179,6 +331,38 @@ class ControlSettings(Contract):
             raise ValueError(
                 "the provider_compaction context mode runs in the run service only, not in "
                 "the confined agent runtime"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def one_path(self) -> ControlSettings:
+        """The direct path or connector sandboxes, never both; a connector's project is one
+        of control's, its listener a port of its own (CS-9, CS-38)."""
+        connectors = self.connectors
+        if connectors is None:
+            if self.fence_token_sha256_file is not None:
+                raise ValueError("fence_token_sha256_file needs connectors")
+            return self
+        if self.direct is not None or self.canaries is not None:
+            raise ValueError("connectors replace direct and its canaries: name one path")
+        if not set(connectors.projects) <= set(self.projects):
+            raise ValueError("a connector's project is one of control's projects")
+        ports = {bind_address(self.listen)[1], bind_address(self.manager_listen)[1]}
+        if bind_address(connectors.listen)[1] in ports:
+            raise ValueError("the connector listener needs a port of its own")
+        if not loopback(connectors.listen) and self.tls is None:
+            raise ValueError("a non-loopback connector listener requires TLS")
+        issued = [entry.token_file is not None for entry in connectors.projects.values()]
+        if any(issued) and (not all(issued) or self.manager_token_sha256_file is None):
+            # Control issues the tokens to the runtime manager, or the owner registers them.
+            raise ValueError(
+                "control issues every connector project's token through the manager "
+                "listener, or none: give each a token_file, with manager_token_sha256_file"
+            )
+        if any(issued) and self.fence_token_sha256_file is not None:
+            raise ValueError(
+                "fence_token_sha256_file is for an owner that registers its connectors "
+                "itself: the runtime manager's unregister fences on its own listener"
             )
         return self
 
@@ -225,15 +409,24 @@ def _manager_app(
     lifecycle: ControlLifecycle,
     credentials: RuntimeCredentials,
     health: Callable[[web.Request], Awaitable[web.Response]],
+    connectors: ConnectorCredentials | None = None,
+    hub: ConnectorHub | None = None,
 ) -> web.Application:
-    """The runtime manager's listener: health and credential issue, nothing else."""
-    app = web.Application(client_max_size=MAX_REQUEST_BYTES)
+    """The runtime manager's listener: health and credential issue, the runtime's and, on
+    connector sandboxes, each connector project's and its unregister (CS-10), nothing
+    else."""
+    # A connector's request names its project's servers, so the listener reads more with
+    # connector sandboxes; each route keeps its own bound.
+    largest = MAX_CONNECTOR_REQUEST_BYTES if connectors is not None else MAX_REQUEST_BYTES
+    app = web.Application(client_max_size=largest)
 
     def refused(status: int, kind: RefusalKind, message: str) -> web.Response:
         body = Refused(error=kind, message=message)
         return web.json_response(body.model_dump(mode="json"), status=status)
 
-    async def issue(request: web.Request) -> web.Response:
+    async def body_of(request: web.Request, bound: int = MAX_REQUEST_BYTES) -> bytes | web.Response:
+        """The manager's request body, once its token checks, within ``bound`` bytes; a
+        refusal otherwise."""
         header = request.headers.get("Authorization", "")
         supplied = header.removeprefix("Bearer ") if header.startswith("Bearer ") else ""
         # Reread per request so the Secret can rotate; compare digests, never tokens.
@@ -243,7 +436,15 @@ def _manager_app(
         try:
             body = await request.read()
         except web.HTTPRequestEntityTooLarge:
+            body = None
+        if body is None or len(body) > bound:
             return refused(413, "invalid_request", "credentials request exceeds its byte bound")
+        return body
+
+    async def issue(request: web.Request) -> web.Response:
+        body = await body_of(request)
+        if isinstance(body, web.Response):
+            return body
         try:
             asked = CredentialsRequest.model_validate_json(body)
         except ValidationError:
@@ -256,9 +457,76 @@ def _manager_app(
             return refused(409 if error.kind == "occupied" else 410, error.kind, str(error))
         return web.json_response(issued.model_dump(mode="json"))
 
+    async def issue_connector(request: web.Request) -> web.Response:
+        """A project's connector token, never refused while a connector is connected or
+        draining: it supersedes the project's last at once (CS-10)."""
+        assert connectors is not None  # noqa: S101 - routed only with connectors
+        body = await body_of(request, MAX_CONNECTOR_REQUEST_BYTES)
+        if isinstance(body, web.Response):
+            return body
+        try:
+            asked = ConnectorCredentialsRequest.model_validate_json(body)
+        except ValidationError:
+            return refused(
+                400,
+                "invalid_request",
+                'expected {"request": "<32 hex>", "project": "<project>", "servers": [...]}',
+            )
+        if lifecycle.draining:
+            return refused(503, "unavailable", "control service is draining")
+        try:
+            issued = connectors.issue(asked.request, asked.project, asked.servers)
+        except CredentialsError as error:
+            return refused(400 if error.kind == "invalid_request" else 410, error.kind, str(error))
+        return web.json_response(issued.model_dump(mode="json"))
+
+    async def unregister_connector(request: web.Request) -> web.Response:
+        """A project unregistered, its token removed at once: its connector is down, never
+        left out by its policy, until the manager's next issue (CS-10, CS-34), and its
+        connections are superseded at once, each closing as soon as its relays in flight
+        end (CS-30)."""
+        assert connectors is not None  # noqa: S101 - routed only with connectors
+        body = await body_of(request)
+        if isinstance(body, web.Response):
+            return body
+        try:
+            asked = ConnectorUnregisterRequest.model_validate_json(body)
+        except ValidationError:
+            return refused(
+                400, "invalid_request", 'expected {"request": "<32 hex>", "project": "<project>"}'
+            )
+        if lifecycle.draining:
+            return refused(503, "unavailable", "control service is draining")
+        try:
+            connectors.unregister(asked.request, asked.project)
+        except CredentialsError as error:
+            return refused(400 if error.kind == "invalid_request" else 410, error.kind, str(error))
+        if hub is not None:
+            hub.fence(asked.project)
+        return web.json_response({"project": asked.project})
+
     app.router.add_get("/health", health)
     app.router.add_post("/runtime/credentials", issue)
+    if connectors is not None:
+        app.router.add_post("/connectors/credentials", issue_connector)
+        app.router.add_post("/connectors/unregister", unregister_connector)
     return app
+
+
+def _connector_credentials(settings: ControlSettings) -> ConnectorCredentials | None:
+    """Each connector project's token as control issues it to the runtime manager: with
+    the manager listener and connector projects that name where control keeps them."""
+    connectors = settings.connectors
+    if connectors is None or settings.manager_token_sha256_file is None:
+        return None
+    files = {
+        project: ConnectorFiles(entry.registration_file, entry.token_file, entry.servers)
+        for project, entry in connectors.projects.items()
+        if entry.token_file is not None
+    }
+    if not files:
+        return None
+    return ConnectorCredentials(settings.state_dir / CONNECTOR_JOURNAL, files)
 
 
 def create_app(settings: ControlSettings) -> web.Application:
@@ -268,6 +536,21 @@ def create_app(settings: ControlSettings) -> web.Application:
     # A new value per process lets the manager see a control restart in /health.
     instance = secrets.token_hex(16) if settings.manager_token_sha256_file else None
     runtime_seen = asyncio.Event()
+    connector_credentials = _connector_credentials(settings)
+    if connector_credentials is not None:
+        issuer = connector_credentials
+
+        async def revoke_connectors(app: web.Application) -> None:
+            # Before the connector listener accepts: a restart unregisters every project.
+            issuer.start()
+
+        app.on_startup.append(revoke_connectors)
+    hub = _connector_hub(app, settings) if settings.connectors is not None else None
+    canaries_read = (
+        CanaryStore(ControlStore(control_path(settings.state_dir), readonly=True))
+        if settings.connectors is not None and settings.connectors.canaries is not None
+        else None
+    )
 
     def status() -> dict[str, JsonValue]:
         found: dict[str, JsonValue] = dict(lifecycle.health())
@@ -409,6 +692,7 @@ def create_app(settings: ControlSettings) -> web.Application:
                     requests=WorkerRequestCheck(worker),
                     listings=listings,
                     mcp_servers=settings.direct.servers if settings.direct is not None else (),
+                    hub=hub,
                 )
                 scope = loops.model_capability
                 gateway = CallbackGateway(
@@ -425,8 +709,25 @@ def create_app(settings: ControlSettings) -> web.Application:
                     JobState(settings.state_dir, control=documents.control),
                     RunState(projects.control),
                 )
-                access = None
-                if settings.direct is not None:
+                access: McpAccess | ConnectorAccess | None = None
+                if settings.connectors is not None and hub is not None:
+                    connectors = settings.connectors
+                    # Admitted here, made by each project's own connector sandbox, which
+                    # alone holds its placeholders (docs/specs/connector-sandboxes.md).
+                    access = ConnectorAccess(
+                        loops,
+                        hub,
+                        connectors.servers,
+                        connectors.about,
+                        connectors.index,
+                        lambda project: WorkerToolClasses(
+                            worker, project, ControlGrants(documents, project)
+                        ),
+                        configured={
+                            project: entry.servers for project, entry in connectors.projects.items()
+                        },
+                    )
+                elif settings.direct is not None:
                     direct = settings.direct
                     if direct.project not in settings.projects:
                         raise ValueError("direct MCP project is outside runtime scope")
@@ -568,18 +869,14 @@ def create_app(settings: ControlSettings) -> web.Application:
                     cleanup.push_async_callback(service.close)
         return socket
 
-    checking = asyncio.Lock()
+    checking: dict[str | None, asyncio.Lock] = {}
+    """One check at a time for each project's connector, and for the runtime's client."""
     listings = RuntimeSource(lambda: lifecycle.channel if lifecycle.handshaken else None)
 
-    async def mcp_check(request: web.Request) -> web.Response:
-        """The workspace user's availability check of one ``direct`` server: one bounded
-        listing by the connected runtime's client, never a tool call, answered as its
-        outcome (``ToolsListed``) and stored nowhere. One check at a time. The token's
-        digest is read for each check, so that a Secret can rotate; while it cannot be read
-        (missing, not private, not a digest) the route answers 404, as without one."""
-        digest_file, direct = settings.check_token_sha256_file, settings.direct
-        if digest_file is None or direct is None:
-            raise web.HTTPNotFound()
+    def bearer(request: web.Request, digest_file: Path) -> None:
+        """The request's token against ``digest_file``'s digest, read at each request so that
+        a Secret can rotate; while it cannot be read (missing, not private, not a digest),
+        or the token is not its, the route answers 404, as without one."""
         header = request.headers.get("Authorization", "")
         supplied = header.removeprefix("Bearer ") if header.startswith("Bearer ") else ""
         try:
@@ -588,23 +885,100 @@ def create_app(settings: ControlSettings) -> web.Application:
             raise web.HTTPNotFound() from None
         if not hmac.compare_digest(hashlib.sha256(supplied.encode()).hexdigest(), expected):
             raise web.HTTPNotFound()
+
+    def checked(request: web.Request) -> None:
+        """The workspace's check token (``bearer``)."""
+        digest_file = settings.check_token_sha256_file
+        if digest_file is None or (settings.direct is None and hub is None):
+            raise web.HTTPNotFound()
+        bearer(request, digest_file)
+
+    async def fence_connector(request: web.Request) -> web.Response:
+        """The host launcher's fence of a connector project whose registration it removed
+        or replaced (CS-10, CS-29), with its own token: the registration is read now, and
+        each of the project's connections that does not hold the token it names is
+        superseded at once, closing as soon as its relays in flight end (CS-30), as the
+        runtime manager's unregister does on Kubernetes, rather than when a call, a canary,
+        a check or a status next asks for the project's connection. A call that comes late,
+        or again, fences nothing the registration names."""
+        digest_file = settings.fence_token_sha256_file
+        if digest_file is None or hub is None:
+            raise web.HTTPNotFound()
+        bearer(request, digest_file)
+        if request.content_length is None or request.content_length > MAX_REQUEST_BYTES:
+            raise web.HTTPBadRequest(text="a fence is one small JSON object")
+        try:
+            asked = FenceRequest.model_validate_json(await request.read())
+        except ValidationError:
+            raise web.HTTPBadRequest(text='expected {"project": "<project>"}') from None
+        if asked.project not in hub.projects:
+            raise web.HTTPNotFound(text="not a connector project")
+        hub.fence(asked.project)
+        return web.json_response({"project": asked.project})
+
+    async def mcp_check(request: web.Request) -> web.Response:
+        """The workspace user's availability check of one server: one bounded listing, never
+        a tool call, answered as its outcome (``ToolsListed``) and stored nowhere, by the
+        connected runtime's client on the direct path, or by the named project's connector
+        on connector sandboxes (CS-20). One check at a time, for each project."""
+        checked(request)
         if request.content_length is None or request.content_length > MAX_REQUEST_BYTES:
             raise web.HTTPBadRequest(text="a check is one small JSON object")
         try:
-            asked = ToolListing.model_validate_json(await request.read())
+            asked = CheckRequest.model_validate_json(await request.read())
         except ValidationError:
-            raise web.HTTPBadRequest(text='expected {"server": "<name>"}') from None
-        if asked.server not in direct.servers:
-            raise web.HTTPNotFound(text="not a configured MCP server")
-        async with checking:
-            found = await listings.list(asked.server)
+            raise web.HTTPBadRequest(
+                text='expected {"server": "<name>"}, with "project" on connector sandboxes'
+            ) from None
+        direct = settings.direct
+        if hub is not None:
+            project = asked.project
+            registration = hub.registration(project) if project in hub.projects else None
+            if project is None or registration is None or asked.server not in registration.servers:
+                raise web.HTTPNotFound(text="not a server of that project's connector")
+            async with checking.setdefault(project, asyncio.Lock()):
+                found = await hub.list_tools(project, asked.server)
+        elif direct is not None:
+            if asked.server not in direct.servers or asked.project not in (None, direct.project):
+                raise web.HTTPNotFound(text="not a configured MCP server")
+            async with checking.setdefault(None, asyncio.Lock()):
+                found = await listings.list(asked.server)
+        else:
+            raise web.HTTPNotFound()
         return web.json_response(ToolsListed.model_validate(asdict(found)).model_dump(mode="json"))
+
+    async def mcp_status(request: web.Request) -> web.Response:
+        """Each connector project's connector and the servers the deployment names for it,
+        as control finds them now (CS-20), with the check token: on connector sandboxes
+        only."""
+        checked(request)
+        connectors = settings.connectors
+        if hub is None or connectors is None:
+            raise web.HTTPNotFound()
+        # The hub's state on its own loop; only the canaries' rows are read in a thread.
+        found = hub.status()
+        registrations = {project: hub.registration(project) for project in found}
+        named = {project: entry.servers for project, entry in connectors.projects.items()}
+        reader = canaries_read
+        latest = (
+            await asyncio.to_thread(
+                lambda: {
+                    project: reader.latest_of(project, named.get(project, ())) for project in found
+                }
+            )
+            if reader is not None
+            else {}
+        )
+        status = _mcp_status(found, registrations, named, latest)
+        return web.json_response(status.model_dump(mode="json"))
 
     app.router.add_get("/health", service_health)
     app.router.add_get("/live", live)
     app.router.add_get("/ready", ready)
     app.router.add_get("/control", control)
     app.router.add_post("/mcp-check", mcp_check)
+    app.router.add_get("/mcp-status", mcp_status)
+    app.router.add_post("/connectors/fence", fence_connector)
     if settings.canaries is not None:
         _canaries(app, settings, settings.canaries, lifecycle, runtime_seen)
     _slot_reports(app, settings)
@@ -615,6 +989,13 @@ def create_app(settings: ControlSettings) -> web.Application:
         await asyncio.to_thread(deployment_scope.record, settings.state_dir, settings.projects)
 
     app.on_startup.append(record_scope)
+    if canaries_read is not None:
+        reader = canaries_read
+
+        async def close_canaries(app: web.Application) -> None:
+            reader.control.close()
+
+        app.on_cleanup.append(close_canaries)
     digest_file, generation_file = settings.manager_token_sha256_file, settings.generation_file
     if digest_file is not None and generation_file is not None:
         credentials = RuntimeCredentials(
@@ -623,7 +1004,9 @@ def create_app(settings: ControlSettings) -> web.Application:
             generation_file,
             placeholder=settings.generation,
         )
-        manager = web.AppRunner(_manager_app(digest_file, lifecycle, credentials, health))
+        manager = web.AppRunner(
+            _manager_app(digest_file, lifecycle, credentials, health, connector_credentials, hub)
+        )
 
         async def start_manager(app: web.Application) -> None:
             # Revoke before either listener accepts: a restart ends the old runtime.
@@ -640,6 +1023,140 @@ def create_app(settings: ControlSettings) -> web.Application:
         app.on_startup.append(start_manager)
         app.on_cleanup.append(stop_manager)
     return app
+
+
+def _connector_hub(app: web.Application, settings: ControlSettings) -> ConnectorHub:
+    """The connectors' hub and listener (docs/specs/connector-sandboxes.md, CS-9): it lives
+    as long as the service, beside every runtime connection, with a worker client of its
+    own for the connectors' held calls and listing reports, and runs the connector
+    projects' canaries when ``connectors.canaries`` asks."""
+    connectors = settings.connectors
+    assert connectors is not None  # noqa: S101 - called only with connectors
+    hub = ConnectorHub(
+        {project: entry.registration_file for project, entry in connectors.projects.items()},
+        image_revision=settings.image_revision,
+    )
+    listener = web.Application(client_max_size=MAX_FRAME_BYTES)
+    listener.router.add_get("/connector", hub.accept)
+    # A connection that makes no request, or a slow one, holds no socket for long.
+    runner = web.AppRunner(listener, keepalive_timeout=connector_hub.CONNECTING_SECONDS)
+    worker: WorkerClient | None = None
+    stop_canaries = asyncio.Event()
+    canaries: asyncio.Task[None] | None = None
+    control = ControlStore(control_path(settings.state_dir))
+
+    async def start(app: web.Application) -> None:
+        nonlocal worker, canaries
+        worker = WorkerClient(
+            settings.worker,
+            private_token(settings.worker_token_file),
+            ca_file=settings.worker_ca_file,
+        )
+        hub.requests, hub.listings = WorkerRequestCheck(worker), WorkerListings(worker)
+        await runner.setup()
+        host, port = bind_address(connectors.listen)
+        ssl = settings.tls.context() if settings.tls is not None else None
+        await web.TCPSite(runner, host, port, ssl_context=ssl).start()
+        if connectors.canaries is not None:
+            await asyncio.to_thread(control.initialize)
+            canaries = asyncio.create_task(
+                _project_canaries(hub, CanaryStore(control), connectors.canaries, stop_canaries)
+            )
+
+    async def stop(app: web.Application) -> None:
+        stop_canaries.set()
+        if canaries is not None:
+            canaries.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await canaries
+        # Every connector's connection first, so the listener's cleanup waits on none.
+        await hub.close()
+        await runner.cleanup()
+        if worker is not None:
+            await worker.close()
+        control.close()
+
+    app.on_startup.append(start)
+    app.on_cleanup.append(stop)
+    return hub
+
+
+async def _project_canaries(
+    hub: ConnectorHub,
+    store: CanaryStore,
+    canaries: ConnectorCanaries,
+    stop: asyncio.Event,
+    clock: Clock = SYSTEM_CLOCK,
+) -> None:
+    """Each connector project's canaries, every ``interval``, the first once the connectors
+    have had ``CONNECTOR_WAIT`` to connect: each project's registered servers listed
+    through its own connector, recorded as that project's (CS-19)."""
+    if await wait_or_sleep(clock, stop, CONNECTOR_WAIT):
+        return
+    while not stop.is_set():
+        for project in sorted(hub.projects):
+            registration = hub.registration(project)
+            if registration is None or not registration.servers:
+                continue
+            runner = CanaryRunner(
+                store,
+                ConnectorSource(hub, project),
+                registration.servers,
+                interval=canaries.interval,
+                project=project,
+            )
+            await runner.run_once()
+        if await wait_or_sleep(clock, stop, canaries.interval):
+            return
+
+
+def _mcp_status(
+    found: Mapping[str, ProjectConnector],
+    registrations: Mapping[str, ConnectorRegistration | None],
+    named: Mapping[str, Sequence[str]],
+    canaries: Mapping[str, Mapping[str, CanaryResult]],
+) -> McpStatus:
+    """What ``GET /mcp-status`` says: each connector project's connector, and each server
+    the deployment names for that project (CS-21) as the project gets it, with its latest
+    canary. A server named for other projects only is not that project's at all, so it is
+    left out rather than said to be out of its policy."""
+    projects: dict[str, ProjectStatus] = {}
+    for project, connector in found.items():
+        registration = registrations.get(project)
+        latest = canaries.get(project, {})
+        servers: dict[str, ServerStatus] = {}
+        for server in named.get(project, ()):
+            canary = latest.get(server)
+            said = (
+                CanaryStatus(
+                    status=canary.status,
+                    at=canary.at,
+                    tool_count=canary.tool_count,
+                    error_kind=canary.error_kind,
+                )
+                if canary is not None
+                else None
+            )
+            if registration is not None and server not in registration.servers:
+                servers[server] = ServerStatus(state="not_in_policy")
+            elif registration is not None and connector.connected:
+                servers[server] = ServerStatus(state="served", since=connector.since, canary=said)
+            else:
+                servers[server] = ServerStatus(
+                    state="connector_unavailable", since=connector.since, canary=said
+                )
+        projects[project] = ProjectStatus(
+            connector=ConnectorStatus(
+                connected=connector.connected,
+                since=connector.since,
+                draining=tuple(
+                    DrainingStatus(since=found.since, requests=found.requests)
+                    for found in connector.draining
+                ),
+            ),
+            servers=servers,
+        )
+    return McpStatus(projects=projects)
 
 
 def _canaries(

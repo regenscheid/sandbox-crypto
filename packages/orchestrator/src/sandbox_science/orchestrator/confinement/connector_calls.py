@@ -28,6 +28,12 @@ The runtime (``RuntimeConnectorCalls``) makes it with a ``DirectClient`` of the 
 OpenShell's native rules and the policy middleware then decide the request itself, as
 for any request of a sandbox bound to the project's revision, and the middleware records
 it with the project, session and run.
+
+On connector sandboxes (docs/specs/connector-sandboxes.md) the same side runs in each
+project's connector (``confinement.connector``) instead, one client per relay rather than
+per attempt, and the host's ``Connectors`` has a ``ConnectorMcpClient`` for the run's
+project, whose requests the hub (``confinement.connector_hub``) sends to that project's
+connector alone, and only for an attempt of that project (CS-13).
 """
 
 from __future__ import annotations
@@ -80,6 +86,28 @@ class RuntimeMcpClient:
         run: str | None = None,
     ) -> dict[str, Any]:
         return await self._loops.relay_mcp(server, method, params, session=session, run=run)
+
+
+class ConnectorMcpClient:
+    """The host's ``McpClient`` for runs of ``project`` on connector sandboxes: each request
+    goes to that project's connector alone, through the hub (``HostLoops.relay_connector``,
+    docs/specs/connector-sandboxes.md, CS-13), and only from an attempt of that project."""
+
+    def __init__(self, loops: HostLoops, project: str) -> None:
+        self._loops, self.project = loops, project
+
+    async def request(
+        self,
+        server: str,
+        method: str,
+        params: Mapping[str, object],
+        *,
+        session: str,
+        run: str | None = None,
+    ) -> dict[str, Any]:
+        return await self._loops.relay_connector(
+            self.project, server, method, params, session=session, run=run
+        )
 
 
 def failure(answer: McpFailure, confirmed: bool) -> ConnectorError:

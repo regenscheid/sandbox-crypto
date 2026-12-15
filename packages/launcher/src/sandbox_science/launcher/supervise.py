@@ -120,6 +120,9 @@ class Part:
     """An optional part exits into degraded status until explicit operator replacement."""
     restart: bool = False
     """Started again when it exits, rather than stopping the launcher."""
+    owned: bool = False
+    """An optional part whose owner watches it and acts when it stops, as the connector
+    owner does for each connector (connectors.py): nothing is said of it here."""
 
     @property
     def title(self) -> str:
@@ -352,12 +355,13 @@ class Supervisor:
             if not running.part.required and not running.part.restart:
                 running.reported = True
                 self.changed()
-                print(
-                    f"the {running.part.title} stopped; research is interrupted. "
-                    "Control and workspace remain available; use sandbox-science "
-                    "replace-orchestrator, then explicitly Resume unfinished work.",
-                    flush=True,
-                )
+                if not running.part.owned:
+                    print(
+                        f"the {running.part.title} stopped; research is interrupted. "
+                        "Control and workspace remain available; use sandbox-science "
+                        "replace-orchestrator, then explicitly Resume unfinished work.",
+                        flush=True,
+                    )
                 continue
             if not running.part.restart:
                 return (
@@ -424,11 +428,20 @@ class Supervisor:
         running = next((item for item in self.running if item.part.name == name), None)
         if running is None:
             return False
+        await self.stop_running(running)
+        return True
+
+    async def stop_running(self, running: Running) -> None:
+        """Stop one owned part by the part itself, as ``stop_part`` does by its name: a
+        connector being replaced runs beside its successor, of the same name. One the
+        launcher stopped already is left alone."""
+        if running not in self.running:
+            return
         await self._stop(running, lambda: False)
         self.running.remove(running)
-        self._stack.remove(running)
+        if running in self._stack:
+            self._stack.remove(running)
         self.changed()
-        return True
 
     async def stop(self, *, now: Callable[[], bool] = lambda: False) -> None:
         """Stop every part and take every action, the last first. ``now`` cuts each part's

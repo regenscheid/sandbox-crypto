@@ -30,7 +30,7 @@ import secrets
 import shlex
 import stat
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from cryptography import x509
 from cryptography.exceptions import InvalidSignature
@@ -46,6 +46,7 @@ from sandbox_science.policy.openshell import load_targets
 from . import direct_mcp, toml
 from .config import LauncherError, McpDirectServer, RunServiceConfig
 from .kubernetes_bundle import (
+    CONNECTOR_PORT,
     CONTROL_PORT,
     DATA,
     MANAGER,
@@ -53,6 +54,7 @@ from .kubernetes_bundle import (
     POD_NETWORK,
     PRIVATE,
     RUNTIME_CREDENTIALS,
+    anchor_claims,
     data_claim,
     volume_objects,
 )
@@ -73,6 +75,8 @@ from .kubernetes_site_config import Identity, Site
 from .orchestrator import checks, control_models, run_settings, runtime_target
 from .parts import worker_client
 from .runtime_manager.settings import (
+    ManagerAnchor,
+    ManagerConnectors,
     ManagerMcp,
     ManagerVolumes,
     RuntimeManagerSettings,
@@ -266,11 +270,71 @@ def _tls(role: str) -> dict[str, str]:
     return {"certificate": f"{PRIVATE}/{role}.crt", "private_key": f"{PRIVATE}/{role}.key"}
 
 
+def _control_connectors(bundle: BundleConfig) -> dict[str, Any]:
+    """``control.json``'s ``connectors`` (docs/specs/connector-sandboxes.md, CS-23): the
+    deployment's servers, the connector listener on the Pod network (8445, with control's
+    TLS), and each connector project, whose token control issues to the runtime manager and
+    keeps with its registration in its memory volume, beside the runtime's token."""
+    direct = bundle.mcp_direct
+    assert direct is not None  # noqa: S101 - rendered only with [mcp_direct]
+    return {
+        "listen": f"{POD_NETWORK}:{CONNECTOR_PORT}",
+        "servers": list(direct.servers),
+        "about": dict(direct.about),
+        "index": list(direct.index) if direct.index is not None else None,
+        "projects": {
+            project: {
+                "registration_file": f"{RUNTIME_CREDENTIALS}/connector-{project}.json",
+                "token_file": f"{RUNTIME_CREDENTIALS}/connector-{project}.token",
+                "servers": list(bundle.connector_servers(project)),
+            }
+            for project in bundle.connector_projects()
+        },
+        **({"canaries": {"interval": direct.canaries.interval}} if direct.canaries.enabled else {}),
+    }
+
+
 def control_settings(site: Site, bundle: BundleConfig) -> dict[str, Any]:
     """``control.json`` with the bundle's cluster bindings, and with ``[mcp_direct]`` the
-    run service's connectors on the direct path (D98)."""
+    run service's connectors on the direct path (D98), or with ``[connectors]`` on each
+    project's connector sandbox."""
     direct = bundle.mcp_direct
-    connectors = (
+    if direct is not None and bundle.connectors is not None:
+        connectors: dict[str, Any] = {
+            "connectors": _control_connectors(bundle),
+            # The workspace's token for the user's availability check and control's
+            # status, which names each project's services (CS-20).
+            "check_token_sha256_file": f"{PRIVATE}/{CHECK_DIGEST}",
+        }
+    else:
+        connectors = _direct_settings(bundle)
+    return {
+        **connectors,
+        "state_dir": f"{DATA}/control",
+        "listen": f"{POD_NETWORK}:{CONTROL_PORT}",
+        "tls": _tls("control"),
+        "worker": f"https://{_host(bundle, 'worker')}:{WORKER_PORT}",
+        "worker_token_file": f"{PRIVATE}/worker-token",
+        "worker_ca_file": f"{PRIVATE}/worker-ca.crt",
+        "runtime_token_file": f"{RUNTIME_CREDENTIALS}/runtime.token",
+        "generation": UNISSUED,
+        "generation_file": f"{DATA}/control/runtime-generation",
+        "projects": [project.id for project in site.projects],
+        **control_models(site.model, site.skills, site.runtime.revision),
+        "settings": run_settings(
+            site.model, RunServiceConfig(), site.runtime.recover_infrastructure
+        ),
+        "checks": checks(TRUSTED_NODE, TRUSTED_MATH),
+        "manager_listen": f"{POD_NETWORK}:{MANAGER_PORT}",
+        "manager_token_sha256_file": f"{PRIVATE}/runtime-manager-token.sha256",
+    }
+
+
+def _direct_settings(bundle: BundleConfig) -> dict[str, Any]:
+    """``control.json``'s ``direct`` and its canaries, with ``[mcp_direct]`` on the direct
+    path; nothing without it."""
+    direct = bundle.mcp_direct
+    return (
         {
             "direct": {
                 "project": direct.project,
@@ -294,29 +358,9 @@ def control_settings(site: Site, bundle: BundleConfig) -> dict[str, Any]:
                 else {}
             ),
         }
-        if direct is not None
+        if direct is not None and direct.project is not None
         else {}
     )
-    return {
-        **connectors,
-        "state_dir": f"{DATA}/control",
-        "listen": f"{POD_NETWORK}:{CONTROL_PORT}",
-        "tls": _tls("control"),
-        "worker": f"https://{_host(bundle, 'worker')}:{WORKER_PORT}",
-        "worker_token_file": f"{PRIVATE}/worker-token",
-        "worker_ca_file": f"{PRIVATE}/worker-ca.crt",
-        "runtime_token_file": f"{RUNTIME_CREDENTIALS}/runtime.token",
-        "generation": UNISSUED,
-        "generation_file": f"{DATA}/control/runtime-generation",
-        "projects": [project.id for project in site.projects],
-        **control_models(site.model, site.skills, site.runtime.revision),
-        "settings": run_settings(
-            site.model, RunServiceConfig(), site.runtime.recover_infrastructure
-        ),
-        "checks": checks(TRUSTED_NODE, TRUSTED_MATH),
-        "manager_listen": f"{POD_NETWORK}:{MANAGER_PORT}",
-        "manager_token_sha256_file": f"{PRIVATE}/runtime-manager-token.sha256",
-    }
 
 
 def _cache_url(site: Site, bundle: BundleConfig) -> str:
@@ -324,8 +368,27 @@ def _cache_url(site: Site, bundle: BundleConfig) -> str:
     return f"http://{_qualified(site, bundle, 'cache')}:{CACHE_PORT}"
 
 
-def _admin_hosts(site: Site) -> list[str]:
-    return list(dict.fromkeys((site.openshell.host, *site.openshell.admin_hosts)))
+def _admin_hosts(site: Site, bundle: BundleConfig) -> list[str]:
+    """The hard floor's names: the gateway's and the site's administration hosts; with
+    ``[connectors]`` control's Service too, whose connector listener (8445) no research
+    sandbox may name, as no compiled research policy does: in each spelling of its name
+    (the floor matches names without case or a trailing dot). Its address is not known
+    here: a Service's is a private one, which a research sandbox reaches only where its
+    project's policy names that address exactly and the pool ceiling admits it, since
+    wildcards and defaults never grant a non-public destination; the site's ``[openshell]
+    admin_hosts`` can add it to the floor, and 8445 takes a connector's token alone."""
+    name = f"{bundle.name}-control"
+    control = (
+        (
+            _qualified(site, bundle, "control"),
+            _host(bundle, "control"),
+            f"{name}.{bundle.namespace}",
+            name,
+        )
+        if bundle.connectors is not None
+        else ()
+    )
+    return list(dict.fromkeys((site.openshell.host, *site.openshell.admin_hosts, *control)))
 
 
 def worker_settings(site: Site, bundle: BundleConfig, digests: dict[str, str]) -> dict[str, Any]:
@@ -342,7 +405,7 @@ def worker_settings(site: Site, bundle: BundleConfig, digests: dict[str, str]) -
             "policy_store": f"{DATA}/middleware",
             "targets": f"{PRIVATE}/targets.yaml",
             "ceiling": f"{PRIVATE}/ceiling.yaml",
-            "admin_hosts": _admin_hosts(site),
+            "admin_hosts": _admin_hosts(site, bundle),
             "owner_addresses": list(bundle.network.owner_addresses),
             **site.worker.environments(),
             "profiles": {name: profile.image for name, profile in site.profiles.items()},
@@ -365,7 +428,9 @@ def worker_settings(site: Site, bundle: BundleConfig, digests: dict[str, str]) -
             worker_client(
                 name,
                 digests[name],
-                [bundle.mcp_direct.project]
+                # The manager's binds and reads for the direct path's one project, or each
+                # connector project.
+                list(_manager_projects(bundle))
                 if name == MANAGER_CLIENT and bundle.mcp_direct is not None
                 else projects,
                 # The manager only binds the runtime's sandbox: it makes no environment.
@@ -374,6 +439,15 @@ def worker_settings(site: Site, bundle: BundleConfig, digests: dict[str, str]) -
             for name in digests
         ],
     }
+
+
+def _manager_projects(bundle: BundleConfig) -> tuple[str, ...]:
+    """The projects the manager's worker client acts for: each connector project with
+    ``[connectors]``, else the direct path's one."""
+    direct = bundle.mcp_direct
+    if direct is None:
+        return ()
+    return bundle.connector_projects() if bundle.connectors is not None else direct.named()
 
 
 def middleware_settings(site: Site, bundle: BundleConfig) -> dict[str, Any]:
@@ -390,7 +464,7 @@ def middleware_settings(site: Site, bundle: BundleConfig) -> dict[str, Any]:
         "listen": f"{POD_NETWORK}:{MIDDLEWARE_PORT}",
         "state_dir": f"{DATA}/middleware",
         "ceiling": f"{PRIVATE}/ceiling.yaml",
-        "admin_hosts": _admin_hosts(site),
+        "admin_hosts": _admin_hosts(site, bundle),
         "owner_addresses": list(bundle.network.owner_addresses),
         "tls": _tls("middleware"),
         "tokens": tokens,
@@ -433,6 +507,39 @@ def _direct_servers(bundle: BundleConfig) -> dict[str, McpDirectServer]:
     }
 
 
+def connector_egress(site: Site, bundle: BundleConfig) -> dict[str, direct_mcp.DirectEgress]:
+    """With ``[connectors]``, each connector project's egress compiled from the site's
+    policy, the one every project is granted at its start, to refuse a bundle whose files
+    do not compile and to say which projects get which servers. The runtime manager
+    compiles each again at every creation of its connector sandbox, from the project's
+    policy revision in force in the cluster (``runtime_manager.connectors``)."""
+    if bundle.connectors is None or bundle.mcp_direct is None:
+        return {}
+    known = {project.id for project in site.projects}
+    unknown = [project for project in bundle.connector_projects() if project not in known]
+    if unknown:
+        raise BundleError(f"mcp_direct names connector projects not of the site: {unknown!r}")
+    try:
+        loaded = load_policy(site.worker_policy)
+    except (OSError, PolicyLoadError) as exc:
+        raise BundleError(f"the site's policy does not load: {exc}") from None
+    servers = _direct_servers(bundle)
+    found: dict[str, direct_mcp.DirectEgress] = {}
+    for project in bundle.connector_projects():
+        try:
+            found[project] = direct_mcp.compile_connector_egress(
+                policy=loaded,
+                ceiling=site.ceiling,
+                targets=site.targets,
+                project=project,
+                servers={name: servers[name] for name in bundle.connector_servers(project)},
+                python=RuntimeManagerSettings.model_fields["python"].default,
+            )
+        except LauncherError as exc:
+            raise BundleError(str(exc)) from None
+    return found
+
+
 def direct_egress(site: Site, bundle: BundleConfig) -> direct_mcp.DirectEgress | None:
     """The runtime sandbox's egress to the ``[mcp_direct]`` servers (D98), compiled from
     the site's policy, ceiling and targets as ``sandbox-science up`` compiles it, to refuse
@@ -440,7 +547,7 @@ def direct_egress(site: Site, bundle: BundleConfig) -> direct_mcp.DirectEgress |
     creation of the runtime's sandbox from the same files, which its Secret carries, with
     the project's classification revisions in force in the cluster (``runtime_manager.fence``)."""
     direct = bundle.mcp_direct
-    if direct is None:
+    if direct is None or direct.project is None or bundle.connectors is not None:
         return None
     if direct.project not in {project.id for project in site.projects}:
         raise BundleError(f"mcp_direct.project {direct.project!r} is not a site project")
@@ -462,17 +569,19 @@ def manager_settings(site: Site, bundle: BundleConfig) -> RuntimeManagerSettings
     in an OpenShell sandbox, so its control URL and its policy's hosts are fully
     qualified; the manager's own URL names the same host, which the model requires and
     which resolves from the manager's Pod as well. With ``[mcp_direct]``, the manager gets
-    its worker link, which binds the runtime's sandbox, and the direct path's files."""
+    its worker link, which binds the runtime's sandbox, and the direct path's files; with
+    ``[connectors]`` too, each connector project's connector sandbox in their place."""
     control = f"https://{_qualified(site, bundle, 'control')}"
     direct = bundle.mcp_direct
+    projects = _manager_projects(bundle)
     link = (
         WorkerLink(
             url=f"https://{_host(bundle, 'worker')}:{WORKER_PORT}",
             ca_file=Path(PRIVATE, "control-ca.crt"),  # the private CA signs both
             token_file=Path(PRIVATE, "manager-worker.token"),
-            project=direct.project,
+            project=projects[0],
         )
-        if direct is not None
+        if direct is not None and projects
         else None
     )
     mcp = (
@@ -483,7 +592,12 @@ def manager_settings(site: Site, bundle: BundleConfig) -> RuntimeManagerSettings
             servers=_direct_servers(bundle),
             providers=(direct.provider,),
         )
-        if direct is not None
+        if direct is not None and bundle.connectors is None
+        else None
+    )
+    connectors = (
+        manager_connectors(site, bundle, f"{control}:{CONNECTOR_PORT}")
+        if bundle.connectors is not None
         else None
     )
     # The runtime's workspace volumes, through the service account the bundle mounts.
@@ -505,6 +619,7 @@ def manager_settings(site: Site, bundle: BundleConfig) -> RuntimeManagerSettings
     return RuntimeManagerSettings(
         worker=link,
         mcp=mcp,
+        connectors=connectors,
         volumes=volumes,
         control_url=f"{control}:{CONTROL_PORT}",
         manager_url=f"{control}:{MANAGER_PORT}",
@@ -528,6 +643,60 @@ def manager_settings(site: Site, bundle: BundleConfig) -> RuntimeManagerSettings
         ),
         runtime=site.runtime.profile(),
         recover_infrastructure=site.runtime.recover_infrastructure,
+    )
+
+
+def _manager_document(settings: RuntimeManagerSettings) -> dict[str, Any]:
+    """``runtime-manager.json`` as written: without ``[connectors]`` none of their keys, so
+    that the direct path's file is the one an earlier manager reads too."""
+    document = settings.model_dump(mode="json")
+    if document.get("connectors") is None:
+        document.pop("connectors", None)
+    mcp = document.get("mcp")
+    for server in cast(dict[str, dict[str, Any]], mcp["servers"] if mcp else {}).values():
+        if server.get("projects") is None:
+            server.pop("projects", None)
+    return document
+
+
+def manager_connectors(site: Site, bundle: BundleConfig, url: str) -> ManagerConnectors:
+    """``runtime-manager.json``'s ``connectors``: control's connector listener as a connector
+    reaches it, each connector project's servers, the files each fence is compiled with
+    beside the project's revisions in force, the provider, the connectors' Kata placement
+    (the runtime's class and node labels unless ``[connectors]`` names its own) and sizes,
+    and each connector project's two anchor claims, which its connectors mount in turn."""
+    configured, direct = bundle.connectors, bundle.mcp_direct
+    assert configured is not None  # noqa: S101 - with [connectors]
+    assert direct is not None  # noqa: S101 - which needs [mcp_direct]
+    runtime = site.runtime.profile()
+    selector = configured.node_selector
+    placement = runtime.model_copy(
+        update={
+            "runtime_class_name": configured.runtime_class_name or runtime.runtime_class_name,
+            "node_selector": (
+                {**selector, "kubernetes.io/arch": "amd64"}
+                if selector is not None
+                else runtime.node_selector
+            ),
+            "requests": configured.requests,
+            "limits": configured.limits,
+        }
+    )
+    try:
+        checked = type(runtime).model_validate(placement.model_dump())
+    except ValueError as exc:
+        raise BundleError(f"the connector sandboxes' placement is invalid: {exc}") from None
+    return ManagerConnectors(
+        url=url,
+        projects={
+            project: bundle.connector_servers(project) for project in bundle.connector_projects()
+        },
+        servers=_direct_servers(bundle),
+        ceiling_file=Path(PRIVATE, "agent-mcp-ceiling.yaml"),
+        targets_file=Path(PRIVATE, "agent-mcp-targets.yaml"),
+        providers=(direct.provider,),
+        placement=checked,
+        anchor=ManagerAnchor(claims=anchor_claims(bundle)),
     )
 
 
@@ -595,7 +764,11 @@ def _forward_auth_secret(site: Site, bundle: BundleConfig) -> dict[str, bytes]:
 def site_notices(site: Site, bundle: BundleConfig) -> tuple[str, ...]:
     """What a valid site gives some projects and not others, in plain words: with
     ``[mcp_direct]``, the connectors reach the runs of its one project alone, since the
-    runtime's sandbox is bound to that project's policy revision (D98)."""
+    runtime's sandbox is bound to that project's policy revision (D98); with
+    ``[connectors]``, which projects get which servers under the site's policy, and an
+    older ``project`` read as ``projects``."""
+    if bundle.connectors is not None:
+        return _connector_notices(site, bundle)
     direct = bundle.mcp_direct
     others = [project.id for project in site.projects if direct and project.id != direct.project]
     if direct is None or not others:
@@ -605,6 +778,41 @@ def site_notices(site: Site, bundle: BundleConfig) -> tuple[str, ...]:
         f"the runs of {', '.join(others)} have no connector tools "
         "(docs/KUBERNETES-BUNDLE.md#the-direct-mcp-path-opt-in)",
     )
+
+
+def _connector_notices(site: Site, bundle: BundleConfig) -> tuple[str, ...]:
+    found: list[str] = []
+    notice = bundle.connector_notice()
+    if notice is not None:
+        found.append(notice)
+    for project, egress in connector_egress(site, bundle).items():
+        if egress.servers:
+            found.append(
+                f"[connectors] gives project {project} a connector sandbox with "
+                f"{', '.join(sorted(egress.servers))} under the site's policy; its revision in "
+                "force in the cluster decides each call"
+            )
+        else:
+            found.append(
+                f"[connectors] gives project {project} no connector sandbox: the site's policy, "
+                "the floor or the pool ceiling leaves every server out"
+            )
+        found.extend(f"project {project}'s connector: {warning}" for warning in egress.warnings())
+    named = set(bundle.connector_projects())
+    others = [project.id for project in site.projects if project.id not in named]
+    if others:
+        found.append(
+            f"the runs of {', '.join(others)} have no connector tools: mcp_direct.projects does "
+            "not name them (docs/KUBERNETES-BUNDLE.md#connector-sandboxes-opt-in)"
+        )
+    if bundle.runtime_manager.volumes is None:
+        found.append(
+            "[connectors] without [runtime_manager.volumes]: nothing would notice an OpenShell "
+            "that gave connector sandboxes workspace claims of their own again, one for each "
+            "replacement; the volumes section's looks flag any (docs/KUBERNETES-BUNDLE.md"
+            "#the-runtimes-workspace-volumes)"
+        )
+    return tuple(found)
 
 
 def plan(site: Site, bundle: BundleConfig) -> dict[str, bytes]:
@@ -619,11 +827,14 @@ def plan(site: Site, bundle: BundleConfig) -> dict[str, bytes]:
     }
     tokens = {name: _token() for name in ("harness", "workspace", "pool", "manager")}
     digests = {name: _digest(tokens[name]) for name in ("harness", "workspace")}
-    egress = direct_egress(site, bundle)
+    # Refuse a bundle whose direct path, or any connector project's fence, does not compile.
+    direct_egress(site, bundle)
+    connector_egress(site, bundle)
     check: dict[str, dict[str, bytes]] = {"control": {}, "workspace": {}}
-    if egress is not None:
+    if bundle.mcp_direct is not None:
         tokens[MANAGER_WORKER_TOKEN] = _token()
         digests[MANAGER_CLIENT] = _digest(tokens[MANAGER_WORKER_TOKEN])
+    if bundle.mcp_direct is not None:
         token = _token()
         check = {
             "control": {CHECK_DIGEST: _digest(token).encode()},
@@ -660,7 +871,7 @@ def plan(site: Site, bundle: BundleConfig) -> dict[str, bytes]:
             "middleware.key": certificates["middleware"][1],
         },
         MANAGER: {
-            "runtime-manager.json": _json(manager_settings(site, bundle).model_dump(mode="json")),
+            "runtime-manager.json": _json(_manager_document(manager_settings(site, bundle))),
             "control-models.json": _json(models),
             "manager-control.token": tokens["manager"].encode(),
             "model.key": _read(site.model.api_key_file, private=True),
@@ -673,7 +884,7 @@ def plan(site: Site, bundle: BundleConfig) -> dict[str, bytes]:
                     "agent-mcp-ceiling.yaml": _read(site.ceiling),
                     "agent-mcp-targets.yaml": _read(site.targets),
                 }
-                if egress is not None
+                if bundle.mcp_direct is not None
                 else {}
             ),
         },
@@ -953,9 +1164,27 @@ def _readme(site: Site, bundle: BundleConfig) -> str:
         else ""
     )
     direct = bundle.mcp_direct
+    sandbox_namespace = bundle.sandboxes.namespace if bundle.sandboxes is not None else ""
+    where = (
+        "Each project of `mcp_direct.projects` gets a connector sandbox of its own\n"
+        "  (`[connectors]`), which the runtime manager makes with one of the project's\n"
+        "  two anchor claims mounted (`<name>-anchor-<10 hex>-a` and `-b`, labelled\n"
+        "  `sandbox-science.io/connector-project`), which the bundle renders: apply it\n"
+        "  before the manager starts. At its first start with connectors the manager\n"
+        "  replaces a runtime sandbox the direct path made, which holds its provider and\n"
+        "  MCP endpoints. A project dropped from `mcp_direct.projects` loses its connector\n"
+        "  sandboxes at the manager's next start, but not its claims, which `kubectl\n"
+        "  apply` never prunes: delete them then with\n"
+        f"  `kubectl -n {sandbox_namespace} delete pvc -l "
+        "sandbox-science.io/connector-project=<project>,"
+        f"sandbox-science.io/connector-namespace={bundle.namespace}`.\n"
+        "  The agent's connector calls go through them"
+        if bundle.connectors is not None
+        else "The agent's connector calls take the direct path (`[mcp_direct]`, D98) for\n"
+        f"  project `{direct.project if direct is not None else ''}`"
+    )
     mcp = (
-        "The agent's connector calls take the direct path (`[mcp_direct]`, D98) for\n"
-        f"  project `{direct.project}`:\n"
+        f"{where}:\n"
         f"  before the bundle's manager starts, create the Secret `{direct.provider_secret}`\n"
         "  from the provider's env file (`CF_ACCESS_CLIENT_ID=` and\n"
         "  `CF_ACCESS_CLIENT_SECRET=` lines), which its init container registers as the\n"
@@ -965,8 +1194,17 @@ def _readme(site: Site, bundle: BundleConfig) -> str:
         f"  kubectl -n {ns} create secret generic {direct.provider_secret} \\\n"
         "    --from-env-file=<path>\n"
         f"  {fence}\n\n"
-        "  The middleware's `mcp_listings` is on. The site's policy was compiled into the\n"
-        "  manager's Secret: after a new policy revision, generate the Secrets anew.\n"
+        + (
+            "  The middleware's `mcp_listings` is on. The provider is created when the\n"
+            "  gateway lacks it, and updated only after `sandbox-science-runtime-manager\n"
+            "  request refresh-provider` and a restart of the manager's Pod.\n"
+            if bundle.connectors is not None
+            else (
+                "  The middleware's `mcp_listings` is on. The site's policy was compiled into "
+                "the\n  manager's Secret: after a new policy revision, generate the Secrets "
+                "anew.\n"
+            )
+        )
         if direct is not None
         else "No MCP servers are configured (`[mcp_direct]`): the agent has no connectors.\n"
     )

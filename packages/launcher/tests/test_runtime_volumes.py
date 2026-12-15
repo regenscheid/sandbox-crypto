@@ -312,6 +312,36 @@ def test_volumes_that_are_not_the_runtimes_are_never_touched(tmp_path: Path) -> 
     assert not report.kept
 
 
+def test_a_connector_sandboxs_workspace_claim_is_an_error_and_never_touched(
+    tmp_path: Path,
+) -> None:
+    """A connector sandbox mounts its anchor claim, so OpenShell gives it no workspace claim
+    of its own (docs/specs/connector-sandboxes.md, CS-39): a look that finds one, of any
+    workspace, flags it as an error in its report, its log and the status note, and leaves
+    it as it is, being no runtime volume."""
+    cluster = FakeCluster()
+    with_current(cluster)
+    stray = cluster.volume("ss-conn-0123456789", claimed=True, created=stamp(1))
+    other = cluster.volume("ss-conn-abcdefabcd", claimed=True, workspace="team-b")
+    volumes = Volumes(tmp_path, cluster, keep=0)
+    volumes.recorded()
+    report = volumes.make().run(CURRENT, delete=True)
+    claims = (
+        cluster.pvs[other]["spec"]["claimRef"]["name"],
+        cluster.pvs[stray]["spec"]["claimRef"]["name"],
+    )
+    assert report.connector_claims == tuple(sorted(claims))
+    assert {stray, other} <= cluster.left()
+    assert cluster.sent == []
+    said = attention(report)
+    assert said is not None
+    assert said.startswith("error: OpenShell gave connector sandboxes workspace claims")
+    assert all(claim in said for claim in claims)
+    assert any(line.startswith("error: connector sandboxes have") for line in volumes.said)
+    # A runtime volume's claim and a research one's are no connector's.
+    assert all("--ss-conn-" in claim for claim in report.connector_claims)
+
+
 def test_the_current_runtimes_volume_and_the_kept_one_are_never_deleted(tmp_path: Path) -> None:
     cluster = FakeCluster()
     current = with_current(cluster)

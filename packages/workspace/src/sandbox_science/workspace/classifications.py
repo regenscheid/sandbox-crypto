@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: MIT
 """The classification review view's routes (D96; workspace browsers, CL-1 to CL-6).
 
-Each configured MCP service's classification in force, the drafts ``classify-draft`` wrote
-for the project, accepting a draft (edited or not) and re-accepting a server's tool list
-after drift. The worker holds all of it: the workspace reaches its operator routes with
-its own operator client, passes the worker's JSON through and never parses a draft's
-YAML (the worker checks it as the loader checks a file). A worker refusal answers as the
-workspace's error; viewing calls no tool and grants nothing.
+The classification in force of each MCP service named for the project (``mcp_services``),
+the drafts ``classify-draft`` wrote for the project, accepting a draft (edited or not) and
+re-accepting a server's tool list after drift. The worker holds all of it: the workspace
+reaches its operator routes with its own operator client, passes the worker's JSON through
+and never parses a draft's YAML (the worker checks it as the loader checks a file). A
+worker refusal answers as the workspace's error; viewing calls no tool and grants nothing.
 
 Routes (``…`` is ``/api/v0/projects/{project}``):
 
-- ``GET …/classifications``: every configured service's classification in force.
+- ``GET …/classifications``: each of the project's services' classification in force.
 - ``GET …/mcp-services/{server}/classification``: one service's, with ``project``.
 - ``GET …/mcp-services/{server}/classification/drafts``: its drafts.
 - ``POST …/mcp-services/{server}/classification/drafts/{draft}/accept`` with
@@ -23,7 +23,9 @@ Routes (``…`` is ``/api/v0/projects/{project}``):
   worker's ``X-Classification-*`` headers, to check in.
 
 Accepting a draft and re-accepting after drift are admin-only actions (identity.py, D104):
-with an admin group configured, only its members may take them.
+with an admin group configured, only its members may take them. While control cannot be
+asked which services the project gets, every route answers that it cannot (503), as the
+check and the settings do, rather than that the project has none.
 
 A write's ``operation_id`` goes to the worker, which keeps the receipt: the same request
 again answers the first result; another request under that ID is a conflict, which the
@@ -54,7 +56,7 @@ from sandbox_science.orchestrator.worker_client import ClassificationExport, Wor
 
 from .context import CONTEXT, identifier, json_answer, json_body, no_query
 from .identity import require_admin
-from .mcp_services import CONFIGURATION, Configuration
+from .mcp_services import UNKNOWN, project_services
 from .requests import dumps
 
 PROJECT: Final = "/api/v0/projects/{project}"
@@ -162,18 +164,20 @@ def _source(request: web.Request) -> ClassificationSource:
     return found
 
 
-def _configured(request: web.Request, project: str) -> frozenset[str]:
-    config = request.app.get(CONFIGURATION, Configuration())
-    if config.project != project:
-        return frozenset()
-    return frozenset(item.name for item in config.services)
+async def _configured(request: web.Request, project: str) -> frozenset[str]:
+    """The services named for the project (``mcp_services.project_services``); 503 while
+    control cannot be asked which they are."""
+    found = await project_services(request, project)
+    if found.path == "unknown":
+        raise ProjectError(ErrorKind.UNAVAILABLE, UNKNOWN)
+    return frozenset(item.name for item in found.services)
 
 
 async def _service(request: web.Request) -> tuple[str, str]:
     """The path's project, which must exist, and its configured server; else 404."""
     project, server = identifier(request, "project"), identifier(request, "server")
     await asyncio.to_thread(request.app[CONTEXT].projects.get, project)
-    if server not in _configured(request, project):
+    if server not in await _configured(request, project):
         raise ProjectError(ErrorKind.NOT_FOUND, "configured MCP service was not found")
     return project, server
 
@@ -220,7 +224,7 @@ async def project_classifications(request: web.Request) -> web.Response:
     no_query(request, "classification listing")
     project = identifier(request, "project")
     await asyncio.to_thread(request.app[CONTEXT].projects.get, project)
-    configured = _configured(request, project)
+    configured = await _configured(request, project)
     found: list[dict[str, object]] = []
     if configured:
         listed = await _read(request, _source(request).classifications(project))

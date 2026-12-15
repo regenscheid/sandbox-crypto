@@ -486,12 +486,14 @@ def test_a_private_write_is_synced_before_its_rename_and_its_directory_after(
     assert after == '{"name": "ss-orch-0123456789", "id": null}\n'
 
 
-def test_the_workspace_gets_the_direct_paths_services_and_its_check(
+def test_the_workspace_gets_the_deployments_services_and_controls_routes(
     make_config: Any, commands: Path, tmp_path: Path
 ) -> None:
-    """With [mcp_direct] (D98), the workspace shows the configured servers and asks the
-    control service, with a token of its own, for the user's availability check; no MCP
-    proxy part is needed, made or started (it retired on 2026-10-26)."""
+    """With [mcp_direct] (D98), the workspace gets the deployment's servers with their
+    purposes, and control's check and status routes with a token of its own, whose digest
+    control holds: control's status names each project's services (CS-20, CS-24 of
+    docs/specs/connector-sandboxes.md), so the workspace is told no project. No MCP proxy
+    part is needed, made or started (it retired on 2026-10-26)."""
 
     from .test_direct_mcp import direct_files
 
@@ -509,8 +511,8 @@ def test_the_workspace_gets_the_direct_paths_services_and_its_check(
     layout = parts.prepare(config)
     assert not layout.mcp.exists()  # nothing of the retired proxy's is made
     workspace = parts.workspace_argv(config, layout)
-    assert workspace[workspace.index("--mcp-project") :] == [
-        "--mcp-project", "crypto",
+    assert "--mcp-project" not in workspace
+    assert workspace[workspace.index("--mcp-service") :] == [
         "--mcp-service", "crypto-research-mcp=the portal",
         "--mcp-check", "http://127.0.0.1:8202",
         "--mcp-check-token-file", str(layout.token("workspace-control")),
@@ -535,6 +537,32 @@ def test_the_workspace_gets_the_direct_paths_services_and_its_check(
     ):
         with pytest.raises(LauncherError):
             load_config(make_config({"mcp_direct": {**direct, **wrong}}))
+
+
+def test_the_workspace_gets_every_server_whichever_projects_it_is_named_for(
+    make_config: Any, commands: Path, tmp_path: Path
+) -> None:
+    """Two connector projects, a server narrowed to one of them: the workspace is given the
+    deployment's servers once each, and control's status says which each project gets."""
+    from .test_direct_mcp import direct_files
+
+    direct_files(tmp_path)
+    projects = [
+        {"id": "crypto", "profile": "minimal", "sessions": ["main"]},
+        {"id": "lattice", "profile": "minimal", "sessions": ["main"]},
+    ]
+    direct = {
+        "projects": ["crypto", "lattice"],
+        "servers": {"crypto-research-mcp": {}, "notes": {"projects": ["lattice"]}},
+        "about": {"notes": "Lattice notes"},
+    }
+    config = load_config(
+        make_config({"bin_dir": str(commands), "projects": projects, "mcp_direct": direct})
+    )
+    workspace = parts.workspace_argv(config, parts.prepare(config))
+    assert "--mcp-project" not in workspace
+    named = [workspace[at + 1] for at, flag in enumerate(workspace) if flag == "--mcp-service"]
+    assert named == ["crypto-research-mcp=", "notes=Lattice notes"]
 
 
 def test_without_mcp_the_workspace_shows_no_services(make_config: Any, commands: Path) -> None:

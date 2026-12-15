@@ -34,6 +34,7 @@ from .kubernetes_config import (
     RuntimeVolumes,
     Secret,
     Service,
+    anchor_digest,
     projected_files,
 )
 
@@ -65,6 +66,20 @@ LOOPBACK = "127.0.0.1"
 POD_NETWORK = "0.0.0.0"  # noqa: S104 - every interface of the Pod, only behind the ingress
 CONTROL_PORT = 8443
 MANAGER_PORT = 8444
+CONNECTOR_PORT = 8445
+"""Control's connector listener, which only connector sandboxes' policies name
+(docs/specs/connector-sandboxes.md, CS-9)."""
+ANCHOR = "anchor"
+"""The infix of the connector sandboxes' anchor claims in the sandbox namespace."""
+ANCHOR_PROJECT = "sandbox-science.io/connector-project"
+"""The label naming the connector project an anchor claim is for, for the operator."""
+ANCHOR_NAMESPACE = "sandbox-science.io/connector-namespace"
+"""The label naming the bundle's namespace an anchor claim is of: two instances may share a
+sandbox namespace, and the operator deletes a project's claims by both labels."""
+ATTACHABLE = "openshell.ai/sandbox-attachable"
+ATTACHABLE_WORKSPACE = "openshell.ai/sandbox-attachable-workspace"
+"""The labels OpenShell's resource admission requires of a claim a sandbox's driver config
+names: attachable, and for which OpenShell workspace."""
 SETTINGS_ENV = "SANDBOX_SCIENCE_RUNTIME_MANAGER_SETTINGS"
 APPLICATION = "sandbox-science"
 APPLICATION_LABEL = "app.kubernetes.io/name"
@@ -115,6 +130,12 @@ PROVIDER_KEYS = ("CF_ACCESS_CLIENT_ID", "CF_ACCESS_CLIENT_SECRET")
 """The provider Secret's keys the registering init container gets (``access_provider.KEYS``)."""
 REGISTER_PROVIDER = "register-mcp-provider"
 """The manager Pod's init container that registers the direct path's provider (D98)."""
+PROVIDER_SUBPATH = "runtime/provider"
+"""The directory of the manager's PVC that holds its ``request refresh-provider`` alone,
+in its state directory (``runtime_manager.records.PROVIDER_REFRESH``)."""
+PROVIDER_DIRECTORY = f"{DATA}/{PROVIDER_SUBPATH}"
+PROVIDER_REFRESH = f"{PROVIDER_DIRECTORY}/provider-refresh.json"
+"""The manager's ``request refresh-provider``, which that init container answers."""
 _INIT = Capacity(
     cpu_request_millis=50, cpu_limit_millis=100, memory_request_mib=32, memory_limit_mib=128
 )
@@ -247,10 +268,20 @@ def _policies(config: BundleConfig) -> list[dict[str, object]]:
             )
             if config.mcp_direct is not None:
                 # The workspace asks control, in its own Pod, by control's Service name
-                # for the user's availability check (D98).
+                # for the user's availability check (D98) and its status (CS-20).
                 own = {"podSelector": {"matchLabels": _labels(config, "app")}}
                 ingress.append({"from": [own], "ports": _ports(CONTROL_PORT)})
                 egress.append({"to": [own], "ports": _ports(CONTROL_PORT)})
+            if config.connectors is not None:
+                # Control's connector listener, from the supervisors whose sandboxes'
+                # traffic it is: only connector sandboxes' policies name it, and a
+                # connection needs its project's registered token (CS-9).
+                ingress.append(
+                    {
+                        "from": [_peer(peer) for peer in network.runtimes],
+                        "ports": _ports(CONNECTOR_PORT),
+                    }
+                )
         else:
             # The gateway connects to each registered middleware at startup and exits if
             # it cannot; the supervisors call it for every request they decide.
@@ -531,10 +562,16 @@ def _register_provider(config: BundleConfig, image: str) -> dict[str, object]:
     """The manager Pod's init container that registers the direct path's provider with the
     gateway from the operator's Secret, before the manager creates a sandbox it attaches
     to (D98). The Secret's two keys are this container's environment alone
-    (``access_provider --from-environment``); the manager never sees them."""
+    (``access_provider --from-environment``); the manager never sees them. With
+    ``[connectors]`` it creates a provider the gateway lacks, and updates an existing one
+    only on the manager's ``request refresh-provider``, a marker in a directory of the
+    manager's PVC that is all of the PVC it mounts (``--refresh-marker``): an update
+    disconnects every sandbox the provider is attached to (docs/specs/connector-sandboxes.md,
+    CS-31). Without them it creates or updates the provider at each start of the Pod."""
     direct = config.mcp_direct
     assert direct is not None  # noqa: S101 - rendered only with [mcp_direct]
     environment = {"HOME": "/tmp", "XDG_CONFIG_HOME": XDG, **LOG_FORMAT}  # noqa: S108
+    marker = config.connectors is not None
     return {
         "name": REGISTER_PROVIDER,
         "image": image,
@@ -546,6 +583,7 @@ def _register_provider(config: BundleConfig, image: str) -> dict[str, object]:
             OPENSHELL_CLI,
             "--provider",
             direct.provider,
+            *(("--refresh-marker", PROVIDER_REFRESH) if marker else ()),
         ],
         # Only the provider's two keys, never whatever else the Secret holds.
         "env": [
@@ -563,8 +601,75 @@ def _register_provider(config: BundleConfig, image: str) -> dict[str, object]:
         "volumeMounts": [
             {"name": f"{MANAGER}-credentials", "mountPath": PRIVATE, "readOnly": True},
             {"name": f"{MANAGER}-scratch", "mountPath": "/tmp"},  # noqa: S108
+            # The directory of the refresh the manager asked for, and nothing else of its.
+            *(
+                ({"name": "data", "mountPath": PROVIDER_DIRECTORY, "subPath": PROVIDER_SUBPATH},)
+                if marker
+                else ()
+            ),
         ],
     }
+
+
+def _anchor_suffixes(config: BundleConfig, project: str) -> tuple[str, str]:
+    # Project names may hold capitals, dots and underscores, which a claim's name may not.
+    connectors = config.connectors
+    anchor = connectors.anchor if connectors is not None else None
+    workspace = anchor.openshell_workspace if anchor is not None else ""
+    digest = anchor_digest(config.namespace, workspace, project)
+    return (f"{ANCHOR}-{digest}-a", f"{ANCHOR}-{digest}-b")
+
+
+def anchor_claims(config: BundleConfig) -> dict[str, tuple[str, str]]:
+    """Each connector project's two anchor claims' names, in the sandbox namespace."""
+    return {
+        project: cast(
+            tuple[str, str],
+            tuple(f"{config.name}-{suffix}" for suffix in _anchor_suffixes(config, project)),
+        )
+        for project in config.connector_projects()
+    }
+
+
+def _anchor_claims(config: BundleConfig) -> list[dict[str, object]]:
+    """With ``[connectors]``, the ready-made claims connector sandboxes mount read-only
+    under ``/sandbox``, so that OpenShell gives none a workspace claim of its own: two for
+    each connector project, which its connectors mount in turn, in the sandbox namespace,
+    small, read-write-once, in the configured class (by default the cluster's), and
+    labelled attachable for the instance's OpenShell workspace, as OpenShell's resource
+    admission requires of a claim a sandbox names (docs/specs/connector-sandboxes.md,
+    CS-39). The runtime manager never creates or deletes them."""
+    connectors, sandboxes = config.connectors, config.sandboxes
+    if connectors is None or connectors.anchor is None or sandboxes is None:
+        return []
+    anchor = connectors.anchor
+    spec: dict[str, object] = {
+        "accessModes": ["ReadWriteOnce"],
+        "volumeMode": "Filesystem",
+        "resources": {"requests": {"storage": anchor.size}},
+    }
+    if anchor.storage_class is not None:
+        spec["storageClassName"] = anchor.storage_class
+    claims: list[dict[str, object]] = []
+    for project in config.connector_projects():
+        for suffix in _anchor_suffixes(config, project):
+            claim = _object(
+                config,
+                "PersistentVolumeClaim",
+                suffix,
+                namespace=sandboxes.namespace,
+                spec=dict(spec),
+            )
+            metadata = cast(dict[str, object], claim["metadata"])
+            metadata["labels"] = {
+                **cast(dict[str, str], metadata["labels"]),
+                ANCHOR_PROJECT: project,
+                ANCHOR_NAMESPACE: config.namespace,
+                ATTACHABLE: "true",
+                ATTACHABLE_WORKSPACE: anchor.openshell_workspace,
+            }
+            claims.append(claim)
+    return claims
 
 
 def _command(config: BundleConfig, name: str) -> list[str]:
@@ -652,15 +757,17 @@ def _command(config: BundleConfig, name: str) -> list[str]:
 
 
 def _mcp_services(config: BundleConfig) -> list[str]:
-    """With ``[mcp_direct]``, the workspace's MCP services view (D98): the project's
-    configured servers with their purposes, and the user's "Check availability", which
-    asks control (``POST /mcp-check``) with the workspace's own token, as ``sandbox-science
-    up`` wires it. Control is in the same Pod but reached by its Service name, which its
-    certificate names, signed by the site's private CA (the workspace's ``worker-ca.crt``)."""
-    direct = config.mcp_direct
-    if direct is None:
+    """With ``[mcp_direct]``, the workspace's MCP services view (D98): the servers with
+    their purposes, and control's routes, the user's "Check availability" (``POST
+    /mcp-check``) and with ``[connectors]`` control's status (``GET /mcp-status``), which
+    names each project's services (CS-20), asked with the workspace's own token, as
+    ``sandbox-science up`` wires them. Control is in the same Pod but reached by its Service
+    name, which its certificate names, signed by the site's private CA (the workspace's
+    ``worker-ca.crt``). The direct path's one project is named (``--mcp-project``)."""
+    direct, shown = config.mcp_direct, config.mcp_project()
+    if direct is None or shown is None:
         return []
-    arguments = ["--mcp-project", direct.project]
+    arguments = ["--mcp-project", shown] if config.connectors is None else []
     for server in direct.servers:
         arguments += ["--mcp-service", f"{server}={direct.about.get(server, '')}"]
     return [
@@ -780,6 +887,10 @@ def _container(
             {"name": "control", "containerPort": CONTROL_PORT, "protocol": "TCP"},
             {"name": "manager", "containerPort": MANAGER_PORT, "protocol": "TCP"},
         ]
+        if config.connectors is not None:
+            result["ports"].append(
+                {"name": "connector", "containerPort": CONNECTOR_PORT, "protocol": "TCP"}
+            )
         probe = {"httpGet": {"path": "/ready", "port": CONTROL_PORT, "scheme": "HTTPS"}}
         result["livenessProbe"] = {
             "httpGet": {"path": "/live", "port": CONTROL_PORT, "scheme": "HTTPS"},
@@ -1226,11 +1337,15 @@ def alert_rules(config: BundleConfig, alerts: Alerts) -> dict[str, object]:
         rule(
             ALERTS[1],
             f"sum by (service, kind) (count_over_time({manager} {_event('runtime_manager_note')}"
-            ' | json kind="kind" | kind=~"gateway_unreachable|control_unreachable" [8m])) > 0',
+            ' | json kind="kind" | kind=~"gateway_unreachable|control_unreachable|'
+            'connector_waiting" [8m])) > 0',
             "the runtime manager has noted {{ $labels.kind }} for over 10 minutes",
-            "The runtime manager has noted gateway_unreachable or control_unreachable "
-            "continuously for 10 minutes: it logs the note when it starts and every 5 "
-            "minutes while it holds. It takes no automatic action meanwhile.",
+            "The runtime manager has noted gateway_unreachable, control_unreachable or "
+            "connector_waiting continuously for 10 minutes: it logs the note when it starts "
+            "and every 5 minutes while it holds. It takes no automatic action meanwhile: "
+            "connector_waiting is a project's connector waiting for the worker, which does "
+            "not answer the manager's calls for the project, refuses them or answers what "
+            "the manager cannot use.",
             severity="critical",
             hold="10m",
         ),
@@ -1391,7 +1506,15 @@ def render(config: BundleConfig) -> dict[str, object]:
         _deployment(config, "app"),
         _deployment(config, "pool"),
         _deployment(config, MANAGER),
-        _service(config, "app", "control", ("control", CONTROL_PORT), ("manager", MANAGER_PORT)),
+        _service(
+            config,
+            "app",
+            "control",
+            ("control", CONTROL_PORT),
+            ("manager", MANAGER_PORT),
+            *((("connector", CONNECTOR_PORT),) if config.connectors is not None else ()),
+        ),
+        *_anchor_claims(config),
         _service(config, "pool", "worker", ("worker", 8100)),
         _service(config, "pool", "middleware", ("middleware", 50051)),
     ]

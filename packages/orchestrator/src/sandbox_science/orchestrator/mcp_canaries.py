@@ -18,7 +18,10 @@ down from the start is noticed. The runner prunes each server's rows to
 
 The control service's runner asks the agent runtime to list through its own direct client
 (``confinement.canaries.RuntimeSource``, the ``list_mcp_tools`` request). The MCP proxy,
-through which the canaries listed before, retired on 2026-10-26.
+through which the canaries listed before, retired on 2026-10-26. On connector sandboxes
+(docs/specs/connector-sandboxes.md) it asks each project's connector, for the servers that
+connector serves (``confinement.canaries.ConnectorSource``), and each result names its
+project: each project's canaries are its own, as are its changes and its pruning.
 """
 
 from __future__ import annotations
@@ -161,6 +164,9 @@ class CanaryResult:
     digest: str | None
     elapsed_ms: int
     error_kind: str | None
+    project: str | None = None
+    """The project whose connector listed, on connector sandboxes; none on the direct path,
+    whose canaries list for its one project."""
 
 
 def stamp(moment: datetime) -> str:
@@ -173,18 +179,31 @@ def _parsed(text: str) -> datetime:
     return datetime.strptime(text, "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=UTC)
 
 
-_COLUMNS: Final = "server, at, status, tool_count, digest, elapsed_ms, error_kind"
+_COLUMNS: Final = "server, at, status, tool_count, digest, elapsed_ms, error_kind, project"
 
 
 def _row(row: tuple[Any, ...]) -> CanaryResult:
-    server, at, status, tool_count, digest, elapsed_ms, error_kind = row
-    return CanaryResult(server, _parsed(at), status, tool_count, digest, elapsed_ms, error_kind)
+    server, at, status, tool_count, digest, elapsed_ms, error_kind, project = row
+    return CanaryResult(
+        server, _parsed(at), status, tool_count, digest, elapsed_ms, error_kind, project
+    )
 
 
 def _latest(tx: Tx, server: str) -> CanaryResult | None:
+    """``server``'s newest result, whichever project's."""
     row = tx.sql.execute(
         f"SELECT {_COLUMNS} FROM mcp_canaries WHERE server = ? ORDER BY canary_id DESC LIMIT 1",  # noqa: S608 - fixed columns
         (server,),
+    ).fetchone()
+    return None if row is None else _row(row)
+
+
+def _latest_of(tx: Tx, project: str | None, server: str) -> CanaryResult | None:
+    """``server``'s newest result of ``project``, or of the direct path for None."""
+    row = tx.sql.execute(
+        f"SELECT {_COLUMNS} FROM mcp_canaries WHERE project IS ? AND server = ? "  # noqa: S608 - fixed columns
+        "ORDER BY canary_id DESC LIMIT 1",
+        (project, server),
     ).fetchone()
     return None if row is None else _row(row)
 
@@ -215,11 +234,12 @@ class CanaryStore:
         return cls(holder.control)
 
     def record(self, result: CanaryResult) -> CanaryResult | None:
-        """Add ``result``; the server's result before it, if there was one."""
+        """Add ``result``; the server's result before it of the same project, if there was
+        one."""
         with self.control.write() as tx:
-            previous = _latest(tx, result.server)
+            previous = _latest_of(tx, result.project, result.server)
             tx.sql.execute(
-                f"INSERT INTO mcp_canaries ({_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?)",  # noqa: S608 - fixed columns
+                f"INSERT INTO mcp_canaries ({_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",  # noqa: S608 - fixed columns
                 (
                     result.server,
                     stamp(result.at),
@@ -228,6 +248,7 @@ class CanaryStore:
                     result.digest,
                     result.elapsed_ms,
                     result.error_kind,
+                    result.project,
                 ),
             )
         return previous
@@ -241,32 +262,44 @@ class CanaryStore:
             dropped = tx.sql.execute(
                 "DELETE FROM mcp_canaries WHERE at < ?", (stamp(now - self.retention),)
             ).rowcount
-            servers = [
-                server
-                for (server,) in tx.sql.execute(
-                    "SELECT server FROM mcp_canaries GROUP BY server HAVING count(*) > ? LIMIT ?",
+            servers = list(
+                tx.sql.execute(
+                    "SELECT project, server FROM mcp_canaries GROUP BY project, server "
+                    "HAVING count(*) > ? LIMIT ?",
                     (self.rows, MAX_PRUNED_SERVERS),
                 )
-            ]
-            for server in servers:
+            )
+            for project, server in servers:
+                # Each project's results of the server are bounded apart (none: the direct
+                # path's).
                 dropped += tx.sql.execute(
-                    "DELETE FROM mcp_canaries WHERE server = ? AND canary_id <= (SELECT "
-                    "canary_id FROM mcp_canaries WHERE server = ? ORDER BY canary_id DESC "
-                    "LIMIT 1 OFFSET ?)",
-                    (server, server, self.rows),
+                    "DELETE FROM mcp_canaries WHERE project IS ? AND server = ? AND canary_id "
+                    "<= (SELECT canary_id FROM mcp_canaries WHERE project IS ? AND server = ? "
+                    "ORDER BY canary_id DESC LIMIT 1 OFFSET ?)",
+                    (project, server, project, server, self.rows),
                 ).rowcount
         return dropped
 
     def latest(self, servers: Iterable[str]) -> dict[str, CanaryResult]:
-        """Each server's newest result, for those that have one."""
+        """Each server's newest result, whichever project's, for those that have one."""
         if self.control.missing:
             return {}
         with self.control.read() as tx:
             found = {server: _latest(tx, server) for server in dict.fromkeys(servers)}
         return {server: result for server, result in found.items() if result is not None}
 
+    def latest_of(self, project: str | None, servers: Iterable[str]) -> dict[str, CanaryResult]:
+        """Each server's newest result of ``project`` (none: the direct path's), for those
+        that have one."""
+        if self.control.missing:
+            return {}
+        with self.control.read() as tx:
+            found = {server: _latest_of(tx, project, server) for server in dict.fromkeys(servers)}
+        return {server: result for server, result in found.items() if result is not None}
+
     def history(self, server: str) -> list[CanaryResult]:
-        """A server's kept results, oldest first (for tests and inspection)."""
+        """A server's kept results, every project's, oldest first (for tests and
+        inspection)."""
         with self.control.read() as tx:
             rows = tx.sql.execute(
                 f"SELECT {_COLUMNS} FROM mcp_canaries WHERE server = ? ORDER BY canary_id",  # noqa: S608 - fixed columns
@@ -283,7 +316,8 @@ def changed(previous: CanaryResult | None, result: CanaryResult) -> bool:
 
 
 class CanaryRunner:
-    """Runs the canaries every ``interval`` seconds until asked to stop."""
+    """Runs the canaries every ``interval`` seconds until asked to stop: those of
+    ``project``'s connector, or of the direct path for None."""
 
     def __init__(
         self,
@@ -293,13 +327,14 @@ class CanaryRunner:
         *,
         interval: float = INTERVAL,
         clock: Clock = SYSTEM_CLOCK,
+        project: str | None = None,
     ) -> None:
         if not servers:
             raise ValueError("canaries need at least one server")
         if not interval > 0:
             raise ValueError("the canary interval is positive")
         self.store, self.source, self.servers = store, source, tuple(dict.fromkeys(servers))
-        self.interval, self.clock = interval, clock
+        self.interval, self.clock, self.project = interval, clock, project
 
     async def run_once(self) -> list[CanaryResult]:
         """One listing per server, one after another; each result recorded and logged."""
@@ -321,6 +356,7 @@ class CanaryRunner:
                 digest=listing.digest,
                 elapsed_ms=min(elapsed, 86_400_000),
                 error_kind=listing.error_kind,
+                project=self.project,
             )
             try:
                 previous = await asyncio.to_thread(self.store.record, result)
@@ -350,15 +386,18 @@ def _logged(
     result: CanaryResult, previous: CanaryResult | None = None, *, compare: bool = False
 ) -> None:
     listed = result.status == "listed"
+    named = result.server if result.project is None else f"{result.project}/{result.server}"
+    project = {} if result.project is None else {"project": result.project}
     _log.log(
         logging.INFO if listed else logging.WARNING,
         "canary %s: %s in %d ms",
-        result.server,
+        named,
         result.status,
         result.elapsed_ms,
         extra={
             "event": EVENT,
             "server": result.server,
+            **project,
             "status": result.status,
             "tool_count": result.tool_count,
             "elapsed_ms": result.elapsed_ms,
@@ -370,12 +409,13 @@ def _logged(
         _log.log(
             logging.INFO if listed else logging.WARNING,
             "canary %s changed from %s to %s",
-            result.server,
+            named,
             before or "no earlier result",
             result.status,
             extra={
                 "event": CHANGED,
                 "server": result.server,
+                **project,
                 "status": result.status,
                 "previous": before,
             },

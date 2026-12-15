@@ -1,11 +1,14 @@
 # SPDX-License-Identifier: MIT
-"""The direct MCP path's launcher wiring (D98): with ``[mcp_direct]``, ``up`` compiles the
-agent runtime sandbox's egress to the configured servers from the project policy, attaches
-their provider, binds the sandbox, and hands the runtime its servers' tool admissions and
-control the run service's direct access. The OpenShell CLI is a stand-in."""
+"""The MCP egress the launcher compiles (D98): the direct path's (``compile_direct``), which
+the Kubernetes runtime manager compiles for the agent runtime's sandbox until connector
+sandboxes replace it there too, and each project's connector sandbox's
+(``compile_connector_egress``, docs/specs/connector-sandboxes.md). On a host the runtime's
+sandbox has none: ``up`` gives each connector project a connector sandbox, which holds the
+providers (test_connector_sandboxes.py). The OpenShell CLI is a stand-in."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import signal
 from datetime import UTC, datetime
@@ -73,13 +76,41 @@ def test_the_runtime_reaches_only_the_gateway_routes_under_its_urls_path(
     assert len(endpoint.rules) == len(GATEWAY_ROUTES)
 
 
-def test_prepare_compiles_the_runtimes_egress_beside_its_platform_services(
+def direct_egress(config: Any) -> direct_mcp.DirectEgress:
+    """The direct path's egress for the config's one connector project, with its
+    classification revisions in force from the policy store, as the Kubernetes runtime
+    manager compiles it for the runtime's sandbox."""
+    environments = config.openshell.environments
+    (project,) = config.connector_projects()
+    servers = config.mcp_direct.servers
+    return direct_mcp.compile_direct(
+        policy=config.worker.policy,
+        ceiling=environments.ceiling,
+        targets=environments.targets,
+        project=project,
+        servers=servers,
+        python=config.orchestrator.python,
+        classifications=PolicyStore(environments.policy_store).fence_classifications(
+            project, sorted(servers)
+        ),
+    )
+
+
+def test_the_direct_path_compiles_its_egress_beside_the_platform_services(
     make_config: Any, tmp_path: Path
 ) -> None:
     direct_files(tmp_path)
     config = load_config(make_config({"mcp_direct": DIRECT}))
-    directory, upload = orchestrator.prepare(config, parts.prepare(config))
-    policy = yaml.safe_load((directory / "policy.yaml").read_text())
+    egress = direct_egress(config)
+    target = orchestrator.runtime_target(
+        worker="http://127.0.0.1:8100",
+        model=config.model.url,
+        control="http://127.0.0.1:8202",
+        python=orchestrator.configured(config).python,
+    )
+    policy = yaml.safe_load(
+        direct_mcp.merged(compile_orchestrator(target), egress.fragment).to_yaml()
+    )
     networks = policy["network_policies"]
     # The platform services, as without the direct path, and one mcp endpoint.
     assert {"sandbox-science-worker-api", "sandbox-science-state-service"} <= networks.keys()
@@ -99,7 +130,7 @@ def test_prepare_compiles_the_runtimes_egress_beside_its_platform_services(
     assert middleware["config"]["mcp"] == {"project": "crypto", "caller": "agent-runtime"}
     # The runtime's client: the policy's URL, the placeholders' variables, and the tools
     # the compiled endpoint admits, from the same endpoint.
-    runtime = json.loads((upload / "runtime.json").read_text())["mcp"]
+    runtime = egress.runtime()
     server = runtime["servers"][SERVER]
     assert runtime["project"] == "crypto"
     assert server["url"] == URL
@@ -112,14 +143,59 @@ def test_prepare_compiles_the_runtimes_egress_beside_its_platform_services(
     }
     assert allowed
     assert set(server["tools"]["allow"]) == allowed
-    # Control's run service makes connector calls through the runtime, with no proxy.
+
+
+def test_on_a_host_the_runtime_has_no_mcp_egress_and_control_has_the_connectors(
+    make_config: Any, tmp_path: Path
+) -> None:
+    """CS-8 and CS-23: the runtime's sandbox reaches its platform services alone, and its
+    settings name no MCP client; control's run service sends each project's calls to its
+    connector, whose registration the connector owner writes."""
+    direct_files(tmp_path)
+    config = load_config(make_config({"mcp_direct": DIRECT}))
+    layout = parts.prepare(config)
+    directory, upload = orchestrator.prepare(config, layout)
+    policy = yaml.safe_load((directory / "policy.yaml").read_text())
+    assert "network_middlewares" not in policy
+    assert not any(name.startswith("mcp-") for name in policy["network_policies"])
+    assert "mcp" not in json.loads((upload / "runtime.json").read_text())
     host = json.loads((directory / "control.json").read_text())
+    assert "direct" not in host
     assert "proxy" not in host
-    assert host["direct"] == {
-        "project": "crypto",
+    assert host["connectors"] == {
+        "listen": "127.0.0.1:8203",
         "servers": [SERVER],
         "about": {SERVER: "Cryptography research servers"},
         "index": None,
+        "projects": {
+            "crypto": {
+                "registration_file": str(layout.root / "connectors/crypto/registration.json"),
+                "servers": [SERVER],
+            }
+        },
+    }
+    assert host["check_token_sha256_file"].endswith("workspace-check.sha256")
+
+
+def test_control_is_told_each_projects_own_servers(make_config: Any, tmp_path: Path) -> None:
+    """Re-check of C4, item 3: control.json names each connector project's own servers, as
+    the deployment's config names them for it (a server's ``projects``), which its runs are
+    offered, waiting, while its connector is not registered (CS-34): never one the config
+    keeps for another project."""
+    direct_files(tmp_path)
+    two = [
+        {"id": "crypto", "profile": "minimal", "sessions": ["main"]},
+        {"id": "lattice", "profile": "minimal", "sessions": ["main"]},
+    ]
+    servers = {**DIRECT["servers"], "papers": {"projects": ["lattice"]}}
+    spec = {**DIRECT, "projects": ["crypto", "lattice"], "servers": servers}
+    config = load_config(make_config({"mcp_direct": spec, "projects": two}))
+    directory, _ = orchestrator.prepare(config, parts.prepare(config))
+    host = json.loads((directory / "control.json").read_text())
+    projects = host["connectors"]["projects"]
+    assert {project: entry["servers"] for project, entry in projects.items()} == {
+        "crypto": [SERVER],
+        "lattice": [SERVER, "papers"],
     }
 
 
@@ -132,7 +208,9 @@ def test_without_the_direct_path_nothing_of_it_is_compiled(
     assert "network_middlewares" not in policy
     assert not any(name.startswith("mcp-") for name in policy["network_policies"])
     assert "mcp" not in json.loads((upload / "runtime.json").read_text())
-    assert "direct" not in json.loads((directory / "control.json").read_text())
+    host = json.loads((directory / "control.json").read_text())
+    assert "direct" not in host
+    assert "connectors" not in host
 
 
 @pytest.mark.parametrize(
@@ -148,7 +226,7 @@ def test_a_server_the_policy_does_not_declare_so_is_refused(
     direct_files(tmp_path)
     config = load_config(make_config({"mcp_direct": {"servers": servers}}))
     with pytest.raises(LauncherError) as error:
-        orchestrator.prepare(config, parts.prepare(config))
+        direct_egress(config)
     assert message in str(error.value)
 
 
@@ -159,7 +237,7 @@ def test_a_server_the_ceiling_rules_out_is_refused(make_config: Any, tmp_path: P
     )
     config = load_config(make_config({"mcp_direct": DIRECT}))
     with pytest.raises(LauncherError) as error:
-        orchestrator.prepare(config, parts.prepare(config))
+        direct_egress(config)
     assert f"mcp_direct.servers.{SERVER}: not compiled" in str(error.value)
 
 
@@ -167,9 +245,9 @@ READ_TOOL = "attack-catalog-mcp_search_attacks"
 NEW_TOOL = "attack-catalog-mcp_brand_new"
 
 
-def admitted(directory: Path, upload: Path) -> tuple[set[str], set[str]]:
-    """The tools the compiled endpoint allows and denies by name, and the runtime's."""
-    policy = yaml.safe_load((directory / "policy.yaml").read_text())
+def admitted(egress: direct_mcp.DirectEgress) -> tuple[set[str], set[str]]:
+    """The tools the compiled endpoint allows and denies by name, and the client's."""
+    policy = yaml.safe_load(egress.fragment.to_yaml())
     (endpoint,) = policy["network_policies"][f"mcp-{SERVER}"]["endpoints"]
     allowed = {
         name
@@ -177,9 +255,9 @@ def admitted(directory: Path, upload: Path) -> tuple[set[str], set[str]]:
         if rule["allow"]["method"] == "tools/call"
         for name in rule["allow"]["tool"]["any"]
     }
-    runtime = json.loads((upload / "runtime.json").read_text())["mcp"]["servers"][SERVER]
-    assert set(runtime["tools"]["allow"]) == allowed  # the runtime's, from the same endpoint
-    return allowed, set(runtime["tools"]["deny"])
+    client = egress.runtime()["servers"][SERVER]
+    assert set(client["tools"]["allow"]) == allowed  # the client's, from the same endpoint
+    return allowed, set(client["tools"]["deny"])
 
 
 def accept_revision(tmp_path: Path, tools: dict[str, str]) -> str:
@@ -201,46 +279,41 @@ def accept_revision(tmp_path: Path, tools: dict[str, str]) -> str:
 
 
 def test_the_fence_follows_the_projects_revision_at_each_compile(
-    make_config: Any, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    make_config: Any, tmp_path: Path
 ) -> None:
     direct_files(tmp_path)
     config = load_config(make_config({"mcp_direct": DIRECT}))
-    layout = parts.prepare(config)
     # No revision: the checked-in classification.
-    before, _ = admitted(*orchestrator.prepare(config, layout))
+    first = direct_egress(config)
+    before, _ = admitted(first)
     assert READ_TOOL in before
     assert NEW_TOOL not in before
-    said = capsys.readouterr().out
-    assert "classification revision" not in said
-    assert (
-        f"{SERVER}'s tools are admitted by the checked-in classification, without warnings" in said
-    )
-    # A revision accepted while the runtime runs reaches the fence at the next compile,
-    # which every replacement makes (``replace`` calls ``prepare``).
+    assert first.fence_notes() == [
+        f"{SERVER}'s tools are admitted by the checked-in classification, without warnings"
+    ]
+    # A revision accepted while a sandbox runs reaches its fence at the next compile.
     hex_ = accept_revision(tmp_path, {READ_TOOL: "browse", NEW_TOOL: "read"})
-    after, _ = admitted(*orchestrator.prepare(config, layout))
+    egress = direct_egress(config)
+    after, _ = admitted(egress)
     assert NEW_TOOL in after  # widened
     assert READ_TOOL not in after  # narrowed: browse is denied while automation is off
-    assert f"accepted classification revision {hex_[:12]}" in capsys.readouterr().out
-    egress = orchestrator.direct_egress(config)
-    assert egress is not None
+    assert f"accepted classification revision {hex_[:12]}" in " ".join(egress.fence_notes())
     assert egress.revisions == {SERVER: hex_}
 
 
 @pytest.mark.parametrize("binding", ["not json", '{"revision": "' + "c" * 64 + '"}'])
 def test_an_unreadable_binding_leaves_the_fence_on_the_checked_in_file(
-    make_config: Any, tmp_path: Path, capsys: pytest.CaptureFixture[str], binding: str
+    make_config: Any, tmp_path: Path, binding: str
 ) -> None:
     direct_files(tmp_path)
     config = load_config(make_config({"mcp_direct": DIRECT}))
-    layout = parts.prepare(config)
-    catalog = admitted(*orchestrator.prepare(config, layout))
+    catalog = admitted(direct_egress(config))
     accept_revision(tmp_path, {READ_TOOL: "read", NEW_TOOL: "read"})
     current = tmp_path / "site/policy-store/classifications/crypto" / SERVER / "current.json"
     current.write_text(binding)
-    capsys.readouterr()
-    assert admitted(*orchestrator.prepare(config, layout)) == catalog
-    out = capsys.readouterr().out
+    egress = direct_egress(config)
+    assert admitted(egress) == catalog
+    out = " ".join([*egress.warnings(), *egress.fence_notes()])
     assert "classification binding cannot be read" in out
     assert f"{SERVER}'s tools are admitted by the checked-in classification, with a warning" in out
     assert "the policy middleware refuses the server's calls" in out
@@ -253,21 +326,18 @@ def many_tools() -> dict[str, str]:
 
 
 def test_a_revision_that_does_not_compile_leaves_the_fence_on_the_checked_in_file(
-    make_config: Any, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    make_config: Any, tmp_path: Path
 ) -> None:
     direct_files(tmp_path)
     config = load_config(make_config({"mcp_direct": DIRECT}))
-    layout = parts.prepare(config)
-    catalog = admitted(*orchestrator.prepare(config, layout))
+    catalog = admitted(direct_egress(config))
     accept_revision(tmp_path, many_tools())
-    capsys.readouterr()
-    # Neither up nor a replacement fails: the server's fence takes the checked-in file.
-    assert admitted(*orchestrator.prepare(config, layout)) == catalog
-    out = capsys.readouterr().out
+    # No compile fails: the server's fence takes the checked-in file.
+    egress = direct_egress(config)
+    assert admitted(egress) == catalog
+    out = " ".join(egress.warnings())
     assert "does not compile into the fence" in out
     assert "the policy middleware decides each call by the revision" in out
-    egress = orchestrator.direct_egress(config)
-    assert egress is not None
     assert egress.revisions == {}
 
 
@@ -301,7 +371,7 @@ def test_a_fallback_warning_says_what_the_middleware_does(
 
 
 @pytest.mark.slow
-def test_up_registers_attaches_and_binds_the_runtimes_provider(
+def test_up_registers_the_provider_and_attaches_it_to_the_connector_alone(
     site: dict[str, Any], fake_openshell: Path, tmp_path: Path
 ) -> None:
     direct_files(tmp_path)
@@ -327,19 +397,24 @@ def test_up_registers_attaches_and_binds_the_runtimes_provider(
         "CF_ACCESS_CLIENT_ID CF_ACCESS_CLIENT_SECRET",
     ]
     made = json.loads(state.read_text())["sandboxes"]
-    (name,) = [name for name in made if name.startswith("ss-orch-")]
-    runtime = made[name]
-    # Attached to the runtime's sandbox, whose policy has the server's endpoint.
-    assert runtime["providers"] == [SERVER]
+    (name,) = [name for name in made if name.startswith("ss-conn-")]
+    (runtime,) = [made[found] for found in made if found.startswith("ss-orch-")]
+    connector = made[name]
+    # Attached to the project's connector sandbox, whose policy has the server's endpoint,
+    # and not to the runtime's (CS-6, CS-8).
+    assert connector["providers"] == [SERVER]
+    assert "providers" not in runtime
     # Labelled with its project, which the worker reads before a scoped client binds it.
-    assert runtime["labels"] == {"sandbox-science.io/project": "crypto"}
-    assert f"mcp-{SERVER}" in yaml.safe_load(runtime["policy"])["network_policies"]
+    assert connector["labels"] == {"sandbox-science.io/project": "crypto"}
+    assert "labels" not in runtime
+    assert f"mcp-{SERVER}" in yaml.safe_load(connector["policy"])["network_policies"]
     assert any(f"sandbox create {name}" in step and f"provider {SERVER}" in step for step in steps)
-    # Bound to the direct path's project's revision once Ready.
+    # Bound once Ready to the revision its fence was compiled from: the policy granted.
     bindings = site["journal"].with_name("journal.bindings").read_text().splitlines()
-    assert bindings == [f"bind crypto {runtime['id']}"]
-    uploaded = json.loads((tmp_path / "uploads" / name / "runtime.json").read_text())
-    assert uploaded["mcp"]["servers"][SERVER]["tools"]["allow"]
+    granted = hashlib.sha256((tmp_path / "site" / "policy.yaml").read_bytes()).hexdigest()
+    assert bindings == [f"bind crypto {connector['id']} sha256:{granted}"]
+    uploaded = json.loads((tmp_path / "uploads" / name / "connector.json").read_text())
+    assert uploaded["servers"][SERVER]["tools"]["allow"]
     launcher.process.send_signal(signal.SIGINT)
     assert launcher.finish() == 0
     assert ID not in launcher.output
@@ -360,3 +435,114 @@ def test_up_refuses_a_missing_provider_of_the_direct_path(
     assert launcher.finish() == 1
     assert f"the OpenShell provider {SERVER} does not exist" in launcher.output
     assert site["journal"].read_text() == ""
+
+
+LATTICE = """apiVersion: sandbox-science/v0alpha1
+kind: ProjectPolicy
+metadata: {name: lattice}
+mcp:
+  servers:
+    papers:
+      url: https://papers.example.invalid/mcp
+      revision: "2025-11-25"
+      auth: {mode: none}
+      tools: {allow: ["papers_*"]}
+    closed:
+      url: https://closed.example.invalid/mcp
+      revision: "2025-11-25"
+      auth: {mode: none}
+      tools: {deny: ["**"]}
+"""
+"""A second project's policy: one server of its own, one whose rules admit no tool, and
+none of the first project's."""
+
+
+def connector_egress(
+    site: Path,
+    project: str,
+    policy: str | None = None,
+    servers: dict[str, McpDirectServer] | None = None,
+) -> direct_mcp.DirectEgress:
+    from sandbox_science.policy import parse_policy
+
+    text = policy if policy is not None else (ROOT / "examples/policy.yaml").read_text()
+    return direct_mcp.compile_connector_egress(
+        policy=parse_policy(text),
+        ceiling=site / "pool-ceiling.yaml",
+        targets=site / "targets.yaml",
+        project=project,
+        servers=servers or {SERVER: McpDirectServer.model_validate(DIRECT["servers"][SERVER])},
+        python="/opt/sandbox-science/bin/python",
+    )
+
+
+def test_each_projects_connector_egress_is_compiled_from_its_own_policy(tmp_path: Path) -> None:
+    """Connector sandboxes, CS-4 and CS-22: one project's egress carries its servers, its
+    revision and its project in the middleware's config, and the providers its endpoints
+    bind; a server another project's policy lacks is left out of that project's alone."""
+    from sandbox_science.policy import parse_policy
+
+    site = direct_files(tmp_path)
+    servers = {
+        SERVER: McpDirectServer.model_validate(DIRECT["servers"][SERVER]),
+        "papers": McpDirectServer(),
+        "closed": McpDirectServer(),
+    }
+    crypto = connector_egress(site, "crypto", servers={SERVER: servers[SERVER]})
+    lattice = connector_egress(site, "lattice", LATTICE, servers)
+    assert (sorted(crypto.servers), crypto.providers) == ([SERVER], (SERVER,))
+    assert (sorted(lattice.servers), lattice.providers) == (["papers"], ())
+    for egress, project, policy in (
+        (crypto, "crypto", parse_policy((ROOT / "examples/policy.yaml").read_text())),
+        (lattice, "lattice", parse_policy(LATTICE)),
+    ):
+        middlewares = egress.fragment.network_middlewares
+        assert middlewares is not None
+        (entry,) = middlewares.values()
+        assert entry.config == {
+            "policy": {"name": policy.policy.metadata.name, "digest": policy.digest},
+            "mcp": {"project": project, "caller": "agent-runtime"},
+        }
+    assert lattice.fragment.network_middlewares is not None
+    (entry,) = lattice.fragment.network_middlewares.values()
+    assert entry.endpoints.include == ("papers.example.invalid",)
+    assert list(lattice.fragment.network_policies) == ["mcp-papers"]
+    warned = {f.subject: f.message for f in lattice.findings if f.severity.value == "warning"}
+    assert "its policy does not declare the server" in warned[f"mcp.servers.{SERVER}"]
+    assert "its policy admits none of its tools" in warned["mcp.servers.closed"]
+    assert "left out of project lattice's connectors" in warned["mcp.servers.closed"]
+
+
+def test_a_connector_leaves_out_what_its_project_cannot_have_instead_of_refusing(
+    tmp_path: Path,
+) -> None:
+    """Where the runtime's compile refuses the start, a connector's leaves the server out
+    for its project, and with none left it serves nothing: its project gets no connector."""
+    site = direct_files(tmp_path)
+    elsewhere = McpDirectServer.model_validate(
+        {**DIRECT["servers"][SERVER], "url": "https://other.example.invalid/mcp"}
+    )
+    moved = connector_egress(site, "crypto", servers={SERVER: elsewhere})
+    assert moved.servers == {}
+    assert moved.fragment.network_policies == {}
+    assert moved.fragment.network_middlewares is None
+    assert any("at another URL" in f.message for f in moved.findings)
+    (site / "pool-ceiling.yaml").write_text(
+        "apiVersion: sandbox-science/v0alpha1\nkind: PoolCeiling\nmcp_servers: [other-server]\n"
+    )
+    ruled_out = connector_egress(site, "crypto")
+    assert (ruled_out.servers, ruled_out.providers) == ({}, ())
+    assert any(
+        f.subject == f"mcp.servers.{SERVER}" and "left out of project crypto's" in f.message
+        for f in ruled_out.findings
+    )
+    # The runtime's own compile still refuses what a connector leaves out.
+    with pytest.raises(LauncherError, match="not compiled"):
+        direct_mcp.compile_direct(
+            policy=site / "policy.yaml",
+            ceiling=site / "pool-ceiling.yaml",
+            targets=site / "targets.yaml",
+            project="crypto",
+            servers={SERVER: McpDirectServer.model_validate(DIRECT["servers"][SERVER])},
+            python="/opt/sandbox-science/bin/python",
+        )

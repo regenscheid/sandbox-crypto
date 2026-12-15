@@ -1,11 +1,19 @@
 # SPDX-License-Identifier: MIT
 """What the ``pending``, ``approve`` and ``deny`` commands of the policy middleware and the
-MCP proxy share: each reads its own event store and appends to it as the operator."""
+MCP proxy share: each reads its own event store and appends to it as the operator.
+
+The operator's newest answer decides (D76): ``approve`` and ``deny`` answer a request
+answered already, as when an operator takes an approval back, but only one whose answers
+the command read. An answer is decided on what the command read, and refused if another
+ending of the request was stored after that read, in the store's write transaction that
+would record it (``EventStore.append_checked``), so that two writers never both win a race;
+the worker's own endings refuse a request answered already, whoever answered it
+(``sandbox_science.worker.permissions``)."""
 
 from __future__ import annotations
 
 import sys
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from datetime import datetime, timedelta
 from typing import Final
 
@@ -16,8 +24,12 @@ from .render import pending_lines, request_lines
 
 MAX_APPROVAL_HOURS: Final = 24 * 30
 
-Append = Callable[[str, dict[str, object]], int]
-"""Appends a record of a kind and payload as the operator; returns its sequence number."""
+Check = Callable[[Sequence[RecordLike]], None]
+"""Decides again on the records stored since those read; raises ValueError to refuse."""
+Append = Callable[[str, dict[str, object], int, Check], int]
+"""Appends a record of a kind and payload as the operator, once the check accepts the
+records stored after the sequence number given, in the write transaction that appends it
+(``EventStore.append_checked``); returns its sequence number."""
 
 
 def prepare_answer(
@@ -44,6 +56,13 @@ def prepare_answer(
             raise ValueError(
                 f"permission request {seq} was withdrawn: its provisioning operation has "
                 "ended, and its files can no longer be granted"
+            )
+        later = approvals.superseded_by(seq)
+        if later is not None:
+            raise ValueError(
+                f"permission request {seq} was superseded by request {later}, the same call "
+                "under the project's new policy revision: the call waits on that one, so "
+                f"answer request {later}"
             )
         raise ValueError(
             f"permission request {seq} was withdrawn when its grant was revoked; "
@@ -89,17 +108,36 @@ def answer(
     hours: float | None,
     now: datetime,
 ) -> int:
-    """Append an approval or a denial of permission request ``seq``; the exit status."""
+    """Append an approval or a denial of permission request ``seq``; the exit status. The
+    answer is decided on ``records``, and an earlier answer it read it replaces (D76); one
+    stored after that read, by another writer, refuses it, in the transaction that would
+    append it, as does a withdrawal or supersession stored meanwhile."""
     approvals = Approvals()
     approvals.load(records)
+    seen = approvals.last_seq
+
+    def decide() -> tuple[str, dict[str, object]]:
+        return prepare_answer(approvals, seq, approve=approve, scope=scope, hours=hours, now=now)
+
+    def again(later: Sequence[RecordLike]) -> None:
+        read = approvals.answer_to(seq)
+        approvals.load(later)
+        decide()  # a withdrawal or supersession stored meanwhile refuses it, saying which
+        found = approvals.answer_to(seq)
+        if found is not None and found != read:
+            said = "approved" if found.kind == "approval" else "denied"
+            raise ValueError(
+                f"permission request {seq} was {said} meanwhile, after this command read the "
+                "store; nothing was recorded: see it with pending, and answer again to "
+                "replace that answer"
+            )
+
     try:
-        kind, payload = prepare_answer(
-            approvals, seq, approve=approve, scope=scope, hours=hours, now=now
-        )
+        kind, payload = decide()
+        record = append(kind, payload, seen, again)
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
-    record = append(kind, payload)
     print(f"{'approved' if approve else 'denied'} request {seq} as record {record}")
     files = approvals.files(seq)
     if files and approve:

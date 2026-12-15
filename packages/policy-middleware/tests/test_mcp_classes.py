@@ -34,7 +34,7 @@ def kinds(sink: RecordingSink, kind: str) -> list[Any]:
 
 def bind(store: PolicyStore, text: bytes) -> LoadedPolicy:
     loaded = store.add_policy(text)
-    store.bind(SANDBOX, loaded.digest)
+    store.bind(SANDBOX, loaded.digest, project="crypto")
     return loaded
 
 

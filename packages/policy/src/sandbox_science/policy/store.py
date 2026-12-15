@@ -204,6 +204,22 @@ class PolicyStore:
             self._cache[digest] = loaded
         return loaded
 
+    def policy_bytes(self, digest: str) -> bytes:
+        """The stored file of the policy with this revision, exactly as stored, for a reader
+        that compiles from it elsewhere (a connector sandbox's fence); raise StoreError if it
+        is missing or its bytes are not that revision."""
+        check_digest(digest)
+        path = self._policy_path(digest)
+        try:
+            data = read_limited(path)
+        except PolicyLoadError as exc:
+            if isinstance(exc.__cause__, FileNotFoundError):
+                raise StoreError(f"no policy with revision {digest}") from exc
+            raise StoreError(f"policy revision {digest} cannot be read: {exc}") from exc
+        if "sha256:" + hashlib.sha256(data).hexdigest() != digest:
+            raise StoreError(f"{path} does not hold revision {digest}")
+        return data
+
     def binding(self, name: str) -> str | None:
         """Return the revision a sandbox or project is bound to, or None if it is not bound."""
         entry = self.binding_entry(name)

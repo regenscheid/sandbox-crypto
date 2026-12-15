@@ -107,6 +107,8 @@ from sandbox_science.contracts.permission_requests import (
     GrantWithdrawal,
     PermissionConfirmation,
     PermissionConfirmed,
+    PermissionRefusal,
+    PermissionSupersession,
     WorkerPermissionAnswer,
 )
 from sandbox_science.contracts.provision_observations import MAX_OBSERVATION_BYTES
@@ -130,6 +132,7 @@ from .classifications import (
     ClassificationDesk,
     ClassificationReviewError,
     runtime_classifications,
+    runtime_policy,
 )
 from .documents_catalog import DocumentsCatalog
 from .environments import Environments
@@ -396,6 +399,8 @@ def create_app(
                 web.get("/v1/permission-requests", permission_requests),
                 web.post("/v1/permission-requests/{seq}/answer", answer_permission_request),
                 web.post("/v1/permission-requests/{seq}/confirm", confirm_permission_request),
+                web.post("/v1/permission-requests/{seq}/supersede", supersede_permission_request),
+                web.post("/v1/permission-requests/{seq}/refuse", refuse_permission_request),
                 web.post("/v1/permission-grants/withdraw", withdraw_permission_grant),
             ]
         )
@@ -878,18 +883,24 @@ def _runtime_sandbox(request: web.Request) -> Environments:
 
 
 async def bind_runtime_sandbox(request: web.Request) -> web.Response:
-    """Bind the agent runtime's sandbox to its project's policy revision in the policy
-    store, so that the policy middleware decides its MCP requests."""
+    """Bind the agent runtime's sandbox, or a project's connector sandbox, to its project's
+    policy revision in the policy store, so that the policy middleware decides its MCP
+    requests; a connector's only to the revision its fence was compiled from."""
     body = RuntimeSandboxRequest.model_validate_json(await _body(request))
     environments = _runtime_sandbox(request)
     _allowed(request, body.project_id)
     projects = _client(request).projects
     if projects is not None:
-        # A project-scoped client binds only its own project's runtime sandbox, as the
-        # gateway shows it (its project label); the pool's own token binds any.
+        # A project-scoped client binds only its own project's runtime or connector
+        # sandbox, as the gateway shows it (its project label); the pool's own token binds
+        # any.
         await environments.runtime_sandbox_of(body.project_id, body.sandbox_id)
     revision = await asyncio.to_thread(
-        environments.bind_runtime, body.project_id, body.sandbox_id, _client(request).projects
+        environments.bind_runtime,
+        body.project_id,
+        body.sandbox_id,
+        _client(request).projects,
+        body.policy,
     )
     return _json(
         RuntimeSandboxBinding(
@@ -909,8 +920,9 @@ async def unbind_runtime_sandbox(request: web.Request) -> web.Response:
 
 async def runtime_classifications_in_force(request: web.Request) -> web.Response:
     """The project's classification revisions in force for the servers named, each file as
-    stored: what the Kubernetes runtime manager compiles the agent runtime's fence with at
-    each creation of its sandbox. Read-only and for the client's own project; it shows no
+    stored, and its policy revision in force with its file: what a sandbox's owner compiles
+    a fence with at each creation of the sandbox (the Kubernetes runtime manager's agent
+    runtime, a connector sandbox). Read-only and for the client's own project; it shows no
     draft, acceptance record or drift (the operator's ``/v1/classifications`` do)."""
     environments = _runtime_sandbox(request)
     if set(request.query) - {"project", "server"} or len(request.query.getall("project", [])) != 1:
@@ -926,7 +938,8 @@ async def runtime_classifications_in_force(request: web.Request) -> web.Response
             raise WorkerError(ErrorKind.INVALID_REQUEST, "invalid server name")
     _allowed(request, project)
     found = await asyncio.to_thread(runtime_classifications, environments.store, project, servers)
-    return _json(found)
+    policy = await asyncio.to_thread(runtime_policy, environments, project)
+    return _json(found.model_copy(update={"policy": policy}))
 
 
 def restore_guard(environments: Environments) -> Callable[[str], Awaitable[None]]:
@@ -1269,6 +1282,54 @@ async def confirm_permission_request(request: web.Request) -> web.Response:
     except PermissionStoreError as exc:
         raise WorkerError(ErrorKind.UNAVAILABLE, str(exc)) from None
     return _json(PermissionConfirmed(confirmed=confirmed))
+
+
+async def supersede_permission_request(request: web.Request) -> web.Response:
+    """Withdraw MCP request ``seq`` for the later request a retry of the same call made under
+    another policy revision (docs/specs/connector-sandboxes.md, CS-37): any client, for its
+    own projects. The harness asks when a held call's retry is refused naming another
+    request than the one it waits on."""
+    desk = request.app[PERMISSION_DESK]
+    raw = request.match_info["seq"]
+    if not raw.isascii() or not raw.isdigit() or len(raw) > 18:
+        raise WorkerError(ErrorKind.INVALID_REQUEST, "invalid permission request")
+    asked = PermissionSupersession.model_validate_json(await _body(request))
+    _allowed(request, asked.project_id)
+    try:
+        superseded = await asyncio.to_thread(
+            desk.supersede, int(raw), _client(request).allows, asked, desk.clock.now()
+        )
+    except PermissionRequestError as exc:
+        if exc.missing:
+            raise WorkerError(ErrorKind.NOT_FOUND, str(exc)) from None
+        raise WorkerError(ErrorKind.CONFLICT, str(exc)) from None
+    except PermissionStoreError as exc:
+        raise WorkerError(ErrorKind.UNAVAILABLE, str(exc)) from None
+    return _json(superseded)
+
+
+async def refuse_permission_request(request: web.Request) -> web.Response:
+    """Deny MCP request ``seq``, one call's, for the run that delegated its caller (D99),
+    while nobody has answered it: any client, for its own projects. The harness asks when a
+    parent withdraws its child's request; a request the user answered first is a conflict,
+    and the parent is told so."""
+    desk = request.app[PERMISSION_DESK]
+    raw = request.match_info["seq"]
+    if not raw.isascii() or not raw.isdigit() or len(raw) > 18:
+        raise WorkerError(ErrorKind.INVALID_REQUEST, "invalid permission request")
+    asked = PermissionRefusal.model_validate_json(await _body(request))
+    _allowed(request, asked.project_id)
+    try:
+        refused = await asyncio.to_thread(
+            desk.refuse, int(raw), _client(request).allows, asked, desk.clock.now()
+        )
+    except PermissionRequestError as exc:
+        if exc.missing:
+            raise WorkerError(ErrorKind.NOT_FOUND, str(exc)) from None
+        raise WorkerError(ErrorKind.CONFLICT, str(exc)) from None
+    except PermissionStoreError as exc:
+        raise WorkerError(ErrorKind.UNAVAILABLE, str(exc)) from None
+    return _json(refused)
 
 
 async def monitor(request: web.Request) -> web.Response:

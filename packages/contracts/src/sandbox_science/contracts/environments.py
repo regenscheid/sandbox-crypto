@@ -10,9 +10,9 @@ from __future__ import annotations
 
 from datetime import datetime
 from enum import StrEnum
-from typing import Annotated, Final, Literal
+from typing import Annotated, Final, Literal, Self
 
-from pydantic import Field, StringConstraints
+from pydantic import Field, StringConstraints, model_validator
 
 from .context import ExecutionContext
 from .model import Contract, Identifier
@@ -50,15 +50,28 @@ class PolicyRevisionRequest(Contract):
 
 
 class RuntimeSandboxRequest(Contract):
-    """Bind the agent runtime's sandbox to its project's policy revision.
+    """Bind the agent runtime's sandbox, or a project's connector sandbox, to the project's
+    policy revision.
 
-    The runtime's sandbox is the launcher's, not the worker's: the worker only tells the
-    policy middleware's store which revision decides the sandbox's requests.
+    Either is its owner's, not the worker's: the worker only tells the policy middleware's
+    store which revision decides the sandbox's requests. A connector sandbox's bind names
+    the revision its fence was compiled from, which the worker binds only while it is the
+    project's revision in force (docs/specs/connector-sandboxes.md, CS-5).
     """
 
     project_id: Identifier
     sandbox_id: Identifier
     """The gateway's immutable ID of the sandbox, not its name."""
+    kind: Literal["runtime", "connector"] = "runtime"
+    policy: PolicyRevision | None = None
+    """A connector's fence's revision: required for a connector, and none for the runtime,
+    whose sandbox is bound to the revision in force."""
+
+    @model_validator(mode="after")
+    def _connector_revision(self) -> Self:
+        if (self.kind == "connector") != (self.policy is not None):
+            raise ValueError("only a connector's bind, and every one, names its fence's revision")
+        return self
 
 
 class RuntimeSandboxBinding(Contract):

@@ -12,6 +12,21 @@ not. It closes the runtime bootstrap gate of
 RC-F20) to the cluster. Requirements are numbered KRB-n. OpenShell facts come from
 the v0.1.5 source; file references are paths in that tree.
 
+**Connector sandboxes (proposed 2026-11-28, not decided):** the [connector
+sandboxes](connector-sandboxes.md) design gives the manager each project's connector
+sandbox too, created without an operator command while the runtime's record exists, with
+its token from the manager listener (`POST /connectors/credentials`, which never answers
+409) and its connection to control's TCP 8445. It amends KRB-1, KRB-3, KRB-4, KRB-7,
+KRB-12, KRB-15, KRB-17 and the non-goals. It is built, off by default: with the site's
+`[connectors]` the manager alone also owns the connector sandboxes, acts only on its own
+records of `ss-conn-[0-9a-f]{10}` names too (KRB-1, KRB-3), and makes them through the
+gateway with no further Kubernetes right; the app Pod admits TCP 8445 from
+`network.runtimes` (KRB-4); the manager listener issues each connector project's token
+(KRB-7); connectors follow the runtime's record, so a bootstrap is followed by them and
+`request stop --delete` deletes them too (KRB-12, KRB-15); and an uncertain connector
+record blocks automatic action for its project alone (KRB-17). Without `[connectors]` the
+items below describe the behavior unchanged.
+
 ## Context
 
 Every agent and model loop runs in one OpenShell sandbox from the `orchestrator`
@@ -143,7 +158,10 @@ a later direction (backlog), not this design.
 
 - KRB-9. **Its own small RWO PVC** (a storage class attachable from any node the
   manager may use), at `/var/lib/sandbox-science/runtime`, mode 700, from
-  `initialize-state --component runtime-manager`. Records, atomic and mode 600:
+  `initialize-state --component runtime-manager`, with its `provider` directory (the
+  `request refresh-provider` marker's, which an init container mounts by `subPath`;
+  kubelet makes a missing `subPath` as root, so the helper makes again an empty one that
+  is not the service's own). Records, atomic and mode 600:
   `sandbox.json` (name, ID or null, image digest and revision, driver-config digest;
   today's `{name, id}` keys, so `recorded()` stays compatible);
   `infrastructure-recovery.json` (`RecoveryState`); `credentials.json` (the in-flight
@@ -213,10 +231,14 @@ The host steps keep their order; placement, storage, credentials and trigger cha
 - KRB-16. **One journal for every automatic action.** The existing `RecoveryState`:
   at most 10 attempts, delays of 2 to 60 s, reset after 60 s of steady health, pending
   turns into blocked at startup. Every automatic Attach or Replace is saved as pending
-  before any effect. Explicit operator requests reset it, as `_manage` does today.
+  before any effect. Explicit operator requests about the runtime (`bootstrap`,
+  `replace`, `forget` and `stop`) reset it, as `_manage` does today; those about the
+  connectors or their provider (`replace-connector`, `refresh-provider`) leave it, and the
+  runtime's own notes, as they are.
   *Amended 2026-10-25 (B3 defects):* `status.json`'s `note` describes the current
   condition only, with `note_kind` (`blocked`, `gateway_unreachable`,
-  `control_unreachable` or `action_failed`, shown in that order of precedence when
+  `control_unreachable`, `action_failed` or, with connector sandboxes, `connector_waiting`,
+  a project's connector waiting for the worker, shown in that order of precedence when
   several hold) and `note_since`, when the condition began, kept while it lasts. A note
   is cleared when its condition ends: control's or the gateway's next answer, an action
   that succeeds after a failed one (an attach, or an operator request), a journal no

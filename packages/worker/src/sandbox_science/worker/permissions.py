@@ -27,6 +27,12 @@ workspace, add to (``record_acceptance``; docs/MCP-CONNECTORS.md, CL-3, CL-4).
 
 The store is the middleware's (``events.db`` in its state directory, which the worker's
 ``policy_store`` names). Writes and reads are blocking: callers run them in a thread.
+
+The worker's answers, refusals and supersessions end a request one way only: each refuses
+a request answered already, whoever answered it, under a lock of its own, and decides again
+in the store's write transaction that appends its record, on the records other writers
+stored since it read (``_ending``), since the middleware's command line, another process,
+answers outside that lock. The operator's newest answer still decides there (D76).
 """
 
 from __future__ import annotations
@@ -34,7 +40,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import threading
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Final
@@ -87,6 +93,9 @@ class Permissions:
         self._approvals = Approvals()
         self._writer: EventStore | None = None
         self._lock = threading.Lock()
+        self._deciding = threading.RLock()
+        """Held while an answer, a withdrawal or a supersession reads the ledger and appends
+        its record, so that two of them never both decide one request."""
         self._keys: dict[int, RequestKey] = {}
         """The requests this worker recorded since it started, by sequence number."""
         self._drifts = DriftLedger()
@@ -191,21 +200,29 @@ class Permissions:
     ) -> tuple[int, str]:
         """Record the user's answer to request ``seq``, which the workspace relays, as the
         source ``workspace``, naming the grants it comes from and the user who gave it: the
-        record's number and kind. ValueError if it cannot be answered so. Blocking."""
-        self.refresh()
-        kind, payload = prepare_answer(
-            self._approvals, seq, approve=approve, scope=scope, hours=hours, now=now,
-            grants=grants, by=by,
-        )  # fmt: skip
-        try:
-            record = self._store().append(kind, ANSWERS, payload)
-        except EventStoreError as exc:
-            raise PermissionStoreError(f"the answer could not be recorded: {exc}") from exc
+        record's number and kind. ValueError if it cannot be answered so: a request ends
+        one way only, so one answered already, refused by the run that delegated its
+        caller, withdrawn or superseded is refused, as an answer, a refusal and a
+        supersession decide in turn. Blocking."""
+        with self._deciding:
+            self.refresh()
+
+            def decide() -> tuple[str, dict[str, object]]:
+                self._unended(seq)
+                return prepare_answer(
+                    self._approvals, seq, approve=approve, scope=scope, hours=hours, now=now,
+                    grants=grants, by=by,
+                )  # fmt: skip
+
+            try:
+                record = self._ending(ANSWERS, decide)
+            except EventStoreError as exc:
+                raise PermissionStoreError(f"the answer could not be recorded: {exc}") from exc
         try:
             self.refresh()
         except PermissionStoreError as exc:
             _log.warning("request %d was answered, but the store cannot be read: %s", seq, exc)
-        return record.seq, kind
+        return record.seq, record.kind
 
     def withdraw(self, seq: int, reason: str, now: datetime, by: AnsweredBy | None = None) -> None:
         """Close request ``seq`` for good, answered or not, as its operation ends or ``by``
@@ -215,12 +232,98 @@ class Permissions:
         holds it, so that a failed read does not stop it; a second one is harmless.
         """
         del now  # a withdrawal has no expiry
+        with self._deciding:
+            try:
+                self.refresh()
+            except PermissionStoreError as exc:
+                _log.warning("withdrawing request %d without reading the store: %s", seq, exc)
+            if self._approvals.withdrawn(seq):
+                return
+            self._withdraw(seq, reason, by)
+
+    def refuse(self, seq: int, now: datetime) -> int:
+        """Deny request ``seq``, one call's, for the run that delegated its caller (D99), only
+        while it is unanswered and not withdrawn, under the lock answers take: a request
+        ends one way only, so whichever comes first of the user's answer and this refusal
+        decides, and the other is refused. The denial's record number; ValueError when the
+        request has ended already. Blocking."""
+        with self._deciding:
+            self.refresh()
+
+            def decide() -> tuple[str, dict[str, object]]:
+                self._unended(seq)
+                return prepare_answer(
+                    self._approvals, seq, approve=False, scope="call", hours=None, now=now
+                )
+
+            try:
+                # The worker's own record: the user did not answer it.
+                record = self._ending(SOURCE, decide)
+            except EventStoreError as exc:
+                raise PermissionStoreError(f"the refusal could not be recorded: {exc}") from exc
         try:
             self.refresh()
         except PermissionStoreError as exc:
-            _log.warning("withdrawing request %d without reading the store: %s", seq, exc)
+            _log.warning("request %d was refused, but the store cannot be read: %s", seq, exc)
+        return record.seq
+
+    def _unended(self, seq: int) -> None:
+        """ValueError for a request that has ended: answered, refused or withdrawn."""
         if self._approvals.withdrawn(seq):
-            return
+            return  # prepare_answer says how it was withdrawn
+        found = self._approvals.answer_to(seq)
+        if found is not None:
+            said = "approved" if found.kind == "approval" else "denied"
+            raise ValueError(f"permission request {seq} was {said} already")
+
+    def _ending(self, source: str, decide: Callable[[], tuple[str, dict[str, object]]]) -> Record:
+        """Append the request's ending that ``decide`` makes from the ledger as read, and
+        made again, in the store's write transaction that appends it, on the records any
+        other writer stored since: ValueError, from ``decide``, when the request has ended,
+        as when the middleware's command line answered it meanwhile. Call holding
+        ``_deciding``; EventStoreError when the store fails."""
+        seen = self._approvals.last_seq
+        kind, payload = decide()
+
+        def again(later: Sequence[Record]) -> None:
+            self._approvals.load(later)
+            decide()
+
+        return self._store().append_checked(
+            kind, source, payload, after=seen, kinds=KINDS, check=again
+        )
+
+    def supersede(self, seq: int, by: int, now: datetime) -> None:
+        """Withdraw MCP request ``seq`` for ``by``, a later request of the same call under
+        another policy revision (CS-37), only while neither is answered or withdrawn: the
+        check and the withdrawal are one step, under the lock answers take, so a user's
+        answer and the supersession never both land. Whichever comes first decides, and the
+        other is refused: an answer after it names ``by``. ValueError when one is answered
+        or withdrawn. Blocking."""
+        del now  # a withdrawal has no expiry
+        with self._deciding:
+            self.refresh()
+
+            def unended() -> None:
+                for number in (seq, by):
+                    if self._approvals.answer_to(number) is not None or self._approvals.withdrawn(
+                        number
+                    ):
+                        raise ValueError(f"request {number} is answered or withdrawn")
+
+            self._withdraw(seq, f"superseded by request {by}", None, superseded_by=by, only=unended)
+
+    def _withdraw(
+        self,
+        seq: int,
+        reason: str,
+        by: AnsweredBy | None,
+        *,
+        superseded_by: int | None = None,
+        only: Callable[[], None] | None = None,
+    ) -> None:
+        """Append the withdrawal of ``seq``; with ``only``, as a request's ending, only
+        while ``only`` accepts the ledger as read and again as stored (``_ending``)."""
         with self._lock:
             key = self._keys.get(seq)
         if key is None:
@@ -228,8 +331,18 @@ class Permissions:
             if request is None:
                 raise PermissionStoreError(f"request {seq} is not known: it cannot be withdrawn")
             key = request.key
+
+        def decide() -> tuple[str, dict[str, object]]:
+            if only is not None:
+                only()
+            return DENIAL, withdrawal_payload(seq, key, reason, by, superseded_by=superseded_by)
+
         try:
-            self._store().append(DENIAL, SOURCE, withdrawal_payload(seq, key, reason, by))
+            if only is None:
+                kind, payload = decide()
+                self._store().append(kind, SOURCE, payload)
+            else:
+                self._ending(SOURCE, decide)
         except EventStoreError as exc:
             raise PermissionStoreError(f"request {seq} could not be withdrawn: {exc}") from exc
         try:

@@ -4,12 +4,15 @@ the worker's routes over the policy middleware's event store."""
 
 from __future__ import annotations
 
+import asyncio
+import threading
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
+import pytest
 import pytest_asyncio
 from aiohttp.test_utils import TestClient
 
@@ -22,9 +25,12 @@ from sandbox_science.policy.approvals import (
     Approvals,
     RequestKey,
     body_digest,
+    prepare_answer,
     request_lines,
+    withdrawal_payload,
 )
 from sandbox_science.testing import FakeClock
+from sandbox_science.worker import permissions as permissions_module
 from sandbox_science.worker.app import create_app
 from sandbox_science.worker.artifacts import Blobs
 from sandbox_science.worker.backends import LocalBackend
@@ -518,3 +524,264 @@ def test_requests_that_timed_out_leave_the_listing_to_those_that_wait(tmp_path: 
             assert listing.truncated == 2
         finally:
             permissions.close()
+
+
+def revised_call(
+    sink: EventStore,
+    policy: str,
+    *,
+    project: str = "p1",
+    tool: str = "send",
+    arguments: str = ARGS,
+    caller: str = "agent-runtime",
+) -> int:
+    """``held_call``'s call, held under the policy revision ``policy``."""
+    key = RequestKey.mcp(project, caller, policy, "papers", "tools/call", tool, arguments)
+    return escalate(
+        sink, key, escalation=LONG, project=project, caller=caller, session="s-1",
+        run="main-1", server="papers", method="tools/call", tool=tool, effect="communicate",
+        max_grant="session", caller_kind="agent", summary={"recipient": "a@example.org"},
+    )  # fmt: skip
+
+
+async def test_a_held_calls_request_is_superseded_only_by_its_later_request_under_a_new_revision(
+    api: tuple[TestClient[Any, Any], EventStore, Permissions],
+) -> None:
+    """CS-37: a held call's retry under another policy revision is a new request; the run
+    service has the worker withdraw the one the call waited on, and only that: both
+    unanswered MCP requests of its project, of the same call, the new one later."""
+    client, sink, permissions = api
+    revised = "sha256:" + "e" * 64
+    old = held_call(sink)
+    new = revised_call(sink, revised)
+    elsewhere = revised_call(sink, revised, tool="other")  # another call
+    same = revised_call(sink, DIGEST)  # the same revision: a retry of the same request
+    theirs = held_call(sink, project="p2")
+    caller = revised_call(sink, revised, caller="orchestrator")
+
+    async def supersede(seq: int, by: int, project: str = "p1") -> tuple[int, Any]:
+        response = await client.post(
+            f"/v1/permission-requests/{seq}/supersede",
+            json={"project_id": project, "by": by},
+            headers=headers("harness"),
+        )
+        return response.status, await response.json()
+
+    for seq, by in (
+        (old, elsewhere),  # another call's request
+        (old, same),  # under the same revision
+        (old, caller),  # another caller's
+        (new, old),  # the later one, superseded by the earlier
+    ):
+        status, body = await supersede(seq, by)
+        assert status == 409, (seq, by, body)
+    assert (await supersede(old, theirs))[0] == 404  # another project's request
+    assert (await supersede(old, 9999))[0] == 404  # no such request
+    assert (await supersede(theirs, theirs, "p2"))[0] == 403  # not this client's project
+    status, body = await supersede(old, new)
+    assert (status, body) == (200, {"seq": old, "by": new})
+    assert permissions.withdrawn(old)
+    assert not permissions.withdrawn(new)
+    listed = await client.get("/v1/permission-requests?project=p1", headers=headers("workspace"))
+    seqs = [item["seq"] for item in (await listed.json())["requests"]]
+    assert old not in seqs
+    assert new in seqs
+    # A withdrawn or answered request is superseded no more.
+    assert (await supersede(old, new))[0] == 409
+    answered = revised_call(sink, "sha256:" + "f" * 64)
+    response = await client.post(
+        f"/v1/permission-requests/{new}/answer",
+        json={"approve": True, "scope": "call"},
+        headers=headers("workspace"),
+    )
+    assert response.status == 201, await response.text()
+    assert (await supersede(new, answered))[0] == 409
+
+
+async def test_an_answer_and_a_supersession_of_one_request_never_both_land(
+    api: tuple[TestClient[Any, Any], EventStore, Permissions], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CS-37: a supersession's check that both requests are unanswered, and its withdrawal,
+    are one step under the lock answers take. An answer that comes during it waits for it,
+    and is refused, naming the request the call now waits on; one that came first stands,
+    and the supersession is refused."""
+    client, sink, permissions = api
+    revised = "sha256:" + "e" * 64
+    old, new = held_call(sink), revised_call(sink, revised)
+    inside, release = threading.Event(), threading.Event()
+    payload = withdrawal_payload
+
+    def held_back(*args: Any, **options: Any) -> dict[str, object]:
+        # Between the supersession's check and its withdrawal's append.
+        inside.set()
+        assert release.wait(10)
+        return payload(*args, **options)
+
+    monkeypatch.setattr(permissions_module, "withdrawal_payload", held_back)
+    superseding = asyncio.ensure_future(
+        client.post(
+            f"/v1/permission-requests/{old}/supersede",
+            json={"project_id": "p1", "by": new},
+            headers=headers("harness"),
+        )
+    )
+    assert await asyncio.to_thread(inside.wait, 10)
+    answering = asyncio.ensure_future(
+        client.post(
+            f"/v1/permission-requests/{old}/answer",
+            json={"approve": True, "scope": "call"},
+            headers=headers("workspace"),
+        )
+    )
+    await asyncio.sleep(0.3)
+    assert not answering.done()  # it waits for the supersession's step
+    release.set()
+    assert (await superseding).status == 200
+    refused = await answering
+    assert refused.status == 409
+    assert f"superseded by request {new}" in await refused.text()
+    with StoreReader(sink.path) as reader:
+        approvals = [r for r in reader.records(kinds=KINDS) if r.kind == "approval"]
+    assert approvals == []
+    # The other order: the answer stands, and the supersession is refused.
+    monkeypatch.setattr(permissions_module, "withdrawal_payload", payload)
+    later = revised_call(sink, "sha256:" + "f" * 64)
+    answered = await client.post(
+        f"/v1/permission-requests/{new}/answer",
+        json={"approve": True, "scope": "call"},
+        headers=headers("workspace"),
+    )
+    assert answered.status == 201, await answered.text()
+    response = await client.post(
+        f"/v1/permission-requests/{new}/supersede",
+        json={"project_id": "p1", "by": later},
+        headers=headers("harness"),
+    )
+    assert response.status == 409
+    assert not permissions.withdrawn(new)
+
+
+@pytest.mark.parametrize("answered_first", [False, True], ids=["refused-first", "answered-first"])
+def test_a_request_ends_one_way_whichever_of_an_answer_and_a_refusal_comes_first(
+    tmp_path: Path, answered_first: bool
+) -> None:
+    """D99, on the store: the user's answer and the parent's refusal of one held call are
+    each refused once the other landed, and a second answer is refused too; the request
+    keeps the one end that came first."""
+    events = tmp_path / "events.db"
+    with EventStore(events, timeout=5, clock=lambda: NOW) as sink:
+        seq = held_call(sink)
+        other = held_call(sink, tool="other")
+        permissions = Permissions(events)
+        try:
+            if answered_first:
+                permissions.answer_request(seq, approve=True, scope="call", hours=None, now=NOW)
+                with pytest.raises(ValueError, match="approved already"):
+                    permissions.refuse(seq, NOW)
+            else:
+                permissions.refuse(seq, NOW)
+                with pytest.raises(ValueError, match="denied already"):
+                    permissions.answer_request(seq, approve=True, scope="call", hours=None, now=NOW)
+            permissions.answer_request(other, approve=False, scope="call", hours=None, now=NOW)
+            with pytest.raises(ValueError, match="denied already"):
+                permissions.answer_request(other, approve=True, scope="call", hours=None, now=NOW)
+        finally:
+            permissions.close()
+    with StoreReader(events) as reader:
+        answers = [
+            (record.kind, record.data()["request_seq"])
+            for record in reader.records(kinds=KINDS)
+            if record.kind != "escalation"
+        ]
+    assert answers == [("approval" if answered_first else "denial", seq), ("denial", other)]
+
+
+@pytest.mark.parametrize("ending", ["answer", "refusal", "supersession"])
+def test_an_answer_the_command_line_stores_while_the_worker_decides_refuses_the_workers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ending: str
+) -> None:
+    """A request ends one way only whoever writes its ending: the worker's check that a
+    request has not ended and its record are one store transaction, not only one lock of
+    its own, which the middleware's command line, another process, does not take. An
+    operator's answer stored after the worker read the store refuses the worker's answer,
+    refusal or supersession, and the request keeps the operator's."""
+    events = tmp_path / "events.db"
+    with EventStore(events, timeout=5, clock=lambda: NOW) as sink:
+        seq = held_call(sink)
+        later = revised_call(sink, "sha256:" + "e" * 64)
+        permissions = Permissions(events)
+        replaced = "withdrawal_payload" if ending == "supersession" else "prepare_answer"
+        original = getattr(permissions_module, replaced)
+        operator: list[int] = []
+
+        def operator_answers_first(*args: Any, **options: Any) -> Any:
+            if not operator:  # after the worker read the store, before it appends
+                approvals = Approvals()
+                with StoreReader(events) as reader:
+                    approvals.load(list(reader.records(kinds=KINDS)))
+                kind, payload = prepare_answer(
+                    approvals, seq, approve=True, scope=None, hours=None, now=NOW
+                )
+                operator.append(sink.append(kind, "operator", payload).seq)
+            return original(*args, **options)
+
+        endings: dict[str, Callable[[], object]] = {
+            "answer": lambda: permissions.answer_request(
+                seq, approve=False, scope="call", hours=None, now=NOW
+            ),
+            "refusal": lambda: permissions.refuse(seq, NOW),
+            "supersession": lambda: permissions.supersede(seq, later, NOW),
+        }
+        monkeypatch.setattr(permissions_module, replaced, operator_answers_first)
+        try:
+            with pytest.raises(ValueError, match=r"approved already|answered or withdrawn"):
+                endings[ending]()
+        finally:
+            permissions.close()
+    with StoreReader(events) as reader:
+        ends = [
+            (record.seq, record.source)
+            for record in reader.records(kinds=KINDS)
+            if record.kind != "escalation"
+        ]
+    assert ends == [(operator[0], "operator")]
+
+
+async def test_the_harness_refuses_a_held_call_for_its_projects_until_it_is_answered(
+    api: tuple[TestClient[Any, Any], EventStore, Permissions],
+) -> None:
+    """D99: the run service has the worker deny a child's held call its parent withdrew,
+    for its own projects, while nobody has answered it."""
+    client, sink, _ = api
+    seq, later, theirs = (
+        held_call(sink),
+        held_call(sink, tool="later"),
+        held_call(sink, project="p2"),
+    )
+
+    async def refuse(number: int, project: str = "p1") -> int:
+        response = await client.post(
+            f"/v1/permission-requests/{number}/refuse",
+            json={"project_id": project},
+            headers=headers("harness"),
+        )
+        return response.status
+
+    assert await refuse(seq) == 200
+    assert await refuse(seq) == 409  # it ended: denied already
+    answered = await client.post(
+        f"/v1/permission-requests/{seq}/answer",
+        json={"approve": True, "scope": "call"},
+        headers=headers("workspace"),
+    )
+    assert answered.status == 409
+    assert "denied already" in await answered.text()
+    assert await refuse(theirs) == 404  # another project's
+    assert await refuse(theirs, "p2") == 403  # not this client's project
+    approved = await client.post(
+        f"/v1/permission-requests/{later}/answer",
+        json={"approve": True, "scope": "call"},
+        headers=headers("workspace"),
+    )
+    assert approved.status == 201
+    assert await refuse(later) == 409  # the user answered first

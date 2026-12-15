@@ -4414,6 +4414,18 @@ BEGIN SELECT RAISE(ABORT, 'a research work moves to another tree only by a hand-
         schema.execute(statement)
 
 
+def _mcp_canary_projects(schema: Schema) -> None:
+    """Version 98: the project an MCP canary's result is of (docs/specs/connector-sandboxes.md,
+    CS-19): on connector sandboxes each project's connector lists the servers it serves,
+    which are checked against that project's pins. A result recorded before, and every
+    result of the direct path's canaries, which list for its one project, has none."""
+    schema.execute(
+        "ALTER TABLE mcp_canaries ADD COLUMN project TEXT CHECK (project IS NULL OR "
+        "(length(project) BETWEEN 1 AND 128 AND project NOT GLOB '*[^A-Za-z0-9._-]*'))"
+    )
+    schema.execute("CREATE INDEX mcp_canaries_project ON mcp_canaries (project, server, canary_id)")
+
+
 MIGRATIONS: Final[tuple[Migration, ...]] = (
     _baseline,
     _projects,
@@ -4511,6 +4523,7 @@ MIGRATIONS: Final[tuple[Migration, ...]] = (
     _held_reservations,
     _kept_results,
     _handovers,
+    _mcp_canary_projects,
 )
 """``MIGRATIONS[0]`` creates the baseline in an empty database, and ``MIGRATIONS[i]``
 takes a database in version ``BASELINE + i - 1`` to ``BASELINE + i``."""

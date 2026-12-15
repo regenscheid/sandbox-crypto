@@ -19,7 +19,7 @@ from sandbox_science.launcher.infrastructure import (
     launcher_recovery,
 )
 from sandbox_science.launcher.state import Layout, write_private
-from sandbox_science.launcher.supervise import Supervisor
+from sandbox_science.launcher.supervise import StopRequested, Supervisor
 from sandbox_science.testing import FakeClock
 
 from .conftest import ConfigMaker
@@ -190,3 +190,39 @@ async def test_the_runtime_managers_recovery_lines_are_its_records(
     assert [record["service"] for record in records] == ["runtime-manager"] * 2
     assert "attempt 1/10" in records[0]["msg"]
     assert "did not become ready" in records[1]["msg"]
+
+
+@pytest.mark.parametrize("raised", [RuntimeError("test: a bug"), StopRequested()])
+async def test_an_attempt_that_raises_what_no_handler_names_is_counted_but_a_stop_is_not(
+    tmp_path: Path, raised: Exception
+) -> None:
+    """Review of C4: whatever a replacement raises is a failed attempt, said and counted
+    toward the bound, never the end of the watch; the stop of ``up`` is not a failure, and
+    goes on as the stop it is."""
+    said: list[str] = []
+
+    async def replace() -> None:
+        raise raised
+
+    recovery = InfrastructureRecovery(
+        tmp_path / "recovery.json",
+        enabled=True,
+        alive=lambda: None,
+        replace=replace,
+        stopping=asyncio.Event(),
+        clock=FakeClock(),
+        say=said.append,
+        subject="project crypto's connector",
+    )
+    if isinstance(raised, StopRequested):
+        with pytest.raises(StopRequested):
+            await recovery.replace()
+        assert not any("failed" in line for line in said)
+        return
+    await recovery.replace()
+    state = RecoveryState.model_validate_json(recovery.path.read_bytes())
+    assert (state.attempts, state.pending, state.error) == (1, False, "RuntimeError: test: a bug")
+    assert (
+        said[-1]
+        == "automatic project crypto's connector replacement failed: RuntimeError: test: a bug"
+    )

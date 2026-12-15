@@ -93,6 +93,14 @@ responses use strict typed JSON, bounded bodies and explicit error kinds. A
 handshake checks protocol, control schema, image revision and configured scope.
 Readiness fails closed on incompatible or unavailable dependencies.
 
+**Connector sandboxes (proposed 2026-11-28, not decided):** the [connector
+sandboxes](connector-sandboxes.md) design moves `mcp_request` and `list_mcp_tools` from the
+runtime to a connector sandbox of each project, and `confirm_request`, `publish_mcp_binary`
+and `report_mcp_listing` to that sandbox's channel, each naming a relay; the runtime then
+holds no MCP placeholder. It is built on a host (the launcher, lane C4), and in Kubernetes,
+where the runtime manager owns connector sandboxes with `[connectors]`, off by default;
+without it, the catalog below describes a Kubernetes deployment's behavior.
+
 The operation catalog is explicit:
 
 - Claim a queued root or an explicitly requested Resume; inspect scoped queue
@@ -191,9 +199,15 @@ it makes for the host, the reviewer's, the watcher's and the folds'.
 
 The launcher starts the worker and control service first. It compiles the sandbox
 policy with only worker, scoped state-service and model gateway egress, the gateway's
-limited to the routes the runtime calls ([policy](../POLICY.md)), and, with
-`[mcp_direct]`, the direct path's `protocol: mcp` endpoints and the policy middleware for
-their hosts (D98), with their provider attached; the MCP proxy, an alternative before,
+limited to the routes the runtime calls ([policy](../POLICY.md)). With `[mcp_direct]` it
+gives each project of `[mcp_direct] projects` a connector sandbox of its own, once
+control runs and before the runtime's, with that project's `protocol: mcp` endpoints, the
+policy middleware for their hosts and the providers they bind (D98, [connector
+sandboxes](connector-sandboxes.md), lane C4); the runtime's sandbox gets no MCP endpoint,
+middleware, provider, project label or binding, and no route to control's connector
+listener. The Kubernetes runtime manager does the same with `[connectors]`, and without it
+still gives the runtime's sandbox the direct path's endpoints and provider. The MCP proxy,
+an alternative before,
 retired on 2026-10-26.
 It records a fresh sandbox name before create and its first observed immutable ID
 before phase validation. An uncertain create retains its record; observed absence
@@ -390,6 +404,21 @@ sent is the same as before, byte for byte, but for job notices whose making outl
 tool result's wait for them, which reach it on a later request
 ([background jobs](../BACKGROUND-JOBS.md#notices-and-persistence)).
 
+Private control protocol 13 adds a second kind of peer, each project's connector sandbox
+([connector sandboxes](connector-sandboxes.md), CS-9 to CS-14), on a listener of its own
+whose one route is `/connector`: a connection names its project and presents that
+project's registered token, and its `handshake` (`ConnectorHello`) names the project,
+control's image revision and the servers registered for it. Control sends a connector
+`mcp_request`, `list_mcp_tools`, and `mcp_release` when an attempt's relay ends; a
+connector sends `confirm_request`, `report_mcp_listing` and `publish_mcp_binary`, each
+naming a relay (`relay-` and 48 hex digits) the hub gave an attempt on that very
+connection, and taken only while a request of that relay is in flight there, or a
+listing report naming none, bound to the connection's project. A connector's channel
+refuses every other capability, and a control service with connectors (`control.json`'s
+`connectors`, never with `direct`) refuses those three on the runtime's channel,
+whatever they name. An identifier an attempt-scoped request names is the runtime's
+`cap-` capability or a connector's `relay-`, and each channel finds only its own.
+
 How long each request may wait:
 
 | Request | Direction | Limit |
@@ -399,7 +428,8 @@ How long each request may wait:
 | `model` | host to runtime | patience: the runtime's client retries a slow gateway, 600 s a try |
 | `cancel` | host to runtime | patience: the cancelled loop exits its hooks' leases |
 | `run`, `resume_branch`, `list_mcp_tools` | either | none: they last as long as the run, and end with the connection; after a Stop, `run`'s reply at most 60 s after the runtime answered its `cancel` |
-| `mcp_request` | host to runtime | 1,800 s: a call's own 330 s bound and its binary results |
+| `mcp_request` | host to runtime, or to a project's connector | 1,800 s: a call's own 330 s bound and its binary results |
+| `mcp_release` | host to a connector | 5 s, and the attempt's end does not wait for it |
 | `embedding` | host to runtime | 120 s; a failure is an embedding error, not a failed run |
 | `log_init`, `log_tool`, `log_append`, `tool_done`, `model_intent`, `model_observed`, `confirm_request`, `handshake`, `queue`, `admit`, `resume_next`, `publish_mcp_binary`, `report_mcp_listing` | either | 30 to 300 s: bounded store writes, reads and checks |
 

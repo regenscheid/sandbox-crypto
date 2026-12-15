@@ -219,3 +219,32 @@ class PermissionConfirmed(Contract):
     confirmed: bool
     """True only when the request exists, is an MCP call of that project, and the ledger
     gives the call that refusal (``Approvals.confirms``)."""
+
+
+class PermissionSupersession(Contract):
+    """Withdraw MCP permission request ``seq`` (the route's) for request ``by``, which a
+    retry of the very same call made under another policy revision of the project
+    (docs/specs/connector-sandboxes.md, CS-37): the call now waits on ``by``."""
+
+    project_id: Identifier
+    by: Annotated[int, Field(ge=1)]
+
+
+class PermissionSuperseded(Contract):
+    seq: Annotated[int, Field(ge=1)]
+    """The request withdrawn."""
+    by: Annotated[int, Field(ge=1)]
+    """The request the call waits on in its place."""
+
+
+class PermissionRefusal(Contract):
+    """Deny MCP permission request ``seq`` (the route's), one call's, for the run that
+    delegated its caller (D99), while nobody has answered it: a request ends one way only,
+    so the user's answer and this refusal never both land."""
+
+    project_id: Identifier
+
+
+class PermissionRefused(Contract):
+    seq: Annotated[int, Field(ge=1)]
+    """The request denied."""

@@ -2,13 +2,14 @@
 <!-- The project's Monitor view (D103, built into the GUI since Grafana is avoided): calls
      by effect class and destination, approvals, holds and drift, inspected MCP answers'
      alerts and blocks by server, spend and tokens with the child environments' seeding
-     (CE-13), sandbox tiers and MCP canaries for the last 24 hours or 7 days. Every figure is the platform's
-     count; names from records are shown through visible(). It polls while the page is
-     visible, at the chat's cadence, and says which part is unavailable. -->
+     (CE-13), sandbox tiers and the project's own MCP canaries, by service, for the last 24
+     hours or 7 days. Every figure is the platform's count; names from records are shown
+     through visible(). It polls while the page is visible, at the chat's cadence, and says
+     which part is unavailable. -->
 <script lang="ts">
   import { untrack } from 'svelte';
   import { api } from '../lib/api';
-  import type { CallRow, ProjectMonitor, SpendRow } from '../lib/api-types';
+  import type { CallRow, CanaryRow, ProjectMonitor, SpendRow } from '../lib/api-types';
   import { browserState } from '../lib/browserState';
   import { formatCost, formatTime } from '../lib/format';
   import { costByRole, costSource, roleName } from '../lib/modelCost';
@@ -84,6 +85,12 @@
   }
   function modelName(row: SpendRow): string {
     return row.model ? visible(row.model) : 'unknown';
+  }
+  /** A service's state beside its canary, as control's status gives it (CS-20). */
+  function stateText(row: CanaryRow): string {
+    if (row.state === 'served') return 'served';
+    if (row.state === 'not_in_policy') return "not in this project's policy";
+    return `connector down${row.since ? ` since ${formatTime(row.since)}` : ''}`;
   }
   /** Open the service's Classification tab on the Connectors page. */
   function classify(server: string) {
@@ -406,17 +413,25 @@
 
   <section aria-labelledby="monitor-canaries">
     <h2 id="monitor-canaries">Canaries</h2>
-    {#if data.canaries.length === 0}
+    {#if data.canaries_unavailable}
+      <p class="problem canaries-unavailable" role="status">
+        Control cannot be asked which services this project gets: {data.canaries_unavailable}. No
+        canary is shown in their place.
+      </p>
+    {:else if data.canaries.length === 0}
       <p class="muted">No MCP services are configured for this project.</p>
     {:else}
       <ul class="canaries">
         {#each data.canaries as item (item.server)}
           <li>
             <code>{visible(item.server)}</code>:
+            {#if item.state}<span class="canary-state">{stateText(item)}</span> ·{/if}
             {#if item.canary}
               {item.canary.status}
               {ageText(item.canary.at, Date.parse(data.at))}{#if item.canary.tool_count !== null}
                 · {item.canary.tool_count} tools{/if} · {item.canary.elapsed_ms} ms
+            {:else if item.state === 'not_in_policy'}
+              no canary: its connector does not list it
             {:else}
               none recorded
             {/if}

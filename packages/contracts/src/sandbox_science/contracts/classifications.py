@@ -18,6 +18,7 @@ from typing import Annotated, Final, Literal
 
 from pydantic import AwareDatetime, ConfigDict, Field, RootModel, StringConstraints
 
+from .environments import PolicyRevision
 from .model import Contract, Identifier, Sha256
 
 MAX_TOOLS: Final = 1024
@@ -396,10 +397,28 @@ class RuntimeClassification(Contract):
     """A short reason, without the worker's paths; the worker logs the details."""
 
 
+class RuntimePolicy(Contract):
+    """The project's policy revision in force, as the worker binds a runtime or connector
+    sandbox to it (the store's project binding, else the revision granted last), with its
+    file exactly as stored: what a connector sandbox's fence is compiled from
+    (docs/specs/connector-sandboxes.md, CS-28). Both none when the project has no revision;
+    an error kind when the binding or the file cannot be read."""
+
+    revision: PolicyRevision | None = None
+    policy: str | None = Field(default=None, max_length=MAX_YAML_CHARS)
+    """The revision's YAML; the reader checks that it digests to ``revision``."""
+    error_kind: Literal["binding", "revision"] | None = None
+    error: Text | None = None
+    """A short reason, without the worker's paths; the worker logs the details."""
+
+
 class RuntimeClassifications(Contract):
-    """``GET /v1/runtime-classifications?project=&server=``: the Kubernetes runtime manager's
-    one read besides binding the runtime's sandbox (``binding_only``), for its own project
-    and the servers it names, and nothing of drafts, acceptances or drift."""
+    """``GET /v1/runtime-classifications?project=&server=``: what a sandbox owner compiles a
+    fence with, for its own project and the servers it names (the Kubernetes runtime
+    manager's one read besides binding, ``binding_only``), and nothing of drafts,
+    acceptances or drift."""
 
     project_id: Identifier
     servers: list[RuntimeClassification] = Field(max_length=MAX_RUNTIME_SERVERS)
+    policy: RuntimePolicy = RuntimePolicy()
+    """The project's policy revision in force, with its file."""
