@@ -78,9 +78,11 @@ class FileProject(Contract):
     servers: tuple[ServerName, ...] = Field(default=(), max_length=MAX_SERVERS)
     pins: dict[
         Annotated[str, StringConstraints(pattern=rf"^{SOURCE}$")],
-        Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{12,64}$")],
+        Annotated[str, StringConstraints(pattern=r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")],
     ] = Field(default_factory=dict[str, str], max_length=MAX_SOURCES)
-    """Each source's fetched revision the project pins, by 12 or more hex digits (MC-41)."""
+    """Each source's fetched revision the project pins (MC-41), by its full hash: its
+    commit's, or its archive's or snapshot's SHA-256. A file is applied again and again,
+    so a prefix, which a later fetch could match as well, is no pin of a revision."""
 
     @model_validator(mode="after")
     def _connectors(self) -> Self:
@@ -417,9 +419,9 @@ def _pin_steps(db: sqlite3.Connection, found: ManagedFile, adopt: frozenset[str]
                 (project, source),
             ).fetchone()
             fetched = db.execute(
-                "SELECT 1 FROM skill_imports WHERE source=? AND (commit_id GLOB ? "
-                "OR archive_sha256 GLOB ? OR snapshot GLOB ?)",
-                (source, *[f"{revision}*"] * 3),
+                "SELECT 1 FROM skill_imports WHERE source=? AND (commit_id=? "
+                "OR archive_sha256=? OR snapshot=?)",
+                (source, revision, revision, revision),
             ).fetchone()
             owner = pins.owner(db, project, source) if held else own
             step = Step(action="add", kind="pin", name=name, revision=held[0] if held else 0)
@@ -427,7 +429,7 @@ def _pin_steps(db: sqlite3.Connection, found: ManagedFile, adopt: frozenset[str]
                 reason = f"{source} has no fetched revision {revision}: fetch it first"
                 step = step.model_copy(update={"action": "refused", "reason": reason})
             elif held is not None and owner == own:
-                same = any(str(digest or "").startswith(revision) for digest in held[1:])
+                same = revision in held[1:]
                 step = step.model_copy(update={"action": "unchanged" if same else "change"})
             elif held is not None and name in adopt and owner == INTERACTIVE:
                 step = step.model_copy(update={"action": "adopt"})

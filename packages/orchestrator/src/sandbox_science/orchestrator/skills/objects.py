@@ -50,15 +50,11 @@ from .sources import (
 MAX_RESULT: Final = 48 * 1024 * 1024
 """A fetch's result, at most, as the runtime manager reads it from the sandbox."""
 MAX_OBJECTS: Final = 4 * MAX_FILES + 2
+WITHHELD: Final = "left out by the fetch: over 1 MiB, or withheld by its sandbox"
+"""Why a file the commit's tree names is not in the pack when its blob is not sent."""
 MAX_DEPTH: Final = 64
 """Folders deep a pack's tree may be: deeper ones refuse the result."""
 _HEADER_BYTES: Final = 4096
-_MODES: Final = {
-    b"100644": "file",
-    b"100755": "executable",
-    b"120000": "symbolic link",
-    b"160000": "submodule",
-}
 _TYPES: Final = frozenset({b"commit", b"tree", b"blob", b"tag"})
 
 
@@ -70,7 +66,8 @@ _HASHES: Final[dict[str, tuple[Callable[[bytes], _Digest], int]]] = {
     "sha1": (hashlib.sha1, 20),
     "sha256": (hashlib.sha256, 32),
 }
-_FULL: Final = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+_FULL: Final = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}", re.IGNORECASE)
+"""A full commit hash, as git reads one in either case."""
 Hex = Annotated[str, StringConstraints(pattern=r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")]
 
 
@@ -104,7 +101,7 @@ def verified(
     kind, commit = objects.get(header.commit, ("", b""))
     if kind != "commit":
         raise _refused("it lacks the commit it names")
-    if ref is not None and _FULL.fullmatch(ref) and ref != header.commit:
+    if ref is not None and _FULL.fullmatch(ref) and ref.lower() != header.commit:
         raise _refused(f"it names commit {header.commit}, not {ref}, which was asked")
     heads, _, _ = commit.partition(b"\n\n")
     tree = re.match(rb"tree ([0-9a-f]+)\n", heads)
@@ -117,17 +114,23 @@ def verified(
         if kind != "tag" or not tag.startswith(f"object {header.commit}\n".encode()):
             raise _refused("its tag is not the commit's")
         signed += ["tag"] if b"\n-----BEGIN " in tag else []
-    entries: list[TreeEntry] = []
-    missing: list[str] = []
-    _walk(objects, tree[1].decode(), "", width, used, entries, missing)
+    walked = _Walk(objects, width, used)
+    walked.walk(tree[1].decode())
+    entries = walked.entries
     if stray := set(objects) - used:
         raise _refused(f"{len(stray)} of its objects do not chain to the commit")
     chosen, skipped, top, warnings = select(entries, root)
     if any(
         not path or not top or top.startswith(f"{path}/") or f"{path}/".startswith(f"{top}/")
-        for path in missing
+        for path in walked.missing
     ):
         raise _refused("it lacks a tree of the pack's directory")
+    under = f"{top}/" if top else ""
+    # A blob a tree names that the result leaves out: over 1 MiB, or withheld (L3).
+    skipped = tuple(
+        {**item, "reason": WITHHELD} if under + item["path"] in walked.absent else item
+        for item in skipped
+    )
     files = tuple(PackFile(e.path, e.read(), e.kind == "executable") for e in chosen)
     tops = [(e.path, e.read()) for e in entries if "/" not in e.path and e.kind == "file"]
     fetched = Fetched(
@@ -167,49 +170,71 @@ def _objects(rest: bytes, digest: Callable[[bytes], _Digest]) -> dict[str, tuple
     return found
 
 
-def _walk(
-    objects: dict[str, tuple[str, bytes]],
-    tree: str,
-    prefix: str,
-    width: int,
-    used: set[str],
-    entries: list[TreeEntry],
-    missing: list[str],
-    depth: int = 0,
-) -> None:
-    """The entries under ``tree``, with their paths from the commit's top: blobs with
-    their content, others by kind; a tree the result leaves out goes in ``missing``."""
-    if depth > MAX_DEPTH:
-        raise _refused(f"its tree is over {MAX_DEPTH} folders deep")
-    used.add(tree)
-    kind, content = objects.get(tree, ("", b""))
-    if kind != "tree":
-        if kind:
-            raise _refused(f"{prefix or 'the top'} is not a tree")
-        missing.append(prefix.rstrip("/"))
-        return
-    at = 0
-    while at < len(content):
-        space, nul = content.find(b" ", at), content.find(b"\0", at)
-        if space < 0 or nul < space or nul + 1 + width > len(content):
-            raise _refused("a tree's entry cannot be read")
-        mode, name = content[at:space], content[space + 1 : nul].decode(errors="replace")
-        oid = content[nul + 1 : nul + 1 + width].hex()
-        at = nul + 1 + width
-        if not name or "/" in name:
-            raise _refused("a tree's entry has a name git does not write")
-        path = prefix + name
-        if len(entries) + len(missing) > 4 * MAX_FILES:
-            raise _refused("the pack's tree is too large to list")
-        if mode == b"40000":
-            _walk(objects, oid, f"{path}/", width, used, entries, missing, depth + 1)
-            continue
-        kind = _MODES.get(mode, "special file")
-        blob = objects.get(oid) if kind in ("file", "executable") else None
-        if blob is not None:
-            used.add(oid)
-            if blob[0] != "blob":
-                raise _refused(f"{path[:200]} is not a blob")
-        size = len(blob[1]) if blob is not None else MAX_FILE_BYTES + 1
-        data = blob[1] if blob is not None else b""
-        entries.append(TreeEntry(path, kind, size, lambda data=data: data))
+class _Walk:
+    """The entries under the commit's tree, with their paths from its top: blobs with their
+    content, others by kind; a tree the result leaves out goes in ``missing``, and a blob it
+    leaves out in ``absent``. Every entry visited counts toward one bound, trees and every
+    revisit of a tree shared by several paths included, so that a few objects of the right
+    IDs naming each other twice at each level cannot make the walk exponential."""
+
+    def __init__(self, objects: dict[str, tuple[str, bytes]], width: int, used: set[str]) -> None:
+        self.objects, self.width, self.used = objects, width, used
+        self.entries: list[TreeEntry] = []
+        self.missing: list[str] = []
+        self.absent: set[str] = set()
+        self.visited = 0
+
+    def walk(self, tree: str, prefix: str = "", depth: int = 0) -> None:
+        if depth > MAX_DEPTH:
+            raise _refused(f"its tree is over {MAX_DEPTH} folders deep")
+        self.used.add(tree)
+        kind, content = self.objects.get(tree, ("", b""))
+        if kind != "tree":
+            if kind:
+                raise _refused(f"{prefix or 'the top'} is not a tree")
+            self.missing.append(prefix.rstrip("/"))
+            return
+        at, width = 0, self.width
+        while at < len(content):
+            space, nul = content.find(b" ", at), content.find(b"\0", at)
+            if space < 0 or nul < space or nul + 1 + width > len(content):
+                raise _refused("a tree's entry cannot be read")
+            mode, name = content[at:space], content[space + 1 : nul].decode(errors="replace")
+            oid = content[nul + 1 : nul + 1 + width].hex()
+            at = nul + 1 + width
+            if not name or "/" in name:
+                raise _refused("a tree's entry has a name git does not write")
+            self.visited += 1
+            if self.visited > 4 * MAX_FILES:
+                raise _refused("the pack's tree is too large to list")
+            path = prefix + name
+            kind = _kind(mode)
+            if kind == "tree":
+                self.walk(oid, f"{path}/", depth + 1)
+                continue
+            blob = self.objects.get(oid) if kind in ("file", "executable") else None
+            if blob is not None:
+                self.used.add(oid)
+                if blob[0] != "blob":
+                    raise _refused(f"{path[:200]} is not a blob")
+            elif kind in ("file", "executable"):
+                self.absent.add(path)
+            size = len(blob[1]) if blob is not None else MAX_FILE_BYTES + 1
+            data = blob[1] if blob is not None else b""
+            self.entries.append(TreeEntry(path, kind, size, lambda data=data: data))
+
+
+def _kind(mode: bytes) -> str:
+    """An entry's kind by its mode, canonicalised as git reads one: any regular file's
+    mode is a file's, executable when its owner may run it (``100664`` is ``100644``), and
+    a zero-padded ``040000`` is a tree's; a mode that is not octal is a special file."""
+    try:
+        value = int(mode, 8)
+    except ValueError:
+        return "special file"
+    return {
+        0o040000: "tree",
+        0o100000: "executable" if value & 0o100 else "file",
+        0o120000: "symbolic link",
+        0o160000: "submodule",
+    }.get(value & 0o170000, "special file")

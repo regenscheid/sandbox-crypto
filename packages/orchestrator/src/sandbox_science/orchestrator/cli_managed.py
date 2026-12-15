@@ -111,6 +111,8 @@ def _action(records: ManagedRecords, args: argparse.Namespace, actor: Actor) -> 
         case "undo", _:
             return _shown(records.undo(actor, args.event))
         case "fetch", _:
+            if args.cancel:
+                return _shown(fetches.cancel(records, actor, args.source))
             return _shown(fetches.ask(records, actor, args.source, args.ref))
         case "fetches", _:
             return _shown(fetches.fetches(records, args.source, limit=args.limit))
@@ -260,7 +262,9 @@ def add_parser(commands: Any) -> None:
     undo.add_argument("event", type=int)
     fetch = actions.add_parser("fetch", parents=[common], help="ask a fetch of a git source")
     fetch.add_argument("source")
-    fetch.add_argument("--ref", help="a branch, a tag or a full commit hash (default: its own)")
+    asked = fetch.add_mutually_exclusive_group()
+    asked.add_argument("--ref", help="a branch, a tag or a full commit hash (default: its own)")
+    asked.add_argument("--cancel", action="store_true", help="end its open fetch instead")
     listed = actions.add_parser("fetches", parents=[common], help="the fetches, newest first")
     listed.add_argument("--source")
     listed.add_argument("--limit", type=int, default=100)

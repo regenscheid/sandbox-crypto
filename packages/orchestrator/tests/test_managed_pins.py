@@ -9,6 +9,7 @@ import contextlib
 import zipfile
 from collections.abc import Iterator
 from pathlib import Path
+from typing import cast
 
 import pytest
 
@@ -17,7 +18,7 @@ from sandbox_science.orchestrator.control import ControlError, ControlStore
 from sandbox_science.orchestrator.control.store import store_path
 from sandbox_science.orchestrator.documents import USER
 from sandbox_science.orchestrator.managed import Actor, ManagedRecords, Plan, apply, load, pins
-from sandbox_science.orchestrator.projects import ProjectStore
+from sandbox_science.orchestrator.projects import ProjectError, ProjectStore
 from sandbox_science.orchestrator.skills import SkillStore, from_archive, snapshot
 
 ADMIN = Actor(way="app", name="alice", admin=True)
@@ -139,22 +140,22 @@ def test_a_files_pins_are_its_own_until_it_drops_them(tmp_path, records):
     two = _fetched(records, tmp_path, "alpha", "beta")
     project = "[projects.crypto]\nconnectors = false\n"
     with pytest.raises(ControlError, match="has no fetched revision"):
-        _apply(records, _file(tmp_path, f'{project}pins = {{ pack = "{"0" * 12}" }}\n'))
-    made = _apply(records, _file(tmp_path, f'{project}pins = {{ pack = "{one[:12]}" }}\n'))
+        _apply(records, _file(tmp_path, f'{project}pins = {{ pack = "{"0" * 64}" }}\n'))
+    made = _apply(records, _file(tmp_path, f'{project}pins = {{ pack = "{one}" }}\n'))
     assert _pins(made) == {"crypto/pack": "add"}
     assert _names(records, "crypto") == ["pack/alpha"]
-    assert _pins(
-        _apply(records, _file(tmp_path, f'{project}pins = {{ pack = "{one[:12]}" }}\n'))
-    ) == {"crypto/pack": "unchanged"}
+    assert _pins(_apply(records, _file(tmp_path, f'{project}pins = {{ pack = "{one}" }}\n'))) == {
+        "crypto/pack": "unchanged"
+    }
     with pytest.raises(ControlError, match="the file atlas-test's"):
         pins.unpin(records, ADMIN, "crypto", "pack")
-    moved = _apply(records, _file(tmp_path, f'{project}pins = {{ pack = "{two[:16]}" }}\n'))
+    moved = _apply(records, _file(tmp_path, f'{project}pins = {{ pack = "{two}" }}\n'))
     assert _pins(moved) == {"crypto/pack": "change"}
     assert _names(records, "crypto") == ["pack/alpha", "pack/beta"]
     assert _pins(_apply(records, _file(tmp_path, project))) == {"crypto/pack": "remove"}
     assert _names(records, "crypto") == []
     pins.pin(records, ADMIN, "crypto", "pack")
-    path = _file(tmp_path, f'{project}pins = {{ pack = "{one[:12]}" }}\n')
+    path = _file(tmp_path, f'{project}pins = {{ pack = "{one}" }}\n')
     with pytest.raises(ControlError, match="--adopt crypto/pack"):
         _apply(records, path)
     adopted = _apply(records, path, frozenset({"crypto/pack"}))
@@ -171,3 +172,51 @@ def test_the_cli_pins_and_unpins(tmp_path, state, records, capsys):
     assert cli.main(["managed", "unpin", "crypto", "pack", *at]) == 0
     assert cli.main(["managed", "unpin", "crypto", "pack", *at]) == 1
     assert "does not pin" in capsys.readouterr().err
+
+
+def test_a_pack_of_thousands_of_skills_pins_unpins_and_leaves_a_file(tmp_path, records):
+    """Review L5: a pin's and an unpin's events list at most 200 skills of each change,
+    with how many more, so a pack whose skills' names pass the events' bound pins, unpins,
+    and leaves a file that drops it."""
+    names = [f"s{i:04d}-" + "a" * 57 for i in range(4090)]
+    path = tmp_path / "huge.zip"
+    with zipfile.ZipFile(path, "w") as archive:
+        for name in names:
+            archive.writestr(f"{name}/SKILL.md", SKILL.format(name))
+    found, _ = SkillStore(records.control).add("huge", snapshot(from_archive(path)), USER)
+    revision = found.archive_sha256
+    assert revision is not None
+    pins.pin(records, ADMIN, "crypto", "huge")
+    gone = pins.unpin(records, ADMIN, "crypto", "huge")
+    assert len(cast(list[str], (gone.changes or {})["removed"])) == 4090
+    said = records.events(kind="source", name="huge")[0]
+    changes = cast(dict[str, object], said.detail["changes"])
+    assert (len(cast(list[str], changes["removed"])), changes["removed_more"]) == (200, 3890)
+    project = "[projects.crypto]\nconnectors = false\n"
+    _apply(records, _file(tmp_path, f'{project}pins = {{ huge = "{revision}" }}\n'))
+    assert _pins(_apply(records, _file(tmp_path, project))) == {"crypto/huge": "remove"}
+
+
+def test_skills_pin_and_up_do_not_move_a_files_pin(tmp_path, state, records, capsys):
+    """Review L12: ``skills pin``, which ``up`` and ``skills update`` run and which keeps no
+    event, refuses to move a pin a declarative file owns; one made another way it moves."""
+    one = _fetched(records, tmp_path, "alpha")
+    _fetched(records, tmp_path, "alpha", "beta")
+    project = "[projects.crypto]\nconnectors = false\n"
+    _apply(records, _file(tmp_path, f'{project}pins = {{ pack = "{one}" }}\n'))
+    argv = ["skills", "pin", "--state-dir", str(state), "--project", "crypto", "--source", "pack"]
+    assert cli.main(argv) == 1
+    assert "is the file atlas-test's" in capsys.readouterr().err
+    assert _names(records, "crypto") == ["pack/alpha"]
+    other = ["skills", "pin", "--state-dir", str(state), "--project", "other", "--source", "pack"]
+    assert cli.main(other) == 0
+
+
+def test_no_project_takes_the_helper_sandboxes_name(state):
+    """Notes: the worker grants the helper policy to ``ss-helpers`` alone, so no research
+    project may be made with that name."""
+    with (
+        contextlib.closing(ProjectStore(state)) as projects,
+        pytest.raises(ProjectError, match="helper sandboxes' project"),
+    ):
+        projects.create("ss-helpers", "minimal", "sha256:" + "a" * 64)

@@ -347,12 +347,20 @@ def remove(
         ]
         if pinned:
             raise ControlError(CONFLICT, f"source {name} is pinned in {', '.join(sorted(pinned))}")
-        # Its fetches stop (MC-45): one still open ends failed, and its owner drops it.
-        db.execute(
-            "UPDATE managed_fetches SET state='failed',changed=?,detail=? WHERE source=? "
+        # Its fetches stop (MC-45): one still open ends failed, with its event (MC-43), and
+        # its owner drops it.
+        gone = {"reason": "its source was removed"}
+        for (fetch,) in db.execute(
+            "SELECT fetch_id FROM managed_fetches WHERE source=? "
             "AND state IN ('asked','running','awaiting_source_host')",
-            (now(), json.dumps({"reason": "its source was removed"}), name),
-        )
+            (name,),
+        ).fetchall():
+            db.execute(
+                "UPDATE managed_fetches SET state='failed',changed=?,detail=? WHERE fetch_id=?",
+                (now(), json.dumps(gone), fetch),
+            )
+            ended: dict[str, object] = {"fetch": fetch, "state": "failed", "commit": None, **gone}
+            event(db, actor, "fetched", "source", name, found.revision, found.revision, ended)
     pattern = {"server": f"*/{name}", "project": f"{name}/*"}.get(kind)
     if pattern is not None:
         for depending in [

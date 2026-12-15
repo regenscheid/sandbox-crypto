@@ -16,13 +16,14 @@ from __future__ import annotations
 
 import contextlib
 import sqlite3
+from typing import Any, cast
 
 from sandbox_science.orchestrator.control import ControlError
 from sandbox_science.orchestrator.control.errors import CONFLICT
 from sandbox_science.orchestrator.documents import USER
 from sandbox_science.orchestrator.skills import Pin, SkillStore
 from sandbox_science.orchestrator.skills.builtin import builtin_pack
-from sandbox_science.orchestrator.skills.store import pin_in, unpin_in
+from sandbox_science.orchestrator.skills.store import REPORT_ITEMS, pin_in, unpin_in
 
 from . import store
 from .records import INTERACTIVE, Actor
@@ -92,6 +93,16 @@ def owner(db: sqlite3.Connection, project: str, source: str) -> str:
     return Actor.model_validate_json(found[0]).owner
 
 
+def file_label(db: sqlite3.Connection, project: str, source: str) -> str | None:
+    """The label of the file that owns ``project``'s pin of ``source``, or None for a pin
+    there is not or one made another way: what ``skills pin`` and ``up`` may not move."""
+    held = db.execute(
+        "SELECT 1 FROM project_skill_pins WHERE project=? AND source=?", (project, source)
+    ).fetchone()
+    found = owner(db, project, source) if held else INTERACTIVE
+    return found.removeprefix("file:") if found.startswith("file:") else None
+
+
 def _owned(db: sqlite3.Connection, actor: Actor, project: str, source: str, adopt: bool) -> None:
     held = db.execute(
         "SELECT 1 FROM project_skill_pins WHERE project=? AND source=?", (project, source)
@@ -117,6 +128,20 @@ def _said(db: sqlite3.Connection, actor: Actor, operation: str, made: Pin) -> No
         "project": made.project,
         "revision": imported.commit or imported.archive_sha256 or imported.snapshot,
         "import": imported.import_id,
-        "changes": made.changes,
+        "changes": _capped(made.changes),
     }
     store.event(db, actor, operation, "source", made.source, revision, revision, detail)
+
+
+def _capped(changes: dict[str, Any] | None) -> dict[str, Any] | None:
+    """The skills added, removed and changed, at most ``REPORT_ITEMS`` of each, with how
+    many more: a pack of thousands of skills keeps its event within the store's bound."""
+    if changes is None:
+        return None
+    shown: dict[str, Any] = {"since": changes.get("since")}
+    for key in ("added", "removed", "changed"):
+        items = cast(list[str], changes.get(key, []))
+        shown[key] = items[:REPORT_ITEMS]
+        if len(items) > REPORT_ITEMS:
+            shown[f"{key}_more"] = len(items) - REPORT_ITEMS
+    return shown

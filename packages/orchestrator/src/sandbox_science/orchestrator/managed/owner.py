@@ -74,7 +74,11 @@ def runner(args: argparse.Namespace) -> fetches.PassRunner | None:
     from sandbox_science.orchestrator.skills.derive import VERSION, Derived
 
     key = args.api_key_file.read_text().strip()
-    asked = argparse.Namespace(**{**vars(args), "project": None, "api": [], "reasoning_effort": []})
+    # One attempt: a fetch's budget counts the pass's call once, and the next fetch of the
+    # same commit, which keeps the import, runs a pass that failed again (MC-39).
+    asked = argparse.Namespace(
+        **{**vars(args), "project": None, "api": [], "reasoning_effort": [], "attempts": 1}
+    )
 
     async def run(skills: SkillStore, snap: Snapshot) -> dict[str, object]:
         done: dict[str, object] = {}

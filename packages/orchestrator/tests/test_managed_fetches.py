@@ -22,8 +22,8 @@ from sandbox_science.orchestrator.control import ControlError, ControlStore
 from sandbox_science.orchestrator.control.store import store_path
 from sandbox_science.orchestrator.managed import Actor, ManagedRecords, Source, fetches, owner
 from sandbox_science.orchestrator.managed.listener import add_routes
-from sandbox_science.orchestrator.skills import SkillStore, Snapshot, from_git
-from sandbox_science.orchestrator.skills.objects import verified
+from sandbox_science.orchestrator.skills import SkillStore, Snapshot, from_git, snapshot
+from sandbox_science.orchestrator.skills.objects import WITHHELD, verified
 
 from .control_versions import at_version
 
@@ -141,9 +141,10 @@ def test_a_result_that_does_not_chain_to_its_commit_is_refused(tmp_path):
         verified(honest[:-5], origin=str(repo), ref=None, root=None)
 
 
-def test_a_signature_and_a_tag_are_recorded_and_a_blob_left_out_is_too_large(tmp_path):
+def test_a_signature_and_a_tag_are_recorded_and_a_blob_left_out_is_said_withheld(tmp_path):
     """MC-37: a commit that carries a signature and an annotated tag that names the commit
-    are recorded, never required; a blob the result leaves out is a file over 1 MiB."""
+    are recorded, never required; a blob the result leaves out is left out by the fetch,
+    over 1 MiB or withheld, which the sandbox decides and the check cannot tell apart."""
     repo = _repo(tmp_path, {"one/SKILL.md": SKILL.format("one"), "one/big.bin": "x"})
     tree = _git(repo, "rev-parse", "HEAD^{tree}").decode().strip()
     text = (
@@ -163,7 +164,7 @@ def test_a_signature_and_a_tag_are_recorded_and_a_blob_left_out_is_too_large(tmp
     )
     fetched, signed = verified(result, origin=str(repo), ref=None, root=None)
     assert signed == ("commit",)
-    assert fetched.skipped == ({"path": "one/big.bin", "reason": "larger than 1 MiB"},)
+    assert fetched.skipped == ({"path": "one/big.bin", "reason": WITHHELD},)
 
 
 def _source(records: ManagedRecords, repo: Path, *, model_pass: bool = False) -> None:
@@ -284,6 +285,9 @@ def test_removing_a_source_fails_its_open_fetch(tmp_path, records):
         fetch, "failed", {"reason": "its source was removed"},
     )  # fmt: skip
     assert fetches.pending(records) == []
+    # Its ending is an event of the source, as every fetch's is (MC-43).
+    (said,) = [e for e in records.events(kind="source") if e.operation == "fetched"]
+    assert (said.actor, said.detail["fetch"], said.detail["state"]) == (ADMIN, fetch, "failed")
 
 
 def _listener(records: ManagedRecords) -> web.Application:
@@ -435,3 +439,116 @@ def test_a_sources_own_ref_must_be_a_ref_to_be_fetched(tmp_path, records):
     with pytest.raises(ControlError, match="a branch, a tag"):
         fetches.ask(records, ADMIN, "crypto")
     assert fetches.ask(records, ADMIN, "crypto", "main").ref == "main"
+
+
+def test_trees_naming_a_shared_subtree_again_and_again_are_bounded():
+    """Review H1: a few trees of the right IDs, each naming the next twice, would make the
+    walk visit 2^depth paths; every entry visited counts toward the listing's bound, trees
+    and revisits included, so the result is refused at once."""
+    trees: list[tuple[str, bytes]] = []
+    inner = b""
+    trees.append(("tree", inner))
+    for _ in range(16):
+        child = bytes.fromhex(_id("tree", inner))
+        inner = b"40000 a\0" + child + b"40000 b\0" + child
+        trees.append(("tree", inner))
+    with pytest.raises(ControlError, match="too large to list"):
+        verified(
+            _crafted(*trees, commit_tree=_id("tree", inner)),
+            origin="https://git.example.test/pack", ref=None, root=None,
+        )  # fmt: skip
+
+
+def test_modes_are_read_as_git_reads_them():
+    """Review L2: a zero-padded tree mode is a tree's, and a regular file's mode other than
+    644 or 755 is a file's, executable by its owner's bit."""
+    skill = SKILL.format("a").encode()
+    blob, tool = _id("blob", skill), _id("blob", b"echo\n")
+    inner = b"100664 SKILL.md\0" + bytes.fromhex(blob) + b"100775 run.sh\0" + bytes.fromhex(tool)
+    top = b"040000 a\0" + bytes.fromhex(_id("tree", inner))
+    fetched, _ = verified(
+        _crafted(("blob", skill), ("blob", b"echo\n"), ("tree", inner), ("tree", top),
+                 commit_tree=_id("tree", top)),
+        origin="https://git.example.test/pack", ref=None, root=None,
+    )  # fmt: skip
+    assert [(f.path, f.executable) for f in fetched.files] == [
+        ("a/SKILL.md", False), ("a/run.sh", True),
+    ]  # fmt: skip
+
+
+def test_a_full_hash_in_capitals_is_checked_and_kept_in_lower_case(tmp_path, records):
+    """Review L1: git reads a full hash in either case, so one in capitals is checked
+    against the commit, and a fetch keeps it in lower case."""
+    repo = _repo(tmp_path, PACK)
+    with pytest.raises(ControlError, match="which was asked"):
+        verified(_result(repo), origin=str(repo), ref="A" * 40, root=None)
+    head = _git(repo, "rev-parse", "HEAD").decode().strip()
+    fetched, _ = verified(_result(repo), origin=str(repo), ref=head.upper(), root=None)
+    assert fetched.commit == head
+    _source(records, repo)
+    assert fetches.ask(records, ADMIN, "crypto", head.upper()).ref == head
+
+
+def test_a_fetch_keeps_the_inputs_it_was_asked_with(tmp_path, records):
+    """Review L6: the origin, ref and path a fetch makes are fixed when it is asked: a
+    change of the source after that is a later fetch's, and the owner is given the fetch's."""
+    repo = _repo(tmp_path, PACK)
+    _source(records, repo)
+    asked = fetches.ask(records, ADMIN, "crypto", "main")
+    changed = Source(kind="git", origin="https://git.example.test/other", ref="v2", path="x")
+    records.change(ADMIN, "source", "crypto", changed, expected=1)
+    (pending,) = fetches.pending(records)
+    assert (pending.origin, pending.ref, pending.path) == (str(repo), "main", None)
+    assert (asked.origin, asked.ref, asked.path) == (str(repo), "main", None)
+
+
+def test_an_open_fetch_can_be_cancelled_and_another_asked(tmp_path, records, capsys):
+    """Review L10: an admin or the operator ends an open fetch, with its event, and may ask
+    another; a member may not, and there is nothing to cancel without one."""
+    _source(records, _repo(tmp_path, PACK))
+    fetch = fetches.ask(records, ADMIN, "crypto").fetch
+    with pytest.raises(ControlError, match="admins"):
+        fetches.cancel(records, MEMBER, "crypto")
+    ended = fetches.cancel(records, OPERATOR, "crypto")
+    assert (ended.fetch, ended.state, ended.detail) == (
+        fetch, "failed", {"reason": "cancelled by cli:andy"},
+    )  # fmt: skip
+    said = [e for e in records.events(kind="source") if e.operation == "fetched"]
+    assert said[0].actor == OPERATOR
+    with pytest.raises(ControlError, match="no open fetch"):
+        fetches.cancel(records, OPERATOR, "crypto")
+    assert fetches.ask(records, ADMIN, "crypto").state == "asked"
+
+
+async def test_an_import_is_the_askers_and_a_withheld_file_is_counted(tmp_path, records):
+    """Notes and review L3: the import records who asked the fetch, and the fetch's detail
+    counts the files the sandbox left out."""
+    repo = _repo(tmp_path, PACK)
+    _source(records, repo)
+    fetch = fetches.ask(records, ADMIN, "crypto").fetch
+    run = _git(repo, "rev-parse", "HEAD:skills/beta/run.sh").decode().strip()
+    content = _git(repo, "cat-file", "blob", run)
+    withheld = _result(repo).replace(f"{run} blob {len(content)}\n".encode() + content + b"\n", b"")
+    fetched, _ = verified(withheld, origin=str(repo), ref=None, root=None)
+    done = await fetches.complete(records, fetch, fetched)
+    assert done.detail["withheld"] == 1
+    with records.control.read() as tx:
+        (author,) = tx.sql.execute("SELECT author FROM skill_imports").fetchone()
+    assert json.loads(author)["user"] == "alice"
+
+
+def test_the_estimate_counts_bytes_so_other_scripts_weigh_what_they_cost(tmp_path):
+    """Review L4: a pack's text in another script than Latin is estimated by its UTF-8
+    bytes, at its weight, not at a quarter of it."""
+    latin = _repo(tmp_path, {"skills/a/SKILL.md": SKILL.format("a") + "x" * 3000}, "latin")
+    other = _repo(tmp_path, {"skills/a/SKILL.md": SKILL.format("a") + "格" * 3000}, "other")
+    small, large = (fetches.estimate(snapshot(from_git(str(repo)))) for repo in (latin, other))
+    # About 1,500 characters of each body are embedded, each two bytes more in the second.
+    assert large - small > 1400 * 2 // 4
+
+
+def test_a_reason_keeps_no_control_character(tmp_path, records):
+    _source(records, _repo(tmp_path, PACK))
+    fetch = fetches.ask(records, ADMIN, "crypto").fetch
+    failed = fetches.report(records, fetch, "failed", "git: \x1b[31mno\x07\r\n")
+    assert failed.detail["reason"] == "git:  [31mno   "

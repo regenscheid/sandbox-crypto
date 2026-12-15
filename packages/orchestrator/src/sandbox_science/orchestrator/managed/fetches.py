@@ -28,10 +28,11 @@ from typing import Final, Literal, cast
 from sandbox_science.contracts.model import Contract
 from sandbox_science.orchestrator.control import ControlError
 from sandbox_science.orchestrator.control.errors import CONFLICT, INVALID_REQUEST, NOT_FOUND
-from sandbox_science.orchestrator.documents import USER
+from sandbox_science.orchestrator.documents.models import Author
 from sandbox_science.orchestrator.skills import Fetched, SkillStore, Snapshot, snapshot
 from sandbox_science.orchestrator.skills.derive import ANSWER_TOKENS, messages
 from sandbox_science.orchestrator.skills.embeddings import EMBEDDED_BODY
+from sandbox_science.orchestrator.skills.objects import WITHHELD
 from sandbox_science.orchestrator.skills.packs import body
 
 from . import store
@@ -41,6 +42,8 @@ OPEN: Final = ("asked", "running", "awaiting_source_host")
 PASS_TOKENS: Final = 100_000
 """Tokens a fetch's pass may take, its embeddings with it, by its estimate (MC-39)."""
 _REF: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}")
+_FULL: Final = re.compile(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}")
+_CONTROL: Final = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _REASON: Final = 2000
 _DETAIL: Final = 60000
 """A fetch's detail as JSON, at most, within the store's 64 KiB."""
@@ -54,8 +57,11 @@ and embedded, and its cost (SK-29, SK-30)."""
 class Fetch(Contract):
     fetch: int
     source: str
+    origin: str
     ref: str | None
-    """The ref asked; None for the source's own."""
+    """The ref it fetches: the one asked, else the source's when it was asked; None for the
+    default branch."""
+    path: str | None
     state: State
     commit: str | None = None
     import_id: int | None = None
@@ -67,8 +73,8 @@ class Fetch(Contract):
 
 
 class Pending(Contract):
-    """What a fetch owner is given to make a fetch: the source's origin, ref and path as
-    its record holds them, and nothing else."""
+    """What a fetch owner is given to make a fetch: the origin, ref and path the fetch was
+    asked with, and nothing else."""
 
     fetch: int
     source: str
@@ -94,14 +100,20 @@ def ask(records: store.ManagedRecords, actor: Actor, source: str, ref: str | Non
         if effective is not None and (not _REF.fullmatch(effective) or ".." in effective):
             # The source's own ref too: it reaches git's command line in the fetch sandbox.
             raise ControlError(INVALID_REQUEST, "a ref is a branch, a tag or a full commit hash")
+        if effective is not None and _FULL.fullmatch(effective):
+            effective = effective.lower()  # a full hash, as git reads it in either case
         if open_ := _open(db, source):
-            raise ControlError(CONFLICT, f"fetch {open_} of {source} is still open")
+            raise ControlError(
+                CONFLICT, f"fetch {open_} of {source} is still open: cancel it to ask another"
+            )
         now = store.now()
+        # The fetch's inputs are fixed now: a change of the source later is a later fetch's.
         made = db.execute(
-            "INSERT INTO managed_fetches(source,ref,state,actor,asked,changed,detail) "
-            "VALUES(?,?,'asked',?,?,?,'{}')",
-            (source, ref, actor.model_dump_json(), now, now),
-        ).lastrowid
+            "INSERT INTO managed_fetches(source,origin,ref,path,state,actor,asked,changed,"
+            "detail) VALUES(?,?,?,?,'asked',?,?,?,'{}')",
+            (source, found.body.origin, effective, found.body.path or None,
+             actor.model_dump_json(), now, now),
+        ).lastrowid  # fmt: skip
         detail: dict[str, object] = {"fetch": made, "ref": effective}
         store.event(db, actor, "fetch", "source", source, found.revision, found.revision, detail)
         return _fetch(db, cast(int, made))
@@ -116,14 +128,25 @@ def pending(records: store.ManagedRecords) -> list[Pending]:
         return []
     with records.control.read() as tx:
         rows = tx.sql.execute(
-            "SELECT f.fetch_id,f.source,coalesce(f.ref,json_extract(r.body,'$.ref')),"
-            "json_extract(r.body,'$.origin'),json_extract(r.body,'$.path') FROM managed_fetches "
-            "f JOIN managed_records r ON r.kind='source' AND r.name=f.source "
-            "WHERE f.state IN ('asked','running','awaiting_source_host') ORDER BY f.fetch_id"
+            "SELECT fetch_id,source,ref,origin,path FROM managed_fetches "
+            "WHERE state IN ('asked','running','awaiting_source_host') ORDER BY fetch_id"
         ).fetchall()
-    return [
-        Pending(fetch=r[0], source=r[1], ref=r[2], origin=r[3], path=r[4] or None) for r in rows
-    ]
+    return [Pending(fetch=r[0], source=r[1], ref=r[2], origin=r[3], path=r[4]) for r in rows]
+
+
+def cancel(records: store.ManagedRecords, actor: Actor, source: str) -> Fetch:
+    """End ``source``'s open fetch ``failed``, as cancelled by ``actor``, so that another
+    may be asked; its owner's result, if one comes, is then refused as for an ended
+    fetch."""
+
+    def cancelled(db: sqlite3.Connection) -> Fetch:
+        found = _open(db, source) if re.fullmatch(NAMES["source"], source) else None
+        if found is None:
+            raise ControlError(NOT_FOUND, f"{source!r} has no open fetch")
+        reason = f"cancelled by {actor.shown}"
+        return _end(db, _fetch(db, found), "failed", {"reason": reason}, by=actor)
+
+    return records.write(actor, "cancel", "source", source, cancelled)
 
 
 def report(
@@ -138,7 +161,8 @@ def report(
         found = _fetch(tx.sql, fetch)
         if found.state not in OPEN:
             raise ControlError(CONFLICT, f"fetch {fetch} ended {found.state}")
-        detail: dict[str, object] = {"reason": reason[:_REASON]} if reason else {}
+        said = _CONTROL.sub(" ", reason)[:_REASON]
+        detail: dict[str, object] = {"reason": said} if said else {}
         if (state, detail) == (found.state, found.detail):
             return found  # as it was: nothing written, so a waiting fetch costs no write
         ended = _end(tx.sql, found, state, detail, said=state != found.state)
@@ -167,7 +191,9 @@ async def complete(
         if source is None or source.status != "active" or not isinstance(source.body, Source):
             raise ControlError(NOT_FOUND, f"source {found.source} was removed")
         snap = snapshot(fetched)
-        imported, same = await asyncio.to_thread(skills.add, found.source, snap, USER)
+        # The import is the asker's, as a skill import is its user's (SK-2).
+        author = Author(kind="user", user=found.actor.shown)
+        imported, same = await asyncio.to_thread(skills.add, found.source, snap, author)
     except ControlError as error:
         return await asyncio.to_thread(_ended, records, fetch, "failed", {"reason": error.message})
     detail: dict[str, object] = {
@@ -175,6 +201,8 @@ async def complete(
         "license": imported.report.get("license"),
         "signed": list(signed),
     }
+    if withheld := sum(item["reason"] == WITHHELD for item in fetched.skipped):
+        detail["withheld"] = withheld
     if source.body.model_pass:
         detail["pass"] = await _pass(skills, snap, runner, budget)
     return await asyncio.to_thread(
@@ -198,15 +226,17 @@ def fetches(
 
 
 def estimate(snap: Snapshot) -> int:
-    """The tokens a pass over ``snap`` takes, about: its catalog's messages and its whole
-    answer, and the texts its skills' embeddings read, at four characters a token."""
-    asked = sum(len(str(message["content"])) for message in messages(snap))
+    """The tokens a pass over ``snap`` takes, at most about: its catalog's messages and its
+    whole answer, sent once (the pass is not tried again within a fetch), and the texts its
+    skills' embeddings read, at four bytes of UTF-8 a token, which counts text in other
+    scripts than Latin at its weight rather than a quarter of it."""
+    asked = sum(len(str(message["content"]).encode()) for message in messages(snap))
     files = {f.path: f.content for f in snap.fetched.files}
     texts = 0
     for skill in snap.skills:
         content = files.get(f"{skill.name}/SKILL.md", b"").decode(errors="replace")
-        texts += len(skill.name) + len(skill.description) + 2
-        texts += min(len(body(content)), EMBEDDED_BODY)
+        texts += len(f"{skill.name}\n{skill.description}\n".encode())
+        texts += len(body(content)[:EMBEDDED_BODY].encode())
     return (asked + texts) // 4 + ANSWER_TOKENS
 
 
@@ -270,6 +300,7 @@ def _end(
     said: bool = True,
     commit: str | None = None,
     import_id: int | None = None,
+    by: Actor | None = None,
 ) -> Fetch:
     """Move the fetch to ``state``, and keep an event of its source when it ends or first
     waits for the helper policy (MC-43), attributed to who asked it."""
@@ -284,20 +315,21 @@ def _end(
         record = store.row(db, "source", found.source)
         revision = 0 if record is None else record.revision
         shown = {"fetch": found.fetch, "state": state, "commit": commit, **detail}
-        store.event(db, found.actor, "fetched", "source", found.source, revision, revision, shown)
+        actor = by or found.actor
+        store.event(db, actor, "fetched", "source", found.source, revision, revision, shown)
     return _fetch(db, found.fetch)
 
 
 def _fetch(db: sqlite3.Connection, fetch: int) -> Fetch:
     row = db.execute(
-        "SELECT fetch_id,source,ref,state,commit_id,import_id,actor,asked,changed,detail "
-        "FROM managed_fetches WHERE fetch_id=?",
+        "SELECT fetch_id,source,origin,ref,path,state,commit_id,import_id,actor,asked,changed,"
+        "detail FROM managed_fetches WHERE fetch_id=?",
         (fetch,),
     ).fetchone()
     if row is None:
         raise ControlError(NOT_FOUND, f"there is no fetch {fetch}")
     return Fetch(
-        fetch=row[0], source=row[1], ref=row[2], state=row[3], commit=row[4], import_id=row[5],
-        actor=Actor.model_validate_json(row[6]), asked=row[7], changed=row[8],
-        detail=json.loads(row[9]),
+        fetch=row[0], source=row[1], origin=row[2], ref=row[3], path=row[4], state=row[5],
+        commit=row[6], import_id=row[7], actor=Actor.model_validate_json(row[8]),
+        asked=row[9], changed=row[10], detail=json.loads(row[11]),
     )  # fmt: skip
