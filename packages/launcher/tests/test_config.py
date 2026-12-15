@@ -298,6 +298,7 @@ def test_the_examples_skills_work_uncommented(home: Path, tmp_path: Path) -> Non
         "https://github.com/regenscheid/crypto-analysis-skills"
     )
     assert config.skills.embedding_model == "sandbox-embedding"
+    assert config.skills.source_hosts == ("github.com",)
 
 
 PROXY = {"image": "sandbox-science/mcp-proxy:abc1234", "providers": ["p"], "servers": ["s"]}

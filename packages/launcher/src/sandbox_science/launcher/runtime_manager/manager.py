@@ -90,6 +90,7 @@ from .connectors import (
 )
 from .control import ControlClient, ControlError, Issued, OccupiedError, SupersededError
 from .fence import Reader, compile_egress, worker_reader
+from .fetches import FetchSandboxes
 from .lines import LINE_BYTES, Lines, relay
 from .records import (
     PROVIDER_DIRECTORY,
@@ -345,6 +346,15 @@ class RuntimeManager:
             else None
         )
         """Each connector project's connector sandbox, with ``connectors`` (``connectors``)."""
+        self.fetches = (
+            FetchSandboxes(
+                settings, cli=self.cli, control=self.control, api=api, read=read,
+                clock=clock, poll=connector_poll, say=say,
+            )
+            if settings.fetches is not None and api is not None and read is not None
+            else None
+        )  # fmt: skip
+        """The managed skill sources' fetch sandboxes, with ``fetches`` (``fetches``)."""
         self.connector_delete_delays = connector_delete_delays
         self.connector_delete_bound = connector_delete_bound
         self._pruning: asyncio.Task[None] | None = None
@@ -495,6 +505,8 @@ class RuntimeManager:
                     )
                 )
             )
+        if self.fetches is not None:
+            tasks.append(asyncio.create_task(self.fetches.keep(self.stopping)))
         # Beside the serve loop, never its end when it is done; a teardown takes it over.
         self._pruning = (
             asyncio.create_task(self._prune()) if (self.root / "connectors").is_dir() else None

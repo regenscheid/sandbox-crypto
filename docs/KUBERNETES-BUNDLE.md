@@ -378,9 +378,10 @@ one, as the renderer never overwrites its output), every file mode 600 and direc
   configuration, so only the gateway's Pod needs the CA. The README gives the
   `kubectl create configmap` and `helm upgrade` commands; the gateway restarts and
   connects to the middleware at startup, exiting if it cannot, so apply the bundle first.
-- `bootstrap/policy.yaml`, `secrets.sh` (one `kubectl create secret generic` per Secret,
-  `--from-file` only, no value inline) and a `README.md` with the remaining steps and
-  every `TODO(operator)`.
+- `bootstrap/policy.yaml`, with `[fetches]` `bootstrap/helpers.yaml` (the first helper
+  policy, [fetch sandboxes](#fetch-sandboxes-opt-in)), `secrets.sh` (one `kubectl create
+  secret generic` per Secret, `--from-file` only, no value inline) and a `README.md` with the
+  remaining steps and every `TODO(operator)`.
 
 What it generates: a private CA (ECDSA P-256) and server certificates for
 `<name>-control`, `<name>-worker` and `<name>-middleware` at `.<namespace>.svc` and
@@ -806,6 +807,68 @@ runs under Kata with no workspace claim, no `workspace-init` container and no
 `volumeClaimTemplates`; a write into the anchor fails as read-only, and an upload into
 `/sandbox/connector` fails where one into `/tmp/connector` works. The connector sandboxes the
 runtime manager makes have not run on a cluster yet.
+
+## Fetch sandboxes (opt-in)
+
+With `[fetches]` (it needs `[connectors]`), the runtime manager fetches the managed skill
+sources in sandboxes of their own ([managed connectors and skills](specs/managed-connectors-and-skills.md#skill-sources),
+MC-35 to MC-37; [skills](SKILLS.md#managed-sources)):
+
+```toml
+[fetches]
+profile = "crypto-base"   # a site profile whose image has git and /opt/sandbox-science/bin/python
+# requests = { cpu_millicores = 100, memory_mib = 256, ephemeral_storage_mib = 256 }
+# limits = { cpu_millicores = 1000, memory_mib = 1024, ephemeral_storage_mib = 512 }
+```
+
+and, in the site file, the hosts they may reach:
+
+```toml
+[skills]
+source_hosts = ["github.com"]
+```
+
+- **What renders.** The bundle renders one more claim in the sandbox namespace,
+  `<name>-fetch-<10 hex>` (the hex hashing the bundle's namespace and the OpenShell workspace),
+  the anchor claims' size and class, read-write-once, labelled
+  `sandbox-science.io/connector-namespace` and attachable for `connectors.anchor`'s
+  workspace. Every fetch sandbox mounts it read-only at `/sandbox/.anchor`, as a connector
+  mounts its anchor, so that OpenShell gives it no workspace claim; fetches are made one at a
+  time, and a sandbox's deletion is confirmed before the next is made, so one claim serves.
+  It is read-write-once: a fetch whose Pod lands on another node than the last one's waits
+  for the claim to detach there, and a detach slower than the manager's `start_timeout`
+  fails that fetch, which is then asked again. Read-only-many would suit a claim that holds
+  nothing, if the class provisions one; that is not checked here.
+  `site` gives `runtime-manager.json` its `fetches`: the profile's image, its Kata class and
+  node labels with the fetches' requests and limits, the claim, and the pool ceiling and
+  targets, which the manager's Secret already holds beside connector sandboxes. The manager's
+  `binding_only` worker client acts for `ss-helpers` besides the connector projects: beside
+  connector sandboxes it binds no runtime sandbox, which is why `[fetches]` needs
+  `[connectors]`.
+- **The helper policy.** `site` writes `bootstrap/helpers.yaml` from `[skills]
+  source_hosts`: deny by default, and git upload-pack to those hosts on 443 alone, checked
+  as `policy add --helpers` checks it; with no hosts it has no rule, and `site` says every
+  fetch will wait. Step 3 of its README stores it, which is the operator's approval (MC-13):
+
+  ```sh
+  kubectl -n <namespace> exec -i deploy/<name>-pool -c worker -- sandbox-science-worker policy add \
+    --settings /private/worker.toml --helpers /dev/stdin < bootstrap/helpers.yaml
+  ```
+
+  A later list is a new file stored the same way, never a render: the manager reads the
+  revision in force at each fetch. Until one is stored, every fetch waits as
+  `awaiting_source_host`.
+- **A fetch** is a sandbox `ss-fetch-<10 hex>`, labelled `sandbox-science.io/project=ss-helpers`
+  and `sandbox-science.io/fetch=<id>`, with no provider, its policy the helper policy compiled
+  under the floor and the pool ceiling and narrowed to the source's host on 443, bound to that
+  revision; git runs there with the import's limits, and the manager reads its result, at most
+  48 MiB, deletes and unbinds the sandbox, and hands the result to control, which checks it
+  against its commit before keeping anything. Public repositories only: no git credential
+  reaches a fetch sandbox.
+- **Not run on a cluster yet** (lane M8, fixture F15): whether the gateway admits the fetch
+  sandbox's labels, claim and narrowed policy under Kata, whether the profile's image runs the
+  fetch program, and whether the policy middleware decides its upload-pack by the
+  `ss-helpers` binding.
 
 ## Job sandboxes and node drains
 

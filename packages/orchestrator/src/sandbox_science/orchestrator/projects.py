@@ -62,6 +62,7 @@ from sandbox_science.contracts import (
     project_id_label_problem,
 )
 from sandbox_science.contracts.model import Contract
+from sandbox_science.policy.helpers import HELPERS
 
 from .control import ControlStore, store_path
 from .model import Refusal
@@ -503,6 +504,10 @@ class ProjectStore:
                     f"{existing.policy}; revise its policy instead",
                 )
             problem = project_id_label_problem(project_id)
+            if problem is None and project_id == HELPERS:
+                # The worker grants the helper policy to it alone (MC-35): no research
+                # project's runs may be bound to that policy.
+                problem = f"{HELPERS} is the helper sandboxes' project, which no project takes"
             if problem is not None:
                 # Only a new project is held to it: one made earlier keeps its ID.
                 raise ProjectError(ErrorKind.INVALID_REQUEST, problem)

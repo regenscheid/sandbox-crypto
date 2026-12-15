@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import cast
 from urllib.parse import urlsplit
 
-from pydantic import Field, ValidationError
+from pydantic import Field, TypeAdapter, ValidationError
 
 from sandbox_science.contracts.model import Contract
 from sandbox_science.launcher.config import LauncherError
@@ -56,6 +56,22 @@ class ConnectorIssued(Contract):
 
     project: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
     token: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$", repr=False)
+
+
+class PendingFetch(Contract):
+    """An open fetch as control gives it to its owner: the source's origin, ref and path."""
+
+    fetch: int = Field(ge=1)
+    source: str = Field(pattern=r"^[a-z0-9-]{1,64}$")
+    origin: str = Field(min_length=1, max_length=4096)
+    ref: str | None = Field(default=None, max_length=200)
+    path: str | None = Field(default=None, max_length=1024)
+
+
+_PENDING = TypeAdapter(list[PendingFetch])
+_FETCHES_BYTES = 1024 * 1024
+_RESULT_WAIT = 300.0
+"""Seconds control may take to check and import a fetch's result before it answers."""
 
 
 class Health(Contract):
@@ -95,26 +111,35 @@ class ControlClient:
         self.host, self.port = parsed.hostname, parsed.port
         self.ca_file, self.token_file, self.timeout = ca_file, token_file, timeout
 
-    def _call(self, method: str, path: str, body: bytes | None = None) -> tuple[int, object]:
+    def _call(
+        self,
+        method: str,
+        path: str,
+        body: bytes | None = None,
+        *,
+        kind: str = "application/json",
+        answer: int = _ANSWER_BYTES,
+        token: bool = False,
+        wait: float | None = None,
+    ) -> tuple[int, object]:
         tls = ssl.create_default_context(cafile=str(self.ca_file))
         connection = http.client.HTTPSConnection(
-            self.host, self.port, timeout=self.timeout, context=tls
+            self.host, self.port, timeout=wait or self.timeout, context=tls
         )
         headers = {"Accept": "application/json"}
+        if body is not None or token:
+            headers["Authorization"] = "Bearer " + _token(self.token_file)
         if body is not None:
-            headers |= {
-                "Authorization": "Bearer " + _token(self.token_file),
-                "Content-Type": "application/json",
-            }
+            headers["Content-Type"] = kind
         try:
             connection.request(method, path, body=body, headers=headers)
             response = connection.getresponse()
-            data = response.read(_ANSWER_BYTES + 1)
+            data = response.read(answer + 1)
         except (OSError, http.client.HTTPException) as exc:
             raise ControlError(f"control's manager listener is unreachable: {exc}") from None
         finally:
             connection.close()
-        if len(data) > _ANSWER_BYTES:
+        if len(data) > answer:
             raise ControlError("control's answer exceeded its byte bound")
         try:
             value: object = json.loads(data) if data else None
@@ -202,6 +227,38 @@ class ControlClient:
         raise ControlError(
             f"control answered project {project}'s connector unregister with HTTP {status}" + said
         )
+
+    def fetches(self) -> list[PendingFetch]:
+        """The open fetches of the managed skill sources, oldest first (MC-36)."""
+        status, value = self._call("GET", "/managed/fetches", answer=_FETCHES_BYTES, token=True)
+        if status != 200:
+            raise ControlError(f"control answered the fetches with HTTP {status}" + _message(value))
+        try:
+            return _PENDING.validate_python(value)
+        except ValidationError:
+            raise ControlError("control's fetches are not ones the manager understands") from None
+
+    def fetch_state(self, fetch: int, state: str, reason: str = "") -> None:
+        """Tell control a fetch runs, waits for the helper policy, or failed, with why."""
+        body = json.dumps({"state": state, "reason": reason[:2000]}).encode()
+        status, value = self._call("POST", f"/managed/fetches/{fetch}/state", body)
+        if status != 200:
+            raise ControlError(
+                f"control answered fetch {fetch}'s state with HTTP {status}" + _message(value)
+            )
+
+    def fetched(self, fetch: int, result: bytes) -> str:
+        """Hand control a fetch sandbox's result, which it checks against the commit before
+        it keeps anything (MC-37); the fetch's state then, ``done`` or ``failed``."""
+        path = f"/managed/fetches/{fetch}/result"
+        status, value = self._call(
+            "POST", path, result, kind="application/octet-stream", wait=_RESULT_WAIT
+        )
+        if status != 200 or not isinstance(value, dict):
+            raise ControlError(
+                f"control answered fetch {fetch}'s result with HTTP {status}" + _message(value)
+            )
+        return str(cast(dict[str, object], value).get("state"))
 
 
 def _known(value: object, fields: object) -> dict[str, object]:

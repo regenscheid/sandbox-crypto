@@ -30,7 +30,7 @@ from sandbox_science.orchestrator.control import ControlError, ControlStore
 from sandbox_science.orchestrator.control.errors import CONFLICT, INVALID_REQUEST
 from sandbox_science.orchestrator.control.store import store_path
 
-from . import store
+from . import pins, store
 from .records import (
     INTERACTIVE,
     MAX_PROJECTS,
@@ -58,7 +58,7 @@ MAX_BYTES: Final = 262144
 GENERATED: Final = frozenset({"launcher", "site"})
 """The labels of the files the launcher and the site generator write from today's
 configuration, which take what the control store's migration made from it (MC-50)."""
-_ORDER: Final[tuple[Kind, ...]] = ("server", "credential", "project", "assignment", "source")
+_ORDER: Final[tuple[str, ...]] = ("server", "credential", "project", "assignment", "source", "pin")
 NO_SEALING: Final = (
     "credential_file is sealed to the registrar's public key (MC-9, MC-19), which this "
     "version does not have yet: until it does, the operator registers the provider "
@@ -76,16 +76,20 @@ class FileServer(Server):
 class FileProject(Contract):
     connectors: bool = True
     servers: tuple[ServerName, ...] = Field(default=(), max_length=MAX_SERVERS)
-    pins: dict[str, str] = Field(default_factory=dict[str, str])
+    pins: dict[
+        Annotated[str, StringConstraints(pattern=rf"^{SOURCE}$")],
+        Annotated[str, StringConstraints(pattern=r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")],
+    ] = Field(default_factory=dict[str, str], max_length=MAX_SOURCES)
+    """Each source's fetched revision the project pins (MC-41), by its full hash: its
+    commit's, or its archive's or snapshot's SHA-256. A file is applied again and again,
+    so a prefix, which a later fetch could match as well, is no pin of a revision."""
 
     @model_validator(mode="after")
     def _connectors(self) -> Self:
         if self.servers and not self.connectors:
             raise ValueError("a project without connectors is assigned no servers")
-        if self.pins:
-            raise ValueError(
-                "a file's pins wait for fetched revisions (MC-38): pin with skills pin"
-            )
+        if "builtin" in self.pins:
+            raise ValueError("the built-in skills are pinned at each run's start")
         return self
 
 
@@ -127,10 +131,11 @@ class ManagedFile(Contract):
 
 class Step(Contract):
     action: Literal["add", "change", "remove", "unchanged", "adopt", "diverged", "gone", "refused"]
-    kind: Kind
+    kind: Kind | Literal["pin"]
     name: str
+    """A pin's is ``PROJECT/SOURCE``."""
     revision: int
-    """The record's revision the step starts from: 0 for none."""
+    """The record's or the pin's revision the step starts from: 0 for none."""
     reason: str | None = None
 
 
@@ -307,14 +312,22 @@ def _tried(db: sqlite3.Connection, found: ManagedFile, digest: str, adopt: froze
     )
     for index in order:
         step = steps[index]
-        body = bodies.get((step.kind, step.name))
         if step.action not in ("add", "change", "adopt", "remove"):
             continue
         db.execute("SAVEPOINT managed_step")
         try:
-            if step.action == "remove":
+            if step.kind == "pin":
+                project, source = step.name.split("/")
+                if step.action == "remove":
+                    pins.unpinned(db, actor, project, source)
+                else:
+                    wanted_pin = found.projects[project].pins[source]
+                    pins.pinned(
+                        db, actor, project, source, wanted_pin, adopt=step.action == "adopt"
+                    )
+            elif step.action == "remove":
                 store.remove(db, actor, step.kind, step.name, expected=step.revision)
-            elif not isinstance(body, str | None):
+            elif not isinstance(body := bodies.get((step.kind, step.name)), str | None):
                 store.put(
                     db, actor, step.kind, step.name, body, expected=step.revision,
                     operation=step.action, adopt=step.action == "adopt",
@@ -388,6 +401,53 @@ def _steps(db: sqlite3.Connection, found: ManagedFile, adopt: frozenset[str]) ->
     ).fetchall():
         if (kind, name) not in listed:
             steps.append(Step(action="remove", kind=kind, name=name, revision=revision))
+    return steps + _pin_steps(db, found, adopt)
+
+
+def _pin_steps(db: sqlite3.Connection, found: ManagedFile, adopt: frozenset[str]) -> list[Step]:
+    """What each pin the file lists comes to, and each pin it made that it no longer
+    lists, which is removed (MC-8, MC-41): a pin is the file's while it pinned it last."""
+    own = f"file:{found.label}"
+    steps: list[Step] = []
+    for project, listed in found.projects.items():
+        for source, revision in listed.pins.items():
+            name = f"{project}/{source}"
+            held = db.execute(
+                "SELECT p.revision,i.commit_id,i.archive_sha256,i.snapshot FROM "
+                "project_skill_pins p JOIN skill_imports i USING(import_id) "
+                "WHERE p.project=? AND p.source=?",
+                (project, source),
+            ).fetchone()
+            fetched = db.execute(
+                "SELECT 1 FROM skill_imports WHERE source=? AND (commit_id=? "
+                "OR archive_sha256=? OR snapshot=?)",
+                (source, revision, revision, revision),
+            ).fetchone()
+            owner = pins.owner(db, project, source) if held else own
+            step = Step(action="add", kind="pin", name=name, revision=held[0] if held else 0)
+            if fetched is None:
+                reason = f"{source} has no fetched revision {revision}: fetch it first"
+                step = step.model_copy(update={"action": "refused", "reason": reason})
+            elif held is not None and owner == own:
+                same = revision in held[1:]
+                step = step.model_copy(update={"action": "unchanged" if same else "change"})
+            elif held is not None and name in adopt and owner == INTERACTIVE:
+                step = step.model_copy(update={"action": "adopt"})
+            elif held is not None:
+                reason = (
+                    f"pinned by {owner}"
+                    if owner != INTERACTIVE
+                    else f"pinned interactively: --adopt {name} to take it"
+                )
+                step = step.model_copy(update={"action": "refused", "reason": reason})
+            steps.append(step)
+    listed = {f"{p}/{s}" for p, listed in found.projects.items() for s in listed.pins}
+    for project, source, revision in db.execute(
+        "SELECT p.project,p.source,p.revision FROM project_skill_pins p ORDER BY 1,2"
+    ).fetchall():
+        name = f"{project}/{source}"
+        if name not in listed and pins.owner(db, project, source) == own:
+            steps.append(Step(action="remove", kind="pin", name=name, revision=revision))
     return steps
 
 

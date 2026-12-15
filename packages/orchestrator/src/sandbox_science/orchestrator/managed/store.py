@@ -75,7 +75,6 @@ _ROW: Final = (
     "SELECT kind,name,revision,owner,status,body,detached_from,changed FROM managed_records"
 )
 
-type _Action = Callable[[sqlite3.Connection], Record]
 _HELD: ContextVar[list[tuple[object, ...]] | None] = ContextVar("managed_log", default=None)
 """The log lines of the change being made, which are logged once it commits."""
 
@@ -147,30 +146,30 @@ class ManagedRecords:
         ]
 
     def add(self, actor: Actor, kind: Kind, name: str, body: Body, *, expected: int = 0) -> Record:
-        return self._write(
+        return self.write(
             actor, "add", kind, name, lambda db: put(db, actor, kind, name, body, expected=expected)
         )
 
     def change(self, actor: Actor, kind: Kind, name: str, body: Body, *, expected: int) -> Record:
-        return self._write(
+        return self.write(
             actor, "change", kind, name,
             lambda db: put(db, actor, kind, name, body, expected=expected, operation="change"),
         )  # fmt: skip
 
     def disable(self, actor: Actor, server: str, *, expected: int) -> Record:
-        return self._write(
+        return self.write(
             actor, "disable", "server", server,
             lambda db: status(db, actor, server, "disabled", expected=expected),
         )  # fmt: skip
 
     def restore(self, actor: Actor, server: str, *, expected: int) -> Record:
-        return self._write(
+        return self.write(
             actor, "restore", "server", server,
             lambda db: status(db, actor, server, "active", expected=expected),
         )  # fmt: skip
 
     def remove(self, actor: Actor, kind: Kind, name: str, *, expected: int) -> Record:
-        return self._write(
+        return self.write(
             actor, "remove", kind, name, lambda db: remove(db, actor, kind, name, expected=expected)
         )
 
@@ -187,7 +186,7 @@ class ManagedRecords:
             label = found.owner.removeprefix("file:")
             return _store(db, actor, "detach", found, INTERACTIVE, found.status, found.body, label)
 
-        return self._write(actor, "detach", kind, name, detach)
+        return self.write(actor, "detach", kind, name, detach)
 
     def undo(self, actor: Actor, event_id: int) -> Record:
         """Make the inverse of a record's latest change, as a new change (MC-44)."""
@@ -224,13 +223,21 @@ class ManagedRecords:
             again = Assignment() if kind == "assignment" else Project()
             return put(db, actor, kind, name, again, expected=after, note=note)
 
-        return self._write(actor, "undo", None, str(event_id), undo)
+        return self.write(actor, "undo", None, str(event_id), undo)
 
-    def _write(
-        self, actor: Actor, operation: str, kind: Kind | None, name: str, action: _Action
-    ) -> Record:
+    def write[T](
+        self,
+        actor: Actor,
+        operation: str,
+        kind: Kind | None,
+        name: str,
+        action: Callable[[sqlite3.Connection], T],
+    ) -> T:
+        """Make ``action``'s change in one transaction, once ``actor`` may change records
+        at all, its log lines logged once it commits; a refusal by a check is an event of
+        its own (MC-43)."""
         try:
-            _authorized(actor)
+            authorized(actor)
             with held() as lines:
                 try:
                     with self.control.write() as tx:
@@ -340,6 +347,20 @@ def remove(
         ]
         if pinned:
             raise ControlError(CONFLICT, f"source {name} is pinned in {', '.join(sorted(pinned))}")
+        # Its fetches stop (MC-45): one still open ends failed, with its event (MC-43), and
+        # its owner drops it.
+        gone = {"reason": "its source was removed"}
+        for (fetch,) in db.execute(
+            "SELECT fetch_id FROM managed_fetches WHERE source=? "
+            "AND state IN ('asked','running','awaiting_source_host')",
+            (name,),
+        ).fetchall():
+            db.execute(
+                "UPDATE managed_fetches SET state='failed',changed=?,detail=? WHERE fetch_id=?",
+                (now(), json.dumps(gone), fetch),
+            )
+            ended: dict[str, object] = {"fetch": fetch, "state": "failed", "commit": None, **gone}
+            event(db, actor, "fetched", "source", name, found.revision, found.revision, ended)
     pattern = {"server": f"*/{name}", "project": f"{name}/*"}.get(kind)
     if pattern is not None:
         for depending in [
@@ -383,7 +404,7 @@ def event(
     db.execute(
         "INSERT INTO managed_events(at,actor,way,operation,kind,name,before,after,outcome,detail) "
         "VALUES(?,?,?,?,?,?,?,?,?,?)",
-        (_now(), actor.model_dump_json(), actor.way, operation, kind, named, before, after,
+        (now(), actor.model_dump_json(), actor.way, operation, kind, named, before, after,
          outcome, json.dumps(detail, sort_keys=True)),
     )  # fmt: skip
     line = (outcome, operation, kind or "-", named, before, after, actor.shown, actor.way)
@@ -421,7 +442,7 @@ def _current(
     """The record a change of ``actor`` starts from, once the checks every change makes
     pass: who may change records at all (MC-42), the name, the revision read (MC-3), and
     that a live record is the actor's own way's to change (MC-8)."""
-    _authorized(actor)
+    authorized(actor)
     if (
         kind not in NAMES
         or re.fullmatch(NAMES[kind], name) is None
@@ -446,7 +467,7 @@ def _current(
     return found
 
 
-def _authorized(actor: Actor) -> None:
+def authorized(actor: Actor) -> None:
     if actor.way == "migration":
         # Only the control store's migration writes as itself, in SQL: a record an
         # operation made this way would stay the file's to take without --adopt (MC-50).
@@ -502,7 +523,7 @@ def _store(
         "INSERT INTO managed_records VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(kind,name) DO UPDATE SET "
         "revision=excluded.revision,owner=excluded.owner,status=excluded.status,body=excluded.body,"
         "detached_from=excluded.detached_from,changed=excluded.changed",
-        (found.kind, found.name, revision, owner, wanted, _json(body), detached, _now()),
+        (found.kind, found.name, revision, owner, wanted, _json(body), detached, now()),
     )  # fmt: skip
     detail: dict[str, object] = {"changes": changes, **(note or {})}
     if owner != found.owner and found.revision:
@@ -572,5 +593,5 @@ def _json(body: Body) -> str:
     return json.dumps(body.model_dump(mode="json"), sort_keys=True)
 
 
-def _now() -> str:
+def now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")

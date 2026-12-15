@@ -207,9 +207,10 @@ def messages(snap: Snapshot) -> list[Message]:
     ]
 
 
-async def derive(model: ChatModel, snap: Snapshot, alias: str) -> Derived:
-    """One call of the pass over ``snap``'s catalog, its answer checked as data."""
-    for attempt in (1, 2):
+async def derive(model: ChatModel, snap: Snapshot, alias: str, *, attempts: int = 2) -> Derived:
+    """One call of the pass over ``snap``'s catalog, its answer checked as data; with
+    ``attempts`` 2, one that failed on the gateway's side is tried once more."""
+    for attempt in range(1, attempts + 1):
         try:
             turn = await model.complete(messages(snap), [TOOL])
             break
@@ -217,7 +218,7 @@ async def derive(model: ChatModel, snap: Snapshot, alias: str) -> Derived:
             status = error.status if isinstance(error, ModelError) else None
             cost = error.cost if isinstance(error, ModelError) else None
             again = isinstance(error, TimeoutError) or (status or 0) >= 500
-            if attempt == 1 and again and cost is None:  # a gateway's 5xx, as lab 42's 524
+            if attempt < attempts and again and cost is None:  # a 5xx, as lab 42's 524
                 continue
             said = str(error) or "the call timed out"
             raise PassError(

@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: MIT -->
 # Managed connectors and skills: servers, sources, projects and pins from the app, a CLI or a file
 
-Status: Decided by the owner on 2026-12-15 ("accept the defaults and build it"), with the open questions below as proposed; being built, lanes M1 to M8. Lane M1 is built ([as built](#m1-as-built)): the records, their operations, events and states, the harness CLI with `apply`, and the migration from the configurations; nothing reads the records to serve a run until M2. It answers the owner's request of
+Status: Decided by the owner on 2026-12-15 ("accept the defaults and build it"), with the open questions below as proposed; being built, lanes M1 to M8. Lane M1 is built ([as built](#m1-as-built)): the records, their operations, events and states, the harness CLI with `apply`, and the migration from the configurations; nothing reads the records to serve a run until M2. Lane M5 is built ([as built](#m5-as-built)): the helper policy, fetches and fetch sandboxes, rendered by a site's `[fetches]`, the check of a fetch's result, the pass's budget, the license line, pin and unpin; the fetch sandboxes have not run on a cluster (M8). It answers the owner's request of
 2026-12-14 and 2026-12-15 for "a coherent interface for adding connectors and skills,
 globally and per-project", where "the servers and sources [are] addable from the app, too".
 It carries four owner decisions of 2026-12-15, marked where they apply: the app adds and
@@ -747,7 +747,15 @@ registrar (manager / launcher) ─ open in memory ─► openshell provider crea
   - **The fetch sandbox** moves git's exposure to an untrusted server off every trusted
     process, under tier 3 and the helper policy; what it returns is checked against the
     commit (MC-37). The manager's listener gains two routes and one larger bound, reachable
-    only with the manager's token.
+    only with the manager's token. A compromised fetch sandbox chooses the commit a branch
+    or tag resolves to, can withhold files, and can claim a signature (`signed` is recorded,
+    never verified); it cannot pass off other content as the commit of a full hash asked.
+  - **On a host** the fetch owner runs git as the user, with their SSH keys, credential
+    helpers and git configuration, on origins the managed records hold, which the
+    workspace's admins and control can write: an admin can make the user's git fetch from
+    any repository on a host `[skills] source_hosts` lists, with the user's access to it,
+    and import what it reads into the control store, where a project's pin of it reaches
+    runs. The list is the user's approval of those hosts.
   - **Z2 holds the managed records.** Control and the workspace can write them, as they
     write the skill and connector settings now; what any record can do is bounded by the
     policy, the floor and the ceiling the owners compile under, which Z2 cannot change.
@@ -928,6 +936,177 @@ F2, F3 and F14, under these limits.
   they were. Each server with credential headers adopts the configuration's provider (on a
   host, the one of `providers` when it names one) and its credential is `external`; packs
   are not pinned by the file.
+
+### M5 as built
+
+Built on 2026-12-15: MC-34 to MC-41, and fixtures F10, F11 and F12, with the fake OpenShell
+CLI and local repositories; F15, a fetch sandbox on the cluster, is lane M8's. These are
+the limits.
+
+- **Fetches** (`orchestrator/managed/fetches.py`; control store version 101): a table,
+  `managed_fetches`, one row a fetch, with its source, the origin, ref and path it fetches,
+  copied from the source when it is asked (a full hash in lower case), its state, its
+  commit and import, who asked it (an `Actor`), and its detail (the owner's reason,
+  `unchanged`, the license, the signatures, the files withheld, the pass); a unique index
+  keeps one fetch of a source open (MC-4), and triggers keep a fetch's inputs as asked, a
+  fetch that ended as it ended, and refuse any deletion. Asking one (`fetches.ask`, the
+  CLI's `fetch`) goes through the operations' write: an app actor who is not an admin, a
+  source there is not, an archive source, a ref, asked or the source's own, that is not a
+  branch, tag or hash, and a second open fetch are refused, each refusal an event. An open
+  fetch is ended by `fetches.cancel` (`managed fetch SOURCE --cancel`), `failed` as
+  cancelled by its actor, which another ask needs first. A fetch of a file's source is
+  allowed: it changes no record. The ask is an event `fetch` of the source, and its
+  ending, or its first wait for the host, an event `fetched`, attributed to who asked, or
+  to who cancelled it or removed its source; the source record's revision is unchanged by
+  either. Removing a source fails its open fetch. A fetch's pass runs before its import,
+  and the import and the fetch's ending `done` are one transaction that first finds the
+  fetch still open. So a cancel, or the source's removal, at any time before that keeps
+  no import, which no pin could then name: what stays is content no import names, the
+  snapshot's files and skills, and what the pass derived and embedded for it, kept by
+  snapshot as a cache, and only for a pass that ran (a pass its budget refuses keeps
+  nothing first); what the pass cost is an event `pass` of the source, since the
+  fetch that ended keeps nothing more. A cancel after that finds no open fetch. The host's
+  owner goes on with its other fetches. A fetch never moves a pin. The owner's
+  reasons lose their control characters. The import is recorded as made by who asked the
+  fetch. The source record's own `state` stays `unknown`: `awaiting_source_host` is its
+  fetch's state.
+- **The helper policy** (`policy/helpers.py`, MC-35): a project policy that denies by
+  default and has only allow rules for exact hosts on port 443 (or the default ports),
+  `git` with `git_service: upload-pack` (skill sources) and `http` with `GET` and `POST`
+  (auth, for lane M7), and no packages, monitors, MCP servers, credentials or data.
+  A host is one kind's: the fetch sandbox is bound to the whole helper policy (it is not
+  split into a revision of each kind), so a host listed for both would admit a fetch
+  sandbox's `GET` and `POST` through the auth rules; such a file is refused, and M7, which
+  writes auth rules, splits the policy by kind if a host must be both. `sandbox-science-worker
+  policy add --helpers` checks that shape on the bytes it then stores, read once, and grants
+  the revision to the project `ss-helpers` alone: it is refused beside `--project`, and
+  `--project` may not name `ss-helpers`; no project of the control store may be made with
+  that name. The worker's `GET /v1/runtime-classifications` now takes no server, for the
+  policy alone.
+- **Fetch sandboxes** (`launcher/runtime_manager/fetches.py`, MC-36): with
+  `runtime-manager.json`'s `fetches` (the image git runs in by digest, its Python, a Kata
+  placement, a claim, the ceiling, the targets and the deployment's floor, the worker's
+  `admin_hosts` and `owner_addresses`, read when the settings are), the manager reads
+  control's open
+  fetches at each poll (`GET /managed/fetches`), and the helper policy in force through its
+  worker client, checking its digest. A source not on an `https://` host the git rules
+  list, or any while there is no helper policy, is reported `awaiting_source_host` and no
+  sandbox is made (F10); so is one whose host the deployment's floor or the ceiling
+  refuses, which compiles no endpoint. Otherwise the policy is compiled as a research
+  sandbox's (`compile_sandbox`, under the same floor as `policy add`) and narrowed to the one host's egress endpoint on 443, dropping the
+  package cache's; the sandbox is made with `create_owned` (recorded first, labelled
+  `sandbox-science.io/project=ss-helpers` and `sandbox-science.io/fetch=<id>`, no
+  provider, the claim mounted read-only at `/sandbox/.anchor`) and bound with the connector
+  binding to the revision compiled; the fetch program (`fetch_program.py`, stdlib only)
+  runs as `python -I -c` with git's transports limited to HTTPS, and lists the whole tree
+  only under the pack's directory (the license files from the top's own entries); its
+  output and its exit share one deadline of 600 s, past which it is killed, and its standard
+  output is read to at most 48 MiB; then the sandbox is deleted and unbound by its record,
+  and the result is posted to control (`POST /managed/fetches/{id}/result`), with 300 s for
+  control's answer. A result control does not take, or does not answer for in time, fails
+  the fetch rather than being made again; the line of the program's that the manager logs
+  and reports loses its control and escape characters. A record whose
+  deletion is not confirmed stays, and every poll deletes recorded sandboxes before it makes
+  another, so fetches wait behind one. Fetches are made one at a time. The claim is
+  read-write-once: when a fetch's Pod lands on another node than the last one's, the claim
+  must first detach there, and a slow detach can keep the new sandbox Provisioning past
+  `start_timeout` (300 s by default), which fails that fetch, to be asked again. The claim
+  holds nothing and is mounted read-only, so read-only-many would suit it, but whether the
+  usual replicated block classes (Longhorn's among them) provision an empty volume in that
+  mode is not checked here, so it stays read-write-once. An unrecorded
+  `ss-fetch-` sandbox is not swept, since the record is written before the create. That
+  OpenShell admits the labels, the claim and the narrowed policy under Kata, that the
+  profile's image runs the fetch program, and that the middleware decides a fetch sandbox's
+  upload-pack by its `ss-helpers` binding, are lab checks (F15).
+- **A site** ([bundle](../KUBERNETES-BUNDLE.md#fetch-sandboxes-opt-in)): the bundle's
+  `[fetches]` (a site profile, whose image needs git and Python, and optional requests and
+  limits) needs `[connectors]`, beside which the manager's worker client binds no runtime
+  sandbox. The bundle renders one fetch claim, `<name>-fetch-<10 hex>`, in the sandbox
+  namespace with the anchors' size, class and workspace labels; `site` gives the manager its
+  `fetches` (the profile's image, Kata class and node labels with the fetches' sizes, the
+  claim, the ceiling and targets its Secret holds with connectors, and the worker's floor),
+  puts `ss-helpers` in its
+  worker client's projects, and writes `bootstrap/helpers.yaml` from `[skills]
+  source_hosts` (git upload-pack to those hosts on 443; no rule without hosts, which a
+  notice says), with the README's `policy add --helpers` command that stores it. `[mcp_direct]
+  auth_hosts` (M7) is not read yet. A site without `[fetches]` renders as before.
+- **The check** (`orchestrator/skills/objects.py`, MC-37): the result is a JSON header
+  (version, object format, commit, default branch, tag) and objects in `cat-file --batch`
+  form. Every object's ID is computed (SHA-1 or SHA-256) and must be the ID it is sent
+  under; every object must chain to the commit (its tree, the trees under it, the blobs
+  they name, the tag naming the commit); a tree under the pack's directory that is
+  missing, another commit than a full hash asked (in either case, as git reads one), a tree
+  entry named with a `/` or nothing, a mode of anything but octal digits (no sign, space or
+  underscore, as git reads one), a tree over 64 folders deep, more than 4 × 4,096 + 2
+  objects, or more than 4 × 4,096 entries visited, trees and every revisit of a tree shared
+  by several paths included (a few trees naming the next twice would otherwise make the walk
+  exponential), an entry's mode over 7 bytes or name over 255 bytes, both bounded before
+  either is sliced or decoded, or more than 16 Mi characters of paths built (every path
+  below a folder repeats its name), refuse it; and so does any other failure in reading the
+  result, which the check turns into its refusal rather than an error of control's, and
+  logs by its kind, with where it was at debug, so that a fault of control's own stays
+  seen. The
+  visits count what the walk reads, not what `from_git` lists: the top's own entries, the
+  siblings on the pack's path and the trees, as the fetch program's `ls-tree -r -t` counts
+  trees too; so a repository with over 16,384 entries at its top, along the pack's path or
+  under the pack's directory, trees included, is refused in Kubernetes, though `from_git`
+  on a host may import it. Modes are read as git reads them (`040000` is a tree, `100664`
+  a file). The fetch then fails with the check's reason and keeps nothing (F11). A blob a
+  tree names that the result leaves out is left out of the pack as "over 1 MiB, or withheld
+  by its sandbox", which the check cannot tell apart, and the fetch's detail counts them
+  (`withheld`). The pack is selected by the import's own selection and checked by its own
+  validation. Signatures are recorded as `signed` (`commit` for a `gpgsig` header, `tag`
+  for an annotated tag with a signature block), never verified or required: a compromised
+  fetch sandbox can make a commit of its own that says it is signed, so `signed` is no
+  trust signal, and M6's page must not show it as one. SHA-1 is plain SHA-1, without git's collision
+  detection. The manager listener's result route reads up to 48 MiB; aiohttp's bound is the
+  listener's, so its other routes read as much before refusing a body past their own
+  bound, still only with the manager's token.
+- **On a host** (`orchestrator/managed/owner.py`, `launcher/fetches.py`): `up` runs
+  `sandbox-science-harness managed fetch-owner` at a 30 s poll when the control store's
+  files changed since they were before its last pass (a fetch asked during a pass is a
+  change, and the pass's own writes cost one more pass, which writes nothing), with `[skills] source_hosts` and the pass's models; it
+  fetches with `from_git` and the user's git a source whose `https://` or SSH host is
+  listed, and any other, a local path included, waits. Its result is the user's git's, as
+  `skills import`'s is, and is not checked as a sandbox's is.
+- **The pass** (MC-39): with the source's `model_pass` and an owner's runner, the pass and
+  the embeddings run after the import, within 100,000 tokens by an estimate (the catalog's
+  messages and the embedded texts, ASCII at four bytes a token and every byte of any other
+  character as a token, since text no tokenizer has seen, such as rare characters, can cost
+  a token a byte; and the whole answer); past it, `refused`. The owner's crypto packs come
+  to 92,580 and 93,564 tokens by it (`crypto-analysis-skills` and its `-general` sibling, at
+  their default branches on 2026-12-15), near the 100,000 the owner accepted, so a pack that
+  grows a little passes it. The budget is the operator's setting: `[skills] pass_budget` in
+  the host's config, which `up` gives the fetch owner (`--pass-budget`), and in a site's
+  file, which `site` writes into control's settings as `fetch_pass_budget` with
+  `[fetches]`; 100,000 by default. The pass's
+  call is made once: a fetch's budget counts it once, and the next fetch of the same commit,
+  which keeps the import, runs a pass that failed again. Only the host's owner has a runner (the gateway, as `skills import`
+  calls it, its calls for no project): control has no model connection for a fetch, so a
+  Kubernetes fetch's pass is `skipped`. The import's report then has no `derived`: what
+  the pass derived and its cost are in the fetch's `pass`, and the store keeps the derived
+  metadata by snapshot as before; showing the deployment's managed usage is M6's.
+- **License** (MC-40): every git and archive import's report has `license`, the file in
+  the pack's directory, else at the repository's or archive's top, and its first line that
+  is not blank, as plain text of 200 characters at most, or `{"file": null}`.
+- **Pin and unpin** (`orchestrator/managed/pins.py`, MC-41): `SkillStore.pin` and the new
+  `unpin` run in the operations' transaction with an event `pin` or `unpin` of the source
+  naming the project, the revision, the import and the changes, at most 200 skills of each
+  with how many more; the built-in skills are
+  pinned first, as `skills pin` does. A pin's owner is the actor of its latest pin or
+  unpin event; a pin with none (`skills pin`, `up`) is interactive, and `skills pin`, which
+  `up` and `skills update` run and which keeps no event, refuses to move a file's pin. A
+  file's `pins` name fetched revisions by their full hash, a commit's or a SHA-256 (the
+  example in MC-11 abbreviates one): a file is applied again and again, and a prefix is no
+  pin of a revision. Pins and fetches keep full hashes; `managed pin` takes a prefix of 12
+  or more digits interactively, refused when it names imports of more than one snapshot,
+  and shows the revision it pinned. Its apply adds, moves, keeps, adopts (with
+  `--adopt PROJECT/SOURCE`, only an interactive pin) or removes the pins it owns, in its
+  dry run too, and an interactive change of a file's pin is refused, naming the file. A
+  pin cannot be detached, and undo of a pin or an unpin (MC-44) is not built. The built-in
+  source cannot be unpinned.
+- **The CLI**: `managed fetch SOURCE [--ref REF | --cancel]`, `fetches [--source S]`, `pin
+  PROJECT SOURCE [REVISION]`, `unpin PROJECT SOURCE`, and the host's `fetch-owner`.
 
 ## Open questions
 

@@ -10,11 +10,13 @@ the login name the command runs under, as ``cli:<name>``.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import contextlib
 import getpass
 import json
 import os
 import sys
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any, cast
 
@@ -32,6 +34,9 @@ from .managed import (
     Server,
     Source,
     declared,
+    fetches,
+    owner,
+    pins,
 )
 from .managed.credentials import from_environment, from_file, seal
 from .managed.records import KINDS
@@ -105,6 +110,21 @@ def _action(records: ManagedRecords, args: argparse.Namespace, actor: Actor) -> 
             return _shown(records.detach(actor, args.kind, args.name, expected=expected))
         case "undo", _:
             return _shown(records.undo(actor, args.event))
+        case "fetch", _:
+            if args.cancel:
+                return _shown(fetches.cancel(records, actor, args.source))
+            return _shown(fetches.ask(records, actor, args.source, args.ref))
+        case "fetches", _:
+            return _shown(fetches.fetches(records, args.source, limit=args.limit))
+        case "pin", _:
+            made = pins.pin(records, actor, args.project, args.source, args.revision)
+            return asdict(made)
+        case "unpin", _:
+            return asdict(pins.unpin(records, actor, args.project, args.source))
+        case "fetch-owner", _:
+            hosts = frozenset(host.lower() for host in args.source_host)
+            made = owner.own(records, hosts, owner.runner(args), budget=args.pass_budget)
+            return _shown(asyncio.run(made))
         case _:
             found, digest = declared.load(args.file)
             adopt = frozenset(args.adopt)
@@ -120,6 +140,17 @@ def _shown(found: BaseModel | list[Any]) -> object:
     if isinstance(found, list):
         return [item.model_dump(mode="json") for item in cast(list[BaseModel], found)]
     return found.model_dump(mode="json")
+
+
+def _pass_budget(value: str) -> int:
+    """A fetch's pass budget, bounded as the launcher's and control's settings bound it."""
+    try:
+        budget = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a number of tokens: {value!r}") from None
+    if not 1 <= budget <= 100_000_000:
+        raise argparse.ArgumentTypeError("a pass budget is 1 to 100,000,000 tokens")
+    return budget
 
 
 def _login() -> str:
@@ -241,6 +272,35 @@ def add_parser(commands: Any) -> None:
     detach.add_argument("name")
     undo = actions.add_parser("undo", parents=[common], help="the inverse of a latest change")
     undo.add_argument("event", type=int)
+    fetch = actions.add_parser("fetch", parents=[common], help="ask a fetch of a git source")
+    fetch.add_argument("source")
+    asked = fetch.add_mutually_exclusive_group()
+    asked.add_argument("--ref", help="a branch, a tag or a full commit hash (default: its own)")
+    asked.add_argument("--cancel", action="store_true", help="end its open fetch instead")
+    listed = actions.add_parser("fetches", parents=[common], help="the fetches, newest first")
+    listed.add_argument("--source")
+    listed.add_argument("--limit", type=int, default=100)
+    pinning = actions.add_parser("pin", parents=[common], help="pin a fetched revision")
+    pinning.add_argument("project")
+    pinning.add_argument("source")
+    pinning.add_argument("revision", nargs="?", help="12+ hex digits (default: the latest)")
+    unpinning = actions.add_parser("unpin", parents=[common], help="unpin a source")
+    unpinning.add_argument("project")
+    unpinning.add_argument("source")
+    owning = actions.add_parser(
+        "fetch-owner", parents=[common], help="on a host: make the open fetches (the launcher's)"
+    )
+    owning.add_argument("--source-host", action="append", default=[], metavar="HOST")
+    owning.add_argument("--model-url")
+    owning.add_argument("--api-key-file", type=Path)
+    owning.add_argument("--metadata-model")
+    owning.add_argument("--embedding-model")
+    owning.add_argument(
+        "--pass-budget",
+        type=_pass_budget,
+        default=fetches.PASS_TOKENS,
+        help="tokens a fetch's pass may take by its estimate (MC-39)",
+    )
     applying = actions.add_parser("apply", parents=[common], help="apply a declarative file")
     applying.add_argument("file", type=Path)
     applying.add_argument("--dry-run", action="store_true", help="print the plan only")
