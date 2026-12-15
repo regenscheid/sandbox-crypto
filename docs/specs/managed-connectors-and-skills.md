@@ -867,12 +867,16 @@ F2, F3 and F14, under these limits.
   with its revision, owner, status (`active`, `disabled` for a server, `removed` for a
   tombstone, which the store never deletes) and body; and `managed_events`, which the
   store refuses to update or delete. A server's `url` may be left out, as `[mcp_direct]`
-  leaves it today: the project policy's. Its servers behind a portal (`behind`) keep what
+  leaves it today: the project policy's. A URL that carries a password, or a user name
+  other than an SSH login's, is refused, a server's or a source's, without the refusal
+  saying it again: as a skill import, the launcher's file leaves them out of a pack's URL. Its servers behind a portal (`behind`) keep what
   `about` and `index` say of `SERVER/BEHIND`. Connections (MC-51) and fetches (MC-38) have
   no records yet.
 - **Operations** (`ManagedRecords`): `add`, `change`, `disable`, `restore`, `remove`,
   `detach` and `undo`, and `apply`'s steps, each one transaction with its event; every
-  check's refusal is an event of its own, and every change a log line `managed change: …`.
+  check's refusal is an event of its own, and every change that commits a log line
+  `managed change: …`, its name quoted. The store refuses an update or deletion of an
+  event, and an insert that would replace an event or reset a record's revision.
   An actor of the way `app` who is not an admin is refused (`policy_denied`, the
   workspace's 403); the workspace's routes are M6's. The bounds are MC-4's, with the hard
   32 connector projects: the operator's `max_connectors` is the owners' to apply
@@ -891,8 +895,11 @@ F2, F3 and F14, under these limits.
   stores is `external`, a provider the operator registers.
 - **The file** (`orchestrator/managed/declared.py`): MC-11's form, with `credential =
   "external"` and a server's `provider` for an adopted one. A project's `pins` are refused
-  until fetched revisions exist (M5). An apply refuses a plan with a refusal, so it
-  applies all of a file or none of it.
+  until fetched revisions exist (M5). Its dry run and its apply both make the steps through
+  the operations, the dry run in a transaction it rolls back, so that every check refuses
+  in both and they agree on the plan and its digest; an apply refuses a plan with a
+  refusal, so it applies all of a file or none of it. An adopted record keeps its status:
+  a disabled server stays disabled, and the plan says so.
 - **The CLI** (`sandbox-science-harness managed`, `orchestrator/cli_managed.py`): `list`,
   `show`, `events`, `server add|change|disable|restore|remove`, `credential set|withdraw`,
   `project add|remove`, `assign`, `unassign`, `source add|change|remove`, `detach`, `undo`
@@ -901,7 +908,10 @@ F2, F3 and F14, under these limits.
   managed` are not built, so the operator runs the harness's command with `--state-dir`
   (in Kubernetes through `kubectl exec` into the control container).
 - **Migration** (MC-50): version 100 makes each source the control store has imports of an
-  interactive source record from its latest import. `up` writes the host config's
+  interactive source record from its latest import. A file that lists such a source takes
+  it (`adopt`, "made by the control store's migration") while the migration's is its only
+  change, so that the file `launcher` or `site` naming the packs whose imports `up` or the
+  operator made is applied, not refused; a source changed since needs `--adopt`. `up` writes the host config's
   `[mcp_direct]` and `[skills.packs]` as the file `launcher` and applies it; a refusal is
   said and `up` goes on. With `[connectors]`, the site generator writes the site's
   `[mcp_direct]` and `[skills.packs]` as the file `site` into control's Secret
