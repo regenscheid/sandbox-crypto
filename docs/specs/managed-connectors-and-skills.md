@@ -1277,7 +1277,7 @@ the limits.
 ### M4 as built
 
 Built on 2026-12-15: MC-31 to MC-33, fixture F9, and the observed approval of MC-43 as an
-event, then mended after its adversarial review, under these limits.
+event, then mended after two rounds of adversarial review, under these limits.
 
 - **`classification: accepted`** (MC-32; `policy/effects.py`, `policy/classification.py`):
   a policy entry may name `accepted` in place of a checked-in classification, a name no
@@ -1437,10 +1437,12 @@ event, then mended after its adversarial review, under these limits.
   two are a lane of their own. `sandbox-science-harness classify-draft --project` remains
   the model's way, from a listing the operator takes. The app's pages (Classify, the
   reason shown) are M6's: until then the workspace's service list shows such a server
-  `not_in_policy`. Nothing here has run on real OpenShell or a cluster (M8). The lane's
-  product code came to about 1,050 lines added and 170 removed with the review's fixes,
-  past the M estimate, most of the growth the observations, the listing-only offers and
-  the hints drafts' provenance.
+  `not_in_policy`. The existing draft view of the workspace's Classification tab says a
+  hints draft is the reported listing's, which one and who asked, not a model's. Nothing
+  here has run on real OpenShell or a cluster (M8). The lane's product code came to about
+  1,220 lines added and 170 removed with the two review rounds' fixes, past the M
+  estimate, most of the growth the observations, the listing-only offers and the hints
+  drafts' provenance.
 
 ## Open questions
 
