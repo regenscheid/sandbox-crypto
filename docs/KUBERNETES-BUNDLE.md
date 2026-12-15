@@ -350,6 +350,7 @@ file:
 | `[openshell]` | The gateway `endpoint` (`https://host:port`; only the trusted manager and worker use it, so `https://openshell.openshell.svc:8080` works on any cluster domain, and the chart's server certificate covers `openshell.openshell.svc`), `gateway_id` (`openshell`), the middleware's `registration` (`sandbox-science-policy`), optional `audience` and `admin_hosts` (the deployment's own public addresses are the bundle's `network.owner_addresses`, [below](#explicit-network-authority)), `jwt_public_key` (the gateway's extension-token public key, from OpenShell's own Secrets), and the `manager` and `worker` client identities, each `ca`, `certificate` and `key` PEM paths issued by the gateway's client CA (prep step 5.1) |
 | `[cache]` | Exactly when the bundle has `secrets.cache`: the package cache's settings besides its listener, URL and directories (`cache_dir`, and `worker_state_dir`, the worker's state on the same PVC, whose environments' lockfiles pin files against eviction). It must enable at least one ecosystem (`pypi`, `conda`, `cargo`, `go`, `npm`, `opam`, `hackage`; `{}` takes that ecosystem's defaults): a cache with none answers 404 to every request, so `site` refuses it |
 | `[extra_files.<service>]` | A file for each other key the bundle's `extra_files` names, such as `s3-credentials` |
+| `sealing_key` | With `[connectors]`: a private file for the registrar's key pair, which the first render makes there (mode 600) and each later render reads, so that the credentials sealed to its key stay good; without it each render makes a new pair ([connector sandboxes](#connector-sandboxes-opt-in)) |
 
 A placement is `runtime_class_name` (`kata` or `kata-*`, default `kata`), the
 `node_selector` labels the site's Kata nodes carry, and `requests` and `limits`
@@ -655,18 +656,28 @@ worker client acts for every project of the site, the connector projects of `mcp
 first, so that a project made a connector project needs no new worker client (MC-27).
 
 The runtime manager is also the **registrar** of the managed servers' credentials ([M3 as
-built](specs/managed-connectors-and-skills.md#m3-as-built)): `site` makes a key pair at each
-render, its private half `sealing-key.json` in the manager's Secret alone (no other
-service's `extra_files` may name it), its public half in `control.json`'s `sealing`, which
-control records at its start and `managed key` prints. A credential is sealed to it where it
-is entered and stored only as an envelope; at each poll the manager reads the envelopes
-pending (`GET /managed/credentials` on the manager listener), opens each in a hardened
-process of its own, creates or updates the server's provider with the gateway CLI profile it
-already holds, reports the outcome, and attaches each connector serving the server again;
-it deletes a removed server's `ss-mcp-<name>` provider once no connector sandbox attaches it.
-A new render makes a new pair, which fails the credentials still pending under the old one:
-enter them again. To set one without its value entering the control container, seal it on
-your own machine and pass the envelope in:
+built](specs/managed-connectors-and-skills.md#m3-as-built)): `site` makes its key pair, the
+private half `sealing-key.json` in the manager's Secret alone (no other service's
+`extra_files` may name it), the public half in `control.json`'s `sealing`, which control
+records at its start and `managed key` prints. Name a private file for the pair in the site,
+such as `sealing_key = "secure/sealing-key.json"`: the first render makes it there, mode
+600, and each later render reads it, so that what is sealed to it stays good. Without
+`sealing_key` each render makes a new pair, which fails the credentials still pending under
+the old one, to be entered again, and has the next `managed apply` seal each file's
+credential again; `site` says so in a notice. Once the Secrets are created, delete the
+rendered `secrets/runtime-manager/sealing-key.json`, or the whole rendered `secrets`
+directory, as the generated README says. A credential is sealed to the key where it is
+entered and stored only as an envelope; at each poll the manager reads the envelopes pending
+(`GET /managed/credentials` on the manager listener), opens each in a hardened process of
+its own, creates or updates the server's provider with the gateway CLI profile it already
+holds, reports the outcome, and attaches again each connector that attaches that provider.
+It deletes the `ss-mcp-<name>` provider it made for a server once no server uses it and no
+connector sandbox attaches it, and never another provider. Only the CLI and a file adopt a
+provider for a server, or set the credential of a server that adopts one: the app's admins
+cannot write the operator's providers. A file's `credential_file` is for a host, since in the
+cluster it would put the value in the control container. To set a credential, a file's
+server's too, without its value entering the control container, seal it on your own machine
+and pass the envelope in:
 
 ```bash
 kubectl -n <namespace> exec deploy/<name>-app -c control -- sandbox-science-harness managed key \

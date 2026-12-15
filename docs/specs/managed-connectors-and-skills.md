@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: MIT -->
 # Managed connectors and skills: servers, sources, projects and pins from the app, a CLI or a file
 
-Status: Decided by the owner on 2026-12-15 ("accept the defaults and build it"), with the open questions below as proposed; being built, lanes M1 to M8. Lane M1 is built ([as built](#m1-as-built)): the records, their operations, events and states, the harness CLI with `apply`, and the migration from the configurations. Lane M2 is built ([as built](#m2-as-built)): control and the owners of connector sandboxes follow the records, within the deployment's projects, with the reasons in control's status and anchor slots. Lane M3 is built ([as built](#m3-as-built)): the sealing key, envelopes, the registrar on both owners, generated profiles, rotation and removal; the registrar has not run on real OpenShell (M8). Lane M5 is built ([as built](#m5-as-built)): the helper policy, fetches and fetch sandboxes, rendered by a site's `[fetches]`, the check of a fetch's result, the pass's budget, the license line, pin and unpin; the fetch sandboxes have not run on a cluster (M8). It answers the owner's request of
+Status: Decided by the owner on 2026-12-15 ("accept the defaults and build it"), with the open questions below as proposed; being built, lanes M1 to M8. Lane M1 is built ([as built](#m1-as-built)): the records, their operations, events and states, the harness CLI with `apply`, and the migration from the configurations. Lane M2 is built ([as built](#m2-as-built)): control and the owners of connector sandboxes follow the records, within the deployment's projects, with the reasons in control's status and anchor slots. Lane M3 is built ([as built](#m3-as-built)), with its review's fixes: the sealing key, envelopes, the registrar on both owners, generated profiles, rotation and removal; the registrar has not run on real OpenShell (M8). Lane M5 is built ([as built](#m5-as-built)): the helper policy, fetches and fetch sandboxes, rendered by a site's `[fetches]`, the check of a fetch's result, the pass's budget, the license line, pin and unpin; the fetch sandboxes have not run on a cluster (M8). It answers the owner's request of
 2026-12-14 and 2026-12-15 for "a coherent interface for adding connectors and skills,
 globally and per-project", where "the servers and sources [are] addable from the app, too".
 It carries four owner decisions of 2026-12-15, marked where they apply: the app adds and
@@ -1098,49 +1098,90 @@ F8, with the fake OpenShell CLI, under these limits.
 
 Built on 2026-12-15: MC-18 to MC-24, MC-45's credentials and providers, and fixtures F4, F5
 and F13, with the fake OpenShell CLI; the page and the browser's sealing are M6's, and a
-rotation and a removal on real OpenShell M8's. These are the limits.
+rotation and a removal on real OpenShell M8's. The lane's review found one high, five
+medium and seven low findings and some notes; each is fixed as described here, with a test
+that fails without it. These are the limits.
 
 - **Sealing** (`contracts/sealing.py`, MC-19): ECDH on P-256 with a key made for the
   envelope alone, HKDF-SHA-256 (salt the envelope's then the registrar's uncompressed
   points, info `sandbox-science managed credential v1`) and AES-256-GCM with a random
-  12-byte nonce, from the `cryptography` package: the contracts' optional `sealing`
-  extra, imported only by the functions that seal, open and make keys, so that a process
-  that reads envelopes alone, such as the orchestrator image's, needs none. The associated
-  data is JSON with its keys sorted of the deployment, the sealing key's ID (the SHA-256
-  of its point), the server, the write ID, the provider, each header with its key, and the
+  12-byte nonce, from the `cryptography` package: the contracts' optional `sealing` extra,
+  imported only by the functions that seal, open and make keys, so that a process that
+  reads envelopes alone, such as the orchestrator image's, needs none. The associated data
+  is JSON with its keys sorted of the deployment, the sealing key's ID (the SHA-256 of its
+  point), the server, the write ID, the provider, each header with its key, and the
   scheme: more than MC-19's list, since the registrar takes the provider and the headers
   from control's answer, which only the envelope can vouch for. The plaintext is the JSON
-  object of each of the headers' keys and its value, 1 to 8,192 printable characters. The
-  write ID is 128 random bits the sealer chooses; control takes each once. The module
-  documents the form for M6's WebCrypto, and a test pins its bytes.
-- **The key** (MC-19): in Kubernetes `site` makes a pair at each render (the deployment
-  `<namespace>/<name>`), its private half `sealing-key.json` in the manager's Secret alone,
-  its public half `control.json`'s `sealing`; so each render, as with its tokens, fails the
-  envelopes still pending ("sealed to another key"), which are entered again. On a host
-  `up` makes one once, `<state_dir>/sealing/registrar.json`, mode 600 in a directory of
-  mode 700 (the deployment `host-<16 hex>`), and keeps it. Control records the public half
-  in its state directory at each start (`sealing-key.json`), or removes it when started
-  without one, and the CLI (`managed key`) and the workspace (`GET /api/v0/managed/key`)
-  read it there: the sealer trusts control for the key, as the spec's `managed key` does,
-  so a compromised control could serve its own, and the bundle's README has the operator
-  compare it with the rendered `control.json` ([threat model](../THREAT-MODEL.md)).
-- **Stored** (control store version 102, `managed_envelopes`): a row for each write, keyed
+  object of each of the headers' keys and its value, 1 to 8,192 printable characters, with
+  no spaces, as JavaScript's `JSON.stringify` makes it, and at most 32 KiB together as
+  UTF-8 (`MAX_PLAINTEXT`, a `SealingError` past it, so that whatever is sealed fits the
+  envelope's own bound, and the registrar, which counts again, opens what the browser
+  bounded). The write ID is 128 random bits the sealer chooses; control takes each once.
+  The module documents the form for M6's WebCrypto, and a test pins its bytes: the
+  associated data's keys in that sorted order, `"scheme": null` for a server with none
+  (never left out), the headers sorted by code unit (JavaScript's default `sort()`, never
+  `localeCompare`), and the sealing key's ID computed from the point served, never taken
+  from the `id` served with it.
+- **The key** (MC-19): in Kubernetes `site` makes the pair, for the deployment
+  `<namespace>/<name>`, in the file the site's `sealing_key` names, mode 600, at its first
+  render, and reads it there at each later one, refusing one open to other users or
+  another deployment's, so that what is sealed to it stays good across renders. Without
+  `sealing_key` it makes a new pair at each render, as it does its tokens, and says so: each
+  render then fails the envelopes still pending ("sealed to another key"), which are
+  entered again, and the next `managed apply` seals each file's credential again, an update
+  of its provider. The private half is `sealing-key.json` in the manager's Secret alone, the
+  public half `control.json`'s `sealing`; the README says to delete the rendered private
+  half once the Secrets are made. On a host `up` makes one once,
+  `<state_dir>/sealing/registrar.json`, mode 600 in a directory of mode 700 (the
+  deployment `host-<16 hex>`), with its public half beside it (`registrar.public.json`),
+  which is all the launcher's own process reads: only the registrar's process reads the
+  private half. Control records the public half in its state directory at each start
+  (`sealing-key.json`), or removes it when started without one, and the CLI (`managed key`)
+  and the workspace (`GET /api/v0/managed/key`) read it there: the sealer trusts control
+  for the key, as the spec's `managed key` does, so a compromised control could serve its
+  own, and the bundle's README has the operator compare it with the rendered
+  `control.json` ([threat model](../THREAT-MODEL.md)).
+- **On a host** (MC-21, MC-49): control and the workspace run as the launcher's user, who
+  owns the key file, so a compromised control or workspace there can read the private half
+  and open every envelope. On a host, sealing keeps the values out of the control store,
+  its backups and its logs, not out of a compromised control's reach. In Kubernetes only
+  the manager's Secret holds the private half, which neither control's container nor the
+  workspace's mounts.
+- **Stored** (control store version 102): `managed_envelopes`, a row for each write, keyed
   by its write ID, with its server, its key's ID, its digest and the envelope while it is
   pending; the envelope is cleared, never deleted or set again, and the row kept, so that
-  no write ID is taken twice, and one is pending a server at most. The credential's record,
-  whose body the events diff, holds its key names and state, the write ID, the key's ID,
-  the envelope's digest, who set it and when, when the registrar last applied a value, the
-  provider and its revision, and a failure's reason; never the envelope. `set_sealed` (the
-  CLI's `credential set`, the workspace's `POST /api/v0/managed/servers/{server}/credential`
-  for M6's form, an admin's) refuses a server that is not `headers` or `bearer`, an
-  envelope sealed to another key than the one recorded, and a write ID taken before; a new
-  setting clears the one pending, as does making the credential `external` again. `managed_events`' ways are unchanged: the registrar's
-  outcomes are events `applied`, `failed` and `deleted`, attributed to who set or removed
-  the credential, their detail naming the registrar, as M5 attributes a fetch's end.
+  no write ID is taken twice, and one is pending a server at most, which a trigger keeps
+  against an `INSERT OR REPLACE` as well. It is cleared under SQLite's `secure_delete`, so
+  that its ciphertext is left in no free page of the store's file, though its earlier page
+  may stay in the write-ahead log until the next checkpoint; it opens only with the
+  registrar's key. And `managed_providers`, the registrar's providers that may hold a
+  value: `ss-mcp-<server>` is recorded when an envelope for it is handed to the registrar,
+  before the registrar can write it, and forgotten only once the registrar reports it
+  deleted. The credential's record, whose body the events diff, holds its key names and
+  state, the write ID, the key's ID, the envelope's digest, who set it and when, when the
+  registrar last applied a value, the provider and its revision, and why it failed or
+  waits; never the envelope. `set_sealed` (the CLI's `credential set`, the workspace's
+  `POST /api/v0/managed/servers/{server}/credential` for M6's form, an admin's) refuses a
+  server that is not `headers` or `bearer`, an envelope sealed to another key than the one
+  recorded, a write ID taken before, and the app's for a server that adopts a provider; a
+  new setting clears the one pending, as does making the credential `external` again.
+  `managed_events`' ways are unchanged: the registrar's outcomes are events `applied`,
+  `failed`, `waiting` and `deleted`, attributed to who set or removed the credential, as M5
+  attributes a fetch's end, their detail naming the registrar (`by: registrar`), and so is
+  a report control refuses.
+- **Adopted providers** (MC-8, MC-50): an adopted provider is the operator's, and the
+  registrar writes into it, so only the CLI and a file name one. The app may not give a
+  server a `provider`, change it or drop it (a server it adds gets `ss-mcp-<name>`), nor
+  set the credential of a server that adopts one, which the CLI or a file rotates: so
+  MC-50's rotation in the app, once the operator has set an adopted credential through the
+  records, is not built; the app rotates a server's own `ss-mcp-<name>`. A record the app
+  and the CLI own (`interactive`) may not newly name a provider that a file's record
+  adopts; several servers of one owner may still share one.
 - **States** (MC-15, MC-23): a server is `awaiting_credential` until its provider holds a
   value, the registrar's or the operator's (`external`); a setting pending or failed after
-  one keeps it served, a rotation, and so does one that replaces an `external` credential,
-  as MC-50's path to the managed records needs.
+  one keeps it served, a rotation, and so does one that replaces an `external` credential
+  (`inherited`), as MC-50's path to the managed records needs, though no value of the
+  registrar's was applied: `applied_at` stays empty until one is.
 - **The registrar** (MC-20; `launcher/registrar.py`, `sealed_provider.py`): the runtime
   manager with `connectors.sealing_key_file`, and `up` on a host, each at `FENCE_POLL`
   (`GET /managed/credentials`; on a host on control's own listener with the fence token,
@@ -1148,53 +1189,81 @@ rotation and a removal on real OpenShell M8's. These are the limits.
   sandbox_science.launcher.sealed_provider`, a process of its own hardened as
   `access_provider` is (no core file, not traceable, no `FAKE_*` or `LD_*` variable, a
   checked CLI, a key file of its user's that no one else may read, whose directory, in
-  Kubernetes a volume's root, is not checked), so the manager's own process never holds a value,
-  which MC-49 expected it would. It refuses a provider that is neither `ss-mcp-<server>`
-  nor one the owner's configuration names, and a key that names a variable of its own
-  environment or one that changes how a program runs (`LD_*`, `SSLKEYLOGFILE`,
-  `RUST_LOG`, `HTTPS_PROXY`…), since each value reaches `openshell provider create` or
-  `update` as a variable of its key's name: the records still take such a key, and its
-  credential fails. A provider that exists is updated with `--wait`: an adopted one
-  whatever its profile, `ss-mcp-<server>` only if its profile is this shape's, else the
+  Kubernetes a volume's root, is not checked), so the manager's own process never holds a
+  value, which MC-49 expected it would. It refuses a provider that is neither
+  `ss-mcp-<server>` nor one the owner's configuration names, and a key that names a
+  variable of its own environment or one that changes how a program runs, since each value
+  reaches `openshell provider create` or `update` as a variable of its key's name; the
+  records refuse the latter too (`RESERVED_KEYS` and `RESERVED_KEY_PREFIXES` in
+  `contracts/managed_connectors.py`: `PATH`, `LD_*`, `SSLKEYLOGFILE`, `HTTPS_PROXY`,
+  `RUST_*`, `OTEL_*`, `MIMALLOC_*` and others). An adopted provider that does not exist
+  waits for the operator to register it; one that does is updated with `--wait` whatever
+  its profile, and `ss-mcp-<server>` only if its profile is this shape's, else the
   credential fails, naming the way out (withdraw, wait for the deletion, set again). One
-  that does not is created from a profile generated for the server, `ss-mcp-<24 hex>` of
-  the server and its shape: each key a required credential, `auth_style: header` with its
-  header, or `bearer` in `Authorization`, and no endpoint, linted and imported once. The
-  provider's revision is what `provider list -o json` names (`revision`,
-  `resource_version`, `generation` or `version`), or none. After an update the owner
-  attaches each held connector serving the server again in its sandbox, with a new token
-  (`reattach`); one that does not attach is its recovery's. Trouble that is not the
-  credential's (a gateway that does not answer, the CLI, the key file) fails nothing: the
-  envelope stays pending, said once, and is tried at each poll; only what the credential
-  itself causes (the envelope, the provider, a refused key, another shape) is `failed`.
+  that does not exist is created from a profile generated for the server, `ss-mcp-<24
+  hex>` of the server and its shape: each key a required credential, `auth_style: header`
+  with its header, or `bearer` in `Authorization`, and no endpoint, linted and imported
+  once. The provider's revision is what `provider list -o json` names (`revision`,
+  `resource_version`, `generation` or `version`), or none. A create or update whose
+  command fails is checked against the gateway's listing: a create whose provider now
+  exists, or an update whose revision moved (an `update --wait` one stuck sandbox timed
+  out), took, and is `applied` with the failure as its reason; otherwise, or when the
+  listing does not answer then, it is tried at the next polls, `TRIES` (3) times for the
+  write, the record told why it waits, then `failed`, since each try puts the values in a
+  command's environment and an update closes connections. After an update the owner
+  attaches again in its sandbox, with a new token, each held connector that attaches the
+  provider, whichever server it serves (several may adopt one, MC-50); one that does not
+  attach is its recovery's. Trouble that is not the credential's (a gateway that does not
+  answer, the CLI, the key file) fails nothing: the envelope stays pending, the registrar
+  tells control why (`waiting`, the record's reason) once for each new reason, and it is
+  tried at each poll; only what the credential itself causes (the envelope, the provider,
+  a refused key, another shape) is `failed`. One credential's process may take `TIMEOUT`,
+  its seven OpenShell commands' own bounds and a margin; past it the process and every
+  command it started, the `openshell` command with the values among them, are killed
+  together (it leads a session of its own). The registrar keeps, in a file of its own
+  (`registrar-writes.json` on the manager's volume, `<state_dir>/sealing/written.json` on
+  a host), each server's last write applied and the writes it saw before that one: such a
+  write, which a store of control's restored to an earlier state gives again, is refused,
+  `failed`, rather than an old value put back; a report that was lost is made again, the
+  provider left alone.
 - **Removal** (MC-45): removing a server, or withdrawing its credential, clears what is
-  pending, and control lists the provider the registrar put a value into while it is
-  `ss-mcp-<server>`: an adopted one is the operator's to delete, where the spec deletes
-  "the provider". The registrar deletes it once its owner says no connector sandbox may
-  attach it (`attaching`): none held or retiring serves the server, and none is recorded
-  whose making the owner does not hold (at its start, or a deletion that gave up), so the
-  calls in flight finish first (CS-30), and a sandbox whose deletion gave up holds the
-  provider until `request replace-connector`, `request stop --delete` or `down` settles it.
-  Control then clears the provider from the tombstone. Undo stays refused for a removal and
-  for a setting (MC-44); disable is M1's and M2's, the record and its credential kept.
+  pending, and control lists `ss-mcp-<server>` for deletion while no server uses it (its
+  credential withdrawn or removed, or its server removed or moved to an adopted provider),
+  whether or not a report of its writing reached control, until the registrar reports it
+  deleted; an adopted provider is the operator's to delete, where the spec deletes "the
+  provider". The registrar deletes only `ss-mcp-<server>` with a profile it generated,
+  whatever control names: another, an adopted provider or one made by hand, is said once
+  and left. It deletes one once its owner says no connector sandbox may attach it
+  (`attaching`): none held or retiring attaches it, and none is recorded whose making the
+  owner does not hold (at its start, or a deletion that gave up), so the calls in flight
+  finish first (CS-30), and a sandbox whose deletion gave up holds the provider until
+  `request replace-connector`, `request stop --delete` or `down` settles it. Each provider
+  is tried apart from the others, its trouble said once. Undo stays refused for a removal
+  and for a setting (MC-44); disable is M1's and M2's, the record and its credential kept.
 - **Never echoed** (MC-21, MC-22): no route, command, page or log line answers a value or
   an envelope; a route that cannot read a body refuses it with words of its own, never the
-  validation's, which would repeat it; the registrar's reasons are its own, or OpenShell's
-  for the commands that get no value; the CLI prints the record. In Kubernetes `managed seal
-  SERVER --key --server` seals on the operator's machine, from what `managed key` and
-  `managed show server` printed, and `credential set --envelope -` in the control
-  container takes the envelope alone (MC-9's `sandbox-science-kubernetes managed` is not
-  built). The CLI says at each rotation, withdrawal and server removal that it is no
-  revocation (MC-23); the app's notice is M6's. A cleared envelope's ciphertext may stay in
-  the store's free pages and write-ahead log until SQLite reuses them; it opens only with
-  the registrar's key.
-- **A file's `credential_file`** (MC-9): read, the operator's own and mode 600, against the
-  file's directory, and sealed by the operator's `managed apply`, at the dry run too;
-  control's apply at its start seals nothing, so a file whose credential it would set is
-  refused there. What was sealed cannot be compared with the file, so an apply sets it
-  only when the file's credential has none, other keys, failed or was sealed to another
-  key, or with `--rotate SERVER`; otherwise `unchanged`, and applying a file twice changes
-  nothing.
+  validation's, which would repeat it, and `--from-env` refuses a variable's name it cannot
+  take naming the key alone, since what was given may be the value; the registrar's reasons
+  are its own, or OpenShell's for the commands that get no value; the CLI prints the
+  record. In Kubernetes `managed seal SERVER --key --server` seals on the operator's
+  machine, from what `managed key` and `managed show server` printed, and `credential set
+  --envelope -` in the control container takes the envelope alone (MC-9's
+  `sandbox-science-kubernetes managed` is not built). The CLI says at each rotation,
+  withdrawal and server removal that it is no revocation (MC-23); the app's notice is M6's.
+- **A file's `credential_file`** (MC-9) is for a host. It is read, the operator's own and
+  mode 600, against the file's directory, as `access_provider` reads the owner's file
+  (blank lines and `#` comments skipped, a value bare or within matching quotes, a `#`
+  after spaces beginning a bare value's comment), and sealed by the operator's `managed
+  apply`, at the dry run too; control's apply at its start seals nothing, so a file whose
+  credential it would set is refused there. In Kubernetes it would mean copying the value
+  into control's container, against MC-21: there a file's server's credential is set with
+  `managed seal` and `credential set --envelope -`, as above. What was sealed cannot be
+  compared with the file, so an apply sets it only when the file's credential has none,
+  other keys, failed or was sealed to another key, or with `--rotate SERVER`; otherwise
+  `unchanged`, and applying a file twice changes nothing.
+- **The app's credential route** (D104): without an admin group every user is an admin,
+  so the workspace then refuses the route to everyone (403), saying so, and M6's
+  withdrawal is to do the same; the CLI is unaffected.
 - **The owners' gate** (MC-13): each owner attaches, beside the operator's providers, the
   registrar's `ss-mcp-<name>` of each server the records give the project that adopts no
   provider; the project's policy must still bind the server's headers to it.
@@ -1204,10 +1273,15 @@ rotation and a removal on real OpenShell M8's. These are the limits.
   <placeholder>`.
 - **Not yet**: the page and the WebCrypto sealing (M6), OAuth (M7). Not checked on real
   OpenShell (M8): the generated profile's lint and import, `bearer` with another header
-  than `Authorization`, which field names the provider's revision, whether `provider
-  delete` refuses an attached provider, and the update's disconnect. The lane's product
-  code came to about 1,250 lines net, past the M estimate, most of it the registrar and its
-  process, the store's operations and the CLI's two ways to seal.
+  than `Authorization`, `auth_style: bearer` with the connector's own `<scheme>
+  <placeholder>` (a provider that sent its own scheme too would send it twice), which field
+  names the provider's revision, whether `provider delete` refuses an attached provider,
+  and the update's disconnect. The registrar's providers' names, `ss-mcp-<server>`, are not
+  qualified by the deployment: two deployments on one gateway would share, and delete,
+  each other's provider of a server they both name. The lane's product code came to about
+  1,700 lines of code net, 350 of them its review's fixes (2,500 lines with docstrings and
+  comments), past the M estimate, most of it the registrar and its process, the store's
+  operations and the CLI's two ways to seal.
 
 ### M5 as built
 
