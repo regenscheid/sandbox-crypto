@@ -28,7 +28,7 @@
   }
 </script>
 
-<div class="settings">
+<div class="settings-layout">
   <nav class="settings-nav" aria-label="Settings sections">
     {#each sections as [id, label] (id)}
       <a href={`#${id}`} onclick={(event) => jump(event, id)}>{label}</a>
@@ -113,55 +113,6 @@
 </div>
 
 <style>
-  .settings {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 32px;
-  }
-  .settings-nav {
-    flex: 1 1 160px;
-    max-width: 190px;
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    padding-top: 64px;
-    position: sticky;
-    top: 0;
-    align-self: flex-start;
-  }
-  .settings-nav a {
-    display: flex;
-    align-items: center;
-    min-height: 34px;
-    padding: 0 10px;
-    border-radius: 8px;
-    color: var(--body-text);
-  }
-  .settings-nav a:hover {
-    background: var(--subtle);
-    text-decoration: none;
-  }
-  .settings-body {
-    flex: 999 1 520px;
-    min-width: 0;
-    max-width: 860px;
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
-  section {
-    padding: 16px 0 24px;
-    border-bottom: 1px solid var(--subtle);
-    scroll-margin-top: 16px;
-  }
-  section h2 {
-    font-size: 15px;
-    font-weight: 600;
-    margin: 0 0 4px;
-  }
-  section > p.muted {
-    margin: 0 0 12px;
-  }
   .tiles {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
@@ -178,10 +129,5 @@
   .tile strong {
     font-size: 20px;
     font-weight: 600;
-  }
-  @media (max-width: 760px) {
-    .settings-nav {
-      display: none;
-    }
   }
 </style>

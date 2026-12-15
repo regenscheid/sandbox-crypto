@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: MIT -->
 # Managed connectors and skills: servers, sources, projects and pins from the app, a CLI or a file
 
-Status: Decided by the owner on 2026-12-15 ("accept the defaults and build it"), with the open questions below as proposed; being built, lanes M1 to M8. Lane M1 is built ([as built](#m1-as-built)): the records, their operations, events and states, the harness CLI with `apply`, and the migration from the configurations. Lane M2 is built ([as built](#m2-as-built)): control and the owners of connector sandboxes follow the records, within the deployment's projects, with the reasons in control's status and anchor slots. Lane M3 is built ([as built](#m3-as-built)), with its three reviews' fixes: the sealing key, envelopes, the registrar on both owners, generated profiles, rotation and removal; the registrar has not run on real OpenShell (M8). Lane M4 is built ([as built](#m4-as-built)): `classification: accepted`, servers awaiting their classification held for listings only, drafts from a listing's hints and their acceptance per project, and the operator's approvals control observes as events; a draft by a model from the app is not built. Lane M5 is built ([as built](#m5-as-built)): the helper policy, fetches and fetch sandboxes, rendered by a site's `[fetches]`, the check of a fetch's result, the pass's budget, the license line, pin and unpin; the fetch sandboxes have not run on a cluster (M8). It answers the owner's request of
+Status: Decided by the owner on 2026-12-15 ("accept the defaults and build it"), with the open questions below as proposed; being built, lanes M1 to M8. Lane M1 is built ([as built](#m1-as-built)): the records, their operations, events and states, the harness CLI with `apply`, and the migration from the configurations. Lane M2 is built ([as built](#m2-as-built)): control and the owners of connector sandboxes follow the records, within the deployment's projects, with the reasons in control's status and anchor slots. Lane M3 is built ([as built](#m3-as-built)), with its three reviews' fixes: the sealing key, envelopes, the registrar on both owners, generated profiles, rotation and removal; the registrar has not run on real OpenShell (M8). Lane M4 is built ([as built](#m4-as-built)): `classification: accepted`, servers awaiting their classification held for listings only, drafts from a listing's hints and their acceptance per project, and the operator's approvals control observes as events; a draft by a model from the app is not built. Lane M5 is built ([as built](#m5-as-built)): the helper policy, fetches and fetch sandboxes, rendered by a site's `[fetches]`, the check of a fetch's result, the pass's budget, the license line, pin and unpin; the fetch sandboxes have not run on a cluster (M8). Lane M6 is built ([as built](#m6-as-built)): the workspace's admin routes, the browser's WebCrypto sealing (vectors Python makes and opens, which the browser's code makes byte for byte), Settings → Connectors & skills and the projects' Connectors and Skills pages; OAuth's Connect is lane M7's. It answers the owner's request of
 2026-12-14 and 2026-12-15 for "a coherent interface for adding connectors and skills,
 globally and per-project", where "the servers and sources [are] addable from the app, too".
 It carries four owner decisions of 2026-12-15, marked where they apply: the app adds and
@@ -1700,6 +1700,139 @@ the limits.
   source cannot be unpinned.
 - **The CLI**: `managed fetch SOURCE [--ref REF | --cancel]`, `fetches [--source S]`, `pin
   PROJECT SOURCE [REVISION]`, `unpin PROJECT SOURCE`, and the host's `fetch-owner`.
+
+### M6 as built
+
+Built on 2026-12-15: MC-42, MC-46 to MC-48, the browser's half of MC-19 and fixture F1 in
+the browser, under these limits.
+
+- **The routes** (`workspace/managed.py`, [workspace](../WORKSPACE.md#api-v0)): `GET
+  /api/v0/managed` answers the records as the pages show them, for every user (MC-42: the
+  member reads them, credential metadata included): each server with its credential's
+  key names, state, who set it and when and when it was applied, and each project it is
+  assigned to in its state there; the deployment's projects, whether each is a
+  connector project, its open sessions and its connector; each source with its latest
+  five fetches, its latest twenty fetched revisions with their license lines, and the
+  projects that pin it, each pin with its owner; each record's revision and owner, with
+  the digest of its file's last apply; the removed records' last revisions; and the
+  import passes' tokens and cost over the fetches kept (MC-39). `GET …/events` pages the
+  events by kind, name, way and actor as shown (`ManagedRecords.events` gained those
+  filters and a `before`), each with whether undo reverses it now: a record's latest
+  change that has an inverse (`store.has_undo`), on a record the app may change, never
+  one that touches an adopted provider. `GET …/sources/{source}/revisions/{revision}` is
+  one fetched revision's import report. The writes are one route each, with the CLI's
+  verbs: a server's add, change, disable, restore and remove, a credential's withdrawal,
+  a connector project's add and remove, an assignment and its removal, a pin and an
+  unpin, a source's add, change and remove, a fetch and its cancel, a detach and an undo.
+  Every one calls `require_admin` first, so that a member's write is a 403 that reads and
+  writes nothing, not even an event (the store's own refusal of an `app` actor who is not
+  an admin stays behind it); the withdrawal calls `require_credential_admin`, refused to
+  everyone without an admin group, as M3 left the setting. Each builds `Actor(way="app",
+  name, sub, admin)` from the session the guard found, never from the body, and goes
+  through the operations the CLI uses (`ManagedRecords`, `fetches`, `pins`), in the
+  workspace's writer; the guard takes a write only with the server's own `Origin` and the
+  session's cookie (SameSite Strict). A body is read within 16 KiB, strictly
+  (`extra="forbid"`), and refused naming its fields and what is wrong with them, never
+  what they held; a path's name that no record could have is refused before anything is
+  read, with no event. The app sets a server's fields but its adopted provider and the
+  servers behind it, which a change keeps from the record as it reads it (MC-50; a
+  conflict, MC-3, if it moved since the admin read it), and adds git sources only.
+- **Revisions** (MC-3): every write of a record names the revision it read; the
+  overview's `removed` gives a tombstone's last revision, which a record made again
+  under its name names, as the store requires. Pins and fetches are not records and name
+  none: a fetch is one open at a time (MC-4), an undo is refused for a change that is no
+  longer its record's latest, and two admins' pins of one source in one project end with
+  the later one's.
+- **Control's status** (MC-15, MC-16): the workspace now reads each left-out server's
+  `reason` and `approval` (the entry, the revision compared, the command) and the slots'
+  `max`; the project's service list names the reason (`McpServiceView.reason`). Without
+  control's status (no `--mcp-check`, or the direct path) the pages show the records' own
+  states and say why; a server whose record holds it back for no reason is `Active`, its
+  state per project shown beside the project.
+- **The sealing** (`web/workspace/src/lib/sealing.ts`): WebCrypto as `contracts/sealing.py`
+  seals: ECDH P-256 with a key made for the envelope (its private half not extractable),
+  HKDF-SHA-256 salted with the two points, AES-256-GCM with a random nonce and the
+  associated data as Python makes it, keys in sorted order, `"scheme": null`, headers by
+  code unit, `sealed_at` as `max(Date.now(), last + 1)`. The key's ID is computed from its
+  point, and a key whose served `id` disagrees, whose point is not on P-256, or whose
+  deployment is not the bound's is refused; a bound the registrar would refuse is refused
+  before sealing, and so is a value that is not 1 to 8,192 characters (code points, as
+  Python counts them), not printable by `/^(?:[^\p{C}\p{Z}]| )+$/u`, or past 32 KiB of
+  JSON together, each refusal naming the key, never the value. **Interoperability** is
+  shown three ways: `sealing.fixtures.json` holds vectors that `test_sealing_browser.py`
+  checks are what `sealing.seal` makes with each vector's key and nonce (derived from
+  `test-secret-…` seeds) and opens with the registrar's key; `sealing.test.ts` makes each
+  of them byte for byte with WebCrypto, the pinned associated data among them; and the F1
+  check below sealed a credential in Brave's WebCrypto, whose envelope Python's `unseal`
+  opened for its server and refused for another.
+- **Where a value is in the browser**: in the password field and the form's state while
+  it is typed; when the form is sent it is copied into one object and the fields are
+  emptied, it is sealed, the plaintext's bytes are overwritten once encrypted and the
+  object emptied, whatever the outcome; Escape or Cancel removes the form with its state.
+  No draft store, `sessionStorage` or log holds it, and only the envelope is sent (a DOM
+  test and the browser check look for the value in every request, field and stored
+  item). JavaScript's strings cannot be wiped, so the typed copies wait for the garbage
+  collector; and `autocomplete="off"` is a hint, so a browser's password manager may still
+  offer to save the value.
+- **Settings → Connectors & skills** (`ManagedPage.svelte`, `#/settings/connectors`, in the
+  sidebar's footer for every user, laid out as the project's Settings is, with its section
+  links beside it): the summary line; server cards with every MC-46 fact and action, and
+  for each project awaiting the operator its entry as YAML (`mcp.servers.<name>` nested,
+  any string YAML could read as another type quoted) and its command, each to copy; the
+  projects table, each change asking first and naming the project; source cards; the
+  pending approvals, a source waiting for its host among them with the helper policy's
+  command in words; and the activity with Undo. Forms and confirmations open beside their
+  button (`Popover`, `ConfirmAction`), never in a side panel. A member sees every control
+  disabled with the reason; without an admin group the page says every user is an admin
+  and that credentials are the operator's to set. A commit's word that it is signed is
+  shown as recorded, never verified, and no reason to trust a pack (M5).
+- **The projects' pages** (MC-47, MC-48): the Connectors page opens with **Servers for
+  this project** (`ProjectServers.svelte`), assigned servers in their states with what
+  the operator must approve, Assign and Unassign, or the action that makes the project a
+  connector project, and the link to Settings; `#/projects/<project>/mcp/<server>` opens
+  a server's Classification tab, as the Settings page's Classify links. The Classification
+  tab of a server with no classification in force (one the records added, MC-31) said
+  only that none is in force, and showed no drafts, so M4's hints draft had no way in
+  from the page: the tab now says the server awaits one, shows its drafts, and offers an
+  admin **Draft from the listing's hints**; `ClassificationDraft` labels a hints draft as
+  M4 left it. The Skills page's Pinned sources offer **Pin a source** (a source, a
+  fetched revision with its license line, the skills it adds and removes against the
+  current pin, then the pin's own added, removed and changed) and **Unpin**, disabled for
+  a member with the reason, for a file's pin and for the built-in skills.
+- **Fixtures**: F1's API part (`test_routes_managed.py`: the admin's server stored with its
+  event, the member's 403 with nothing written), and every write refused to a member
+  whatever its body, a write from another origin or without a session refused, a stale
+  revision a conflict that changes nothing, a file's record read-only until detached, the
+  withdrawal's admin group, no value or envelope in any answer or log line, control's
+  reasons and approvals, the events' filters, pages and undo, a source fetched,
+  cancelled, pinned and unpinned, names refused before any event, a body refused without
+  repeating it, a project of another deployment, an adopted provider kept, and the
+  passes' usage. Vitest: the sealing's vectors and refusals, the states and their words,
+  the summary, the approvals and the YAML, and the pages in a DOM (a member's view, no
+  admin group, an admin's add and seal whose envelope the test opens, a file's record
+  until detached, the projects table, the project's servers, a hints draft, pin and
+  unpin). **F1 in the browser**: a throwaway workspace (a temporary state directory with
+  two projects, a test sealing key and a file's server) behind a local TLS proxy, with
+  login through forward auth from HS256 tokens minted with a synthetic secret, an admin
+  group set; in headless Brave the admin added a server and sealed its credential (no
+  request or field held the value, and Python opened the envelope), found the file's
+  server read-only until Detach, made a connector project and assigned the server; the
+  member saw it all read-only with the reason, and each of the member's writes from the
+  page's own origin was a 403.
+- **Not built**: Connect, Reconnect and Disconnect of an OAuth server (M7): its state and a
+  disabled Connect show where M7 puts them. "Accept for every project the server is
+  assigned to" (M4) is not built: a hints draft is a project's, made from its own
+  connector's listing, so each project's is accepted on its Connectors page. A draft by
+  the model from the app stays unbuilt (M4). An archive source uploaded in the app
+  (MC-34) is not built: archives stay the CLI's and a file's, and the app adds git
+  sources. Editing the servers behind a portal is the CLI's and a file's. Undo of a pin
+  (M5). A removal's confirmation lists each affected project's open sessions, not the
+  runs in flight, which the workspace does not know. The passes' usage counts the fetches
+  kept (the store's newest 1,000) and not a cancelled fetch's pass, which only its event
+  keeps. The F1 check ran without control, so the owners' reasons were shown in the route
+  tests and the DOM tests with a fake control, not in the browser. The lane's product code
+  came to about 4,700 lines with its docstrings, comments, styles and markup (the
+  workspace's module about 1,100 of them), well past the L estimate, most of it the pages.
 
 ## Open questions
 

@@ -43,6 +43,11 @@ import type {
   LedgerHistory,
   LedgerListing,
   LedgerWork,
+  ManagedChange,
+  ManagedEvents,
+  ManagedFetch,
+  ManagedOverview,
+  ManagedPinChange,
   MemoryAnswer,
   MemoryChange,
   MemoryHistory,
@@ -62,6 +67,7 @@ import type {
   SessionDetail,
   SessionUsageView,
   SessionView,
+  SkillImportView,
   SkillSettingsChange,
   SkillSettingsView,
   ViewerLink,
@@ -70,6 +76,7 @@ import type {
 import type { ArtifactFilter, ArtifactGroup, FileSettings } from './artifactFiles';
 import { artifactQuery, NO_FILTER } from './artifactFiles';
 import type { CategoryBody } from './frontierForm';
+import type { Envelope, SealingKey } from './sealing';
 import { ApiError, get, post } from './http';
 import { documentApi } from './documentApi';
 import { commentApi } from './commentApi';
@@ -399,6 +406,37 @@ export interface MessageFieldChunk {
   total: number;
   next_offset: number | null;
   data_base64: string;
+}
+
+/** A managed server's fields as the app sets them (its adopted provider and the servers
+ * behind it are the operator's). */
+export interface ServerBody {
+  url: string | null;
+  mcp_revision: string;
+  auth: 'headers' | 'bearer' | 'oauth' | 'none';
+  headers: Record<string, string>;
+  scheme: string | null;
+  scopes: string[];
+  about: string;
+  index: boolean;
+}
+
+/** A git source as the app adds it. */
+export interface SourceBody {
+  git: string;
+  ref: string | null;
+  path: string | null;
+  model_pass: boolean;
+}
+
+/** The events' filters: a record's kind and name, the way, the actor as shown, a page. */
+export interface ManagedEventFilter {
+  kind?: string;
+  name?: string;
+  way?: string;
+  actor?: string;
+  before?: number;
+  limit?: number;
 }
 
 export const api = {
@@ -847,6 +885,13 @@ export const api = {
     get<DraftListing>(
       `/projects/${part(project)}/mcp-services/${part(server)}/classification/drafts`,
     ),
+  /** Have the worker draft the service's classification for the project from the latest
+   * listing its connector reported, from the hints alone, with no model (MC-32): an
+   * admin's action. The draft decides nothing until accepted. */
+  makeHintsDraft: (project: string, server: string) =>
+    post<unknown>(`/projects/${part(project)}/mcp-services/${part(server)}/classification/drafts`, {
+      source: 'hints',
+    }),
   /** Accept a draft, edited or not, with the user's reason (CL-3). */
   acceptClassificationDraft: (
     project: string,
@@ -898,6 +943,58 @@ export const api = {
   mathRepair: (request: MathRepairRequest) => post<MathRepairAnswer>('/math-repair', request),
   /** Who the session is: its user, how it logged in, and whether it is an admin (D104). */
   me: () => get<Viewer>('/me'),
+  /** The managed connectors and skills (MC-46): every server with its credential's
+   * metadata and its assignments' states, the projects, every source with its fetches,
+   * fetched revisions and pins. Every user's to read. */
+  managed: (signal?: AbortSignal) => get<ManagedOverview>('/managed', { signal }),
+  /** The managed records' events, newest first, a page before `before`. */
+  managedEvents: (filter: ManagedEventFilter = {}, signal?: AbortSignal) => {
+    const query = new URLSearchParams();
+    for (const [name, value] of Object.entries(filter))
+      if (value !== undefined && value !== '') query.set(name, String(value));
+    return get<ManagedEvents>(`/managed/events?${query}`, { signal });
+  },
+  /** One fetched revision's import and its report. */
+  managedRevision: (source: string, revision: number) =>
+    get<SkillImportView>(`/managed/sources/${part(source)}/revisions/${revision}`),
+  /** The registrar's public key, which the browser seals a credential to (MC-19). */
+  sealingKey: () => get<SealingKey>('/managed/key'),
+  /** An admin's change of a server: add one, assigned to no project, or change its fields. */
+  writeServer: (server: string, verb: 'add' | 'change', expected: number, body: ServerBody) =>
+    post<ManagedChange>(`/managed/servers/${part(server)}/${verb}`, { expected, server: body }),
+  serverStatus: (server: string, verb: 'disable' | 'restore' | 'remove', expected: number) =>
+    post<ManagedChange>(`/managed/servers/${part(server)}/${verb}`, { expected }),
+  /** A credential sealed in this browser; the answer is its record, never the envelope. */
+  setCredential: (server: string, expected: number, envelope: Envelope) =>
+    post<unknown>(`/managed/servers/${part(server)}/credential`, { expected, envelope }),
+  withdrawCredential: (server: string, expected: number) =>
+    post<ManagedChange>(`/managed/servers/${part(server)}/credential/withdraw`, { expected }),
+  connectorProject: (project: string, verb: 'add' | 'remove', expected: number) =>
+    post<ManagedChange>(`/managed/projects/${part(project)}/${verb}`, { expected }),
+  assignServer: (project: string, server: string, verb: 'assign' | 'unassign', expected: number) =>
+    post<ManagedChange>(`/managed/projects/${part(project)}/servers/${part(server)}/${verb}`, {
+      expected,
+    }),
+  writeSource: (source: string, verb: 'add' | 'change', expected: number, body: SourceBody) =>
+    post<ManagedChange>(`/managed/sources/${part(source)}/${verb}`, { expected, source: body }),
+  removeSource: (source: string, expected: number) =>
+    post<ManagedChange>(`/managed/sources/${part(source)}/remove`, { expected }),
+  fetchSource: (source: string, ref: string | null = null) =>
+    post<ManagedFetch>(`/managed/sources/${part(source)}/fetch`, { ref }),
+  cancelFetch: (source: string) =>
+    post<ManagedFetch>(`/managed/sources/${part(source)}/cancel`, {}),
+  /** Pin a fetched revision (12 or more hex digits; the latest without one). */
+  pinSource: (project: string, source: string, revision: string | null) =>
+    post<ManagedPinChange>(`/managed/projects/${part(project)}/sources/${part(source)}/pin`, {
+      revision,
+    }),
+  unpinSource: (project: string, source: string) =>
+    post<ManagedPinChange>(`/managed/projects/${part(project)}/sources/${part(source)}/unpin`, {}),
+  /** Make a file's record the app's and the CLI's (MC-8). */
+  detach: (kind: string, name: string, expected: number) =>
+    post<ManagedChange>('/managed/detach', { kind, name, expected }),
+  /** The inverse of a record's latest change, as a new change (MC-44). */
+  undo: (event: number) => post<ManagedChange>(`/managed/events/${event}/undo`, {}),
   /**
    * Ends the page's session at once, even when the server cannot be told. For an Authentik
    * login, the answer names Authentik's sign-out (D104), the way to log in again.

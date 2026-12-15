@@ -29,7 +29,11 @@
  *   `#/projects/<project>/ledger/<entry>` one entry by its handle or ID, with
  *   `…/revisions/<number>` for an earlier revision;
  * - `#/projects/<project>/frontier` the project's frontier categories, and
- *   `#/projects/<project>/frontier/<category>` one category's frontier.
+ *   `#/projects/<project>/frontier/<category>` one category's frontier;
+ * - `#/projects/<project>/mcp` the project's connectors, and `…/mcp/<server>` with one
+ *   server's classification open;
+ * - `#/settings/connectors` the deployment's connectors and skills (Settings → Connectors &
+ *   skills, docs/specs/managed-connectors-and-skills.md, MC-46).
  */
 
 export type Route =
@@ -60,7 +64,8 @@ export type Route =
     }
   | { view: 'memory'; project: string }
   | { view: 'skills'; project: string }
-  | { view: 'mcp'; project: string }
+  | { view: 'mcp'; project: string; server?: string }
+  | { view: 'managed' }
   | { view: 'monitor'; project: string }
   | { view: 'usage'; project: string }
   | { view: 'session_usage'; project: string; session: string }
@@ -98,6 +103,8 @@ export function parseRoute(hash: string): Route {
   const path = hash.replace(/^#/, '');
   if (path === '' || path === '/') return { view: 'projects' };
   const parts = path.replace(/^\//, '').replace(/\/$/, '').split('/');
+  if (parts.length === 2 && parts[0] === 'settings' && parts[1] === 'connectors')
+    return { view: 'managed' };
   if (parts[0] !== 'projects') return { view: 'missing' };
   const project = parts.length >= 2 ? decoded(parts[1]!) : null;
   if (project === null) return { view: 'missing' };
@@ -118,6 +125,10 @@ export function parseRoute(hash: string): Route {
   if (parts[2] === 'files' && parts.length === 5) {
     const [session, run] = [decoded(parts[3]!), decoded(parts[4]!)];
     if (session !== null && run !== null) return { view: 'files', project, session, run };
+  }
+  if (parts.length === 4 && parts[2] === 'mcp') {
+    const server = decoded(parts[3]!);
+    return server === null ? { view: 'missing' } : { view: 'mcp', project, server };
   }
   if (parts[2] === 'frontier' && parts.length === 3) return { view: 'categories', project };
   if (parts[2] === 'frontier' && parts.length === 4) {
@@ -202,8 +213,14 @@ export function projectHref(project: string): string {
   return `#/projects/${encodeURIComponent(project)}`;
 }
 
-export function mcpHref(project: string): string {
-  return `${projectHref(project)}/mcp`;
+export function mcpHref(project: string, server?: string): string {
+  const base = `${projectHref(project)}/mcp`;
+  return server === undefined ? base : `${base}/${encodeURIComponent(server)}`;
+}
+
+/** The deployment's connectors and skills: Settings → Connectors & skills (MC-46). */
+export function managedHref(): string {
+  return '#/settings/connectors';
 }
 
 /** The project's Monitor view (D103). */
