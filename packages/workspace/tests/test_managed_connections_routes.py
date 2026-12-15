@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: MIT
 """The server side of the app's connections of ``oauth`` servers
 (docs/specs/managed-connectors-and-skills.md, MC-42, MC-52, MC-54, MC-55, MC-59; fixture
-F17's app part): an admin's Connect answers the authorization URL; the callback page needs
-no session and echoes nothing; its answer is taken only in an admin's session, once; the
-connection is every user's to read; Connect and Disconnect need an admin group."""
+F17): an admin's Connect answers the authorization URL, and the CLI's prints it; the
+callback page needs no session and echoes nothing; its answer is taken only in an admin's
+session, once; the connection is every user's to read; Connect and Disconnect need an
+admin group."""
 
 from __future__ import annotations
 
@@ -19,6 +20,7 @@ from aiohttp.test_utils import TestClient
 
 from sandbox_science.contracts import sealing
 from sandbox_science.contracts.oauth import Discovered, Registration
+from sandbox_science.orchestrator import cli
 from sandbox_science.orchestrator.control import ControlStore
 from sandbox_science.orchestrator.control.store import store_path
 from sandbox_science.orchestrator.managed import Actor, ManagedRecords, Server
@@ -126,10 +128,75 @@ async def test_an_admins_connect_answers_the_url_and_the_callback_is_an_admins_o
     done = [(e.operation, e.actor.name) for e in events if e.outcome == "done"]
     assert ("connect", "authentik:carol") in done
     assert ("callback", "authentik:dave") in done
-    assert any(e.operation == "callback" and e.outcome == "refused" for e in events)
+    refusals = [
+        e.actor.name for e in events if e.operation == "callback" and e.outcome == "refused"
+    ]
+    assert refusals == ["authentik:carol", "authentik:bob"]  # newest first
     logged = "\n".join(record.getMessage() for record in caplog.records)
     assert CODE not in logged
     assert state not in logged
+    deployment.control.close()
+
+
+async def test_the_callback_of_an_attempt_the_cli_began_is_an_admins_once(
+    aiohttp_client: ClientFactory,
+    state_dir: Path,
+    static_dir: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """F17: ``managed connect notes`` from the CLI, whose URL's callback arrives in a
+    member's session, then an admin's, then again: the member's is refused, the admin's
+    connects, the reused state is refused, and the events name who began and who
+    completed."""
+    deployment = Deployment(state_dir)
+    authentik = Authentik()
+    client = await aiohttp_client(
+        create_app(
+            ProjectStore(state_dir, readonly=True),
+            static_dir,
+            login_token=TOKEN,
+            forward_auth=authentik.verifier(ADMINS),
+        )
+    )
+    origin = {"Origin": str(client.make_url("/")).rstrip("/")}
+    member = {**as_user(authentik.token("bob")), **origin}
+    admin = {**as_user(authentik.token("dave", (USERS, ADMINS))), **origin}
+
+    def harness(*argv: str) -> tuple[int, str, str]:
+        status = cli.main(["managed", *argv, "--state-dir", str(state_dir)])
+        out, err = capsys.readouterr()
+        return status, out, err
+
+    status, _, err = harness("connect", "notes", "--timeout", "0.2")
+    assert (status, "still discovering" in err) == (1, True)
+    deployment.discovered()
+    revision = managed.connection(deployment.records, "notes").revision
+    status, out, err = harness("connect", "notes", "--expected", str(revision))
+    assert status == 0
+    url = json.loads(out)["authorization_url"]
+    assert url in err
+    state = parse_qs(urlsplit(url).query)["state"][0]
+    answer = {"state": state, "code": CODE, "iss": REGISTRATION.issuer}
+    callback = "/api/v0/managed/oauth/callback"
+    assert (await client.post(callback, json=answer, headers=member)).status == 403
+    taken = await client.post(callback, json=answer, headers=admin)
+    assert taken.status == 200
+    assert (await client.post(callback, json=answer, headers=admin)).status == 409
+    assert managed.connection(deployment.records, "notes").connection.step == "exchanging"
+    events = deployment.records.events(name="notes")
+    callbacks = [(e.actor.name, e.outcome) for e in events if e.operation == "callback"]
+    assert callbacks == [
+        ("authentik:dave", "refused"),
+        ("authentik:dave", "done"),
+        ("authentik:bob", "refused"),
+    ]  # newest first
+    began = {
+        e.detail.get("attempt"): e.actor
+        for e in events
+        if e.operation == "connect" and e.outcome == "done"
+    }
+    (completed,) = (e for e in events if e.operation == "callback" and e.outcome == "done")
+    assert began[completed.detail["attempt"]].way == "cli"
     deployment.control.close()
 
 

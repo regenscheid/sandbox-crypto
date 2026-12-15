@@ -39,12 +39,15 @@ variable, a checked OpenShell CLI, a key file of its user's that no one else may
   ``code_verifier``, ``redirect_uri``, ``resource``); and the provider ``ss-mcp-<server>``
   is created from a profile generated for its token endpoint (one ``OAUTH_ACCESS_TOKEN``
   credential, ``auth_style: bearer``, its refresh ``oauth2_refresh_token`` with
-  ``refresh_before`` 120 s, no endpoint, D57), or updated, and the gateway's refresh
-  configured with the client ID, the refresh token (and client secret), ``resource`` and
-  ``token_endpoint_auth_method``, each value in its command's environment alone. Nothing of
+  ``refresh_before`` 120 s, no endpoint, D57), and the gateway's refresh configured with
+  the client ID, the refresh token (and client secret), ``resource`` and
+  ``token_endpoint_auth_method``; for a provider that exists, its refresh is configured
+  again, a new epoch, and rotated, so that the gateway mints its token from the new grant;
+  each value in its command's environment alone. Nothing of
   ours keeps a token after: the gateway refreshes (option A). When tokens were issued and
-  cannot be handed to the gateway, they are revoked (RFC 7009) where the metadata names a
-  revocation endpoint this process may reach, so that no grant is left live and unused.
+  cannot be handed to the gateway, or its rotation from them fails, they are revoked (RFC
+  7009) where the metadata names a revocation endpoint this process may reach, so that no
+  grant is left live that control does not know of.
 
 Its exit is 0 with the report, or ``WAIT`` with why on its standard error for trouble met
 before a code was sent (the gateway, the key file, the sandbox), which leaves the job to
@@ -320,7 +323,10 @@ def discover(job: DiscoveryJob, requests: Requests, key: RegistrarKey) -> Discov
             )
         if "authorization_endpoint" not in endpoints or "token_endpoint" not in endpoints:
             raise JobError(f"{issuer}'s metadata names no authorization or token endpoint")
-        for name in ("token_endpoint", "registration_endpoint"):
+        # The authorization endpoint is the admin's browser's to open, not this job's to
+        # reach: it is listed all the same, so that no server's word sends the admin to sign
+        # in on a host the operator did not approve.
+        for name in ("token_endpoint", "registration_endpoint", "authorization_endpoint"):
             if not requests.allowed(endpoints[name]):
                 return waiting(endpoints[name])
         revocation = found.get("revocation_endpoint")
@@ -626,7 +632,8 @@ def exchange(
         attempt=job.attempt,
         outcome="connected",
         scopes=tokens.scopes,
-        expires_at=tokens.expires_at,
+        # On a reconnect the gateway mints the provider's token: its expiry is the watch's.
+        expires_at=None if exists else tokens.expires_at,
     )
     return report, exists
 
@@ -703,29 +710,13 @@ def _handed(
     exists: bool,
     wanted: Mapping[str, object],
 ) -> None:
-    """The access token into the provider, and the gateway's refresh configured: each value
-    in its command's environment alone."""
+    """The tokens handed to the gateway, each value in its command's environment alone: a
+    new provider created with the access token and its refresh configured; or, for one that
+    exists (a reconnect, or a connect while the old provider awaits its deletion), its
+    refresh configured again, a new authorization epoch that replaces the old grant's at
+    once or, refused, leaves it standing, then rotated, so that the provider's access token,
+    which a configured refresh owns (OpenShell 0.1.12), is minted from the new grant."""
     provider = job.provider
-    if not exists:
-        if not has_profile(openshell.json("provider", "profile", "list"), str(wanted["id"])):
-            with tempfile.TemporaryDirectory(prefix="ss-profile-") as folder:
-                path = Path(folder) / f"{wanted['id']}.yaml"
-                path.write_text(yaml.safe_dump(dict(wanted), sort_keys=False), encoding="utf-8")
-                openshell.checked("provider", "profile", "lint", "-f", str(path))
-                openshell.checked("provider", "profile", "import", "-f", str(path))
-        openshell.registered(
-            ["provider", "create", "--name", provider, "--type", str(wanted["id"]),
-             "--credential", ACCESS_KEY],
-            {ACCESS_KEY: tokens.access},
-        )  # fmt: skip
-    else:
-        # A reconnect: the old grant's refresh first, which owns the access token while it
-        # is configured, then the new token (OpenShell 0.1.12).
-        openshell.checked("provider", "refresh", "delete", provider, "--credential-key", ACCESS_KEY)
-        openshell.registered(
-            ["provider", "update", provider, "--credential", ACCESS_KEY, "--wait"],
-            {ACCESS_KEY: tokens.access},
-        )
     registration = job.registration
     configure = [
         "provider", "refresh", "configure", provider, "--credential-key", ACCESS_KEY,
@@ -739,6 +730,21 @@ def _handed(
     if secret is not None:
         configure += ["--secret-material-env", f"client_secret={SECRET_ENV}"]
         values[SECRET_ENV] = secret
+    if exists:
+        openshell.registered(configure, values)
+        openshell.checked("provider", "refresh", "rotate", provider, "--credential-key", ACCESS_KEY)
+        return
+    if not has_profile(openshell.json("provider", "profile", "list"), str(wanted["id"])):
+        with tempfile.TemporaryDirectory(prefix="ss-profile-") as folder:
+            path = Path(folder) / f"{wanted['id']}.yaml"
+            path.write_text(yaml.safe_dump(dict(wanted), sort_keys=False), encoding="utf-8")
+            openshell.checked("provider", "profile", "lint", "-f", str(path))
+            openshell.checked("provider", "profile", "import", "-f", str(path))
+    openshell.registered(
+        ["provider", "create", "--name", provider, "--type", str(wanted["id"]),
+         "--credential", ACCESS_KEY],
+        {ACCESS_KEY: tokens.access},
+    )  # fmt: skip
     if tokens.expires_at is not None:
         configure += ["--credential-expires-at", str(tokens.expires_at)]
     openshell.registered(configure, values)

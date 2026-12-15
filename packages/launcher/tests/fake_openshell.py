@@ -351,6 +351,10 @@ def refresh(rest: list[str]) -> None:
                  mints=found["mints"] + 1)  # fmt: skip
     revisions = state.setdefault("provider_revisions", {})
     revisions[name] = revisions.get(name, 0) + 1
+    minted = f"minted-{name}-{found['epoch']}-{found['mints']}"
+    state.setdefault("provider_values", {}).setdefault(name, {})[key] = hashlib.sha256(
+        minted.encode()
+    ).hexdigest()
     save(state)
     note(f"provider refresh rotate {name} {key}")
     print(f"\u2713 Rotation requested for {name} {key} (refreshed)")

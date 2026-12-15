@@ -26,7 +26,7 @@ from sandbox_science.contracts.oauth import (
     Registration,
     seal_value,
 )
-from sandbox_science.launcher import oauth_job
+from sandbox_science.launcher import oauth_http, oauth_job
 from sandbox_science.launcher.access_provider import OpenShell, RegistrationError
 from sandbox_science.launcher.oauth_job import Answer, JobError, Requests, UnavailableError
 
@@ -219,6 +219,36 @@ def test_a_confidential_registration_has_its_secret_and_seals_it(key: Any) -> No
     assert "does not fit" in oauth_job.discover(JOB, missing, key).reason
 
 
+@pytest.mark.parametrize(
+    ("offered", "chosen"),
+    [
+        (["client_secret_post", "client_secret_basic", "none"], "none"),
+        (["client_secret_post", "client_secret_basic"], "client_secret_basic"),
+        (["client_secret_post"], "client_secret_post"),
+        (None, "client_secret_basic"),  # RFC 8414's default when the metadata names none
+    ],
+)
+def test_the_client_authentication_registered_is_none_else_the_header_first(
+    key: Any, offered: list[str] | None, chosen: str
+) -> None:
+    """A public client where the authorization server takes one; else a secret in the Basic
+    header, the form only where nothing else is offered (RFC 6749, 2.3.1)."""
+    secret = {} if chosen == "none" else {"client_secret": "test-secret-client-2"}
+    stub = discovery(
+        **{
+            AS: ok(metadata(token_endpoint_auth_methods_supported=offered)),
+            f"{ISSUER}/register": ok(
+                {"client_id": "c", "token_endpoint_auth_method": chosen, **secret}, 201
+            ),
+        }
+    )
+    found = oauth_job.discover(JOB, stub, key)
+    assert found.registration is not None, found.reason
+    assert found.registration.auth_method == chosen
+    (registered,) = [body for _, url, _, body in stub.asked if url.endswith("/register")]
+    assert json.loads(registered or "")["token_endpoint_auth_method"] == chosen
+
+
 def test_a_host_the_auth_hosts_do_not_list_stops_discovery_naming_it(key: Any) -> None:
     stub = discovery(**{AS: ok(metadata(token_endpoint="https://tokens.example.test/token"))})
     found = oauth_job.discover(JOB, stub, key)
@@ -264,6 +294,8 @@ class Gateway:
 
     def checked(self, *args: str) -> str:
         self.commands.append((list(args), {}))
+        if self.failing is not None and list(args[:3]) == ["provider", "refresh", self.failing]:
+            raise RegistrationError("refused")
         return ""
 
     def registered(self, args: list[str], values: Mapping[str, str]) -> None:
@@ -432,3 +464,64 @@ def test_the_generated_profile_binds_no_endpoint_and_follows_the_token_endpoint(
     assert len(str(made["id"])) == 31
     with pytest.raises(JobError):
         Answer(200, "", "", "[]").json()
+
+
+@pytest.mark.parametrize(
+    ("url", "taken"),
+    [
+        ("https://auth.example.test/token", True),
+        ("https://auth.example.test:443/token", True),
+        ("https://AUTH.example.test/token", True),
+        ("https://auth.example.test:8443/token", False),
+        ("http://auth.example.test/token", False),
+        ("https://user@auth.example.test/token", False),
+        ("https://auth.example.test/token#x", False),
+        ("https://other.example.test/token", False),
+        ("https://10.0.0.1/token", False),
+        ("https://[::1]/token", False),
+    ],
+)
+def test_a_request_goes_only_to_a_listed_host_name_over_https_on_443(url: str, taken: bool) -> None:
+    hosts = frozenset({"auth.example.test", "10.0.0.1", "::1"})
+    assert oauth_http.allowed(url, hosts) is taken
+    if not taken:
+        assert "error" in oauth_http.fetch({"method": "GET", "url": url}, hosts)
+
+
+def test_a_reconnect_configures_the_refresh_again_and_has_the_gateway_mint(key: Any) -> None:
+    """A provider that exists keeps its refresh until the new one is configured, a new
+    epoch that replaces it at once or, refused, leaves it standing; the gateway then mints
+    the provider's token from the new grant. No command gets the access token."""
+    stub = Stub(answers={f"{ISSUER}/token": ok(TOKENS)})
+    made = oauth_job.profile(exchange_job(key))
+    gateway = Gateway(providers=[{"name": "ss-mcp-notes", "type": made["id"]}])
+    report, updated = oauth_job.exchange(exchange_job(key), stub, key, cast(OpenShell, gateway))
+    assert (report.outcome, updated, report.expires_at) == ("connected", True, None)
+    steps = [args[:3] for args, _ in gateway.commands]
+    assert steps == [["provider", "refresh", "configure"], ["provider", "refresh", "rotate"]]
+    assert all(ACCESS_KEY not in values for _, values in gateway.commands)
+    refused = Gateway(providers=gateway.providers, failing="configure")
+    stub = Stub(answers={f"{ISSUER}/token": ok(TOKENS), f"{ISSUER}/revoke": ok({})})
+    report, _ = oauth_job.exchange(exchange_job(key), stub, key, cast(OpenShell, refused))
+    assert (report.outcome, report.revoked) == ("failed", "revoked")
+    assert [args[:3] for args, _ in refused.commands] == [["provider", "refresh", "configure"]]
+    # A rotation that fails leaves the gateway a refresh token the issuer then refuses, its
+    # next mint parked, rather than a live grant that control does not know of.
+    unrotated = Gateway(providers=gateway.providers, failing="rotate")
+    stub = Stub(answers={f"{ISSUER}/token": ok(TOKENS), f"{ISSUER}/revoke": ok({})})
+    report, _ = oauth_job.exchange(exchange_job(key), stub, key, cast(OpenShell, unrotated))
+    assert (report.outcome, report.revoked) == ("failed", "revoked")
+    assert "did not take" in report.reason
+    revoked = [body for _, url, _, body in stub.asked if url.endswith("/revoke")]
+    assert len(revoked) == 2
+
+
+def test_an_authorization_endpoint_on_an_unlisted_host_waits_for_the_operator(key: Any) -> None:
+    """No server's metadata sends the admin's browser to sign in on a host the operator did
+    not list."""
+    stub = discovery(
+        **{AS: ok(metadata(authorization_endpoint="https://phish.example.test/authorize"))}
+    )
+    found = oauth_job.discover(JOB, stub, key)
+    assert (found.outcome, found.host) == ("awaiting_auth_hosts", "phish.example.test")
+    assert not any(url.endswith("/register") for _, url, _, _ in stub.asked)

@@ -40,13 +40,12 @@ from pydantic import Field, StringConstraints, ValidationError
 
 from sandbox_science.contracts import ErrorKind
 from sandbox_science.contracts.model import Contract
-from sandbox_science.orchestrator.managed import Actor, ManagedRecords
+from sandbox_science.orchestrator.managed import Actor
 from sandbox_science.orchestrator.managed import connections as managed
-from sandbox_science.orchestrator.managed.connections import Started
 from sandbox_science.orchestrator.projects import ProjectError
 
 from .context import json_body
-from .identity import identity, operator, require_admin
+from .identity import identity, log_action, operator
 from .managed_credentials import require_credential_admin
 from .requests import document_store, json_response
 
@@ -141,20 +140,19 @@ def add_routes(app: web.Application) -> None:
 
 
 async def listed(request: web.Request) -> web.Response:
-    records = ManagedRecords(document_store(request).control)
+    documents = document_store(request)
 
     def found() -> dict[str, object]:
-        return {
-            "connections": [item.model_dump(mode="json") for item in managed.connections(records)]
-        }
+        listed = managed.connections_by_app(documents)
+        return {"connections": [item.model_dump(mode="json") for item in listed]}
 
     return await json_response(request, found)
 
 
 async def one(request: web.Request) -> web.Response:
-    records = ManagedRecords(document_store(request).control)
+    documents = document_store(request)
     server = request.match_info["server"]
-    return await json_response(request, lambda: managed.connection(records, server))
+    return await json_response(request, lambda: managed.connection_by_app(documents, server))
 
 
 async def connect(request: web.Request) -> web.Response:
@@ -164,15 +162,12 @@ async def connect(request: web.Request) -> web.Response:
     asked = _parsed(Asked, raw, '{"expected": <revision>, "scopes": [...]}')
     actor = _actor(request)
     documents = document_store(request, access="write")
-    records = ManagedRecords(documents.control)
     server = request.match_info["server"]
 
     def made() -> dict[str, object]:
-        callback = managed.recorded_callback(documents.control.path.parent)
-        found: Started = managed.connect(
-            records, actor, server, expected=asked.expected, callback=callback,
-            scopes=asked.scopes,
-        )  # fmt: skip
+        found = managed.connect_by_app(
+            documents, actor, server, expected=asked.expected, scopes=asked.scopes
+        )
         return {
             **found.shown.model_dump(mode="json"),
             "authorization_url": found.url,
@@ -187,11 +182,11 @@ async def disconnect(request: web.Request) -> web.Response:
     raw = await json_body(request, "disconnect JSON", limit=MAX_BODY)
     asked = _parsed(Disconnecting, raw, '{"expected": <revision>}')
     actor = _actor(request)
-    records = ManagedRecords(document_store(request, access="write").control)
+    documents = document_store(request, access="write")
     server = request.match_info["server"]
 
     def made() -> dict[str, object]:
-        found = managed.disconnect(records, actor, server, expected=asked.expected)
+        found = managed.disconnect_by_app(documents, actor, server, expected=asked.expected)
         where = found.revocation or "the authorization server"
         return {
             **found.model_dump(mode="json"),
@@ -203,18 +198,19 @@ async def disconnect(request: web.Request) -> web.Response:
 
 
 async def callback(request: web.Request) -> web.Response:
-    """The authorization server's answer, in an admin's session (D104), never logged."""
-    require_admin(request, "completing a server's connection")
+    """The authorization server's answer, in an admin's session (D104), never logged: the
+    operations refuse anyone else (403), and keep the refusal as an event (MC-43)."""
+    log_action(request, "the callback of a server's connection")
     raw = await json_body(request, "callback JSON", limit=MAX_BODY)
     asked = _parsed(
         Answered, raw, "the authorization server's answer as the callback page sends it"
     )
     actor = _actor(request)
-    records = ManagedRecords(document_store(request, access="write").control)
+    documents = document_store(request, access="write")
 
     def made() -> dict[str, object]:
-        found = managed.callback(
-            records, actor, asked.state, code=asked.code, iss=asked.iss, error=asked.error
+        found = managed.callback_by_app(
+            documents, actor, asked.state, code=asked.code, iss=asked.iss, error=asked.error
         )
         return {"server": found.server, "state": found.connection.state}
 

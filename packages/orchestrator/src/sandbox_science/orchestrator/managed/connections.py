@@ -81,6 +81,7 @@ from sandbox_science.orchestrator.control.errors import (
     NOT_FOUND,
     UNAVAILABLE,
 )
+from sandbox_science.orchestrator.documents import DocumentStore
 
 from .approvals import OBSERVER
 from .credentials import sealing_key, state_dir
@@ -490,6 +491,56 @@ def disconnect(records: ManagedRecords, actor: Actor, server: str, *, expected: 
         return _put(db, actor, "disconnect", server, revision, body, note)
 
     return records.write(actor, "disconnect", "server", server, disconnecting)
+
+
+# The workspace's: its routes reach the store through these alone (B-17, E-12).
+
+
+def record_app_callback(documents: DocumentStore, origin: str) -> None:
+    """``record_callback`` for the workspace serving ``origin``, in its store's state."""
+    record_callback(state_dir(ManagedRecords(documents.control)), origin)
+
+
+def connections_by_app(documents: DocumentStore) -> list[Shown]:
+    return connections(ManagedRecords(documents.control))
+
+
+def connection_by_app(documents: DocumentStore, server: str) -> Shown:
+    return connection(ManagedRecords(documents.control), server)
+
+
+def connect_by_app(
+    documents: DocumentStore,
+    actor: Actor,
+    server: str,
+    *,
+    expected: int,
+    scopes: Collection[str] = (),
+) -> Started:
+    """An admin's Connect or Reconnect from the app, to the redirect URI the workspace
+    recorded at its start."""
+    records = ManagedRecords(documents.control)
+    uri = recorded_callback(state_dir(records))
+    return connect(records, actor, server, expected=expected, callback=uri, scopes=scopes)
+
+
+def disconnect_by_app(
+    documents: DocumentStore, actor: Actor, server: str, *, expected: int
+) -> Shown:
+    return disconnect(ManagedRecords(documents.control), actor, server, expected=expected)
+
+
+def callback_by_app(
+    documents: DocumentStore,
+    actor: Actor,
+    state: str,
+    *,
+    code: str | None = None,
+    iss: str | None = None,
+    error: str | None = None,
+) -> Shown:
+    records = ManagedRecords(documents.control)
+    return callback(records, actor, state, code=code, iss=iss, error=error)
 
 
 # The registrar's side.

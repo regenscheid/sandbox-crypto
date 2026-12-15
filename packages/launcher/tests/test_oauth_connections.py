@@ -642,3 +642,18 @@ async def test_in_kubernetes_a_connection_waits_for_the_helper_policy_or_fails_w
     found = site.connection().connection
     assert (found.state, found.step) == ("awaiting_connection", None)
     assert "[fetches]" in (found.reason or "")
+
+
+async def test_a_provider_gone_under_a_live_connection_is_reconnect_needed(
+    site: Deployment, tmp_path: Path
+) -> None:
+    async with world(tmp_path / "oauth") as place:
+        registrar = site.registrar(place)
+        await site.connected(place, registrar)
+        state = site.gateway()
+        state["providers"] = [p for p in state["providers"] if p != "ss-mcp-notes"]
+        site.fake.write_text(json.dumps(state))
+        await registrar.once()
+    found = site.connection().connection
+    assert found.state == "reconnect_needed"
+    assert "connect it again" in (found.reason or "")

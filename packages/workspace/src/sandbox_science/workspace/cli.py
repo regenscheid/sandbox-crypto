@@ -68,7 +68,7 @@ from pydantic import TypeAdapter, ValidationError
 from sandbox_science.contracts.logs import configure_logging
 from sandbox_science.orchestrator.documents import DocumentError
 from sandbox_science.orchestrator.jobstate import JobState
-from sandbox_science.orchestrator.managed.connections import record_callback
+from sandbox_science.orchestrator.managed.connections import record_app_callback
 from sandbox_science.orchestrator.model_profiles import Effort, requested
 from sandbox_science.orchestrator.model_settings import AgentModelRole
 from sandbox_science.orchestrator.projects import ProjectStore
@@ -218,12 +218,15 @@ def _record_callback(app: web.Application, origin: str) -> None:
     """The managed ``oauth`` servers' redirect URI, this origin's ``/oauth/callback``,
     recorded in control's state directory for the CLI's connection attempts
     (docs/specs/managed-connectors-and-skills.md, MC-52, MC-55): the origin the sessions
-    the login link and Authentik open are on."""
-    state = app[CONTEXT].documents.control.path.parent
+    the login link and Authentik open are on. An app without a workspace's context, as a
+    test serves, records none."""
+    context = app.get(CONTEXT)
+    if context is None:
+        return
     try:
-        record_callback(state, origin)
+        record_app_callback(context.documents, origin)
     except OSError as exc:
-        _log.warning("cannot record the OAuth callback in %s: %s", state, exc.strerror)
+        _log.warning("cannot record the OAuth callback: %s", exc.strerror)
 
 
 def base_url(host: str, port: int) -> str:

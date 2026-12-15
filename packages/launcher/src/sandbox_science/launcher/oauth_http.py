@@ -18,6 +18,7 @@ a verifier or a token, is never in it.
 from __future__ import annotations
 
 import http.client
+import ipaddress
 import json
 import sys
 import urllib.error
@@ -38,8 +39,8 @@ class _Kept(urllib.request.HTTPRedirectHandler):
 
 
 def allowed(url: object, hosts: frozenset[str]) -> bool:
-    """Whether ``url`` is an ``https://`` URL on port 443 of one of ``hosts``, with no user
-    name, fragment or space."""
+    """Whether ``url`` is an ``https://`` URL on port 443 of one of ``hosts``, a name and not
+    an IP address, with no user name, fragment or space."""
     if not isinstance(url, str) or not url.isascii() or not url.isprintable() or " " in url:
         return False
     try:
@@ -47,9 +48,16 @@ def allowed(url: object, hosts: frozenset[str]) -> bool:
         port = parts.port
     except ValueError:
         return False
+    host = parts.hostname or ""
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        return False
     return (
         parts.scheme == "https"
-        and (parts.hostname or "") in hosts
+        and host in hosts
         and port in (None, 443)
         and "@" not in parts.netloc
         and "#" not in url

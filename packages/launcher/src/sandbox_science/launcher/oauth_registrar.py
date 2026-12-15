@@ -379,6 +379,19 @@ class OAuthRegistrar:
     # Watching, and quiet-moment rotation (MC-57).
 
     async def _watch(self, watched: Watched, listing: object) -> None:
+        if watched.provider not in provider_names(listing):
+            # Deleted under it (by hand, or a deletion that raced a reconnect): nothing
+            # serves its calls until it is connected again.
+            gone = Refreshed(
+                status="missing",
+                recovery="reauthorize",
+                failure="provider_missing",
+                reason=f"the gateway has no provider {watched.provider}: connect it again",
+            )
+            if gone != self.reported.get(watched.server):
+                await self._report(watched.server, gone)
+                self.reported[watched.server] = gone
+            return
         expires = expiry_of(listing, watched.provider)
         now = self._now()
         due = self.due(watched, expires, now)

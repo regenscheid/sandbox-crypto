@@ -376,3 +376,55 @@ async def test_a_refused_token_fails_the_call_once_as_the_servers_word(
     assert seen == ["tools/call"]
     if kind == "insufficient_scope":
         assert refused.value.data == {"scopes": ["a", "b"]}
+
+
+async def test_the_client_opens_a_new_connection_when_its_pooled_one_was_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Lab F21, correction 3: a rotation's apply closes the idle keep-alive connections that
+    carried the token; the connectors' client then opens a new one for its next request,
+    rather than failing on the closed one (the quiet-moment rotation holds calls 15 s past
+    the closing, so the close has been seen)."""
+    monkeypatch.setenv(ACCESS_KEY, f"openshell:resolve:env:v1:{ACCESS_KEY}")
+    peers: list[object] = []
+
+    async def handle(request: web.Request) -> web.Response:
+        transport = request.transport
+        peers.append(transport.get_extra_info("peername") if transport else None)
+        message = json.loads(await request.text())
+        if message.get("method") == "initialize":
+            result = {"protocolVersion": "2025-11-25", "capabilities": {}}
+            return web.json_response({"jsonrpc": "2.0", "id": message["id"], "result": result})
+        if "id" not in message:
+            return web.Response(status=202)
+        if transport is not None and not closing:
+            # The connection is closed under the client once idle, as the proxy closes one
+            # that carried a token when a sandbox applies a rotation.
+            closing.append(asyncio.get_running_loop().call_later(0.2, transport.close))
+        done = {"content": [{"type": "text", "text": "done"}]}
+        return web.json_response({"jsonrpc": "2.0", "id": message["id"], "result": done})
+
+    closing: list[asyncio.TimerHandle] = []
+    app = web.Application()
+    app.router.add_post("/mcp", handle)
+    server = TestServer(app, host="127.0.0.1")
+    await server.start_server()
+    servers = {
+        SERVER: DirectServerSettings(
+            url=str(server.make_url("/mcp")),
+            credentials={"Authorization": ACCESS_KEY},
+            scheme="Bearer",
+        ).server()
+    }
+    client = DirectClient(servers, project="crypto")
+    params = {"name": "read_note", "arguments": {}}
+    try:
+        await client.request(SERVER, "tools/call", params, session="s-1")
+        kept = len(set(map(str, peers)))
+        await asyncio.sleep(0.5)  # closed under the client, idle
+        found = await client.request(SERVER, "tools/call", params, session="s-1")
+    finally:
+        await client.close()
+        await server.close()
+    assert found["content"] == [{"type": "text", "text": "done"}]
+    assert len(set(map(str, peers))) == kept + 1  # a new connection, not the closed one
