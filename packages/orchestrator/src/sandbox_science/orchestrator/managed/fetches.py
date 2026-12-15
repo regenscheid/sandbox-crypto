@@ -269,6 +269,34 @@ def fetches(
         return [_fetch(tx.sql, fetch) for (fetch,) in ids]
 
 
+_USAGE: Final = (
+    # The pass of each of the latest fetches, where it ran: one skipped or refused took
+    # nothing. A JSON true or false is no estimate or cost, though SQLite counts it as one.
+    "SELECT total(CASE WHEN json_type(pass,'$.estimated')='integer' "
+    "THEN json_extract(pass,'$.estimated') END), "
+    "total(CASE WHEN json_type(pass,'$.derived.cost') IN ('integer','real') "
+    "THEN json_extract(pass,'$.derived.cost') END), "
+    "count(CASE WHEN json_type(pass,'$.derived.cost') IN ('integer','real') THEN 1 END) "
+    "FROM (SELECT CASE WHEN json_type(detail,'$.pass')='object' "
+    "AND json_type(detail,'$.pass.refused') IS NULL "
+    "AND json_type(detail,'$.pass.skipped') IS NULL "
+    "THEN json_extract(detail,'$.pass') END AS pass "
+    "FROM managed_fetches ORDER BY fetch_id DESC LIMIT ?)"
+)
+
+
+def pass_usage(records: store.ManagedRecords, *, limit: int = 1000) -> tuple[int, float | None]:
+    """What the import passes of the latest ``limit`` fetches took (MC-39): their estimated
+    tokens, and their cost where the gateway reported one (None where it reported none); a
+    pass skipped or refused took nothing. Summed by the store, so that no fetch's detail is
+    parsed into Python for it, as the workspace's overview asks it at each read."""
+    if records.control.missing:
+        return 0, None
+    with records.control.read() as tx:
+        tokens, cost, costed = tx.sql.execute(_USAGE, (max(1, min(limit, 1000)),)).fetchone()
+    return int(tokens), float(cost) if costed else None
+
+
 def estimate(snap: Snapshot) -> int:
     """The tokens a pass over ``snap`` takes, at most about: its catalog's messages and its
     whole answer, sent once (the pass is not tried again within a fetch), and the texts its

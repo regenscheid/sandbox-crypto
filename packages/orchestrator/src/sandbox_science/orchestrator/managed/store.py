@@ -85,6 +85,47 @@ def has_undo(operation: str, kind: str | None) -> bool:
     return (operation == "change" and kind != "credential") or (operation, kind) in _INVERSE
 
 
+_OPERATORS: Final = frozenset({"provider", "behind"})
+"""A server's fields that are the operator's alone (MC-50): the app sets neither."""
+
+
+def undo_refusal(
+    actor: Actor, operation: str, kind: str | None, detail: Mapping[str, Any], current: Record
+) -> tuple[str, str] | None:
+    """Why ``actor``'s undo does not reverse a change of ``operation`` and ``kind`` whose
+    event holds ``detail``, of the record now ``current`` (its error kind and reason), or
+    None. A removal that went with another record's (``with``) has none for anyone: the
+    removal it went with may have none (a server's, MC-44), and another record may hold
+    that name by now, which the undo would take it into. And the app's undo makes nothing
+    its routes refuse it: no change of a server's adopted provider or of the servers behind
+    a portal, which are the operator's (MC-50), and no archive source, since the app adds
+    and changes git sources alone (MC-34)."""
+    if "with" in detail:
+        return (
+            INVALID_REQUEST,
+            f"it went with the removal of {detail['with']}: make it again, if it should be, "
+            "as a new change",
+        )
+    if actor.way != "app" or operation != "change":
+        return None
+    changes = detail.get("changes")
+    before = cast(dict[str, list[Any]], changes) if isinstance(changes, dict) else {}
+    if kind == "server" and _OPERATORS & before.keys():
+        return (
+            POLICY_DENIED,
+            "it changed a server's adopted provider or the servers behind it, which are the "
+            "operator's (MC-50): the CLI undoes it",
+        )
+    body = current.body
+    if kind == "source" and before.get("kind", [getattr(body, "kind", None)])[0] == "archive":
+        return (
+            POLICY_DENIED,
+            "it would leave an archive source, which the app does not write (MC-34): the CLI "
+            "undoes it",
+        )
+    return None
+
+
 _ROW: Final = (
     "SELECT kind,name,revision,owner,status,body,detached_from,changed FROM managed_records"
 )
@@ -192,6 +233,11 @@ class ManagedRecords:
             for r in rows
         ]
 
+    def event(self, event_id: int) -> Event | None:
+        """The event ``event_id``; None for one there is not."""
+        found = self.events(before=event_id + 1, limit=1)
+        return found[0] if found and found[0].event == event_id else None
+
     def add(self, actor: Actor, kind: Kind, name: str, body: Body, *, expected: int = 0) -> Record:
         return self.write(
             actor, "add", kind, name, lambda db: put(db, actor, kind, name, body, expected=expected)
@@ -259,9 +305,13 @@ class ManagedRecords:
                 raise ControlError(
                     CONFLICT, f"event {event_id} is not {kind} {name}'s latest change"
                 )
+            said = json.loads(detail)
+            refused = undo_refusal(actor, operation, kind, said, current)
+            if refused is not None:
+                raise ControlError(refused[0], f"event {event_id} has no undo: {refused[1]}")
             note = {"undoes": event_id}
             if operation == "change" and kind != "credential":
-                fields = {key: value[0] for key, value in json.loads(detail)["changes"].items()}
+                fields = {key: value[0] for key, value in said["changes"].items()}
                 body = BODIES[kind].model_validate({**current.body.model_dump(), **fields})
                 return put(
                     db, actor, kind, name, body, expected=after, operation="change", note=note
@@ -691,8 +741,11 @@ def _current(
         found = row(db, kind, name)
     revision = 0 if found is None else found.revision
     if revision != expected:
+        # The revision it is at: a page tells a record changed since it was read so.
         raise ControlError(
-            CONFLICT, f"{kind} {name} is at revision {revision}, not {expected}: read it again"
+            CONFLICT,
+            f"{kind} {name} is at revision {revision}, not {expected}: read it again",
+            {"revision": revision},
         )
     if owned and found is not None and found.status != "removed" and found.owner != actor.owner:
         label = found.owner.removeprefix("file:")
