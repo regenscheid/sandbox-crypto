@@ -944,14 +944,16 @@ async def test_a_run_that_stops_for_its_lost_lease_ends_and_backs_off(
 
     monkeypatch.setattr(RunState, "renew", renew)
     post(harness, "m-1", "Think.")
+    # The run gives up its lease after half its time with no renewal: seconds, so that only
+    # the stalled renewals lapse it, not a loaded machine that delays one.
     async with serving(
-        harness, Reply("Thought.", before=gate), lease_seconds=0.8, retry=60
+        harness, Reply("Thought.", before=gate), lease_seconds=4.0, retry=60
     ) as service:
         await asyncio.wait_for(gate.entered.wait(), 20)
         lease = runs(harness).lease(PROJECT, SESSION)
         assert lease is not None
         stalled["on"] = True
-        await eventually(lambda: runs(harness).ended(PROJECT, SESSION, lease.run), timeout=10)
+        await eventually(lambda: runs(harness).ended(PROJECT, SESSION, lease.run), timeout=20)
         stalled["on"] = False
         gate.release.set()
         # The stopped event is written before the failure is counted.
