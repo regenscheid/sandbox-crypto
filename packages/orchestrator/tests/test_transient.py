@@ -16,6 +16,7 @@ from sandbox_science.orchestrator.continuity.transient import (
     RetryPolicy,
     classify,
     decide,
+    unavailable,
 )
 from sandbox_science.orchestrator.effects import UnknownEffectError
 from sandbox_science.orchestrator.model import (
@@ -32,10 +33,26 @@ from sandbox_science.orchestrator.worker_client import WorkerAPIError, WorkerPro
     [
         (ModelError("the model gateway returned 524: <html>", status=524), "gateway_timeout"),
         (ModelError("the model gateway returned 504: gateway", status=504), "gateway_timeout"),
-        (ModelError("the model gateway returned 502: bad", status=502), "gateway_error"),
+        (ModelError("the model gateway returned 529: overloaded", status=529), "gateway_error"),
         (ModelError("the model gateway returned 500: oops", status=500), "gateway_error"),
         (ModelError("the model gateway returned 429: slow down", status=429), "gateway_error"),
+        # Brief, whatever their text says of a connection: a rate limit and a timeout.
+        (
+            ModelError("the model gateway returned 429: connection refused", status=429),
+            "gateway_error",
+        ),
+        (
+            ModelError("the model gateway returned 504: Cannot connect to host", status=504),
+            "gateway_timeout",
+        ),
         (ModelError("cannot reach the model gateway: ClientOSError: reset"), "network"),
+        # A connection dropped mid-call: the gateway was reached.
+        (
+            ModelError(
+                "cannot reach the model gateway: ServerDisconnectedError: Server disconnected"
+            ),
+            "network",
+        ),
         (ModelError("the model gateway gave no answer within 960 s"), "model_timeout"),
         (
             IncompleteStreamError(
@@ -90,6 +107,77 @@ def test_transient_failures_are_classified(error: BaseException, kind: str) -> N
 )
 def test_permanent_failures_are_not_transient(error: BaseException) -> None:
     assert classify(error) is None
+
+
+OUTAGE = (
+    'the model gateway returned 500: {"error":{"message":"litellm.InternalServerError: '
+    "InternalServerError: OpenAIException - Cannot connect to host codex-openai-adapter:8080 "
+    "ssl:default [Connect call failed ('10.0.0.7', 8080)] Received Model Group=main\\n"
+    "Available Model Group Fallbacks=None LiteLLM Retried: 2 times, LiteLLM Max Retries: 2 "
+    'LiteLLM: model group \'main\' failed","type":null,"param":null,"code":"500"}}'
+)
+"""The error of the test cluster's outage of 2026-12-15, as the client raised it."""
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ModelError(OUTAGE, status=500),
+        # As the confined runtime's reply carries it: its message, cut, and its status.
+        ModelError(OUTAGE[:512], status=500),
+        ModelError(
+            "the model gateway returned 502: a text/html page of 166 characters", status=502
+        ),
+        ModelError(
+            'the model gateway returned 503: {"error":{"message":"No deployments available"}}',
+            status=503,
+        ),
+        ModelError(
+            "the model gateway returned 500: OpenAIException - [Errno 111] Connection refused",
+            status=500,
+        ),
+        ModelError(
+            "the model gateway returned 500: APIConnectionError - All connection attempts failed",
+            status=500,
+        ),
+        # The gateway itself, after the client's own retries of a few minutes.
+        ModelError(
+            "cannot reach the model gateway: ClientConnectorError: Cannot connect to host "
+            "gateway:4000 ssl:default [Connection refused]"
+        ),
+        ModelError(
+            "cannot reach the model gateway: ClientConnectorDNSError: Cannot connect to host "
+            "gateway:4000 ssl:default [Name or service not known]"
+        ),
+    ],
+)
+def test_a_model_service_that_cannot_be_reached_is_not_transient(error: ModelError) -> None:
+    """The owner's decision of 2026-12-15: no automatic retry, and what failed is kept."""
+    assert classify(error) is None
+    assert unavailable(error) == str(error)[:300]
+    wrapped = RuntimeError("the run failed")
+    wrapped.__cause__ = error
+    assert classify(wrapped) is None
+    assert unavailable(wrapped) == str(error)[:300]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ModelError("the model gateway returned 524: <html>", status=524),
+        ModelError("the model gateway returned 500: oops", status=500),
+        ModelError("cannot reach the model gateway: ClientOSError: reset"),
+        ModelError("the model gateway returned 400: Cannot connect to host", status=400),
+        # A 2xx answer the client could not read quotes the model's words: never read.
+        ModelError('unexpected completion: {"content": "Connection refused, I think"}'),
+        ModelError("unexpected response: Cannot connect to host, says the model"),
+        # A budget refusal wins, whatever else its text says.
+        GatewayBudgetError("budget exceeded; cannot connect to host", status=429),
+        ValueError("Cannot connect to host"),
+    ],
+)
+def test_other_failures_are_not_an_unavailable_model(error: BaseException) -> None:
+    assert unavailable(error) is None
 
 
 def test_a_cause_is_classified_but_a_refusal_anywhere_wins() -> None:

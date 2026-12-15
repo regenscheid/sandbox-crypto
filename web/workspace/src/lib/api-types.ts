@@ -2665,6 +2665,14 @@ export interface ResumeStatus {
   created: number;
 }
 
+/** An automatic retry the root waits for (D100): the tree's transient ``cause``, the automatic ``attempts`` made in this episode, at most ``max_attempts``, and the earliest time the next may be queued (``at``, seconds since the epoch). */
+export interface RetryStatus {
+  cause: string;
+  attempts: number;
+  max_attempts: number;
+  at: number;
+}
+
 export interface RevisionInfo {
   document_id: string;
   number: number;
@@ -2846,6 +2854,14 @@ export interface SessionLine {
   waiting: number;
 }
 
+/** What the user's Stop of a session's research did: the run it cancelled, if one held the session, and how many queued Resumes it blocked, unfinished works it stopped and queued inputs it held. */
+export interface SessionStop {
+  cancelled: string | null;
+  resumes: number;
+  stopped: number;
+  held: number;
+}
+
 export interface SessionUsageView {
   project: string;
   session: string;
@@ -2970,6 +2986,8 @@ export interface StatusPage {
   root: string | null;
   unfinished: number;
   active: boolean;
+  retry: RetryStatus | null;
+  unavailable: string | null;
   works: Work[];
   resumes: ResumeStatus[];
   next_work: string | null;

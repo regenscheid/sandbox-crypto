@@ -15,6 +15,7 @@ from sandbox_science.orchestrator.continuity.auto_recovery import AutoRecovery, 
 from sandbox_science.orchestrator.continuity.blueprints import Blueprint, Blueprints
 from sandbox_science.orchestrator.continuity.models import ModelIntents
 from sandbox_science.orchestrator.continuity.records import WorkRecords
+from sandbox_science.orchestrator.continuity.status import RecoveryStatus
 from sandbox_science.orchestrator.control import ControlError
 from sandbox_science.orchestrator.model import ToolCall
 from sandbox_science.orchestrator.projects import ModelUsage, ProjectStore
@@ -542,3 +543,126 @@ def test_a_saved_record_whose_acknowledgement_failed_is_not_run_again(projects: 
     works.finish(saved, persisted=False)
     assert works.get("p", "s", RUN).reason == "persistence_error"
     assert AutoRecovery(projects.control).queue("p", "s", RUN) is None
+
+
+OUTAGE = (
+    'the model gateway returned 500: {"error":{"message":"litellm.InternalServerError: '
+    "OpenAIException - Cannot connect to host codex-openai-adapter:8080 ssl:default "
+    "[Connect call failed ('10.0.0.7', 8080)]\"}}"
+)
+
+
+def failed_unavailable(projects: ProjectStore) -> None:
+    """A run whose model service could not be reached, as the loop records it."""
+    works = WorkRecords(projects.control)
+    owner = works.admit("p", "s", RUN)
+    Blueprints(projects.control).save(
+        owner,
+        Blueprint(context=CONTEXT, request={"project": "p", "session": "s", "task": "Fixture"}),
+    )
+    failed = record(RUN, stopped="error").model_copy(
+        update={
+            "failure": "model",
+            "final_text": None,
+            "summaries": {
+                "failure": {"phase": "model", "transient": None, "model_unavailable": OUTAGE}
+            },
+        }
+    )
+    projects.save_run(failed)
+    works.finish(failed)
+
+
+def test_an_unreachable_model_service_is_not_retried_and_says_what_failed(
+    projects: ProjectStore,
+):
+    """The owner's decision of 2026-12-15: the outage stops the work with a durable reason
+    the page shows, and automatic recovery neither scans it nor waits to retry it."""
+    failed_unavailable(projects)
+    works = WorkRecords(projects.control)
+    root = works.get("p", "s", RUN)
+    assert root.state == "paused"
+    assert root.reason == f"model_unavailable: {OUTAGE}"
+    recovery = AutoRecovery(projects.control)
+    assert recovery.candidates() == ()
+    assert recovery.queue("p", "s", RUN) is None
+    with projects.control.read() as tx:
+        assert recovery.pending(tx.sql, "p", "s", RUN) is None
+    page = RecoveryStatus(projects.control).page("p", "s")
+    assert page.unavailable == OUTAGE
+    assert page.retry is None
+    # The user's one Resume still continues the tree.
+    assert works.request("p", "s") is not None
+
+
+def test_a_transient_failure_shows_its_pending_retry_until_stopped(projects: ProjectStore):
+    failed_with(projects, "model", "gateway_timeout")
+    clock = FakeClock(datetime(2026, 12, 15, tzinfo=UTC))
+    recovery = AutoRecovery(projects.control, clock=clock)
+    page = RecoveryStatus(projects.control, clock=clock).page("p", "s")
+    assert page.unavailable is None
+    assert page.retry is not None
+    assert (page.retry.cause, page.retry.attempts, page.retry.at) == (
+        "gateway_timeout",
+        0,
+        clock.now().timestamp(),
+    )
+    request = recovery.queue("p", "s", RUN)
+    assert request is not None
+    assert RecoveryStatus(projects.control, clock=clock).page("p", "s").active
+    works = WorkRecords(projects.control)
+    works.reject_queued("p", "s", request, "synthetic gateway timeout again")
+    # Between attempts: the next waits for its backoff, and the page says when.
+    waits = RecoveryStatus(projects.control, clock=clock).page("p", "s").retry
+    assert waits is not None
+    assert (waits.attempts, waits.max_attempts) == (1, 10)
+    assert waits.at == clock.now().timestamp() + 30
+    stopped = works.stop_session("p", "s")
+    assert (stopped.cancelled, stopped.resumes, stopped.stopped) == (None, 0, 1)
+    assert works.get("p", "s", RUN).state == "stopped"
+    page = RecoveryStatus(projects.control, clock=clock).page("p", "s")
+    assert (page.retry, page.active, page.unfinished) == (None, False, 0)
+    clock.advance(3600)
+    assert AutoRecovery(projects.control, clock=clock).candidates() == ()
+    assert AutoRecovery(projects.control, clock=clock).queue("p", "s", RUN) is None
+
+
+def test_stop_blocks_a_queued_retry_cancels_the_run_and_holds_retried_input(
+    projects: ProjectStore,
+):
+    failed_with(projects, "model", "gateway_timeout")
+    state = RunState(projects.control)
+    state.post("p", "s", "m-retried", "Investigate.", author="user")
+    state.acquire("p", "s", RUN, "fixture")
+    state.offer("p", "s", ["m-retried"], RUN)
+    state.release("p", "s", "fixture")
+    request = AutoRecovery(projects.control).queue("p", "s", RUN)
+    assert request is None  # the queued input goes first, as a correction would
+    state.hold("p", "s", ["m-retried"])
+    request = AutoRecovery(projects.control).queue("p", "s", RUN)
+    assert request is not None
+    with projects.control.write() as tx:
+        tx.sql.execute("UPDATE session_messages SET state='queued' WHERE message_id='m-retried'")
+    state.post("p", "s", "m-fresh", "Something new.", author="user")
+    state.acquire("p", "s", CONTINUATION, "service")
+    works = WorkRecords(projects.control)
+    stopped = works.stop_session("p", "s")
+    assert stopped.cancelled == CONTINUATION
+    assert (stopped.resumes, stopped.stopped, stopped.held) == (1, 1, 1)
+    assert state.cancelled("p", "s", CONTINUATION)
+    assert works.queued() == []
+    with projects.control.read() as tx:
+        assert tx.sql.execute(
+            "SELECT status,reason FROM research_resumes WHERE request=?", (request,)
+        ).fetchone() == ("blocked", "user_stop")
+    by_id = {message.message_id: message.state for message in state.messages("p", "s")}
+    # Input a run was offered waits for the user; a fresh message is the user's to send.
+    assert by_id == {"m-retried": "held", "m-fresh": "queued"}
+    # The claim of the blocked request is refused: nothing starts the stopped tree.
+    with pytest.raises(ControlError):
+        works.claim("p", "s", request, lease_run=CONTINUATION)
+
+
+def test_stop_of_an_unknown_session_is_refused(projects: ProjectStore):
+    with pytest.raises(ControlError):
+        WorkRecords(projects.control).stop_session("p", "no-such-session")

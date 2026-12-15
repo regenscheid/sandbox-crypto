@@ -27,6 +27,12 @@ The workspace writes and reads the run service's records in the control store
   and original blueprints.
 - ``POST …/sessions/{session}/runs/{run}/cancel`` with ``{}`` asks the run service to
   cancel the run (RS-11).
+- ``POST …/sessions/{session}/stop`` with ``{}`` stops the session's research, which always
+  ends its retries (D100, the owner's decision of 2026-12-15): it cancels the run that
+  holds the session, blocks a queued Resume, the user's or automatic recovery's, and stops
+  the current unfinished tree, so that no automatic retry starts it again, whether one is
+  queued or waits for its backoff. Input waiting to be retried is held for the user. The
+  answer says what it did (``SessionStop``).
 - ``GET …/sessions/{session}/runs/{run}/events?after=N&limit=M`` reads a run's events by
   cursor, with the run's state: ``active`` while it holds the session, ``ended`` once its
   ``stopped`` event is written, and ``interrupted`` otherwise (RS-12).
@@ -130,6 +136,7 @@ def add_routes(app: web.Application) -> None:
     app.router.add_get(PATH + "/runs/{run}/events", events)
     app.router.add_post(PATH + "/resume", resume)
     app.router.add_post(PATH + "/runs/{run}/cancel", cancel)
+    app.router.add_post(PATH + "/stop", stop)
     app.router.add_get(PATH + "/questions", questions)
     app.router.add_post(PATH + "/questions/{question}/answer", answer)
 
@@ -331,6 +338,19 @@ async def cancel(request: web.Request) -> web.Response:
         session_record(context.projects, project, session)
         RunState(context.writer).cancel(project, session, run)
         return dumps(Requested(requested=True).model_dump(mode="json"))
+
+    return json_answer(await asyncio.to_thread(write))
+
+
+async def stop(request: web.Request) -> web.Response:
+    project, session = _scope(request)
+    await _empty(request, "stop")
+    context = request.app[CONTEXT]
+
+    def write() -> str:
+        session_record(context.projects, project, session)
+        stopped = WorkRecords(context.writer).stop_session(project, session)
+        return dumps(stopped.model_dump(mode="json"))
 
     return json_answer(await asyncio.to_thread(write))
 

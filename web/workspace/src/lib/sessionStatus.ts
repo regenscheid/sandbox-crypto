@@ -35,7 +35,12 @@ export interface StatusInput {
   questions: number;
   /** Messages held until the user resumes. */
   held: boolean;
-  recovery: Pick<StatusPage, 'unfinished' | 'active'> | null;
+  /** The recovery status: unfinished work, a Resume or run in progress, an automatic retry
+   * it waits for, and what failed when the model service could not be reached. */
+  recovery:
+    | (Pick<StatusPage, 'unfinished' | 'active'> &
+        Partial<Pick<StatusPage, 'retry' | 'unavailable'>>)
+    | null;
   subagents: number;
 }
 
@@ -56,7 +61,25 @@ export function sessionStatus(input: StatusInput): SessionStatus {
   if (input.questions > 0) return { tone: 'waiting', label: 'Needs your answer', detail: null };
   if (input.running || input.recovery?.active || input.subagents > 0)
     return { tone: 'working', label: 'Working', detail: subagentText(input.subagents) };
+  // Between automatic attempts after a brief failure: Stop ends the retries (D100).
+  if (input.recovery?.retry)
+    return { tone: 'working', label: 'Retrying', detail: 'after a brief failure' };
+  // Nothing retries a model service that could not be reached (the owner, 2026-12-15).
+  if (input.recovery?.unavailable != null && input.recovery.unfinished > 0)
+    return { tone: 'stopped', label: 'Model unavailable', detail: null };
   if (input.held || (input.recovery?.unfinished ?? 0) > 0)
     return { tone: 'stopped', label: 'Stopped', detail: null };
   return { tone: 'idle', label: 'Idle', detail: null };
+}
+
+/**
+ * Whether the header offers Stop: while a run holds the session, a Resume is queued or runs,
+ * or an automatic retry waits for its next attempt. Stop always ends the retries (D100, the
+ * owner's decision of 2026-12-15).
+ */
+export function canStop(input: Pick<StatusInput, 'closed' | 'running' | 'recovery'>): boolean {
+  return (
+    !input.closed &&
+    (input.running || Boolean(input.recovery?.active) || Boolean(input.recovery?.retry))
+  );
 }

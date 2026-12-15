@@ -10,6 +10,7 @@
   import { get } from '../lib/http';
   import {
     activeSubagents,
+    canStop,
     sessionStatus,
     subagentText,
     type ChatSignals,
@@ -207,6 +208,13 @@
       subagents,
     }),
   );
+  const stoppable = $derived(
+    canStop({
+      closed: status.tone === 'closed',
+      running: (signals?.lease ?? null) !== null,
+      recovery,
+    }),
+  );
   const tabs = $derived<{ id: Panel; label: string; badge: number }[]>([
     { id: 'plan', label: 'Plan', badge: 0 },
     {
@@ -234,10 +242,10 @@
     paneView = null;
     paneBack = [];
   }
+  /** Stop the session's research: the run that holds it, a queued Resume, and any
+   * automatic retry it waits for (D100). */
   async function stop() {
-    const run = signals?.lease;
-    if (run)
-      await submit(acting, () => chatApi.cancel(projectId, sessionId, run).then(() => undefined));
+    await submit(acting, () => chatApi.stop(projectId, sessionId).then(() => undefined));
   }
   async function resume() {
     await submit(acting, () => chatApi.resume(projectId, sessionId).then(() => undefined));
@@ -264,10 +272,10 @@
       ><span class="status-dot" aria-hidden="true"></span><strong>{status.label}</strong
       >{#if status.detail}<span>· {status.detail}</span>{/if}</button
     >
-    {#if signals?.lease && status.tone !== 'closed'}<button
+    {#if stoppable}<button
         type="button"
         disabled={acting.busy}
-        title="Stop the run that holds the session; its background jobs keep running"
+        title="Stop the research and any automatic retry; its background jobs keep running"
         onclick={stop}>Stop</button
       >{:else if status.tone === 'stopped'}<button
         type="button"

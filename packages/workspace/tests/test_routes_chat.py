@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from sandbox_science.contracts import EnvironmentState, ExecutionContext
+from sandbox_science.orchestrator.continuity.records import WorkRecords
 from sandbox_science.orchestrator.projects import ProjectStore
 from sandbox_science.orchestrator.questions import Questions
 from sandbox_science.orchestrator.runstate import RunState
@@ -29,6 +30,7 @@ from .route_support import (
 )
 
 SESSION = "/api/v0/projects/p1/sessions/a"
+ROOT = "20261215T000000000000Z-root"
 
 
 def runs(state_dir: Path) -> RunState:
@@ -162,6 +164,51 @@ async def test_resume_and_cancel_are_written_for_the_service(
         "invalid_request",
     )
     assert (await client.post(cancel, json={})).status == 403  # not from the page
+
+
+async def test_stop_ends_the_sessions_research_and_any_pending_retry(
+    aiohttp_client: ClientFactory, state_dir: Path, static_dir: Path
+) -> None:
+    """Stop always stops retries (D100, the owner's decision of 2026-12-15): the run that
+    holds the session, a queued Resume and the tree it would continue."""
+    store = ProjectStore(state_dir)
+    try:
+        works = WorkRecords(store.control)
+        works.admit("p1", "a", ROOT)
+        works.interrupt("p1", "a", ROOT)
+        request = works.request("p1", "a")
+        state = RunState(store.control)
+        state.acquire("p1", "a", "run-x", "a-service")
+    finally:
+        store.close()
+    client = await workspace(aiohttp_client, state_dir, static_dir)
+    assert (await client.post(SESSION + "/stop", json={})).status == 403  # not from the page
+    await error_of(
+        await client.post(SESSION + "/stop", json={"now": True}, headers=origin(client)),
+        400,
+        "invalid_request",
+    )
+    answered = await client.post(SESSION + "/stop", json={}, headers=origin(client))
+    assert await answered.json() == {"cancelled": "run-x", "resumes": 1, "stopped": 1, "held": 0}
+    store = ProjectStore(state_dir)
+    try:
+        works = WorkRecords(store.control)
+        assert works.get("p1", "a", ROOT).state == "stopped"
+        assert works.queued() == []
+        assert RunState(store.control).cancelled("p1", "a", "run-x")
+        with store.control.read() as tx:
+            assert tx.sql.execute(
+                "SELECT status FROM research_resumes WHERE request=?", (request,)
+            ).fetchone() == ("blocked",)
+    finally:
+        store.close()
+    await error_of(
+        await client.post(
+            "/api/v0/projects/p1/sessions/none/stop", json={}, headers=origin(client)
+        ),
+        404,
+        "not_found",
+    )
 
 
 async def test_a_waiting_message_says_what_the_worker_is_making(

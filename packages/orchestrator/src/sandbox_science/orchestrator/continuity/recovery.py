@@ -38,10 +38,11 @@ from .blueprints import Blueprints
 from .child_settlement import ChildSettlement
 from .effort import apply_resume_effort
 from .kernels import KernelJournal
+from .outage import unavailable_reason
 from .plans import Plans
 from .reconcile import Reconciler
-from .records import Ownership, Work, WorkRecords
-from .transient import REASON_PREFIX, classify
+from .records import NOT_QUEUED, Ownership, Work, WorkRecords
+from .transient import REASON_PREFIX, classify, unavailable
 
 if TYPE_CHECKING:
     from sandbox_science.contracts import ExecutionContext
@@ -139,10 +140,11 @@ class Recovery:
                     self.records.claim, self.project, self.session, self.request, lease_run=name
                 )
             except ControlError as exc:
-                if exc.message.startswith("automatic Resume invalidated"):
-                    # A new USER action won the claim race. The durable request is
-                    # blocked already; this is not a failed research run and must
-                    # not delay that user's queued correction.
+                if exc.message.startswith(("automatic Resume invalidated", NOT_QUEUED)):
+                    # A new USER action won the claim race, such as a Stop that blocked
+                    # the request (D100, 2026-12-15). The durable request is blocked
+                    # already; this is not a failed research run and must not delay
+                    # that user's queued correction.
                     return False
                 raise
             try:
@@ -299,9 +301,13 @@ class Recovery:
             raise
         except Exception as exc:
             transient = classify(exc)
+            said = unavailable(exc)
             reason = (
                 f"{REASON_PREFIX}{transient}: {type(exc).__name__}: {exc}"
                 if transient is not None
+                # Not retried: the model service cannot be reached (D100, 2026-12-15).
+                else unavailable_reason(said)
+                if said is not None
                 else f"{type(exc).__name__}: {exc}"
             )
             await threaded(
@@ -540,6 +546,7 @@ class Recovery:
             root=self.run_name,
             tokens=original.tokens,
             message_ids=(),
+            restates=original.message_ids,
             requests=False,
             operator=False,
         )
