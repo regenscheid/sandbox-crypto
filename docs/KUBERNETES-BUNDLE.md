@@ -949,7 +949,10 @@ source_hosts = ["github.com"]
 
   A later list is a new file stored the same way, never a render: the manager reads the
   revision in force at each fetch. Until one is stored, every fetch waits as
-  `awaiting_source_host`.
+  `awaiting_source_host`. With `[mcp_direct] auth_hosts`, the same file has an
+  `auth-endpoints` rule, HTTPS `GET` and `POST` to those hosts on 443, for the auth
+  sandboxes below; a host is a skill source's or an auth host, never both, and auth hosts
+  need `[fetches]`.
 - **A fetch** is a sandbox `ss-fetch-<10 hex>`, labelled `sandbox-science.io/project=ss-helpers`
   and `sandbox-science.io/fetch=<id>`, with no provider, its policy the helper policy compiled
   under the floor and the pool ceiling and narrowed to the source's host on 443, bound to that
@@ -957,10 +960,22 @@ source_hosts = ["github.com"]
   48 MiB, deletes and unbinds the sandbox, and hands the result to control, which checks it
   against its commit before keeping anything. Public repositories only: no git credential
   reaches a fetch sandbox.
+- **An auth job** of a managed `oauth` server's connection (a discovery and registration, or
+  an attempt's exchange, [managed connectors](specs/managed-connectors-and-skills.md#m7-as-built))
+  is a sandbox `ss-auth-<10 hex>`, labelled `sandbox-science.io/project=ss-helpers` and
+  `sandbox-science.io/auth=<job>`, made as a fetch's is, from the helper policy's auth rules
+  narrowed to its auth hosts on 443, mounting the same claim, one helper sandbox at a time.
+  The registrar's job process (`oauth_job`, a process of its own beside the manager's)
+  makes its requests there through `openshell sandbox exec`, so that the manager's own
+  process holds no code or token; the sandbox is deleted and unbound after. Until the
+  helper policy lists a server's hosts its connection waits, `awaiting_auth_hosts`, naming
+  the host. The gateway itself reaches each server's token endpoint to refresh, which is
+  the OpenShell gateway's egress, the operator's outside this bundle (MC-13).
 - **Not run on a cluster yet** (lane M8, fixture F15): whether the gateway admits the fetch
-  sandbox's labels, claim and narrowed policy under Kata, whether the profile's image runs the
-  fetch program, and whether the policy middleware decides its upload-pack by the
-  `ss-helpers` binding.
+  and auth sandboxes' labels, claim and narrowed policy under Kata, whether the profile's
+  image runs the fetch program and the auth program, whether the policy middleware decides
+  their requests by the `ss-helpers` binding, and whether the gateway reaches a token
+  endpoint.
 
 ## Job sandboxes and node drains
 

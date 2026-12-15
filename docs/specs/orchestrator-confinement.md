@@ -419,6 +419,13 @@ refuses every other capability, and a control service with connectors (`control.
 whatever they name. An identifier an attempt-scoped request names is the runtime's
 `cap-` capability or a connector's `relay-`, and each channel finds only its own.
 
+Private control protocol 14 carries, in a failed `mcp_request`'s answer
+(`McpFailure.scopes`), the scopes a server's `403 insufficient_scope` challenge asked,
+beside the failure's new kinds `insufficient_scope` and `unauthorized` (a 401), which
+control's hub records on a managed `oauth` server's connection
+([managed connectors](managed-connectors-and-skills.md#m7-as-built), MC-58); the
+server's word, which grants nothing.
+
 How long each request may wait:
 
 | Request | Direction | Limit |
