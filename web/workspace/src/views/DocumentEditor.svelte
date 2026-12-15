@@ -38,6 +38,7 @@
     startDraft,
   } from '../lib/documentEdit';
   import type { ReaderAnchor } from '../lib/documentSelection';
+  import type { CommentPlace } from '../lib/portal';
   import { documentDrafts } from '../lib/drafts';
   import { chartOf, chartPaths, imagePin } from '../lib/figureRefs';
   import { macroSet } from '../lib/macros';
@@ -90,8 +91,9 @@
     adopted?: (fresh: DocumentRevision) => void;
     /** Whether the draft differs from the revision it was made from. */
     dirty?: boolean;
-    /** Make a comment on an anchor; `ask` addresses it to the document's agent. */
-    comment?: ((anchor: ReaderAnchor, ask: boolean) => void) | null;
+    /** Make a comment on an anchor; `ask` addresses it to the document's agent, and
+     * `place` is where its form is drawn, beside the selected text. */
+    comment?: ((anchor: ReaderAnchor, ask: boolean, place: CommentPlace | null) => void) | null;
     /** The comment threads on the revision shown, to mark their text in the Rich view. */
     threads?: readonly CommentThread[];
     /** The thread being read, marked more strongly. */
@@ -380,6 +382,9 @@
   async function commentOn(ask: boolean) {
     const editor = rich;
     if (!editor || !comment) return;
+    // The form is drawn where the selection's tools were: just under the selected text.
+    const at = selectionAt;
+    const host = richHost;
     selectionAt = null;
     if (!pristine) {
       await save();
@@ -392,7 +397,9 @@
       richNotice = 'Select text within one block to comment on it.';
       return;
     }
-    comment(anchor, ask);
+    // The form is wider than the tools: it is kept within the view's width.
+    const left = at && host ? Math.max(4, Math.min(at.left, host.clientWidth - 420)) : 0;
+    comment(anchor, ask, at && host ? { host, top: at.top, left } : null);
   }
   // A draft that ends takes its Rich view with it; the next one opens its own.
   $effect(() => {

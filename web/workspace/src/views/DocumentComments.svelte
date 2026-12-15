@@ -10,6 +10,7 @@
   import { idle, submit } from '../lib/submit';
   import { visible } from '../lib/text';
   import type { ReaderAnchor } from '../lib/documentSelection';
+  import { portal, type CommentPlace } from '../lib/portal';
   import Markdown from '../lib/Markdown.svelte';
   import AnnotationThread from './AnnotationThread.svelte';
   import ErrorMessage from './ErrorMessage.svelte';
@@ -19,6 +20,7 @@
     found,
     requestedAnchor = null,
     requestedSession = null,
+    requestedPlace = null,
     consumeAnchor,
     collapse = null,
     listed = null,
@@ -36,6 +38,9 @@
     requestedAnchor?: ReaderAnchor | null;
     /** The session to address a requested comment to: "Ask the agent". */
     requestedSession?: string | null;
+    /** Where the requested comment's form is drawn: beside the selected text, in the
+     * editor, rather than in this column (the owner's comment of 2026-12-14). */
+    requestedPlace?: CommentPlace | null;
     consumeAnchor: () => void;
     /** Hide the comments column, where the page offers it. */
     collapse?: (() => void) | null;
@@ -46,6 +51,8 @@
   let draft = $state(startComment(initial, commentDrafts.load(draftScope).draft));
   /** The new-comment form shows once there is something to comment on, or a draft. */
   let composing = $state(untrack(() => draft.body !== ''));
+  /** Where the form is drawn beside the text; null draws it in this column. */
+  let composeAt = $state<CommentPlace | null>(null);
   let sessions = $state<Session[]>([]);
   let sessionsError = $state<unknown>(null);
   const threads = $state(emptyList<CommentThread, string>());
@@ -84,6 +91,7 @@
     const request = requestedAnchor;
     if (!request) return;
     const session = requestedSession;
+    const place = requestedPlace;
     consumeAnchor();
     if (request.documentId !== id || request.revision !== found.revision.number) return;
     draft.base = request.revision;
@@ -94,6 +102,7 @@
     if (session) draft.session = session;
     anchorNote = request.note;
     composing = true;
+    composeAt = place;
     void tick().then(() => commentField?.focus());
   });
   // Read once a revision: the list's read reads `found`, which the document view gives
@@ -136,6 +145,7 @@
   }
   function discard() {
     composing = false;
+    composeAt = null;
     draft.body = '';
     anchorNote = '';
     commentDrafts.clear(draftScope);
@@ -166,12 +176,17 @@
   {#if found.matched && !found.revision.tombstone && !composing}
     <p class="muted hint">
       Select text in the document, then choose Comment in the toolbar that appears.
-      <button type="button" class="link-button" onclick={() => (composing = true)}
-        >Comment on a block</button
+      <button
+        type="button"
+        class="link-button"
+        onclick={() => {
+          composeAt = null;
+          composing = true;
+        }}>Comment on a block</button
       >
     </p>
   {/if}
-  {#if found.matched && !found.revision.tombstone && composing}
+  {#snippet composer()}
     <h4>New comment</h4>
     {#if anchorNote}<p role="status">{anchorNote}</p>{/if}
     {#await anchorDocument}
@@ -269,6 +284,23 @@
     {#if draft.body}<details>
         <summary>Comment preview</summary><Markdown source={draft.body} {macros} />
       </details>{/if}
+  {/snippet}
+  {#if found.matched && !found.revision.tombstone && composing}
+    {#if composeAt}
+      <div
+        class="comment-popover"
+        role="dialog"
+        aria-label="New comment beside the selected text"
+        use:portal={composeAt.host}
+        style:top={`${composeAt.top}px`}
+        style:left={`${composeAt.left}px`}
+      >
+        {@render composer()}
+      </div>
+      <p class="muted hint">A comment is being written beside the selected text.</p>
+    {:else}
+      {@render composer()}
+    {/if}
   {/if}
   <div class="thread-heading">
     <span class="muted">{threads.items.length ? 'Threads on this revision' : ''}</span>
@@ -305,6 +337,21 @@
 </section>
 
 <style>
+  .comment-popover {
+    position: absolute;
+    z-index: 8;
+    width: min(26rem, calc(100% - 8px));
+    max-height: 60vh;
+    overflow: auto;
+    padding: 12px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--surface);
+    box-shadow: 0 6px 18px rgb(23 52 72 / 22%);
+  }
+  .comment-popover h4 {
+    margin-top: 0;
+  }
   .comments {
     min-width: 0;
   }
