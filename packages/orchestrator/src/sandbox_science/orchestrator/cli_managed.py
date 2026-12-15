@@ -361,16 +361,7 @@ def _line(timeout: float) -> str | None:
 
 
 def _disconnected(found: connections.Shown) -> str:
-    named = (
-        f"; its metadata states a revocation endpoint for clients, {found.revocation_endpoint}, "
-        "which nothing here calls"
-        if found.revocation_endpoint
-        else ""
-    )
-    return (
-        "note: disconnecting is no revocation: the gateway held the refresh token and nothing "
-        f"of ours does, so {connections.UPSTREAM}{named}"
-    )
+    return f"note: {connections.upstream(found.revocation_endpoint)}"
 
 
 def _shown_dict(found: BaseModel) -> dict[str, Any]:

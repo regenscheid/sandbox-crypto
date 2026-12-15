@@ -16,8 +16,10 @@ import json
 import socket
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
+from urllib.parse import parse_qsl
 
 import pytest
 
@@ -27,6 +29,9 @@ from sandbox_science.contracts.oauth import (
     DiscoveryJob,
     ExchangeJob,
     Registration,
+    Revoke,
+    Watched,
+    open_value,
     seal_value,
 )
 from sandbox_science.launcher import oauth_http, oauth_job
@@ -300,13 +305,13 @@ class Gateway:
 
     def checked(self, *args: str) -> str:
         self.commands.append((list(args), {}))
-        if self.failing is not None and list(args[:3]) == ["provider", "refresh", self.failing]:
+        if self.failing is not None and args[1:2] == (self.failing,):
             raise RegistrationError("refused")
         return ""
 
     def registered(self, args: list[str], values: Mapping[str, str]) -> None:
         self.commands.append((list(args), dict(values)))
-        if self.failing is not None and args[:3] == ["provider", "refresh", self.failing]:
+        if self.failing is not None and args[1:2] == [self.failing]:
             raise RegistrationError("refused")
 
 
@@ -349,13 +354,20 @@ def test_an_exchange_sends_the_code_with_its_verifier_and_hands_each_value_apart
     assert "Authorization" not in headers
     created = next(c for c in gateway.commands if c[0][:2] == ["provider", "create"])
     assert created[1] == {ACCESS_KEY: "test-secret-access-1"}
-    configured = next(
-        c for c in gateway.commands if c[0][:3] == ["provider", "refresh", "configure"]
+    # Lab F22 gave an expiry to ``update`` alone: the create names none.
+    assert not any(arg.startswith("--credential-expires-at") for arg in created[0])
+    # No gateway refresh: the refresh token is sealed for control, opened by this key alone.
+    assert not any(c[0][:2] == ["provider", "refresh"] for c in gateway.commands)
+    assert report.refresh is not None
+    bound = REGISTRATION.bound(
+        key.deployment, "notes", report.refresh.write, "refresh_token", report.refresh.sealed_at
     )
-    assert configured[1] == {oauth_job.REFRESH_ENV: "test-secret-refresh-1"}
-    for args, _ in gateway.commands:
+    assert open_value(key, report.refresh, bound) == "test-secret-refresh-1"
+    assert "test-secret-refresh-1" not in report.model_dump_json()
+    assert report.revoked_old is None  # a first connection: no old grant
+    for args, values in gateway.commands:
         assert not any("test-secret" in arg for arg in args)  # never in an argument
-    assert "refresh_token=SS_OAUTH_REFRESH_TOKEN" in configured[0]
+        assert "test-secret-refresh-1" not in values.values()
 
 
 def test_no_code_is_sent_while_the_gateway_does_not_answer(key: Any) -> None:
@@ -370,7 +382,7 @@ def test_no_code_is_sent_for_a_provider_of_another_profile(key: Any) -> None:
     gateway = Gateway(providers=[{"name": "ss-mcp-notes", "type": "someone-elses"}])
     report, _ = oauth_job.exchange(exchange_job(key), stub, key, cast(OpenShell, gateway))
     assert report.outcome == "failed"
-    assert "another token endpoint" in report.reason
+    assert "another profile" in report.reason
     assert stub.asked == []
 
 
@@ -401,7 +413,7 @@ def test_a_refused_client_is_said_so_and_tokens_the_gateway_refuses_are_revoked(
     report, _ = oauth_job.exchange(exchange_job(key), refused, key, cast(OpenShell, Gateway()))
     assert (report.outcome, report.refused_client) == ("failed", True)
     stub = Stub(answers={f"{ISSUER}/token": ok(TOKENS), f"{ISSUER}/revoke": ok({})})
-    gateway = Gateway(failing="configure")
+    gateway = Gateway(failing="create")
     report, _ = oauth_job.exchange(exchange_job(key), stub, key, cast(OpenShell, gateway))
     assert (report.outcome, report.revoked) == ("failed", "revoked")
     revoked = [body for _, url, _, body in stub.asked if url.endswith("/revoke")]
@@ -448,24 +460,27 @@ def test_a_client_secret_goes_in_a_basic_header_for_client_secret_basic(key: Any
     assert "client_id" not in (body or "")
     pair = base64.b64decode(headers["Authorization"][6:]).decode()
     assert pair == "client-1:test-secret-client%3A1"  # form-encoded first (RFC 6749 2.3.1)
-    configured = next(
-        c for c in gateway.commands if c[0][:3] == ["provider", "refresh", "configure"]
-    )
-    assert configured[1][oauth_job.SECRET_ENV] == "test-secret-client:1"
+    # The client secret goes to the token endpoint alone, never to the gateway.
+    assert all("test-secret-client:1" not in values.values() for _, values in gateway.commands)
 
 
-def test_the_generated_profile_binds_no_endpoint_and_follows_the_token_endpoint(key: Any) -> None:
+def test_the_generated_profile_binds_no_endpoint_and_keeps_one_placeholder(key: Any) -> None:
+    """MC-57, option C, as lab F22 found 0.1.12: a stable placeholder, which the registrar's
+    updates keep for the running processes, and the ``external`` refresh, the registrar's,
+    since OpenShell's lint refuses a stable placeholder with a refresh of the gateway's."""
     job = exchange_job(key)
     made = oauth_job.profile(job)
     assert "endpoints" not in made
     (credential,) = cast(list[dict[str, Any]], made["credentials"])
     assert (credential["auth_style"], credential["header_name"]) == ("bearer", "authorization")
-    assert credential["refresh"]["refresh_before"] == "120s"
-    assert "scopes" not in credential["refresh"]
+    assert credential["stable_placeholder"] is True
+    assert credential["refresh"] == {"strategy": "external"}
+    assert made["id"] == oauth_job.profile_id("notes")
     other = job.model_copy(
         update={"registration": REGISTRATION.model_copy(update={"token_endpoint": f"{ISSUER}/t2"})}
     )
-    assert oauth_job.profile(other)["id"] != made["id"]
+    assert oauth_job.profile(other)["id"] == made["id"]  # the server's, whatever its client
+    assert oauth_job.profile(job.model_copy(update={"server": "other"}))["id"] != made["id"]
     assert str(made["id"]).startswith("ss-mcp-")
     assert len(str(made["id"])) == 31
     with pytest.raises(JobError):
@@ -494,35 +509,177 @@ def test_a_request_goes_only_to_a_listed_host_name_over_https_on_443(url: str, t
         assert "error" in oauth_http.fetch({"method": "GET", "url": url}, hosts)
 
 
-def test_a_reconnect_configures_the_refresh_again_and_has_the_gateway_mint(key: Any) -> None:
-    """A provider that exists keeps its refresh until the new one is configured, a new
-    epoch that replaces it at once or, refused, leaves it standing; the gateway then mints
-    the provider's token from the new grant. No command gets the access token."""
-    stub = Stub(answers={f"{ISSUER}/token": ok(TOKENS)})
+def test_a_reconnect_updates_the_provider_and_revokes_the_old_grant(key: Any) -> None:
+    """MC-58, option C: a provider that exists has its access token updated onto its
+    stable placeholder; then the old grant's refresh token, which the job is given sealed,
+    is revoked with its hint; no command gets a refresh token."""
+    stub = Stub(answers={f"{ISSUER}/token": ok(TOKENS), f"{ISSUER}/revoke": ok({})})
     made = oauth_job.profile(exchange_job(key))
     gateway = Gateway(providers=[{"name": "ss-mcp-notes", "type": made["id"]}])
-    report, updated = oauth_job.exchange(exchange_job(key), stub, key, cast(OpenShell, gateway))
-    assert (report.outcome, updated, report.expires_at) == ("connected", True, None)
-    steps = [args[:3] for args, _ in gateway.commands]
-    assert steps == [["provider", "refresh", "configure"], ["provider", "refresh", "rotate"]]
-    assert all(ACCESS_KEY not in values for _, values in gateway.commands)
-    refused = Gateway(providers=gateway.providers, failing="configure")
+    old = seal_value(
+        sealing.public(key),
+        REGISTRATION.bound(key.deployment, "notes", "b" * 32, "refresh_token", 3),
+        "test-secret-refresh-old",
+    )
+    job = exchange_job(key).model_copy(update={"refresh": old})
+    report, updated = oauth_job.exchange(job, stub, key, cast(OpenShell, gateway))
+    assert (report.outcome, updated, report.revoked_old) == ("connected", True, "revoked")
+    ((args, values),) = gateway.commands
+    assert report.expires_at is not None
+    assert args == [
+        "provider", "update", "ss-mcp-notes", "--credential", ACCESS_KEY,
+        "--credential-expires-at", f"{ACCESS_KEY}={instant(report.expires_at)}", "--wait",
+    ]  # fmt: skip
+    assert values == {ACCESS_KEY: "test-secret-access-1"}
+    (revoked,) = [body for _, url, _, body in stub.asked if url.endswith("/revoke")]
+    form = dict(pair.split("=", 1) for pair in (revoked or "").split("&"))
+    assert (form["token"], form["token_type_hint"]) == ("test-secret-refresh-old", "refresh_token")
+    # The gateway refusing the new token keeps the old grant, revokes the new one's tokens,
+    # and revokes nothing of the old.
+    refused = Gateway(providers=gateway.providers, failing="update")
     stub = Stub(answers={f"{ISSUER}/token": ok(TOKENS), f"{ISSUER}/revoke": ok({})})
-    report, _ = oauth_job.exchange(exchange_job(key), stub, key, cast(OpenShell, refused))
-    assert (report.outcome, report.revoked) == ("failed", "revoked")
-    assert [args[:3] for args, _ in refused.commands] == [["provider", "refresh", "configure"]]
-    # A rotation that fails leaves the gateway a refresh token the issuer then refuses, its
-    # next mint parked, rather than a live grant that control does not know of.
-    unrotated = Gateway(providers=gateway.providers, failing="rotate")
-    stub = Stub(answers={f"{ISSUER}/token": ok(TOKENS), f"{ISSUER}/revoke": ok({})})
-    report, updated = oauth_job.exchange(exchange_job(key), stub, key, cast(OpenShell, unrotated))
-    assert (report.outcome, report.revoked) == ("failed", "revoked")
-    assert "did not take" in report.reason
-    # Review L6: the old grant's refresh is replaced all the same: control shows it needing
-    # a reconnect, and its connectors are attached again for the new epoch.
-    assert (report.replaced, updated) == (True, True)
-    revoked = [body for _, url, _, body in stub.asked if url.endswith("/revoke")]
-    assert len(revoked) == 2
+    report, updated = oauth_job.exchange(job, stub, key, cast(OpenShell, refused))
+    assert (report.outcome, report.revoked, updated) == ("failed", "revoked", False)
+    revoked_tokens = [
+        dict(pair.split("=", 1) for pair in (body or "").split("&"))["token"]
+        for _, url, _, body in stub.asked
+        if url.endswith("/revoke")
+    ]
+    assert revoked_tokens == ["test-secret-refresh-1", "test-secret-access-1"]
+
+
+def instant(milliseconds: int) -> str:
+    """An expiry as lab F22 gave it to ``--credential-expires-at``: RFC 3339 in UTC, to the
+    second it falls in."""
+    return datetime.fromtimestamp(milliseconds // 1000, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def watched(key: Any, value: str = "test-secret-refresh-1", **changes: Any) -> Watched:
+    held = seal_value(
+        sealing.public(key),
+        REGISTRATION.bound(key.deployment, "notes", "c" * 32, "refresh_token", 4),
+        value,
+    )
+    return Watched(
+        server="notes", provider="ss-mcp-notes", registration=REGISTRATION, refresh=held,
+        expires_at=1, **changes,
+    )  # fmt: skip
+
+
+def test_a_refresh_installs_the_new_token_and_seals_the_one_issued_in_its_place(
+    key: Any,
+) -> None:
+    """MC-57, option C: the ``refresh_token`` grant at the pinned token endpoint, with the
+    client's authentication and ``resource``; the new access token pushed onto the stable
+    placeholder, that key alone, with its expiry, ``--wait`` (lab F22); a refresh token the
+    server issued in place of the old sealed for control; none issued, none kept."""
+    stub = Stub(answers={f"{ISSUER}/token": ok(TOKENS)})
+    gateway = Gateway()
+    held = watched(key)
+    said, updated = oauth_job.refresh(held, stub, key, cast(OpenShell, gateway))
+    assert (said.outcome, updated, said.spent) == ("refreshed", True, held.refresh.write)
+    ((_, _, _, body),) = stub.asked
+    form = dict(pair.split("=", 1) for pair in (body or "").split("&"))
+    assert (form["grant_type"], form["refresh_token"], form["client_id"]) == (
+        "refresh_token", "test-secret-refresh-1", "client-1",
+    )  # fmt: skip
+    assert "scope" not in form  # the scopes granted, kept (RFC 6749, 6)
+    assert dict(parse_qsl(body or ""))["resource"] == SERVER  # RFC 8707, as the exchange's
+    ((args, values),) = gateway.commands
+    assert said.expires_at is not None
+    assert args == [
+        "provider", "update", "ss-mcp-notes", "--credential", ACCESS_KEY,
+        "--credential-expires-at", f"{ACCESS_KEY}={instant(said.expires_at)}", "--wait",
+    ]  # fmt: skip
+    assert values == {ACCESS_KEY: "test-secret-access-1"}
+    assert said.refresh is not None
+    bound = REGISTRATION.bound(
+        key.deployment, "notes", said.refresh.write, "refresh_token", said.refresh.sealed_at
+    )
+    assert open_value(key, said.refresh, bound) == "test-secret-refresh-1"
+    assert said.expires_at is not None
+    kept = {k: v for k, v in TOKENS.items() if k != "refresh_token"}
+    said, _ = oauth_job.refresh(
+        watched(key), Stub(answers={f"{ISSUER}/token": ok(kept)}), key, cast(OpenShell, Gateway())
+    )
+    assert (said.outcome, said.refresh) == ("refreshed", None)
+    # A token with no lifetime is pushed with no expiry.
+    endless = Gateway()
+    lifeless = {k: v for k, v in TOKENS.items() if k != "expires_in"}
+    said, _ = oauth_job.refresh(
+        watched(key), Stub(answers={f"{ISSUER}/token": ok(lifeless)}), key, cast(Any, endless)
+    )
+    assert (said.outcome, said.expires_at) == ("refreshed", None)
+    ((args, _),) = endless.commands
+    assert args == ["provider", "update", "ss-mcp-notes", "--credential", ACCESS_KEY, "--wait"]
+
+
+def test_an_expiry_is_pushed_as_the_second_it_falls_in() -> None:
+    """``--credential-expires-at`` takes RFC 3339 in UTC; the expiry is never moved later
+    than the token's own."""
+    assert oauth_job._instant(1_797_352_824_999) == "2026-12-15T16:40:24Z"
+    assert oauth_job._instant(1_797_352_824_000) == "2026-12-15T16:40:24Z"
+
+
+@pytest.mark.parametrize(
+    ("answer", "failure"),
+    [
+        (ok({"error": "invalid_grant"}, 400), "invalid_grant"),
+        (ok({"error": "invalid_client"}, 401), "invalid_client"),
+        (ok({"error": "temporarily_unavailable"}, 503), "transient"),
+        (ok({"token_type": "mac", "access_token": "x"}), "transient"),
+    ],
+)
+def test_a_refresh_refused_or_in_trouble_says_why(key: Any, answer: Answer, failure: str) -> None:
+    gateway = Gateway()
+    held = watched(key)
+    said, updated = oauth_job.refresh(
+        held, Stub(answers={f"{ISSUER}/token": answer}), key, cast(OpenShell, gateway)
+    )
+    assert (said.outcome, said.failure, updated) == ("failed", failure, False)
+    assert said.spent == held.refresh.write
+    assert gateway.commands == []
+    assert "test-secret" not in said.model_dump_json()
+
+
+def test_a_refresh_the_gateway_does_not_take_keeps_the_token_issued_in_its_place(
+    key: Any,
+) -> None:
+    """The server may have spent the old refresh token: the new one is kept all the same,
+    and the next refresh takes it."""
+    gateway = Gateway(failing="update")
+    said, updated = oauth_job.refresh(
+        watched(key), Stub(answers={f"{ISSUER}/token": ok(TOKENS)}), key, cast(OpenShell, gateway)
+    )
+    assert (said.outcome, said.failure, updated) == ("failed", "transient", False)
+    assert said.refresh is not None
+
+
+def test_a_revocation_revokes_the_grant_with_its_hint_or_says_why_not(key: Any) -> None:
+    """MC-59, option C: the refresh token revoked at the pinned revocation endpoint with
+    ``token_type_hint`` and the client's authentication; none named, a refusal, or no
+    grant held, said; trouble that passes waits for the next poll."""
+    grant = watched(key)
+    job = Revoke(
+        server="notes", provider="ss-mcp-notes", registration=REGISTRATION, refresh=grant.refresh
+    )
+    stub = Stub(answers={f"{ISSUER}/revoke": ok({})})
+    assert oauth_job.revoke(job, stub, key).outcome == "revoked"
+    ((_, url, _, body),) = stub.asked
+    form = dict(pair.split("=", 1) for pair in (body or "").split("&"))
+    assert (url, form["token"], form["token_type_hint"], form["client_id"]) == (
+        f"{ISSUER}/revoke", "test-secret-refresh-1", "refresh_token", "client-1",
+    )  # fmt: skip
+    refused = oauth_job.revoke(job, Stub(answers={f"{ISSUER}/revoke": ok({}, 400)}), key)
+    assert refused.outcome == "failed"
+    with pytest.raises(UnavailableError):
+        oauth_job.revoke(job, Stub(answers={f"{ISSUER}/revoke": ok({}, 503)}), key)
+    unnamed = job.model_copy(
+        update={"registration": REGISTRATION.model_copy(update={"revocation_endpoint": None})}
+    )
+    assert oauth_job.revoke(unnamed, Stub(), key).outcome == "not_named"
+    nothing = job.model_copy(update={"refresh": None})
+    assert oauth_job.revoke(nothing, Stub(), key).outcome == "none"
 
 
 @pytest.mark.parametrize(
@@ -702,28 +859,38 @@ async def test_on_a_host_a_name_that_resolves_off_the_internet_is_refused(
         assert not oauth_http.public(address)
 
 
-def test_a_401s_rotation_keeps_the_gap_and_the_gateways_margin_and_is_drained() -> None:
-    """Review M3: a rotation a 401 asked is made at a quiet moment (drained, as any other),
-    never within ``LEFT`` of the token's expiry, when the gateway's own sweep may come
-    first, nor within ``GAP`` of the server's last rotation; forced only from ``FORCED``."""
-    from sandbox_science.contracts.oauth import Watched
-    from sandbox_science.launcher.oauth_registrar import FORCED, GAP, LEFT, OAuthRegistrar
+def test_a_refresh_is_due_at_a_quiet_moment_and_before_expiry_whatever_the_gap() -> None:
+    """MC-57 and review M3: a refresh a 401 asked is made at a quiet moment (drained, as any
+    other), no sooner than ``GAP`` after the server's last; from ``QUIET`` before expiry at a
+    quiet moment, from ``FORCED`` whatever is in flight; and within ``LEFT`` of expiry, or
+    past it, at once whatever the gap, as nothing else refreshes it."""
+    from sandbox_science.launcher.oauth_registrar import (
+        FORCED,
+        GAP,
+        LEFT,
+        QUIET,
+        OAuthRegistrar,
+    )
 
     registrar = OAuthRegistrar(
         key_file=Path("/nonexistent"),
         cli=cast(Any, None),
         control=cast(Any, None),
-        reattach=cast(Any, None),
         memory=Path("/nonexistent"),
     )
     now = 10**12
-    asked = Watched(server="s", provider="ss-mcp-s", rotate=True)
+    held = cast(Any, Watched).model_construct(server="s", provider="ss-mcp-s", rotate=False)
+    asked = held.model_copy(update={"rotate": True})
+    assert registrar.due(held, now + 30 * 60_000, now) is None
+    assert registrar.due(held, now + QUIET - 1, now) == "quiet"
+    assert registrar.due(held, now + FORCED - 1, now) == "forced"
     assert registrar.due(asked, now + 30 * 60_000, now) == "quiet"
     assert registrar.due(asked, None, now) == "quiet"
-    assert registrar.due(asked, now + LEFT - 1, now) is None
-    assert registrar.due(asked, now + FORCED - 1, now) == "forced"
     registrar.rotated_at["s"] = now - 1_000
     assert registrar.due(asked, now + 30 * 60_000, now) is None
+    assert registrar.due(held, now + FORCED - 1, now) is None
+    assert registrar.due(held, now + LEFT - 1, now) == "forced"
+    assert registrar.due(held, now - 1, now) == "forced"  # past it, at once
     assert registrar.due(asked, now + 30 * 60_000, now + GAP) == "quiet"
 
 

@@ -16,21 +16,26 @@ every project given the server through its one provider, ``ss-mcp-<server>``.
   registrar's key, and the registrar exchanges it (``jobs``, ``report``): the verifier and
   code are then cleared, as SQLite's ``secure_delete`` overwrites them.
 - **Live** (``LIVE``): ``connected``; ``scope_needed`` once a call was answered 403
-  ``insufficient_scope`` (``trouble``), with the scopes asked; ``reconnect_needed`` once
-  the gateway's refresh is parked (``reauthorize``, ``fix_configuration``) or a rotation
-  a 401 asked failed. While live, the server is served (``managed.connectors``), and past
-  the access token's expiry its calls are refused by control (``View.closed``). Nothing
-  reconnects on its own (D66): Reconnect is a new attempt, asking the union of scopes.
-- **Disconnect** (``disconnect``): the gateway's refresh configuration is deleted by the
-  registrar, then the provider, once no connector sandbox attaches it (MC-45). No token is
-  ours to revoke: the gateway holds the refresh token (MC-56, option A), so the grant is
-  revoked at the authorization server by its owner, which the disconnect says, naming its
-  revocation endpoint when the metadata names one.
+  ``insufficient_scope`` (``trouble``), with the scopes asked; ``reconnect_needed`` once a
+  refresh's grant or client was refused, its provider is gone, or the server refused the
+  token a 401's refresh made. The grant's refresh token is kept sealed to the registrar's
+  key (``refresh``, the owner's decision of 2026-12-15, MC-57's option C), with which the
+  registrar refreshes the access token at quiet moments (neither a connection that needs
+  reconnecting nor one whose reconnect is exchanging) and revokes the grant; a refresh
+  names the token it spent, and one made with a token no longer held changes nothing.
+  While live, the server is served (``managed.connectors``), and past the access token's
+  expiry its calls are refused by control (``View.closed``). Nothing reconnects on its own
+  (D66): Reconnect is a new attempt, and the old grant is revoked once the new one is
+  installed.
+- **Disconnect** (``disconnect``): the registrar revokes the grant (RFC 7009) and then the
+  provider is deleted, once no connector sandbox attaches it (MC-45); what came of the
+  revocation is kept and shown (``revocation``), never silent: done, refused, or not made
+  since the authorization server names no revocation endpoint.
 
 Every change is an event of the server (MC-60), never a token, code, verifier, state or
 client secret: the attempt begun (who, which way), the callback (the session's user, the
 outcome), the discovery and the exchange (issuer, client ID, scopes, expiry), each refresh
-failure the registrar reads, each scope request, 401, reconnect and disconnect.
+that failed, each revocation, each scope request, 401, reconnect and disconnect.
 """
 
 from __future__ import annotations
@@ -64,12 +69,11 @@ from sandbox_science.contracts.oauth import (
     ManagedConnections,
     Millis,
     Reason,
-    Recovery,
     Refreshed,
     Registration,
+    Revoke,
+    Revoked,
     Scopes,
-    Token,
-    Unrefresh,
     Watched,
     callback_of,
     https_url,
@@ -96,18 +100,18 @@ _log = logging.getLogger(__name__)
 CALLBACK_FILE: Final = "oauth-callback.json"
 """The workspace's origin, which it records in control's state directory at its start, for
 the CLI's attempts: the origin its sessions are on, each server's redirect URI on it."""
-PARKED: Final = frozenset({"reauthorize", "fix_configuration"})
-"""The gateway's recovery actions that park a refresh until a new grant (MC-58)."""
 EXCHANGE_SECONDS: Final = 1800
 """How long after its callback's deadline an attempt waits for the registrar's exchange:
 past the auth job's longest run (``oauth_registrar.TIMEOUT``, 900 s), which the job checks
 is left before it spends the code (``ExchangeJob.until``), so that no attempt expires while
 its code is being spent."""
 UNAUTHORIZED_SECONDS: Final = 600
-"""After a rotation a 401 asked, a 401 within this long makes the connection
-``reconnect_needed`` rather than asking another rotation (MC-58)."""
+"""After a refresh a 401 asked, a 401 within this long makes the connection
+``reconnect_needed`` rather than asking another refresh (MC-58)."""
 ROTATE_GAP_SECONDS: Final = 300
-"""A 401 asks a rotation no more often than this, whichever project's connector met it."""
+"""A 401 asks a refresh no more often than this, whichever project's connector met it."""
+_REFUSED: Final = frozenset({"invalid_grant", "invalid_client", "provider_missing"})
+"""Refresh failures only a reconnect mends."""
 _STATE_BYTES: Final = 512
 _CODE: Final = 8192
 _WORD: Final = re.compile(r"[a-z0-9_]{1,64}")
@@ -121,14 +125,6 @@ type State = Literal[
 type Step = Literal[
     "discovering", "awaiting_auth_hosts", "ready", "signing_in", "exchanging", "disconnecting"
 ]
-
-
-class RefreshSeen(Contract):
-    """The gateway's refresh status as the registrar last read it."""
-
-    status: Token | None = None
-    recovery: Recovery | None = None
-    failure: Token | None = None
 
 
 class Connection(Contract):
@@ -158,20 +154,23 @@ class Connection(Contract):
     wanted: Scopes = ()
     """Scopes a call was refused for (``insufficient_scope``), not granted yet."""
     expires_at: Millis | None = None
-    """The access token's expiry, as the gateway reports it."""
+    """The access token's expiry, as its token response gave it (MC-57)."""
     connected_by: Actor | None = None
     connected_at: Annotated[str, StringConstraints(max_length=64)] | None = None
-    refresh: RefreshSeen | None = None
+    refreshed_at: Annotated[str, StringConstraints(max_length=64)] | None = None
+    """When the registrar last refreshed the access token."""
+    refresh_failure: Reason | None = None
+    """Why the last refresh failed, while the next is tried (a failure that passes); one
+    only a reconnect mends makes the connection ``reconnect_needed``."""
+    revocation: Reason | None = None
+    """What came of the last revocation of a grant (a disconnect's, a reconnect's of the old
+    grant, a removed server's), said; never silent (MC-59)."""
     rotate: bool = False
-    """A call was answered 401 since the last rotation: the registrar rotates once."""
+    """A call was answered 401 since the last refresh: the registrar refreshes once."""
     rotate_asked: Annotated[str, StringConstraints(max_length=64)] | None = None
-    """When a 401 last asked a rotation."""
+    """When a 401 last asked a refresh."""
     rotated_for_401: Annotated[str, StringConstraints(max_length=64)] | None = None
-    """When a rotation a 401 asked was last made."""
-    parked: bool = False
-    """``reconnect_needed`` because the gateway's refresh read parked, which a status read
-    sound again clears; one for any other reason (a reconnect or a rotation that failed, a
-    401 after its rotation) holds until a reconnect."""
+    """When a refresh a 401 asked was last made."""
     made_for: Annotated[str, StringConstraints(max_length=2048)] | None = None
     """The server URL its discovery, registration and connection are for: a record whose
     URL is another is no longer this connection's server (``retired``)."""
@@ -203,7 +202,9 @@ class ConnectionShown(Contract):
     expires_at: Millis | None = None
     connected_by: str | None = None
     connected_at: str | None = None
-    refresh: RefreshSeen | None = None
+    refreshed_at: str | None = None
+    refresh_failure: str | None = None
+    revocation: str | None = None
     made_for: str | None = None
 
 
@@ -215,7 +216,9 @@ def _public(body: Connection) -> ConnectionShown:
         attempt=body.attempt, refused_client=body.refused_client,
         scopes=body.scopes, wanted=body.wanted, expires_at=body.expires_at,
         connected_by=body.connected_by.shown if body.connected_by else None,
-        connected_at=body.connected_at, refresh=body.refresh, made_for=body.made_for,
+        connected_at=body.connected_at, refreshed_at=body.refreshed_at,
+        refresh_failure=body.refresh_failure, revocation=body.revocation,
+        made_for=body.made_for,
     )  # fmt: skip
 
 
@@ -230,9 +233,8 @@ class Shown(Contract):
     attempt: Mapping[str, object] | None = None
     """The open attempt: who began it, which way, and until when its callback is taken."""
     revocation_endpoint: str | None = None
-    """The authorization server's RFC 7009 endpoint as its metadata states it, when it names
-    one: an API for clients, which nothing here calls at a disconnect, and no page where the
-    grant's owner revokes it (MC-59)."""
+    """The authorization server's RFC 7009 endpoint as its metadata states it, at which the
+    registrar revokes the grant at a disconnect (MC-59); none, and a disconnect cannot."""
 
 
 @dataclass(frozen=True)
@@ -349,10 +351,9 @@ def live(db: sqlite3.Connection) -> dict[str, Connection]:
 
 def holds(db: sqlite3.Connection, server: str) -> bool:
     """Whether ``ss-mcp-<server>`` holds, or is about to hold, what its connection uses:
-    live, or an exchange under way, or a disconnect whose refresh configuration the
-    registrar has not deleted yet (MC-59: the refresh configuration first, then the
-    provider). A connection that does not read is taken to hold it: nothing is deleted on a
-    doubt."""
+    live, or an exchange under way, or a disconnect whose grant the registrar has not
+    revoked yet (MC-59: the grant first, then the provider). A connection that does not read
+    is taken to hold it: nothing is deleted on a doubt."""
     try:
         _, body, _ = stored(db, server)
     except ControlError:
@@ -403,6 +404,14 @@ def connect(
             or body.refused_client
             or body.made_for != record.url
         ):
+            if body.live:
+                # Its grant is revoked with the client it was issued to, and so only while
+                # that registration stands: a disconnect first, then a connect.
+                raise ControlError(
+                    CONFLICT, f"server {server}'s registration no longer fits its callback, or "
+                    "its client was refused: disconnect it first, which revokes its grant, "
+                    "then connect it again",
+                )  # fmt: skip
             _ended(db, body, "a new discovery began")
             if (
                 body.step not in ("discovering", "awaiting_auth_hosts")
@@ -608,7 +617,7 @@ def claimable(records: ManagedRecords, state: str, server: str) -> Claimable | N
 def disconnect(records: ManagedRecords, actor: Actor, server: str, *, expected: int) -> Shown:
     """Disconnect ``server`` (MC-59): its attempt ended, its connection
     ``awaiting_connection`` at once, so that no project is given it, and the registrar asked
-    to delete the gateway's refresh configuration, then the provider once no connector
+    to revoke its grant (``disconnecting``), then the provider deleted once no connector
     sandbox attaches it."""
 
     def disconnecting(db: sqlite3.Connection) -> Shown:
@@ -626,21 +635,30 @@ def disconnect(records: ManagedRecords, actor: Actor, server: str, *, expected: 
         body = body.model_copy(
             update={"state": "awaiting_connection", "step": "disconnecting" if held else None,
                     "attempt": None, "by": actor, "reason": None, "rotate": False,
-                    "wanted": (), "expires_at": None, "refresh": None},
+                    "wanted": (), "expires_at": None, "refresh_failure": None},
         )  # fmt: skip
         revocation = body.registration.revocation_endpoint if body.registration else None
-        note = {"upstream": UPSTREAM, "revocation_endpoint": revocation}
+        note = {"upstream": upstream(revocation), "revocation_endpoint": revocation}
         return _put(db, actor, "disconnect", server, revision, body, note)
 
     return records.write(actor, "disconnect", "server", server, disconnecting)
 
 
-UPSTREAM: Final = (
-    "nothing was revoked: the grant stays valid at the authorization server until its owner "
-    "revokes it there, in the account's own settings for connected apps"
+NOT_NAMED: Final = (
+    "not revoked: the authorization server names no revocation endpoint, so the grant stays "
+    "valid there until its owner revokes it, in the account's own settings for connected apps"
 )
-"""What a disconnect says of the grant (MC-59): the gateway held its refresh token, which
-nothing here can revoke."""
+"""What a disconnect says when it cannot revoke the grant (MC-59)."""
+
+
+def upstream(endpoint: str | None) -> str:
+    """What a disconnect says of its grant when it is asked (MC-59)."""
+    if endpoint is None:
+        return NOT_NAMED
+    return (
+        "its grant is revoked at the authorization server (RFC 7009) once its calls drain; "
+        "the connection shows what came of it"
+    )
 
 
 # The workspace's: its routes reach the store through these alone (B-17, E-12).
@@ -722,12 +740,12 @@ def jobs(records: ManagedRecords) -> ManagedConnections:
     _sweep(records)
     discover: list[DiscoveryJob] = []
     exchange: list[ExchangeJob] = []
-    unrefresh: list[Unrefresh] = []
+    revoke: list[Revoke] = []
     watch: list[Watched] = []
     broken: dict[str, str] = {}
     with records.control.read() as tx, tolerant():
-        for server, body, secret in tx.sql.execute(
-            "SELECT server, body, secret FROM managed_connections ORDER BY server"
+        for server, body, secret, refresh in tx.sql.execute(
+            "SELECT server, body, secret, refresh FROM managed_connections ORDER BY server"
         ).fetchall():
             try:
                 found = Connection.model_validate_json(body)
@@ -746,8 +764,16 @@ def jobs(records: ManagedRecords) -> ManagedConnections:
             )
             made_for = found.made_for
             current = made_for is not None and record is not None and record.url == made_for
+            sealed = _envelope(secret)
+            grant = _envelope(refresh)
             if found.step == "disconnecting":
-                unrefresh.append(Unrefresh(server=server, provider=provider))
+                revoke.append(
+                    Revoke(
+                        server=server, provider=provider, registration=found.registration,
+                        refresh=grant if found.registration is not None else None,
+                        secret=sealed if found.registration is not None else None,
+                    )
+                )  # fmt: skip
             elif found.step in ("discovering", "awaiting_auth_hosts") and record is not None:
                 if current and made_for and found.discovery and found.redirect_uri:
                     try:
@@ -763,11 +789,25 @@ def jobs(records: ManagedRecords) -> ManagedConnections:
                             "https URL on a host name, and OAuth scope tokens"
                         )
             elif found.step == "exchanging" and current and found.registration is not None:
-                job = _exchange(tx.sql, server, provider, found, secret)
+                job = _exchange(tx.sql, server, provider, found, sealed, grant)
                 if job is not None:
                     exchange.append(job)
-            if found.live and current and found.step != "disconnecting":
-                watch.append(Watched(server=server, provider=provider, rotate=found.rotate))
+            if (
+                # Not one that needs reconnecting, which no refresh mends, nor one whose
+                # reconnect is exchanging, which installs a new grant and revokes this one.
+                found.state in ("connected", "scope_needed")
+                and current
+                and found.step not in ("disconnecting", "exchanging")
+                and found.registration is not None
+                and grant is not None
+            ):
+                watch.append(
+                    Watched(
+                        server=server, provider=provider, rotate=found.rotate,
+                        registration=found.registration, refresh=grant, secret=sealed,
+                        expires_at=found.expires_at,
+                    )
+                )  # fmt: skip
     if exchange:
         with records.control.write() as tx:
             tx.sql.executemany(
@@ -778,8 +818,18 @@ def jobs(records: ManagedRecords) -> ManagedConnections:
         _stopped(records, server, why)
     return ManagedConnections(
         discover=tuple(discover[:MAX_JOBS]), exchange=tuple(exchange[:MAX_JOBS]),
-        unrefresh=tuple(unrefresh[:MAX_JOBS]), watch=tuple(watch[:MAX_JOBS]),
+        revoke=tuple(revoke[:MAX_JOBS]), watch=tuple(watch[:MAX_JOBS]),
     )  # fmt: skip
+
+
+def _envelope(stored: str | None) -> Envelope | None:
+    """A sealed value as the store keeps it, or None: one that does not read opens nothing."""
+    if stored is None:
+        return None
+    try:
+        return Envelope.model_validate_json(stored)
+    except ValidationError:
+        return None
 
 
 def _stopped(records: ManagedRecords, server: str, why: str) -> None:
@@ -811,7 +861,7 @@ def report(records: ManagedRecords, server: str, said: ConnectionReport) -> Show
             actor = body.connected_by or actor
     actor = actor or Actor(way="cli", name="registrar")
     operation = {"discovered": "discovered", "exchanged": "exchanged", "refresh": "refresh",
-                 "unrefreshed": "disconnected"}[said.kind]  # fmt: skip
+                 "revoked": "disconnected"}[said.kind]  # fmt: skip
 
     def reported(db: sqlite3.Connection) -> Shown:
         revision, body, _ = stored(db, server)
@@ -821,10 +871,7 @@ def report(records: ManagedRecords, server: str, said: ConnectionReport) -> Show
             return _exchanged(db, actor, server, revision, body, said)
         if isinstance(said, Refreshed):
             return _refreshed(db, actor, server, revision, body, said)
-        if body.step != "disconnecting":
-            raise ControlError(CONFLICT, f"server {server} is not being disconnected")
-        body = body.model_copy(update={"step": None})
-        return _put(db, actor, operation, server, revision, body, {"by": "registrar"})
+        return _revoked(db, actor, server, revision, body, said)
 
     return records.write(actor, operation, "server", server, reported, refusal={"by": "registrar"})
 
@@ -987,16 +1034,8 @@ def _exchanged(
             "reason": said.reason or None,
             "refused_client": said.refused_client,
         }
-        if said.replaced and body.live:
-            # The gateway's refresh holds the new grant's token, which the issuer refuses
-            # now: the old grant's is gone, and its connectors fail until it is connected.
-            update |= {
-                "state": "reconnect_needed",
-                "reason": "the reconnect failed once the gateway's refresh was replaced: "
-                f"{said.reason or 'its rotation failed'}; connect it again",
-            }
         body = _flowing(body.model_copy(update=update))
-        note |= {"reason": said.reason, "revoked": said.revoked, "replaced": said.replaced}
+        note |= {"reason": said.reason, "revoked": said.revoked}
         return _put(db, actor, "exchanged", server, revision, body, note)
     _finish(db, said.attempt, "done", None, {"scopes": list(said.scopes)})
     wanted = tuple(scope for scope in body.wanted if scope not in said.scopes)
@@ -1008,66 +1047,141 @@ def _exchanged(
         update={"state": "scope_needed" if wanted else "connected", "step": None,
                 "attempt": None, "reason": None, "scopes": said.scopes, "wanted": wanted,
                 "expires_at": said.expires_at, "connected_by": completed,
-                "connected_at": now(), "refresh": None, "rotate": False, "parked": False,
-                "rotate_asked": None, "rotated_for_401": None},
+                "connected_at": now(), "refreshed_at": None, "refresh_failure": None,
+                "rotate": False, "rotate_asked": None, "rotated_for_401": None,
+                "revocation": _said_old(said.revoked_old) if said.revoked_old else None},
     )  # fmt: skip
-    note |= {"scopes": list(said.scopes), "expires_at": said.expires_at}
-    return _put(db, actor, "exchanged", server, revision, body, note)
+    note |= {
+        "scopes": list(said.scopes), "expires_at": said.expires_at,
+        "old_grant": said.revoked_old,
+    }  # fmt: skip
+    assert said.refresh is not None  # noqa: S101 - a connected exchange holds it
+    sealed = (said.refresh.model_dump_json(),)
+    return _put(db, actor, "exchanged", server, revision, body, note, refresh=sealed)
+
+
+def _said_old(outcome: str) -> str:
+    """What came of revoking a reconnect's old grant, said."""
+    return {
+        "revoked": "the old grant was revoked at the authorization server (RFC 7009)",
+        "not_named": "the old grant was not revoked: the authorization server names no "
+        "revocation endpoint, so it stays valid there until its owner revokes it",
+        "failed": "the old grant was not revoked: the authorization server refused or did not "
+        "answer, so it stays valid there until its owner revokes it",
+    }.get(outcome, outcome)
+
+
+def _revoked(
+    db: sqlite3.Connection, actor: Actor, server: str, revision: int, body: Connection,
+    said: Revoked,
+) -> Shown:  # fmt: skip
+    """A disconnect's revocation done, or not (MC-59): what came of it kept and shown, the
+    sealed refresh token overwritten either way; and a retired connection's registration
+    dropped with its client secret, as nothing revokes with it any more."""
+    if body.step != "disconnecting":
+        raise ControlError(CONFLICT, f"server {server} is not being disconnected")
+    text = {
+        "revoked": "revoked at the authorization server (RFC 7009)",
+        "not_named": NOT_NAMED,
+        "failed": f"not revoked: {said.reason or 'the authorization server refused it'}; the "
+        "grant stays valid there until its owner revokes it, in the account's own settings",
+        "none": "no grant was held, so none was revoked",
+    }[said.outcome]
+    update: dict[str, object] = {"step": None, "revocation": text}
+    retired = body.made_for is None or _stale(db, server, body) is not None
+    if retired:
+        update |= _UNREGISTERED
+    changed = body.model_copy(update=update)
+    note = {"by": "registrar", "revocation": said.outcome, "reason": said.reason}
+    return _put(
+        db, actor, "disconnected", server, revision, changed, note,
+        secret=(None,) if retired else None, refresh=(None,),
+    )  # fmt: skip
 
 
 def _refreshed(
     db: sqlite3.Connection, actor: Actor, server: str, revision: int, body: Connection,
     said: Refreshed,
 ) -> Shown:  # fmt: skip
-    if not body.live:
-        raise ControlError(CONFLICT, f"server {server} is not connected")
-    seen = RefreshSeen(status=said.status, recovery=said.recovery, failure=said.failure)
-    failed_rotation = said.rotated and body.rotate and bool(said.recovery or said.reason)
-    parked = said.recovery in PARKED and not failed_rotation
-    held = body.state == "reconnect_needed" and not body.parked
-    if said.recovery in PARKED or failed_rotation or held:
-        state = "reconnect_needed"
-    else:
-        state = "scope_needed" if body.wanted else "connected"
-    update: dict[str, object] = {
-        "refresh": seen, "state": state, "parked": parked if not held else False,
-    }  # fmt: skip
-    if said.expires_at is not None:
-        update["expires_at"] = said.expires_at
-    if said.rotated:
-        update["rotate"] = False
-        if body.rotate and not failed_rotation:
-            update["rotated_for_401"] = _at(datetime.now(UTC))
-    if state == "reconnect_needed" and not held:
-        why = said.reason or f"the gateway's refresh needs {said.recovery} ({said.failure or '-'})"
-        update["reason"] = why
-    elif body.state == "reconnect_needed" and not held:
-        update["reason"] = None
-    changed = body.model_copy(update=update)
-    if changed == body:
-        return shown(db, server)
-    failing = said.recovery is not None and seen != body.refresh
-    if state == body.state and not failing:
-        # The expiry moved, a rotation was made or a sound status first read: no event, as
-        # every mint moves the expiry.
-        db.execute(
-            "UPDATE managed_connections SET revision=revision+1, body=?, changed=? WHERE server=?",
-            (changed.model_dump_json(), now(), server),
+    """The registrar's refresh (MC-57): the new expiry, and the refresh token it was issued
+    in place of the old, sealed, overwriting the old; a failure that passes kept and shown
+    while the next is tried; one only a reconnect mends (the grant or the client refused, the
+    provider gone) makes it ``reconnect_needed``. One made with a refresh token the
+    connection no longer holds changes nothing; one made as a disconnect came keeps the
+    token issued in place of the one it spent, which the revocation is then given."""
+    (holding,) = db.execute(
+        "SELECT refresh FROM managed_connections WHERE server=?", (server,)
+    ).fetchone()
+    held = _envelope(holding)
+    if held is None or held.write != said.spent:
+        raise ControlError(
+            CONFLICT, f"server {server}'s refresh was made with a token it no longer holds"
         )
-        return shown(db, server)
-    operation = (
-        "refresh_failed" if said.recovery is not None or state == "reconnect_needed" else "refresh"
-    )
-    note = {"by": "registrar", "status": said.status, "recovery": said.recovery,
-            "failure": said.failure, "state": state, "rotated": said.rotated}  # fmt: skip
-    return _put(db, actor, operation, server, revision, changed, note)
+    grant = (said.refresh.model_dump_json(),) if said.refresh is not None else None
+    if not body.live:
+        if body.step == "disconnecting" and grant is not None:
+            # The server may have spent the token the revocation was to be given.
+            securely(
+                db, server,
+                "UPDATE managed_connections SET revision=revision+1, refresh=?, changed=? "
+                "WHERE server=?",
+                (grant[0], now(), server),
+            )  # fmt: skip
+            return shown(db, server)
+        raise ControlError(CONFLICT, f"server {server} is not connected")
+    if said.outcome == "refreshed":
+        update: dict[str, object] = {
+            "expires_at": said.expires_at, "refreshed_at": now(), "refresh_failure": None,
+            "rotate": False,
+        }  # fmt: skip
+        if said.scopes is not None:
+            update["scopes"] = said.scopes
+        if body.rotate:
+            update["rotated_for_401"] = _at(datetime.now(UTC))
+        changed = body.model_copy(update=update)
+        if body.state == changed.state and body.refresh_failure is None:
+            # Every refresh moves the expiry: no event, as no state changes.
+            if grant is not None:
+                securely(
+                    db, server,
+                    "UPDATE managed_connections SET revision=revision+1, body=?, refresh=?, "
+                    "changed=? WHERE server=?",
+                    (changed.model_dump_json(), grant[0], now(), server),
+                )  # fmt: skip
+            else:
+                db.execute(
+                    "UPDATE managed_connections SET revision=revision+1, body=?, changed=? "
+                    "WHERE server=?",
+                    (changed.model_dump_json(), now(), server),
+                )
+            return shown(db, server)
+        note = {"by": "registrar", "outcome": "refreshed", "expires_at": said.expires_at}
+        return _put(db, actor, "refresh", server, revision, changed, note, refresh=grant)
+    why = said.reason or f"the refresh failed ({said.failure})"
+    if said.failure in _REFUSED:
+        changed = body.model_copy(
+            update={"state": "reconnect_needed", "reason": f"{why}: connect it again",
+                    "refresh_failure": why, "rotate": False,
+                    "refused_client": said.failure == "invalid_client"},
+        )  # fmt: skip
+    else:
+        changed = body.model_copy(update={"refresh_failure": why})
+    if changed == body and grant is None:
+        return shown(db, server)  # said already
+    note = {"by": "registrar", "outcome": "failed", "failure": said.failure, "reason": why}
+    return _put(db, actor, "refresh_failed", server, revision, changed, note, refresh=grant)
 
 
 # Helpers.
 
 
 def _exchange(
-    db: sqlite3.Connection, server: str, provider: str, found: Connection, secret: str | None
+    db: sqlite3.Connection,
+    server: str,
+    provider: str,
+    found: Connection,
+    secret: Envelope | None,
+    grant: Envelope | None,
 ) -> ExchangeJob | None:
     registration = found.registration
     attempt = db.execute(
@@ -1087,8 +1201,9 @@ def _exchange(
             scopes=tuple(json.loads(attempt[3]).get("scopes", ())),
             verifier=Envelope.model_validate_json(attempt[1]),
             code=Envelope.model_validate_json(attempt[2]),
-            secret=Envelope.model_validate_json(secret) if secret is not None else None,
+            secret=secret,
             until=int(until.timestamp() * 1000),
+            refresh=grant if found.live else None,
         )
     except (ValidationError, TypeError, ValueError):
         return None  # nothing opens it: it expires
@@ -1147,11 +1262,12 @@ def retired(db: sqlite3.Connection, actor: Actor, server: str) -> None:
     """Retire ``server``'s connection, in the open change ``db``, when its server was
     removed, is no ``oauth`` server now, or names another URL than the one its registration
     and grant were made for (MC-45, MC-53): its attempt ended, ``awaiting_connection`` at
-    once, so that no project is given it, and its registration dropped at once, its sealed
-    client secret overwritten (``securely``), so that a server changed, or removed and added
-    again, discovers anew; when the gateway may hold its refresh, the registrar deletes that
-    (``disconnecting``, MC-59), and its provider goes after. The store's change of a server
-    record calls it (``store.put``, ``store.remove``)."""
+    once, so that no project is given it; a grant revoked first, as a disconnect's
+    (``disconnecting``, MC-59), with the registration it was issued under, which nothing
+    else takes; and its registration then dropped, its sealed client secret and refresh
+    token overwritten (``securely``), so that a server changed, or removed and added again,
+    discovers anew; its provider goes after. The store's change of a server record calls it
+    (``store.put``, ``store.remove``)."""
     try:
         revision, body, _ = stored(db, server)
     except ControlError:
@@ -1165,12 +1281,17 @@ def retired(db: sqlite3.Connection, actor: Actor, server: str) -> None:
     held = body.live or body.step in ("exchanging", "disconnecting")
     update: dict[str, object] = {
         "state": "awaiting_connection", "attempt": None, "reason": why, "rotate": False,
-        "wanted": (), "expires_at": None, "refresh": None,
-        "step": "disconnecting" if held else None, **_UNREGISTERED,
+        "wanted": (), "expires_at": None, "refresh_failure": None,
+        "step": "disconnecting" if held else None,
     }  # fmt: skip
+    # A grant the gateway may hold is revoked first, with the client it was issued to: its
+    # registration is kept for that alone, made for no URL now, so that nothing else takes
+    # it (``connect``), and dropped once the revocation is reported (``_revoked``).
+    update |= {"made_for": None} if held else _UNREGISTERED
     changed = body.model_copy(update=update)
     note = {"by": "control", "reason": why}
-    _put(db, actor, "disconnect", server, revision, changed, note, secret=(None,))
+    _put(db, actor, "disconnect", server, revision, changed, note,
+         secret=None if held else (None,), refresh=None if held else (None,))  # fmt: skip
 
 
 _UNREGISTERED: Final[dict[str, object]] = {
@@ -1182,8 +1303,13 @@ _UNREGISTERED: Final[dict[str, object]] = {
 
 def _retirable(body: Connection) -> bool:
     """Whether a connection holds anything a stale server must not keep: a grant, a flow
-    under way but a disconnect, which goes on, or a registration."""
-    return body.live or body.step not in (None, "disconnecting") or body.registration is not None
+    under way but a disconnect, which goes on, or a registration taken for its URL (one
+    kept for a revocation under way is made for none)."""
+    return (
+        body.live
+        or body.step not in (None, "disconnecting")
+        or (body.registration is not None and body.made_for is not None)
+    )
 
 
 def _stale(db: sqlite3.Connection, server: str, body: Connection) -> str | None:
@@ -1211,16 +1337,23 @@ def _put(
     note: Mapping[str, object],
     *,
     secret: tuple[str | None] | None = None,
+    refresh: tuple[str | None] | None = None,
 ) -> Shown:
     """Write the connection at its next revision, with the server's event (MC-60); with
-    ``secret``, its registration's sealed client secret replaced, what it held overwritten
-    in the file (``securely``)."""
-    if revision and secret is not None:
+    ``secret``, its registration's sealed client secret replaced, and with ``refresh``, its
+    grant's sealed refresh token, what either held overwritten in the file
+    (``securely``)."""
+    if revision and (secret is not None or refresh is not None):
+        columns = [("secret", secret), ("refresh", refresh)]
+        changed = [(name, value[0]) for name, value in columns if value is not None]
+        assigned = ", ".join(f"{name}=?" for name, _ in changed)
         securely(
             db,
             server,
-            "UPDATE managed_connections SET revision=?, body=?, secret=?, changed=? WHERE server=?",
-            (revision + 1, body.model_dump_json(), secret[0], now(), server),
+            # The columns are this function's own names, never a value.
+            f"UPDATE managed_connections SET revision=?, body=?, {assigned}, changed=? "  # noqa: S608
+            "WHERE server=?",
+            (revision + 1, body.model_dump_json(), *(v for _, v in changed), now(), server),
         )
     elif revision:
         db.execute(
@@ -1229,10 +1362,11 @@ def _put(
         )
     else:
         db.execute(
-            "INSERT INTO managed_connections(server, revision, body, secret, changed) "
-            "VALUES(?,1,?,?,?)",
-            (server, body.model_dump_json(), secret[0] if secret else None, now()),
-        )
+            "INSERT INTO managed_connections(server, revision, body, secret, refresh, changed) "
+            "VALUES(?,1,?,?,?,?)",
+            (server, body.model_dump_json(), secret[0] if secret else None,
+             refresh[0] if refresh else None, now()),
+        )  # fmt: skip
     with tolerant():
         record = row(db, "server", server)
     at = record.revision if record is not None else 0

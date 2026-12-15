@@ -392,7 +392,6 @@ class RuntimeManager:
                 key_file=key,
                 cli=self.cli,
                 control=self.control,
-                reattach=self.connectors.reattach,
                 memory=self.root / OAUTH_MEMORY,
                 helpers=auth,
                 sandboxed=True,

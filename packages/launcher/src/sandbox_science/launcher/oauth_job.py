@@ -1,57 +1,71 @@
 # SPDX-License-Identifier: MIT
 """The registrar's process for one auth job of a managed ``oauth`` server
-(docs/specs/managed-connectors-and-skills.md, MC-52 to MC-56): a discovery and
-registration, or an attempt's exchange, which ends with the server's provider holding the
-access token and the gateway its refresh.
+(docs/specs/managed-connectors-and-skills.md, MC-52 to MC-59): a discovery and
+registration; an attempt's exchange, which ends with the server's provider holding the
+access token and control the grant's refresh token, sealed; a refresh of the access token
+with it; or a disconnected server's revocation of its grant.
 
     python -I -m sandbox_science.launcher.oauth_job --key KEY_FILE \\
         --openshell /absolute/path/to/openshell [--sandbox NAME --python PYTHON] \\
-        [--host HOST ...] < job.json
+        [--host HOST ...] [--private-host HOST ...] < job.json
 
-Its standard input is one JSON line, ``{"discover": DiscoveryJob}`` or ``{"exchange":
-ExchangeJob}``; its standard output one line of what it came to: the ``Discovered`` or
-``Exchanged`` report for control, with an exchange's ``updated`` (an existing provider
-updated, whose new refresh epoch has the owner attach each connector again, MC-58).
-Hardened as ``sealed_provider`` is: no core file, not traceable, no ``FAKE_*`` or ``LD_*``
-variable, a checked OpenShell CLI, a key file of its user's that no one else may read.
+Its standard input is one JSON line, ``{"discover": DiscoveryJob}``, ``{"exchange":
+ExchangeJob}``, ``{"refresh": Watched}`` or ``{"revoke": Revoke}``; its standard output
+one line of what it came to: the ``Discovered``, ``Exchanged``, ``Refreshed`` or
+``Revoked`` report for control, with an exchange's or a refresh's ``updated`` (an existing
+provider updated). Before an exchange spends its code it asks the registrar, one line out
+and one in. Hardened as ``sealed_provider`` is: no core file, not traceable, no ``FAKE_*``
+or ``LD_*`` variable, a checked OpenShell CLI, a key file of its user's that no one else
+may read.
 
 - **Where the requests go.** On a host, from this process, to ``https://`` URLs on port 443
-  of the hosts ``--host`` names (``[mcp_direct] auth_hosts``); in Kubernetes from the auth
-  sandbox ``--sandbox``, which runs ``oauth_http`` and reaches only the helper policy's
-  auth hosts, through ``openshell sandbox exec``, whose standard input and output carry
-  them: the runtime manager's own process never holds a code, a verifier or a token. A URL
-  on another host stops a discovery as ``awaiting_auth_hosts``, naming it. No redirect is
-  followed; every answer is untrusted JSON, bounded and checked.
+  of the hosts ``--host`` names (``[mcp_direct] auth_hosts``), their addresses checked;
+  in Kubernetes from the auth sandbox ``--sandbox``, which runs ``oauth_http`` and reaches
+  only the helper policy's auth hosts, through ``openshell sandbox exec``, whose standard
+  input and output carry them: the runtime manager's own process never holds a code, a
+  verifier or a token. A URL on another host stops a discovery as ``awaiting_auth_hosts``,
+  naming it. No redirect is followed; every answer is untrusted JSON, bounded and checked.
 - **Discovery** (MC-53, MCP authorization 2025-11-25): the server asked without a token,
   its ``WWW-Authenticate`` read (RFC 6750, RFC 9728's ``resource_metadata``); its protected
   resource metadata, whose ``resource`` must be the server's own origin and a prefix of its
   path; the first authorization server it names whose metadata answers (RFC 8414, or
-  OpenID discovery), whose ``issuer`` must be the one it was asked as; S256 (RFC 7636),
-  a registration endpoint (RFC 7591) and the ``authorization_code`` grant required; then a
-  client registered for the redirect URI with ``token_endpoint_auth_method: none`` where
-  the server allows it. A client secret it issues is sealed here to the registrar's key;
-  a registration access token is dropped.
+  OpenID discovery), whose ``issuer`` must be the one it was asked as and whose endpoints
+  must be on its own host; S256 (RFC 7636), a registration endpoint (RFC 7591) and the
+  ``authorization_code`` grant required; then a client registered for the server's
+  redirect URI with ``token_endpoint_auth_method: none`` where the server allows it. A
+  client secret it issues is sealed here to the registrar's key; a registration access
+  token is dropped.
 - **Exchange** (MC-54, MC-56): before anything is sent, the gateway's listing is read and
-  the provider checked to be the registrar's for this token endpoint, so that no code is
-  spent while the gateway does not answer; then the verifier and the code (and a client
-  secret) open, each only for the server, attempt, issuer, token endpoint, client, redirect
-  URI and resource it was sealed for; the token request is made (``authorization_code``,
-  ``code_verifier``, ``redirect_uri``, ``resource``); and the provider ``ss-mcp-<server>``
-  is created from a profile generated for its token endpoint (one ``OAUTH_ACCESS_TOKEN``
-  credential, ``auth_style: bearer``, its refresh ``oauth2_refresh_token`` with
-  ``refresh_before`` 120 s, no endpoint, D57), and the gateway's refresh configured with
-  the client ID, the refresh token (and client secret), ``resource`` and
-  ``token_endpoint_auth_method``; for a provider that exists, its refresh is configured
-  again, a new epoch, and rotated, so that the gateway mints its token from the new grant;
-  each value in its command's environment alone. Nothing of
-  ours keeps a token after: the gateway refreshes (option A). When tokens were issued and
-  cannot be handed to the gateway, or its rotation from them fails, they are revoked (RFC
-  7009) where the metadata names a revocation endpoint this process may reach, so that no
-  grant is left live that control does not know of.
+  the provider checked to be the registrar's, so that no code is spent while the gateway
+  does not answer; then the verifier and the code (and a client secret, and a reconnect's
+  old refresh token) open, each only for the server, attempt, issuer, token and revocation
+  endpoints, client, redirect URI and resource it was sealed for; the token request is made
+  (``authorization_code``, ``code_verifier``, ``redirect_uri``, ``resource``); the refresh
+  token is sealed here to the registrar's key for control (the owner's decision of
+  2026-12-15, MC-57's option C); and the access token goes into the provider
+  ``ss-mcp-<server>``, created from a profile generated for the server (one
+  ``OAUTH_ACCESS_TOKEN`` credential, ``auth_style: bearer``, a stable placeholder with the
+  ``external`` refresh strategy, no endpoint, D57) or, for one that exists, updated with
+  the token's expiry: its value in its command's environment alone. A reconnect's old
+  grant is then revoked (RFC 7009). When tokens were issued and
+  cannot be installed, they are revoked where the metadata names a revocation endpoint
+  this process may reach, so that no grant is left live that control does not know of.
+- **Refresh** (MC-57): the grant's refresh token opens, the ``refresh_token`` grant is
+  asked at the pinned token endpoint with the client's authentication and ``resource``, the
+  new access token goes into the provider (``provider update --credential
+  OAUTH_ACCESS_TOKEN --credential-expires-at OAUTH_ACCESS_TOKEN=<expiry> --wait``, onto its
+  stable placeholder, as lab F22 ran it on 0.1.12), and a refresh token the server issued
+  in place of the old is sealed for control. ``--wait`` returns once the sandboxes applied
+  the new value, which is when the registrar lets the server's calls go on. A refusal of
+  the grant or the client is said so; other trouble passes.
+- **Revocation** (MC-59): the grant's refresh token opens and is revoked at the pinned
+  revocation endpoint with its hint and the client's authentication; none named, a
+  refusal, or none held is said so; trouble that passes waits for the next poll.
 
 Its exit is 0 with the report, or ``WAIT`` with why on its standard error for trouble met
-before a code was sent (the gateway, the key file, the sandbox), which leaves the job to
-the next poll. No value is in an argument, an error, or anything it prints.
+before a code was sent, or that passes (the gateway, the key file, the sandbox, a
+revocation endpoint that does not answer), which leaves the job to the next poll. No value
+is in an argument, an error, or anything it prints.
 """
 
 from __future__ import annotations
@@ -84,7 +98,13 @@ from sandbox_science.contracts.oauth import (
     Exchanged,
     ExchangeJob,
     OAuthBound,
+    Refreshed,
+    RefreshFailure,
     Registration,
+    Revocation,
+    Revoke,
+    Revoked,
+    Watched,
     challenge,
     checked_value,
     https_url,
@@ -97,6 +117,7 @@ from sandbox_science.contracts.sealing import (
     Envelope,
     RegistrarKey,
     SealingError,
+    new_write,
     public,
     sealed_now,
 )
@@ -114,14 +135,10 @@ from .access_provider import (
 from .sealed_provider import matched, read_key, type_of
 
 WAIT: Final = 3
-"""The exit of trouble met before any code was sent: the job stays for the next poll."""
-REFRESH_ENV: Final = "SS_OAUTH_REFRESH_TOKEN"
-SECRET_ENV: Final = "SS_OAUTH_CLIENT_SECRET"  # noqa: S105 - a variable's name, no value
-"""The variables the refresh configuration reads its secret material from: in that one
-command's environment alone (``--secret-material-env``)."""
-REFRESH_BEFORE: Final = "120s"
-"""The gateway's own refresh lead (MC-57): its sweep, every 60 s, mints 120 to 60 s before
-expiry (lab F21), after the registrar's quiet window has ended."""
+"""The exit of trouble met before any code was sent, or that passes: the job stays for the
+next poll."""
+REFRESH_HINT: Final = "refresh_token"
+"""What a revocation of the grant's refresh token says it is (RFC 7009, 2.1)."""
 CLIENT_NAME: Final = "Sandbox Science"
 _METADATA_BYTES: Final = 64 * 1024
 _STDIN_BYTES: Final = 256 * 1024
@@ -139,11 +156,6 @@ class JobError(Exception):
 
 class UnavailableError(Exception):
     """Trouble that is not the job's (the gateway, the sandbox, the key): it waits."""
-
-
-class RotationError(RegistrationError):
-    """A reconnect's new refresh epoch configured, whose rotation then failed: the old
-    grant's refresh is replaced all the same."""
 
 
 @dataclass(frozen=True)
@@ -543,50 +555,39 @@ def _refusal(answer: Answer) -> str:
     return f"HTTP {answer.status}"
 
 
-# The exchange (MC-54, MC-56).
+# The exchange, the refresh and the revocation (MC-54, MC-56, MC-57, MC-59).
 
 
 @dataclass(frozen=True)
 class Tokens:
     access: str
-    refresh: str
+    refresh: str | None
     expires_at: int | None
-    scopes: tuple[str, ...]
+    scopes: tuple[str, ...] | None
+
+
+def profile_id(server: str) -> str:
+    """The ID of the profile generated for ``server``'s OAuth connection, which M3's
+    deletion takes as the registrar's (``ss-mcp-<24 hex>``)."""
+    digest = hashlib.sha256(
+        json.dumps({"server": server, "kind": "oauth-external"}, sort_keys=True).encode()
+    ).hexdigest()[:24]
+    return f"ss-mcp-{digest}"
 
 
 def profile(job: ExchangeJob) -> dict[str, object]:
     """The provider profile generated for an ``oauth`` server: its access token placed as a
     bearer token, with no endpoint, the connectors' compiled policy binding it to the
-    server's host (D57), and the gateway's refresh of it with the token endpoint, which
-    OpenShell keeps profile-owned: another token endpoint, or a client that becomes
-    confidential, is another profile. No scope is in it: a refresh that names none keeps
-    the scopes granted (RFC 6749, 6)."""
-    registration = job.registration
-    confidential = registration.auth_method != "none"
-    shape = {"server": job.server, "token_url": registration.token_endpoint, "secret": confidential}
-    digest = hashlib.sha256(json.dumps(shape, sort_keys=True).encode()).hexdigest()[:24]
-    material: list[dict[str, object]] = [
-        {"name": "client_id", "description": "OAuth client ID", "required": True, "secret": False},
-        {
-            "name": "refresh_token",
-            "description": "OAuth refresh token",
-            "required": True,
-            "secret": True,
-        },
-    ]
-    if confidential:
-        material.append(
-            {
-                "name": "client_secret",
-                "description": "OAuth client secret",
-                "required": True,
-                "secret": True,
-            }
-        )
+    server's host (D57), and a stable placeholder (``stable_placeholder``), so that the
+    registrar's ``provider update`` of each refreshed token keeps the one placeholder the
+    running processes hold, whose next connections carry the new value (MC-57, option C;
+    lab F22 on 0.1.12). Its refresh is ``external``: the registrar's, which holds the
+    refresh token sealed; OpenShell refuses a stable placeholder with a refresh of the
+    gateway's own (``profile lint``, lab F22)."""
     return {
-        "id": f"ss-mcp-{digest}",
+        "id": profile_id(job.server),
         "display_name": f"{job.server} (managed MCP server, OAuth)",
-        "description": "A managed MCP server's OAuth access token, which the gateway "
+        "description": "A managed MCP server's OAuth access token, which the registrar "
         "refreshes; bound to its host by the connectors' compiled policy",
         "category": "other",
         "credentials": [
@@ -597,12 +598,8 @@ def profile(job: ExchangeJob) -> dict[str, object]:
                 "required": True,
                 "auth_style": "bearer",
                 "header_name": "authorization",
-                "refresh": {
-                    "strategy": "oauth2_refresh_token",
-                    "token_url": registration.token_endpoint,
-                    "refresh_before": REFRESH_BEFORE,
-                    "material": material,
-                },
+                "stable_placeholder": True,
+                "refresh": {"strategy": "external"},
             }
         ],
     }
@@ -615,12 +612,13 @@ def exchange(
     openshell: OpenShell,
     spend: Callable[[], bool] = lambda: True,
 ) -> tuple[Exchanged, bool]:
-    """The attempt's code exchanged and its tokens handed to the gateway: the report, and
-    whether the gateway's refresh of an existing provider was configured anew (a new epoch,
-    which has its connectors attached again). Trouble before the code is sent raises
-    ``UnavailableError``, which leaves the job for the next poll; and the code is spent only
-    once ``spend`` says control still has this attempt's exchange under way, with time
-    left to take its outcome (the registrar asks control at that moment)."""
+    """The attempt's code exchanged, its access token installed and its refresh token
+    sealed for control: the report, and whether an existing provider was updated (a
+    reconnect). Trouble before the code is sent raises ``UnavailableError``, which leaves
+    the job for the next poll; and the code is spent only once ``spend`` says control still
+    has this attempt's exchange under way, with time left to take its outcome (the
+    registrar asks control at that moment). A reconnect's old grant is revoked once the new
+    one is installed (``revoked_old``)."""
     registration = job.registration
     wanted = profile(job)
     provider = f"ss-mcp-{job.server}"
@@ -634,21 +632,16 @@ def exchange(
     if exists and type_of(listing, provider) != wanted["id"]:
         return _failed(
             job,
-            f"the provider {provider} exists for another token endpoint or client, or one the "
-            "registrar did not make: disconnect, wait for its deletion, then connect again",
+            f"the provider {provider} exists for another profile, or one the registrar did "
+            "not make: disconnect, wait for its deletion, then connect again",
         ), False  # fmt: skip
     if not requests.allowed(registration.token_endpoint):
         return _failed(job, "the token endpoint is not among the auth hosts now"), False
     try:
         verifier = open_value(key, job.verifier, _bound(job, key, "verifier", job.verifier))
         code = open_value(key, job.code, _bound(job, key, "code", job.code))
-        secret = None
-        if job.secret is not None and registration.secret is not None:
-            bound = registration.bound(
-                key.deployment, job.server, registration.secret, "client_secret",
-                job.secret.sealed_at,
-            )  # fmt: skip
-            secret = open_value(key, job.secret, bound)
+        secret = _secret(job.server, registration, job.secret, key)
+        old = _grant(job.server, registration, job.refresh, key)
     except SealingError as exc:
         return _failed(job, f"what was sealed for the attempt does not open: {exc}"), False
     form = {
@@ -674,28 +667,153 @@ def exchange(
         refused = said.split(" ")[0] in ("invalid_client", "unauthorized_client")
         return _failed(job, f"the token endpoint refused the code: {said}", refused), False
     try:
-        tokens = _tokens(answer, job.scopes)
-    except JobError as exc:
+        tokens = _tokens(answer, job.scopes, refresh=True)
+        assert tokens.refresh is not None  # noqa: S101 - asked of _tokens
+        sealed = seal_value(
+            public(key),
+            registration.bound(key.deployment, job.server, new_write(), "refresh_token",
+                               sealed_now()),
+            tokens.refresh,
+        )  # fmt: skip
+    except (JobError, SealingError) as exc:
         found = _maybe_tokens(answer)
         revoked = _revoke(registration, requests, secret, found) if found else None
         return _failed(job, str(exc), revoked=revoked), False
     try:
-        _handed(job, openshell, tokens, secret, exists, wanted)
+        _installed(job.provider, openshell, tokens, exists, wanted)
     except (RegistrationError, OSError) as exc:
         revoked = _revoke(registration, requests, secret, [tokens.refresh, tokens.access])
-        why = f"the gateway did not take the tokens: {exc}"
-        replaced = isinstance(exc, RotationError)
-        # A new epoch whose rotation failed: the old grant's refresh is gone all the same,
-        # and running connectors' handles fail closed, so they are attached again.
-        return _failed(job, why, revoked=revoked, replaced=replaced), replaced
+        return _failed(job, f"the gateway did not take the token: {exc}", revoked=revoked), False
+    revoked_old = _revoke(registration, requests, secret, [old]) if old is not None else None
     report = Exchanged(
         attempt=job.attempt,
         outcome="connected",
-        scopes=tokens.scopes,
-        # On a reconnect the gateway mints the provider's token: its expiry is the watch's.
-        expires_at=None if exists else tokens.expires_at,
+        scopes=tokens.scopes if tokens.scopes is not None else job.scopes,
+        expires_at=tokens.expires_at,
+        refresh=sealed,
+        revoked_old=revoked_old,
     )
     return report, exists
+
+
+def refresh(
+    job: Watched, requests: Requests, key: RegistrarKey, openshell: OpenShell
+) -> tuple[Refreshed, bool]:
+    """The access token refreshed with the grant's refresh token (RFC 6749, 6), at the
+    pinned token endpoint, with the client's authentication and ``resource``, and installed
+    with ``provider update`` onto its stable placeholder: the report, with the refresh token
+    the server issued in its place sealed for control, and whether the provider was
+    updated. A refusal of the grant or the client is said so (a reconnect mends it); other
+    trouble passes (``transient``), and is tried again in the window."""
+    registration = job.registration
+    if not requests.allowed(registration.token_endpoint):
+        return _unrefreshed(job, "transient", "the token endpoint is not among the auth hosts now")
+    try:
+        secret = _secret(job.server, registration, job.secret, key)
+        held = _grant(job.server, registration, job.refresh, key)
+    except SealingError as exc:
+        return _unrefreshed(job, "invalid_grant", f"the sealed grant does not open: {exc}")
+    assert held is not None  # noqa: S101 - a watched connection holds its grant
+    form = {"grant_type": "refresh_token", "refresh_token": held, "resource": registration.resource}
+    try:
+        answer = requests.call(
+            "POST", registration.token_endpoint, *_authenticated(registration, secret, form)
+        )
+    except JobError as exc:
+        return _unrefreshed(job, "transient", f"the token request failed: {exc}")
+    if answer.status != 200:
+        said = _refusal(answer)
+        word = said.split(" ")[0]
+        if word == "invalid_grant":
+            return _unrefreshed(job, "invalid_grant", f"the server refused the grant: {said}")
+        if word in ("invalid_client", "unauthorized_client"):
+            return _unrefreshed(job, "invalid_client", f"the server refused the client: {said}")
+        return _unrefreshed(job, "transient", f"the token endpoint answered {said}")
+    try:
+        tokens = _tokens(answer, None, refresh=False)
+        sealed = None
+        if tokens.refresh is not None:
+            sealed = seal_value(
+                public(key),
+                registration.bound(key.deployment, job.server, new_write(), "refresh_token",
+                                   sealed_now()),
+                tokens.refresh,
+            )  # fmt: skip
+    except (JobError, SealingError) as exc:
+        return _unrefreshed(job, "transient", f"the token response is not one taken: {exc}")
+    try:
+        _installed(job.provider, openshell, tokens, True, None)
+    except (RegistrationError, OSError) as exc:
+        # The refresh token the server issued in place of the old is kept all the same: the
+        # old one may be spent, and the next refresh takes the new.
+        return Refreshed(
+            outcome="failed", failure="transient", refresh=sealed, spent=job.refresh.write,
+            reason=f"the gateway did not take the refreshed token: {exc}"[:2000],
+        ), False  # fmt: skip
+    return Refreshed(
+        outcome="refreshed", refresh=sealed, spent=job.refresh.write,
+        expires_at=tokens.expires_at, scopes=tokens.scopes,
+    ), True  # fmt: skip
+
+
+def revoke(job: Revoke, requests: Requests, key: RegistrarKey) -> Revoked:
+    """A disconnected server's grant revoked (RFC 7009) at the pinned revocation endpoint,
+    the refresh token with its hint, with the client's authentication: what came of it.
+    Trouble that passes (no answer, a 5xx) raises ``UnavailableError``, for the next poll."""
+    registration = job.registration
+    if registration is None or job.refresh is None:
+        return Revoked(outcome="none", reason="the connection held no grant")
+    endpoint = registration.revocation_endpoint
+    if endpoint is None:
+        return Revoked(outcome="not_named", reason="the authorization server names none")
+    if not requests.allowed(endpoint):
+        return Revoked(outcome="failed", reason="its revocation endpoint is not an auth host now")
+    try:
+        secret = _secret(job.server, registration, job.secret, key)
+        held = _grant(job.server, registration, job.refresh, key)
+    except SealingError as exc:
+        return Revoked(outcome="failed", reason=f"the sealed grant does not open: {exc}")
+    assert held is not None  # noqa: S101 - checked above
+    form = {"token": held, "token_type_hint": REFRESH_HINT}
+    try:
+        answer = requests.call("POST", endpoint, *_authenticated(registration, secret, form))
+    except JobError as exc:
+        raise UnavailableError(f"the revocation request failed: {exc}") from None
+    if answer.status == 200:
+        return Revoked(outcome="revoked")
+    if answer.status >= 500:
+        raise UnavailableError(f"the revocation endpoint answered HTTP {answer.status}")
+    return Revoked(outcome="failed", reason=f"the revocation endpoint answered {_refusal(answer)}")
+
+
+def _unrefreshed(job: Watched, failure: RefreshFailure, reason: str) -> tuple[Refreshed, bool]:
+    return Refreshed(
+        outcome="failed", failure=failure, spent=job.refresh.write, reason=reason[:2000]
+    ), False
+
+
+def _secret(
+    server: str, registration: Registration, sealed: Envelope | None, key: RegistrarKey
+) -> str | None:
+    """A confidential client's secret, opened for its registration alone."""
+    if sealed is None or registration.secret is None:
+        return None
+    bound = registration.bound(
+        key.deployment, server, registration.secret, "client_secret", sealed.sealed_at
+    )
+    return open_value(key, sealed, bound)
+
+
+def _grant(
+    server: str, registration: Registration, sealed: Envelope | None, key: RegistrarKey
+) -> str | None:
+    """A grant's refresh token, opened for the registration it was issued under alone."""
+    if sealed is None:
+        return None
+    bound = registration.bound(
+        key.deployment, server, sealed.write, "refresh_token", sealed.sealed_at
+    )
+    return open_value(key, sealed, bound)
 
 
 def _bound(
@@ -724,16 +842,19 @@ def _authenticated(
     return headers, urlencode(fields)
 
 
-def _tokens(answer: Answer, asked: tuple[str, ...]) -> Tokens:
-    """The token response's tokens (RFC 6749, 5.1): a bearer access token, a refresh token,
-    which the gateway needs, its lifetime and the scopes granted (those asked when it
-    names none)."""
+def _tokens(answer: Answer, asked: tuple[str, ...] | None, *, refresh: bool) -> Tokens:
+    """The token response's tokens (RFC 6749, 5.1): a bearer access token, a refresh token
+    (required of a code's exchange, optional of a refresh, which may keep the old), its
+    lifetime and the scopes granted (those asked when it names none)."""
     found = answer.json()
     if str(found.get("token_type", "")).lower() != "bearer":
         raise JobError("the token response is not a bearer token")
     try:
         access = checked_value(found.get("access_token"), "access token")
-        refresh = checked_value(found.get("refresh_token"), "refresh token")
+        issued = found.get("refresh_token")
+        if issued is None and refresh:
+            raise SealingError("refresh token is missing")
+        kept = checked_value(issued, "refresh token") if issued is not None else None
     except SealingError as exc:
         raise JobError(f"the token response's {exc}") from None
     lifetime = found.get("expires_in")
@@ -744,7 +865,7 @@ def _tokens(answer: Answer, asked: tuple[str, ...]) -> Tokens:
         expires_at = int(datetime.now(UTC).timestamp() * 1000) + lifetime * 1000
     scope = found.get("scope")
     scopes = scopes_of(scope) if isinstance(scope, str) else asked
-    return Tokens(access, refresh, expires_at, scopes)
+    return Tokens(access, kept, expires_at, scopes)
 
 
 def _maybe_tokens(answer: Answer) -> list[str]:
@@ -762,43 +883,34 @@ def _maybe_tokens(answer: Answer) -> list[str]:
     return kept
 
 
-def _handed(
-    job: ExchangeJob,
+def _installed(
+    provider: str,
     openshell: OpenShell,
     tokens: Tokens,
-    secret: str | None,
     exists: bool,
-    wanted: Mapping[str, object],
+    wanted: Mapping[str, object] | None,
 ) -> None:
-    """The tokens handed to the gateway, each value in its command's environment alone: a
-    new provider created with the access token and its refresh configured; or, for one that
-    exists (a reconnect, or a connect while the old provider awaits its deletion), its
-    refresh configured again, a new authorization epoch that replaces the old grant's at
-    once or, refused, leaves it standing, then rotated, so that the provider's access token,
-    which a configured refresh owns (OpenShell 0.1.12), is minted from the new grant."""
-    provider = job.provider
-    registration = job.registration
-    configure = [
-        "provider", "refresh", "configure", provider, "--credential-key", ACCESS_KEY,
-        "--strategy", "oauth2-refresh-token",
-        "--material", f"client_id={registration.client_id}",
-        "--secret-material-env", f"refresh_token={REFRESH_ENV}",
-        "--material", f"token_endpoint_auth_method={registration.auth_method}",
-        "--material", f"resource={registration.resource}",
-    ]  # fmt: skip
-    values = {REFRESH_ENV: tokens.refresh}
-    if secret is not None:
-        configure += ["--secret-material-env", f"client_secret={SECRET_ENV}"]
-        values[SECRET_ENV] = secret
+    """The access token installed in the provider, its value in the command's environment
+    alone: a new provider created from the generated profile, or, for one that exists, its
+    one credential updated with its expiry, which its stable placeholder keeps for the
+    running processes (OpenShell's "Keep an Externally Updated Placeholder Stable"). The
+    update's ``--wait`` returns once the sandboxes have applied it, 0.03 to 0.21 s after
+    their apply in lab F22, which closed the connections that carried the old value: the
+    calls the registrar paused may go on then. The create names no expiry: lab F22 gave
+    one to ``update`` alone, so the first refresh's update sets it."""
+    access = tokens.access
     if exists:
-        openshell.registered(configure, values)
-        try:
-            openshell.checked(
-                "provider", "refresh", "rotate", provider, "--credential-key", ACCESS_KEY
-            )
-        except RegistrationError as exc:
-            raise RotationError(str(exc)) from None
+        expiry = (
+            ["--credential-expires-at", f"{ACCESS_KEY}={_instant(tokens.expires_at)}"]
+            if tokens.expires_at is not None
+            else []
+        )
+        openshell.registered(
+            ["provider", "update", provider, "--credential", ACCESS_KEY, *expiry, "--wait"],
+            {ACCESS_KEY: access},
+        )
         return
+    assert wanted is not None  # noqa: S101 - a new provider's profile
     if not has_profile(openshell.json("provider", "profile", "list"), str(wanted["id"])):
         with tempfile.TemporaryDirectory(prefix="ss-profile-") as folder:
             path = Path(folder) / f"{wanted['id']}.yaml"
@@ -808,24 +920,32 @@ def _handed(
     openshell.registered(
         ["provider", "create", "--name", provider, "--type", str(wanted["id"]),
          "--credential", ACCESS_KEY],
-        {ACCESS_KEY: tokens.access},
+        {ACCESS_KEY: access},
     )  # fmt: skip
-    if tokens.expires_at is not None:
-        configure += ["--credential-expires-at", str(tokens.expires_at)]
-    openshell.registered(configure, values)
+
+
+def _instant(milliseconds: int) -> str:
+    """An expiry as ``--credential-expires-at`` takes it (RFC 3339, UTC, lab F22), the
+    second it falls in: never later than the token's own."""
+    return datetime.fromtimestamp(milliseconds // 1000, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _revoke(
-    registration: Registration, requests: Requests, secret: str | None, tokens: Sequence[str]
-) -> Literal["revoked", "failed", "not_named"]:
-    """Revoke tokens that were issued and are not kept (RFC 7009), the refresh token first:
+    registration: Registration,
+    requests: Requests,
+    secret: str | None,
+    tokens: Sequence[str | None],
+) -> Revocation:
+    """Revoke tokens that are not kept (RFC 7009), the refresh token first, with its hint:
     ``not_named`` when the metadata names no revocation endpoint this may reach."""
     endpoint = registration.revocation_endpoint
     if endpoint is None or not requests.allowed(endpoint):
         return "not_named"
-    outcome: Literal["revoked", "failed"] = "revoked"
-    for token in tokens:
+    outcome: Revocation = "revoked"
+    for index, token in enumerate(token for token in tokens if token is not None):
         form = {"token": token}
+        if index == 0:
+            form["token_type_hint"] = REFRESH_HINT
         try:
             answer = requests.call("POST", endpoint, *_authenticated(registration, secret, form))
         except JobError:
@@ -840,8 +960,7 @@ def _failed(
     job: ExchangeJob,
     reason: str,
     refused: bool = False,
-    revoked: Literal["revoked", "failed", "not_named"] | None = None,
-    replaced: bool = False,
+    revoked: Revocation | None = None,
 ) -> Exchanged:
     return Exchanged(
         attempt=job.attempt,
@@ -849,8 +968,16 @@ def _failed(
         reason=reason[:2000],
         refused_client=refused,
         revoked=revoked,
-        replaced=replaced,
     )
+
+
+JOBS: Final = {
+    "discover": DiscoveryJob,
+    "exchange": ExchangeJob,
+    "refresh": Watched,
+    "revoke": Revoke,
+}
+"""The jobs control gives, by the key of the one each standard input names."""
 
 
 def run(
@@ -866,21 +993,11 @@ def run(
 ) -> dict[str, object]:
     """One job, as its standard input gives it: what it came to. ``spend`` asks the
     registrar, just before an exchange's code is spent, whether it may be."""
-    environment = dict(os.environ)
-    check_environment(environment)
-    for name in (REFRESH_ENV, SECRET_ENV):
-        if name in environment:
-            raise UnavailableError(f"refusing to run with {name} set: the refresh reads its value")
+    check_environment(dict(os.environ))
     try:
         asked = cast(dict[str, object], json.loads(raw))
-        discovering, exchanging = asked.get("discover"), asked.get("exchange")
-        if (discovering is None) == (exchanging is None):
-            raise ValueError("one job")
-        job = (
-            DiscoveryJob.model_validate(discovering)
-            if discovering is not None
-            else ExchangeJob.model_validate(exchanging)
-        )
+        (kind,) = [name for name in JOBS if asked.get(name) is not None]
+        job = JOBS[kind].model_validate(asked[kind])
     except (ValueError, AttributeError):
         return {"refused": "the job is not one control gives"}
     try:
@@ -888,7 +1005,8 @@ def run(
         matched(key_file, key)
     except RegistrationError as exc:
         raise UnavailableError(str(exc)) from None
-    openshell = OpenShell(check_cli(cli)) if sandbox is not None or exchanging else None
+    installs = isinstance(job, ExchangeJob | Watched)
+    openshell = OpenShell(check_cli(cli)) if sandbox is not None or installs else None
     requests = Requests(
         hosts,
         cli=openshell.cli if openshell else None,
@@ -899,7 +1017,12 @@ def run(
     try:
         if isinstance(job, DiscoveryJob):
             return discover(job, requests, key).model_dump(mode="json")
-        assert openshell is not None  # noqa: S101 - made for an exchange
+        if isinstance(job, Revoke):
+            return revoke(job, requests, key).model_dump(mode="json")
+        assert openshell is not None  # noqa: S101 - made for an exchange or a refresh
+        if isinstance(job, Watched):
+            said, updated = refresh(job, requests, key, openshell)
+            return {**said.model_dump(mode="json"), "updated": updated}
         attempt = job.attempt
         report, updated = exchange(job, requests, key, openshell, lambda: spend(attempt))
         return {**report.model_dump(mode="json"), "updated": updated}

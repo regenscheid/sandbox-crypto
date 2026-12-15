@@ -402,7 +402,6 @@ def _connections(
         key_file=key,
         cli=mcp.OpenShell(config),
         control=control,
-        reattach=owner.reattach,
         memory=oauth_registrar.memory_file(key.parent),
         hosts=frozenset(config.mcp_direct.auth_hosts if config.mcp_direct is not None else ()),
         private=frozenset(

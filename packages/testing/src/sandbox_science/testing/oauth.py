@@ -52,7 +52,10 @@ class FakeAuthority:
     answers, ``revocation`` whether it names a revocation endpoint, ``issuer`` the issuer its
     metadata names (another than its own for a mix-up), ``registration`` whether it registers
     clients, ``write_scope`` the scope ``write_note`` needs, ``refuse_code`` an error its
-    token endpoint answers a code with."""
+    token endpoint answers a code with, ``rotate_refresh`` whether a refresh issues a new
+    refresh token in place of the old, ``refresh_error`` how its token endpoint answers a
+    refresh (``transient``: 503, ``invalid_grant``: refused), and ``revoke_status`` how its
+    revocation endpoint answers."""
 
     methods: tuple[str, ...] = ("none",)
     iss: bool = True
@@ -62,6 +65,9 @@ class FakeAuthority:
     write_scope: str = "notes:write"
     scopes: tuple[str, ...] = ("notes:read",)
     refuse_code: str | None = None
+    rotate_refresh: bool = True
+    refresh_error: str | None = None
+    revoke_status: int = 200
     lifetime: int = 3600
     clients: dict[str, dict[str, Any]] = field(default_factory=dict[str, dict[str, Any]])
     codes: dict[str, dict[str, Any]] = field(default_factory=dict[str, dict[str, Any]])
@@ -230,9 +236,21 @@ class FakeAuthority:
         if client is None:
             return web.json_response({"error": "invalid_client"}, status=401)
         if form.get("grant_type") == "refresh_token":
-            grant = self.refresh.pop(form.get("refresh_token", ""), None)
-            if grant is None or grant.revoked or grant.client != client:
+            if self.refresh_error == "transient":
+                return web.json_response({"error": "temporarily_unavailable"}, status=503)
+            given = form.get("refresh_token", "")
+            grant = self.refresh.get(given)
+            if (
+                self.refresh_error == "invalid_grant"
+                or grant is None
+                or grant.revoked
+                or grant.client != client
+                or form.get("resource") not in (None, grant.resource)
+            ):
                 return web.json_response({"error": "invalid_grant"}, status=400)
+            if not self.rotate_refresh:
+                return self._issued(grant, keep=given)
+            del self.refresh[given]
             return self._issued(grant)
         code = self.codes.get(form.get("code", ""))
         if self.refuse_code is not None:
@@ -248,24 +266,29 @@ class FakeAuthority:
             return web.json_response({"error": "invalid_target"}, status=400)
         return self._issued(Grant(client, code["scopes"], code["resource"]))
 
-    def _issued(self, grant: Grant) -> web.Response:
+    def _issued(self, grant: Grant, keep: str | None = None) -> web.Response:
+        """New tokens of ``grant``: a refresh token too, but when a refresh keeps ``keep``,
+        which its answer then names none of (RFC 6749, 6)."""
         access = "test-secret-access-" + secrets.token_hex(8)
-        refresh = "test-secret-refresh-" + secrets.token_hex(8)
-        self.access[access], self.refresh[refresh] = grant, grant
-        return web.json_response(
-            {
-                "access_token": access,
-                "token_type": "Bearer",
-                "expires_in": self.lifetime,
-                "refresh_token": refresh,
-                "scope": " ".join(grant.scopes),
-            }
-        )
+        self.access[access] = grant
+        issued: dict[str, Any] = {
+            "access_token": access,
+            "token_type": "Bearer",
+            "expires_in": self.lifetime,
+            "scope": " ".join(grant.scopes),
+        }
+        if keep is None:
+            refresh = "test-secret-refresh-" + secrets.token_hex(8)
+            self.refresh[refresh] = grant
+            issued["refresh_token"] = refresh
+        return web.json_response(issued)
 
     async def revoke(self, request: web.Request) -> web.Response:
         form = (await self._seen(request))["form"]
         if self._client(request, form) is None:
             return web.json_response({"error": "invalid_client"}, status=401)
+        if self.revoke_status != 200:
+            return web.json_response({"error": "unsupported_token_type"}, status=self.revoke_status)
         token = form.get("token", "")
         for kept in (self.access, self.refresh):
             if token in kept:

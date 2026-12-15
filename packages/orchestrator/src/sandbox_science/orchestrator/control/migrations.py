@@ -4683,8 +4683,10 @@ def _managed_connections(schema: Schema) -> None:
     """Version 103: the connections of the managed ``oauth`` servers
     (docs/specs/managed-connectors-and-skills.md, MC-51 to MC-60). One row a server, its
     revision moving one at a time and never deleted, with its connection's state and what
-    discovery found (``body``, never a token), and the client secret registration issued,
-    sealed to the registrar's key, while that registration stands (``secret``); and the
+    discovery found (``body``, never a token), the client secret registration issued,
+    sealed to the registrar's key, while that registration stands (``secret``), and the
+    grant's refresh token, sealed to the registrar's key, while the grant stands
+    (``refresh``, the owner's decision of 2026-12-15); and the
     connection attempts, one row each, kept: the SHA-256 of its ``state``, never the value,
     taken once; its PKCE verifier and, once its callback came, its authorization code,
     each sealed to the registrar's key and only ever cleared, once the exchange is over or
@@ -4699,6 +4701,7 @@ def _managed_connections(schema: Schema) -> None:
     revision INTEGER NOT NULL CHECK (revision BETWEEN 1 AND 999999999),
     body TEXT NOT NULL CHECK (json_valid(body) AND length(CAST(body AS BLOB)) <= 65536),
     secret TEXT CHECK ({sealed.format("secret")}),
+    refresh TEXT CHECK ({sealed.format("refresh")}),
     changed TEXT NOT NULL CHECK (length(changed) BETWEEN 1 AND 64)
 ) STRICT""",
         """CREATE TRIGGER managed_connections_forward BEFORE UPDATE ON managed_connections

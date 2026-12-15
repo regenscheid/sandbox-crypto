@@ -323,7 +323,9 @@ def connected_store(tmp_path: Path) -> Any:
                 code="test-secret-code-1", iss=REGISTRATION.issuer,
             )  # fmt: skip
             (job,) = connections.jobs(self.records).exchange
-            said = Exchanged(attempt=job.attempt, outcome="connected", scopes=scopes)
+            said = Exchanged(
+                attempt=job.attempt, outcome="connected", scopes=scopes, refresh=self.grant()
+            )
             connections.report(self.records, SERVER, said)
 
     store = Connected(tmp_path)

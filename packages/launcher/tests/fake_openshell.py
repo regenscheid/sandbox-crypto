@@ -46,20 +46,19 @@ when create ran. Each create is listed in the state's ``created`` with its drive
 is deleted. ``sandbox upload`` copies each file to ``uploads/<sandbox>/`` beside the state
 file.
 
-Gateway-managed refresh (OpenShell 0.1.12, as lab F21 found it): ``provider refresh
-configure`` keeps a provider credential's refresh in the state's ``refresh`` (its client
-ID and other plain material, the SHA-256 of each secret material it read from the
-environment, never a value, the expiry it was given, its status and an epoch that each
-configure moves); ``provider refresh status`` prints 0.1.12's table, its header in bold;
-``provider refresh rotate`` mints, moving the expiry by the state's ``refresh_lifetime``
-(3600 s by default), the provider's revision and its ``mints``, and prints "Rotation
-requested", or with ``refresh-parks`` in the behaviour parks it as ``reauthorize``
-(``refresh-rotate-fails`` makes it fail outright)
-(``oauth_invalid_grant``) and prints "Rotation request recorded", both exit 0;
-``provider refresh delete`` drops it; and ``provider update`` of a credential whose refresh
-is configured fails, as the gateway refuses it. ``provider list`` gives each configured
-credential's expiry in ``credential_expires_at_ms``. An auth sandbox's exec (``ss-auth-``)
-runs the program it is given here, with this process's environment.
+Stable placeholders and pushed tokens (OpenShell 0.1.12, as lab F22 found them):
+``provider profile lint`` and ``import`` refuse a credential with ``stable_placeholder:
+true`` and a refresh of the gateway's own (any ``refresh`` but ``strategy: external``), as
+0.1.12's lint does; a provider made from a profile with a stable credential keeps one
+placeholder across updates, any other's moving at each (``placeholder_epochs``);
+``provider update`` takes ``--credential-expires-at KEY=<RFC 3339, UTC>`` for a key it
+updates, which ``provider list`` gives in ``credential_expires_at_ms`` and the journal in a
+line of its own (``provider expiry``), and with ``--wait`` returns once the state's
+``apply_delay`` (seconds, none by default) has passed, the sandboxes' apply, which it notes
+in the state's ``applied_at`` (by provider, epoch seconds). ``provider create`` takes no
+expiry, as lab F22 gave one to ``update`` alone. An
+auth sandbox's exec (``ss-auth-``) runs the program it is given here, with this process's
+environment.
 
 A fetch sandbox's exec (``ss-fetch-``) runs the fetch program here, the state's
 ``fetch_repos`` mapping each URL to a local repository it reaches over ``file``, or writes
@@ -118,8 +117,11 @@ import subprocess
 import sys
 import time
 import uuid
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+import yaml
 
 from sandbox_science.contracts.openshell_version import OPENSHELL_VERSION_OUTPUT
 
@@ -190,6 +192,60 @@ def credential_keys(rest: list[str]) -> list[str] | None:
     if len(rest) % 2 or not rest or any(flag != "--credential" for flag in rest[::2]):
         return None
     return rest[1::2]
+
+
+def updated_keys(rest: list[str]) -> tuple[list[str], dict[str, int]] | None:
+    """An update's keys, of ``--credential KEY`` pairs, and their expiries in milliseconds,
+    of ``--credential-expires-at KEY=<RFC 3339, UTC>``, each for a key it updates; None if
+    ``rest`` is anything else."""
+    if len(rest) % 2 or not rest:
+        return None
+    keys: list[str] = []
+    expiries: dict[str, int] = {}
+    for flag, value in zip(rest[::2], rest[1::2], strict=True):
+        if flag == "--credential":
+            keys.append(value)
+        elif flag == "--credential-expires-at":
+            key, _, at = value.partition("=")
+            try:
+                moment = datetime.strptime(at, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
+            except ValueError:
+                return None
+            expiries[key] = int(moment.timestamp() * 1000)
+        else:
+            return None
+    if not keys or not set(expiries) <= set(keys):
+        return None
+    return keys, expiries
+
+
+def profile_refusal(text: str) -> str | None:
+    """Why 0.1.12's lint refuses a profile, of what this stand-in checks: a stable
+    placeholder with a refresh of the gateway's own (lab F22)."""
+    found = yaml.safe_load(text)
+    credentials = found.get("credentials") if isinstance(found, dict) else None
+    for credential in credentials if isinstance(credentials, list) else []:
+        if not isinstance(credential, dict) or credential.get("stable_placeholder") is not True:
+            continue
+        refresh = credential.get("refresh")
+        if refresh is not None and (
+            not isinstance(refresh, dict) or refresh.get("strategy") != "external"
+        ):
+            return (
+                "field=credentials.stable_placeholder stable_placeholder is incompatible with "
+                "gateway-managed credential refresh"
+            )
+    return None
+
+
+def stable(text: str) -> bool:
+    """Whether a profile declares a credential with ``stable_placeholder: true``."""
+    found = yaml.safe_load(text)
+    credentials = found.get("credentials") if isinstance(found, dict) else None
+    return any(
+        isinstance(credential, dict) and credential.get("stable_placeholder") is True
+        for credential in (credentials if isinstance(credentials, list) else [])
+    )
 
 
 def save(state: dict[str, Any]) -> None:
@@ -264,104 +320,6 @@ def auth(name: str, command: list[str]) -> None:
         sys.exit(1)
     _, isolated, flag, program, *hosts = command
     os.execv(sys.executable, [sys.executable, isolated, flag, program, *hosts])  # noqa: S606
-
-
-REFRESH_HEADER = (
-    "PROVIDER", "CREDENTIAL_KEY", "STRATEGY", "STATUS", "RECOVERY", "EXPIRES_AT",
-    "NEXT_REFRESH", "LAST_REFRESH", "FAILURE_CODE", "MATERIAL_SECRETS", "LAST_ERROR",
-)  # fmt: skip
-WIDTHS = (24, 28, 28, 24, 18, 20, 20, 20, 44, 32)
-
-
-def refresh(rest: list[str]) -> None:
-    """``provider refresh configure|status|rotate|delete``, as 0.1.12 has them."""
-    step, name, *options = rest
-    pairs = dict(zip(options[::2], options[1::2], strict=False))
-    key = pairs.get("--credential-key")
-    state = load()
-    configs = state.setdefault("refresh", {})
-    if name not in state["providers"]:
-        print(f"error: provider '{name}' not found", file=sys.stderr)
-        sys.exit(1)
-    if step == "configure":
-        material, secrets_ = {}, {}
-        for flag, value in zip(options[::2], options[1::2], strict=False):
-            if flag == "--material":
-                field, _, given = value.partition("=")
-                material[field] = given
-            elif flag == "--secret-material-env":
-                field, _, variable = value.partition("=")
-                given = os.environ.get(variable or field, "")
-                if not given:
-                    print(f"error: {variable or field} is not set", file=sys.stderr)
-                    sys.exit(1)
-                secrets_[field] = hashlib.sha256(given.encode()).hexdigest()
-        if "refresh-configure-fails" in behaviours():
-            print("error: the gateway refused the refresh configuration", file=sys.stderr)
-            sys.exit(1)
-        expires = pairs.get("--credential-expires-at")
-        # Each configure is a new authorization epoch, whether or not one was deleted.
-        epochs = state.setdefault("refresh_epochs", {})
-        epoch = epochs[name] = int(epochs.get(name, 0)) + 1
-        configs[name] = {
-            "key": key, "strategy": pairs.get("--strategy"), "material": material,
-            "secrets": secrets_, "expires_at_ms": int(expires) if expires else None,
-            "status": "configured", "recovery": None, "failure": None, "epoch": epoch,
-            "mints": 0,
-        }  # fmt: skip
-        save(state)
-        note(f"provider refresh configure {name} {key}")
-        print(f"\u2713 Configured refresh for {name} {key}")
-        return
-    found = configs.get(name)
-    if step == "status":
-        if found is None:
-            print(f"No refresh configurations found for provider '{name}'.")
-            return
-        expires = found.get("expires_at_ms")
-        shown = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(expires / 1000)) if expires else "-"
-        cells = (
-            name, found["key"], "oauth2_refresh_token", found["status"],
-            found.get("recovery") or "-", shown, "-", "-", found.get("failure") or "-", "-",
-        )  # fmt: skip
-        head = "  ".join(f"{h:<{w}}" for h, w in zip(REFRESH_HEADER, WIDTHS, strict=False))
-        print(f"\x1b[1m{head}  {REFRESH_HEADER[-1]}\x1b[0m")
-        print("  ".join(f"{c:<{w}}" for c, w in zip(cells, WIDTHS, strict=True)) + "  ")
-        return
-    if found is None or found["key"] != key:
-        print(f"No refresh config found for provider '{name}' credential '{key}'.")
-        if step == "delete":
-            return
-        sys.exit(1)
-    if step == "delete":
-        del configs[name]
-        save(state)
-        note(f"provider refresh delete {name} {key}")
-        print(f"\u2713 Deleted refresh config for {name} {key}")
-        return
-    if "refresh-rotate-fails" in behaviours():
-        print("error: the gateway could not mint from the refresh token", file=sys.stderr)
-        sys.exit(1)
-    if "refresh-parks" in behaviours():
-        found.update(status="reauthorization_required", recovery="reauthorize",
-                     failure="oauth_invalid_grant")  # fmt: skip
-        save(state)
-        note(f"provider refresh rotate {name} parked")
-        print(f"Rotation request recorded for {name} {key} (parked): grant no longer usable")
-        return
-    lifetime = float(state.get("refresh_lifetime", 3600))
-    expires_at = int((time.time() + lifetime) * 1000)
-    found.update(status="refreshed", recovery=None, failure=None, expires_at_ms=expires_at,
-                 mints=found["mints"] + 1)  # fmt: skip
-    revisions = state.setdefault("provider_revisions", {})
-    revisions[name] = revisions.get(name, 0) + 1
-    minted = f"minted-{name}-{found['epoch']}-{found['mints']}"
-    state.setdefault("provider_values", {}).setdefault(name, {})[key] = hashlib.sha256(
-        minted.encode()
-    ).hexdigest()
-    save(state)
-    note(f"provider refresh rotate {name} {key}")
-    print(f"\u2713 Rotation requested for {name} {key} (refreshed)")
 
 
 def uploads(name: str) -> Path:
@@ -707,6 +665,10 @@ match args:
             sys.exit(1)
         text = Path(profile).read_text()
         named = [line[3:].strip() for line in text.splitlines() if line.startswith("id:")]
+        if (refused := profile_refusal(text)) is not None:
+            shown = named[0] if named else "-"
+            print(f"error {profile} profile={shown} {refused}", file=sys.stderr)
+            sys.exit(1)
         if step == "import":
             state = load()
             found = named[0] if named else "cloudflare-access"
@@ -724,40 +686,53 @@ match args:
             print(f"error: provider {name} exists", file=sys.stderr)
             sys.exit(1)
         register(name, keys, f"create {kind}", kind)
-    case ["provider", "update", name, *rest, "--wait"] if (
-        keys := credential_keys(rest)
-    ) is not None:
+        # A credential its profile declares ``stable_placeholder: true`` keeps one
+        # placeholder across value-only updates; any other's changes at each update, and a
+        # running process keeps the old value (OpenShell's profiles documentation, "Keep an
+        # Externally Updated Placeholder Stable"; lab F21 on 0.1.12).
+        state = load()
+        state.setdefault("stable", {})[name] = stable(state.get("profile_files", {}).get(kind, ""))
+        state.setdefault("placeholder_epochs", {})[name] = 1
+        save(state)
+    case ["provider", "update", name, *rest, "--wait"] if (found := updated_keys(rest)) is not None:
+        keys, expiries = found
         if name not in load()["providers"]:
             sys.exit(1)
-        if load().get("refresh", {}).get(name, {}).get("key") in keys:
-            print("error: the credential's refresh is gateway-managed", file=sys.stderr)
-            sys.exit(1)
         register(name, keys, "update")
-    case ["provider", "refresh", "configure" | "status" | "rotate" | "delete", _, *_]:
-        refresh(args[2:])
+        if expiries:
+            note(f"provider expiry {name} {' '.join(sorted(expiries))}")
+        state = load()
+        if not state.get("stable", {}).get(name, False):
+            epochs = state.setdefault("placeholder_epochs", {})
+            epochs[name] = int(epochs.get(name, 1)) + 1
+        if expiries:
+            state.setdefault("expiries", {}).setdefault(name, {}).update(expiries)
+        save(state)
+        # --wait: until each sandbox applied it, at its settings poll (lab F22).
+        time.sleep(float(state.get("apply_delay", 0)))
+        state = load()
+        state.setdefault("applied_at", {})[name] = time.time()
+        save(state)
     case ["provider", "delete", *names] if names:
         state = load()
         for name in names:
             if name in state["providers"]:
                 state["providers"].remove(name)
-            for key in ("provider_types", "provider_values", "refresh"):
+            for key in ("provider_types", "provider_values", "stable", "placeholder_epochs",
+                        "expiries", "applied_at"):  # fmt: skip
                 state.get(key, {}).pop(name, None)
             note(f"provider delete {name}")
         save(state)
     case ["provider", "list", "-o", "json"]:
         state = load()
         types, revisions = state.get("provider_types", {}), state.get("provider_revisions", {})
-        refreshed = state.get("refresh", {})
+        expiries = state.get("expiries", {})
         providers = [
             {
                 "name": name,
                 "type": types.get(name, "cloudflare-access"),
                 **({"revision": str(revisions[name])} if name in revisions else {}),
-                **(
-                    {"credential_expires_at_ms": {refreshed[name]["key"]: expires}}
-                    if (expires := refreshed.get(name, {}).get("expires_at_ms"))
-                    else {}
-                ),
+                **({"credential_expires_at_ms": expiries[name]} if expiries.get(name) else {}),
             }
             for name in state["providers"]
         ]

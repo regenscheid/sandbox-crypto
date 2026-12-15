@@ -253,7 +253,8 @@ async def disconnect(request: web.Request) -> web.Response:
 
     def made() -> dict[str, object]:
         found = managed.disconnect_by_app(documents, actor, server, expected=asked.expected)
-        return {**found.model_dump(mode="json"), "upstream": f"Disconnected: {managed.UPSTREAM}."}
+        said = managed.upstream(found.revocation_endpoint)
+        return {**found.model_dump(mode="json"), "upstream": f"Disconnected: {said}."}
 
     return await json_response(request, made)
 

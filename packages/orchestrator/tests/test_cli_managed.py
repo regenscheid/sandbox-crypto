@@ -35,6 +35,15 @@ def _run(capsys: pytest.CaptureFixture[str], state: Path, *argv: str) -> tuple[i
     return status, json.loads(out) if status == 0 else None, err
 
 
+def _grant(key: Any, registration: Any) -> Any:
+    """A refresh token sealed as the auth job seals one: the exchange's report holds it."""
+    from sandbox_science.contracts.oauth import seal_value
+    from sandbox_science.contracts.sealing import new_write, sealed_now
+
+    bound = registration.bound(key.deployment, "notes", new_write(), "refresh_token", sealed_now())
+    return seal_value(sealing.public(key), bound, "test-secret-refresh-cli-0123")
+
+
 def _records(state: Path) -> ManagedRecords:
     return ManagedRecords(ControlStore(store_path(state)))
 
@@ -413,7 +422,8 @@ def test_connect_prints_the_authorization_url_and_waits_for_the_connection(
     from sandbox_science.orchestrator.managed import Actor, Server, connections
 
     records = _records(tmp_path)
-    record_key(tmp_path, sealing.public(sealing.generate("host-0123456789abcdef")))
+    key = sealing.generate("host-0123456789abcdef")
+    record_key(tmp_path, sealing.public(key))
     records.add(
         Actor(way="cli", name="andy"),
         "server",
@@ -467,7 +477,10 @@ def test_connect_prints_the_authorization_url_and_waits_for_the_connection(
                 records, admin, state, server="notes", code="test-secret-code-cli", claim=True
             )
             (exchange,) = connections.jobs(records).exchange
-            said = Exchanged(attempt=exchange.attempt, outcome="connected", scopes=("a",))
+            said = Exchanged(
+                attempt=exchange.attempt, outcome="connected", scopes=("a",),
+                refresh=_grant(key, exchange.registration),
+            )  # fmt: skip
             connections.report(records, "notes", said)
 
     monkeypatch.setattr(connections, "connect", recording)
@@ -502,7 +515,8 @@ def test_connect_wait_takes_the_address_the_browser_was_sent_back_to(tmp_path, c
     from sandbox_science.orchestrator.managed import Actor, Server, connections
 
     records = _records(tmp_path)
-    record_key(tmp_path, sealing.public(sealing.generate("host-0123456789abcdef")))
+    key = sealing.generate("host-0123456789abcdef")
+    record_key(tmp_path, sealing.public(key))
     records.add(
         Actor(way="cli", name="andy"),
         "server",
@@ -542,7 +556,10 @@ def test_connect_wait_takes_the_address_the_browser_was_sent_back_to(tmp_path, c
         step = connections.connection(records, "notes").connection.step
         if step == "exchanging":
             (exchange,) = connections.jobs(records).exchange
-            said = Exchanged(attempt=exchange.attempt, outcome="connected", scopes=("a",))
+            said = Exchanged(
+                attempt=exchange.attempt, outcome="connected", scopes=("a",),
+                refresh=_grant(key, exchange.registration),
+            )  # fmt: skip
             connections.report(records, "notes", said)
             return None
         state = parse_qs(urlsplit(started[-1]).query)["state"][0]

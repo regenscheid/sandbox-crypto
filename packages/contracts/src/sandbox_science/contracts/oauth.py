@@ -4,27 +4,30 @@ MC-51 to MC-60): what is sealed for it, what control gives the registrar to do, 
 the registrar reports back.
 
 - **Sealed.** A connection attempt's PKCE verifier and, once its callback arrives, its
-  authorization code, and a client secret registration issued, are each sealed to the
-  registrar's key (``seal_value``) with the construction of ``sealing``, under a label of
-  their own (``LABEL``), so that no such envelope opens as a credential's or the other way
-  round. The associated data (``OAuthBound.associated_data``) binds the deployment, the
-  server, the attempt's or the registration's ID, what it is (``kind``), when it was sealed,
-  and the authorization server's issuer, token and revocation endpoints, the client ID, the
-  redirect URI and the resource the value is for: a control that hands the registrar
-  another token or revocation endpoint, client or redirect URI than the one the value was
-  sealed for gets nothing opened, so that no value or token goes where its registration
-  did not say. The plaintext is the value as UTF-8, a printable ASCII string.
+  authorization code, a client secret registration issued, and the grant's refresh token
+  (the owner's decision of 2026-12-15: the registrar refreshes and revokes), are each
+  sealed to the registrar's key (``seal_value``) with the construction of ``sealing``,
+  under a label of their own (``LABEL``), so that no such envelope opens as a credential's
+  or the other way round. The associated data (``OAuthBound.associated_data``) binds the
+  deployment, the server, the attempt's, the registration's or the grant's ID, what it is
+  (``kind``), when it was sealed, and the authorization server's issuer, token and
+  revocation endpoints, the client ID, the redirect URI and the resource the value is for:
+  a control that hands the registrar another token or revocation endpoint, client or
+  redirect URI than the one the value was sealed for gets nothing opened, so that no value
+  or token goes where its registration did not say. The plaintext is the value as UTF-8,
+  a printable ASCII string.
 - **Asked** (``GET /managed/connections``, ``ManagedConnections``): discoveries and
   registrations (``DiscoveryJob``), exchanges of an attempt whose callback arrived
-  (``ExchangeJob``), the deletion of a disconnected server's refresh configuration
-  (``Unrefresh``), and the connected servers the registrar watches (``Watched``).
+  (``ExchangeJob``), the revocation of a disconnected server's grant (``Revoke``), and the
+  connected servers the registrar refreshes (``Watched``), each with its sealed refresh
+  token.
 - **Reported** (``POST /managed/connections/{server}``, ``ConnectionReport``): what
-  discovery found (``Discovered``), the exchange's outcome (``Exchanged``), what the
-  gateway's refresh status says (``Refreshed``), and a refresh configuration deleted
-  (``Unrefreshed``). No report holds a token, a code, a verifier or a client secret but
-  sealed; a reason names none.
+  discovery found (``Discovered``), the exchange's outcome (``Exchanged``), a refresh's
+  (``Refreshed``), and a revocation's (``Revoked``). No report holds a token, a code, a
+  verifier or a client secret but sealed; a reason names none.
 - **Calls** (``POST /managed/connections/{server}/calls``): the registrar's pause of new
-  calls to a server's connectors for a quiet-moment rotation (MC-57), and its end.
+  calls to a server's connectors for a quiet-moment refresh or a revocation (MC-57), and
+  its end.
 """
 
 from __future__ import annotations
@@ -169,11 +172,7 @@ AuthMethod = Literal["none", "client_secret_basic", "client_secret_post"]
 """How the client authenticates at the token endpoint (RFC 7591, ``none`` preferred)."""
 Host = Annotated[str, StringConstraints(pattern=r"^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$")]
 Reason = Annotated[str, StringConstraints(max_length=_REASON)]
-Token = Annotated[str, StringConstraints(pattern=r"^[a-z0-9_-]{1,64}$")]
-"""A word of the gateway's refresh status (``refreshed``, ``oauth_invalid_grant``)."""
-Recovery = Literal["retry", "reauthorize", "fix_configuration", "investigate"]
-"""The gateway's recovery action for a failed refresh (OpenShell 0.1.12)."""
-Kind = Literal["verifier", "code", "client_secret"]
+Kind = Literal["verifier", "code", "client_secret", "refresh_token"]
 
 
 class OAuthBound(Contract):
@@ -333,6 +332,9 @@ class ExchangeJob(Contract):
     code: Envelope
     secret: Envelope | None = None
     until: Millis
+    refresh: Envelope | None = None
+    """For a reconnect, the live grant's sealed refresh token: revoked once the new grant is
+    installed."""
 
     @model_validator(mode="after")
     def _secret(self) -> Self:
@@ -341,20 +343,31 @@ class ExchangeJob(Contract):
         return self
 
 
-class Unrefresh(Contract):
-    """A disconnected server's refresh configuration to delete (MC-59)."""
+class Revoke(Contract):
+    """A disconnected server's grant to revoke (MC-59): its sealed refresh token, with the
+    registration and client secret it was issued under; none when it holds no grant (an
+    exchange that never stored one), which is said so."""
 
     server: ServerName
     provider: ProviderName
+    registration: Registration | None = None
+    refresh: Envelope | None = None
+    secret: Envelope | None = None
 
 
 class Watched(Contract):
-    """A connected server whose refresh the registrar watches (MC-57, MC-58), with
-    ``rotate`` when a call was answered 401 since its last rotation."""
+    """A connected server whose access token the registrar refreshes (MC-57, MC-58): the
+    grant's sealed refresh token, with the registration and client secret it was issued
+    under, the access token's expiry, and ``rotate`` when a call was answered 401 since its
+    last refresh."""
 
     server: ServerName
     provider: ProviderName
     rotate: bool = False
+    registration: Registration
+    refresh: Envelope
+    secret: Envelope | None = None
+    expires_at: Millis | None = None
 
 
 class ManagedConnections(Contract):
@@ -362,7 +375,7 @@ class ManagedConnections(Contract):
 
     discover: tuple[DiscoveryJob, ...] = Field(default=(), max_length=MAX_JOBS)
     exchange: tuple[ExchangeJob, ...] = Field(default=(), max_length=MAX_JOBS)
-    unrefresh: tuple[Unrefresh, ...] = Field(default=(), max_length=MAX_JOBS)
+    revoke: tuple[Revoke, ...] = Field(default=(), max_length=MAX_JOBS)
     watch: tuple[Watched, ...] = Field(default=(), max_length=MAX_JOBS)
 
 
@@ -391,13 +404,18 @@ class Discovered(Contract):
         return self
 
 
+Revocation = Literal["revoked", "failed", "not_named"]
+"""What came of an RFC 7009 revocation: done, refused or unreached, or not made since the
+authorization server names no revocation endpoint this may reach."""
+
+
 class Exchanged(Contract):
-    """An exchange's outcome: connected, with the scopes granted and the access token's
-    expiry; or failed, with why, whether the client was refused (``invalid_client``: the
-    next connect registers anew), when tokens were issued and could not be handed to the
-    gateway, whether they were revoked, and whether the old grant's refresh was replaced
-    all the same (``replaced``: a reconnect's new epoch, whose rotation failed), which
-    leaves the connection needing a reconnect and its connectors attached again."""
+    """An exchange's outcome: connected, with the scopes granted, the access token's
+    expiry, the new grant's refresh token sealed in the job (``refresh``), and, for a
+    reconnect, what came of revoking the old grant's once the new one was installed
+    (``revoked_old``); or failed, with why, whether the client was refused
+    (``invalid_client``: the next connect registers anew), and, when tokens were issued and
+    could not be installed, whether they were revoked."""
 
     kind: Literal["exchanged"] = "exchanged"
     attempt: WriteId
@@ -406,32 +424,59 @@ class Exchanged(Contract):
     expires_at: Millis | None = None
     reason: Reason = ""
     refused_client: bool = False
-    revoked: Literal["revoked", "failed", "not_named"] | None = None
-    replaced: bool = False
+    revoked: Revocation | None = None
+    refresh: Envelope | None = None
+    revoked_old: Revocation | None = None
+
+    @model_validator(mode="after")
+    def _grant(self) -> Self:
+        if (self.outcome == "connected") != (self.refresh is not None):
+            raise ValueError("a connected exchange, and only one, holds its sealed refresh token")
+        return self
+
+
+RefreshFailure = Literal["invalid_grant", "invalid_client", "transient", "provider_missing"]
+"""Why a refresh failed: the grant refused (revoked, expired: a reconnect), the client
+refused (a reconnect, registering anew), trouble that passes (tried again in the window),
+or the server's provider gone from the gateway, or of another profile than the
+registrar's, onto whose ordinary credential no token is pushed (a reconnect)."""
 
 
 class Refreshed(Contract):
-    """The gateway's refresh status of a connected server's access token as the registrar
-    read it (``provider refresh status``, ``provider list``), after a rotation if it made
-    one: never a token."""
+    """The registrar's refresh of a connected server's access token (MC-57): refreshed,
+    with the new token's expiry, the scopes the answer names, and the refresh token it
+    issued in place of the old, sealed in the job (``refresh``; none when it kept the old);
+    or failed, with why. ``spent`` names the sealed refresh token it was made with (its
+    write), which control checks is the one it holds. Never a token."""
 
     kind: Literal["refresh"] = "refresh"
-    status: Token | None = None
-    recovery: Recovery | None = None
-    failure: Token | None = None
+    outcome: Literal["refreshed", "failed"]
+    spent: WriteId
+    failure: RefreshFailure | None = None
+    refresh: Envelope | None = None
     expires_at: Millis | None = None
-    rotated: bool = False
+    scopes: Scopes | None = None
+    reason: Reason = ""
+
+    @model_validator(mode="after")
+    def _shape(self) -> Self:
+        if (self.outcome == "failed") != (self.failure is not None):
+            raise ValueError("a failed refresh, and only one, says why")
+        return self
+
+
+class Revoked(Contract):
+    """What came of a disconnected server's revocation (MC-59): its grant revoked, the
+    revocation refused or unreached, none made since the authorization server names no
+    revocation endpoint, or none to make (``none``: it held no grant)."""
+
+    kind: Literal["revoked"] = "revoked"
+    outcome: Literal["revoked", "failed", "not_named", "none"]
     reason: Reason = ""
 
 
-class Unrefreshed(Contract):
-    """A disconnected server's refresh configuration deleted (MC-59)."""
-
-    kind: Literal["unrefreshed"] = "unrefreshed"
-
-
 type ConnectionReport = Annotated[
-    Discovered | Exchanged | Refreshed | Unrefreshed, Field(discriminator="kind")
+    Discovered | Exchanged | Refreshed | Revoked, Field(discriminator="kind")
 ]
 
 

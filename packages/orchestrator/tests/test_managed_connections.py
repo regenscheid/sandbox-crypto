@@ -24,10 +24,11 @@ from sandbox_science.contracts.oauth import (
     Exchanged,
     Refreshed,
     Registration,
-    Unrefreshed,
+    Revoked,
     open_value,
     seal_value,
 )
+from sandbox_science.contracts.sealing import new_write, sealed_now
 from sandbox_science.orchestrator.control import ControlError, ControlStore
 from sandbox_science.orchestrator.control.store import store_path
 from sandbox_science.orchestrator.managed import (
@@ -50,6 +51,7 @@ BINDING = "test-binding-" + "b" * 31
 """The browser session that began an attempt in the app: only it completes it."""
 URL = "https://mcp.example.test/mcp"
 CODE = "test-secret-code-0123456789"
+REFRESH = "test-secret-refresh-0123456789"
 REGISTRATION = Registration(
     issuer="https://auth.example.test",
     authorization_endpoint="https://auth.example.test/authorize?tenant=t1",
@@ -110,8 +112,25 @@ class Store:
         (job,) = managed.jobs(self.records).exchange  # as the registrar asks it
         attempt = made.shown.connection.attempt
         assert job.attempt == attempt
-        said = Exchanged(attempt=job.attempt, outcome="connected", scopes=scopes, expires_at=10**13)
+        said = Exchanged(
+            attempt=job.attempt, outcome="connected", scopes=scopes, expires_at=10**13,
+            refresh=self.grant(),
+        )  # fmt: skip
         return managed.report(self.records, "notes", said)
+
+    def grant(
+        self, value: str = REFRESH, registration: Registration = REGISTRATION
+    ) -> sealing.Envelope:
+        """A refresh token sealed as the job seals one, for ``registration``."""
+        bound = registration.bound(
+            self.key.deployment, "notes", new_write(), "refresh_token", sealed_now()
+        )
+        return seal_value(sealing.public(self.key), bound, value)
+
+    def held(self) -> str:
+        """The write of the refresh token control holds, which a refresh names."""
+        held = self.rows("managed_connections")[0]["refresh"]
+        return sealing.Envelope.model_validate_json(held).write
 
     def rows(self, table: str) -> list[sqlite3.Row]:
         with sqlite3.connect(store_path(self.state)) as db:
@@ -377,16 +396,31 @@ def test_the_exchange_job_carries_the_sealed_values_and_its_report_clears_them(
         managed.report(
             store.records,
             "notes",
-            Exchanged(attempt="f" * 32, outcome="connected", scopes=("notes:read",)),
-        )
+            Exchanged(
+                attempt="f" * 32, outcome="connected", scopes=("notes:read",),
+                refresh=store.grant(),
+            ),
+        )  # fmt: skip
     attempt = made.shown.connection.attempt
     assert attempt is not None
-    said = Exchanged(attempt=attempt, outcome="connected", scopes=("notes:read",), expires_at=1)
+    sealed = store.grant()
+    said = Exchanged(
+        attempt=attempt, outcome="connected", scopes=("notes:read",), expires_at=1,
+        refresh=sealed,
+    )  # fmt: skip
     found = managed.report(store.records, "notes", said).connection
     assert (found.state, found.scopes, found.expires_at) == ("connected", ("notes:read",), 1)
     (row,) = store.rows("managed_attempts")
     assert (row["outcome"], row["verifier"], row["code"]) == ("done", None, None)
     assert managed.jobs(store.records).exchange == ()
+    # The grant's refresh token is kept sealed, and handed to the registrar to refresh with.
+    (kept,) = store.rows("managed_connections")
+    assert sealing.Envelope.model_validate_json(kept["refresh"]) == sealed
+    assert REFRESH not in json.dumps(dict(kept))
+    (watched,) = managed.jobs(store.records).watch
+    assert (watched.refresh, watched.registration, watched.expires_at) == (
+        sealed, REGISTRATION, 1,
+    )  # fmt: skip
     # Served to the owners as a bearer token in Authorization, from ss-mcp-notes.
     store.records.add(OPERATOR, "project", "crypto", Project())
     store.records.add(OPERATOR, "assignment", "crypto/notes", Assignment())
@@ -514,7 +548,7 @@ def test_a_server_cannot_block_a_reconnect_with_the_scopes_it_asks(store: Store)
     assert len(query["scope"].split()) == 32
 
 
-def test_a_401_asks_one_rotation_and_a_rotation_that_fails_is_reconnect_needed(
+def test_a_401_asks_one_refresh_and_a_refresh_refused_is_reconnect_needed(
     store: Store,
 ) -> None:
     store.registered()
@@ -526,25 +560,34 @@ def test_a_401_asks_one_rotation_and_a_rotation_that_fails_is_reconnect_needed(
     assert (
         len([e for e in store.records.events(name="notes") if e.operation == "unauthorized"]) == 1
     )
-    said = Refreshed(status="refreshed", rotated=True, reason="its rotation failed: boom")
+    said = Refreshed(
+        spent=store.held(),
+        outcome="failed",
+        failure="invalid_grant",
+        reason="the grant was refused",
+    )
     found = managed.report(store.records, "notes", said).connection
     assert found.state == "reconnect_needed"
     assert not any(job.rotate for job in managed.jobs(store.records).watch)
 
 
-def test_401s_are_bounded_and_one_after_their_rotation_is_reconnect_needed(
+def test_401s_are_bounded_and_one_after_their_refresh_is_reconnect_needed(
     store: Store,
 ) -> None:
-    """Review M3: a 401 asks a rotation no more often than ``ROTATE_GAP_SECONDS``, from any
-    project; and after a rotation a 401 asked was made, one more within
-    ``UNAUTHORIZED_SECONDS`` is ``reconnect_needed`` rather than another rotation."""
+    """Review M3: a 401 asks a refresh no more often than ``ROTATE_GAP_SECONDS``, from any
+    project; and after a refresh a 401 asked was made, one more within
+    ``UNAUTHORIZED_SECONDS`` is ``reconnect_needed`` rather than another refresh."""
     store.registered()
     store.exchanged()
     managed.trouble(store.control, "crypto", "notes", "unauthorized")
-    managed.report(store.records, "notes", Refreshed(status="refreshed", rotated=True))
+    managed.report(
+        store.records,
+        "notes",
+        Refreshed(spent=store.held(), outcome="refreshed", expires_at=10**13),
+    )
     assert not any(job.rotate for job in managed.jobs(store.records).watch)
     assert store.connection().connection.state == "connected"
-    # The new token is refused too: no rotation again, but a person's reconnect.
+    # The new token is refused too: no refresh again, but a person's reconnect.
     managed.trouble(store.control, "other", "notes", "unauthorized")
     found = store.connection().connection
     assert found.state == "reconnect_needed"
@@ -554,19 +597,20 @@ def test_401s_are_bounded_and_one_after_their_rotation_is_reconnect_needed(
     assert [e.detail["project"] for e in events] == ["other", "crypto"]  # newest first
 
 
-def test_a_401_asks_no_rotation_within_the_gap_of_the_last_it_asked(tmp_path: Path) -> None:
+def test_a_401_asks_no_refresh_within_the_gap_of_the_last_it_asked(tmp_path: Path) -> None:
     store = Store(tmp_path)
     store.registered()
     store.exchanged()
     managed.trouble(store.control, "crypto", "notes", "unauthorized")
-    # The registrar could not rotate yet (its calls stayed in flight): it reports no
-    # rotation, the 401's request stands, and another 401 asks nothing more.
-    managed.report(store.records, "notes", Refreshed(status="refreshed"))
+    # The registrar could not refresh yet (its calls stayed in flight): the 401's request
+    # stands, and another 401 asks nothing more.
     managed.trouble(store.control, "crypto", "notes", "unauthorized")
     assert [job.rotate for job in managed.jobs(store.records).watch] == [True]
-    # A rotation that the registrar made of its own (its window), not for the 401, and a
-    # 401 after it, within the gap of the one that asked: nothing more is asked.
-    managed.report(store.records, "notes", Refreshed(status="refreshed", rotated=True))
+    managed.report(
+        store.records,
+        "notes",
+        Refreshed(spent=store.held(), outcome="refreshed", expires_at=10**13),
+    )
     with store.control.write() as tx:
         body = managed.stored(tx.sql, "notes")[1]
         assert body.rotated_for_401 is not None
@@ -576,33 +620,136 @@ def test_a_401_asks_no_rotation_within_the_gap_of_the_last_it_asked(tmp_path: Pa
             "UPDATE managed_connections SET revision=revision+1, body=? WHERE server='notes'",
             (cleared.model_dump_json(),),
         )
+    # A 401 after it, within the gap of the one that asked: nothing more is asked.
     managed.trouble(store.control, "crypto", "notes", "unauthorized")
     assert [job.rotate for job in managed.jobs(store.records).watch] == [False]
 
 
-def test_a_parked_refresh_is_reconnect_needed_and_a_healthy_one_clears_it(store: Store) -> None:
+def test_a_refresh_keeps_its_rotated_token_sealed_and_says_a_failure(store: Store) -> None:
+    """MC-57, option C: a refresh moves the expiry with no event, and a refresh token the
+    server issued in place of the old overwrites it, sealed; a failure that passes is kept
+    and shown, said once; one that only a reconnect mends is ``reconnect_needed``, which no
+    later refresh clears."""
     store.registered()
     store.exchanged()
-    parked = Refreshed(
-        status="reauthorization_required", recovery="reauthorize", failure="oauth_invalid_grant"
-    )
-    found = managed.report(store.records, "notes", parked).connection
-    assert found.state == "reconnect_needed"
-    (event,) = [e for e in store.records.events(name="notes") if e.operation == "refresh_failed"]
-    assert event.detail["failure"] == "oauth_invalid_grant"
-    revision = store.connection().revision
-    managed.report(store.records, "notes", parked)  # said already: nothing
-    assert store.connection().revision == revision
-    healthy = managed.report(store.records, "notes", Refreshed(status="refreshed", expires_at=5))
-    assert (healthy.connection.state, healthy.connection.expires_at) == ("connected", 5)
-    # An expiry that moves, at every mint, changes no event.
     count = len(store.records.events(name="notes"))
-    managed.report(store.records, "notes", Refreshed(status="refreshed", expires_at=6))
+    rotated = store.grant("test-secret-refresh-rotated-01")
+    found = managed.report(
+        store.records,
+        "notes",
+        Refreshed(spent=store.held(), outcome="refreshed", expires_at=5, refresh=rotated),
+    ).connection
+    assert (found.state, found.expires_at) == ("connected", 5)
+    assert found.refreshed_at is not None
     assert len(store.records.events(name="notes")) == count
+    (row,) = store.rows("managed_connections")
+    assert sealing.Envelope.model_validate_json(row["refresh"]) == rotated
+    (watched,) = managed.jobs(store.records).watch
+    assert watched.refresh == rotated
+    managed.report(
+        store.records, "notes", Refreshed(spent=store.held(), outcome="refreshed", expires_at=6)
+    )
     assert store.connection().connection.expires_at == 6
+    (row,) = store.rows("managed_connections")
+    assert sealing.Envelope.model_validate_json(row["refresh"]) == rotated  # kept the old
+    passing = Refreshed(
+        spent=store.held(), outcome="failed", failure="transient", reason="HTTP 503"
+    )
+    found = managed.report(store.records, "notes", passing).connection
+    assert (found.state, found.refresh_failure) == ("connected", "HTTP 503")
+    revision = store.connection().revision
+    managed.report(store.records, "notes", passing)  # said already: nothing
+    assert store.connection().revision == revision
+    refused = Refreshed(
+        spent=store.held(), outcome="failed", failure="invalid_client", reason="invalid_client"
+    )
+    found = managed.report(store.records, "notes", refused).connection
+    assert (found.state, found.refused_client) == ("reconnect_needed", True)
+    refusals = [
+        e
+        for e in store.records.events(name="notes")
+        if e.operation == "refresh_failed" and e.detail["failure"] == "invalid_client"
+    ]
+    assert len(refusals) == 1
+    found = managed.report(
+        store.records, "notes", Refreshed(spent=store.held(), outcome="refreshed", expires_at=7)
+    )
+    assert found.connection.state == "reconnect_needed"
 
 
-def test_a_disconnect_holds_the_provider_until_its_refresh_is_deleted(store: Store) -> None:
+def test_no_refresh_is_asked_of_a_connection_a_reconnect_mends_or_is_making_anew(
+    store: Store,
+) -> None:
+    """One whose reconnect is exchanging is not watched: the poll that installs the new
+    grant revokes this one, which a refresh in the same poll would spend with the old token.
+    Nor is one that needs reconnecting, which no refresh mends: past its expiry each poll
+    would ask one, in Kubernetes from an auth sandbox of its own."""
+    store.registered()
+    store.exchanged()
+    assert [job.server for job in managed.jobs(store.records).watch] == ["notes"]
+    _, query = store.attempt()
+    managed.callback(
+        store.records, ADMIN, query["state"], server="notes", binding=BINDING, code=CODE,
+        iss=REGISTRATION.issuer,
+    )  # fmt: skip
+    jobs = managed.jobs(store.records)
+    assert [job.server for job in jobs.exchange] == ["notes"]
+    assert jobs.watch == ()
+    (job,) = jobs.exchange
+    said = Exchanged(
+        attempt=job.attempt, outcome="connected", scopes=("notes:read",), expires_at=10**13,
+        refresh=store.grant(),
+    )  # fmt: skip
+    managed.report(store.records, "notes", said)
+    assert [job.server for job in managed.jobs(store.records).watch] == ["notes"]
+    refused = Refreshed(
+        spent=store.held(), outcome="failed", failure="invalid_grant", reason="refused"
+    )
+    found = managed.report(store.records, "notes", refused).connection
+    assert (found.state, found.step) == ("reconnect_needed", None)
+    assert managed.jobs(store.records).watch == ()
+
+
+def test_a_refresh_made_with_a_token_no_longer_held_changes_nothing(store: Store) -> None:
+    """A refresh report names the refresh token it was made with: one control no longer
+    holds (a reconnect's grant since, or a rotation's) is refused, and changes nothing."""
+    store.registered()
+    store.exchanged()
+    before = store.connection()
+    stale = Refreshed(spent=new_write(), outcome="failed", failure="invalid_grant", reason="no")
+    with pytest.raises(ControlError, match="no longer holds"):
+        managed.report(store.records, "notes", stale)
+    after = store.connection()
+    assert (after.revision, after.connection.state) == (before.revision, "connected")
+
+
+def test_a_refresh_made_as_a_disconnect_came_gives_its_token_to_the_revocation(
+    store: Store,
+) -> None:
+    """The server may have spent the token the revocation was to be given: the one it
+    issued in its place is kept for the revocation, the connection disconnecting still."""
+    store.registered()
+    store.exchanged()
+    spent = store.held()
+    managed.disconnect(store.records, ADMIN, "notes", expected=store.connection().revision)
+    rotated = store.grant("test-secret-refresh-rotated-02")
+    found = managed.report(
+        store.records, "notes",
+        Refreshed(spent=spent, outcome="refreshed", expires_at=5, refresh=rotated),
+    ).connection  # fmt: skip
+    assert (found.state, found.step) == ("awaiting_connection", "disconnecting")
+    (job,) = managed.jobs(store.records).revoke
+    assert job.refresh == rotated
+    kept = Refreshed(spent=rotated.write, outcome="refreshed", expires_at=6)
+    with pytest.raises(ControlError, match="not connected"):
+        managed.report(store.records, "notes", kept)
+
+
+def test_a_disconnect_revokes_the_grant_before_the_provider_goes(store: Store) -> None:
+    """MC-59, option C: a disconnect holds the server back at once and asks the registrar
+    to revoke its grant, with the registration and client secret it was issued under; the
+    outcome is kept and shown, the sealed refresh token overwritten, and the provider then
+    listed for deletion."""
     store.registered()
     store.exchanged()
     with store.control.read() as tx:
@@ -612,13 +759,43 @@ def test_a_disconnect_holds_the_provider_until_its_refresh_is_deleted(store: Sto
     assert made.revocation_endpoint == REGISTRATION.revocation_endpoint
     assert store.records.record("server", "notes").state == "awaiting_connection"
     jobs = managed.jobs(store.records)
-    assert [job.provider for job in jobs.unrefresh] == ["ss-mcp-notes"]
+    (job,) = jobs.revoke
+    assert (job.provider, job.registration, job.refresh) == (
+        "ss-mcp-notes", REGISTRATION, sealing.Envelope.model_validate_json(
+            store.rows("managed_connections")[0]["refresh"]
+        ),
+    )  # fmt: skip
     assert jobs.watch == ()
     assert pending(store.records).removed == ()
-    managed.report(store.records, "notes", Unrefreshed())
+    found = managed.report(store.records, "notes", Revoked(outcome="revoked")).connection
+    assert found.revocation == "revoked at the authorization server (RFC 7009)"
+    assert found.step is None
+    (row,) = store.rows("managed_connections")
+    assert row["refresh"] is None
+    assert found.registration == REGISTRATION  # kept: a later connect needs no discovery
     assert [gone.provider for gone in pending(store.records).removed] == ["ss-mcp-notes"]
     with pytest.raises(ControlError, match="not being disconnected"):
-        managed.report(store.records, "notes", Unrefreshed())
+        managed.report(store.records, "notes", Revoked(outcome="revoked"))
+
+
+@pytest.mark.parametrize(
+    ("said", "shown"),
+    [
+        (Revoked(outcome="not_named"), "names no revocation endpoint"),
+        (Revoked(outcome="failed", reason="HTTP 400"), "not revoked: HTTP 400"),
+        (Revoked(outcome="none"), "no grant was held"),
+    ],
+)
+def test_a_revocation_not_made_is_said_never_silent(
+    store: Store, said: Revoked, shown: str
+) -> None:
+    store.registered()
+    store.exchanged()
+    managed.disconnect(store.records, ADMIN, "notes", expected=store.connection().revision)
+    found = managed.report(store.records, "notes", said).connection
+    assert shown in (found.revocation or "")
+    (event,) = [e for e in store.records.events(name="notes") if e.operation == "disconnected"]
+    assert event.detail["revocation"] == said.outcome
 
 
 def test_a_removed_servers_connection_is_disconnected(store: Store) -> None:
@@ -626,8 +803,9 @@ def test_a_removed_servers_connection_is_disconnected(store: Store) -> None:
     store.exchanged()
     record = store.records.record("server", "notes")
     store.records.remove(OPERATOR, "server", "notes", expected=record.revision)
-    (job,) = managed.jobs(store.records).unrefresh
-    assert job.provider == "ss-mcp-notes"
+    (job,) = managed.jobs(store.records).revoke
+    assert (job.provider, job.registration) == ("ss-mcp-notes", REGISTRATION)
+    assert job.refresh is not None  # revoked as a disconnect's grant (MC-45)
     assert store.connection is not None
     with pytest.raises(ControlError, match="no server"):
         managed.connection(store.records, "notes")
@@ -786,8 +964,9 @@ def test_a_server_whose_url_changes_loses_its_connection_and_registration_at_onc
     store: Store,
 ) -> None:
     """Review M1: a connection is for the URL its registration was made for; a record
-    naming another is retired in the same change, held back from every project, its
-    refresh configuration deleted, and the next connect discovers anew for the new URL."""
+    naming another is retired in the same change, held back from every project, its grant
+    revoked with the registration it was issued under, which nothing else takes, and the
+    next connect discovers anew for the new URL."""
     store.registered()
     store.exchanged()
     store.records.add(OPERATOR, "project", "crypto", Project())
@@ -797,17 +976,21 @@ def test_a_server_whose_url_changes_loses_its_connection_and_registration_at_onc
     moved = Server(url="https://other.example.test/mcp", auth="oauth")
     store.records.change(ADMIN, "server", "notes", moved, expected=record.revision)
     found = store.connection().connection
-    assert (found.state, found.step, found.registration) == (
+    assert (found.state, found.step, found.made_for) == (
         "awaiting_connection", "disconnecting", None,
     )  # fmt: skip
     assert "URL changed" in (found.reason or "")
     assert "notes" not in view(store.control, ["crypto"]).served.servers
     jobs = managed.jobs(store.records)
-    assert [job.server for job in jobs.unrefresh] == ["notes"]
+    (job,) = jobs.revoke
+    assert (job.server, job.registration) == ("notes", REGISTRATION)
     assert jobs.watch == ()
     with store.control.read() as tx:
-        assert uses(tx.sql, "notes")  # the provider waits for its refresh's deletion
-    managed.report(store.records, "notes", Unrefreshed())
+        assert uses(tx.sql, "notes")  # the provider waits for its grant's revocation
+    found = managed.report(store.records, "notes", Revoked(outcome="revoked")).connection
+    assert found.registration is None
+    (row,) = store.rows("managed_connections")
+    assert (row["secret"], row["refresh"]) == (None, None)
     made = managed.connect(
         store.records, ADMIN, "notes", expected=store.connection().revision, origin=ORIGIN,
         binding=BINDING,
@@ -820,9 +1003,9 @@ def test_a_server_whose_url_changes_loses_its_connection_and_registration_at_onc
 def test_a_server_removed_and_added_again_takes_nothing_of_its_old_registration(
     store: Store,
 ) -> None:
-    """Review M1 and L2: a removed server's registration and sealed client secret are
-    dropped, its secret overwritten, and its provider is deleted only after its refresh
-    configuration (MC-59); added again, it discovers anew."""
+    """Review M1 and L2: a removed server's grant is revoked with the registration and
+    client secret it was issued under, which nothing else takes; then both are dropped, the
+    secrets overwritten, and its provider deleted (MC-59); added again, it discovers anew."""
     confidential = REGISTRATION.model_copy(update={"auth_method": "client_secret_basic"})
     made = managed.connect(
         store.records, ADMIN, "notes", expected=0, origin=ORIGIN, binding=BINDING
@@ -841,16 +1024,26 @@ def test_a_server_removed_and_added_again_takes_nothing_of_its_old_registration(
     record = store.records.record("server", "notes")
     gone = store.records.remove(OPERATOR, "server", "notes", expected=record.revision)
     (row,) = store.rows("managed_connections")
-    assert row["secret"] is None
     body = managed.Connection.model_validate_json(row["body"])
-    assert (body.registration, body.step) == (None, "disconnecting")
+    assert (body.step, body.made_for) == ("disconnecting", None)
+    (job,) = managed.jobs(store.records).revoke
+    assert (job.registration, job.secret) == (confidential, sealed)  # revoked with its client
     with store.control.read() as tx:
-        assert uses(tx.sql, "notes")  # MC-59: the refresh configuration first
-    # Added again before the registrar's deletion: nothing of the old registration serves it.
+        assert uses(tx.sql, "notes")  # MC-59: the grant first
+    # Added again before the registrar's revocation: nothing of the old registration serves
+    # it, and a connect waits for the revocation.
     store.records.add(
         OPERATOR, "server", "notes", Server(url=URL, auth="oauth"), expected=gone.revision
     )
-    managed.report(store.records, "notes", Unrefreshed())
+    with pytest.raises(ControlError, match="disconnecting is under way"):
+        managed.connect(
+            store.records, ADMIN, "notes", expected=store.connection().revision, origin=ORIGIN,
+            binding=BINDING,
+        )  # fmt: skip
+    managed.report(store.records, "notes", Revoked(outcome="revoked"))
+    (row,) = store.rows("managed_connections")
+    assert (row["secret"], row["refresh"]) == (None, None)
+    assert managed.Connection.model_validate_json(row["body"]).registration is None
     with store.control.read() as tx:
         assert not uses(tx.sql, "notes")
     again = managed.connect(
@@ -981,7 +1174,9 @@ def test_an_attempt_the_cli_began_is_completed_on_a_claim_or_by_the_cli(store: S
     assert callbacks[0].detail["claimed"] is True
     # The CLI completes its own without a claim.
     (job,) = managed.jobs(store.records).exchange
-    said = Exchanged(attempt=job.attempt, outcome="connected", scopes=("notes:read",))
+    said = Exchanged(
+        attempt=job.attempt, outcome="connected", scopes=("notes:read",), refresh=store.grant()
+    )
     managed.report(store.records, "notes", said)
     made = managed.connect(
         store.records, OPERATOR, "notes", expected=store.connection().revision, origin=ORIGIN
@@ -1017,38 +1212,58 @@ def test_an_exchange_job_says_until_when_its_outcome_is_taken(store: Store) -> N
     assert [job.server for job in managed.jobs(store.records).exchange] == ["notes"]
 
 
-def test_a_reconnect_whose_rotation_failed_needs_reconnecting(store: Store) -> None:
-    """Review L6: the gateway's refresh was replaced by the new epoch, whose rotation
-    failed: control shows ``reconnect_needed``, not ``connected``."""
+def test_a_reconnect_installs_its_grant_and_says_the_old_ones_revocation(
+    store: Store,
+) -> None:
+    """MC-58, option C: a reconnect's new grant replaces the old sealed refresh token, and
+    what came of revoking the old is kept and shown; one that failed keeps the old grant,
+    still connected; and one whose registration no longer fits is refused while it is
+    live, for a disconnect first, which revokes its grant with its client."""
     store.registered()
     store.exchanged()
-    made, query = store.attempt()
+    (row,) = store.rows("managed_connections")
+    old = sealing.Envelope.model_validate_json(row["refresh"])
+    _, query = store.attempt()
     managed.callback(
         store.records, ADMIN, query["state"], server="notes", binding=BINDING, code=CODE,
         iss=REGISTRATION.issuer,
     )  # fmt: skip
-    attempt = made.shown.connection.attempt
-    assert attempt is not None
+    (job,) = managed.jobs(store.records).exchange
+    assert job.refresh == old  # to revoke once the new grant is installed
+    failed = Exchanged(
+        attempt=job.attempt, outcome="failed", reason="the gateway did not take the token",
+        revoked="revoked",
+    )  # fmt: skip
+    found = managed.report(store.records, "notes", failed).connection
+    assert found.state == "connected"
+    (row,) = store.rows("managed_connections")
+    assert sealing.Envelope.model_validate_json(row["refresh"]) == old
+    _, query = store.attempt()
+    managed.callback(
+        store.records, ADMIN, query["state"], server="notes", binding=BINDING, code=CODE,
+        iss=REGISTRATION.issuer,
+    )  # fmt: skip
+    (job,) = managed.jobs(store.records).exchange
+    new = store.grant("test-secret-refresh-new-0123")
     said = Exchanged(
-        attempt=attempt, outcome="failed", reason="the gateway did not take the tokens",
-        revoked="revoked", replaced=True,
+        attempt=job.attempt, outcome="connected", scopes=("notes:read",), refresh=new,
+        revoked_old="not_named",
     )  # fmt: skip
     found = managed.report(store.records, "notes", said).connection
-    assert found.state == "reconnect_needed"
-    assert "connect it again" in (found.reason or "")
-    events = [e for e in store.records.events(name="notes") if e.operation == "exchanged"]
-    assert events[0].detail["replaced"] is True
-    # The gateway's status still reads sound (the issuer refuses the new grant's refresh
-    # token only at its next mint): that does not make it connected again.
-    found = managed.report(store.records, "notes", Refreshed(status="configured")).connection
-    assert found.state == "reconnect_needed"
-    assert "connect it again" in (found.reason or "")
+    assert "the old grant was not revoked" in (found.revocation or "")
+    (row,) = store.rows("managed_connections")
+    assert sealing.Envelope.model_validate_json(row["refresh"]) == new
+    with pytest.raises(ControlError, match="disconnect it first"):
+        managed.connect(
+            store.records, ADMIN, "notes", expected=store.connection().revision,
+            origin="https://moved.example.test", binding=BINDING,
+        )  # fmt: skip
 
 
-def test_a_connection_shows_people_by_name_and_revokes_nothing(store: Store) -> None:
-    """Review N4 and N5: no ``sub`` or admin flag in an answer; a disconnect says the grant
-    stays valid, its owner revoking it in the account's settings, and names the metadata's
-    endpoint as one for clients, which nothing calls."""
+def test_a_connection_shows_people_by_name_and_says_its_revocation(store: Store) -> None:
+    """Review N4 and N5: no ``sub`` or admin flag in an answer; a disconnect says its grant
+    is revoked at the authorization server's revocation endpoint, or, with none named, that
+    it stays valid until its owner revokes it in the account's settings."""
     store.registered()
     store.exchanged()
     shown = json.dumps(store.connection().model_dump(mode="json"))
@@ -1059,5 +1274,5 @@ def test_a_connection_shows_people_by_name_and_revokes_nothing(store: Store) -> 
     assert made.revocation_endpoint == REGISTRATION.revocation_endpoint
     (event,) = [e for e in store.records.events(name="notes") if e.operation == "disconnect"]
     upstream = str(event.detail["upstream"])
-    assert "account's own settings" in upstream
-    assert "nothing was revoked" in upstream
+    assert "revoked at the authorization server (RFC 7009)" in upstream
+    assert "account's own settings" in managed.upstream(None)

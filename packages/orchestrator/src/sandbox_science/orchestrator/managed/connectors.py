@@ -187,20 +187,23 @@ def _given(server: Server, granted: tuple[str, ...] = ()) -> ConnectorServer:
 
 
 def _closed(control: ControlStore, servers: Mapping[str, Server]) -> dict[str, str]:
-    """The ``oauth`` servers whose connection needs reconnecting and whose access token has
-    expired, with why: control relays none of their calls, which would fail closed at the
-    gateway anyway (MC-58), so that a run's index names each unavailable for its reason."""
+    """The ``oauth`` servers whose connection's access token has expired, with why: one that
+    needs reconnecting, or one the registrar could not refresh in time; control relays none
+    of their calls, which the server would refuse anyway (MC-57, MC-58), so that a run's
+    index names each unavailable for its reason."""
     moment = int(datetime.now(UTC).timestamp() * 1000)
     with control.read() as tx:
         found = connections.live(tx.sql)
     return {
-        name: "reconnect_needed: its connection's access token expired, and an admin must "
-        "connect it again (Reconnect)"
+        name: (
+            "reconnect_needed: its connection's access token expired, and an admin must "
+            "connect it again (Reconnect)"
+            if held.state == "reconnect_needed"
+            else "its connection's access token expired before the registrar could refresh "
+            f"it ({held.refresh_failure or 'not refreshed yet'})"
+        )
         for name, held in found.items()
-        if name in servers
-        and held.state == "reconnect_needed"
-        and held.expires_at is not None
-        and held.expires_at <= moment
+        if name in servers and held.expires_at is not None and held.expires_at <= moment
     }
 
 
