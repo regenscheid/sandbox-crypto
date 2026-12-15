@@ -16,10 +16,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Final
 
+from .decision import Action
 from .errors import PolicyLoadError
 from .hosts import HostKind
 from .loader import LoadedPolicy
-from .model import Action, Credentials, Data, GitRule, Mcp, Packages, SharedData
+from .model import Credentials, Data, GitRule, Mcp, Packages, SharedData
 
 HELPERS: Final = "ss-helpers"
 """The project of the worker's policy store the helper policy is granted to, and which

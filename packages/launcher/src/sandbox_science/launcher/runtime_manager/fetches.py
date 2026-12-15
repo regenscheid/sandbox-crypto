@@ -168,7 +168,8 @@ class FetchSandboxes:
                 prefix=FETCH_PREFIX, subject="fetch", shielded=True,
             )  # fmt: skip
             result = await self._run(owned.name, pending)
-        except LauncherError as exc:
+        except (LauncherError, TimeoutError) as exc:
+            # A fetch past its time fails as one git refused does: it is asked again.
             await self._state(pending, "failed", error_text(exc))
         finally:
             policy.unlink(missing_ok=True)
