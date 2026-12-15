@@ -314,6 +314,32 @@ def test_a_file_takes_the_sources_the_store_migration_made_of_its_imports(tmp_pa
         control.close()
 
 
+def test_only_the_generated_files_take_a_migrated_record_they_would_change(tmp_path):
+    """MC-50: a pack the owner imported before the upgrade is a migrated record too, so a
+    file of another label that would change it must adopt it, and is told so; the
+    launcher's and the site's files, written from the same configuration, take it."""
+    path = store_path(tmp_path / "state")
+    with at_version(99):
+        older = ControlStore(path)
+        SkillStore(older).add("ss", snapshot(from_archive(_pack(tmp_path))), USER)
+        older.close()
+    control = ControlStore(path)
+    records = ManagedRecords(control)
+    try:
+        elsewhere = '[sources.ss]\ngit = "https://git.example/elsewhere.git"\n'
+        found, digest = load(_file(tmp_path, elsewhere, label="mine"))
+        (step,) = plan(records, found, digest).steps
+        assert (step.action, step.reason) == (
+            "refused", "an interactive record has this name: --adopt ss to take it",
+        )  # fmt: skip
+        assert records.record("source", "ss").owner == "interactive"
+        site = _apply(records, _file(tmp_path, elsewhere, label="site"))
+        assert _actions(site) == {"source/ss": "adopt"}
+        assert records.record("source", "ss").owner == "file:site"
+    finally:
+        control.close()
+
+
 def test_the_dry_run_refuses_what_the_apply_would_and_changes_nothing(tmp_path, records):
     """The dry run makes the steps in a transaction it rolls back, so the operations'
     checks refuse there as in the apply: a credential whose keys no longer match its

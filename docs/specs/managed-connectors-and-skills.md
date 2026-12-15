@@ -869,7 +869,10 @@ F2, F3 and F14, under these limits.
   store refuses to update or delete. A server's `url` may be left out, as `[mcp_direct]`
   leaves it today: the project policy's. A URL that carries a password, or a user name
   other than an SSH login's, is refused, a server's or a source's, without the refusal
-  saying it again: as a skill import, the launcher's file leaves them out of a pack's URL. Its servers behind a portal (`behind`) keep what
+  saying it again: as a skill import, the launcher's file leaves them out of a pack's URL.
+  So is one whose query has a parameter named as a credential, by its words (`api_key`,
+  `accessToken`, `X-Amz-Signature`; not `author`): a server takes its key as a header.
+  Its servers behind a portal (`behind`) keep what
   `about` and `index` say of `SERVER/BEHIND`. Connections (MC-51) and fetches (MC-38) have
   no records yet.
 - **Operations** (`ManagedRecords`): `add`, `change`, `disable`, `restore`, `remove`,
@@ -878,7 +881,9 @@ F2, F3 and F14, under these limits.
   `managed change: …`, its name quoted. The store refuses an update or deletion of an
   event, and an insert that would replace an event or reset a record's revision.
   An actor of the way `app` who is not an admin is refused (`policy_denied`, the
-  workspace's 403); the workspace's routes are M6's. The bounds are MC-4's, with the hard
+  workspace's 403), as is any operation as the way `migration`, which only the store's
+  migration writes, in SQL; the workspace's routes are M6's. A refusal's event keeps
+  its reason to 2,000 characters. The bounds are MC-4's, with the hard
   32 connector projects: the operator's `max_connectors` is the owners' to apply
   (`awaiting_slot`, M2), as whether a connector project is one of control's `projects`
   (MC-27) is. Removing a server takes its assignments and credential with it, and is
@@ -908,10 +913,13 @@ F2, F3 and F14, under these limits.
   managed` are not built, so the operator runs the harness's command with `--state-dir`
   (in Kubernetes through `kubectl exec` into the control container).
 - **Migration** (MC-50): version 100 makes each source the control store has imports of an
-  interactive source record from its latest import. A file that lists such a source takes
-  it (`adopt`, "made by the control store's migration") while the migration's is its only
-  change, so that the file `launcher` or `site` naming the packs whose imports `up` or the
-  operator made is applied, not refused; a source changed since needs `--adopt`. `up` writes the host config's
+  interactive source record from its latest import. While the migration's is its only
+  change, the file `launcher` or `site` that lists such a source takes it (`adopt`, "made
+  by the control store's migration"), so that the file naming the packs whose imports
+  `up` or the operator made is applied, not refused; a file of another label takes it so
+  only if it leaves the record as it is, and otherwise needs `--adopt`, so a pack the
+  owner imported before the upgrade is not replaced unseen. A source changed since needs
+  `--adopt` from any file. `up` writes the host config's
   `[mcp_direct]` and `[skills.packs]` as the file `launcher` and applies it; a refusal is
   said and `up` goes on. With `[connectors]`, the site generator writes the site's
   `[mcp_direct]` and `[skills.packs]` as the file `site` into control's Secret

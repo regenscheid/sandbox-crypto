@@ -360,6 +360,45 @@ def test_a_url_carrying_a_credential_is_refused_without_saying_it_again(records)
     assert Source(kind="git", origin="git@github.com:o/r.git").origin == "git@github.com:o/r.git"
 
 
+def test_a_url_with_a_credential_in_its_query_is_refused_and_other_queries_pass():
+    """MC-1: a token, key or signature in a URL's query is a credential the record would
+    keep and log, so it is refused, by the parameter's words and not parts of them."""
+    secret = "test-secret-0123456789"
+    for query in (
+        f"api_key={secret}", f"accessToken={secret}", f"X-Amz-Signature={secret}",
+        f"apikey={secret}", f"a=1&client_secret={secret}", "token=",
+    ):  # fmt: skip
+        with pytest.raises(ValidationError, match="in its query is refused") as refused:
+            Server(url=f"https://mcp.example/mcp?{query}")
+        assert secret not in refused.value.errors()[0]["msg"]
+        with pytest.raises(ValidationError, match="in its query is refused"):
+            Source(kind="git", origin=f"https://git.example/o/r.git?{query}")
+    for query in ("author=a", "ref=main&encode=utf-8", "design=x", "q=monkey"):
+        assert Server(url=f"https://mcp.example/mcp?{query}").url
+
+
+def test_no_operation_is_made_as_the_store_migration(records):
+    """Only the control store's migration writes as itself: a record made that way would
+    stay a file's to take without --adopt (MC-50)."""
+    migration = Actor(way="migration", name="control")
+    with pytest.raises(ControlError) as refused:
+        records.add(migration, "server", "papers", Server())
+    assert refused.value.kind == "policy_denied"
+    assert records.records() == []
+    assert records.events(limit=1)[0].outcome == "refused"
+
+
+def test_a_refusal_repeating_a_very_long_name_keeps_its_event_bounded(records):
+    """A refusal's reason can repeat what it was given; its event keeps the reason bounded,
+    so the refusal is the operation's and no SQLite error escapes."""
+    with pytest.raises(ControlError) as refused:
+        records.add(OPERATOR, "server", "x" * 300_000, Server())
+    assert refused.value.kind == "invalid_request"
+    (made,) = records.events(limit=1)
+    assert made.outcome == "refused"
+    assert len(str(made.detail["reason"])) <= 2001
+
+
 def test_a_body_too_large_for_the_store_is_refused_as_an_invalid_request(records):
     """A body the store's check would refuse is refused by the operation, with its event,
     not by SQLite (``\U0001f600`` is 12 bytes of JSON)."""

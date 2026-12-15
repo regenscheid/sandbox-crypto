@@ -58,6 +58,8 @@ from .records import (
 _log = logging.getLogger(__name__)
 
 _REFUSALS: Final = (INVALID_REQUEST, NOT_FOUND, CONFLICT, POLICY_DENIED)
+_REASON: Final = 2000
+"""A refusal's reason as its event keeps it, in characters at most."""
 _COUNTED: Final = {"server": MAX_SERVERS, "project": MAX_PROJECTS, "source": MAX_SOURCES}
 _INVERSE: Final = {
     ("add", "assignment"): "remove",
@@ -239,7 +241,12 @@ class ManagedRecords:
             return made
         except ControlError as error:
             if error.kind in _REFUSALS:
-                reason: dict[str, object] = {"reason": error.message}
+                # A refusal can repeat what it was given, such as a name: bounded, so
+                # its event fits.
+                said = error.message
+                reason: dict[str, object] = {
+                    "reason": said if len(said) <= _REASON else f"{said[:_REASON]}…"
+                }
                 with self.control.write() as tx:
                     event(tx.sql, actor, operation, kind, name, 0, 0, reason, "refused")
             raise
@@ -440,6 +447,10 @@ def _current(
 
 
 def _authorized(actor: Actor) -> None:
+    if actor.way == "migration":
+        # Only the control store's migration writes as itself, in SQL: a record an
+        # operation made this way would stay the file's to take without --adopt (MC-50).
+        raise ControlError(POLICY_DENIED, "no operation is the control store's migration")
     if actor.way == "app" and not actor.admin:
         raise ControlError(
             POLICY_DENIED, "changing the managed records is for the workspace's admins"

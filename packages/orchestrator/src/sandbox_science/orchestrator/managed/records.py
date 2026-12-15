@@ -10,8 +10,9 @@ credential is its key names and state, and its sealed envelope is lane M3's.
 
 from __future__ import annotations
 
+import re
 from typing import Annotated, Final, Literal, Self
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 from pydantic import AfterValidator, Field, StringConstraints, model_validator
 
@@ -59,6 +60,20 @@ ProviderKey = Annotated[str, StringConstraints(pattern=r"^[A-Za-z_][A-Za-z0-9_]{
 About = Annotated[str, StringConstraints(max_length=200)]
 
 
+_SECRET_WORDS: Final = frozenset(
+    {"token", "key", "secret", "pass", "password", "passwd", "pwd", "auth", "authorization",
+     "sig", "signature", "credential", "credentials", "session", "code", "apikey",
+     "accesstoken", "authtoken", "apitoken", "clientsecret", "sessionid", "sessiontoken"}
+)  # fmt: skip
+"""Words that say a query parameter carries a credential, such as ``api_key``,
+``accessToken`` or ``X-Amz-Signature``; a word, not a part of one, so ``author`` passes."""
+
+
+def _secret_parameter(name: str) -> bool:
+    words = [w.lower() for w in re.split(r"[^A-Za-z0-9]+|(?<=[a-z0-9])(?=[A-Z])", name) if w]
+    return any(w in _SECRET_WORDS for w in words) or "".join(words) in _SECRET_WORDS
+
+
 def _no_credential(value: str) -> str:
     """Refuse a URL that carries a credential, without saying it again (MC-1, MC-22): a
     password, or any user name but an SSH login's, as a skill import leaves them out."""
@@ -71,6 +86,13 @@ def _no_credential(value: str) -> str:
         raise ValueError(
             "a URL with a user name or password is refused: no record holds a credential, "
             "so give git or the server its credential another way"
+        )
+    if parts.scheme and any(
+        _secret_parameter(key) for key, _ in parse_qsl(parts.query, keep_blank_values=True)
+    ):
+        raise ValueError(
+            "a URL with a token, key or password in its query is refused: no record holds a "
+            "credential, so give the server its credential as a header"
         )
     return value
 

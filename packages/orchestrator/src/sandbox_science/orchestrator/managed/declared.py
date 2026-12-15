@@ -55,6 +55,9 @@ from .records import (
 _log = logging.getLogger(__name__)
 
 MAX_BYTES: Final = 262144
+GENERATED: Final = frozenset({"launcher", "site"})
+"""The labels of the files the launcher and the site generator write from today's
+configuration, which take what the control store's migration made from it (MC-50)."""
 _ORDER: Final[tuple[Kind, ...]] = ("server", "credential", "project", "assignment", "source")
 NO_SEALING: Final = (
     "credential_file is sealed to the registrar's public key (MC-9, MC-19), which this "
@@ -358,9 +361,14 @@ def _steps(db: sqlite3.Connection, found: ManagedFile, adopt: frozenset[str]) ->
         ):
             action = "gone" if current.status == "removed" else "diverged"
             reason = "detached from the file: --adopt it to take it back"
-        elif current.owner == INTERACTIVE and (name in adopt or _migrated(db, kind, name)):
+        elif current.owner == INTERACTIVE and (
+            name in adopt
+            or (_migrated(db, kind, name) and (found.label in GENERATED or current.body == body))
+        ):
             # A record the store's migration made from the imports the configuration made
-            # is the file's to take, as long as nothing has changed it since (MC-50).
+            # is the file's to take, as long as nothing has changed it since (MC-50): the
+            # launcher's or the site's file, which the same configuration wrote, or any
+            # file that leaves it as it is. Another file that would change it adopts it.
             action = "adopt"
             reason = "made by the control store's migration" if name not in adopt else None
             if current.status == "disabled":
