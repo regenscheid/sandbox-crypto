@@ -173,7 +173,7 @@ Terms:
 
   A `math` finding is never `superseded` (CR-28): the check decides instead.
 
-  *Amended 2026-10-16 by the owner, with the [figures](figures.md) spec (FG-19 to FG-22); not built:* CR-36 to CR-38 apply to findings of category `figure` as to `math` findings: the figure check (a chart or diagram the pinned library rejects, a chart that draws nothing, or a reference to a recorded file that does not resolve) makes them for the agent run that last changed the block or statement, they never interrupt and are handed over in the closing response round with the math findings, and the check of the block's next revision confirms, re-flags or resolves them. A figure in an agent's chat message makes no finding; the agent is told in a notice at the turn's close (FG-22). The [figures](figures.md) spec's FG-F5 is their fixture.
+  *Amended 2026-10-16 by the owner, with the [figures](figures.md) spec (FG-19 to FG-22); built 2026-12-14 ([the figure check as built](figures.md#the-figure-check-as-built)):* CR-36 to CR-38 apply to findings of category `figure` as to `math` findings: the figure check (a chart or diagram the pinned library rejects, a chart that draws nothing, or a reference to a recorded file that does not resolve) makes them for the agent run that last changed the block or statement, they never interrupt and are handed over in the closing response round with the math findings, and the check of the block's next revision confirms, re-flags or resolves them. A figure in an agent's chat message makes no finding; the agent is told in a notice at the turn's close (FG-22). The [figures](figures.md) spec's FG-F5 is their fixture.
 
 ### Copied numbers
 

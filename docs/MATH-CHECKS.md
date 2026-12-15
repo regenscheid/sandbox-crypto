@@ -187,7 +187,10 @@ with current source, exclusion, USER head and latest rejected evidence rechecked
 A failed save leaves the open notice retryable; an expired claim can rebind that
 staging record, and a stale save callback cannot decide another run's claim.
 This never invents an additional renderer rejection. Saved summary counts describe
-the closing boundary before this save finalization.
+the closing boundary before this save finalization. The same turn hook hands over the
+figure check's findings, and the figures that failed in the run's chat messages, at
+the same closing and under the same rules
+([figures](specs/figures.md#the-figure-check-as-built), FG-22).
 
 [Project macros](PROJECT-MACROS.md) give document and comment checks their effective
 contexts, and MAIN explanations their agreed original anchor contexts. Contradictory or unknown explanation contexts stay held and allow
