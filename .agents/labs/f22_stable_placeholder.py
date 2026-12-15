@@ -1182,11 +1182,27 @@ def run_lab(lab: Lab) -> None:
     print(render(summary), flush=True)
 
 
+def supervisor_log(lab: Lab) -> Path | None:
+    """The sandbox supervisor's own log, kept in the evidence: ``openshell logs`` answers only
+    about the last 2,000 lines, while the VM driver keeps the supervisor's whole stderr in the
+    lab's state (no key material: the export refuses a file that holds any)."""
+    kept = lab.evidence / "supervisor.err.log"
+    if not kept.exists():
+        owned = json.loads((lab.root / "owned-sandboxes.json").read_text())
+        ident = owned.get(lab.sandbox)
+        source = lab.state / f"vm-driver/sandboxes/{ident}/supervisor.err.log"
+        if not ident or not source.is_file():
+            return None
+        private(kept, source.read_text(errors="replace"))
+    return kept
+
+
 def collect(lab: Lab) -> None:
     guest = lab.exec_guest("/usr/bin/cat", GUEST_LOG, timeout=120)
     (lab.evidence / "client-guest.jsonl").write_text(guest.stdout)
     logs = lab.cli("logs", lab.sandbox, "-n", "100000", "--since", "120m", check=False, timeout=240)
     (lab.evidence / "openshell-logs.txt").write_text(logs.stdout + logs.stderr)
+    supervisor_log(lab)
     for name in lab.profiles():
         lab.command_record(
             f"profile-export-end-{name}",
@@ -1608,11 +1624,14 @@ def analyze(lab: Lab) -> dict[str, Any]:
         row["th"] = row["t"] + offset
     observe_s = lab.timing["observe"]
     ref = events[0]["t"] if events else now()
-    lines = openshell_lines(lab.evidence / "openshell-logs.txt", ref)
+    # The supervisor's own log when there is one: it is whole, and the same lines.
+    kept = supervisor_log(lab)
+    lines = openshell_lines(kept or lab.evidence / "openshell-logs.txt", ref)
     roles = {lab.ports[role]: role for role in ROLES}
     processes = read_jsonl(lab.evidence / "probes.jsonl")
     start = next((r for r in rows if r.get("ev") == "client-start"), {})
     summary: dict[str, Any] = {
+        "log_source": (kept or lab.evidence / "openshell-logs.txt").name,
         "clock_offset_s": round(offset, 3),
         "offset_samples": len(offsets),
         "client_start": {k: start.get(k) for k in ("pid", "python", "ssl")},
