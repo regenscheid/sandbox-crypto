@@ -766,12 +766,12 @@ registrar (manager / launcher) ─ open in memory ─► openshell provider crea
     but can steer (T2).
   - **A hints draft is a connector's word.** A listing's hints are the server's own word
     as the project's connector listed it and reported it to control's hub (MC-32); a
-    listing the agent runtime reports is the runtime's word, which T8 does not trust, so
-    none drafts, and on the direct path, where the runtime's client lists for the canaries
-    and the check, no server drafts from hints. The worker takes whose listing it is, and
-    the revision, as its caller names them: any worker client the project allows may
-    report its listings, as before, and so name a connector; what it gains is a draft,
-    which grants nothing until an admin accepts it, class by class (A3).
+    listing the agent runtime reports is the runtime's word, which a compromised runtime
+    (T8) chooses, so none drafts, and on the direct path, where the runtime's client lists
+    for the canaries and the check, no server drafts from hints. The worker takes whose
+    listing it is, and the revision, as its caller names them: any worker client the
+    project allows may report its listings, as before, and so name a connector; what it
+    gains is a draft, which grants nothing until an admin accepts it, class by class (A3).
   - **T8 is unchanged:** the agent runtime reaches no managed record, envelope, token,
     registrar, fetch or auth sandbox.
 
