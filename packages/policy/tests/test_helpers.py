@@ -20,6 +20,9 @@ AUTH = (
     "    match: {hosts: [auth.example.org], methods: [GET, POST], ports: [443]}\n"
 )
 
+BOTH = AUTH.replace("auth.example.org", "github.com")
+"""An auth rule for a host a git rule lists as well."""
+
 
 def _hosts(text: str) -> tuple[list[str], list[str]]:
     found = helper_hosts(parse_policy(text.encode(), source="helpers.yaml"))
@@ -49,6 +52,8 @@ def test_a_helper_policy_lists_source_and_auth_hosts():
         (HEAD + DENY + "network:\n  rules:\n" + AUTH.replace("GET, POST", "GET, PUT"),
          "not for GET and POST"),
         (HEAD + DENY + "packages:\n  pypi: {action: allow}\n", "it has packages"),
+        (HEAD + DENY + "network:\n  rules:\n" + SOURCE + BOTH,
+         "github.com is a skill source and an auth host"),
     ],
 )  # fmt: skip
 def test_anything_else_is_refused_as_another_kind_of_policy(text: str, why: str):

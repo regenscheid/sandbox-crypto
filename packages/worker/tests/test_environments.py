@@ -1219,10 +1219,25 @@ def test_policy_add_helpers_takes_only_a_helper_policy_for_the_helpers_project(
     assert "not a helper policy" in capsys.readouterr().err
     assert main([*add, "--project", "ss-helpers", str(helpers)]) == 1
     assert "give --helpers" in capsys.readouterr().err
-    assert main([*add, "--helpers", str(helpers)]) == 0
+    # A helper policy is granted to the helper sandboxes alone, never to a project too.
+    assert main([*add, "--helpers", "--project", "p1", str(helpers)]) == 1
+    assert "no --project" in capsys.readouterr().err
+    # What is checked is what is stored: the file is read once.
+    real = Path.read_bytes
+    reads: list[Path] = []
+
+    def switching(path: Path) -> bytes:
+        if path == helpers:
+            reads.append(path)  # a second read of it finds another file there
+        return real(EXAMPLE if path == helpers and len(reads) > 1 else path)
+
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setattr(Path, "read_bytes", switching)
+        assert main([*add, "--helpers", str(helpers)]) == 0
     said = capsys.readouterr().out
     assert "skill sources ['github.com'], auth []" in said
     assert "granted to project ss-helpers" in said
+    assert f"as sha256:{hashlib.sha256(helpers.read_bytes()).hexdigest()}" in said
 
 
 async def test_policy_check_reports_a_stored_revision_a_fresh_add_refuses(

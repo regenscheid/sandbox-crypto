@@ -150,8 +150,14 @@ def add_policies(
     if HELPERS in projects:
         print(f"error: give --helpers, not --project {HELPERS}", file=sys.stderr)
         return 1
+    if helpers and projects:
+        # A helper policy is no project's: granted to one, it would decide its sandboxes.
+        print(
+            "error: --helpers grants to the helper sandboxes alone: no --project", file=sys.stderr
+        )
+        return 1
     if helpers:
-        projects = (*projects, HELPERS)
+        projects = (HELPERS,)
     openshell = settings.openshell
     if openshell is None or openshell.environments is None:
         print("error: the settings have no [openshell.environments] table", file=sys.stderr)
@@ -165,11 +171,13 @@ def add_policies(
     try:
         for path in paths:
             try:
+                # Read once: what is checked is what is stored.
+                data = path.read_bytes()
                 if helpers:
-                    hosts = helper_hosts(parse_policy(path.read_bytes(), source=str(path)))
+                    hosts = helper_hosts(parse_policy(data, source=str(path)))
                     listed = f"skill sources {sorted(hosts.sources)}, auth {sorted(hosts.auth)}"
                     print(f"{path}: a helper policy: {listed}")
-                loaded = environments.store.add_policy(path.read_bytes())
+                loaded = environments.store.add_policy(data)
                 compiled = compile_sandbox(
                     loaded,
                     environments.targets.sandbox,

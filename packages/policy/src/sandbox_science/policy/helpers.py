@@ -73,4 +73,8 @@ def helper_hosts(loaded: LoadedPolicy) -> HelperHosts:
             if not rule.match.methods or not set(rule.match.methods) <= {"GET", "POST"}:
                 raise PolicyLoadError(f"{where}: http rule {rule.name} is not for GET and POST")
             auth.update(host.value for host in match.hosts)
+    if both := sorted(sources & auth):
+        # A fetch sandbox is bound to the whole helper policy, so a host it may reach for git
+        # would admit its GET and POST through the auth rules too: one kind a host.
+        raise PolicyLoadError(f"{where}: {', '.join(both)} is a skill source and an auth host")
     return HelperHosts(frozenset(sources), frozenset(auth))
