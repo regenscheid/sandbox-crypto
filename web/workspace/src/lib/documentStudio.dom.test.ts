@@ -249,6 +249,47 @@ it('offers Save and Discard only for unsaved changes, and Discard keeps the edit
   expect(documents.saves).toEqual([]);
 });
 
+it('edits a formula chosen in the text beside it, and a new equation above the editor', async () => {
+  const documents = server();
+  const { root } = await open();
+  const editor = await shown(() => rich(root));
+  button(root, 'Rich')!.click(); // an earlier test may have left another view chosen
+  await settle();
+  const formula = await shown(() => editor.querySelector<HTMLElement>('span.rich-formula'));
+  formula.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+  await settle();
+  // The form opens in the Rich view, beside the formula, on its LaTeX.
+  const beside = root.querySelector(
+    '.rich-editor .equation-popover form[aria-label="Edit the equation"]',
+  );
+  expect(beside).not.toBeNull();
+  const tex = beside!.querySelector<HTMLTextAreaElement>('textarea[aria-label="LaTeX"]')!;
+  expect(tex.value).toBe('x+1');
+  tex.value = 'x+2';
+  tex.dispatchEvent(new Event('input', { bubbles: true }));
+  await settle();
+  beside!.querySelector<HTMLButtonElement>('button[type="submit"]')!.click();
+  await settle();
+  expect(root.querySelector('.equation-popover')).toBeNull();
+  button(root, 'Source')!.click();
+  await settle();
+  expect(draft(root).value).toBe(first.replace('$x+1$', '$x+2$'));
+
+  // A new one, from the toolbar, opens above the editor; Escape closes it.
+  button(root, 'Rich')!.click();
+  await settle();
+  button(root, '∑ Equation')!.click();
+  await settle();
+  const fresh = root.querySelector<HTMLFormElement>('form[aria-label="Insert an equation"]')!;
+  expect(fresh.closest('.equation-popover')).toBeNull();
+  fresh
+    .querySelector('textarea')!
+    .dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  await settle();
+  expect(root.querySelector('form[aria-label="Insert an equation"]')).toBeNull();
+  expect(documents.saves).toEqual([]);
+});
+
 it('follows a newer revision while nothing is unsaved, and keeps a draft that is', async () => {
   const documents = server();
   const { root, given } = await open({ observedHead: 1 });

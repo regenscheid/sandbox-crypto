@@ -9,6 +9,8 @@
   outlives switching back to reading.
 -->
 <script lang="ts" module>
+  /** The equation form's width beside a formula, in CSS pixels. */
+  const EQUATION_WIDTH = 560;
   /** What the page asks the editor for: an edit, a move into the project, or a restore. */
   export type EditRequest =
     | { kind: 'source' }
@@ -154,6 +156,10 @@
   let side = $state<'rich' | 'source'>('rich');
   /** The equation form, open on a formula or a new one. */
   let equation = $state<{ tex: string; display: boolean; fresh: boolean } | null>(null);
+  /** Where the form opens beside the formula chosen in the Rich view, in the view's own
+   * coordinates; null for a new equation, whose form opens above the editor. */
+  let equationAt = $state<{ top: number; left: number } | null>(null);
+  let equationField = $state<HTMLTextAreaElement | null>(null);
   const refusal = $derived(open ? richRefusal(text) : null);
   /** The view shown: Source stands in where the Rich view cannot take the draft. */
   const view = $derived<EditorMode>(
@@ -428,20 +434,50 @@
     if (target === 'rich') rich?.format(name);
     else if (target === 'source') write(formatSource(edited(), name));
   }
-  function editEquation() {
-    const found = target === 'rich' ? (rich?.equation() ?? null) : null;
+  /** The formula the open form edits, by its place in the Rich view; null for the
+   * selection's, or a new one. */
+  let equationPlace: number | null = null;
+  function editEquation(at?: number) {
+    const found = target === 'rich' ? (rich?.equation(at) ?? null) : null;
+    equationPlace = found && at !== undefined ? at : null;
     const selected =
       target === 'source' && field ? text.slice(field.selectionStart, field.selectionEnd) : '';
     equation = found
       ? { tex: found.value, display: found.display, fresh: false }
       : { tex: selected, display: false, fresh: true };
+    // A formula chosen in the text is edited beside it, not at the top of the page.
+    const box = found ? (rich?.equationBox(at) ?? null) : null;
+    const pane = richHost;
+    if (box && pane) {
+      const frame = pane.getBoundingClientRect();
+      equationAt = {
+        top: box.bottom - frame.top + pane.scrollTop + 6,
+        left: Math.max(4, Math.min(box.left - frame.left, frame.width - EQUATION_WIDTH - 4)),
+      };
+    } else equationAt = null;
+    queueMicrotask(() => equationField?.focus());
+  }
+  function escapeEquation(event: KeyboardEvent) {
+    if (event.key !== 'Escape') return;
+    event.preventDefault();
+    closeEquation();
+  }
+  function closeEquation() {
+    const beside = equationAt !== null;
+    equation = null;
+    equationAt = null;
+    equationPlace = null;
+    if (beside) rich?.focus();
   }
   const equationProblem = $derived(equation ? equationRefusal(equation.tex) : null);
   function applyEquation() {
     if (!equation || equationProblem !== null) return;
     const { tex, display } = equation;
     equation = null;
-    if (target === 'rich') rich?.insertEquation(tex, display);
+    equationAt = null;
+    const place = equationPlace ?? undefined;
+    equationPlace = null;
+    if (target === 'rich') rich?.insertEquation(tex, display, place);
     else if (target === 'source') write(equationSource(edited(), tex, display));
   }
   function begin(selectedBlock: string | null, focus = true) {
@@ -625,56 +661,14 @@
           aria-expanded={equation !== null}
           disabled={busy || (target === 'rich' && rich === null)}
           onmousedown={(event) => event.preventDefault()}
-          onclick={() => (equation ? (equation = null) : editEquation())}>∑ Equation</button
+          onclick={() => (equation ? closeEquation() : editEquation())}>∑ Equation</button
         >
       </div>
       {#if view === 'split'}<span class="muted format-target"
           >Formats the {side === 'rich' ? 'document' : 'Markdown'} side</span
         >{/if}
     </div>
-    {#if equation}
-      <form
-        class="equation-form"
-        aria-label={equation.fresh ? 'Insert an equation' : 'Edit the equation'}
-        onsubmit={(event) => {
-          event.preventDefault();
-          applyEquation();
-        }}
-      >
-        <label class="equation-tex"
-          ><span class="pane-label">LaTeX</span><textarea
-            aria-label="LaTeX"
-            rows="3"
-            spellcheck="false"
-            bind:value={equation.tex}></textarea></label
-        >
-        <div class="equation-side">
-          <label
-            ><span class="pane-label">Layout</span><select
-              aria-label="Equation layout"
-              bind:value={equation.display}
-            >
-              <option value={false}>Inline</option>
-              <option value={true}>Display</option>
-            </select></label
-          >
-          <div class="equation-actions">
-            <button type="button" onclick={() => (equation = null)}>Cancel</button>
-            <button type="submit" class="primary-button" disabled={equationProblem !== null}
-              >{equation.fresh ? 'Insert' : 'Apply'}</button
-            >
-          </div>
-        </div>
-        <div class="equation-preview document" aria-label="Equation preview">
-          {#if equationProblem === null}<Markdown
-              source={equation.display
-                ? `$$\n${equation.tex.trim()}\n$$`
-                : `$${equation.tex.trim()}$`}
-              {macros}
-            />{:else}<span class="muted">{equationProblem}</span>{/if}
-        </div>
-      </form>
-    {/if}
+    {#if equation && !equationAt}{@render equationForm(equation)}{/if}
     {#if refusal !== null && (mode === 'rich' || mode === 'split')}<p role="status" class="muted">
         {refusal} It is edited as Markdown.
       </p>{/if}
@@ -689,11 +683,63 @@
           ? 'it'
           : 'them'} in Source; the reading view shows the saved document as it reads.
       </p>{/if}
+    {#snippet equationForm(shown: { tex: string; display: boolean; fresh: boolean })}
+      <form
+        class="equation-form"
+        aria-label={shown.fresh ? 'Insert an equation' : 'Edit the equation'}
+        onsubmit={(event) => {
+          event.preventDefault();
+          applyEquation();
+        }}
+      >
+        <label class="equation-tex"
+          ><span class="pane-label">LaTeX</span><textarea
+            aria-label="LaTeX"
+            rows="3"
+            spellcheck="false"
+            bind:this={equationField}
+            onkeydown={escapeEquation}
+            bind:value={shown.tex}></textarea></label
+        >
+        <div class="equation-side">
+          <label
+            ><span class="pane-label">Layout</span><select
+              aria-label="Equation layout"
+              bind:value={shown.display}
+              onkeydown={escapeEquation}
+            >
+              <option value={false}>Inline</option>
+              <option value={true}>Display</option>
+            </select></label
+          >
+          <div class="equation-actions">
+            <button type="button" onclick={closeEquation}>Cancel</button>
+            <button type="submit" class="primary-button" disabled={equationProblem !== null}
+              >{shown.fresh ? 'Insert' : 'Apply'}</button
+            >
+          </div>
+        </div>
+        <div class="equation-preview document" aria-label="Equation preview">
+          {#if equationProblem === null}<Markdown
+              source={shown.display ? `$$\n${shown.tex.trim()}\n$$` : `$${shown.tex.trim()}$`}
+              {macros}
+            />{:else}<span class="muted">{equationProblem}</span>{/if}
+        </div>
+      </form>
+    {/snippet}
     <div class="edit-panes view-{view}">
       <div class="rich-pane" hidden={!showsRich}>
         {#if view === 'split'}<span class="pane-label">Document</span>{/if}
         <div class="rich-editor" bind:this={richHost}>
           {#if rich === null}<p class="muted rich-loading">Opening the Rich view…</p>{/if}
+          {#if equation && equationAt}<div
+              class="equation-popover"
+              style:top={`${equationAt.top}px`}
+              style:left={`${equationAt.left}px`}
+              style:width={`min(${EQUATION_WIDTH}px, calc(100% - 8px))`}
+            >
+              {@render equationForm(equation)}
+            </div>{/if}
           {#if selectionAt && comment}
             <div
               class="selection-tools"
@@ -876,6 +922,15 @@
     border: 1px solid var(--accent-line);
     border-radius: 10px;
     background: var(--accent-soft);
+  }
+  .equation-popover {
+    position: absolute;
+    z-index: 7;
+    border-radius: 10px;
+    box-shadow: 0 6px 18px rgb(23 52 72 / 22%);
+  }
+  .equation-popover .equation-form {
+    margin: 0;
   }
   .equation-form textarea {
     min-height: 0;
