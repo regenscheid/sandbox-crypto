@@ -31,7 +31,7 @@ import {
   type WorkStep,
 } from './conversation';
 import { agentHref, parseRoute } from './router';
-import { activeSubagents, sessionStatus, subagentText } from './sessionStatus';
+import { activeSubagents, canStop, sessionStatus, subagentText } from './sessionStatus';
 import { attachmentMessage, splitAttachments } from './uploads';
 
 const event = (seq: number, minute: number, kind: RunEvent['kind'], data = {}): RunEvent => ({
@@ -423,9 +423,37 @@ describe('the session status', () => {
     expect(sessionStatus({ ...base, recovery: { unfinished: 2, active: true } }).tone).toBe(
       'working',
     );
+    // Between automatic attempts the research is retrying, and Stop ends it (D100).
+    const retry = { cause: 'gateway_timeout', attempts: 1, max_attempts: 10, at: 0 };
+    expect(sessionStatus({ ...base, recovery: { unfinished: 1, active: false, retry } })).toEqual({
+      tone: 'working',
+      label: 'Retrying',
+      detail: 'after a brief failure',
+    });
+    // Nothing retries a model service that could not be reached (the owner, 2026-12-15).
+    expect(
+      sessionStatus({
+        ...base,
+        recovery: { unfinished: 1, active: false, retry: null, unavailable: 'HTTP 503' },
+      }),
+    ).toEqual({ tone: 'stopped', label: 'Model unavailable', detail: null });
     expect(sessionStatus({ ...base, service: false }).label).toBe('Offline');
     expect(sessionStatus({ ...base, closed: true, service: false }).label).toBe('Closed');
     expect(sessionStatus(base).label).toBe('Idle');
+  });
+  it('offers Stop whenever a run, a Resume or an automatic retry is pending', () => {
+    // The owner, 2026-12-15: the automatic resumes made the loop hard to stop.
+    const retry = { cause: 'network', attempts: 0, max_attempts: 10, at: 0 };
+    const idle = { closed: false, running: false, recovery: null };
+    expect(canStop(idle)).toBe(false);
+    expect(canStop({ ...idle, running: true })).toBe(true);
+    expect(canStop({ ...idle, recovery: { unfinished: 1, active: true } })).toBe(true);
+    expect(canStop({ ...idle, recovery: { unfinished: 1, active: false, retry } })).toBe(true);
+    // Paused work that nothing retries offers Resume instead.
+    expect(canStop({ ...idle, recovery: { unfinished: 1, active: false, retry: null } })).toBe(
+      false,
+    );
+    expect(canStop({ ...idle, closed: true, running: true })).toBe(false);
   });
   it('counts the delegated runs that run now', () => {
     const run = (role: 'main' | 'delegated', state: 'running' | 'ended') =>

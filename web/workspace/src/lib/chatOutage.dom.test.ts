@@ -1,0 +1,149 @@
+// SPDX-License-Identifier: MIT
+// A model service that could not be reached (the owner's decision of 2026-12-15): the chat
+// shows the user's message once, however many runs it was given to, with its held state
+// where it shows; the recovery card says what failed and that nothing retries it; and an
+// automatic retry after a brief failure can always be stopped.
+import { flushSync, mount, unmount } from 'svelte';
+import { afterEach, expect, it, vi } from 'vitest';
+import ChatRecovery from '../views/ChatRecovery.svelte';
+import ChatRun from '../views/ChatRun.svelte';
+import type { ChatMessage, RunEvent, StatusPage } from './api-types';
+import { shownMessages } from './chat';
+
+const mounted: ReturnType<typeof mount>[] = [];
+afterEach(() => {
+  for (const component of mounted.splice(0)) unmount(component);
+  document.body.innerHTML = '';
+  vi.unstubAllGlobals();
+});
+
+async function settle() {
+  for (let i = 0; i < 8; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    flushSync();
+  }
+}
+
+const event = (seq: number, kind: RunEvent['kind'], data: Record<string, unknown>): RunEvent =>
+  ({ seq, at: '2026-12-15T10:00:00Z', kind, data, pins: [] }) as RunEvent;
+
+const OUTAGE =
+  'the model gateway returned 500: OpenAIException - Cannot connect to host adapter:8080';
+
+const held: ChatMessage = {
+  message_id: 'm1',
+  number: 1,
+  text: 'test',
+  author: 'user',
+  created_at: '2026-12-15T10:00:00Z',
+  state: 'held',
+  run: null,
+  reason: 'model_unavailable',
+  offered: 'r3',
+  pins: [],
+};
+
+it('shows a message once across the runs it was given to, with its held state', () => {
+  const failed = (seq: number) =>
+    event(seq, 'stopped', {
+      stopped: 'error',
+      failure: 'model',
+      reason: 'model_unavailable',
+      detail: OUTAGE,
+    });
+  const runs = [
+    {
+      run: 'r1',
+      state: 'ended' as const,
+      events: [event(1, 'user', { message_id: 'm1', text: 'test' }), failed(2)],
+    },
+    ...['r2', 'r3'].map((name) => ({
+      run: name,
+      state: 'ended' as const,
+      events: [
+        event(1, 'user', { message_id: null, text: 'test', message_ids: ['m1'] }),
+        event(2, 'user', { message_id: 'm1', text: 'test' }),
+        failed(3),
+      ],
+    })),
+  ];
+  const { repeated } = shownMessages(runs);
+  const target = document.createElement('div');
+  document.body.append(target);
+  for (const run of runs)
+    mounted.push(
+      mount(ChatRun, {
+        target,
+        props: { run, repeated: repeated.get(run.run), held: new Map([['m1', held]]) },
+      }),
+    );
+  flushSync();
+  const bubbles = [...target.querySelectorAll('.user-message')];
+  expect(bubbles).toHaveLength(1);
+  expect(bubbles[0]!.textContent).toContain('test');
+  expect(bubbles[0]!.querySelector('[role="status"]')?.textContent).toBe(
+    'Held: the model service could not be reached, and nothing retries it. Resume, or write again, to queue it once more',
+  );
+  const notes = [...target.querySelectorAll('.transcript-note.problem')].map((n) => n.textContent);
+  expect(notes).toHaveLength(3);
+  expect(notes[0]).toContain(`The model service is unavailable, so the run stopped: ${OUTAGE}.`);
+});
+
+const page = (update: Partial<StatusPage>): StatusPage => ({
+  root: 'work-root',
+  unfinished: 1,
+  active: false,
+  retry: null,
+  unavailable: null,
+  works: [],
+  resumes: [],
+  next_work: null,
+  next_resume: null,
+  pending_kernel_restore_work: null,
+  pending_kernel_restore_identity: null,
+  ...update,
+});
+
+async function card(status: StatusPage) {
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (url: string) =>
+      Response.json(url.endsWith('/recovery') ? status : { requests: [], next_after: null }),
+    ),
+  );
+  const target = document.createElement('div');
+  document.body.append(target);
+  const resume = vi.fn(async () => {});
+  const stop = vi.fn(async () => {});
+  const props = { projectId: 'p', sessionId: 's', held: true, busy: false, closed: false };
+  mounted.push(mount(ChatRecovery, { target, props: { ...props, resume, stop } }));
+  await settle();
+  return { target, resume, stop };
+}
+
+const said = (target: HTMLElement) => (target.textContent ?? '').replace(/\s+/g, ' ');
+
+it('says the model service is unavailable, what failed, and that nothing retries it', async () => {
+  const { target, resume } = await card(page({ unavailable: OUTAGE }));
+  expect(said(target)).toContain('The model service is unavailable');
+  expect(said(target)).toContain('Nothing retries it automatically.');
+  expect(said(target)).toContain(`What failed: ${OUTAGE}`);
+  const buttons = [...target.querySelectorAll('button')];
+  expect(buttons.map((button) => button.textContent)).toEqual(['Resume research']);
+  buttons[0]!.click();
+  expect(resume).toHaveBeenCalledOnce();
+});
+
+it('offers Stop while an automatic retry waits for its next attempt', async () => {
+  const at = Date.now() / 1000 + 60;
+  const retry = { cause: 'gateway_timeout', attempts: 1, max_attempts: 10, at };
+  const { target, stop } = await card(page({ retry }));
+  expect(said(target)).toContain('Retrying automatically');
+  expect(said(target)).toMatch(/A brief failure stopped the research \(a gateway timeout\)/);
+  expect(said(target)).toContain('attempt 2 of at most 10');
+  const stopping = [...target.querySelectorAll('button')].find(
+    (button) => button.textContent === 'Stop retrying',
+  );
+  stopping!.click();
+  expect(stop).toHaveBeenCalledOnce();
+});

@@ -21,6 +21,8 @@ import {
   messageState,
   PAGE,
   pendingMessages,
+  retryText,
+  shownMessages,
   startedBy,
   placeQuestions,
   sendMessage,
@@ -490,7 +492,14 @@ describe('the transcript of a run', () => {
     ]);
     expect(entries).toEqual([
       { kind: 'started', seq: 1, text: 'Run r1 started, answering 1 message.' },
-      { kind: 'user', seq: 2, text: '<b>What</b> is $x$?', pins: [], message: 'm1' },
+      {
+        kind: 'user',
+        seq: 2,
+        text: '<b>What</b> is $x$?',
+        pins: [],
+        message: 'm1',
+        messages: ['m1'],
+      },
       {
         kind: 'assistant',
         seq: 4,
@@ -594,6 +603,19 @@ describe('the transcript of a run', () => {
       'The run failed. Failure: model.',
     );
     // An automatic Resume after a platform update waits for the user's (D100).
+    // The model service could not be reached: what failed, and that nothing retries it.
+    expect(
+      stoppedText({
+        stopped: 'error',
+        failure: 'model',
+        reason: 'model_unavailable',
+        detail: 'the model gateway returned 500: Cannot connect to host adapter:8080',
+      }),
+    ).toBe(
+      'The model service is unavailable, so the run stopped: the model gateway returned 500: ' +
+        'Cannot connect to host adapter:8080. Nothing retries it automatically: your message is ' +
+        'held, and Resume sends it once more when the service is back.',
+    );
     expect(stoppedText({ stopped: 'pins_changed' })).toContain(
       'The run waits for your Resume: the platform was updated',
     );
@@ -706,8 +728,59 @@ describe('the transcript of a run', () => {
       [run],
     );
     expect(listed.map((item) => item.message_id)).toEqual(['m2', 'm3']);
+    // A held message a transcript shows says so there, not in a second copy (the owner,
+    // 2026-12-15); one whose run is not shown is listed, with Resume.
     const held = { ...message(1, 'held', 'r1') };
-    expect(pendingMessages([held], [run])).toEqual([held]); // a held one stays, with Resume
+    expect(pendingMessages([held], [run])).toEqual([]);
+    expect(pendingMessages([held], [])).toEqual([held]);
+  });
+
+  it('shows each message once, however many runs it was given to', () => {
+    // The test cluster's outage of 2026-12-15: one "test", three runs. Each resumed run
+    // restates its task, naming the message, and is offered the held message again.
+    const first = {
+      run: 'r1',
+      state: 'ended' as const,
+      events: [
+        event(1, 'started', { run_id: 'r1', message_ids: ['m1'] }),
+        event(2, 'user', { message_id: 'm1', text: 'test' }),
+        event(3, 'stopped', { stopped: 'error', failure: 'model' }),
+      ],
+    };
+    const resumed = (name: string) => ({
+      run: name,
+      state: 'ended' as const,
+      events: [
+        event(1, 'started', { run_id: name, message_ids: [] }),
+        event(2, 'user', { message_id: null, text: 'test', message_ids: ['m1'] }),
+        event(3, 'notice', { source: 'continuity', ids: ['r1'] }),
+        event(4, 'user', { message_id: 'm1', text: 'test' }),
+        event(5, 'stopped', { stopped: 'error', failure: 'model' }),
+      ],
+    });
+    const runs = [first, resumed('r2'), resumed('r3')];
+    const { shown, repeated } = shownMessages(runs);
+    expect([...shown]).toEqual(['m1']);
+    expect(repeated.get('r1')).toBeUndefined();
+    expect([...repeated.get('r2')!]).toEqual([2, 4]);
+    expect([...repeated.get('r3')!]).toEqual([2, 4]);
+    expect(chatEntries(resumed('r2').events)[2]).toMatchObject({
+      kind: 'note',
+      text: 'Resumed: this run continues the research where the run before it stopped.',
+    });
+    // With the first run out of the window, the first resumed run shows it, once.
+    const later = shownMessages(runs.slice(1));
+    expect([...later.repeated.get('r2')!]).toEqual([4]);
+    expect([...later.repeated.get('r3')!]).toEqual([2, 4]);
+    // A task typed at the command line names no message and is never a repeat.
+    const typed = {
+      run: 'r4',
+      state: 'ended' as const,
+      events: [event(1, 'user', { message_id: null, text: 'test' })],
+    };
+    expect(shownMessages([typed, typed]).repeated.size).toBe(0);
+    // The held message shows once, in the first transcript, and is not listed again.
+    expect(pendingMessages([{ ...message(1, 'held', 'r3'), text: 'test' }], runs)).toEqual([]);
   });
 
   it('lists the messages a run was started for above it, the rest under it', () => {
@@ -756,6 +829,12 @@ describe('the transcript of a run', () => {
     );
     expect(messageState(message(1, 'held', 'r1'))).toBe(
       'Held: its run was cancelled or interrupted before answering it. Resume, or write again, to queue it once more',
+    );
+    expect(messageState({ ...message(1, 'held', 'r1'), reason: 'model_unavailable' })).toBe(
+      'Held: the model service could not be reached, and nothing retries it. Resume, or write again, to queue it once more',
+    );
+    expect(messageState({ ...message(1, 'held', 'r1'), reason: 'interrupted' })).toBe(
+      'Held: its run was interrupted before answering it. Resume, or write again, to queue it once more',
     );
     expect(messageState({ ...message(1, 'held', 'r1'), reason: '5 runs failed in a row' })).toBe(
       'Held: 5 runs failed in a row. Resume, or write again, to queue it once more',
@@ -969,5 +1048,19 @@ describe("the platform's continuations", () => {
     expect(isContinuation('Go on', 'msg-user', new Set(['msg-auto']))).toBe(false);
     expect(isContinuation(`Please explain: ${PROMPT}`, null, new Set())).toBe(false);
     expect(CONTINUATION_AUTHOR).toBe('research-supervisor');
+  });
+});
+
+describe('an automatic retry', () => {
+  it('says its cause, when it starts and which attempt it is', () => {
+    const retry = { cause: 'gateway_timeout,network', attempts: 1, max_attempts: 10, at: 130 };
+    expect(retryText(retry, 100)).toBe(
+      'A brief failure stopped the research (a gateway timeout, a lost connection). It is ' +
+        'tried again automatically in about 30 s, attempt 2 of at most 10.',
+    );
+    expect(retryText({ ...retry, cause: 'new_kind\u202E', at: 100 }, 100)).toBe(
+      'A brief failure stopped the research (new kind⟦U+202E⟧). It is tried again ' +
+        'automatically now, attempt 2 of at most 10.',
+    );
   });
 });

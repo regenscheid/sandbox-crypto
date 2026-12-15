@@ -20,6 +20,7 @@
     MAX_MESSAGE_BYTES,
     messageBytes,
     pendingMessages,
+    shownMessages,
     startedBy,
     sendMessage,
     startingText,
@@ -170,12 +171,22 @@
       ? outgoing.text
       : null,
   );
-  // Messages not yet in a run's transcript: queued, held or refused.
+  // Messages not yet in a run's transcript: queued, held or refused. Each message shows
+  // once, however many runs it was given to (the owner, 2026-12-15).
   const waiting = $derived(chat ? pendingMessages(chat.messages, chat.runs) : []);
+  const transcripts = $derived(chat ? shownMessages(chat.runs) : null);
   // The messages the current run was started for go above it, the rest under it.
   const before = $derived(chat ? startedBy(waiting, chat.runs.at(-1)) : []);
   const after = $derived(waiting.filter((message) => !before.includes(message)));
-  const held = $derived(waiting.some((message) => message.state === 'held'));
+  /** The held messages, by ID: listed, or marked held where a transcript shows them. */
+  const heldMessages = $derived(
+    new Map(
+      (chat?.messages ?? [])
+        .filter((message) => message.state === 'held')
+        .map((message) => [message.message_id, message]),
+    ),
+  );
+  const held = $derived(heldMessages.size > 0);
   const starting = $derived(chat ? startingText(chat, waiting) : null);
   const combined = $derived(attachmentMessage(draft.text, attachments));
   const bytes = $derived(messageBytes(combined));
@@ -341,6 +352,11 @@
     if (await submit(asking, () => chatApi.resume(projectId, sessionId).then(() => undefined)))
       feed?.recheck();
   }
+  /** Stop the research, and with it any automatic retry, queued or waiting (D100). */
+  async function stop() {
+    if (await submit(asking, () => chatApi.stop(projectId, sessionId).then(() => undefined)))
+      feed?.recheck();
+  }
   function closedOf(run: WatchedRun): Question[] {
     return (chat?.questions ?? []).filter(
       (question) => question.run === run.run && question.state !== 'open',
@@ -398,10 +414,12 @@
           {showArtifact}
           {tree}
           {showAgent}
+          repeated={transcripts?.repeated.get(run.run)}
+          held={heldMessages}
         />
       {/each}
       <ChatWaiting messages={after} {starting} sending={echo} />
-      <ChatRecovery {projectId} {sessionId} {held} busy={asking.busy} {closed} {resume} />
+      <ChatRecovery {projectId} {sessionId} {held} busy={asking.busy} {closed} {resume} {stop} />
       {#if asking.error}<ErrorMessage error={asking.error} />{/if}
     {/if}
     {#each permissions as request (`${request.source}:${request.kind}:${request.seq}`)}

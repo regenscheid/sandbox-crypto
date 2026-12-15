@@ -17,6 +17,8 @@ import type {
   RunEvent,
   RunLease,
   RunEntry,
+  RetryStatus,
+  SessionStop,
 } from './api-types';
 import { FINDING_SOURCES, noticeFindings, type FindingNotice } from './findingRows';
 import { formatCost } from './format';
@@ -49,6 +51,8 @@ export const chatApi = {
     post<Requested>(`${at(project, session)}/resume`, {}),
   cancel: (project: string, session: string, run: string) =>
     post<Requested>(`${at(project, session)}/runs/${part(run)}/cancel`, {}),
+  /** Stop the session's research: its run, a queued Resume and any automatic retry. */
+  stop: (project: string, session: string) => post<SessionStop>(`${at(project, session)}/stop`, {}),
 };
 
 /**
@@ -382,6 +386,11 @@ export type ChatEntry =
       pins: Record<string, unknown>[];
       /** The message the run was given, when it names one. */
       message: string | null;
+      /**
+       * The messages the entry shows: the one it names, or those a resumed run's task
+       * restates (its event's `message_ids`); none for a task typed at the command line.
+       */
+      messages: string[];
     }
   | {
       kind: 'assistant';
@@ -466,6 +475,16 @@ const record = (value: unknown): Record<string, unknown> =>
     ? (value as Record<string, unknown>)
     : {};
 
+/** The reason of a run, a work and a held message when the model service could not be
+ * reached (continuity/outage.py): nothing retries it automatically. */
+export const MODEL_UNAVAILABLE = 'model_unavailable';
+
+/** The messages a `user` event shows: the one it names, or those a task restates. */
+function userMessages(data: Record<string, unknown>): string[] {
+  if (typeof data['message_id'] === 'string') return [data['message_id']];
+  return list(data['message_ids']).filter((id): id is string => typeof id === 'string');
+}
+
 const STOPPED: Record<string, string> = {
   answered: 'The run answered.',
   turn_limit:
@@ -516,6 +535,13 @@ export function stoppedText(data: Record<string, unknown>): string {
   if (stopped === 'runaway' && detail) said += ` It saw ${visible(detail)}.`;
   // What the model declined, as the API named it (context management, CM-42a).
   if (stopped === 'model_refused' && detail) said += ` It said: ${visible(detail)}.`;
+  // The model service could not be reached: nothing retries it (D100, the owner's
+  // decision of 2026-12-15), and the message waits, once, for the user's Resume.
+  if (stopped === 'error' && reason === MODEL_UNAVAILABLE)
+    return (
+      `The model service is unavailable, so the run stopped${detail ? `: ${visible(detail)}` : ''}. ` +
+      'Nothing retries it automatically: your message is held, and Resume sends it once more when the service is back.'
+    );
   // Why a root was interrupted, as its environment claim saw it.
   if (stopped === 'interrupted' && reason) {
     said += ` Reason: ${visible(reason.replaceAll('_', ' '))}${detail ? `: ${visible(detail)}` : ''}.`;
@@ -704,6 +730,7 @@ export function chatEntries(events: readonly RunEvent[]): ChatEntry[] {
         text: text(data['text']),
         pins,
         message: typeof data['message_id'] === 'string' ? data['message_id'] : null,
+        messages: userMessages(data),
       });
     else if (kind === 'assistant') {
       const calls = list(data['tool_calls']).map((call) => {
@@ -744,6 +771,14 @@ export function chatEntries(events: readonly RunEvent[]): ChatEntry[] {
     ) {
       // Recorded to be counted; the plan and the review panel show what it gave.
       continue;
+    } else if (kind === 'notice' && text(data['source']) === 'continuity') {
+      // A resumed run is told which attempt it continues (continuity/hook.py).
+      entries.push({
+        kind: 'note',
+        seq,
+        text: 'Resumed: this run continues the research where the run before it stopped.',
+        problem: false,
+      });
     } else if (kind === 'notice') {
       const ids = list(data['ids']).map(String);
       // A notice for the user, such as a root's soft-cap check-in (D102), says itself.
@@ -855,23 +890,45 @@ export function thinking(run: WatchedRun | null | undefined): boolean {
 }
 
 /**
- * The messages to list beside the transcript: those no run has delivered, except a queued
- * one the run shown already has in its transcript (it is marked delivered only once the
- * run's record is saved, RS-9). Held and refused messages are always listed.
+ * The user's messages as the transcripts show them: each once, however many runs it was
+ * given to (the owner, 2026-12-15). A run that resumes another restates its task, naming the
+ * messages it restates, and is offered again what the run before did not answer; such a
+ * `user` event names only messages an earlier one showed, in an earlier run shown or earlier
+ * in its own, and is `repeated`: the chat leaves it out. `shown` holds every message a
+ * transcript shows. An event that names no message, a task typed at the command line, is
+ * never a repeat.
+ */
+export function shownMessages(runs: readonly WatchedRun[]): {
+  shown: Set<string>;
+  repeated: Map<string, Set<number>>;
+} {
+  const shown = new Set<string>();
+  const repeated = new Map<string, Set<number>>();
+  for (const run of runs)
+    for (const event of run.events) {
+      if (event.kind !== 'user') continue;
+      const ids = userMessages(event.data);
+      if (ids.length && ids.every((id) => shown.has(id))) {
+        if (!repeated.has(run.run)) repeated.set(run.run, new Set());
+        repeated.get(run.run)!.add(event.seq);
+      } else for (const id of ids) shown.add(id);
+    }
+  return { shown, repeated };
+}
+
+/**
+ * The messages to list beside the transcript: those no run has delivered and no transcript
+ * shown has (a queued one is marked delivered only once the run's record is saved, RS-9; a
+ * held one shows its state in the transcript, where it was given to a run). Refused
+ * messages, and held ones whose run is not shown, are listed.
  */
 export function pendingMessages(
   messages: readonly ChatMessage[],
   runs: readonly WatchedRun[],
 ): ChatMessage[] {
-  const shown = new Set(
-    runs.flatMap((run) =>
-      run.events.filter((event) => event.kind === 'user').map((event) => event.data['message_id']),
-    ),
-  );
+  const { shown } = shownMessages(runs);
   return messages.filter(
-    (message) =>
-      message.state !== 'delivered' &&
-      !(message.state === 'queued' && shown.has(message.message_id)),
+    (message) => message.state !== 'delivered' && !shown.has(message.message_id),
   );
 }
 
@@ -909,6 +966,12 @@ export function startingText(
   return 'Starting the environment… The first run in a project waits while its sandbox is made, which can take a minute or more.';
 }
 
+/** Why a message is held, in words, by the reason the service gives. */
+const HELD: Record<string, string> = {
+  [MODEL_UNAVAILABLE]: 'the model service could not be reached, and nothing retries it',
+  interrupted: 'its run was interrupted before answering it',
+};
+
 /** What a message's state says. */
 export function messageState(message: ChatMessage): string {
   switch (message.state) {
@@ -917,8 +980,11 @@ export function messageState(message: ChatMessage): string {
     case 'delivered':
       return `Delivered to ${message.run ?? 'a run'}`;
     case 'held': {
-      // The service gives a reason only when runs keep failing ("5 runs failed in a row").
-      const why = message.reason ?? 'its run was cancelled or interrupted before answering it';
+      // The service's own reason, such as "5 runs failed in a row", is shown as it is.
+      const why =
+        message.reason === null
+          ? 'its run was cancelled or interrupted before answering it'
+          : (HELD[message.reason] ?? message.reason);
       return `Held: ${why}. Resume, or write again, to queue it once more`;
     }
     case 'refused':
@@ -926,4 +992,36 @@ export function messageState(message: ChatMessage): string {
         ? 'Refused: the project reached its daily cost limit'
         : `Refused${message.reason ? `: ${message.reason}` : ''}`;
   }
+}
+
+/** A transient cause of an automatic retry (continuity/transient.py), in words. */
+const CAUSES: Record<string, string> = {
+  network: 'a lost connection',
+  gateway_error: 'a gateway error or rate limit',
+  gateway_timeout: 'a gateway timeout',
+  model_timeout: 'a model call that timed out',
+  incomplete_stream: 'an answer cut off before its end',
+  worker_loss: 'the worker lost mid-operation',
+  worker_busy: 'a busy worker',
+  bridge_loss: 'the agent runtime lost',
+  persistence: 'a busy store',
+  model: 'a model call that failed',
+  turn_limit: 'more turns approved',
+  resource_time: 'more time approved',
+  resource_storage: 'more storage approved',
+  interrupted: 'an interruption',
+};
+
+/**
+ * What an automatic retry the research waits for says (D100): its cause, when the next
+ * attempt starts, and which attempt it is; `now` in seconds since the epoch.
+ */
+export function retryText(retry: RetryStatus, now: number): string {
+  const causes = retry.cause
+    .split(',')
+    .map((cause) => CAUSES[cause] ?? visible(cause.replaceAll('_', ' ')))
+    .join(', ');
+  const wait = Math.ceil(retry.at - now);
+  const when = wait > 1 ? `in about ${wait} s` : 'now';
+  return `A brief failure stopped the research (${causes}). It is tried again automatically ${when}, attempt ${retry.attempts + 1} of at most ${retry.max_attempts}.`;
 }
