@@ -282,7 +282,9 @@ def test_control_applies_its_file_at_start_and_a_refusal_lets_it_start(tmp_path,
     control.close()
     other = _file(tmp_path, "[projects.crypto]\n", label="site")
     assert apply_at_start(state, other) is None
-    assert "was not applied" in caplog.text
+    (refusal,) = [r for r in caplog.records if "was not applied" in r.getMessage()]
+    assert refusal.levelname == "ERROR"  # loud: the connectors follow the records as they stand
+    assert "loses its connector" in refusal.getMessage()
     assert json.dumps([r.message for r in caplog.records])
 
 
@@ -445,3 +447,26 @@ def _pack(tmp_path: Path) -> Path:
     path = tmp_path / "pack.zip"
     path.write_bytes(buffer.getvalue())
     return path
+
+
+def test_a_files_record_that_no_longer_reads_is_mended_by_its_apply_or_detached(tmp_path, records):
+    """Re-check of M2, N1: the file's next apply writes its record over one that no longer
+    parses, rather than finding it unchanged or refusing the whole apply; the operator may
+    detach such a record of a file's, to remove or change it."""
+    from .managed_support import unparsed
+
+    path = _file(tmp_path, ACCESS, PAPERS)
+    _apply(records, path)
+    broken = json.dumps({"auth": "headers", "headers": {"CF-Access-Client-Id": "cf_id"}})
+    unparsed(tmp_path / "state", "server", "crypto-research-mcp", broken)
+    assert records.record("server", "crypto-research-mcp").state == "unreadable"
+    made = _apply(records, path)
+    assert _actions(made)["server/crypto-research-mcp"] == "change"
+    assert _actions(made)["server/papers"] == "unchanged"
+    mended = records.record("server", "crypto-research-mcp")
+    assert (mended.state, mended.revision) == ("unknown", 2)  # served as control finds it
+    unparsed(tmp_path / "state", "server", "papers", json.dumps({"auth": "sideways"}))
+    detached = records.detach(OPERATOR, "server", "papers", expected=1)
+    assert (detached.owner, detached.detached_from) == ("interactive", "atlas-test")
+    records.remove(OPERATOR, "server", "papers", expected=2)
+    assert [r.name for r in records.records("server")] == ["crypto-research-mcp"]

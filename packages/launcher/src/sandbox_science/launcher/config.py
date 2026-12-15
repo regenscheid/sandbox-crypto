@@ -79,6 +79,12 @@ from pydantic import (
 )
 
 from sandbox_science.contracts import project_id_label_problem
+from sandbox_science.contracts.managed_connectors import (
+    HeaderName,
+    ProviderKey,
+    ProviderName,
+    ServerName,
+)
 
 from .access_provider import PROVIDER
 
@@ -571,12 +577,13 @@ class McpDirectServer(_Strict):
 
     url: str | None = Field(default=None, pattern=r"^https?://[\x21-\x7e]{1,2040}$")
     """Its URL: by default the project policy's, which it must equal when given."""
-    credentials: dict[
-        Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,128}$")],
-        Annotated[str, StringConstraints(pattern=r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")],
-    ] = Field(default_factory=dict[str, str], max_length=16)
+    credentials: dict[HeaderName, ProviderKey] = Field(
+        default_factory=dict[str, str], max_length=16
+    )
     """Each credential header, and the environment variable in a connector sandbox that
-    holds its OpenShell placeholder: the provider's, never a value."""
+    holds its OpenShell placeholder: the provider's, never a value. Both as the managed
+    records and the policy take them (``contracts.managed_connectors``), since ``up`` makes
+    records of them."""
     projects: tuple[Identifier, ...] | None = Field(default=None, min_length=1)
     """The connector projects this server is for, a narrowing of ``[mcp_direct] projects``;
     by default every one."""
@@ -592,7 +599,7 @@ class McpDirectConfig(_Strict):
     it to that revision. Needs ``[orchestrator]``.
     """
 
-    servers: dict[Identifier, McpDirectServer] = Field(min_length=1, max_length=64)
+    servers: dict[ServerName, McpDirectServer] = Field(min_length=1, max_length=64)
     """The MCP servers whose tools the agents get, each project's under its own policy."""
     projects: tuple[Identifier, ...] | None = Field(default=None, min_length=1)
     """The projects that get connector sandboxes, each a project of ``[[projects]]``."""
@@ -600,7 +607,7 @@ class McpDirectConfig(_Strict):
     """The one project of an older configuration, read as ``projects = [project]``."""
     max_connectors: int = Field(default=DEFAULT_CONNECTORS, ge=1, le=MAX_CONNECTORS)
     """At most this many projects get connector sandboxes (CS-1)."""
-    providers: tuple[Identifier, ...] = Field(default=(), max_length=16)
+    providers: tuple[ProviderName, ...] = Field(default=(), max_length=16)
     """The OpenShell providers with the servers' credentials, each attached to the connector
     sandboxes whose endpoints bind it: their processes hold its placeholders, never the
     values."""

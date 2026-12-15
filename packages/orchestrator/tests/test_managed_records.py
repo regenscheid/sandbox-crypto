@@ -475,3 +475,19 @@ def _pack(tmp_path: Path) -> Path:
     path = tmp_path / "pack.zip"
     path.write_bytes(buffer.getvalue())
     return path
+
+
+def test_a_servers_headers_are_never_two_in_one_case():
+    """Re-check of M2, L-b: header names are one name whatever their case, so a server, and
+    the answer control gives the owners, refuse two that differ in case alone: the connector
+    would otherwise send both, or one in the other's place."""
+    from sandbox_science.contracts.managed_connectors import ConnectorServer
+
+    twice = {"Authorization": "CF_ACCESS_CLIENT_SECRET", "authorization": "TOKEN"}
+    with pytest.raises(ValidationError, match="differ only in case"):
+        Server(auth="headers", headers=twice)
+    with pytest.raises(ValidationError, match="differ only in case"):
+        ConnectorServer(headers=twice)
+    two = {"X-Id": "PAPERS_ID", "X-Secret": "PAPERS_SECRET"}
+    assert Server(auth="headers", headers=two).headers == two
+    assert ConnectorServer(headers=two).headers == two

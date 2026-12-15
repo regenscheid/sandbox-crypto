@@ -59,6 +59,11 @@ GENERATED: Final = frozenset({"launcher", "site"})
 """The labels of the files the launcher and the site generator write from today's
 configuration, which take what the control store's migration made from it (MC-50)."""
 _ORDER: Final[tuple[str, ...]] = ("server", "credential", "project", "assignment", "source", "pin")
+UNAPPLIED: Final = (
+    "the connectors follow the records as they stand, so a connector project the file names "
+    "and the records do not loses its connector at the owners' next poll"
+)
+"""What a refused apply of the site's or the launcher's file means (MC-25, MC-50)."""
 NO_SEALING: Final = (
     "credential_file is sealed to the registrar's public key (MC-9, MC-19), which this "
     "version does not have yet: until it does, the operator registers the provider "
@@ -268,18 +273,20 @@ def apply(
 
 
 def apply_at_start(state_dir: Path, path: Path) -> Plan | None:
-    """Control's apply of the site's file at each start (MC-50). Nothing reads the records
-    to serve a run yet (lane M2), so a refusal, or any trouble of the store's, is logged
-    and control starts as before."""
+    """Control's apply of the site's file at each start (MC-50). A refusal, or any trouble
+    of the store's, leaves the records as they were, which control and the owners follow
+    (MC-25, MC-26): it is logged, and control starts all the same."""
     control = ControlStore(store_path(state_dir))
     try:
         found, digest = load(path)
         made = apply(store.ManagedRecords(control), found, digest, by="control at its start")
     except ControlError as error:
-        _log.warning("managed records: %s was not applied: %s", path, error.message)
+        _log.error("managed records: %s was not applied: %s; %s", path, error.message, UNAPPLIED)
         return None
     except sqlite3.Error as error:
-        _log.warning("managed records: %s was not applied: the control store: %s", path, error)
+        _log.error(
+            "managed records: %s was not applied: the control store: %s; %s", path, error, UNAPPLIED
+        )
         return None
     finally:
         control.close()
@@ -304,6 +311,13 @@ def _tried(db: sqlite3.Connection, found: ManagedFile, digest: str, adopt: froze
     """The plan, its steps made in ``db`` through the operations, each in a savepoint: a
     step a check refuses is rolled back and becomes ``refused``, with the check's reason,
     and the later steps go on, so that the plan names every refusal."""
+    with store.tolerant():  # a record that no longer parses is changed to the file's
+        return _tried_steps(db, found, digest, adopt)
+
+
+def _tried_steps(
+    db: sqlite3.Connection, found: ManagedFile, digest: str, adopt: frozenset[str]
+) -> Plan:
     actor = _actor(found, digest)
     steps = _steps(db, found, adopt)
     bodies = wanted(found)
@@ -366,7 +380,8 @@ def _steps(db: sqlite3.Connection, found: ManagedFile, adopt: frozenset[str]) ->
         ):
             action = "add"
         elif current.owner == own:
-            action = "unchanged" if current.body == body else "change"
+            sound = current.state != store.UNREADABLE
+            action = "unchanged" if current.body == body and sound else "change"
         elif (
             current.owner == INTERACTIVE
             and current.detached_from == found.label

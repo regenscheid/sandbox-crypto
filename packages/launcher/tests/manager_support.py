@@ -12,7 +12,10 @@ once; a restart unregisters every project and stops the connectors' processes to
 real connector exits when its control connection drops. What is registered goes to
 ``registrations.json`` beside the fake CLI's markers, each project's token by its SHA-256,
 which the fake connector presents as a real one does: one whose token is not current, or
-is held by another connection, is refused.
+is held by another connection, is refused. It answers the managed connectors the manager
+follows (``GET /managed/connectors``, docs/specs/managed-connectors-and-skills.md, MC-25)
+from ``managed``, which a test changes as an admin's change of the records, and keeps
+what each project's registration says it left out, and why (``left_out``).
 """
 
 from __future__ import annotations
@@ -163,6 +166,11 @@ class FakeControl:
     )
     connector_asked: list[tuple[str, str]] = field(default_factory=list[tuple[str, str]])
     """Each connector token request and unregister, by project and request ID, in order."""
+    managed: dict[str, Any] | None = None
+    """The managed connectors it answers; None answers 404, as control without them."""
+    managed_reads: int = 0
+    left_out: dict[str, dict[str, str]] = field(default_factory=dict[str, dict[str, str]])
+    """Each project's latest registration's servers left out, by reason (MC-15)."""
     health_calls: int = 0
     occupied: bool | None = None
     """Forces occupancy; None reads the runtime markers."""
@@ -265,6 +273,17 @@ class FakeControl:
         issue.token = secrets.token_hex(32)
         return web.json_response({"generation": issue.generation, "token": issue.token})
 
+    async def managed_connectors(self, request: web.Request) -> web.Response:
+        supplied = request.headers.get("Authorization", "").removeprefix("Bearer ")
+        if (
+            hashlib.sha256(supplied.encode()).digest()
+            != hashlib.sha256(MANAGER_TOKEN.encode()).digest()
+            or self.managed is None
+        ):
+            raise web.HTTPNotFound()
+        self.managed_reads += 1
+        return web.json_response(self.managed)
+
     async def issue_connector(self, request: web.Request) -> web.Response:
         supplied = request.headers.get("Authorization", "").removeprefix("Bearer ")
         if (
@@ -275,6 +294,7 @@ class FakeControl:
         body = json.loads(await request.read())
         asked, project = str(body["request"]), str(body["project"])
         servers = tuple(str(server) for server in body.get("servers", []))
+        self.left_out[project] = dict(body.get("left_out") or {})
         self.connector_asked.append((project, asked))
         issues = self.connector_issues.setdefault(project, [])
         latest = issues[-1] if issues else None
@@ -334,6 +354,7 @@ class FakeControl:
         app.router.add_post("/runtime/credentials", self.issue)
         app.router.add_post("/connectors/credentials", self.issue_connector)
         app.router.add_post("/connectors/unregister", self.unregister_connector)
+        app.router.add_get("/managed/connectors", self.managed_connectors)
         self.runner = web.AppRunner(app)
         await self.runner.setup()
         self.site = web.TCPSite(self.runner, "127.0.0.1", 0, ssl_context=tls.server())

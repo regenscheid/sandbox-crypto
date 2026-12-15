@@ -15,6 +15,8 @@ import zipfile
 from pathlib import Path
 from typing import Any, cast
 
+import pytest
+
 from sandbox_science.launcher import managed_file, toml
 from sandbox_science.launcher.config import load_config
 from sandbox_science.launcher.kubernetes_config import MANAGED_FILE, projected_files
@@ -26,6 +28,7 @@ from sandbox_science.orchestrator.control import ControlStore, migrations
 from sandbox_science.orchestrator.control.store import store_path
 from sandbox_science.orchestrator.documents import USER
 from sandbox_science.orchestrator.managed import ManagedRecords, Server, apply, load
+from sandbox_science.orchestrator.managed.connectors import view
 from sandbox_science.orchestrator.managed.declared import apply_at_start
 from sandbox_science.orchestrator.skills import SkillStore, from_archive, snapshot
 
@@ -61,27 +64,36 @@ def _records(state: Path) -> dict[tuple[str, str], Any]:
 
 
 def test_control_starts_with_the_sites_mcp_direct_as_file_owned_records(tmp_path):
-    """F14: the same projects, servers and provider as control's and the manager's
-    settings, owned by the file ``site``, each credential ``external``."""
+    """F14, and what control then serves by (MC-26): the same projects, servers, provider
+    and purposes as the site's ``[mcp_direct]``, owned by the file ``site``, each credential
+    ``external``, which control's view of the records gives its runs and the owners."""
     output = generate(tmp_path, direct=True, connectors=CONNECTORS)
     secrets = output / "secrets/control"
     control = ControlSettings.model_validate_json((secrets / "control.json").read_text())
     assert str(control.managed_file) == f"/private/{MANAGED_FILE}"
-    connectors = control.connectors
-    assert connectors is not None
+    bundle = load_bundle(tmp_path / "inputs/bundle.toml")
+    direct = bundle.mcp_direct
+    assert direct is not None
     made = apply_at_start(tmp_path / "state", secrets / MANAGED_FILE)
     assert made is not None
     records = _records(tmp_path / "state")
     assert {r.owner for r in records.values()} == {"file:site"}
-    assert {name for kind, name in records if kind == "project"} == set(connectors.projects)
-    assert {name for kind, name in records if kind == "server"} == set(connectors.servers)
-    for project, entry in connectors.projects.items():
-        assigned = {name.partition("/")[2] for kind, name in records if kind == "assignment"}
-        assert {n for k, n in records if k == "assignment" and n.startswith(f"{project}/")}
-        assert assigned == set(entry.servers)
+    store = ControlStore(store_path(tmp_path / "state"))
+    try:
+        found = view(store, control.projects)
+    finally:
+        store.close()
+    assert found.served.projects == {
+        project: bundle.connector_servers(project) for project in bundle.connector_projects()
+    }
+    assert set(found.servers) == set(direct.servers)
+    assert found.about == dict(direct.about)
+    assert found.shown is None
+    served = found.served.servers["crypto-research-mcp"]
+    assert served.provider == "crypto-research-mcp"  # the bundle's provider, adopted
+    assert served.headers == dict(direct.servers["crypto-research-mcp"].credentials)
     server = cast(Server, records["server", "crypto-research-mcp"].body)
-    assert server.provider == "crypto-research-mcp"  # the bundle's provider, adopted
-    assert server.about == connectors.about["crypto-research-mcp"]
+    assert server.about == direct.about["crypto-research-mcp"]
     credential = records["credential", "crypto-research-mcp"]
     assert (credential.state, credential.body.keys) == ("external", ("CF_ACCESS_CLIENT_ID",))
     # Control's next start changes nothing.
@@ -204,15 +216,18 @@ class _Harness:
 
 
 def test_up_says_when_the_file_is_refused_and_goes_on(make_config):
-    """MC-50: nothing reads the records yet, so ``up`` says what was refused and starts."""
+    """MC-50: ``up`` says what was refused, loudly, and what it means now that the
+    connectors follow the records (MC-25), and starts."""
     config = load_config(make_config())
     layout = Layout(config.state_dir)
     layout.make()
     refused = _Harness(1)
     said = asyncio.run(managed_file.apply(config, layout, cast(Any, refused), {}))
     assert said == [
-        "managed records: the config was not applied as the file launcher: "
-        "error: conflict: the file cannot be applied: server papers"
+        "error: managed records: the config was not applied as the file launcher: "
+        "error: conflict: the file cannot be applied: server papers; the connectors follow "
+        "the records as they stand, so a connector project the config names and the records "
+        "do not gets no connector"
     ]
     written = Path(refused.argv[3])
     assert refused.argv[1:3] == ["managed", "apply"]
@@ -289,3 +304,183 @@ def _pack(tmp_path: Path) -> Path:
     path = tmp_path / "pack.zip"
     path.write_bytes(buffer.getvalue())
     return path
+
+
+def test_a_server_the_records_cannot_take_is_never_made_into_the_file():
+    """Re-check of M2, N1: the file is checked where it is made against the patterns the
+    records take (``contracts.managed_connectors``), naming the server and the rule, so a
+    file is never made to be refused at control's start."""
+    from sandbox_science.launcher.config import LauncherError
+
+    def made(headers: dict[str, str], name: str = "papers") -> str:
+        return managed_file.document(
+            "launcher", {name: (headers, None, None)}, ("crypto",), {}, None, "papers", {}
+        )
+
+    assert tomllib.loads(made({"X-Id": "PAPERS_ID", "X-Secret": "PAPERS_SECRET"}))
+    with pytest.raises(LauncherError, match=r"server papers cannot be a managed record: .*twice"):
+        made({"X-Id": "PAPERS_ID", "x-id": "PAPERS_OTHER"})
+    with pytest.raises(LauncherError, match="server papers cannot be a managed record"):
+        made({"X Id": "PAPERS_ID"})
+    with pytest.raises(LauncherError, match="cannot be a managed record: a server's name"):
+        made({}, name="p" * 57)
+
+
+def test_up_says_it_made_no_file_of_a_server_the_records_cannot_take(make_config):
+    """Re-check of M2, N1: ``up`` writes no file of a config the records could not take
+    and applies none; it says which server and why, and starts."""
+    config = load_config(
+        make_config(
+            {
+                "mcp_direct": {
+                    "servers": {"papers": {"credentials": {"X-Id": "A_ID", "x-id": "B_ID"}}},
+                    "providers": ["papers"],
+                }
+            }
+        )
+    )
+    layout = Layout(config.state_dir)
+    layout.make()
+    harness = _Harness(0)
+    (said,) = asyncio.run(managed_file.apply(config, layout, cast(Any, harness), {}))
+    assert "server papers cannot be a managed record" in said
+    assert "none twice in any case" in said
+    assert harness.argv == []
+    assert not (layout.root / f"launcher-{MANAGED_FILE}").exists()
+
+
+@pytest.mark.parametrize(
+    "server",
+    [
+        {"credentials": {"X-Id!": "PAPERS_ID"}},  # a token character the records refuse
+        {"credentials": {"X-Id": "papers_id"}},  # a key the policy's placeholders refuse
+        {"credentials": {"X-Id": "_PAPERS_ID"}},
+    ],
+)
+def test_the_host_config_refuses_credentials_the_records_cannot_take(make_config, server):
+    """Re-check of M2, N1: the config's schema takes the records' patterns, one place."""
+    from sandbox_science.launcher.config import LauncherError
+
+    with pytest.raises(LauncherError, match="credentials"):
+        load_config(make_config({"mcp_direct": {"servers": {"papers": server}}}))
+
+
+@pytest.mark.parametrize(
+    "direct",
+    [
+        {"servers": {"Papers": {}}},
+        {"servers": {"papers.v2": {}}},
+        {"servers": {"papers": {}}, "providers": ["Research"]},
+    ],
+)
+def test_the_host_config_refuses_server_and_provider_names_the_records_cannot_take(
+    make_config, direct
+):
+    from sandbox_science.launcher.config import LauncherError
+
+    with pytest.raises(LauncherError, match="mcp_direct"):
+        load_config(make_config({"mcp_direct": direct}))
+
+
+def test_the_site_refuses_to_render_a_server_the_records_cannot_take(tmp_path):
+    """Re-check of M2, N1: ``site`` renders no Secrets with a managed file control would
+    refuse: it names the server and the rule."""
+    from sandbox_science.launcher.kubernetes_config import BundleError
+    from sandbox_science.launcher.kubernetes_site import plan
+    from sandbox_science.launcher.kubernetes_site_config import load as load_site
+
+    values = site_values(tmp_path, direct=True, connectors=CONNECTORS)
+    bundle = tmp_path / "inputs/bundle.toml"
+    document = tomllib.loads(bundle.read_text())
+    server = document["mcp_direct"]["servers"]["crypto-research-mcp"]
+    server["credentials"] = {
+        "CF-Access-Client-Id": "CF_ACCESS_CLIENT_ID",
+        "cf-access-client-id": "CF_ACCESS_CLIENT_SECRET",
+    }
+    bundle.write_text(toml.dumps(document))
+    with pytest.raises(
+        BundleError, match=r"server crypto-research-mcp cannot be a managed record: .*twice"
+    ):
+        plan(*load_site(site_file(tmp_path, values)))
+
+
+@pytest.mark.parametrize(
+    "servers",
+    [
+        {"Papers": {}},
+        {"papers": {"credentials": {"X-Id": "papers_id"}}},
+        {"papers": {"credentials": {"X_Id": "PAPERS_ID"}}},
+    ],
+)
+def test_the_site_bundle_refuses_names_the_records_cannot_take(tmp_path, servers):
+    """Re-check of M2, N1: the bundle's ``[mcp_direct]`` takes the records' patterns."""
+    from sandbox_science.launcher.kubernetes_config import BundleError
+
+    site_values(tmp_path, direct=True, connectors=CONNECTORS)
+    bundle = tmp_path / "inputs/bundle.toml"
+    document = tomllib.loads(bundle.read_text())
+    document["mcp_direct"].pop("about")
+    document["mcp_direct"]["servers"] = {"papers": {"credentials": {"X-Id": "PAPERS_ID"}}}
+    bundle.write_text(toml.dumps(document))
+    assert load_bundle(bundle).mcp_direct is not None
+    document["mcp_direct"]["servers"] = servers
+    bundle.write_text(toml.dumps(document))
+    with pytest.raises(BundleError, match="invalid deployment configuration"):
+        load_bundle(bundle)
+
+
+BEARER = """
+      auth:
+        mode: bearer
+        provider: crypto-research-mcp
+"""
+
+
+def test_a_server_its_policy_sends_a_bearer_token_is_a_bearer_record(make_config, tmp_path):
+    """Re-check of M2, L-a: a host whose policy sends the server's credential as a bearer
+    token makes it a ``bearer`` record, so the approval asks only for the bearer entry's
+    ``key``, not a change of mode that would stop the server being served."""
+    from sandbox_science.orchestrator.managed.connectors import entry
+
+    from .test_direct_mcp import direct_files
+
+    site = direct_files(tmp_path)
+    policy = site / "policy.yaml"
+    text = policy.read_text()
+    start = text.index("      auth:", text.index("crypto-research-mcp:"))
+    end = text.index("      # The server lists")
+    policy.write_text(text[:start] + BEARER.lstrip("\n") + text[end:])
+    assert managed_file.bearer_servers(policy) == {"crypto-research-mcp"}
+    config = load_config(
+        make_config(
+            {
+                "mcp_direct": {
+                    "servers": {
+                        "crypto-research-mcp": {"credentials": {"Authorization": "RESEARCH_TOKEN"}},
+                        "papers": {"credentials": {"X-Key": "PAPERS_KEY"}},
+                    },
+                    "providers": ["crypto-research-mcp"],
+                }
+            }
+        )
+    )
+    path = tmp_path / "launcher.toml"
+    path.write_text(host_document(config))
+    found, digest = load(path)
+    control = ControlStore(store_path(tmp_path / "state"))
+    try:
+        apply(ManagedRecords(control), found, digest, by="up")
+    finally:
+        control.close()
+    records = _records(tmp_path / "state")
+    research = cast(Server, records["server", "crypto-research-mcp"].body)
+    assert research.auth == "bearer"
+    assert entry("crypto-research-mcp", research)["auth"] == {
+        "mode": "bearer",
+        "provider": "crypto-research-mcp",
+        "header": "Authorization",
+        "key": "RESEARCH_TOKEN",
+    }
+    assert cast(Server, records["server", "papers"].body).auth == "headers"
+    policy.write_text("not: [a policy")
+    assert managed_file.bearer_servers(policy) == frozenset()

@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import signal
+import tomllib
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -18,7 +19,7 @@ from typing import Any
 import pytest
 import yaml
 
-from sandbox_science.launcher import direct_mcp, orchestrator, parts
+from sandbox_science.launcher import direct_mcp, managed_file, orchestrator, parts
 from sandbox_science.launcher.config import LauncherError, McpDirectServer, load_config
 from sandbox_science.launcher.state import Layout
 from sandbox_science.policy.openshell import GATEWAY_ROUTES, compile_orchestrator
@@ -26,6 +27,7 @@ from sandbox_science.policy.store import Acceptance, FenceClassifications, Polic
 
 ROOT = Path(__file__).parents[3]
 SERVER = "crypto-research-mcp"
+CREDENTIAL = "CF-Access-Client-Id"
 URL = "https://mcp.example.invalid/crypto-research"
 """The example policy's placeholder address for the server."""
 DIRECT: dict[str, Any] = {
@@ -150,7 +152,9 @@ def test_on_a_host_the_runtime_has_no_mcp_egress_and_control_has_the_connectors(
 ) -> None:
     """CS-8 and CS-23: the runtime's sandbox reaches its platform services alone, and its
     settings name no MCP client; control's run service sends each project's calls to its
-    connector, whose registration the connector owner writes."""
+    connector, whose registration the connector owner writes, the servers and the connector
+    projects being the managed records' (MC-26); and control has the operator's approval
+    commands of this host (MC-16)."""
     direct_files(tmp_path)
     config = load_config(make_config({"mcp_direct": DIRECT}))
     layout = parts.prepare(config)
@@ -164,24 +168,24 @@ def test_on_a_host_the_runtime_has_no_mcp_egress_and_control_has_the_connectors(
     assert "proxy" not in host
     assert host["connectors"] == {
         "listen": "127.0.0.1:8203",
-        "servers": [SERVER],
-        "about": {SERVER: "Cryptography research servers"},
-        "index": None,
-        "projects": {
-            "crypto": {
-                "registration_file": str(layout.root / "connectors/crypto/registration.json"),
-                "servers": [SERVER],
-            }
-        },
+        "directory": str(layout.root / "connectors"),
+        "max": 8,
     }
     assert host["check_token_sha256_file"].endswith("workspace-check.sha256")
+    commands = host["approval_commands"]
+    assert (
+        f"policy add --settings {layout.worker_settings} --project {{project}}"
+        in (commands["policy"])
+    )
+    assert set(commands) == {"policy", "ceiling", "max", "provider"}
+    assert "[mcp_direct] providers" in commands["provider"]
 
 
 def test_control_is_told_each_projects_own_servers(make_config: Any, tmp_path: Path) -> None:
-    """Re-check of C4, item 3: control.json names each connector project's own servers, as
-    the deployment's config names them for it (a server's ``projects``), which its runs are
-    offered, waiting, while its connector is not registered (CS-34): never one the config
-    keeps for another project."""
+    """Re-check of C4, item 3, as MC-26 moves it: the file ``launcher`` makes records that
+    give each connector project its own servers, as the deployment's config names them for
+    it (a server's ``projects``), which its runs are offered, waiting, while its connector is
+    not registered (CS-34): never one the config keeps for another project."""
     direct_files(tmp_path)
     two = [
         {"id": "crypto", "profile": "minimal", "sessions": ["main"]},
@@ -190,9 +194,7 @@ def test_control_is_told_each_projects_own_servers(make_config: Any, tmp_path: P
     servers = {**DIRECT["servers"], "papers": {"projects": ["lattice"]}}
     spec = {**DIRECT, "projects": ["crypto", "lattice"], "servers": servers}
     config = load_config(make_config({"mcp_direct": spec, "projects": two}))
-    directory, _ = orchestrator.prepare(config, parts.prepare(config))
-    host = json.loads((directory / "control.json").read_text())
-    projects = host["connectors"]["projects"]
+    projects = tomllib.loads(managed_file.host_document(config))["projects"]
     assert {project: entry["servers"] for project, entry in projects.items()} == {
         "crypto": [SERVER],
         "lattice": [SERVER, "papers"],
@@ -513,6 +515,190 @@ def test_each_projects_connector_egress_is_compiled_from_its_own_policy(tmp_path
     assert "left out of project lattice's connectors" in warned["mcp.servers.closed"]
 
 
+BOUNDED = """apiVersion: sandbox-science/v0alpha1
+kind: ProjectPolicy
+metadata: {name: lattice}
+mcp:
+  servers:
+    papers:
+      url: https://papers.example.invalid/mcp
+      revision: "2025-11-25"
+      auth: {mode: none}
+      tools: {allow: ["papers_*"]}
+    blocked:
+      url: https://blocked.example.invalid/mcp
+      revision: "2025-11-25"
+      auth: {mode: none}
+      tools: {allow: ["*"]}
+    inside:
+      url: https://169.254.169.254/mcp
+      revision: "2025-11-25"
+      auth: {mode: none}
+      tools: {allow: ["*"]}
+    closed:
+      url: https://closed.example.invalid/mcp
+      revision: "2025-11-25"
+      auth: {mode: none}
+      tools: {deny: ["**"]}
+"""
+"""A policy whose servers the floor, the pool ceiling and its own rules each leave out."""
+
+
+def test_each_server_a_connector_leaves_out_has_its_reason(tmp_path: Path) -> None:
+    """F7 and MC-15, at the compile: a server the pool ceiling's ``mcp_servers`` omits is
+    ``awaiting_ceiling``, one on the floor (a metadata address) ``refused_floor``, and
+    nothing is compiled for either; one the policy does not declare, or whose headers it
+    binds to a provider that is not the server's, ``awaiting_policy``; one whose rules
+    admit no tool ``not_in_policy``. Only the one left is served."""
+    site = direct_files(tmp_path)
+    (site / "pool-ceiling.yaml").write_text(
+        "apiVersion: sandbox-science/v0alpha1\nkind: PoolCeiling\n"
+        "mcp_servers: [papers, inside, closed]\n"
+    )
+    named = ("papers", "blocked", "inside", "closed")
+    servers = {name: McpDirectServer() for name in named}
+    servers[SERVER] = McpDirectServer.model_validate(DIRECT["servers"][SERVER])
+    egress = connector_egress(site, "lattice", BOUNDED, servers)
+    assert sorted(egress.servers) == ["papers"]
+    assert list(egress.fragment.network_policies) == ["mcp-papers"]
+    assert egress.left_out == {
+        "blocked": "awaiting_ceiling",
+        "inside": "refused_floor",
+        "closed": "not_in_policy",
+        SERVER: "awaiting_policy",
+    }
+    # The example policy binds the server's headers to its own provider: a server whose
+    # record names another waits for a policy that binds it (MC-13).
+    from sandbox_science.policy import parse_policy
+
+    crypto = direct_mcp.compile_connector_egress(
+        policy=parse_policy((ROOT / "examples/policy.yaml").read_text()),
+        ceiling=site / "pool-ceiling.yaml",
+        targets=site / "targets.yaml",
+        project="crypto",
+        servers={SERVER: servers[SERVER]},
+        python="/opt/sandbox-science/bin/python",
+        providers={SERVER: {f"ss-mcp-{SERVER}"}},
+    )
+    (site / "pool-ceiling.yaml").write_text(
+        "apiVersion: sandbox-science/v0alpha1\nkind: PoolCeiling\n"
+    )
+    assert (crypto.servers, crypto.providers) == ({}, ())
+    assert crypto.left_out == {SERVER: "awaiting_ceiling"}
+    bound = direct_mcp.compile_connector_egress(
+        policy=parse_policy((ROOT / "examples/policy.yaml").read_text()),
+        ceiling=site / "pool-ceiling.yaml",
+        targets=site / "targets.yaml",
+        project="crypto",
+        servers={SERVER: servers[SERVER]},
+        python="/opt/sandbox-science/bin/python",
+        providers={SERVER: {f"ss-mcp-{SERVER}"}},
+    )
+    assert (bound.servers, bound.providers, bound.left_out) == ({}, (), {SERVER: "awaiting_policy"})
+    assert any("binds the provider" in f.message for f in bound.findings)
+    served = direct_mcp.compile_connector_egress(
+        policy=parse_policy((ROOT / "examples/policy.yaml").read_text()),
+        ceiling=site / "pool-ceiling.yaml",
+        targets=site / "targets.yaml",
+        project="crypto",
+        servers={SERVER: servers[SERVER]},
+        python="/opt/sandbox-science/bin/python",
+        providers={SERVER: {f"ss-mcp-{SERVER}", SERVER}},
+    )
+    assert (list(served.servers), served.providers, served.left_out) == ([SERVER], (SERVER,), {})
+    # A record whose headers the policy does not name, or with another key, is not served:
+    # the policy's ``auth`` names them (MC-13).
+    for headers in ({"X-Other": "CF_ACCESS_CLIENT_ID"}, {CREDENTIAL: "CF_ACCESS_CLIENT_SECRET"}):
+        moved = direct_mcp.compile_connector_egress(
+            policy=parse_policy((ROOT / "examples/policy.yaml").read_text()),
+            ceiling=site / "pool-ceiling.yaml",
+            targets=site / "targets.yaml",
+            project="crypto",
+            servers={SERVER: McpDirectServer(credentials=headers)},
+            python="/opt/sandbox-science/bin/python",
+            providers={SERVER: {SERVER}},
+        )
+        assert (moved.servers, moved.left_out) == ({}, {SERVER: "awaiting_policy"}), headers
+
+
+KEYED = """apiVersion: sandbox-science/v0alpha1
+kind: ProjectPolicy
+metadata: {name: lattice}
+mcp:
+  servers:
+    keys:
+      url: https://keys.example.invalid/mcp
+      revision: "2025-11-25"
+      auth: {mode: bearer, provider: shared-access%s}
+      tools: {allow: ["*"]}
+"""
+"""A policy with a bearer server whose provider is a shared one: ``%s`` adds its header and
+key, or not."""
+
+
+def keyed(site: Path, policy: str, credentials: dict[str, str]) -> direct_mcp.DirectEgress:
+    from sandbox_science.policy import parse_policy
+
+    return direct_mcp.compile_connector_egress(
+        policy=parse_policy(policy),
+        ceiling=site / "pool-ceiling.yaml",
+        targets=site / "targets.yaml",
+        project="lattice",
+        servers={"keys": McpDirectServer(credentials=credentials)},
+        python="/opt/sandbox-science/bin/python",
+        providers={"keys": {"shared-access"}},
+        attachable=("shared-access",),
+    )
+
+
+def test_a_bearer_server_sends_only_the_header_and_key_its_policy_names(tmp_path: Path) -> None:
+    """Review of M2, finding 1 (MC-13, MC-21): a bearer policy names the header the token
+    goes in and the provider's key that holds it; a managed server's record that sends any
+    other header or key, such as another server's secret from the shared provider, is left
+    out, ``awaiting_policy``; one whose policy names no key approves no record's."""
+    site = direct_files(tmp_path)
+    named = KEYED % ", header: X-Api-Key, key: API_TOKEN"
+    served = keyed(site, named, {"x-api-key": "API_TOKEN"})
+    assert (list(served.servers), served.left_out) == (["keys"], {})
+    for credentials in (
+        {"Cookie": "CF_ACCESS_CLIENT_SECRET"},
+        {"X-Api-Key": "CF_ACCESS_CLIENT_SECRET"},
+        {"Authorization": "API_TOKEN"},
+        {"X-Api-Key": "API_TOKEN", "Cookie": "API_TOKEN"},
+    ):
+        moved = keyed(site, named, credentials)
+        assert (moved.servers, moved.left_out) == ({}, {"keys": "awaiting_policy"}), credentials
+    # A bearer policy of before, which names no key, approves no record's credential.
+    unnamed = keyed(site, KEYED % "", {"Authorization": "TOKEN"})
+    assert (unnamed.servers, unnamed.left_out) == ({}, {"keys": "awaiting_policy"})
+    assert any("credential headers and keys" in f.message for f in unnamed.findings)
+
+
+def test_a_server_whose_provider_its_owner_does_not_attach_is_left_out(tmp_path: Path) -> None:
+    """Review of M2, L4 and its re-check's L-c: the operator's providers gate what either
+    owner attaches; a server whose policy binds its own provider, which the operator's list
+    lacks, is left out, ``provider_not_attached``, never shown served without its
+    provider."""
+    from sandbox_science.policy import parse_policy
+
+    site = direct_files(tmp_path)
+    found = direct_mcp.compile_connector_egress(
+        policy=parse_policy((ROOT / "examples/policy.yaml").read_text()),
+        ceiling=site / "pool-ceiling.yaml",
+        targets=site / "targets.yaml",
+        project="crypto",
+        servers={SERVER: McpDirectServer.model_validate(DIRECT["servers"][SERVER])},
+        python="/opt/sandbox-science/bin/python",
+        providers={SERVER: {SERVER}},
+        attachable=("another-provider",),
+    )
+    assert (found.servers, found.providers, found.left_out) == (
+        {},
+        (),
+        {SERVER: "provider_not_attached"},
+    )
+
+
 def test_a_connector_leaves_out_what_its_project_cannot_have_instead_of_refusing(
     tmp_path: Path,
 ) -> None:
@@ -546,3 +732,60 @@ def test_a_connector_leaves_out_what_its_project_cannot_have_instead_of_refusing
             servers={SERVER: McpDirectServer.model_validate(DIRECT["servers"][SERVER])},
             python="/opt/sandbox-science/bin/python",
         )
+
+
+TWO_PROVIDERS = """apiVersion: sandbox-science/v0alpha1
+kind: ProjectPolicy
+metadata: {name: lattice}
+mcp:
+  servers:
+    keys:
+      url: https://keys.example.invalid/mcp
+      revision: "2025-11-25"
+      auth:
+        mode: headers
+        headers:
+%s
+      tools: {allow: ["*"]}
+"""
+
+
+def headed(site: Path, headers: str, credentials: dict[str, str]) -> direct_mcp.DirectEgress:
+    from sandbox_science.policy import parse_policy
+
+    return direct_mcp.compile_connector_egress(
+        policy=parse_policy(TWO_PROVIDERS % headers),
+        ceiling=site / "pool-ceiling.yaml",
+        targets=site / "targets.yaml",
+        project="lattice",
+        servers={"keys": McpDirectServer(credentials=credentials)},
+        python="/opt/sandbox-science/bin/python",
+        providers={"keys": {"first", "second"}},
+        attachable=("first", "second"),
+    )
+
+
+def test_a_server_whose_policy_binds_no_one_provider_is_not_shown_served(
+    tmp_path: Path,
+) -> None:
+    """Re-check of M2, L-d: a headers policy naming two providers binds neither, so no
+    credential reaches the server's calls: it is left out, ``awaiting_policy``, never
+    served while every call fails."""
+    site = direct_files(tmp_path)
+    two = '          X-Id: "${provider:first.ID}"\n          X-Secret: "${provider:second.SECRET}"'
+    found = headed(site, two, {"X-Id": "ID", "X-Secret": "SECRET"})
+    assert (found.servers, found.left_out) == ({}, {"keys": "awaiting_policy"})
+    assert any("binds no one provider" in f.message for f in found.findings)
+    one = '          X-Id: "${provider:first.ID}"'
+    assert list(headed(site, one, {"X-Id": "ID"}).servers) == ["keys"]
+
+
+def test_a_header_is_compared_with_the_one_its_policy_names_never_folded(
+    tmp_path: Path,
+) -> None:
+    """Re-check of M2, L-b: a policy that names a header twice in two cases names neither
+    for certain, so a record's header is checked against each alike and not served."""
+    site = direct_files(tmp_path)
+    twice = '          x-id: "${provider:first.OTHER}"\n          X-Id: "${provider:first.ID}"'
+    found = headed(site, twice, {"X-Id": "ID"})
+    assert (found.servers, found.left_out) == ({}, {"keys": "awaiting_policy"})

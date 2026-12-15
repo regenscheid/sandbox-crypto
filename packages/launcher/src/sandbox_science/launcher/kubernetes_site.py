@@ -45,7 +45,7 @@ from sandbox_science.policy.helpers import HELPERS, helper_hosts
 from sandbox_science.policy.openshell import load_targets
 
 from . import direct_mcp, toml
-from .config import LauncherError, McpDirectServer, RunServiceConfig
+from .config import LauncherError, McpDirectServer, RunServiceConfig, error_text
 from .kubernetes_bundle import (
     CONNECTOR_PORT,
     CONTROL_PORT,
@@ -277,25 +277,36 @@ def _tls(role: str) -> dict[str, str]:
 
 def _control_connectors(bundle: BundleConfig) -> dict[str, Any]:
     """``control.json``'s ``connectors`` (docs/specs/connector-sandboxes.md, CS-23): the
-    deployment's servers, the connector listener on the Pod network (8445, with control's
-    TLS), and each connector project, whose token control issues to the runtime manager and
-    keeps with its registration in its memory volume, beside the runtime's token."""
-    direct = bundle.mcp_direct
-    assert direct is not None  # noqa: S101 - rendered only with [mcp_direct]
+    connector listener on the Pod network (8445, with control's TLS), and the directory of
+    its memory volume where control keeps each connector project's token, which it issues
+    to the runtime manager, with its registration, beside the runtime's token. The servers
+    and the connector projects are the managed records' (MC-26), which the site's managed
+    file makes at control's start."""
+    direct, connectors = bundle.mcp_direct, bundle.connectors
+    assert direct is not None  # noqa: S101 - with [connectors], which needs [mcp_direct]
+    assert connectors is not None  # noqa: S101 - rendered only with [connectors]
     return {
         "listen": f"{POD_NETWORK}:{CONNECTOR_PORT}",
-        "servers": list(direct.servers),
-        "about": dict(direct.about),
-        "index": list(direct.index) if direct.index is not None else None,
-        "projects": {
-            project: {
-                "registration_file": f"{RUNTIME_CREDENTIALS}/connector-{project}.json",
-                "token_file": f"{RUNTIME_CREDENTIALS}/connector-{project}.token",
-                "servers": list(bundle.connector_servers(project)),
-            }
-            for project in bundle.connector_projects()
-        },
+        "directory": f"{RUNTIME_CREDENTIALS}/connectors",
+        "issued": True,
+        "max": connectors.max,
         **({"canaries": {"interval": direct.canaries.interval}} if direct.canaries.enabled else {}),
+    }
+
+
+def approval_commands(bundle: BundleConfig) -> dict[str, str]:
+    """``control.json``'s ``approval_commands`` (MC-16): the operator's command that stores
+    and grants a project's new policy revision, and what moves the pool ceiling and the
+    anchor slots, in this deployment's words."""
+    pool = f"kubectl -n {bundle.namespace} exec -i deploy/{bundle.name}-pool -c worker --"
+    return {
+        "policy": f"{pool} sandbox-science-worker policy add --settings {PRIVATE}/worker.toml "
+        "--project {project} /dev/stdin < {project}.yaml",
+        "ceiling": "the site's pool ceiling, then site and a deploy of the new Secrets, and a "
+        "restart of the pool, the middleware and the runtime manager",
+        "max": "[connectors] max in the site file, then site and a deploy",
+        "provider": "the site's [mcp_direct] provider, the one the connectors attach, then "
+        "site and a deploy",
     }
 
 
@@ -312,6 +323,7 @@ def control_settings(site: Site, bundle: BundleConfig) -> dict[str, Any]:
             "check_token_sha256_file": f"{PRIVATE}/{CHECK_DIGEST}",
             # The servers, projects and packs as records, which control applies (MC-50).
             "managed_file": f"{PRIVATE}/{MANAGED_FILE}",
+            "approval_commands": approval_commands(bundle),
         }
     else:
         connectors = _direct_settings(bundle)
@@ -438,9 +450,13 @@ def worker_settings(site: Site, bundle: BundleConfig, digests: dict[str, str]) -
             worker_client(
                 name,
                 digests[name],
-                # The manager's binds and reads for the direct path's one project, or each
-                # connector project.
-                [*_manager_projects(bundle), *((HELPERS,) if bundle.fetches is not None else ())]
+                # The manager's binds and reads for the direct path's one project, or every
+                # project, any of which the records may make a connector project (MC-27),
+                # and the helper sandboxes' project with fetches.
+                [
+                    *_manager_projects(site, bundle),
+                    *((HELPERS,) if bundle.fetches is not None else ()),
+                ]
                 if name == MANAGER_CLIENT and bundle.mcp_direct is not None
                 else projects,
                 # The manager only binds the runtime's sandbox: it makes no environment.
@@ -451,13 +467,17 @@ def worker_settings(site: Site, bundle: BundleConfig, digests: dict[str, str]) -
     }
 
 
-def _manager_projects(bundle: BundleConfig) -> tuple[str, ...]:
-    """The projects the manager's worker client acts for: each connector project with
-    ``[connectors]``, else the direct path's one."""
+def _manager_projects(site: Site, bundle: BundleConfig) -> tuple[str, ...]:
+    """The projects the manager's worker client acts for: with ``[connectors]`` every project
+    of the deployment, the site's connector projects first, since the managed records may
+    make any a connector project without a new render (MC-27); else the direct path's one."""
     direct = bundle.mcp_direct
     if direct is None:
         return ()
-    return bundle.connector_projects() if bundle.connectors is not None else direct.named()
+    if bundle.connectors is None:
+        return direct.named()
+    named = bundle.connector_projects()
+    return (*named, *(project.id for project in site.projects if project.id not in named))
 
 
 def middleware_settings(site: Site, bundle: BundleConfig) -> dict[str, Any]:
@@ -583,7 +603,7 @@ def manager_settings(site: Site, bundle: BundleConfig) -> RuntimeManagerSettings
     ``[connectors]`` too, each connector project's connector sandbox in their place."""
     control = f"https://{_qualified(site, bundle, 'control')}"
     direct = bundle.mcp_direct
-    projects = _manager_projects(bundle)
+    projects = _manager_projects(site, bundle)
     link = (
         WorkerLink(
             url=f"https://{_host(bundle, 'worker')}:{WORKER_PORT}",
@@ -677,7 +697,9 @@ def manager_connectors(site: Site, bundle: BundleConfig, url: str) -> ManagerCon
     reaches it, each connector project's servers, the files each fence is compiled with
     beside the project's revisions in force, the provider, the connectors' Kata placement
     (the runtime's class and node labels unless ``[connectors]`` names its own) and sizes,
-    and each connector project's two anchor claims, which its connectors mount in turn."""
+    and the anchor slots, two claims each, which the manager gives connector projects and
+    a project's connectors mount in turn (MC-28). The connector projects and their servers
+    are the managed records', which the manager reads from control (MC-25)."""
     configured, direct = bundle.connectors, bundle.mcp_direct
     assert configured is not None  # noqa: S101 - with [connectors]
     assert direct is not None  # noqa: S101 - which needs [mcp_direct]
@@ -701,15 +723,12 @@ def manager_connectors(site: Site, bundle: BundleConfig, url: str) -> ManagerCon
         raise BundleError(f"the connector sandboxes' placement is invalid: {exc}") from None
     return ManagerConnectors(
         url=url,
-        projects={
-            project: bundle.connector_servers(project) for project in bundle.connector_projects()
-        },
-        servers=_direct_servers(bundle),
+        projects=_manager_projects(site, bundle),
         ceiling_file=Path(PRIVATE, "agent-mcp-ceiling.yaml"),
         targets_file=Path(PRIVATE, "agent-mcp-targets.yaml"),
         providers=(direct.provider,),
         placement=checked,
-        anchor=ManagerAnchor(claims=anchor_claims(bundle)),
+        anchor=ManagerAnchor(slots=anchor_claims(bundle)),
     )
 
 
@@ -936,7 +955,10 @@ def plan(site: Site, bundle: BundleConfig) -> dict[str, bytes]:
             "workspace": {CHECK_TOKEN: token.encode()},
         }
     if bundle.mcp_direct is not None and bundle.connectors is not None:
-        check["control"][MANAGED_FILE] = site_document(site, bundle).encode()
+        try:
+            check["control"][MANAGED_FILE] = site_document(site, bundle).encode()
+        except LauncherError as exc:  # a server the records could not take: never rendered
+            raise BundleError(error_text(exc)) from None
     helpers = helper_policy(site) if bundle.fetches is not None else None
     models = control_models(site.model, site.skills, site.runtime.revision)
     gateway = bundle.runtime_manager.openshell_gateway
@@ -1277,17 +1299,18 @@ def _readme(site: Site, bundle: BundleConfig) -> str:
     direct = bundle.mcp_direct
     sandbox_namespace = bundle.sandboxes.namespace if bundle.sandboxes is not None else ""
     where = (
-        "Each project of `mcp_direct.projects` gets a connector sandbox of its own\n"
-        "  (`[connectors]`), which the runtime manager makes with one of the project's\n"
-        "  two anchor claims mounted (`<name>-anchor-<10 hex>-a` and `-b`, labelled\n"
-        "  `sandbox-science.io/connector-project`), which the bundle renders: apply it\n"
-        "  before the manager starts. At its first start with connectors the manager\n"
-        "  replaces a runtime sandbox the direct path made, which holds its provider and\n"
-        "  MCP endpoints. A project dropped from `mcp_direct.projects` loses its connector\n"
-        "  sandboxes at the manager's next start, but not its claims, which `kubectl\n"
+        "Each connector project of the managed records (`mcp_direct.projects` makes\n"
+        "  the first, as the file `site`) gets a connector sandbox of its own\n"
+        "  (`[connectors]`), which the runtime manager makes with one of the two anchor\n"
+        "  claims of a slot it gives the project mounted (`<name>-anchor-<10 hex>-<slot>-a`\n"
+        "  and `-b`, labelled `sandbox-science.io/connector-slot`), `[connectors] max`\n"
+        "  slots, which the bundle renders: apply it before the manager starts. At its\n"
+        "  first start with connectors the manager replaces a runtime sandbox the direct\n"
+        "  path made, which holds its provider and MCP endpoints, and at its first start\n"
+        "  with slots each connector, whose earlier claims, named by project, `kubectl\n"
         "  apply` never prunes: delete them then with\n"
         f"  `kubectl -n {sandbox_namespace} delete pvc -l "
-        "sandbox-science.io/connector-project=<project>,"
+        "sandbox-science.io/connector-project,"
         f"sandbox-science.io/connector-namespace={bundle.namespace}`.\n"
         "  The agent's connector calls go through them"
         if bundle.connectors is not None

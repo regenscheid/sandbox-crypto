@@ -25,6 +25,7 @@ from pydantic import (
 from pydantic_core import ErrorDetails, PydanticCustomError
 
 from sandbox_science.contracts import project_id_label_problem
+from sandbox_science.contracts.managed_connectors import HEADER_NAME, PROVIDER_KEY, ServerName
 from sandbox_science.policy.floor import MAX_OWNER_ADDRESSES
 from sandbox_science.policy.hosts import IPNetwork, parse_network
 from sandbox_science.policy.kubernetes import KubernetesResources
@@ -824,8 +825,10 @@ class Checkpoint(Model):
         return self
 
 
-_HEADER = r"^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,128}$"
-_VARIABLE = r"^[A-Za-z_][A-Za-z0-9_]{0,127}$"
+_HEADER = rf"^{HEADER_NAME}$"
+"""A credential header's name, as the managed records and the policy take it (MC-16)."""
+_VARIABLE = rf"^{PROVIDER_KEY}$"
+"""A provider's key, as the managed records and the policy's placeholders take it."""
 _SERVER = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 _PROJECT = r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
 DEFAULT_CONNECTORS = 8
@@ -892,9 +895,8 @@ class McpDirect(Model):
     ) = None
     """With ``[connectors]``, the projects that get connector sandboxes, each a site project
     (docs/specs/connector-sandboxes.md, CS-21)."""
-    servers: dict[Annotated[str, StringConstraints(pattern=_PROJECT)], McpDirectServer] = Field(
-        min_length=1, max_length=64
-    )
+    servers: dict[ServerName, McpDirectServer] = Field(min_length=1, max_length=64)
+    """Each server, by a name the managed records take (``contracts.managed_connectors``)."""
     about: dict[
         Annotated[str, StringConstraints(pattern=rf"^{_SERVER}(?:/{_SERVER})?$")],
         Annotated[str, StringConstraints(max_length=200)],
@@ -1046,11 +1048,12 @@ class Fetches(Model):
         return self
 
 
-def anchor_digest(namespace: str, workspace: str, project: str) -> str:
-    """The 10 hex digits that name a connector project's anchor claims: of the bundle's
-    namespace, the OpenShell workspace and the project together, so that two instances
+def anchor_digest(namespace: str, workspace: str, slot: int | str) -> str:
+    """The 10 hex digits that name an anchor slot's claims (MC-28), or with ``".fetches"``,
+    which no slot's number is, the fetch sandboxes' claim (MC-36): of the bundle's
+    namespace, the OpenShell workspace and the slot together, so that two instances
     sharing a sandbox namespace never name the same claim."""
-    return hashlib.sha256(f"{namespace}\n{workspace}\n{project}".encode()).hexdigest()[:10]
+    return hashlib.sha256(f"{namespace}\n{workspace}\n{slot}".encode()).hexdigest()[:10]
 
 
 class BundleConfig(Model):
@@ -1161,14 +1164,6 @@ class BundleConfig(Model):
             raise _rule("mcp_direct names more connector projects than connectors.max allows")
         anchor = self.connectors.anchor
         if anchor is not None:
-            digests = [
-                anchor_digest(self.namespace, anchor.openshell_workspace, project)
-                for project in direct.named()
-            ]
-            if len(set(digests)) != len(digests):
-                raise _rule(
-                    "two connector projects' anchor claims would have the same name: rename one"
-                )
             volumes = self.runtime_manager.volumes
             workspace = volumes.openshell_workspace if volumes is not None else None
             if workspace is not None and workspace != anchor.openshell_workspace:

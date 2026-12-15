@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: MIT -->
 # Managed connectors and skills: servers, sources, projects and pins from the app, a CLI or a file
 
-Status: Decided by the owner on 2026-12-15 ("accept the defaults and build it"), with the open questions below as proposed; being built, lanes M1 to M8. Lane M1 is built ([as built](#m1-as-built)): the records, their operations, events and states, the harness CLI with `apply`, and the migration from the configurations; nothing reads the records to serve a run until M2. Lane M5 is built ([as built](#m5-as-built)): the helper policy, fetches and fetch sandboxes, rendered by a site's `[fetches]`, the check of a fetch's result, the pass's budget, the license line, pin and unpin; the fetch sandboxes have not run on a cluster (M8). It answers the owner's request of
+Status: Decided by the owner on 2026-12-15 ("accept the defaults and build it"), with the open questions below as proposed; being built, lanes M1 to M8. Lane M1 is built ([as built](#m1-as-built)): the records, their operations, events and states, the harness CLI with `apply`, and the migration from the configurations. Lane M2 is built ([as built](#m2-as-built)): control and the owners of connector sandboxes follow the records, within the deployment's projects, with the reasons in control's status and anchor slots. Lane M5 is built ([as built](#m5-as-built)): the helper policy, fetches and fetch sandboxes, rendered by a site's `[fetches]`, the check of a fetch's result, the pass's budget, the license line, pin and unpin; the fetch sandboxes have not run on a cluster (M8). It answers the owner's request of
 2026-12-14 and 2026-12-15 for "a coherent interface for adding connectors and skills,
 globally and per-project", where "the servers and sources [are] addable from the app, too".
 It carries four owner decisions of 2026-12-15, marked where they apply: the app adds and
@@ -760,6 +760,10 @@ registrar (manager / launcher) ─ open in memory ─► openshell provider crea
     write the skill and connector settings now; what any record can do is bounded by the
     policy, the floor and the ceiling the owners compile under, which Z2 cannot change.
     The events are not hash-chained (as the event store's residual).
+  - **A server's purpose is the admin's text in the agents' context.** A server's `about`
+    and its servers' `behind` reach every run of the projects given it, in the tool
+    index, marked as the operator's: like a pinned pack's skill text, it grants nothing
+    but can steer (T2).
   - **T8 is unchanged:** the agent runtime reaches no managed record, envelope, token,
     registrar, fetch or auth sandbox.
 
@@ -936,6 +940,159 @@ F2, F3 and F14, under these limits.
   they were. Each server with credential headers adopts the configuration's provider (on a
   host, the one of `providers` when it names one) and its credential is `external`; packs
   are not pinned by the file.
+
+### M2 as built
+
+MC-25 to MC-28, MC-15's owners' reasons and MC-16's exact change, and fixtures F6, F7 and
+F8, with the fake OpenShell CLI, under these limits.
+
+- **What the owners read** (MC-25; `contracts/managed_connectors.py`,
+  `orchestrator/managed/connectors.py`): `GET /managed/connectors` answers each connector
+  project with the servers assigned to it that an owner may compile, each with its URL,
+  credential headers and adopted provider, and the records' revision (the latest change's
+  event). The Kubernetes runtime manager reads it on control's manager listener with its
+  token; the host launcher on control's own listener with its fence token, not from the
+  store as MC-25 says, since the launcher imports no orchestrator code (the members' rule):
+  the answer is the same. Each owner reads it at most every half poll, bounded at 1 MiB and
+  checked; a read that fails changes nothing, the last read standing, and so does an answer
+  at an earlier revision than the one the owner follows (after a restore of control's
+  store to an earlier state, the owners are restarted). Control answers 503, never an
+  empty set, until its first good read of the records since its start; a read that fails
+  as a whole keeps the last, said at error. One stored record that no longer reads as its
+  kind, its body or its name outside what the records now take (an earlier version's
+  looser checks could have let one in), is held back alone rather than failing the read:
+  reads take it in the state `unreadable` (`managed.store.tolerant`), control logs it at
+  error with its kind and name, its status says `invalid_record` for the server where it
+  is assigned, with no approval, and every other server is served. An assignment that no
+  longer reads holds its server back from its own project alone, `invalid_record` there,
+  the server served to each project a sound assignment gives it. The operator repairs
+  it: `managed show`, `server disable`, `restore` and `remove`, `unassign`, `credential
+  withdraw` and `detach` take it by its stored name, a `server change` writes a sound body
+  over one whose name still reads, and a file's next apply writes its own record over it.
+  No store migration. A project's servers
+  and their settings are part of what its connector is made from, so an assignment, an
+  unassignment or a change of a server fences and replaces the connector as a new revision
+  does (CS-28, CS-29). A project the records no longer make a connector project is fenced at
+  the next poll, its connector retired and every sandbox of its deleted by its ID, not at the
+  next start as a project dropped from the settings is; so is a connector project the
+  records give no server (its last assignment removed, or each server held back), the
+  worker not asked for fence inputs naming none.
+- **Control** (MC-26; `confinement/connector_access.py`, `confinement/server.py`):
+  `control.json`'s `connectors` keeps the listener, the canaries and `max`, and names the
+  directory of each project's registration (`<directory>/<project>/registration.json`,
+  beside its token in Kubernetes, `issued`); the servers, their purposes and index listings
+  and the connector projects are read from the records at each run's start, each status and
+  each token issue, at most once a second, a read that fails keeping the last. A run is
+  offered the servers its project's registration serves that the records still assign, so an
+  unassignment applies to the next run before the owner has replaced the connector, and
+  the canaries and the user's check list only those; before control's first read, none
+  (`{"offered": false, "reason": "records_unread"}`). A token
+  issue that names a server, served or left out, the records do not assign to the project
+  is refused. The workspace reads the servers and their purposes from the store, the
+  launcher's `--mcp-service` naming only those the records lack.
+- **Within the deployment's projects** (MC-27): control's hub, and so the connector
+  listener, the fence and the status, cover every project of `projects`; a connector
+  project the records name outside them is left out and logged, and the owners act for
+  their own deployment's projects alone. The site renders the manager's `binding_only`
+  worker client for every project, the site's connector projects first, so the manager may
+  now bind connector sandboxes and read fence inputs for any project of the deployment.
+  Adding a project to the deployment still needs the redeploy of CS-27.
+- **Anchor slots** (MC-28): the bundle renders `[connectors] max` slots of two claims,
+  `<name>-anchor-<10 hex>-<slot>-a` and `-b`, labelled `sandbox-science.io/connector-slot`.
+  The manager gives a connector project the lowest free slot when its first connector is
+  made, records it in `connectors/<project>/slot.json`, and frees it once the project has
+  no connector (no connector project, or its inputs give it none) and no record of a
+  sandbox of its is left, each confirmed deleted. A project that finds every slot held is
+  registered with no server, each `awaiting_slot`, its runs told so (`{"offered": false,
+  "reason": "awaiting_slot"}`), and is made at a poll once a slot frees. The first start with
+  slots replaces each connector, since no record names a slot's claim; the per-project
+  claims are left for the operator to delete, as the site's README says. On a host
+  `[mcp_direct] max_connectors` bounds the projects that hold a connector the same way, in
+  the launcher's memory, without claims.
+- **Reasons** (MC-15): the owners' compile (`direct_mcp.compile_connector_egress`) gives
+  each server it leaves out its reason: `awaiting_policy` (not declared, at another URL,
+  its headers bound to a provider not the server's: its adopted one, else `ss-mcp-<name>`
+  or one the owner's configuration names, or a credential header of the record's that the
+  policy's `auth` does not name with the same key; a `bearer` entry now names its `header`,
+  by default `Authorization`, and `key`, which a record must send exactly, and one that
+  names no `key` approves no record's, so an operator adds `key` to a bearer server's
+  entry before a managed record serves it), `awaiting_ceiling` (the pool ceiling's
+  `mcp_servers` or hosts), `refused_floor` (the compile's hard floor), `provider_not_attached`
+  for one whose provider the owner's configuration does not list (`[mcp_direct] providers`,
+  the site's `provider`; both owners attach no other), its approval that setting, and `not_in_policy`
+  for one whose rules admit no tool, which M4 will tell as `awaiting_classification`. The
+  owner registers them with the policy revision it compared (`left_out`, `policy`), on a host
+  in its registration file and in Kubernetes in its token request. Control's status keeps
+  each server's `state` as CS-20 has it, so that the workspace and its pages read it
+  unchanged until M6, `not_in_policy` for every reason, the records' own
+  `awaiting_credential` and `awaiting_connection` included, and adds `reason`, and for
+  `awaiting_policy` an `approval`: the entry `mcp.servers.<name>` (its URL, revision and
+  `auth` naming the server's provider; no classification or tool rule, which stay the
+  operator's until M4; a server whose record names no URL shows a placeholder for it), the
+  revision compared and the command from `control.json`'s `approval_commands`, which the
+  site generator and the launcher write; for the ceiling, the slots and an unattached
+  provider (`provider`), what to change. A headers policy that binds a server's headers to
+  more than one provider binds none of them, so the server is left out, `awaiting_policy`,
+  rather than shown served while its calls fail. The status adds `max`.
+- **The observed approval** (MC-43) is a log line of its own kind, `managed approval
+  observed: PROJECT/SERVER served under the policy revision …`, at control's first read of
+  the owner's registration that serves a server it left out awaiting its policy or the
+  ceiling, and of no other reason; not an event in the store, since `managed_events` admits
+  only the ways `app`, `cli`, `file` and `migration`, and an event of control's needs a
+  migration that widens it, left for a later lane, which plugs in at the hub's `approved`
+  seam. A control restart between the two registrations says nothing.
+- **The records take only what the policy does** (MC-16): a server's name of at most 56
+  characters, so that `ss-mcp-<name>` is a provider's; credential headers of letters,
+  digits and `-`, never two that differ only in case (one name to HTTP, which a connector
+  would send twice or in each other's place); provider keys of capitals, digits and `_`,
+  led by a capital. A record, and control's answer to the owners, outside them is refused
+  when written, rather than waiting for an approval the policy could not take. The
+  patterns are kept in one place (`contracts.managed_connectors`), which the host
+  config's and the bundle's `[mcp_direct]` take too, its server names, credential headers
+  and variables and providers; and the managed file is checked against them where it is
+  made: `site` renders nothing, and `up` writes and applies no file and says so, naming
+  the server and the rule. The compile matches each of a record's headers with the one
+  entry of the policy's that names it whatever its case, never folding two together, so a
+  policy that names a header twice approves neither.
+- **Bearer servers** (MC-16): the file makes a server whose entry in the deployment's
+  policy (the site's, or `[worker] policy`) is a `bearer` one, with one credential header,
+  a `bearer` record, so that its approval is that entry with `key` added rather than a
+  change of mode. A server's mode, `bearer` or `headers`, follows the deployment's policy
+  alone: a project whose own policy sends the server's credential the other way is
+  proposed an entry in the deployment's mode, and what is served is unaffected, since
+  each project's policy is matched as it stands.
+- **An anchor slot record that cannot be read** (MC-28) may hold any slot, so the manager
+  gives no other project a slot while one is there, and says so once. The project whose
+  record it is keeps its running connector: the claim the connector mounts names its
+  slot, and the manager writes the record again from it, unless another project's record
+  holds that slot, which is a change of its anchor claim. A project with no connector
+  waits, its record kept until the operator mends or removes it.
+- **Upgrading.** Control's and the manager's settings of M1 are refused: render the site,
+  or run `up`, again. The first M2 start then follows the records alone: if the site's or
+  the launcher's file is refused then (logged at error by control, printed by `up`), the
+  records name none of the connector projects the configuration does, and every existing
+  connector is retired at the owners' first poll. Look at the apply's line before relying
+  on the connectors. The config's `[mcp_direct]` names now take the records' patterns, so
+  one outside them (a header with a character such as `.` or `_`, a lower-case variable, a
+  server name with capitals, dots or underscores, or of more than 56 characters in the
+  bundle) is refused at load: rename it in the config and the policy. A `bearer` server is
+  served again only once each project's policy entry names `key` (and `header`, when not
+  `Authorization`).
+- **Fixtures**: F6 with the fake CLI, the owner's side on both owners
+  (`test_runtime_manager_managed.py`, `test_connector_owner.py`) and control's status with
+  the entry and the command and its observation (`test_connector_sandbox_runs.py`,
+  `test_managed_connectors.py`); "no run of P is offered its tools" as control's offer of
+  the registration's servers alone. F7 at the compile (`test_direct_mcp.py`), each reason
+  registered by the owner as F6's. F8 on both owners: a project assigned a server gets its
+  connector within a poll, with no restart, and loses it when unassigned.
+- **Not yet**: the records' own states in `managed list` still say `unknown` for what the
+  owners report, which is control's status per project; credentials other than `external`
+  (M3), so a `headers` or `bearer` server added from the app waits as
+  `awaiting_credential` and no owner is given it; listings for a server awaiting its
+  classification (M4); the pages that show the reasons (M6). Neither owner has run this on
+  real OpenShell or a cluster (M8). The lane's product code came to about 1,150 lines net
+  with the review's fixes, past the L estimate, most of it the two owners' polls and the
+  manager's slots.
 
 ### M5 as built
 

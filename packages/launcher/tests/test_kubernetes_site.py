@@ -1487,21 +1487,32 @@ def test_connectors_give_control_each_projects_registration_and_the_manager_its_
     connectors = control.connectors
     assert connectors is not None
     assert connectors.listen == "0.0.0.0:8445"
-    assert connectors.servers == (server,)
-    (crypto,) = connectors.projects.values()
-    assert set(connectors.projects) == {"crypto"}
     # Control mints each project's token and keeps it, with its registration, in its memory
-    # volume, beside the runtime's.
-    memory = "/run/sandbox-science/runtime-credentials"
-    assert str(crypto.registration_file) == f"{memory}/connector-crypto.json"
-    assert str(crypto.token_file) == f"{memory}/connector-crypto.token"
-    assert crypto.servers == (server,)
+    # volume, beside the runtime's, by project; the servers and the connector projects are
+    # the managed records', the site's file making the first (MC-26).
+    assert str(connectors.directory) == "/run/sandbox-science/runtime-credentials/connectors"
+    assert connectors.issued
+    assert connectors.max == 8
     assert connectors.canaries is not None
     assert connectors.canaries.interval == 900
+    managed = tomllib.loads((secrets / "control/managed.toml").read_text())
+    assert managed["projects"] == {"crypto": {"servers": [server]}}
+    assert control.approval_commands["policy"] == (
+        f"kubectl -n {NAMESPACE} exec -i deploy/{NAME}-pool -c worker -- sandbox-science-worker "
+        "policy add --settings /private/worker.toml --project {project} /dev/stdin < "
+        "{project}.yaml"
+    )
+    # Re-check of M2, L-c: what attaches a provider is the site's own setting.
+    assert set(control.approval_commands) == {"policy", "ceiling", "max", "provider"}
+    assert "the site's [mcp_direct] provider" in control.approval_commands["provider"]
+    # Every project of the site, any of which the records may make a connector project
+    # without a render (MC-27), the site's connector projects first.
+    projects = control.projects
     worker = load_worker(secrets / "worker/worker.toml")
     (client,) = [client for client in worker.clients if client.name == "manager"]
     assert client.binding_only
-    assert client.projects == ("crypto",)
+    assert set(client.projects) == set(projects)
+    assert client.projects[0] == "crypto"
     manager = manager_settings.load(secrets / "runtime-manager/runtime-manager.json")
     assert manager.mcp is None  # the runtime's sandbox has no MCP egress
     assert manager.worker is not None
@@ -1509,13 +1520,13 @@ def test_connectors_give_control_each_projects_registration_and_the_manager_its_
     found = manager.connectors
     assert found is not None
     assert found.url == f"https://{NAME}-control.{NAMESPACE}.svc.cluster.local:8445"
-    assert found.projects == {"crypto": (server,)}
+    assert found.projects == client.projects
     assert found.providers == ("crypto-research-mcp",)
     assert found.anchor is not None
-    digest = hashlib.sha256(f"{NAMESPACE}\ndefault\ncrypto".encode()).hexdigest()[:10]
-    assert found.anchor.claims == {
-        "crypto": (f"{NAME}-anchor-{digest}-a", f"{NAME}-anchor-{digest}-b")
-    }
+    # [connectors] max slots of two claims each, named by slot (MC-28).
+    assert len(found.anchor.slots) == 8
+    digest = hashlib.sha256(f"{NAMESPACE}\ndefault\n0".encode()).hexdigest()[:10]
+    assert found.anchor.slots[0] == (f"{NAME}-anchor-{digest}-0-a", f"{NAME}-anchor-{digest}-0-b")
     assert found.anchor.mode == "pairs"
     # The runtime's Kata class and node labels, and the connectors' own sizes (CS-32).
     placement = found.placement
@@ -1541,7 +1552,7 @@ def test_connectors_give_control_each_projects_registration_and_the_manager_its_
         for item in cast(list[dict[str, Any]], items)
         if item["kind"] == "PersistentVolumeClaim"
     ]
-    assert set(found.anchor.claims["crypto"]) <= set(claims)
+    assert {claim for pair in found.anchor.slots for claim in pair} <= set(claims)
 
 
 def test_with_connectors_research_sandboxes_may_not_name_control_and_the_check_token_is_made(
@@ -1587,7 +1598,7 @@ def test_with_connectors_research_sandboxes_may_not_name_control_and_the_check_t
     assert not any("-control." in host for host in openshell.environments.admin_hosts)
     assert (plain / "secrets/workspace/mcp-check-token").exists()
     readme = (output / "README.md").read_text()
-    assert "replaces a runtime sandbox the direct path made" in readme
+    assert "replaces a runtime sandbox the direct path made" in " ".join(readme.split())
     assert "sandbox-science.io/connector-namespace=research-test" in readme
 
 
@@ -1648,7 +1659,8 @@ def test_a_one_project_site_moves_to_connectors_with_its_project_read_as_project
         (output / "secrets/control/control.json").read_text()
     )
     assert control.connectors is not None
-    assert set(control.connectors.projects) == {"survey-2031"}
+    managed = tomllib.loads((output / "secrets/control/managed.toml").read_text())
+    assert set(managed["projects"]) == {"survey-2031"}
     # Without [connectors] the same section keeps its one project on the direct path.
     del document["connectors"]
     bundle.write_text(toml.dumps(document))
@@ -1736,7 +1748,9 @@ def test_fetches_give_the_manager_its_fetch_sandboxes_and_the_helper_policy_to_s
     assert fetches.owner_addresses == tuple(environments.owner_addresses)
     (client,) = [client for client in worker.clients if client.name == "manager"]
     assert client.binding_only
-    assert client.projects == ("crypto", "ss-helpers")
+    # Every site project, any of which the records may make a connector project (MC-27),
+    # and the helper sandboxes' project.
+    assert client.projects == ("crypto", "notes", "ss-helpers")
     # The bundle renders the one claim every fetch sandbox mounts, attachable for the
     # instance's OpenShell workspace, beside the anchor claims.
     items = cast(

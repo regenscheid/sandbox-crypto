@@ -2987,10 +2987,10 @@ def bundle_error(tmp_path: Path, data: dict) -> str:
 
 
 def test_connectors_render_each_projects_two_anchor_claims_and_the_connector_listener():
-    """CS-39: two small read-write-once claims for each connector project in the sandbox
-    namespace, labelled attachable for the instance's OpenShell workspace and for their
-    project, in the cluster's default class unless one is named, as the manager's settings
-    name them; and control's connector listener."""
+    """CS-39 as MC-28 amends it: two small read-write-once claims for each of ``[connectors]
+    max`` slots in the sandbox namespace, labelled attachable for the instance's OpenShell
+    workspace and with their slot, never a project, in the cluster's default class unless
+    one is named, as the manager's settings name them; and control's connector listener."""
     for anchor, spec in (
         (ANCHOR, {}),
         (
@@ -3005,22 +3005,26 @@ def test_connectors_render_each_projects_two_anchor_claims_and_the_connector_lis
             if item["kind"] == "PersistentVolumeClaim" and "-anchor-" in item["metadata"]["name"]
         ]
         pairs = anchor_claims(config)
-        assert set(pairs) == {"crypto", "lattice"}
+        assert len(pairs) == 8  # [connectors] max, by default
         assert sorted(item["metadata"]["name"] for item in claims) == sorted(
-            claim for pair in pairs.values() for claim in pair
+            claim for pair in pairs for claim in pair
         )
-        for project, (first, second) in pairs.items():
-            source = f"research-test\ndefault\n{project}".encode()
+        for slot, (first, second) in enumerate(pairs):
+            source = f"research-test\ndefault\n{slot}".encode()
             digest = hashlib.sha256(source).hexdigest()[:10]
-            assert (first, second) == (f"research-anchor-{digest}-a", f"research-anchor-{digest}-b")
+            assert (first, second) == (
+                f"research-anchor-{digest}-{slot}-a",
+                f"research-anchor-{digest}-{slot}-b",
+            )
         for claim in claims:
             assert claim["metadata"]["namespace"] == "openshell-sandboxes"
             labels = claim["metadata"]["labels"]
             assert labels["openshell.ai/sandbox-attachable"] == "true"
             assert labels["openshell.ai/sandbox-attachable-workspace"] == "default"
-            project = labels["sandbox-science.io/connector-project"]
+            assert "sandbox-science.io/connector-project" not in labels
+            slot = int(labels["sandbox-science.io/connector-slot"])
             assert labels["sandbox-science.io/connector-namespace"] == "research-test"
-            assert claim["metadata"]["name"] in pairs[project]
+            assert claim["metadata"]["name"] in pairs[slot]
             assert claim["spec"] == {
                 "accessModes": ["ReadWriteOnce"],
                 "volumeMode": "Filesystem",
@@ -3054,10 +3058,9 @@ def test_two_instances_sharing_the_sandbox_namespace_get_distinct_anchor_claims(
 
 
 def test_anchor_claims_are_small_named_apart_and_of_the_one_workspace():
-    """The claims hold nothing: from 16Mi to 1Gi. Two projects whose claims' names would be
-    the same are refused (``p1195754`` and ``p1501752`` share ``80bd8e697c`` in this
-    namespace and workspace), as is an anchor of another OpenShell workspace than the one
-    the runtime's volumes name."""
+    """The claims hold nothing: from 16Mi to 1Gi. Their names are a slot's, whatever the
+    projects are called, and an anchor of another OpenShell workspace than the one the
+    runtime's volumes name is refused."""
     for size in ("16Mi", "1Gi", "128Mi"):
         configured(with_connectors(anchor=ANCHOR | {"size": size}))
     for size in ("0Mi", "8Mi", "2Gi", "9999Gi"):
@@ -3068,10 +3071,8 @@ def test_anchor_claims_are_small_named_apart_and_of_the_one_workspace():
         "projects": ["p1195754", "p1501752"],
         "servers": {"crypto-research-mcp": DIRECT["servers"]["crypto-research-mcp"]},
     }
-    with pytest.raises(ValidationError, match="same name"):
-        configured(data)
-    data["mcp_direct"]["projects"] = ["p1195754", "p1195755"]
-    configured(data)
+    names = [claim for pair in anchor_claims(configured(data)) for claim in pair]
+    assert len(set(names)) == len(names) == 16
     for workspace, refused in (("default", False), ("another", True)):
         volumes = with_volumes(openshell_workspace=workspace)
         both = volumes | {

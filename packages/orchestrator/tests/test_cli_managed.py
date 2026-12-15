@@ -252,3 +252,79 @@ def test_the_fetch_owners_pass_budget_is_bounded_as_its_settings_are(tmp_path, c
         cli.main(["managed", "fetch-owner", "--pass-budget", budget, "--state-dir", str(state)])
     assert refused.value.code == 2
     assert "argument --pass-budget" in capsys.readouterr().err
+
+
+def test_the_operator_repairs_a_record_that_no_longer_reads(tmp_path, capsys):
+    """Re-check of M2, N1: a stored server that no longer parses as one (a key an earlier
+    version's checks let in) is listed and shown, ``unreadable``, and disabled, restored,
+    changed or removed, its assignment and credential with it."""
+    from .managed_support import unparsed
+
+    run = lambda *argv: _run(capsys, tmp_path, *argv)  # noqa: E731
+    run("server", "add", "research", "--auth", "headers", "--header", "X-Key=RESEARCH_KEY")
+    run("server", "add", "papers")
+    run("project", "add", "crypto")
+    run("assign", "crypto", "research")
+    run("assign", "crypto", "papers")
+    broken = json.dumps({"auth": "headers", "headers": {"X-Key": "research_key"}})
+    unparsed(tmp_path, "server", "research", broken)
+    status, listed, _ = run("list", "--kind", "server")
+    assert status == 0
+    assert {r["name"]: r["state"] for r in listed}["research"] == "unreadable"
+    status, shown, _ = run("show", "server", "research")
+    assert (status, shown["record"]["state"]) == (0, "unreadable")
+    assert shown["record"]["body"]["headers"] == {"X-Key": "research_key"}
+    _, listed, _ = run("list", "--kind", "assignment")
+    assert {r["name"]: r["state"] for r in listed}["crypto/research"] == "invalid_record"
+    assert run("server", "disable", "research", "--expected", "1")[1]["status"] == "disabled"
+    assert run("server", "restore", "research", "--expected", "2")[1]["status"] == "active"
+    status, _, err = run("server", "remove", "research", "--expected", "3")
+    assert status == 0, err
+    _, listed, _ = run("list")
+    assert sorted((r["kind"], r["name"]) for r in listed) == [
+        ("assignment", "crypto/papers"),
+        ("project", "crypto"),
+        ("server", "papers"),
+    ]
+    # Changed instead, a sound body is written over the one that no longer parses.
+    run("server", "add", "notes", "--auth", "headers", "--header", "X-Key=NOTES_KEY")
+    unparsed(tmp_path, "server", "notes", broken)
+    status, changed, err = run(
+        "server", "change", "notes", "--header", "X-Key=NOTES_KEY", "--expected", "1"
+    )
+    assert (status, changed["state"], changed["body"]["headers"]) == (
+        0,
+        "awaiting_credential",
+        {"X-Key": "NOTES_KEY"},
+    ), err
+
+
+def test_the_operator_removes_a_record_whose_name_its_kind_no_longer_takes(tmp_path, capsys):
+    """Re-check of M2, N1: a server stored under a name the records no longer take is
+    shown, unassigned and removed by that name; none is made by it."""
+    from .managed_support import unreadable_name
+
+    run = lambda *argv: _run(capsys, tmp_path, *argv)  # noqa: E731
+    run("project", "add", "crypto")
+    long = unreadable_name(tmp_path, "crypto")
+    status, shown, err = run("show", "server", long)
+    assert (status, shown["record"]["state"]) == (0, "unreadable"), err
+    status, _, err = run("unassign", "crypto", long, "--expected", "1")
+    assert status == 0, err
+    status, _, err = run("server", "disable", long, "--expected", "1")
+    assert status == 0, err
+    status, _, err = run("server", "remove", long, "--expected", "2")
+    assert status == 0, err
+    assert [r["name"] for r in run("list")[1]] == ["crypto"]
+    status, _, err = run("server", "add", long, "--expected", "3")
+    assert status == 1
+    assert "cannot name a server" in err
+
+
+def test_a_server_naming_one_header_twice_in_two_cases_is_refused(tmp_path, capsys):
+    """Re-check of M2, L-b: as the operator adds it."""
+    twice = ("--header", "Authorization=PAPERS_TOKEN", "--header", "authorization=OTHER")
+    status, _, err = _run(capsys, tmp_path, "server", "add", "papers", "--auth", "headers", *twice)
+    assert status == 1
+    assert "differ only in case" in err
+    assert _records(tmp_path).records() == []

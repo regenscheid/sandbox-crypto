@@ -1,0 +1,493 @@
+# SPDX-License-Identifier: MIT
+"""Control follows the managed records (docs/specs/managed-connectors-and-skills.md, MC-25
+to MC-27; fixture F6's control side): the connectors the records give the owners and
+runs, within the deployment's projects; ``GET /managed/connectors`` for the Kubernetes
+runtime manager and the host launcher, each with its own token; a run offered only the
+servers the records still assign; and the approval control observes in an owner's
+registration."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any, Literal, cast
+
+import aiohttp
+import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer
+from pydantic import TypeAdapter, ValidationError
+
+from sandbox_science.contracts.managed_connectors import ManagedConnectors
+from sandbox_science.orchestrator.confinement.connector_access import ConnectorAccess, ManagedSource
+from sandbox_science.orchestrator.confinement.connector_hub import Approved, ConnectorHub
+from sandbox_science.orchestrator.confinement.server import ConnectorAccessSettings, create_app
+from sandbox_science.orchestrator.control import ControlError, ControlStore
+from sandbox_science.orchestrator.control.store import store_path
+from sandbox_science.orchestrator.managed import (
+    Assignment,
+    Behind,
+    ManagedRecords,
+    Project,
+    Server,
+)
+from sandbox_science.orchestrator.managed.connectors import entry, view
+from sandbox_science.policy.model import McpAuth
+from sandbox_science.testing import FakeClock
+
+from .managed_support import OPERATOR, assign, unparsed, unreadable_name
+from .test_confinement_control import private
+from .test_confinement_credentials import FIRST, MANAGER, configured
+from .test_confinement_tls import worker_ready
+
+ACCESS = Server(
+    url="https://research-mcp.example/mcp",
+    auth="headers",
+    headers={"CF-Access-Client-Id": "CF_ACCESS_CLIENT_ID"},
+    provider="research-access",
+    about="Cryptography research servers",
+    index=False,
+    behind={"e-print-mcp": Behind(about="IACR ePrint", index=True)},
+)
+LAUNCHER = "test-secret-launcher-fence-capability-0123456789"
+
+
+def records_of(state: Path) -> ManagedRecords:
+    return ManagedRecords(ControlStore(store_path(state)))
+
+
+def test_the_records_give_the_owners_each_connector_projects_servers(tmp_path: Path) -> None:
+    """MC-25 to MC-27, MC-45: each connector project of the deployment with the servers
+    assigned to it, each with its URL, headers and provider; a disabled server is
+    unassigned from every project; one whose credential is not applied is held back with
+    its reason and given to no owner; a connector project not of the deployment is left
+    out; what the index says comes from the servers' purposes."""
+    state = tmp_path / "state"
+    assign(state, {"crypto": ("research", "papers"), "lattice": ("papers",)}, {"research": ACCESS})
+    records = records_of(state)
+    records.add(OPERATOR, "server", "keys", Server(auth="bearer", headers={"X-Key": "KEY"}))
+    records.add(OPERATOR, "assignment", "lattice/keys", Assignment())
+    records.add(OPERATOR, "server", "gone", Server())
+    records.add(OPERATOR, "assignment", "lattice/gone", Assignment())
+    records.disable(OPERATOR, "gone", expected=1)
+    records.add(OPERATOR, "project", "elsewhere", Project())
+    found = view(records.control, ("crypto", "lattice"))
+    records.control.close()
+    served = found.served
+    assert served.projects == {"crypto": ("papers", "research"), "lattice": ("papers",)}
+    assert set(served.servers) == {"papers", "research"}
+    research = served.servers["research"]
+    assert (research.url, research.headers, research.provider) == (
+        "https://research-mcp.example/mcp",
+        {"CF-Access-Client-Id": "CF_ACCESS_CLIENT_ID"},
+        "research-access",
+    )
+    assert research.providers("research", ("other",)) == {"research-access"}
+    assert served.servers["papers"].providers("papers", ("other",)) == {"ss-mcp-papers", "other"}
+    assert found.assigned == {"crypto": ("papers", "research"), "lattice": ("keys", "papers")}
+    assert found.held == {"keys": "awaiting_credential"}
+    assert found.outside == ("elsewhere",)
+    assert found.about == {
+        "research": "Cryptography research servers",
+        "research/e-print-mcp": "IACR ePrint",
+    }
+    assert found.shown == ("keys", "papers", "research/e-print-mcp")
+    assert served.revision > 0
+    # The answer the owners read checks as theirs.
+    assert ManagedConnectors.model_validate_json(served.model_dump_json()) == served
+
+
+def test_the_policy_entry_a_server_needs_names_its_provider(tmp_path: Path) -> None:
+    """MC-16: the entry for each auth mode, its headers bound to the server's provider, and
+    none a classification or a tool rule, which stay the operator's."""
+    assert entry("research", ACCESS) == {
+        "url": "https://research-mcp.example/mcp",
+        "revision": "2025-11-25",
+        "auth": {
+            "mode": "headers",
+            "headers": {"CF-Access-Client-Id": "${provider:research-access.CF_ACCESS_CLIENT_ID}"},
+        },
+    }
+    keyed = entry("keys", Server(auth="bearer", headers={"Authorization": "KEY"}))
+    assert keyed["auth"] == {
+        "mode": "bearer",
+        "provider": "ss-mcp-keys",
+        "header": "Authorization",
+        "key": "KEY",
+    }
+    assert entry("signed", Server(auth="oauth"))["auth"] == {
+        "mode": "oauth",
+        "registration": "dcr",
+        "refresh": "gateway",
+        "provider": "ss-mcp-signed",
+    }
+
+
+def test_a_read_that_fails_keeps_the_last_one_and_before_any_gives_none(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A read of the records that fails changes nothing a run sees: the last read stands.
+    Before the first good read there is none, never an empty set, which the owners would
+    follow by retiring every connector."""
+    state = tmp_path / "state"
+    assign(state, {"crypto": ("papers",)})
+    good = store_path(state).read_bytes()
+    store_path(state).write_bytes(b"not a database")
+    clock = FakeClock()
+    control = ControlStore(store_path(state))
+    source = ManagedSource(control, ("crypto",), clock=clock)
+    assert source() is None
+    control.close()
+    store_path(state).write_bytes(good)
+    control = ControlStore(store_path(state))
+    source = ManagedSource(control, ("crypto",), clock=clock)
+    found = source()
+    assert found is not None
+    assert found.served.projects == {"crypto": ("papers",)}
+    control.close()
+    store_path(state).write_bytes(b"not a database")
+    clock.advance(5)
+    caplog.set_level(logging.ERROR)
+    again = source()
+    assert again is not None
+    assert again.served.projects == {"crypto": ("papers",)}
+    assert any("the last read stands" in r.getMessage() for r in caplog.records)
+
+
+def test_a_record_that_no_longer_reads_is_held_back_alone(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Re-check of M2, N1: one stored server that no longer reads as one (a key the policy
+    could not take, as M1's checks let in) is held back alone, said at error with its kind
+    and name, and ``invalid_record`` where it is assigned; every other server stays served.
+    A server whose name its kind no longer takes is held back the same way."""
+    state = tmp_path / "state"
+    research = Server(auth="headers", headers={"CF-Access-Client-Id": "CF_ACCESS_CLIENT_ID"})
+    assign(state, {"crypto": ("research", "papers")}, {"research": research})
+    unparsed(
+        state,
+        "server",
+        "research",
+        json.dumps({"auth": "headers", "headers": {"CF-Access-Client-Id": "cf_id"}}),
+    )
+    long = unreadable_name(state, "crypto")
+    control = ControlStore(store_path(state))
+    caplog.set_level(logging.ERROR)
+    source = ManagedSource(control, ("crypto",), clock=FakeClock())
+    found = source()
+    assert found is not None
+    assert found.served.projects == {"crypto": ("papers",)}
+    assert found.assigned == {"crypto": tuple(sorted((long, "papers", "research")))}
+    assert found.held == {"research": "invalid_record", long: "invalid_record"}
+    assert set(found.invalid) == {
+        "server research",
+        f"server {long}",
+        f"assignment crypto/{long}",  # its name its kind no longer takes either
+    }
+    (said,) = [r for r in caplog.records if "no longer read as their kind" in r.getMessage()]
+    assert "server research" in said.getMessage()
+    control.close()
+
+
+async def test_until_control_reads_the_records_it_gives_nothing_of_them(
+    tmp_path: Path, unused_tcp_port_factory: Callable[[], int]
+) -> None:
+    """Review of M2, finding 2: while control has not read the records since its start,
+    both routes the owners read answer 503, never an empty set; the manager's token issue
+    and the status answer 503 too; and a run is offered no connector, told why."""
+    port, listen = unused_tcp_port_factory(), unused_tcp_port_factory()
+    state = tmp_path / "state"
+    assign(state, {"crypto": ("research",)}, {"research": ACCESS})
+    fence = private(tmp_path / "fence.sha256", hashlib.sha256(LAUNCHER.encode()).hexdigest())
+    check = private(tmp_path / "check.sha256", hashlib.sha256(LAUNCHER.encode()).hexdigest())
+    worker = web.Application()
+    worker.router.add_get("/v1/ready", worker_ready)
+    async with TestServer(worker) as backend:
+        settings = configured(
+            tmp_path,
+            str(backend.make_url("")),
+            port,
+            projects=("crypto",),
+            check_token_sha256_file=check,
+            connectors=ConnectorAccessSettings(
+                listen=f"127.0.0.1:{listen}", directory=tmp_path / "memory", issued=True
+            ),
+        )
+        app = create_app(settings)
+        async with TestServer(app) as control, aiohttp.ClientSession() as http:
+            store_path(state).write_bytes(b"not a database")  # before control's first read
+            manager = {"Authorization": "Bearer " + MANAGER}
+            async with http.get(
+                f"http://127.0.0.1:{port}/managed/connectors", headers=manager
+            ) as refused:
+                assert refused.status == 503
+            issue = {"request": FIRST, "project": "crypto", "servers": ["research"]}
+            async with http.post(
+                f"http://127.0.0.1:{port}/connectors/credentials", json=issue, headers=manager
+            ) as refused:
+                assert refused.status == 503
+            status = str(control.make_url("/mcp-status"))
+            async with http.get(status, headers={"Authorization": "Bearer " + LAUNCHER}) as no:
+                assert no.status == 503
+    host = configured(
+        tmp_path,
+        "http://127.0.0.1:9",
+        unused_tcp_port_factory(),
+        projects=("crypto",),
+        manager_token_sha256_file=None,
+        fence_token_sha256_file=fence,
+        connectors=ConnectorAccessSettings(
+            listen=f"127.0.0.1:{unused_tcp_port_factory()}", directory=tmp_path / "connectors"
+        ),
+    )
+    async with TestServer(create_app(host)) as control, aiohttp.ClientSession() as http:
+        own = str(control.make_url("/managed/connectors"))
+        async with http.get(own, headers={"Authorization": "Bearer " + LAUNCHER}) as refused:
+            assert refused.status == 503
+    path = tmp_path / "crypto.json"
+    path.write_text(json.dumps({"token_sha256": "0" * 64, "servers": ["research"]}))
+    path.chmod(0o600)
+    access = ConnectorAccess(
+        cast(Any, None), ConnectorHub({"crypto": path}, image_revision="r"), lambda: None
+    )
+    assert (access.offer("crypto"), access.servers, access.about) == (None, (), {})
+    assert access.withheld("crypto") == {"offered": False, "reason": "records_unread"}
+    assert "not read the managed records" in access.why("crypto")
+
+
+def test_a_run_is_offered_only_what_the_records_still_assign(tmp_path: Path) -> None:
+    """MC-26: a registration the owner has not replaced yet names a server the records no
+    longer assign: no run is offered it; a project the records no longer make a connector
+    project is offered none, whatever its registration says."""
+    state = tmp_path / "state"
+    assign(state, {"crypto": ("papers", "web")})
+    path = tmp_path / "crypto.json"
+    path.write_text(json.dumps({"token_sha256": "0" * 64, "servers": ["papers", "web"]}))
+    path.chmod(0o600)
+    hub = ConnectorHub({"crypto": path}, image_revision="r")
+    clock = FakeClock()
+    control = ControlStore(store_path(state))
+    access = ConnectorAccess(
+        cast(Any, None), hub, ManagedSource(control, ("crypto",), fresh=1, clock=clock)
+    )
+    assert access.served("crypto") == ("papers", "web")
+    records = ManagedRecords(control)
+    records.remove(OPERATOR, "assignment", "crypto/web", expected=1)
+    clock.advance(2)
+    assert access.served("crypto") == ("papers",)
+    records.remove(OPERATOR, "project", "crypto", expected=1)
+    clock.advance(2)
+    assert access.served("crypto") is None
+    assert access.withheld("crypto") == {"offered": False, "reason": "not_configured"}
+    control.close()
+
+
+def test_control_observes_an_approval_in_the_owners_registration(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """F6's control side and MC-43: a server the owner left out awaiting its policy or the
+    ceiling, served in its next registration after the operator's approval, is said as an
+    approval observed, with the revision, once, in a line of its own kind, through the seam
+    a store event will use; one served once a slot freed, or left out by its rules, is no
+    approval of the operator's and is not said."""
+    path = tmp_path / "crypto.json"
+    seen: list[Approved] = []
+    hub = ConnectorHub({"crypto": path}, image_revision="r", approved=seen.append)
+    said = ConnectorHub({"crypto": path}, image_revision="r")
+
+    def registered(found: dict[str, object]) -> None:
+        path.write_text(json.dumps({"token_sha256": "0" * 64, **found}))
+        path.chmod(0o600)
+
+    left = {
+        "web": "awaiting_policy",
+        "wiki": "awaiting_ceiling",
+        "docs": "awaiting_slot",
+        "closed": "not_in_policy",
+    }
+    registered({"servers": ["papers"], "left_out": left})
+    assert hub.registration("crypto") is not None
+    assert said.registration("crypto") is not None
+    caplog.set_level(logging.INFO)
+    revision = "sha256:" + "2" * 64
+    registered({"servers": ["closed", "docs", "papers", "web", "wiki"], "policy": revision})
+    for _ in range(3):
+        hub.registration("crypto")
+        said.registration("crypto")
+    assert seen == [
+        Approved("crypto", "web", revision, "awaiting_policy"),
+        Approved("crypto", "wiki", revision, "awaiting_ceiling"),
+    ]
+    lines = [r.getMessage() for r in caplog.records if "observed" in r.getMessage()]
+    assert lines == [
+        f"managed approval observed: crypto/{server} served under the policy revision "
+        f"{revision}, {before} before"
+        for server, before in (("web", "awaiting_policy"), ("wiki", "awaiting_ceiling"))
+    ]
+    assert not any(r.getMessage().startswith("managed change:") for r in caplog.records)
+
+
+async def test_the_owners_read_the_managed_connectors_each_with_its_own_token(
+    tmp_path: Path, unused_tcp_port_factory: Callable[[], int]
+) -> None:
+    """MC-25: the Kubernetes runtime manager reads ``GET /managed/connectors`` on control's
+    manager listener with its token, the host launcher on control's own listener with its
+    fence token; anything else is 404, and the answer holds no value of a credential."""
+    port, listen = unused_tcp_port_factory(), unused_tcp_port_factory()
+    assign(tmp_path / "state", {"crypto": ("research",)}, {"research": ACCESS})
+    worker = web.Application()
+    worker.router.add_get("/v1/ready", worker_ready)
+    async with TestServer(worker) as backend:
+        settings = configured(
+            tmp_path,
+            str(backend.make_url("")),
+            port,
+            projects=("crypto", "lattice"),
+            connectors=ConnectorAccessSettings(
+                listen=f"127.0.0.1:{listen}", directory=tmp_path / "memory", issued=True
+            ),
+        )
+        async with TestServer(create_app(settings)) as control, aiohttp.ClientSession() as http:
+            manager = f"http://127.0.0.1:{port}/managed/connectors"
+            for token in (None, "test-secret-wrong", LAUNCHER):
+                headers = {"Authorization": f"Bearer {token}"} if token else {}
+                async with http.get(manager, headers=headers) as refused:
+                    assert refused.status == 404
+            async with http.get(manager, headers={"Authorization": "Bearer " + MANAGER}) as ok:
+                assert ok.status == 200
+                found = ManagedConnectors.model_validate(await ok.json())
+            assert found.projects == {"crypto": ("research",)}
+            assert found.servers["research"].provider == "research-access"
+            # Control's own listener has the route for the host launcher's fence token only,
+            # which this deployment does not have.
+            own = str(control.make_url("/managed/connectors"))
+            async with http.get(own, headers={"Authorization": "Bearer " + MANAGER}) as none:
+                assert none.status == 404
+            # The manager's issue names only servers the records assign to the project.
+            issue = {"request": FIRST, "project": "lattice", "servers": ["research"]}
+            async with http.post(
+                f"http://127.0.0.1:{port}/connectors/credentials",
+                json=issue,
+                headers={"Authorization": "Bearer " + MANAGER},
+            ) as refused:
+                assert refused.status == 400
+    fence = private(tmp_path / "fence.sha256", hashlib.sha256(LAUNCHER.encode()).hexdigest())
+    host = configured(
+        tmp_path,
+        "http://127.0.0.1:9",
+        unused_tcp_port_factory(),
+        projects=("crypto",),
+        manager_token_sha256_file=None,
+        fence_token_sha256_file=fence,
+        connectors=ConnectorAccessSettings(
+            listen=f"127.0.0.1:{unused_tcp_port_factory()}", directory=tmp_path / "connectors"
+        ),
+    )
+    async with TestServer(create_app(host)) as control, aiohttp.ClientSession() as http:
+        own = str(control.make_url("/managed/connectors"))
+        async with http.get(own, headers={"Authorization": "Bearer " + MANAGER}) as refused:
+            assert refused.status == 404
+        async with http.get(own, headers={"Authorization": "Bearer " + LAUNCHER}) as ok:
+            assert ok.status == 200
+            assert ManagedConnectors.model_validate(await ok.json()).projects == {
+                "crypto": ("research",)
+            }
+            assert "test-secret" not in await ok.text()
+
+
+def test_a_record_whose_approval_the_policy_could_not_take_is_refused(tmp_path: Path) -> None:
+    """Review of M2, L5 (MC-16): the records take a server's name, its credential headers
+    and its provider keys only as the policy does, so that the entry an approval needs is
+    always one the policy takes: a name past 56 characters (``ss-mcp-<name>``), a
+    lowercase or ``_``-led key, a header with ``_`` or ``.``, are refused when written."""
+    records = records_of(tmp_path / "state")
+    longest = "a" * 56
+    records.add(OPERATOR, "server", longest, Server())
+    with pytest.raises(ControlError) as refused:
+        records.add(OPERATOR, "server", "a" * 57, Server())
+    assert refused.value.kind == "invalid_request"
+    for headers in ({"X-Api-Key": "api_key"}, {"X-Api-Key": "_KEY"}, {"X_Api_Key": "KEY"},
+                    {"X.Api.Key": "KEY"}):  # fmt: skip
+        with pytest.raises(ValidationError):
+            Server(auth="headers", headers=headers)
+    auth: TypeAdapter[McpAuth] = TypeAdapter(McpAuth)
+    for server in (
+        Server(auth="headers", headers={"X-Api-Key": "API_KEY"}),
+        Server(auth="bearer", headers={"Authorization": "TOKEN"}),
+        Server(auth="oauth"),
+        Server(),
+    ):
+        auth.validate_python(entry(longest, server)["auth"])
+    records.control.close()
+
+
+def test_the_status_says_which_assigned_server_no_longer_reads_and_which_provider_waits(
+    tmp_path: Path,
+) -> None:
+    """Re-check of M2, N1 and L-c: control's status says ``invalid_record`` for a server
+    whose stored record no longer reads, where it is assigned, with no approval (the
+    operator mends or removes the record); and ``provider_not_attached`` for one whose
+    provider the owner does not attach, with the deployment's setting that attaches it."""
+    from sandbox_science.orchestrator.confinement.connector_hub import (
+        ConnectorRegistration,
+        ProjectConnector,
+    )
+    from sandbox_science.orchestrator.confinement.server import _mcp_status
+
+    state = tmp_path / "state"
+    research = Server(auth="headers", headers={"CF-Access-Client-Id": "CF_ACCESS_CLIENT_ID"})
+    assign(state, {"crypto": ("research", "papers", "wiki")}, {"research": research})
+    unparsed(state, "server", "research", json.dumps({"auth": "headers", "headers": {"X": "x"}}))
+    control = ControlStore(store_path(state))
+    found = view(control, ("crypto",))
+    control.close()
+    registration = ConnectorRegistration(
+        token_sha256="0" * 64, servers=("papers",), left_out={"wiki": "provider_not_attached"}
+    )
+    commands: dict[Literal["policy", "ceiling", "max", "provider"], str] = {
+        "provider": "[mcp_direct] providers in the launcher's config, then up"
+    }
+    status = _mcp_status(
+        {"crypto": ProjectConnector(connected=True, since=None)},
+        {"crypto": registration},
+        found,
+        {},
+        commands,
+    )
+    servers = status.projects["crypto"].servers
+    assert (servers["research"].reason, servers["research"].approval) == ("invalid_record", None)
+    assert servers["wiki"].reason == "provider_not_attached"
+    assert servers["wiki"].approval is not None
+    assert servers["wiki"].approval.command == commands["provider"]
+    assert servers["papers"].state == "served"
+
+
+def test_an_assignment_that_no_longer_reads_serves_its_server_to_none(tmp_path: Path) -> None:
+    """Second re-check of M2, NL-1: an assignment whose own body no longer reads holds its
+    server back from its project alone, ``invalid_record`` there in the status, while the
+    server stays served to each project a sound assignment gives it."""
+    from sandbox_science.orchestrator.confinement.connector_hub import ProjectConnector
+    from sandbox_science.orchestrator.confinement.server import _mcp_status
+
+    state = tmp_path / "state"
+    assign(state, {"crypto": ("research", "papers"), "lattice": ("papers",)})
+    unparsed(state, "assignment", "crypto/papers", json.dumps({"extra": 1}))
+    control = ControlStore(store_path(state))
+    found = view(control, ("crypto", "lattice"))
+    control.close()
+    assert found.served.projects == {"crypto": ("research",), "lattice": ("papers",)}
+    assert set(found.served.servers) == {"papers", "research"}
+    assert found.assigned["crypto"] == ("papers", "research")
+    assert found.invalid == ("assignment crypto/papers",)
+    assert (found.reason("crypto", "papers"), found.reason("lattice", "papers")) == (
+        "invalid_record",
+        None,
+    )
+    up = ProjectConnector(connected=True, since=None)
+    status = _mcp_status({"crypto": up, "lattice": up}, {}, found, {}, {})
+    papers = status.projects["crypto"].servers["papers"]
+    assert (papers.reason, papers.approval) == ("invalid_record", None)
+    assert status.projects["lattice"].servers["papers"].reason is None

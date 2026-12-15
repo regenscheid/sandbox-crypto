@@ -471,7 +471,7 @@ async def _start(
     for line in lines:  # a pack that failed is said here, and the rest starts without it
         print(line, flush=True)
     for line in await managed_file.apply(config, layout, supervisor, harness_env):
-        print(line, flush=True)  # nothing reads the records yet (MC-50, lane M2)
+        print(line, flush=True)  # the connectors follow the records as they stand (MC-25)
     made = mcp.recorded(layout)
     if made is not None and await mcp.delete_recorded(config, layout):
         print(f"deleted the retired MCP proxy's sandbox {made[0]} an earlier launcher made")

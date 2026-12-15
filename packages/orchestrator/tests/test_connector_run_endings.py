@@ -60,6 +60,7 @@ from .loop_harness import API_KEY, PROJECT, SESSION, Harness, Reply, call
 from .loop_harness import gateway as gateway
 from .loop_harness import harness as harness
 from .loop_harness import worker as worker
+from .managed_support import managed
 from .test_confinement_connectors import (
     READ_TOOL,
     REVISION,
@@ -145,7 +146,7 @@ async def connector_run(
             "main",
         )
         service.harness.mcp = ConnectorAccess(
-            host, hub, (SERVER,), configured=dict.fromkeys(hub.projects, (SERVER,))
+            host, hub, managed((SERVER,), dict.fromkeys(hub.projects, (SERVER,)))
         )
 
         async def runner(

@@ -47,16 +47,19 @@ instead of refusing the start: each project's policy decides which servers it ge
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Callable, Mapping
+import re
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 from sandbox_science.contracts.classifications import RuntimeClassifications
+from sandbox_science.contracts.managed_connectors import Reason
 from sandbox_science.policy import LoadedPolicy, PoolCeiling, load_ceiling, load_policy
 from sandbox_science.policy.classification import ServerClassification, revision_classification
 from sandbox_science.policy.errors import PolicyLoadError
-from sandbox_science.policy.model import McpServer
+from sandbox_science.policy.evaluate import DEFAULT_FLOOR
+from sandbox_science.policy.model import BearerAuth, HeadersAuth, McpAuth, McpServer
 from sandbox_science.policy.openshell import (
     AgentMcpTarget,
     Compiled,
@@ -92,6 +95,9 @@ class DirectEgress:
     providers: tuple[str, ...] = ()
     """The providers its endpoints bind credentials to: the only ones a connector sandbox
     attaches (docs/specs/connector-sandboxes.md, CS-6)."""
+    left_out: dict[str, Reason] = field(default_factory=dict[str, Reason])
+    """Each server a project's connector leaves out, by reason
+    (docs/specs/managed-connectors-and-skills.md, MC-15), which its owner registers."""
 
     def runtime(self) -> dict[str, Any]:
         """``runtime.json``'s ``mcp``: the project and each server's URL, credential
@@ -164,29 +170,43 @@ def compile_connector_egress(
     servers: Mapping[str, McpDirectServer],
     python: str,
     classifications: FenceClassifications | None = None,
+    providers: Mapping[str, Collection[str]] | None = None,
+    attachable: Collection[str] | None = None,
 ) -> DirectEgress:
     """Compile a project's connector sandbox's MCP egress (docs/specs/connector-sandboxes.md,
     CS-4, CS-22): as the runtime's, from ``policy``, the project's revision in force, but a
-    server the project's policy does not declare, names at another URL, the floor or the
-    pool ceiling rules out, or whose compiled native rules admit no tool name is left out
-    for this project alone, with a warning, rather than refusing. The egress may then serve
-    no server at all, and its project gets no connector sandbox. A policy whose servers do
-    not compile together (two on one endpoint, say) still raises LauncherError."""
+    server the project's policy does not declare, names at another URL or binds to a
+    provider ``providers`` does not give it, the floor or the pool ceiling rules out, or
+    whose compiled native rules admit no tool name is left out for this project alone, with
+    a warning and its reason (``DirectEgress.left_out``), rather than refusing; so is one
+    whose provider is not of ``attachable``, the operator's, which its owner would not
+    attach (``awaiting_credential``). The egress
+    may then serve no server at all, and its project gets no connector sandbox. A policy
+    whose servers do not compile together (two on one endpoint, say) still raises
+    LauncherError."""
     pool, middleware = _platform(ceiling, targets)
     declared = policy.policy.mcp.servers
     findings: list[Finding] = []
     kept: dict[str, McpDirectServer] = {}
+    left: dict[str, Reason] = {}
     for name, server in servers.items():
         if name not in declared:
             findings.append(_left_out(project, name, "its policy does not declare the server"))
+            left[name] = "awaiting_policy"
         elif server.url is not None and server.url != declared[name].url:
             findings.append(_left_out(project, name, "its policy names the server at another URL"))
+            left[name] = "awaiting_policy"
         else:
             kept[name] = server
     egress = _egress(
-        policy, pool, middleware, project, kept, python, classifications, leave_out=True
+        policy, pool, middleware, project, kept, python, classifications,
+        leave_out=True, providers=providers, attachable=attachable,
+    )  # fmt: skip
+    return replace(
+        egress,
+        findings=(*findings, *egress.findings),
+        left_out={**left, **egress.left_out},
     )
-    return replace(egress, findings=(*findings, *egress.findings))
 
 
 def _platform(ceiling: Path, targets: Path) -> tuple[PoolCeiling, str]:
@@ -215,10 +235,13 @@ def _egress(
     classifications: FenceClassifications | None,
     *,
     leave_out: bool = False,
+    providers: Mapping[str, Collection[str]] | None = None,
+    attachable: Collection[str] | None = None,
 ) -> DirectEgress:
     """The egress to ``servers`` for ``project`` under ``loaded``; with ``leave_out`` a server
-    that does not compile, or whose rules admit no tool, is left out with a finding
-    instead of refusing the whole."""
+    that does not compile, whose rules admit no tool, or whose endpoint binds a provider
+    ``providers`` does not give it, is left out with a finding and its reason instead of
+    refusing the whole."""
     declared = loaded.policy.mcp.servers
     if not leave_out:
         for name, server in servers.items():
@@ -235,6 +258,8 @@ def _egress(
     )
     revisions, notes = _classifications(classifications, servers, declared)
 
+    reasons: dict[str, Reason] = {}
+
     def build(
         chosen: Mapping[str, ServerClassification],
     ) -> tuple[Compiled, dict[str, NetworkPolicy], dict[str, dict[str, Any]], list[Finding]]:
@@ -242,6 +267,7 @@ def _egress(
         network: dict[str, NetworkPolicy] = {}
         runtime: dict[str, dict[str, Any]] = {}
         left: list[Finding] = []
+        reasons.clear()
         for name, server in servers.items():
             entry = compiled.policy.network_policies.get(f"mcp-{name}")
             if entry is None:
@@ -252,11 +278,41 @@ def _egress(
                 if not leave_out:
                     raise LauncherError(f"mcp_direct.servers.{name}: {why}")
                 left.append(_left_out(project, name, why))
+                reasons[name] = _bound(name, declared[name].host, pool)
                 continue
             (endpoint,) = entry.endpoints
             admitted = tool_admission(endpoint)
             if leave_out and not admitted.allow:
                 left.append(_left_out(project, name, "its policy admits none of its tools"))
+                reasons[name] = "not_in_policy"
+                continue
+            binding = endpoint.credential_binding
+            accepted = providers.get(name, ()) if providers is not None else None
+            if accepted is not None and server.credentials and binding is None:
+                # Its policy binds no one provider: no credential reaches its calls (two
+                # providers named, say), so it is not shown served while every call fails.
+                why = "its policy binds no one provider for the server's credential headers"
+                left.append(_left_out(project, name, why))
+                reasons[name] = "awaiting_policy"
+                continue
+            if accepted is not None and binding is not None and binding.provider not in accepted:
+                why = f"its policy binds the provider {binding.provider}, not the server's"
+                left.append(_left_out(project, name, why))
+                reasons[name] = "awaiting_policy"
+                continue
+            if (
+                attachable is not None
+                and binding is not None
+                and binding.provider not in attachable
+            ):
+                why = f"its provider {binding.provider} is not one its owner attaches"
+                left.append(_left_out(project, name, why))
+                reasons[name] = "provider_not_attached"
+                continue
+            if accepted is not None and not _headers_agree(server, declared[name].auth):
+                why = "its policy does not name the server's credential headers and keys"
+                left.append(_left_out(project, name, why))
+                reasons[name] = "awaiting_policy"
                 continue
             network[f"mcp-{name}"] = entry
             runtime[name] = {
@@ -290,7 +346,7 @@ def _egress(
         else {}
     )
     fragment = OpenShellPolicy(network_policies=network, network_middlewares=middlewares or None)
-    providers = sorted(
+    bound = sorted(
         {
             endpoint.credential_binding.provider
             for entry in network.values()
@@ -304,8 +360,49 @@ def _egress(
         runtime,
         (*compiled.findings, *notes, *left),
         {name: found.revision for name, found in revisions.items() if found.revision},
-        tuple(providers),
+        tuple(bound),
+        dict(reasons),
     )
+
+
+_PLACEHOLDER: Final = re.compile(r"\$\{provider:[a-z0-9-]+\.([A-Z][A-Z0-9_]*)\}")
+
+
+def _headers_agree(server: McpDirectServer, auth: McpAuth) -> bool:
+    """Whether each credential header a managed server's record sends is one its policy
+    names, with the same provider key (MC-13: the policy's ``auth`` names them): a record
+    never puts a placeholder in a header, or a key in one, the operator did not approve. A
+    ``bearer`` policy names its one header and key (``BearerAuth.header``, ``key``), which
+    the record must send exactly; one that names no key approves no record's."""
+    sent = list(server.credentials.items())
+    if not sent:
+        return True
+    if isinstance(auth, BearerAuth):
+        if auth.key is None or len(sent) != 1:
+            return False
+        ((header, key),) = sent
+        return header.lower() == auth.header.lower() and key == auth.key
+    if not isinstance(auth, HeadersAuth):
+        return False
+    for header, key in sent:
+        # Each header the record sends, against each the policy names alike, never one of
+        # several folded into another.
+        named = [v for h, v in auth.headers.items() if h.lower() == header.lower()]
+        found = _PLACEHOLDER.search(named[0]) if len(named) == 1 else None
+        if found is None or found.group(1) != key:
+            return False
+    return len({header.lower() for header, _ in sent}) == len(sent)
+
+
+def _bound(name: str, host: str, pool: PoolCeiling) -> Reason:
+    """Why the compile left a declared server out (MC-15): its host on the floor, which no
+    approval moves, or out of the pool ceiling, which the operator's file moves; else
+    something its policy says."""
+    if DEFAULT_FLOOR.check_host(host) is not None:
+        return "refused_floor"
+    if pool.check_mcp_server(name) is not None or pool.check_host(host) is not None:
+        return "awaiting_ceiling"
+    return "not_in_policy"
 
 
 def _failing(

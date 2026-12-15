@@ -73,11 +73,12 @@ ANCHOR = "anchor"
 """The infix of the connector sandboxes' anchor claims in the sandbox namespace."""
 FETCH = "fetch"
 """The infix of the fetch sandboxes' claim in the sandbox namespace (MC-36)."""
-ANCHOR_PROJECT = "sandbox-science.io/connector-project"
-"""The label naming the connector project an anchor claim is for, for the operator."""
+ANCHOR_SLOT = "sandbox-science.io/connector-slot"
+"""The label naming the anchor slot a claim is of (MC-28): the runtime manager gives each
+connector project a slot as it needs one."""
 ANCHOR_NAMESPACE = "sandbox-science.io/connector-namespace"
 """The label naming the bundle's namespace an anchor claim is of: two instances may share a
-sandbox namespace, and the operator deletes a project's claims by both labels."""
+sandbox namespace, and the operator deletes a slot's claims by both labels."""
 ATTACHABLE = "openshell.ai/sandbox-attachable"
 ATTACHABLE_WORKSPACE = "openshell.ai/sandbox-attachable-workspace"
 """The labels OpenShell's resource admission requires of a claim a sandbox's driver config
@@ -613,13 +614,12 @@ def _register_provider(config: BundleConfig, image: str) -> dict[str, object]:
     }
 
 
-def _anchor_suffixes(config: BundleConfig, project: str) -> tuple[str, str]:
-    # Project names may hold capitals, dots and underscores, which a claim's name may not.
+def _anchor_suffixes(config: BundleConfig, slot: int) -> tuple[str, str]:
     connectors = config.connectors
     anchor = connectors.anchor if connectors is not None else None
     workspace = anchor.openshell_workspace if anchor is not None else ""
-    digest = anchor_digest(config.namespace, workspace, project)
-    return (f"{ANCHOR}-{digest}-a", f"{ANCHOR}-{digest}-b")
+    digest = anchor_digest(config.namespace, workspace, slot)
+    return (f"{ANCHOR}-{digest}-{slot}-a", f"{ANCHOR}-{digest}-{slot}-b")
 
 
 def fetch_claim(config: BundleConfig) -> str:
@@ -663,25 +663,29 @@ def _fetch_claim(config: BundleConfig) -> list[dict[str, object]]:
     return [claim]
 
 
-def anchor_claims(config: BundleConfig) -> dict[str, tuple[str, str]]:
-    """Each connector project's two anchor claims' names, in the sandbox namespace."""
-    return {
-        project: cast(
+def anchor_claims(config: BundleConfig) -> tuple[tuple[str, str], ...]:
+    """Each anchor slot's two claims' names, in the sandbox namespace: ``[connectors] max``
+    slots (MC-28)."""
+    connectors = config.connectors
+    return tuple(
+        cast(
             tuple[str, str],
-            tuple(f"{config.name}-{suffix}" for suffix in _anchor_suffixes(config, project)),
+            tuple(f"{config.name}-{suffix}" for suffix in _anchor_suffixes(config, slot)),
         )
-        for project in config.connector_projects()
-    }
+        for slot in range(connectors.max if connectors is not None else 0)
+    )
 
 
 def _anchor_claims(config: BundleConfig) -> list[dict[str, object]]:
     """With ``[connectors]``, the ready-made claims connector sandboxes mount read-only
     under ``/sandbox``, so that OpenShell gives none a workspace claim of its own: two for
-    each connector project, which its connectors mount in turn, in the sandbox namespace,
-    small, read-write-once, in the configured class (by default the cluster's), and
-    labelled attachable for the instance's OpenShell workspace, as OpenShell's resource
-    admission requires of a claim a sandbox names (docs/specs/connector-sandboxes.md,
-    CS-39). The runtime manager never creates or deletes them."""
+    each of ``[connectors] max`` slots, which the runtime manager gives connector projects
+    and a project's connectors mount in turn, in the sandbox namespace, small,
+    read-write-once, in the configured class (by default the cluster's), and labelled with
+    their slot and attachable for the instance's OpenShell workspace, as OpenShell's
+    resource admission requires of a claim a sandbox names
+    (docs/specs/connector-sandboxes.md, CS-39, as MC-28 amends it). The runtime manager
+    never creates or deletes them."""
     connectors, sandboxes = config.connectors, config.sandboxes
     if connectors is None or connectors.anchor is None or sandboxes is None:
         return []
@@ -694,8 +698,8 @@ def _anchor_claims(config: BundleConfig) -> list[dict[str, object]]:
     if anchor.storage_class is not None:
         spec["storageClassName"] = anchor.storage_class
     claims: list[dict[str, object]] = []
-    for project in config.connector_projects():
-        for suffix in _anchor_suffixes(config, project):
+    for slot in range(connectors.max):
+        for suffix in _anchor_suffixes(config, slot):
             claim = _object(
                 config,
                 "PersistentVolumeClaim",
@@ -706,7 +710,7 @@ def _anchor_claims(config: BundleConfig) -> list[dict[str, object]]:
             metadata = cast(dict[str, object], claim["metadata"])
             metadata["labels"] = {
                 **cast(dict[str, str], metadata["labels"]),
-                ANCHOR_PROJECT: project,
+                ANCHOR_SLOT: str(slot),
                 ANCHOR_NAMESPACE: config.namespace,
                 ATTACHABLE: "true",
                 ATTACHABLE_WORKSPACE: anchor.openshell_workspace,
