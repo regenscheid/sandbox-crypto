@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: MIT
 """The manager's client for control's manager listener: ``/health`` and credential issue,
-the runtime's and each connector project's (docs/specs/connector-sandboxes.md, CS-10).
+the runtime's and each connector project's (docs/specs/connector-sandboxes.md, CS-10), and
+the managed connectors the manager follows (``GET /managed/connectors``,
+docs/specs/managed-connectors-and-skills.md, MC-25).
 
 It speaks HTTPS verified against the control CA, follows no redirect, sends the
 manager's bearer token (reread from its file on every call, so the Secret can rotate),
@@ -16,16 +18,20 @@ import json
 import re
 import ssl
 import stat
+from collections.abc import Mapping
 from pathlib import Path
 from typing import cast
 from urllib.parse import urlsplit
 
 from pydantic import Field, ValidationError
 
+from sandbox_science.contracts.managed_connectors import ManagedConnectors
 from sandbox_science.contracts.model import Contract
 from sandbox_science.launcher.config import LauncherError
 
 _ANSWER_BYTES = 4096
+_MANAGED_BYTES = 1024 * 1024
+"""The managed connectors' answer: 64 servers, 32 projects, well within."""
 _REQUEST = re.compile(r"[0-9a-f]{32}")
 
 
@@ -95,26 +101,27 @@ class ControlClient:
         self.host, self.port = parsed.hostname, parsed.port
         self.ca_file, self.token_file, self.timeout = ca_file, token_file, timeout
 
-    def _call(self, method: str, path: str, body: bytes | None = None) -> tuple[int, object]:
+    def _call(
+        self, method: str, path: str, body: bytes | None = None, *, limit: int = _ANSWER_BYTES
+    ) -> tuple[int, object]:
         tls = ssl.create_default_context(cafile=str(self.ca_file))
         connection = http.client.HTTPSConnection(
             self.host, self.port, timeout=self.timeout, context=tls
         )
         headers = {"Accept": "application/json"}
+        if body is not None or path.startswith("/managed/"):
+            headers["Authorization"] = "Bearer " + _token(self.token_file)
         if body is not None:
-            headers |= {
-                "Authorization": "Bearer " + _token(self.token_file),
-                "Content-Type": "application/json",
-            }
+            headers["Content-Type"] = "application/json"
         try:
             connection.request(method, path, body=body, headers=headers)
             response = connection.getresponse()
-            data = response.read(_ANSWER_BYTES + 1)
+            data = response.read(limit + 1)
         except (OSError, http.client.HTTPException) as exc:
             raise ControlError(f"control's manager listener is unreachable: {exc}") from None
         finally:
             connection.close()
-        if len(data) > _ANSWER_BYTES:
+        if len(data) > limit:
             raise ControlError("control's answer exceeded its byte bound")
         try:
             value: object = json.loads(data) if data else None
@@ -152,15 +159,39 @@ class ControlClient:
             raise ControlError("control refused the manager's token")
         raise ControlError(f"control answered the credentials request with HTTP {status}" + said)
 
+    def managed_connectors(self) -> ManagedConnectors:
+        """The managed connectors as control answers them now (MC-25), checked."""
+        status, value = self._call("GET", "/managed/connectors", limit=_MANAGED_BYTES)
+        if status != 200:
+            raise ControlError(f"control answered the managed connectors with HTTP {status}")
+        try:
+            return ManagedConnectors.model_validate(value)
+        except ValidationError:
+            raise ControlError(
+                "control's managed connectors are not ones the manager reads"
+            ) from None
+
     def issue_connector(
-        self, request: str, project: str, servers: tuple[str, ...]
+        self,
+        request: str,
+        project: str,
+        servers: tuple[str, ...],
+        left_out: Mapping[str, str] | None = None,
+        policy: str | None = None,
     ) -> ConnectorIssued:
-        """``project``'s connector token for ``request``, registered with ``servers``, or
-        the refusal as an exception. Never refused as occupied: it supersedes the project's
-        last token at once (CS-10)."""
+        """``project``'s connector token for ``request``, registered with ``servers`` and why
+        each other server is left out (MC-15), or the refusal as an exception. Never
+        refused as occupied: it supersedes the project's last token at once (CS-10)."""
         if not _REQUEST.fullmatch(request):
             raise ValueError("a credentials request ID is 32 lowercase hex digits")
-        body = json.dumps({"request": request, "project": project, "servers": list(servers)})
+        asked = {
+            "request": request,
+            "project": project,
+            "servers": list(servers),
+            "left_out": dict(left_out or {}),
+            "policy": policy,
+        }
+        body = json.dumps(asked)
         status, value = self._call("POST", "/connectors/credentials", body.encode())
         if status == 200:
             try:

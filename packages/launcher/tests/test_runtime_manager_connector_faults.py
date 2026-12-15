@@ -39,6 +39,7 @@ from typing import Any, cast
 import pytest
 
 from sandbox_science.contracts.classifications import RuntimeClassifications
+from sandbox_science.contracts.managed_connectors import ManagedConnectors
 from sandbox_science.launcher import runtime_owner
 from sandbox_science.launcher.config import LauncherError
 from sandbox_science.launcher.mcp import OpenShellError
@@ -62,7 +63,6 @@ from sandbox_science.launcher.state import private_dir, write_private
 from sandbox_science.orchestrator.confinement.credentials import (
     CONNECTOR_JOURNAL,
     ConnectorCredentials,
-    ConnectorFiles,
 )
 
 from .manager_support import live_connectors
@@ -148,14 +148,16 @@ class FlakyControl:
     def __init__(self, inner: Any) -> None:
         self.inner, self.failures, self.token_failures = inner, 0, 0
 
-    def issue_connector(self, request: str, project: str, servers: tuple[str, ...]) -> Any:
+    def issue_connector(
+        self, request: str, project: str, servers: tuple[str, ...], *reasons: Any
+    ) -> Any:
         if project == "crypto" and (self.failures or (servers and self.token_failures)):
             if self.failures:
                 self.failures -= 1
             else:
                 self.token_failures -= 1
             raise ControlError("control answered the connector token request with HTTP 503")
-        return self.inner.issue_connector(request, project, servers)
+        return self.inner.issue_connector(request, project, servers, *reasons)
 
     def unregister_connector(self, request: str, project: str) -> None:
         if project == "crypto" and self.failures:
@@ -221,22 +223,23 @@ class IssuingControl:
     """The manager's client over control's real ``ConnectorCredentials``."""
 
     def __init__(self, directory: Path) -> None:
-        memory = directory / "memory"
-        files = {
-            project: ConnectorFiles(
-                memory / f"connector-{project}.json",
-                memory / f"connector-{project}.token",
-                (SERVER, PAPERS),
-            )
-            for project in PROJECTS
-        }
-        self.issuer = ConnectorCredentials(directory / "state" / CONNECTOR_JOURNAL, files)
+        self.issuer = ConnectorCredentials(
+            directory / "state" / CONNECTOR_JOURNAL,
+            directory / "memory",
+            PROJECTS,
+            lambda project: (SERVER, PAPERS),
+        )
         self.issuer.start()
 
     def issue_connector(
-        self, request: str, project: str, servers: tuple[str, ...]
+        self,
+        request: str,
+        project: str,
+        servers: tuple[str, ...],
+        left_out: Any = None,
+        policy: str | None = None,
     ) -> ConnectorIssued:
-        issued = self.issuer.issue(request, project, servers)
+        issued = self.issuer.issue(request, project, servers, left_out, policy)
         return ConnectorIssued(project=issued.project, token=issued.token)
 
     def unregister_connector(self, request: str, project: str) -> None:
@@ -273,15 +276,16 @@ async def test_a_new_image_reaches_every_connector(site: Site) -> None:
 
 
 async def test_a_site_that_narrows_a_projects_servers_reaches_its_connector(site: Site) -> None:
-    """A redeploy that names crypto another server, one its policy does not declare, gives
-    crypto no connector rather than attaching the old one with its old servers."""
+    """A change of the records while the manager is away that gives crypto another server,
+    one its policy does not declare, gives crypto no connector at its next start rather than
+    attaching the old one with its old servers (MC-25)."""
     site.set_fake(providers=[SERVER])
     found = worker(site)
     async with serving(manager(site, found)) as first:
         await bootstrapped(site, first)
-    narrowed = connector_settings(site)
-    narrowed["connectors"]["projects"]["crypto"] = [PAPERS]
-    async with serving(manager(site, found, **narrowed)):
+    assert site.control.managed is not None
+    site.control.managed["projects"]["crypto"] = [PAPERS]
+    async with serving(manager(site, found)):
         await eventually(
             lambda: shown(site, "crypto") == "no connector: its policy leaves every server out",
             timeout=SHORT,
@@ -637,13 +641,7 @@ async def test_a_project_the_settings_no_longer_name_loses_its_connector(
     ids = {sandbox["id"] for sandbox in connectors(site).values()}
     configured = connector_settings(site)["connectors"]
     changed: dict[str, Any] = (
-        {
-            "connectors": configured
-            | {
-                "projects": {"crypto": configured["projects"]["crypto"]},
-                "anchor": {"claims": {"crypto": list(CLAIMS["crypto"])}},
-            }
-        }
+        {"connectors": configured | {"projects": ["crypto"]}}
         if change == "lattice removed"
         else {"connectors": None}
     )
@@ -663,8 +661,7 @@ async def test_a_project_dropped_from_the_site_loses_its_connector(site: Site) -
         await bootstrapped(site, first)
     (dropped,) = of(site, "lattice")
     fewer = connector_settings(site)
-    del fewer["connectors"]["projects"]["lattice"]
-    del fewer["connectors"]["anchor"]["claims"]["lattice"]
+    fewer["connectors"]["projects"] = ["crypto"]
     async with serving(manager(site, found, **fewer)) as second:
         await eventually(lambda: connected(site, "crypto"))
         assert await site.ask(second, "stop") is None
@@ -1111,6 +1108,7 @@ async def test_a_wait_is_backed_off_as_an_attempt_is_and_said_once(site: Site) -
         say=said.append,
     )
     sandboxes.allowed = lambda: None
+    sandboxes.managed = read_records(site)
     sandboxes.directory("crypto")  # as the watch makes it
     recovery = sandboxes.recovery["crypto"]
     waits: list[int] = []
@@ -1382,8 +1380,7 @@ async def test_a_dropped_projects_refused_unbind_is_said_once_and_left(
         await bootstrapped(site, first)
     (dropped,) = of(site, "lattice")
     fewer = connector_settings(site)
-    del fewer["connectors"]["projects"]["lattice"]
-    del fewer["connectors"]["anchor"]["claims"]["lattice"]
+    fewer["connectors"]["projects"] = ["crypto"]
     refusing = RefusingUnbindWorker(two_projects(site))
     async with serving(manager(site, refusing, **fewer)):
         await eventually(lambda: dropped not in connectors(site), timeout=SHORT)
@@ -1425,7 +1422,13 @@ def unserved(site: Site, found: Worker) -> ConnectorSandboxes:
         read=found.read,
     )
     sandboxes.allowed = lambda: None
+    sandboxes.managed = read_records(site)
     return sandboxes
+
+
+def read_records(site: Site) -> ManagedConnectors:
+    """The managed connectors, as the manager's read of control gives them."""
+    return ManagedConnectors.model_validate(site.control.managed)
 
 
 async def test_a_wait_for_the_worker_is_noted_so_that_the_managers_alert_fires(

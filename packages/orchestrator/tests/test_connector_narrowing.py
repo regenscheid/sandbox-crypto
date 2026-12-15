@@ -37,6 +37,7 @@ from .loop_harness import PROJECT, SESSION, Harness, Reply, call
 from .loop_harness import gateway as gateway
 from .loop_harness import harness as harness
 from .loop_harness import worker as worker
+from .managed_support import managed
 from .scripted import ToolCall
 from .test_delegation import (
     children,
@@ -376,8 +377,9 @@ async def test_a_project_without_a_connector_sandbox_is_told_why(
     root_script = [Reply(calls=[call("delegate", task="Search ePrint.")]), wait(), Reply("Done.")]
     delegating.gateway.routed = {"Search ePrint.": [*submitted(DONE, "Done.")]}
     async with serving(delegating, *root_script) as service:
+        named = {PROJECT: (PORTAL, WEB)} if reason == "policy" else {}
         service.harness.mcp = ConnectorAccess(
-            cast(HostLoops, None), hub, (PORTAL, WEB), configured={PROJECT: (PORTAL, WEB)}
+            cast(HostLoops, None), hub, managed((PORTAL, WEB), named)
         )
         found = await ended(delegating, 2)
     await hub.close()

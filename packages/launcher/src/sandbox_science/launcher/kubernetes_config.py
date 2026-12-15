@@ -1017,11 +1017,11 @@ class Connectors(Model):
         return self
 
 
-def anchor_digest(namespace: str, workspace: str, project: str) -> str:
-    """The 10 hex digits that name a connector project's anchor claims: of the bundle's
-    namespace, the OpenShell workspace and the project together, so that two instances
+def anchor_digest(namespace: str, workspace: str, slot: int) -> str:
+    """The 10 hex digits that name an anchor slot's claims (MC-28): of the bundle's
+    namespace, the OpenShell workspace and the slot together, so that two instances
     sharing a sandbox namespace never name the same claim."""
-    return hashlib.sha256(f"{namespace}\n{workspace}\n{project}".encode()).hexdigest()[:10]
+    return hashlib.sha256(f"{namespace}\n{workspace}\n{slot}".encode()).hexdigest()[:10]
 
 
 class BundleConfig(Model):
@@ -1129,14 +1129,6 @@ class BundleConfig(Model):
             raise _rule("mcp_direct names more connector projects than connectors.max allows")
         anchor = self.connectors.anchor
         if anchor is not None:
-            digests = [
-                anchor_digest(self.namespace, anchor.openshell_workspace, project)
-                for project in direct.named()
-            ]
-            if len(set(digests)) != len(digests):
-                raise _rule(
-                    "two connector projects' anchor claims would have the same name: rename one"
-                )
             volumes = self.runtime_manager.volumes
             workspace = volumes.openshell_workspace if volumes is not None else None
             if workspace is not None and workspace != anchor.openshell_workspace:

@@ -60,7 +60,6 @@ from sandbox_science.orchestrator.confinement.host import HostLoops
 from sandbox_science.orchestrator.confinement.listings import WorkerListings
 from sandbox_science.orchestrator.confinement.server import (
     ConnectorAccessSettings,
-    ConnectorProject,
     ControlSettings,
     DirectAccessSettings,
     create_app,
@@ -109,6 +108,7 @@ from sandbox_science.policy_middleware.mcp import ToolListings
 from sandbox_science.policy_middleware.store import PolicyStore
 from sandbox_science.testing import FakeClock, eventually
 
+from .managed_support import assign, managed
 from .test_mcp_direct import PLACEHOLDER, ROOT, WITHHELD, Gateway, mcp_server
 from .test_mcp_direct import READ_TOOL as READ_TOOL
 from .test_mcp_direct import SERVER as SERVER
@@ -1396,7 +1396,7 @@ async def test_each_project_is_offered_the_servers_registered_for_its_connector(
         "none": (),
     }
     access = ConnectorAccess(
-        cast(HostLoops, None), hub, ("papers", SERVER, "patents"), configured=configured
+        cast(HostLoops, None), hub, managed(("papers", SERVER, "patents"), configured)
     )
     assert access.served("crypto") == ("papers", SERVER)
     offer = access.offer("crypto")
@@ -1441,24 +1441,16 @@ def control_settings(tmp_path: Path, **options: Any) -> ControlSettings:
 
 
 def connector_settings(tmp_path: Path, listen: str = "127.0.0.1:8203") -> dict[str, Any]:
-    projects = {}
+    """Each project registered with the server, which the managed records in control's
+    store assign to it (MC-26)."""
+    directory = tmp_path / "connectors"
     for project in PROJECTS:
-        path = tmp_path / f"{project}.connector.json"
+        path = directory / project / "registration.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
         register(path, TOKENS[project])
-        projects[project] = ConnectorProject(registration_file=path, servers=(SERVER,))
-    return {
-        "connectors": ConnectorAccessSettings(listen=listen, servers=(SERVER,), projects=projects)
-    }
-
-
-def elsewhere(tmp_path: Path) -> dict[str, Any]:
-    """Connector settings whose crypto names a server the deployment does not."""
-    found = connector_settings(tmp_path)["connectors"]
-    projects = dict(found.projects)
-    projects["crypto"] = ConnectorProject(
-        registration_file=projects["crypto"].registration_file, servers=(SERVER, "elsewhere")
-    )
-    return {"connectors": {**found.model_dump(), "projects": projects}}
+    if not (tmp_path / "state").exists():
+        assign(tmp_path / "state", dict.fromkeys(PROJECTS, (SERVER,)))
+    return {"connectors": ConnectorAccessSettings(listen=listen, directory=directory)}
 
 
 def test_control_takes_the_direct_path_or_connectors_never_both(tmp_path: Path) -> None:
@@ -1469,16 +1461,14 @@ def test_control_takes_the_direct_path_or_connectors_never_both(tmp_path: Path) 
     connectors = connector_settings(tmp_path)
     found = control_settings(tmp_path, **connectors).connectors
     assert found is not None
-    assert set(found.projects) == set(PROJECTS)
+    assert found.directory == tmp_path / "connectors"
     canaries = {"servers": [SERVER], "project": "crypto", "interval": 300}
     for options, says in (
         ({**connectors, "direct": direct}, "one path"),
         ({**connectors, "canaries": canaries}, "one path"),
-        ({**connectors, "projects": ("crypto",)}, "control's projects"),
         (connector_settings(tmp_path, "127.0.0.1:8202"), "port of its own"),
         (connector_settings(tmp_path, "127.0.0.1:8444"), "port of its own"),
         (connector_settings(tmp_path, "10.0.0.1:8445"), "requires TLS"),
-        (elsewhere(tmp_path), "the deployment does not name"),
     ):
         with pytest.raises(ValidationError, match=says):
             control_settings(tmp_path, **options)
@@ -1589,8 +1579,7 @@ async def test_the_host_launchers_fence_closes_a_torn_down_projects_quiet_connec
             **connectors,
         )
         files = {
-            project: entry.registration_file
-            for project, entry in connectors["connectors"].projects.items()
+            project: tmp_path / "connectors" / project / "registration.json" for project in PROJECTS
         }
         async with TestClient(TestServer(create_app(settings))) as client:
             session = aiohttp.ClientSession()

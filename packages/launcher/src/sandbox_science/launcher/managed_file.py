@@ -7,8 +7,9 @@ owned by one file: ``launcher`` on a host, which ``up`` applies through ``sandbo
 managed apply``, and ``site`` in Kubernetes, which the site generator writes into control's
 Secret and control applies at each start. The servers keep the configuration's provider,
 adopted, and their credential is ``external``: the operator's file or Secret registers it.
-Nothing reads the records to serve a run yet (lane M2), so a refusal is said and the
-deployment starts as before.
+Control and the owners of connector sandboxes follow the records (lane M2), so a refused
+apply leaves the deployment's connectors as the records were; it is said and the
+deployment starts all the same.
 """
 
 from __future__ import annotations

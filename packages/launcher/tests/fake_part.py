@@ -36,6 +36,12 @@ project to file) names another, and each server's classification revision from
 ``FAKE_JOURNAL.classifications`` (JSON, project to server to ``{"revision",
 "classification"}``), none by default.
 
+The harness's ``managed apply`` keeps what the file gives the owners of connector
+sandboxes in ``FAKE_JOURNAL.managed.json``, the shape of control's ``GET
+/managed/connectors`` (docs/specs/managed-connectors-and-skills.md, MC-25), which control
+answers from that file, read at each request, so that a test that rewrites it plays a
+change of the records.
+
 The run service and the workspace note ``LEAK_CHECK`` and ``PASSED_ON`` when they see
 them.
 """
@@ -241,6 +247,16 @@ def worker_api(settings: dict[str, Any]) -> type[BaseHTTPRequestHandler]:
 class ControlHealth(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         data = b'{"ready": true, "runtime_connected": false}'
+        if self.path == "/managed/connectors":
+            # The managed connectors, for the launcher's fence token alone.
+            found = Path(os.environ["FAKE_JOURNAL"] + ".managed.json")
+            authorized = self.headers.get("Authorization", "").startswith("Bearer ")
+            if not authorized or not found.exists():
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            data = found.read_bytes()
         self.send_response(200)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
@@ -368,7 +384,23 @@ match (name, args[:2]):
             print(json.dumps({"source": option("--source"), "pinned": imported, "changes": None}))
     case ("sandbox-science-harness", ["managed", "apply"]):
         # up's apply of its config as the file launcher (MC-50), which names its label.
-        note(f"managed apply {tomllib.loads(Path(args[2]).read_text())['label']}")
+        applied = tomllib.loads(Path(args[2]).read_text())
+        note(f"managed apply {applied['label']}")
+        servers = {
+            server: {
+                "url": entry.get("url"),
+                "headers": entry.get("headers") or {},
+                "provider": entry.get("provider"),
+            }
+            for server, entry in applied.get("servers", {}).items()
+        }
+        projects = {
+            project: entry.get("servers", [])
+            for project, entry in applied.get("projects", {}).items()
+            if entry.get("connectors", True)
+        }
+        managed = {"revision": 1, "servers": servers, "projects": projects}
+        Path(os.environ["FAKE_JOURNAL"] + ".managed.json").write_text(json.dumps(managed))
         print(json.dumps({"label": "launcher", "applied": True}))
     case ("sandbox-science-control", ["--settings", *_]):
         for seen in ("LEAK_CHECK", "PASSED_ON"):

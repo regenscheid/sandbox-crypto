@@ -18,6 +18,7 @@ from aiohttp import web
 from aiohttp.test_utils import BaseTestServer, TestServer
 from pydantic import ValidationError
 
+from sandbox_science.contracts.managed_connectors import Reason
 from sandbox_science.orchestrator.confinement.connector_access import ConnectorAccess
 from sandbox_science.orchestrator.confinement.connector_hub import ConnectorHub
 from sandbox_science.orchestrator.confinement.credentials import (
@@ -33,7 +34,6 @@ from sandbox_science.orchestrator.confinement.credentials import (
 )
 from sandbox_science.orchestrator.confinement.server import (
     ConnectorAccessSettings,
-    ConnectorProject,
     ControlSettings,
     create_app,
     private_token,
@@ -47,6 +47,7 @@ from sandbox_science.orchestrator.confinement.transport import (
 )
 from sandbox_science.testing import eventually
 
+from .managed_support import assign, managed
 from .test_confinement_control import TOKEN, private
 from .test_confinement_tls import certificates, settings, worker_ready
 
@@ -480,27 +481,35 @@ THIRD = "c" * 32
 
 
 def connector_files(directory: Path) -> dict[str, ConnectorFiles]:
-    memory = directory / "memory"
     return {
-        project: ConnectorFiles(
-            memory / f"connector-{project}.json", memory / f"connector-{project}.token", SERVERS
-        )
-        for project in CONNECTOR_PROJECTS
+        project: ConnectorFiles.of(directory / "memory", project) for project in CONNECTOR_PROJECTS
     }
+
+
+def assigned(project: str) -> tuple[str, ...] | None:
+    """The servers the managed records give each connector project: both of them."""
+    return SERVERS if project in CONNECTOR_PROJECTS else None
 
 
 def connector_credentials(directory: Path) -> ConnectorCredentials:
     """A started issuer; a second call on the same directory is a control restart."""
     issuer = ConnectorCredentials(
-        directory / "state" / CONNECTOR_JOURNAL, connector_files(directory)
+        directory / "state" / CONNECTOR_JOURNAL,
+        directory / "memory",
+        (*CONNECTOR_PROJECTS, "unnamed"),
+        assigned,
     )
     issuer.start()
     return issuer
 
 
 def registered(directory: Path, project: str) -> dict[str, object] | None:
+    """The project's registration, its token's digest and servers."""
     path = connector_files(directory)[project].registration
-    return json.loads(path.read_text()) if path.exists() else None
+    if not path.exists():
+        return None
+    found = json.loads(path.read_text())
+    return {key: found[key] for key in ("token_sha256", "servers")}
 
 
 def digest(token: str | None) -> str | None:
@@ -624,7 +633,7 @@ def test_a_fenced_project_is_one_whose_connector_is_down(tmp_path: Path) -> None
     issuer.issue(FIRST, "crypto", ("papers",))  # the connector's token
     issuer.unregister(SECOND, "crypto")  # the fence
     hub = ConnectorHub({"crypto": files.registration}, image_revision="r")
-    access = ConnectorAccess(cast(Any, None), hub, SERVERS, configured={"crypto": ("papers",)})
+    access = ConnectorAccess(cast(Any, None), hub, managed(SERVERS, {"crypto": ("papers",)}))
     assert access.served("crypto") == ("papers",), access.withheld("crypto")
     assert access.withheld("crypto") is None
     # Left out by its policy, registered with no server: told so.
@@ -651,6 +660,33 @@ def test_control_start_unregisters_every_connector_project(tmp_path: Path) -> No
     }
 
 
+def test_a_registration_says_why_the_owner_left_each_other_server_out(tmp_path: Path) -> None:
+    """MC-15: the manager's request names, beside the servers it serves, why it left out
+    each other server the records assign to the project, and the policy revision it
+    compiled against; control keeps them in the registration, and refuses a request that
+    names a server the records do not assign, or one both served and left out."""
+    issuer = connector_credentials(tmp_path)
+    revision = "sha256:" + "1" * 64
+    issued = issuer.issue(FIRST, "crypto", ("papers",), {"eprint": "awaiting_policy"}, revision)
+    path = connector_files(tmp_path)["crypto"].registration
+    found = json.loads(path.read_text())
+    assert (found["left_out"], found["policy"]) == ({"eprint": "awaiting_policy"}, revision)
+    again = issuer.issue(FIRST, "crypto", ("papers",), {"eprint": "awaiting_policy"}, revision)
+    assert again == issued
+    lefts: tuple[dict[str, Reason], ...] = (
+        {"elsewhere": "awaiting_ceiling"},
+        {"papers": "awaiting_policy"},
+    )
+    for left in lefts:
+        with pytest.raises(CredentialsError) as refused:
+            issuer.issue(SECOND, "crypto", ("papers",), left, revision)
+        assert refused.value.kind == "invalid_request"
+    # A replay that names other reasons is another request.
+    with pytest.raises(CredentialsError) as other:
+        issuer.issue(FIRST, "crypto", ("papers",), {"eprint": "refused_floor"}, revision)
+    assert other.value.kind == "invalid_request"
+
+
 def test_a_changed_registration_ends_the_replay_of_its_token(tmp_path: Path) -> None:
     issuer = connector_credentials(tmp_path)
     issuer.issue(FIRST, "crypto", ("papers",))
@@ -661,7 +697,8 @@ def test_a_changed_registration_ends_the_replay_of_its_token(tmp_path: Path) -> 
 
 
 @pytest.mark.parametrize(
-    ("project", "servers"), [("other", ()), ("crypto", ("elsewhere",)), ("crypto", ("papers",) * 2)]
+    ("project", "servers"),
+    [("other", ()), ("unnamed", ()), ("crypto", ("elsewhere",)), ("crypto", ("papers",) * 2)],
 )
 def test_a_connector_request_names_a_project_and_servers_control_issues_for(
     tmp_path: Path, project: str, servers: tuple[str, ...]
@@ -673,21 +710,24 @@ def test_a_connector_request_names_a_project_and_servers_control_issues_for(
     assert registered(tmp_path, "crypto") is None
 
 
-def connector_control(directory: Path, worker: str, port: int, listen: int) -> ControlSettings:
-    files = connector_files(directory)
-    projects = {
-        project: ConnectorProject(
-            registration_file=found.registration, token_file=found.token, servers=SERVERS
-        )
-        for project, found in files.items()
-    }
+def connector_control(
+    directory: Path,
+    worker: str,
+    port: int,
+    listen: int,
+    servers: tuple[str, ...] = SERVERS,
+    projects: tuple[str, ...] = CONNECTOR_PROJECTS,
+) -> ControlSettings:
+    """Control issuing connector tokens, the managed records in its store giving each
+    project ``servers`` (MC-25)."""
+    assign(directory / "state", dict.fromkeys(projects, servers))
     return configured(
         directory,
         worker,
         port,
-        projects=CONNECTOR_PROJECTS,
+        projects=projects,
         connectors=ConnectorAccessSettings(
-            listen=f"127.0.0.1:{listen}", servers=SERVERS, projects=projects
+            listen=f"127.0.0.1:{listen}", directory=directory / "memory", issued=True
         ),
     )
 
@@ -718,7 +758,7 @@ async def test_the_manager_listener_issues_connector_tokens_never_409(
     async with TestServer(worker) as backend:
         configured_settings = connector_control(tmp_path, str(backend.make_url("")), port, listen)
         stale = connector_files(tmp_path)["crypto"]
-        stale.registration.parent.mkdir(mode=0o700)
+        stale.registration.parent.mkdir(mode=0o700, parents=True)
         private(stale.registration, json.dumps({"token_sha256": "0" * 64, "servers": ["papers"]}))
         app = create_app(configured_settings)
         async with TestServer(app), aiohttp.ClientSession() as client:
@@ -833,36 +873,23 @@ async def test_without_connector_token_files_control_issues_no_connector_token(
         assert (await ask_connector(client, manager, body))[0] in (404, 405)
 
 
-def test_control_issues_every_connector_projects_token_or_none(tmp_path: Path) -> None:
-    files = connector_files(tmp_path)
-    mixed = {
-        "crypto": ConnectorProject(
-            registration_file=files["crypto"].registration,
-            token_file=files["crypto"].token,
-            servers=SERVERS,
-        ),
-        "lattice": ConnectorProject(
-            registration_file=files["lattice"].registration, servers=SERVERS
-        ),
-    }
-    connectors = ConnectorAccessSettings(listen="127.0.0.1:8445", servers=SERVERS, projects=mixed)
-    with pytest.raises(ValidationError, match="every connector project's token"):
+def test_control_issues_connector_tokens_through_the_manager_listener_alone(
+    tmp_path: Path,
+) -> None:
+    issued = ConnectorAccessSettings(
+        listen="127.0.0.1:8445", directory=tmp_path / "memory", issued=True
+    )
+    with pytest.raises(ValidationError, match="manager_token_sha256_file"):
+        settings(tmp_path, "http://unused.invalid", projects=CONNECTOR_PROJECTS, connectors=issued)
+    fence = private(tmp_path / "fence.sha256", "0" * 64)
+    with pytest.raises(ValidationError, match="registers its connectors"):
         configured(
             tmp_path,
             "http://unused.invalid",
             8444,
             projects=CONNECTOR_PROJECTS,
-            connectors=connectors,
-        )
-    hosted = {"crypto": mixed["crypto"]}
-    with pytest.raises(ValidationError, match="every connector project's token"):
-        settings(
-            tmp_path,
-            "http://unused.invalid",
-            projects=CONNECTOR_PROJECTS,
-            connectors=ConnectorAccessSettings(
-                listen="127.0.0.1:8445", servers=SERVERS, projects=hosted
-            ),
+            connectors=issued,
+            fence_token_sha256_file=fence,
         )
 
 
@@ -878,25 +905,11 @@ async def test_a_project_with_many_servers_gets_its_connector_token(
     many servers as a project may have is answered, where the runtime's route keeps its
     own bound."""
     port, listen = unused_tcp_port_factory(), unused_tcp_port_factory()
-    memory = tmp_path / "memory"
-    projects = {
-        "crypto": ConnectorProject(
-            registration_file=memory / "connector-crypto.json",
-            token_file=memory / "connector-crypto.token",
-            servers=MANY_SERVERS,
-        )
-    }
     worker = web.Application()
     worker.router.add_get("/v1/ready", worker_ready)
     async with TestServer(worker) as backend:
-        configured_settings = configured(
-            tmp_path,
-            str(backend.make_url("")),
-            port,
-            projects=("crypto",),
-            connectors=ConnectorAccessSettings(
-                listen=f"127.0.0.1:{listen}", servers=MANY_SERVERS, projects=projects
-            ),
+        configured_settings = connector_control(
+            tmp_path, str(backend.make_url("")), port, listen, MANY_SERVERS, ("crypto",)
         )
         async with TestServer(create_app(configured_settings)), aiohttp.ClientSession() as client:
             manager = f"http://127.0.0.1:{port}"

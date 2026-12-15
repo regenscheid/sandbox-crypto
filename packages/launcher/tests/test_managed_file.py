@@ -26,6 +26,7 @@ from sandbox_science.orchestrator.control import ControlStore, migrations
 from sandbox_science.orchestrator.control.store import store_path
 from sandbox_science.orchestrator.documents import USER
 from sandbox_science.orchestrator.managed import ManagedRecords, Server, apply, load
+from sandbox_science.orchestrator.managed.connectors import view
 from sandbox_science.orchestrator.managed.declared import apply_at_start
 from sandbox_science.orchestrator.skills import SkillStore, from_archive, snapshot
 
@@ -61,27 +62,36 @@ def _records(state: Path) -> dict[tuple[str, str], Any]:
 
 
 def test_control_starts_with_the_sites_mcp_direct_as_file_owned_records(tmp_path):
-    """F14: the same projects, servers and provider as control's and the manager's
-    settings, owned by the file ``site``, each credential ``external``."""
+    """F14, and what control then serves by (MC-26): the same projects, servers, provider
+    and purposes as the site's ``[mcp_direct]``, owned by the file ``site``, each credential
+    ``external``, which control's view of the records gives its runs and the owners."""
     output = generate(tmp_path, direct=True, connectors=CONNECTORS)
     secrets = output / "secrets/control"
     control = ControlSettings.model_validate_json((secrets / "control.json").read_text())
     assert str(control.managed_file) == f"/private/{MANAGED_FILE}"
-    connectors = control.connectors
-    assert connectors is not None
+    bundle = load_bundle(tmp_path / "inputs/bundle.toml")
+    direct = bundle.mcp_direct
+    assert direct is not None
     made = apply_at_start(tmp_path / "state", secrets / MANAGED_FILE)
     assert made is not None
     records = _records(tmp_path / "state")
     assert {r.owner for r in records.values()} == {"file:site"}
-    assert {name for kind, name in records if kind == "project"} == set(connectors.projects)
-    assert {name for kind, name in records if kind == "server"} == set(connectors.servers)
-    for project, entry in connectors.projects.items():
-        assigned = {name.partition("/")[2] for kind, name in records if kind == "assignment"}
-        assert {n for k, n in records if k == "assignment" and n.startswith(f"{project}/")}
-        assert assigned == set(entry.servers)
+    store = ControlStore(store_path(tmp_path / "state"))
+    try:
+        found = view(store, control.projects)
+    finally:
+        store.close()
+    assert found.served.projects == {
+        project: bundle.connector_servers(project) for project in bundle.connector_projects()
+    }
+    assert set(found.servers) == set(direct.servers)
+    assert found.about == dict(direct.about)
+    assert found.shown is None
+    served = found.served.servers["crypto-research-mcp"]
+    assert served.provider == "crypto-research-mcp"  # the bundle's provider, adopted
+    assert served.headers == dict(direct.servers["crypto-research-mcp"].credentials)
     server = cast(Server, records["server", "crypto-research-mcp"].body)
-    assert server.provider == "crypto-research-mcp"  # the bundle's provider, adopted
-    assert server.about == connectors.about["crypto-research-mcp"]
+    assert server.about == direct.about["crypto-research-mcp"]
     credential = records["credential", "crypto-research-mcp"]
     assert (credential.state, credential.body.keys) == ("external", ("CF_ACCESS_CLIENT_ID",))
     # Control's next start changes nothing.

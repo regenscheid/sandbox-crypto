@@ -22,13 +22,14 @@ import os
 import secrets
 import stat
 import tempfile
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Final, Literal
 
 from pydantic import Field, StringConstraints, field_validator
 
+from sandbox_science.contracts.managed_connectors import Reason
 from sandbox_science.contracts.model import Contract, Identifier, Sha256, StrictContract
 
 JOURNAL: Final = "runtime-credentials.json"
@@ -36,9 +37,13 @@ JOURNAL: Final = "runtime-credentials.json"
 CONNECTOR_JOURNAL: Final = "connector-credentials.json"
 """The connector projects' issue journal's name in control's state directory."""
 MAX_REQUEST_BYTES: Final = 1024
-MAX_CONNECTOR_REQUEST_BYTES: Final = 8 * 1024
-"""A connector token request's bound: its request ID, a project of up to 128 characters and
-up to 64 servers of up to 63 characters each, about 4.5 KiB of JSON, with room."""
+MAX_CONNECTOR_REQUEST_BYTES: Final = 16 * 1024
+"""A connector token request's bound: its request ID, a project of up to 128 characters,
+up to 64 servers of up to 63 characters each and as many left out with their reasons, and
+a policy revision, about 11 KiB of JSON, with room."""
+REGISTRATION: Final = "registration.json"
+"""A connector project's registration, in its directory under ``connectors.directory``."""
+CONNECTOR_TOKEN: Final = "connector.token"  # noqa: S105 - the token file's name, not a token
 MAX_JOURNAL_BYTES: Final = 16 * 1024 * 1024
 KEPT_ISSUES: Final = 256
 """The journal keeps the latest issues only: the latest is what replays, and the window
@@ -235,11 +240,15 @@ class ConnectorCredentialsRequest(StrictContract):
     """The manager's journaled request for one project's connector token (CS-10): the
     project, and the servers its connector serves, which control registers beside the
     token's SHA-256; none for a project its policy leaves with no server, which is
-    registered with none and gets no token."""
+    registered with none and gets no token. Beside them, why it left out each other
+    server the records assign to the project, and the policy revision it compiled against
+    (MC-15)."""
 
     request: RequestId
     project: Identifier
     servers: tuple[Identifier, ...] = Field(default=(), max_length=64)
+    left_out: dict[Identifier, Reason] = Field(default_factory=dict[str, Reason], max_length=64)
+    policy: str | None = Field(default=None, pattern=r"^sha256:[0-9a-f]{64}$")
 
     @field_validator("servers")
     @classmethod
@@ -274,6 +283,8 @@ class ConnectorIssue(Contract):
     state: Literal["revoked", "issued", "superseded", "unregistered"]
     servers: tuple[Identifier, ...] = ()
     token_sha256: Sha256 | None = None
+    left_out: dict[Identifier, Reason] = Field(default_factory=dict[str, Reason])
+    policy: str | None = None
 
 
 class ConnectorJournal(Contract):
@@ -284,12 +295,15 @@ class ConnectorJournal(Contract):
 
 @dataclass(frozen=True)
 class ConnectorFiles:
-    """Where a project's connector registration and token are, and the servers the
-    deployment's config names for it, the most a registration may name."""
+    """Where a project's connector registration and token are: in its own directory under
+    one directory of control's memory volume, named by the project (MC-26)."""
 
     registration: Path
     token: Path
-    servers: tuple[str, ...]
+
+    @classmethod
+    def of(cls, directory: Path, project: str) -> ConnectorFiles:
+        return cls(directory / project / REGISTRATION, directory / project / CONNECTOR_TOKEN)
 
 
 class ConnectorCredentials:
@@ -308,12 +322,17 @@ class ConnectorCredentials:
     def __init__(
         self,
         journal: Path,
-        projects: Mapping[str, ConnectorFiles],
+        directory: Path,
+        projects: Collection[str],
+        assigned: Callable[[str], tuple[str, ...] | None],
         *,
         entropy: Callable[[int], bytes] = secrets.token_bytes,
     ) -> None:
         self._journal_file = journal
-        self._projects = dict(projects)
+        self._projects = {project: ConnectorFiles.of(directory, project) for project in projects}
+        self._assigned = assigned
+        """The servers the managed records give a connector project's owner, or None for a
+        project that is not one (MC-25): the most a registration may name."""
         self._entropy = entropy
         self._journal = ConnectorJournal()
 
@@ -336,8 +355,17 @@ class ConnectorCredentials:
         if superseded:
             self._save(self._journal.projects | superseded)
 
-    def issue(self, request: str, project: str, servers: tuple[str, ...]) -> ConnectorIssued:
-        """Replay the project's latest issue, refuse an older one, or mint its next token."""
+    def issue(
+        self,
+        request: str,
+        project: str,
+        servers: tuple[str, ...],
+        left_out: Mapping[str, Reason] | None = None,
+        policy: str | None = None,
+    ) -> ConnectorIssued:
+        """Replay the project's latest issue, refuse an older one, or mint its next token.
+        The servers, and those left out, must be the ones the managed records assign to the
+        connector project now: an owner never registers more (MC-25)."""
         files = self._projects.get(project)
         if files is None:
             raise CredentialsError(
@@ -345,16 +373,23 @@ class ConnectorCredentials:
             )
         if len(set(servers)) != len(servers):
             raise CredentialsError("invalid_request", "a connector request names each server once")
-        unknown = sorted(set(servers) - set(files.servers))
-        if unknown:
+        left: dict[str, Reason] = dict(left_out or {})
+        assigned = self._assigned(project)
+        if assigned is None:
+            raise CredentialsError(
+                "invalid_request", f"the managed records make {project} no connector project"
+            )
+        unknown = sorted((set(servers) | set(left)) - set(assigned))
+        if unknown or set(servers) & set(left):
             raise CredentialsError(
                 "invalid_request",
-                f"servers the deployment does not name for {project}: {', '.join(unknown)}"[:500],
+                f"servers the records do not assign to {project}, or named twice: "
+                f"{', '.join(unknown)}"[:500],
             )
         issues = self._journal.projects.get(project, ())
         latest = issues[-1] if issues else None
         if latest is not None and latest.request == request and latest.state == "issued":
-            if latest.servers != servers:
+            if (latest.servers, latest.left_out, latest.policy) != (servers, left, policy):
                 raise CredentialsError("invalid_request", "the request named other servers")
             current = self._current(project, files, latest)
             if current is not None:
@@ -371,17 +406,27 @@ class ConnectorCredentials:
             self._save(self._journal.projects | {project: issues})
         token = self._entropy(32).hex() if servers else None
         digest = _digest(token) if token is not None else None
+        files.registration.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         # A crash before the journal write leaves this request revoked, and control's
         # restart unregisters the project, so this token is never handed out later.
         if token is not None:
             _publish(files.token, token.encode() + b"\n")
         else:
             files.token.unlink(missing_ok=True)
-        registration = ConnectorRegistrationFile(token_sha256=digest, servers=servers)
+        registration = ConnectorRegistrationFile(
+            token_sha256=digest, servers=servers, left_out=left, policy=policy
+        )
         _publish(files.registration, registration.model_dump_json().encode() + b"\n")
         self._replace(
             project,
-            ConnectorIssue(request=request, state="issued", servers=servers, token_sha256=digest),
+            ConnectorIssue(
+                request=request,
+                state="issued",
+                servers=servers,
+                token_sha256=digest,
+                left_out=left,
+                policy=policy,
+            ),
         )
         return ConnectorIssued(project=project, token=token)
 
@@ -425,7 +470,11 @@ class ConnectorCredentials:
             token = _private_text(files.token, 258) if latest.token_sha256 is not None else None
         except ValueError:
             return None
-        if registered.token_sha256 != latest.token_sha256 or registered.servers != latest.servers:
+        if (registered.token_sha256, registered.servers, registered.left_out) != (
+            latest.token_sha256,
+            latest.servers,
+            latest.left_out,
+        ):
             return None
         if latest.token_sha256 is None:
             return ConnectorIssued(project=project)
@@ -451,3 +500,5 @@ class ConnectorRegistrationFile(Contract):
 
     token_sha256: Sha256 | None = None
     servers: tuple[Identifier, ...] = ()
+    left_out: dict[Identifier, Reason] = Field(default_factory=dict[str, Reason])
+    policy: str | None = None

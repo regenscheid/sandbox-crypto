@@ -2,8 +2,8 @@
 """Managed connectors and skills (docs/specs/managed-connectors-and-skills.md): the
 servers, credentials, connector projects, assignments and skill sources that the web app,
 the operator's CLI and a declarative file add, as records in the control store, written
-only through these operations. Nothing reads them to serve a run yet: the owners still
-take the deployment's configuration (lane M2)."""
+only through these operations. Control serves runs by them, and the owners of connector
+sandboxes follow them at each poll (``connectors``, lane M2)."""
 
 from .declared import ManagedFile, Plan, Step, apply, load, plan
 from .records import (

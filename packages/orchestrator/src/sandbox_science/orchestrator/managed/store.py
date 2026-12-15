@@ -7,8 +7,8 @@ Each change names the revision it read (``expected``, 0 for a record never made)
 one store transaction with its event; a refusal by a check is an event too, written on
 its own. A removed record stays as a tombstone with its last revision (MC-3). A record a
 file owns changes only by that file's apply, until it is detached (MC-8). The states are
-computed, never set (MC-15): what the owners report is lane M2's, so a state that needs
-their report is ``unknown`` here.
+computed, never set (MC-15): what the owners report is control's status
+(``GET /mcp-status``, lane M2), so a state that needs their report is ``unknown`` here.
 """
 
 from __future__ import annotations
@@ -541,7 +541,8 @@ def state(db: sqlite3.Connection, kind: str, name: str, status: str, body: Body)
     ``awaiting_credential`` (a ``headers`` or ``bearer`` server whose credential is not
     applied or the operator's), ``awaiting_connection`` (an ``oauth`` server: connections
     are lane M7's), ``disabled`` or ``removed``; a credential its own state; anything else
-    ``unknown`` until its owner reports it (lane M2: ``awaiting_policy``, ``served``…)."""
+    ``unknown``: the owners' reasons (``awaiting_policy``, ``served``…) are control's
+    status's, per project (lane M2)."""
     if status != "active":
         return status
     if isinstance(body, Credential):

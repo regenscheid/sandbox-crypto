@@ -263,9 +263,9 @@ def apply(
 
 
 def apply_at_start(state_dir: Path, path: Path) -> Plan | None:
-    """Control's apply of the site's file at each start (MC-50). Nothing reads the records
-    to serve a run yet (lane M2), so a refusal, or any trouble of the store's, is logged
-    and control starts as before."""
+    """Control's apply of the site's file at each start (MC-50). A refusal, or any trouble
+    of the store's, leaves the records as they were, which control and the owners follow
+    (MC-25, MC-26): it is logged, and control starts all the same."""
     control = ControlStore(store_path(state_dir))
     try:
         found, digest = load(path)
