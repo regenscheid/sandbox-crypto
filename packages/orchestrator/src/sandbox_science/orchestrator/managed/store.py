@@ -1,0 +1,519 @@
+# SPDX-License-Identifier: MIT
+"""The managed-records operations (docs/specs/managed-connectors-and-skills.md, MC-3 to
+MC-8, MC-43 to MC-45): the one module the web app, the CLI and a declarative file all
+write through, so that each change is checked, written and audited the same way.
+
+Each change names the revision it read (``expected``, 0 for a record never made) and is
+one store transaction with its event; a refusal by a check is an event too, written on
+its own. A removed record stays as a tombstone with its last revision (MC-3). A record a
+file owns changes only by that file's apply, until it is detached (MC-8). The states are
+computed, never set (MC-15): what the owners report is lane M2's, so a state that needs
+their report is ``unknown`` here.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import sqlite3
+from collections.abc import Callable, Mapping
+from datetime import UTC, datetime
+from typing import Final
+
+from pydantic import ValidationError
+
+from sandbox_science.orchestrator.control import ControlError, ControlStore
+from sandbox_science.orchestrator.control.errors import (
+    CONFLICT,
+    INTERNAL,
+    INVALID_REQUEST,
+    NOT_FOUND,
+    POLICY_DENIED,
+)
+
+from .records import (
+    BODIES,
+    INTERACTIVE,
+    MAX_PROJECTS,
+    MAX_SERVERS,
+    MAX_SOURCES,
+    NAMES,
+    Actor,
+    Assignment,
+    Body,
+    Credential,
+    Event,
+    Kind,
+    Project,
+    Record,
+    Server,
+    Status,
+)
+
+_log = logging.getLogger(__name__)
+
+_REFUSALS: Final = (INVALID_REQUEST, NOT_FOUND, CONFLICT, POLICY_DENIED)
+_COUNTED: Final = {"server": MAX_SERVERS, "project": MAX_PROJECTS, "source": MAX_SOURCES}
+_INVERSE: Final = {
+    ("add", "assignment"): "remove",
+    ("remove", "assignment"): "add",
+    ("add", "project"): "remove",
+    ("remove", "project"): "add",
+    ("disable", "server"): "restore",
+    ("restore", "server"): "disable",
+}
+"""The changes undo reverses besides a change of fields (MC-44); a removal of a server, a
+source or a credential, and a credential's setting, have none."""
+_ROW: Final = (
+    "SELECT kind,name,revision,owner,status,body,detached_from,changed FROM managed_records"
+)
+
+type _Action = Callable[[sqlite3.Connection], Record]
+
+
+class ManagedRecords:
+    """The managed records and their events in one control store."""
+
+    def __init__(self, control: ControlStore) -> None:
+        self.control = control
+
+    def records(self, kind: str | None = None, *, removed: bool = False) -> list[Record]:
+        if self.control.missing:
+            return []
+        with self.control.read() as tx:
+            rows = tx.sql.execute(
+                f"{_ROW} WHERE (? IS NULL OR kind=?) AND (? OR status!='removed') "
+                "ORDER BY kind,name",
+                (kind, kind, removed),
+            ).fetchall()
+            return [_record(tx.sql, row) for row in rows]
+
+    def record(self, kind: str, name: str) -> Record:
+        with self.control.read() as tx:
+            found = row(tx.sql, kind, name)
+            if found is None:
+                raise ControlError(NOT_FOUND, f"there is no {kind} {name}")
+            return found
+
+    def applied(self, label: str) -> str | None:
+        """The SHA-256 of the file ``label`` at its last apply, which a file's record is
+        shown with (MC-8)."""
+        if self.control.missing:
+            return None
+        with self.control.read() as tx:
+            found = tx.sql.execute(
+                "SELECT json_extract(detail, '$.file') FROM managed_events WHERE kind IS NULL "
+                "AND operation='apply' AND outcome='done' AND name=? ORDER BY event_id DESC",
+                (label,),
+            ).fetchone()
+        return None if found is None else str(found[0])
+
+    def events(
+        self, *, kind: str | None = None, name: str | None = None, limit: int = 100
+    ) -> list[Event]:
+        """The events, newest first, of one record or all."""
+        if self.control.missing:
+            return []
+        with self.control.read() as tx:
+            rows = tx.sql.execute(
+                "SELECT event_id,at,actor,operation,kind,name,before,after,outcome,detail "
+                "FROM managed_events WHERE (? IS NULL OR kind=?) AND (? IS NULL OR name=?) "
+                "ORDER BY event_id DESC LIMIT ?",
+                (kind, kind, name, name, max(1, min(limit, 1000))),
+            ).fetchall()
+        return [
+            Event(
+                event=r[0],
+                at=r[1],
+                actor=Actor.model_validate_json(r[2]),
+                operation=r[3],
+                kind=r[4],
+                name=r[5],
+                before=r[6],
+                after=r[7],
+                outcome=r[8],
+                detail=json.loads(r[9]),
+            )
+            for r in rows
+        ]
+
+    def add(self, actor: Actor, kind: Kind, name: str, body: Body, *, expected: int = 0) -> Record:
+        return self._write(
+            actor, "add", kind, name, lambda db: put(db, actor, kind, name, body, expected=expected)
+        )
+
+    def change(self, actor: Actor, kind: Kind, name: str, body: Body, *, expected: int) -> Record:
+        return self._write(
+            actor, "change", kind, name,
+            lambda db: put(db, actor, kind, name, body, expected=expected, operation="change"),
+        )  # fmt: skip
+
+    def disable(self, actor: Actor, server: str, *, expected: int) -> Record:
+        return self._write(
+            actor, "disable", "server", server,
+            lambda db: status(db, actor, server, "disabled", expected=expected),
+        )  # fmt: skip
+
+    def restore(self, actor: Actor, server: str, *, expected: int) -> Record:
+        return self._write(
+            actor, "restore", "server", server,
+            lambda db: status(db, actor, server, "active", expected=expected),
+        )  # fmt: skip
+
+    def remove(self, actor: Actor, kind: Kind, name: str, *, expected: int) -> Record:
+        return self._write(
+            actor, "remove", kind, name, lambda db: remove(db, actor, kind, name, expected=expected)
+        )
+
+    def detach(self, actor: Actor, kind: Kind, name: str, *, expected: int) -> Record:
+        """Make a file's record interactive (MC-8): the app's or the operator's explicit
+        action, which that file's later applies leave alone."""
+
+        def detach(db: sqlite3.Connection) -> Record:
+            found = _current(db, actor, kind, name, expected, owned=False)
+            if found is None or found.status == "removed" or not found.owner.startswith("file:"):
+                raise ControlError(INVALID_REQUEST, f"{kind} {name} is not a file's record")
+            if actor.way == "file":
+                raise ControlError(POLICY_DENIED, "a file does not detach records")
+            label = found.owner.removeprefix("file:")
+            return _store(db, actor, "detach", found, INTERACTIVE, found.status, found.body, label)
+
+        return self._write(actor, "detach", kind, name, detach)
+
+    def undo(self, actor: Actor, event_id: int) -> Record:
+        """Make the inverse of a record's latest change, as a new change (MC-44)."""
+
+        def undo(db: sqlite3.Connection) -> Record:
+            found = db.execute(
+                "SELECT operation,kind,name,after,outcome,detail FROM managed_events "
+                "WHERE event_id=?",
+                (event_id,),
+            ).fetchone()
+            if found is None or found[1] is None or found[4] != "done":
+                raise ControlError(NOT_FOUND, f"event {event_id} is no change of a record")
+            operation, kind, name, after, _, detail = found
+            current = row(db, kind, name)
+            if current is None or current.revision != after:
+                raise ControlError(
+                    CONFLICT, f"event {event_id} is not {kind} {name}'s latest change"
+                )
+            note = {"undoes": event_id}
+            if operation == "change" and kind != "credential":
+                fields = {key: value[0] for key, value in json.loads(detail)["changes"].items()}
+                body = BODIES[kind].model_validate({**current.body.model_dump(), **fields})
+                return put(
+                    db, actor, kind, name, body, expected=after, operation="change", note=note
+                )
+            inverse = _INVERSE.get((operation, kind))
+            if inverse is None:
+                raise ControlError(INVALID_REQUEST, f"{operation} of a {kind} has no undo")
+            if inverse in ("disable", "restore"):
+                wanted = "disabled" if inverse == "disable" else "active"
+                return status(db, actor, name, wanted, expected=after, note=note)
+            if inverse == "remove":
+                return remove(db, actor, kind, name, expected=after, note=note)
+            again = Assignment() if kind == "assignment" else Project()
+            return put(db, actor, kind, name, again, expected=after, note=note)
+
+        return self._write(actor, "undo", None, str(event_id), undo)
+
+    def _write(
+        self, actor: Actor, operation: str, kind: Kind | None, name: str, action: _Action
+    ) -> Record:
+        try:
+            _authorized(actor)
+            with self.control.write() as tx:
+                return action(tx.sql)
+        except ControlError as error:
+            if error.kind in _REFUSALS:
+                reason: dict[str, object] = {"reason": error.message}
+                with self.control.write() as tx:
+                    event(tx.sql, actor, operation, kind, name, 0, 0, reason, "refused")
+            raise
+
+
+def put(
+    db: sqlite3.Connection,
+    actor: Actor,
+    kind: Kind,
+    name: str,
+    body: Body,
+    *,
+    expected: int,
+    operation: str = "add",
+    note: Mapping[str, object] | None = None,
+    adopt: bool = False,
+) -> Record:
+    """Make or change a record, in the open change ``db``: ``add`` makes one that is not
+    there or is a tombstone, ``change`` one that is, and ``adopt`` (a file's apply with
+    ``--adopt``) takes an interactive record into the file."""
+    found = _current(db, actor, kind, name, expected, owned=not adopt)
+    live = found is not None and found.status != "removed"
+    if not adopt and (operation == "change") != live:
+        raise ControlError(
+            NOT_FOUND if operation == "change" else CONFLICT,
+            f"there is {'no' if operation == 'change' else 'already a'} {kind} {name}",
+        )
+    if not isinstance(body, BODIES[kind]):
+        raise ControlError(INVALID_REQUEST, f"not a {kind}'s body")
+    if not live and kind in _COUNTED:
+        (count,) = db.execute(
+            "SELECT count(*) FROM managed_records WHERE kind=? AND status!='removed'", (kind,)
+        ).fetchone()
+        if count >= _COUNTED[kind]:
+            raise ControlError(
+                CONFLICT, f"a deployment has at most {_COUNTED[kind]} of kind {kind}"
+            )
+    _check(db, kind, name, body)
+    if found is None:
+        found = Record(
+            kind=kind, name=name, revision=0, owner=actor.owner, status="removed",
+            body=body, changed="", state="removed",
+        )  # fmt: skip
+    detached = None if adopt else found.detached_from
+    keep = found.status if live and not adopt else "active"
+    return _store(db, actor, operation, found, actor.owner, keep, body, detached, note)
+
+
+def status(
+    db: sqlite3.Connection,
+    actor: Actor,
+    server: str,
+    wanted: Status,
+    *,
+    expected: int,
+    note: Mapping[str, object] | None = None,
+) -> Record:
+    """Disable a server, which every assignment then takes as unassigned, or restore it,
+    which assigns it again (MC-45)."""
+    found = _current(db, actor, "server", server, expected)
+    if found is None or found.status == "removed":
+        raise ControlError(NOT_FOUND, f"there is no server {server}")
+    if found.status == wanted:
+        raise ControlError(CONFLICT, f"server {server} is {wanted} already")
+    operation = "disable" if wanted == "disabled" else "restore"
+    return _store(
+        db, actor, operation, found, found.owner, wanted, found.body, found.detached_from, note
+    )
+
+
+def remove(
+    db: sqlite3.Connection,
+    actor: Actor,
+    kind: Kind,
+    name: str,
+    *,
+    expected: int,
+    note: Mapping[str, object] | None = None,
+) -> Record:
+    """Remove a record, as a tombstone, with the assignments and the credential that
+    depend on it (MC-45). A source a project pins is refused, naming the projects."""
+    found = _current(db, actor, kind, name, expected)
+    if found is None or found.status == "removed":
+        raise ControlError(NOT_FOUND, f"there is no {kind} {name}")
+    if kind == "source":
+        pinned = [
+            p
+            for (p,) in db.execute("SELECT project FROM project_skill_pins WHERE source=?", (name,))
+        ]
+        if pinned:
+            raise ControlError(CONFLICT, f"source {name} is pinned in {', '.join(sorted(pinned))}")
+    pattern = {"server": f"*/{name}", "project": f"{name}/*"}.get(kind)
+    if pattern is not None:
+        for depending in [
+            _record(db, listed)
+            for listed in db.execute(
+                f"{_ROW} WHERE status!='removed' AND ((kind='assignment' AND name GLOB ?) "
+                "OR (kind='credential' AND ?='server' AND name=?))",
+                (pattern, kind, name),
+            ).fetchall()
+        ]:
+            with_it = {"with": f"{kind}/{name}"}
+            remove(
+                db, actor, depending.kind, depending.name, expected=depending.revision, note=with_it
+            )
+    return _store(
+        db, actor, "remove", found, found.owner, "removed", found.body, found.detached_from, note
+    )
+
+
+def row(db: sqlite3.Connection, kind: str, name: str) -> Record | None:
+    found = db.execute(f"{_ROW} WHERE kind=? AND name=?", (kind, name)).fetchone()
+    return None if found is None else _record(db, found)
+
+
+def event(
+    db: sqlite3.Connection,
+    actor: Actor,
+    operation: str,
+    kind: Kind | None,
+    name: str,
+    before: int,
+    after: int,
+    detail: dict[str, object],
+    outcome: str = "done",
+) -> None:
+    """Keep one event, which no route or command updates or deletes (MC-43), and log it."""
+    db.execute(
+        "INSERT INTO managed_events(at,actor,way,operation,kind,name,before,after,outcome,detail) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?)",
+        (_now(), actor.model_dump_json(), actor.way, operation, kind, name[:200], before, after,
+         outcome, json.dumps(detail, sort_keys=True)),
+    )  # fmt: skip
+    _log.info(
+        "managed change: %s %s %s %s %d->%d by %s (%s)",
+        outcome, operation, kind or "-", name, before, after, actor.shown, actor.way,
+    )  # fmt: skip
+
+
+def _current(
+    db: sqlite3.Connection, actor: Actor, kind: str, name: str, expected: int, *, owned: bool = True
+) -> Record | None:
+    """The record a change of ``actor`` starts from, once the checks every change makes
+    pass: who may change records at all (MC-42), the name, the revision read (MC-3), and
+    that a live record is the actor's own way's to change (MC-8)."""
+    _authorized(actor)
+    if (
+        kind not in NAMES
+        or re.fullmatch(NAMES[kind], name) is None
+        or (kind, name) == ("source", "builtin")
+    ):
+        raise ControlError(INVALID_REQUEST, f"{name!r} cannot name a {kind}")
+    found = row(db, kind, name)
+    revision = 0 if found is None else found.revision
+    if revision != expected:
+        raise ControlError(
+            CONFLICT, f"{kind} {name} is at revision {revision}, not {expected}: read it again"
+        )
+    if owned and found is not None and found.status != "removed" and found.owner != actor.owner:
+        label = found.owner.removeprefix("file:")
+        raise ControlError(
+            CONFLICT,
+            f"{kind} {name} is owned by the file {label}: change it there, or detach it first"
+            if found.owner != INTERACTIVE
+            else f"{kind} {name} is not the file's: apply with --adopt {name} to take it",
+            {"owner": found.owner},
+        )
+    return found
+
+
+def _authorized(actor: Actor) -> None:
+    if actor.way == "app" and not actor.admin:
+        raise ControlError(
+            POLICY_DENIED, "changing the managed records is for the workspace's admins"
+        )
+
+
+def _check(db: sqlite3.Connection, kind: str, name: str, body: Body) -> None:
+    """What a record's body must agree with in the other records."""
+    if isinstance(body, Credential):
+        server = row(db, "server", name)
+        if server is None or server.status == "removed" or not isinstance(server.body, Server):
+            raise ControlError(NOT_FOUND, f"there is no server {name}")
+        if body.keys != server.body.keys():
+            raise ControlError(
+                INVALID_REQUEST, f"server {name}'s credential holds {server.body.keys()}"
+            )
+        if body.state != "external":
+            raise ControlError(
+                INVALID_REQUEST, "a sealed credential needs the registrar's key, not built yet"
+            )
+    if isinstance(body, Assignment):
+        project, server = name.split("/")
+        for wanted, named in (("project", project), ("server", server)):
+            found = row(db, wanted, named)
+            if found is None or found.status == "removed":
+                raise ControlError(NOT_FOUND, f"there is no {wanted} {named}")
+
+
+def _store(
+    db: sqlite3.Connection,
+    actor: Actor,
+    operation: str,
+    found: Record,
+    owner: str,
+    wanted: Status,
+    body: Body,
+    detached: str | None,
+    note: Mapping[str, object] | None = None,
+) -> Record:
+    old = found.body.model_dump(mode="json") if found.revision else {}
+    new = body.model_dump(mode="json")
+    changes = {
+        key: [old.get(key), new.get(key)]
+        for key in new.keys() | old.keys()
+        if old.get(key) != new.get(key)
+    }
+    revision = found.revision + 1
+    db.execute(
+        "INSERT INTO managed_records VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(kind,name) DO UPDATE SET "
+        "revision=excluded.revision,owner=excluded.owner,status=excluded.status,body=excluded.body,"
+        "detached_from=excluded.detached_from,changed=excluded.changed",
+        (found.kind, found.name, revision, owner, wanted, json.dumps(new, sort_keys=True),
+         detached, _now()),
+    )  # fmt: skip
+    detail: dict[str, object] = {"changes": changes, **(note or {})}
+    if owner != found.owner and found.revision:
+        detail["owner"] = [found.owner, owner]
+    event(db, actor, operation, found.kind, found.name, found.revision, revision, detail)
+    stored = row(db, found.kind, found.name)
+    assert stored is not None  # noqa: S101 - written just now
+    return stored
+
+
+def _record(db: sqlite3.Connection, found: tuple[object, ...]) -> Record:
+    kind, name, revision, owner, wanted, body, detached, changed = found
+    try:
+        parsed = BODIES[str(kind)].model_validate_json(str(body))
+    except (KeyError, ValidationError):
+        raise ControlError(INTERNAL, f"invalid stored {kind} {name}") from None
+    return Record.model_validate(
+        {
+            "kind": kind,
+            "name": name,
+            "revision": revision,
+            "owner": owner,
+            "status": wanted,
+            "body": parsed,
+            "detached_from": detached,
+            "changed": changed,
+            "state": state(db, str(kind), str(name), str(wanted), parsed),
+        }
+    )
+
+
+def state(db: sqlite3.Connection, kind: str, name: str, status: str, body: Body) -> str:
+    """A record's state as far as the records tell it (MC-15): a server or an assignment
+    ``awaiting_credential`` (a ``headers`` or ``bearer`` server whose credential is not
+    applied or the operator's), ``awaiting_connection`` (an ``oauth`` server: connections
+    are lane M7's), ``disabled`` or ``removed``; a credential its own state; anything else
+    ``unknown`` until its owner reports it (lane M2: ``awaiting_policy``, ``served``…)."""
+    if status != "active":
+        return status
+    if isinstance(body, Credential):
+        return body.state
+    if kind == "assignment":
+        server = row(db, "server", name.split("/")[1])
+        return "removed" if server is None else server.state
+    if isinstance(body, Server):
+        if body.auth == "oauth":
+            return "awaiting_connection"
+        if body.auth in ("headers", "bearer"):
+            found = db.execute(
+                "SELECT body FROM managed_records WHERE kind='credential' AND name=? "
+                "AND status='active'",
+                (name,),
+            ).fetchone()
+            held = None if found is None else Credential.model_validate_json(found[0])
+            if (
+                held is None
+                or held.keys != body.keys()
+                or held.state not in ("applied", "external")
+            ):
+                return "awaiting_credential"
+    return "unknown"
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat(timespec="seconds")

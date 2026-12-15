@@ -1,0 +1,336 @@
+# SPDX-License-Identifier: MIT
+"""The managed records and their operations (docs/specs/managed-connectors-and-skills.md,
+MC-1 to MC-4, MC-8, MC-15, MC-43 to MC-45, MC-50's CLI-pinned packs; fixture F1's API
+part): revisions and conflicts, tombstones, bounds, owners, detach, events, undo,
+disable and removal, the states the records alone tell, and the store's migration."""
+
+from __future__ import annotations
+
+import io
+import json
+import sqlite3
+import zipfile
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+
+from sandbox_science.orchestrator.control import ControlError, ControlStore, migrations
+from sandbox_science.orchestrator.control.store import store_path
+from sandbox_science.orchestrator.documents import USER
+from sandbox_science.orchestrator.managed import (
+    Actor,
+    Assignment,
+    Credential,
+    ManagedRecords,
+    Project,
+    Server,
+    Source,
+)
+from sandbox_science.orchestrator.managed.records import MAX_SERVERS, Kind
+from sandbox_science.orchestrator.projects import ProjectStore
+from sandbox_science.orchestrator.skills import SkillStore, from_archive, snapshot
+
+from .control_versions import at_version
+
+ADMIN = Actor(way="app", name="alice", sub="sub-alice", admin=True)
+MEMBER = Actor(way="app", name="bob", sub="sub-bob")
+OPERATOR = Actor(way="cli", name="andy")
+SITE = Actor(way="file", name="site", digest="0" * 64)
+ACCESS = Server(
+    url="https://research-mcp.example/mcp",
+    auth="headers",
+    headers={
+        "CF-Access-Client-Id": "CF_ACCESS_CLIENT_ID",
+        "CF-Access-Client-Secret": "CF_ACCESS_CLIENT_SECRET",
+    },
+    about="Cryptography research servers",
+)
+
+
+@pytest.fixture
+def records(tmp_path: Path) -> Iterator[ManagedRecords]:
+    control = ControlStore(store_path(tmp_path))
+    yield ManagedRecords(control)
+    control.close()
+
+
+def _assigned(records: ManagedRecords, actor: Actor = ADMIN) -> None:
+    records.add(actor, "server", "papers", ACCESS)
+    records.add(actor, "project", "crypto", Project())
+    records.add(actor, "assignment", "crypto/papers", Assignment())
+
+
+def test_an_admins_server_is_stored_assigned_to_no_project_with_its_event(records):
+    """F1 (the API): the admin's server is stored, in no project, and its event names the
+    user, their ``sub`` and the way; a member's is refused as policy denies, which the
+    workspace answers 403, and the refusal is an event too."""
+    made = records.add(ADMIN, "server", "papers", ACCESS)
+    assert (made.revision, made.owner, made.status) == (1, "interactive", "active")
+    assert records.records("assignment") == []
+    (added,) = records.events()
+    assert (added.operation, added.kind, added.name, added.outcome) == (
+        "add",
+        "server",
+        "papers",
+        "done",
+    )
+    assert (added.actor.name, added.actor.sub, added.actor.way) == ("alice", "sub-alice", "app")
+    with pytest.raises(ControlError) as refused:
+        records.add(MEMBER, "server", "other", ACCESS)
+    assert refused.value.kind == "policy_denied"
+    latest = records.events(limit=1)[0]
+    assert (latest.outcome, latest.actor.name, latest.name) == ("refused", "bob", "other")
+    assert [record.name for record in records.records()] == ["papers"]
+
+
+def test_a_change_names_the_revision_it_read_and_a_stale_one_changes_nothing(records):
+    """MC-3."""
+    records.add(OPERATOR, "server", "papers", ACCESS)
+    changed = records.change(
+        OPERATOR, "server", "papers", ACCESS.model_copy(update={"about": "Papers"}), expected=1
+    )
+    assert changed.revision == 2
+    with pytest.raises(ControlError) as stale:
+        records.change(OPERATOR, "server", "papers", ACCESS, expected=1)
+    assert stale.value.kind == "conflict"
+    assert records.record("server", "papers").body == changed.body
+    with pytest.raises(ControlError) as twice:
+        records.add(OPERATOR, "server", "papers", ACCESS, expected=2)
+    assert twice.value.kind == "conflict"
+
+
+def test_a_removed_record_is_a_tombstone_whose_name_can_be_used_again(records):
+    records.add(
+        OPERATOR, "source", "crypto-analysis", Source(kind="git", origin="https://git.example/a")
+    )
+    gone = records.remove(OPERATOR, "source", "crypto-analysis", expected=1)
+    assert (gone.status, gone.revision, gone.state) == ("removed", 2, "removed")
+    assert records.records() == []
+    assert [r.name for r in records.records(removed=True)] == ["crypto-analysis"]
+    again = records.add(
+        OPERATOR, "source", "crypto-analysis", Source(kind="git", origin="https://git.example/b"),
+        expected=2,
+    )  # fmt: skip
+    assert (again.revision, again.status) == (3, "active")
+    with records.control.write() as tx, pytest.raises(sqlite3.IntegrityError, match="tombstone"):
+        tx.sql.execute("DELETE FROM managed_records")
+
+
+def test_names_are_checked_as_their_kind_names_them(records):
+    named: list[tuple[Kind, str]] = [
+        ("server", "Papers"),  # a policy server name is lowercase
+        ("project", "a" * 64),  # a label value is at most 63 characters
+        ("assignment", "crypto"),
+        ("source", "builtin"),
+    ]
+    for kind, name in named:
+        with pytest.raises(ControlError) as refused:
+            records.add(OPERATOR, kind, name, Project())
+        assert refused.value.kind == "invalid_request"
+
+
+def test_a_deployment_has_at_most_64_servers(records):
+    """MC-4."""
+    for number in range(MAX_SERVERS):
+        records.add(OPERATOR, "server", f"server-{number}", Server())
+    with pytest.raises(ControlError, match="at most 64"):
+        records.add(OPERATOR, "server", "one-more", Server())
+    records.remove(OPERATOR, "server", "server-0", expected=1)
+    records.add(OPERATOR, "server", "one-more", Server())
+
+
+def test_an_assignment_needs_its_project_and_server(records):
+    records.add(OPERATOR, "server", "papers", ACCESS)
+    with pytest.raises(ControlError, match="no project crypto"):
+        records.add(OPERATOR, "assignment", "crypto/papers", Assignment())
+    records.add(OPERATOR, "project", "crypto", Project())
+    records.add(OPERATOR, "assignment", "crypto/papers", Assignment())
+
+
+def test_a_files_record_is_read_only_to_the_app_and_the_cli_until_detached(records):
+    """MC-8: refused as a conflict naming the label (409); detach, logged, makes it
+    interactive, after which the app may change it and the file may not."""
+    records.add(SITE, "server", "papers", ACCESS)
+    for actor in (ADMIN, OPERATOR):
+        with pytest.raises(ControlError) as refused:
+            records.disable(actor, "papers", expected=1)
+        assert refused.value.kind == "conflict"
+        assert "owned by the file site" in refused.value.message
+    detached = records.detach(OPERATOR, "server", "papers", expected=1)
+    assert (detached.owner, detached.detached_from) == ("interactive", "site")
+    assert records.events(limit=1)[0].detail["owner"] == ["file:site", "interactive"]
+    records.disable(ADMIN, "papers", expected=2)
+    with pytest.raises(ControlError, match="adopt"):
+        records.restore(SITE, "papers", expected=3)
+
+
+def test_events_hold_what_changed_and_no_route_changes_them(records):
+    """MC-43: the actor, the way, the revisions before and after and what changed; the
+    store refuses an update or a deletion of an event."""
+    records.add(OPERATOR, "server", "papers", ACCESS)
+    records.change(
+        OPERATOR, "server", "papers", ACCESS.model_copy(update={"about": "Papers"}), expected=1
+    )
+    changed = records.events(kind="server", name="papers", limit=1)[0]
+    assert (changed.before, changed.after, changed.actor.shown) == (1, 2, "cli:andy")
+    assert changed.detail["changes"] == {"about": ["Cryptography research servers", "Papers"]}
+    with records.control.write() as tx:
+        for statement in (
+            "UPDATE managed_events SET outcome='refused'",
+            "DELETE FROM managed_events",
+        ):
+            with pytest.raises(sqlite3.IntegrityError, match="kept as written"):
+                tx.sql.execute(statement)
+
+
+def test_undo_makes_the_inverse_of_a_records_latest_change(records):
+    """MC-44: an unassign for an assign, a restore for a disable, the fields back for a
+    change; a removal has none, nor a change that is no longer the latest."""
+    _assigned(records)
+    assigned = records.events(limit=1)[0]
+    undone = records.undo(ADMIN, assigned.event)
+    assert (undone.status, undone.revision) == ("removed", 2)
+    assert records.events(limit=1)[0].detail["undoes"] == assigned.event
+    records.disable(ADMIN, "papers", expected=1)
+    restored = records.undo(ADMIN, records.events(limit=1)[0].event)
+    assert restored.status == "active"
+    records.change(
+        ADMIN, "server", "papers", ACCESS.model_copy(update={"index": False}), expected=3
+    )
+    change = records.events(limit=1)[0]
+    assert records.undo(ADMIN, change.event).body == ACCESS
+    with pytest.raises(ControlError, match="latest change"):
+        records.undo(ADMIN, change.event)
+    records.remove(ADMIN, "server", "papers", expected=5)
+    with pytest.raises(ControlError, match="has no undo"):
+        records.undo(ADMIN, records.events(limit=1)[0].event)
+    with pytest.raises(ControlError) as member:
+        records.undo(MEMBER, assigned.event)
+    assert member.value.kind == "policy_denied"
+
+
+def test_disable_keeps_the_assignments_and_restore_gives_them_back(records):
+    """MC-45: a disabled server is unassigned from every project as each assignment's
+    state; its records stay, and restore assigns it again."""
+    _assigned(records)
+    records.add(SITE, "credential", "papers", Credential(keys=ACCESS.keys(), state="external"))
+    records.disable(ADMIN, "papers", expected=1)
+    assert records.record("assignment", "crypto/papers").state == "disabled"
+    records.restore(ADMIN, "papers", expected=2)
+    assert records.record("assignment", "crypto/papers").state == "unknown"
+
+
+def test_removing_a_server_removes_its_assignments_and_credential_with_it(records):
+    _assigned(records, OPERATOR)
+    records.add(OPERATOR, "credential", "papers", Credential(keys=ACCESS.keys(), state="external"))
+    records.remove(OPERATOR, "server", "papers", expected=1)
+    assert records.records() == [records.record("project", "crypto")]
+    removed = records.events(limit=3)
+    assert [(e.kind, e.name) for e in removed] == [
+        ("server", "papers"),
+        ("credential", "papers"),
+        ("assignment", "crypto/papers"),
+    ]
+    assert removed[1].detail["with"] == "server/papers"
+
+
+def test_removing_a_server_is_refused_when_a_file_owns_one_of_its_assignments(records):
+    records.add(OPERATOR, "server", "papers", ACCESS)
+    records.add(OPERATOR, "project", "crypto", Project())
+    records.add(SITE, "assignment", "crypto/papers", Assignment())
+    with pytest.raises(ControlError, match="owned by the file site"):
+        records.remove(OPERATOR, "server", "papers", expected=1)
+    assert records.record("server", "papers").status == "active"
+
+
+def test_a_source_a_project_pins_cannot_be_removed(tmp_path, records):
+    """MC-45: refused, naming the projects."""
+    projects = ProjectStore(tmp_path)
+    projects.create("crypto", "minimal", "sha256:" + "a" * 64)
+    skills = SkillStore(records.control)
+    skills.add("crypto-analysis", snapshot(from_archive(_pack(tmp_path))), USER)
+    skills.pin("crypto", "crypto-analysis", USER)
+    records.add(OPERATOR, "source", "crypto-analysis", Source(kind="archive", origin="pack.zip"))
+    with pytest.raises(ControlError, match="pinned in crypto"):
+        records.remove(OPERATOR, "source", "crypto-analysis", expected=1)
+    projects.close()
+
+
+def test_states_say_what_the_records_alone_tell(records):
+    """MC-15: a server without an applied or external credential awaits one, an oauth
+    server its connection; what needs the owners' report is unknown until lane M2."""
+    _assigned(records)
+    assert records.record("server", "papers").state == "awaiting_credential"
+    assert records.record("assignment", "crypto/papers").state == "awaiting_credential"
+    records.add(ADMIN, "credential", "papers", Credential(keys=ACCESS.keys(), state="external"))
+    assert records.record("assignment", "crypto/papers").state == "unknown"
+    records.add(ADMIN, "server", "portal", Server(auth="oauth"))
+    assert records.record("server", "portal").state == "awaiting_connection"
+    assert records.record("project", "crypto").state == "unknown"
+
+
+def test_a_credential_names_its_servers_keys_and_never_a_value(records):
+    """MC-1, MC-22: only key names and a state, and only ``external`` until the sealing
+    of lane M3."""
+    records.add(OPERATOR, "server", "papers", ACCESS)
+    with pytest.raises(ControlError, match="holds"):
+        records.add(OPERATOR, "credential", "papers", Credential(keys=("OTHER",), state="external"))
+    with pytest.raises(ControlError, match="registrar"):
+        records.add(
+            OPERATOR, "credential", "papers", Credential(keys=ACCESS.keys(), state="pending")
+        )
+    with pytest.raises(ValueError, match="extra"):
+        Credential.model_validate({"keys": ["A"], "state": "external", "value": "test-secret-1"})
+
+
+def test_a_store_from_version_99_gains_the_records_with_its_imported_sources(tmp_path):
+    """The migration (MC-50, "CLI-pinned packs"): each source with imports becomes an
+    interactive source record from its latest import; the built-in skills do not."""
+    path = store_path(tmp_path)
+    with at_version(99):
+        older = ControlStore(path)
+        SkillStore(older).add("crypto-analysis", snapshot(from_archive(_pack(tmp_path))), USER)
+        older.close()
+    control = ControlStore(path)
+    try:
+        records = ManagedRecords(control)
+        (source,) = records.records()
+        assert (source.kind, source.name, source.owner, source.revision) == (
+            "source", "crypto-analysis", "interactive", 1,
+        )  # fmt: skip
+        assert source.body == Source(kind="archive", origin="pack.zip")
+        (made,) = records.events()
+        assert (made.actor.way, made.operation) == ("migration", "add")
+        with control.read() as tx:
+            assert tx.sql.execute("PRAGMA user_version").fetchone() == (migrations.VERSION,)
+    finally:
+        control.close()
+
+
+def test_the_records_hold_no_secret_column(tmp_path):
+    control = ControlStore(store_path(tmp_path))
+    control.initialize()
+    control.close()
+    db = sqlite3.connect(store_path(tmp_path))
+    try:
+        columns = {
+            row[1]
+            for table in ("managed_records", "managed_events")
+            for row in db.execute(f"PRAGMA table_info({table})")
+        }
+    finally:
+        db.close()
+    assert not columns & {"value", "values", "envelope", "secret", "token"}
+    assert json.dumps(sorted(columns))
+
+
+def _pack(tmp_path: Path) -> Path:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr(
+            "skills/reading/SKILL.md", "---\nname: reading\ndescription: Read a paper.\n---\nBody\n"
+        )
+    path = tmp_path / "pack.zip"
+    path.write_bytes(buffer.getvalue())
+    return path

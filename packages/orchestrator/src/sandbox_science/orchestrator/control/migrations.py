@@ -4493,6 +4493,82 @@ def _figure_findings(schema: Schema) -> None:
         schema.execute(statement)
 
 
+_MANAGED_KINDS: Final = "('server', 'credential', 'project', 'assignment', 'source')"
+_MANAGED_OWNER: Final = (
+    "({0} = 'interactive' OR ({0} GLOB 'file:[a-z0-9]*' AND length({0}) <= 68 "
+    "AND substr({0}, 6) NOT GLOB '*[^a-z0-9-]*'))"
+)
+
+
+def _managed_records(schema: Schema) -> None:
+    """Version 100: the managed records (docs/specs/managed-connectors-and-skills.md, MC-1
+    to MC-3, MC-43): one row per server, credential, connector project, assignment and
+    skill source, each with its revision, which moves one at a time, its owner
+    (``interactive`` or ``file:<label>``) and its status, a removed one kept as a tombstone;
+    and their events, written once. No row holds a secret value. Each source the control
+    store has imports of, but the built-in skills, becomes an interactive source record
+    from its latest import (MC-50, "CLI-pinned packs"), with its event."""
+    for statement in (
+        f"""CREATE TABLE managed_records (
+    kind TEXT NOT NULL CHECK (kind IN {_MANAGED_KINDS}),
+    name TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND 128
+        AND name NOT GLOB '*[^A-Za-z0-9._/-]*'),
+    revision INTEGER NOT NULL CHECK (revision BETWEEN 1 AND 999999999),
+    owner TEXT NOT NULL CHECK {_MANAGED_OWNER.format("owner")},
+    status TEXT NOT NULL CHECK (status IN ('active', 'disabled', 'removed')
+        AND (status != 'disabled' OR kind = 'server')),
+    body TEXT NOT NULL CHECK (json_valid(body) AND length(CAST(body AS BLOB)) <= 65536),
+    detached_from TEXT CHECK (detached_from IS NULL OR (length(detached_from) BETWEEN 1 AND 63
+        AND detached_from NOT GLOB '*[^a-z0-9-]*')),
+    changed TEXT NOT NULL CHECK (length(changed) BETWEEN 1 AND 64),
+    PRIMARY KEY (kind, name)
+) STRICT""",
+        """CREATE TRIGGER managed_records_forward BEFORE UPDATE ON managed_records
+WHEN NEW.kind != OLD.kind OR NEW.name != OLD.name OR NEW.revision != OLD.revision + 1
+BEGIN SELECT RAISE(ABORT, 'a managed record moves one revision at a time'); END""",
+        """CREATE TRIGGER managed_records_kept BEFORE DELETE ON managed_records
+BEGIN SELECT RAISE(ABORT, 'a removed managed record is kept as a tombstone'); END""",
+        f"""CREATE TABLE managed_events (
+    event_id INTEGER PRIMARY KEY,
+    at TEXT NOT NULL CHECK (length(at) BETWEEN 1 AND 64),
+    actor TEXT NOT NULL CHECK (json_valid(actor) AND length(CAST(actor AS BLOB)) <= 4096),
+    way TEXT NOT NULL CHECK (way IN ('app', 'cli', 'file', 'migration')),
+    operation TEXT NOT NULL CHECK (length(operation) BETWEEN 1 AND 32),
+    kind TEXT CHECK (kind IS NULL OR kind IN {_MANAGED_KINDS}),
+    name TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND 200),
+    before INTEGER NOT NULL CHECK (before >= 0),
+    after INTEGER NOT NULL CHECK (after >= 0),
+    outcome TEXT NOT NULL CHECK (outcome IN ('done', 'refused')),
+    detail TEXT NOT NULL CHECK (json_valid(detail) AND length(CAST(detail AS BLOB)) <= 262144)
+) STRICT""",
+        "CREATE INDEX managed_events_record ON managed_events(kind, name, event_id)",
+    ):
+        schema.execute(statement)
+    for action in ("UPDATE", "DELETE"):
+        schema.execute(
+            f"CREATE TRIGGER managed_events_no_{action.lower()} BEFORE {action} ON managed_events "
+            "BEGIN SELECT RAISE(ABORT, 'a managed event is kept as written'); END"
+        )
+    now = datetime.now(UTC).isoformat(timespec="seconds")
+    schema.execute(
+        "INSERT INTO managed_records SELECT 'source', i.source, 1, 'interactive', 'active', "
+        "json_object('kind', i.kind, 'origin', i.origin, 'ref', i.ref, "
+        "'path', NULLIF(i.root, ''), 'model_pass', "
+        "json(CASE WHEN json_type(i.report, '$.derived') IS NULL THEN 'false' ELSE 'true' END)), "
+        "NULL, ? FROM skill_imports i WHERE i.source != 'builtin' AND i.kind != 'builtin' "
+        "AND i.import_id = (SELECT max(import_id) FROM skill_imports WHERE source = i.source)",
+        (now,),
+    )
+    schema.execute(
+        "INSERT INTO managed_events(at, actor, way, operation, kind, name, before, after, "
+        "outcome, detail) SELECT ?, json_object('way', 'migration', 'name', 'control store "
+        "version 100'), 'migration', 'add', 'source', name, 0, 1, 'done', "
+        "json_object('changes', json_object('origin', json_array(NULL, json_extract(body, "
+        "'$.origin')))) FROM managed_records ORDER BY name",
+        (now,),
+    )
+
+
 MIGRATIONS: Final[tuple[Migration, ...]] = (
     _baseline,
     _projects,
@@ -4592,6 +4668,7 @@ MIGRATIONS: Final[tuple[Migration, ...]] = (
     _handovers,
     _mcp_canary_projects,
     _figure_findings,
+    _managed_records,
 )
 """``MIGRATIONS[0]`` creates the baseline in an empty database, and ``MIGRATIONS[i]``
 takes a database in version ``BASELINE + i - 1`` to ``BASELINE + i``."""
