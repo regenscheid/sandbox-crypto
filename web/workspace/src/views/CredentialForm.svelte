@@ -108,7 +108,8 @@
         scheme: opened.scheme,
       };
       const envelope = await seal(key, bound, typed);
-      await api.setCredential(opened.name, opened.expected, envelope);
+      // The server's revision it was sealed for: one changed since is refused at once.
+      await api.setCredential(opened.name, opened.expected, envelope, opened.revision);
       done();
     } catch (caught) {
       if (stale(caught)) {

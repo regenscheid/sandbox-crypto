@@ -964,9 +964,14 @@ export const api = {
     post<ManagedChange>(`/managed/servers/${part(server)}/${verb}`, { expected, server: body }),
   serverStatus: (server: string, verb: 'disable' | 'restore' | 'remove', expected: number) =>
     post<ManagedChange>(`/managed/servers/${part(server)}/${verb}`, { expected }),
-  /** A credential sealed in this browser; the answer is its record, never the envelope. */
-  setCredential: (server: string, expected: number, envelope: Envelope) =>
-    post<unknown>(`/managed/servers/${part(server)}/credential`, { expected, envelope }),
+  /** A credential sealed in this browser for the server at `serverRevision`, which a
+   * server changed since refuses (409); the answer is its record, never the envelope. */
+  setCredential: (server: string, expected: number, envelope: Envelope, serverRevision: number) =>
+    post<unknown>(`/managed/servers/${part(server)}/credential`, {
+      expected,
+      envelope,
+      server_revision: serverRevision,
+    }),
   withdrawCredential: (server: string, expected: number) =>
     post<ManagedChange>(`/managed/servers/${part(server)}/credential/withdraw`, { expected }),
   connectorProject: (project: string, verb: 'add' | 'remove', expected: number) =>

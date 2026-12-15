@@ -244,10 +244,23 @@ export function expectedOf(
   return overview.removed[kind]?.[name] ?? 0;
 }
 
+/** The origins this deployment's fetch owner fetches (MC-35), in words: "https", or
+ * "https and SSH" (`or` for "https or SSH"). On a host it fetches both; the runtime
+ * manager's fetch sandboxes in Kubernetes, https alone. */
+export function fetchedOrigins(schemes: readonly string[], joined: 'and' | 'or' = 'and'): string {
+  const named = schemes.map((item) => (item === 'ssh' ? 'SSH' : item));
+  if (named.length < 2) return named[0] ?? 'https';
+  return `${named.slice(0, -1).join(', ')} ${joined} ${named[named.length - 1]}`;
+}
+
 /** A fetch in words (MC-38): asked, running, waiting for its host, or how it ended. A
- * source's host is one a fetch owner fetches from, https's or SSH's (MC-35); an origin of
- * any other kind is fetched by none, whatever the operator lists. */
-export function fetchLine(found: ManagedFetch, host: string | null): string {
+ * source's host is one this deployment's fetch owner fetches from (`schemes`); an origin
+ * of any other kind is fetched by none, whatever the operator lists. */
+export function fetchLine(
+  found: ManagedFetch,
+  host: string | null,
+  schemes: readonly string[],
+): string {
   const reason = typeof found.detail.reason === 'string' ? visible(found.detail.reason) : '';
   switch (found.state) {
     case 'asked':
@@ -257,7 +270,7 @@ export function fetchLine(found: ManagedFetch, host: string | null): string {
     case 'awaiting_source_host':
       return host
         ? `Waiting for the helper policy to list ${visible(host)}${reason ? `: ${reason}` : ''}.`
-        : 'Not fetched: its origin is not an https or SSH URL, the only ones fetched. An admin changes its origin.';
+        : `Not fetched: this deployment fetches ${fetchedOrigins(schemes)} origins alone, and its origin is none of them. An admin changes its origin.`;
     case 'done':
       return `Fetched ${found.commit ? found.commit.slice(0, 12) : ''} ${formatTime(found.changed)}${found.detail.unchanged === true ? ', unchanged' : ''}.`;
     default:
@@ -318,7 +331,7 @@ export function approvals(overview: ManagedOverview): Approval[] {
         label: 'Awaiting the source’s host',
         tone: 'warn',
         mover: 'operator',
-        detail: `The helper policy does not list ${host}: the operator adds it with \`sandbox-science-worker policy add --helpers\` (on a host, [skills] source_hosts and up). Only https and SSH origins are fetched.`,
+        detail: `The helper policy does not list ${host}: the operator adds it with \`sandbox-science-worker policy add --helpers\` (on a host, [skills] source_hosts and up). This deployment fetches ${fetchedOrigins(overview.source_schemes)} origins alone.`,
       },
       project: null,
       entry: null,

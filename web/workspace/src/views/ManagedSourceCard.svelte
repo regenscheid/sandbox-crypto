@@ -139,7 +139,7 @@
     <dd>{source.model_pass ? 'On, within a fetch’s budget' : 'Off'}</dd>
     <dt>Latest fetch</dt>
     <dd>
-      {latest ? fetchLine(latest, source.host) : 'Never fetched.'}
+      {latest ? fetchLine(latest, source.host, overview.source_schemes) : 'Never fetched.'}
       {#if latest && passLine(latest.detail)}<span class="muted">
           {passLine(latest.detail)}.</span
         >{/if}

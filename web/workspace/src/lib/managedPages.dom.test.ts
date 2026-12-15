@@ -468,6 +468,133 @@ describe('Settings → Connectors & skills', () => {
     expect(await opened(credential.envelope, bound)).toEqual({ NOTES_TOKEN: VALUE });
   });
 
+  it('sends the server revision a credential was sealed for, and says when it moved', async () => {
+    // Review of M6: the server's headers changed before the page read them again; the
+    // route refuses the envelope at once (409) rather than the registrar later.
+    setViewer(ADMIN);
+    const overview = managedOverview();
+    const sent = serveMoving(overview, overview, {
+      '/managed/key': () => fixture.registrar.key,
+      '/managed/servers/notes/credential': (body) =>
+        body.server_revision === 2 ? { kind: 'credential', name: 'notes' } : null,
+    });
+    const target = place(ManagedPage);
+    await settle();
+    const notes = card(target, 'Server notes');
+    button(notes, 'Rotate credential').click();
+    flushSync();
+    type(notes.querySelector<HTMLInputElement>('input.secret-field')!, VALUE);
+    button(notes, 'Seal and set').click();
+    await settle();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    await settle();
+    const set = sent.filter((item) => item.url.endsWith('/servers/notes/credential'));
+    expect(JSON.parse(set[0]!.body)).toMatchObject({ expected: 2, server_revision: 1 });
+    expect(notes.textContent).toContain('changed since this form opened, and nothing was set');
+    expect(notes.querySelector<HTMLInputElement>('input.secret-field')!.value).toBe('');
+  });
+
+  it('says a name was taken meanwhile, keeping the form for another', async () => {
+    setViewer(ADMIN);
+    const first = managedOverview();
+    const later = managedOverview();
+    later.servers.push({ ...later.servers[2]!, name: 'lab', meta: meta(1) });
+    const sent = serveMoving(first, later, {
+      '/managed/servers/lab/add': () => null,
+      '/managed/servers/lab-2/add': () => ({ kind: 'server', name: 'lab-2', meta: meta(1) }),
+      '/managed/key': () => fixture.registrar.key,
+      '/managed/servers/lab-2/credential': () => ({ kind: 'credential', name: 'lab-2' }),
+    });
+    const target = place(ManagedPage);
+    await settle();
+    button(target, 'Add server').click();
+    flushSync();
+    const panel = target.querySelector<HTMLElement>('.server-form')!;
+    const form = panel.querySelector('form')!;
+    const fields = form.querySelectorAll<HTMLInputElement>('input');
+    type(fields[0]!, 'lab');
+    type(fields[1]!, 'https://lab.example.test/mcp');
+    type(form.querySelector('textarea')!, 'The lab');
+    type(form.querySelector<HTMLInputElement>('input[aria-label="Header"]')!, 'X-Lab-Key');
+    type(form.querySelector<HTMLInputElement>('input[aria-label="Provider key"]')!, 'LAB_TOKEN');
+    await settle();
+    type(panel.querySelector<HTMLInputElement>('input.secret-field')!, VALUE);
+    form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    await settle();
+    const text = panel.textContent!.replace(/\s+/g, ' ');
+    expect(text).toContain('A server named lab exists now');
+    // Its values too: nothing was stored, so nothing was sealed, and nothing is lost.
+    expect(panel.querySelector<HTMLInputElement>('input.secret-field')!.value).toBe(VALUE);
+    expect(text).not.toContain('changed since this form read it');
+    expect(buttons(panel, 'Reload the form with its current values')).toEqual([]);
+    expect(fields[0]!.value).toBe('lab');
+    expect(fields[1]!.value).toBe('https://lab.example.test/mcp');
+    expect(form.querySelector('textarea')!.value).toBe('The lab');
+    type(fields[0]!, 'lab-2');
+    form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    await settle();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    await settle();
+    const added = sent.filter((item) => item.method === 'POST').map((item) => item.url);
+    expect(added).toEqual([
+      '/api/v0/managed/servers/lab/add',
+      '/api/v0/managed/servers/lab-2/add',
+      '/api/v0/managed/servers/lab-2/credential',
+    ]);
+    const sealedFor = JSON.parse(sent.find((item) => item.url.endsWith('/credential'))!.body);
+    expect(sealedFor.server_revision).toBe(1);
+    const again = sent.find((item) => item.url.endsWith('/servers/lab-2/add'))!;
+    expect(JSON.parse(again.body).server).toMatchObject({
+      url: 'https://lab.example.test/mcp',
+      about: 'The lab',
+    });
+  });
+
+  it('says a source’s name was taken meanwhile, keeping the form', async () => {
+    setViewer(ADMIN);
+    const first = managedOverview();
+    const later = managedOverview();
+    later.sources.push({ ...later.sources[0]!, name: 'lab-pack', meta: meta(1) });
+    serveMoving(first, later, { '/managed/sources/lab-pack/add': () => null });
+    const target = place(ManagedPage);
+    await settle();
+    button(target, 'Add source').click();
+    flushSync();
+    const form = target.querySelector<HTMLFormElement>('.source-form')!;
+    const [name, git] = form.querySelectorAll<HTMLInputElement>('input');
+    type(name!, 'lab-pack');
+    type(git!, 'https://git.example.test/lab/pack.git');
+    form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    await settle();
+    expect(form.textContent!.replace(/\s+/g, ' ')).toContain('A source named lab-pack exists now');
+    expect(git!.value).toBe('https://git.example.test/lab/pack.git');
+  });
+
+  it('names a source’s host only for the origins this deployment fetches', async () => {
+    // Review of M6: in Kubernetes the fetch owner takes https alone; an SSH source there
+    // has no host to list, and the page asks the operator for none.
+    setViewer(ADMIN);
+    const found = managedOverview();
+    found.source_schemes = ['https'];
+    found.sources[1] = {
+      ...found.sources[1]!,
+      origin: 'git@git.example.org:site/pack.git',
+      host: null,
+    };
+    serve(found);
+    const target = place(ManagedPage);
+    await settle();
+    const approvals = target.querySelector('#managed-approvals')!.textContent!;
+    expect(approvals).not.toContain('site-pack');
+    expect(card(target, 'Source site-pack').textContent!.replace(/\s+/g, ' ')).toContain(
+      'Not fetched: this deployment fetches https origins alone',
+    );
+    button(target, 'Add source').click();
+    flushSync();
+    const form = target.querySelector<HTMLFormElement>('.source-form')!;
+    expect(form.textContent!.replace(/\s+/g, ' ')).toContain('only from an https origin');
+  });
+
   it('takes a pasted value whole, and refuses one past the bound, naming its key', async () => {
     setViewer(ADMIN);
     const sent = serve(managedOverview(), { '/managed/key': fixture.registrar.key });

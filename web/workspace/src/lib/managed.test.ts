@@ -14,6 +14,7 @@ import {
   entryYaml,
   eventDetail,
   expectedOf,
+  fetchedOrigins,
   fetchLine,
   fileBlock,
   licenseLine,
@@ -173,8 +174,8 @@ describe('what a change names', () => {
 describe('fetches, licenses, slots and events', () => {
   it('says how a fetch went and a revision’s license', () => {
     const [pack, site] = managedOverview().sources;
-    expect(fetchLine(pack!.fetches[0]!, pack!.host)).toMatch(/^Fetched c{12} /);
-    expect(fetchLine(site!.fetches[0]!, site!.host)).toContain(
+    expect(fetchLine(pack!.fetches[0]!, pack!.host, ['https', 'ssh'])).toMatch(/^Fetched c{12} /);
+    expect(fetchLine(site!.fetches[0]!, site!.host, ['https', 'ssh'])).toContain(
       'Waiting for the helper policy to list git.example.org',
     );
     expect(licenseLine(pack!.revisions[0]!.license)).toBe('LICENSE: MIT License');
@@ -257,13 +258,13 @@ describe('the review of M6', () => {
     const hidden = { ...site, host: 'git.example.org\u202e' };
     const [, waiting] = approvals({ ...found, sources: [found.sources[0]!, hidden] });
     expect(waiting!.words.detail).toContain('git.example.org⟦U+202E⟧');
-    expect(waiting!.words.detail).toContain('Only https and SSH origins are fetched');
+    expect(waiting!.words.detail).toContain('This deployment fetches https and SSH origins alone');
     // An origin with no host a fetch owner fetches from waits for no approval of the operator.
     const plain = { ...site, origin: 'http://git.example.org/site/pack.git', host: null };
     const read = { ...found, sources: [found.sources[0]!, plain] };
     expect(approvals(read).map((item) => item.words.key)).toEqual(['awaiting_policy']);
-    expect(fetchLine(plain.fetches[0]!, null)).toBe(
-      'Not fetched: its origin is not an https or SSH URL, the only ones fetched. An admin changes its origin.',
+    expect(fetchLine(plain.fetches[0]!, null, ['https', 'ssh'])).toBe(
+      'Not fetched: this deployment fetches https and SSH origins alone, and its origin is none of them. An admin changes its origin.',
     );
     expect(summary(read).map(countText)).toContain('1 origin not fetched');
   });
@@ -283,5 +284,21 @@ describe('the review of M6', () => {
     for (const name of ['0123456789abcdef0123456789abcdef', 'ghp1aB2cD3eF4gH5iJ6kL7mN8oP9'])
       expect(looksSecret(name)).toBe(true);
     expect(looksSecret('abcdefghijklmnopqrstuvwxyz')).toBe(false); // letters alone: a name
+  });
+});
+
+describe('the origins a deployment fetches', () => {
+  it('says https alone in Kubernetes, and https and SSH on a host', () => {
+    expect(fetchedOrigins(['https'])).toBe('https');
+    expect(fetchedOrigins(['https', 'ssh'])).toBe('https and SSH');
+    expect(fetchedOrigins(['https', 'ssh'], 'or')).toBe('https or SSH');
+    const found = managedOverview();
+    const site = found.sources[1]!;
+    const kubernetes = { ...found, source_schemes: ['https' as const] };
+    const [, waiting] = approvals(kubernetes);
+    expect(waiting!.words.detail).toContain('This deployment fetches https origins alone');
+    expect(fetchLine(site.fetches[0]!, null, ['https'])).toContain(
+      'this deployment fetches https origins alone',
+    );
   });
 });

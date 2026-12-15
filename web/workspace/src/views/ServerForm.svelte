@@ -12,7 +12,7 @@
      keep them (`SecretField`). -->
 <script lang="ts">
   import { untrack } from 'svelte';
-  import { api, type ServerBody } from '../lib/api';
+  import { api, ApiError, type ServerBody } from '../lib/api';
   import type { ManagedOverview, ManagedServer } from '../lib/api-types';
   import { expectedOf, looksSecret, stale } from '../lib/managed';
   import { newWrite, seal, sealedNow, SealingError } from '../lib/sealing';
@@ -79,6 +79,10 @@
   let stored = $state(false);
   /** The server changed since the form read it; nothing was saved. */
   let moved = $state(false);
+  /** A server of this name was added meanwhile; nothing was saved, and the form is kept. */
+  let taken = $state<string | null>(null);
+  /** The stored server's revision, which its values are sealed for. */
+  let storedRevision = $state(0);
   /** A header's name or a key looks like a value, said once before saving. */
   let doubted = $state(false);
 
@@ -126,9 +130,8 @@
     busy = true;
     failure = null;
     moved = false;
+    taken = null;
     const typed: Record<string, string> = {};
-    if (withValues) for (const key of keys) typed[key] = values[key] ?? '';
-    empty();
     const body: ServerBody = {
       url: url.trim() || null,
       mcp_revision: revision.trim(),
@@ -143,11 +146,15 @@
     try {
       if (!stored) {
         // An addition names the removed server's last revision, if any; a change, the
-        // revision the form read, never the page's latest.
+        // revision the form read, never the page's latest. The values stay in their
+        // fields until the server is stored: a refused addition leaves the form as it was.
         const expected = adding ? expectedOf(overview, 'server', named, null) : read;
-        await api.writeServer(named, adding ? 'add' : 'change', expected, body);
+        const made = await api.writeServer(named, adding ? 'add' : 'change', expected, body);
         stored = true;
+        storedRevision = made.meta.revision;
       }
+      if (withValues) for (const key of keys) typed[key] = values[key] ?? '';
+      empty();
       if (withValues && Object.values(typed).some(Boolean)) {
         const key = await api.sealingKey();
         const envelope = await seal(
@@ -164,11 +171,22 @@
           },
           typed,
         );
-        await api.setCredential(named, expectedOf(overview, 'credential', named, null), envelope);
+        await api.setCredential(
+          named,
+          expectedOf(overview, 'credential', named, null),
+          envelope,
+          storedRevision,
+        );
       }
       done();
     } catch (caught) {
-      if (stale(caught) && !stored) {
+      if (!stored && adding && caught instanceof ApiError && caught.status === 409) {
+        // Its name taken meanwhile, or a removed one's last revision moved on: the page's
+        // records say which, read again.
+        await refresh?.().catch(() => undefined);
+        if (overview.servers.some((item) => item.name === named)) taken = named;
+        else failure = caught;
+      } else if (stale(caught) && !stored) {
         await refresh?.().catch(() => undefined);
         moved = true;
       } else failure = caught;
@@ -282,6 +300,10 @@
       A header's name or a provider key looks like a value: a long run of letters and digits with no
       dash. A name is shown to every member and kept in the events; a value belongs in its sealed
       field. Save again to keep the names as they are.
+    </p>{/if}
+  {#if taken}<p class="problem" role="alert">
+      A server named <code>{taken}</code> exists now: another admin, the CLI or a file added it meanwhile,
+      and nothing was saved. Choose another name.
     </p>{/if}
   {#if moved}<p class="problem" role="alert">
       {server?.name ?? 'The server'} changed since this form read it, and nothing was saved: another admin,

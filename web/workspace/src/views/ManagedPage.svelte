@@ -163,6 +163,7 @@
           >
             <ServerForm
               {overview}
+              refresh={load}
               done={() => {
                 adding = false;
                 void load();
@@ -200,6 +201,7 @@
           >
             <SourceForm
               {overview}
+              refresh={load}
               done={() => {
                 addingSource = false;
                 void load();

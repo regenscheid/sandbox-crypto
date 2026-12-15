@@ -7,9 +7,9 @@
      overwritten, and the form offers the source as it is now. -->
 <script lang="ts">
   import { untrack } from 'svelte';
-  import { api } from '../lib/api';
+  import { api, ApiError } from '../lib/api';
   import type { ManagedOverview, ManagedSource } from '../lib/api-types';
-  import { expectedOf, stale } from '../lib/managed';
+  import { expectedOf, fetchedOrigins, stale } from '../lib/managed';
   import ErrorMessage from './ErrorMessage.svelte';
 
   let {
@@ -38,6 +38,8 @@
   let failure = $state<unknown>(null);
   /** The source changed since the form read it; nothing was saved. */
   let moved = $state(false);
+  /** A source of this name was added meanwhile; nothing was saved, and the form is kept. */
+  let taken = $state<string | null>(null);
 
   /** The fields as `from` holds them: the source as the form opens, or as it is now. */
   function fill(from: ManagedSource | null) {
@@ -62,6 +64,7 @@
     busy = true;
     failure = null;
     moved = false;
+    taken = null;
     const named = name.trim();
     try {
       // An addition names the removed source's last revision, if any; a change, the
@@ -75,7 +78,13 @@
       });
       done();
     } catch (caught) {
-      if (stale(caught)) {
+      if (adding && caught instanceof ApiError && caught.status === 409) {
+        // Its name taken meanwhile, or a removed one's last revision moved on: the page's
+        // records say which, read again.
+        await refresh?.().catch(() => undefined);
+        if (overview.sources.some((item) => item.name === named)) taken = named;
+        else failure = caught;
+      } else if (stale(caught)) {
         await refresh?.().catch(() => undefined);
         moved = true;
       } else failure = caught;
@@ -115,8 +124,13 @@
   >
   <p class="muted">
     {adding ? 'A new source is pinned in no project. ' : ''}Nothing fetches it until an admin asks,
-    and only from an https or SSH host the operator's helper policy lists.
+    and only from an {fetchedOrigins(overview.source_schemes, 'or')} origin whose host the operator's
+    helper policy lists.
   </p>
+  {#if taken}<p class="problem" role="alert">
+      A source named <code>{taken}</code> exists now: another admin, the CLI or a file added it meanwhile,
+      and nothing was saved. Choose another name.
+    </p>{/if}
   {#if moved}<p class="problem" role="alert">
       {source?.name ?? 'The source'} changed since this form read it, and nothing was saved: another admin,
       the CLI or a file changed it.
