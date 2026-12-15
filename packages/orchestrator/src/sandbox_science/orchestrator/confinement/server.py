@@ -30,7 +30,7 @@ from pydantic import (
 from sandbox_science.contracts import SYSTEM_CLOCK, Clock
 from sandbox_science.contracts.clock import wait_or_sleep
 from sandbox_science.contracts.logs import configure_logging
-from sandbox_science.contracts.managed_connectors import Reason
+from sandbox_science.contracts.managed_connectors import LISTED, Reason
 from sandbox_science.contracts.model import Contract, Identifier
 from sandbox_science.orchestrator import deployment_scope
 from sandbox_science.orchestrator.consistency.models import REVIEWER_MAX_RESPONSE_BYTES
@@ -49,6 +49,7 @@ from sandbox_science.orchestrator.harness import (
 )
 from sandbox_science.orchestrator.jobstate import JobState
 from sandbox_science.orchestrator.managed import ManagedRecords, listener
+from sandbox_science.orchestrator.managed.approvals import Observations
 from sandbox_science.orchestrator.managed.connectors import View, entry
 from sandbox_science.orchestrator.managed.declared import apply_at_start
 from sandbox_science.orchestrator.managed.fetches import PASS_TOKENS
@@ -1119,9 +1120,14 @@ def _connector_hub(
     assert connectors is not None  # noqa: S101 - called only with connectors
     # Every project of the deployment may be made a connector project without a restart
     # (MC-27): the managed records say which are.
+    control = ControlStore(control_path(settings.state_dir))
+    # Each registration change control reads is recorded, the operator's approvals it shows
+    # among them (MC-43), on a thread of its own.
+    observations = Observations(control)
     hub = ConnectorHub(
         {project: connectors.directory / project / REGISTRATION for project in settings.projects},
         image_revision=settings.image_revision,
+        observed=observations,
     )
     listener = web.Application(client_max_size=MAX_FRAME_BYTES)
     listener.router.add_get("/connector", hub.accept)
@@ -1130,7 +1136,6 @@ def _connector_hub(
     worker: WorkerClient | None = None
     stop_canaries = asyncio.Event()
     canaries: asyncio.Task[None] | None = None
-    control = ControlStore(control_path(settings.state_dir))
 
     async def start(app: web.Application) -> None:
         nonlocal worker, canaries
@@ -1163,6 +1168,7 @@ def _connector_hub(
         await runner.cleanup()
         if worker is not None:
             await worker.close()
+        await asyncio.to_thread(observations.close)
         control.close()
 
     app.on_startup.append(start)
@@ -1224,15 +1230,6 @@ def _mcp_status(
         for server in managed.assigned.get(project, ()):
             held = managed.reason(project, server)
             why = registration.left_out.get(server) if registration is not None else None
-            if held is not None or why is not None:
-                reason = held or why
-                assert reason is not None  # noqa: S101 - one of the two, just above
-                servers[server] = ServerStatus(
-                    state="not_in_policy",
-                    reason=reason,
-                    approval=_approval(project, server, reason, managed, registration, commands),
-                )
-                continue
             canary = latest.get(server)
             said = (
                 CanaryStatus(
@@ -1244,6 +1241,17 @@ def _mcp_status(
                 if canary is not None
                 else None
             )
+            if held is not None or why is not None:
+                reason = held or why
+                assert reason is not None  # noqa: S101 - one of the two, just above
+                servers[server] = ServerStatus(
+                    state="not_in_policy",
+                    # One held for listings only has its canaries; no other has any (MC-31).
+                    canary=said if reason == LISTED else None,
+                    reason=reason,
+                    approval=_approval(project, server, reason, managed, registration, commands),
+                )
+                continue
             if registration is not None and not registration.servers:
                 # Registered with none: its policy leaves every server out (CS-22).
                 servers[server] = ServerStatus(state="not_in_policy")

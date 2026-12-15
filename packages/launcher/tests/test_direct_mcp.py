@@ -22,6 +22,7 @@ import yaml
 from sandbox_science.launcher import direct_mcp, managed_file, orchestrator, parts
 from sandbox_science.launcher.config import LauncherError, McpDirectServer, load_config
 from sandbox_science.launcher.state import Layout
+from sandbox_science.policy.classification import revision_classification
 from sandbox_science.policy.openshell import GATEWAY_ROUTES, compile_orchestrator
 from sandbox_science.policy.store import Acceptance, FenceClassifications, PolicyStore
 
@@ -619,6 +620,73 @@ def test_each_server_a_connector_leaves_out_has_its_reason(tmp_path: Path) -> No
             providers={SERVER: {SERVER}},
         )
         assert (moved.servers, moved.left_out) == ({}, {SERVER: "awaiting_policy"}), headers
+
+
+ACCEPTED = """apiVersion: sandbox-science/v0alpha1
+kind: ProjectPolicy
+metadata: {name: lattice}
+mcp:
+  servers:
+    papers:
+      url: https://papers.example.invalid/mcp
+      revision: "2025-11-25"
+      auth: {mode: none}
+      classification: accepted
+      tools: {allow: ["*"]}
+    closed:
+      url: https://closed.example.invalid/mcp
+      revision: "2025-11-25"
+      auth: {mode: none}
+      tools: {deny: ["**"]}
+"""
+"""A policy that approved papers, added through the managed records with no checked-in
+classification (MC-32), and closed, whose rules admit no tool."""
+
+
+def test_a_server_awaiting_its_classification_is_held_for_listings_only(tmp_path: Path) -> None:
+    """MC-31 at the compile: a server its policy classifies ``accepted``, with no revision
+    of the project's in force, is kept, its endpoint admitting the listing methods and no
+    tool, whatever its tool rules say, so that its connector lists it; it is
+    ``awaiting_classification`` beside, where a server whose rules admit no tool is still
+    left out, ``not_in_policy``. Once a revision is in force it is served with the tools
+    the revision admits, and the reason goes."""
+    from sandbox_science.policy import parse_policy
+
+    site = direct_files(tmp_path)
+    servers = {"papers": McpDirectServer(), "closed": McpDirectServer()}
+
+    def compiled(revisions: dict[str, str]) -> direct_mcp.DirectEgress:
+        found = FenceClassifications(
+            {
+                name: revision_classification(text.encode(), name)
+                for name, text in revisions.items()
+            },
+            {},
+        )
+        return direct_mcp.compile_connector_egress(
+            policy=parse_policy(ACCEPTED),
+            ceiling=site / "pool-ceiling.yaml",
+            targets=site / "targets.yaml",
+            project="lattice",
+            servers=servers,
+            python="/opt/sandbox-science/bin/python",
+            classifications=found,
+        )
+
+    awaiting = compiled({})
+    assert list(awaiting.servers) == ["papers"]
+    assert awaiting.left_out == {"papers": "awaiting_classification", "closed": "not_in_policy"}
+    assert awaiting.servers["papers"]["tools"] == {"allow": [], "deny": []}
+    assert list(awaiting.fragment.network_policies) == ["mcp-papers"]
+    assert "awaits the project's accepted classification" in " ".join(awaiting.fence_notes())
+    revision = (
+        "apiVersion: sandbox-science/v0alpha1\nkind: ToolClassification\nserver: papers\n"
+        'tools:\n  papers_search:\n    class: read\n    reason: "Reviewed."\n'
+    )
+    served = compiled({"papers": revision})
+    assert served.left_out == {"closed": "not_in_policy"}
+    assert served.servers["papers"]["tools"]["allow"] == ["**"]  # its rules, once classified
+    assert served.revisions["papers"] == hashlib.sha256(revision.encode()).hexdigest()
 
 
 KEYED = """apiVersion: sandbox-science/v0alpha1

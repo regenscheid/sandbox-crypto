@@ -12,7 +12,9 @@ that connector before it lists them (CS-34), and a held call whose retry names a
 request has the worker withdraw the one it waited on (CS-37). A project the records make
 no connector project, or assign no server, gets no connector, and its runs are told so
 (``withheld``), as are those of one whose policy leaves every server out (registered with
-none), or that waits for a connector's place (``awaiting_slot``, MC-28). A project whose
+none), that waits for a connector's place (``awaiting_slot``, MC-28), or whose servers
+await an admin's classification, which its connector holds for listings only and runs are
+not offered (``awaiting_classification``, MC-31). A project whose
 registration is missing or cannot be read, as when its owner's first start of it failed
 before its token was registered, or its owner fenced it, is one whose connector is down
 (CS-34): its runs are offered the servers the records assign to it, which wait for its
@@ -30,6 +32,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Final
 
 from sandbox_science.contracts import SYSTEM_CLOCK, Clock
+from sandbox_science.contracts.managed_connectors import LISTED
 from sandbox_science.orchestrator.connectors import ToolClassSource
 from sandbox_science.orchestrator.control import ControlError, ControlStore
 from sandbox_science.orchestrator.harness import McpOffer
@@ -48,6 +51,9 @@ LEFT_OUT: Final = {"offered": False, "reason": "policy"}
 out (CS-22)."""
 AWAITING_SLOT: Final = {"offered": False, "reason": "awaiting_slot"}
 """What they say when its project's connector waits for a place (MC-28)."""
+AWAITING_CLASSIFICATION: Final = {"offered": False, "reason": LISTED}
+"""What they say when a server of its project awaits its classification, which its
+connector holds for listings only, and no other is served (MC-31)."""
 UNREAD: Final = {"offered": False, "reason": "records_unread"}
 """What they say while control has not read the managed records since its start: no run
 is offered a connector it cannot tell is still the project's."""
@@ -145,9 +151,9 @@ class ConnectorAccess:
             return None
         registration = self.hub.registration(project)
         # Not registered: its connector is down, not left out, and its own servers wait for
-        # it (CS-34).
+        # it (CS-34). One its connector holds for listings only is not offered (MC-31).
         if registration is not None:
-            named = tuple(server for server in named if server in registration.servers)
+            named = tuple(server for server in named if server in registration.served)
         return named or None
 
     def offer(self, project: str) -> McpOffer | None:
@@ -171,7 +177,9 @@ class ConnectorAccess:
             return dict(UNREAD)
         if self._unnamed(project):
             return dict(NOT_CONFIGURED)
-        return dict(AWAITING_SLOT if self._waiting(project) else LEFT_OUT)
+        if self._waiting(project):
+            return dict(AWAITING_SLOT)
+        return dict(AWAITING_CLASSIFICATION if self._listed(project) else LEFT_OUT)
 
     def why(self, project: str) -> str:
         if self.managed() is None:
@@ -180,6 +188,11 @@ class ConnectorAccess:
             return f"no connector server is named for project {project}"
         if self._waiting(project):
             return f"project {project}'s connector waits for a place (awaiting_slot)"
+        if self._listed(project):
+            return (
+                f"project {project}'s connector servers await an admin's acceptance of their "
+                "classification (awaiting_classification), or its policy leaves them out"
+            )
         return f"project {project}'s policy leaves every connector server out"
 
     def _unnamed(self, project: str) -> bool:
@@ -188,7 +201,12 @@ class ConnectorAccess:
         named = found.served.projects.get(project) if found is not None else None
         return project not in self.hub.projects or not named
 
-    def _waiting(self, project: str) -> bool:
+    def _reasons(self, project: str) -> set[str]:
         registration = self.hub.registration(project) if project in self.hub.projects else None
-        reasons = set(registration.left_out.values()) if registration is not None else set[str]()
-        return reasons == {"awaiting_slot"}
+        return set(registration.left_out.values()) if registration is not None else set[str]()
+
+    def _waiting(self, project: str) -> bool:
+        return self._reasons(project) == {"awaiting_slot"}
+
+    def _listed(self, project: str) -> bool:
+        return LISTED in self._reasons(project)

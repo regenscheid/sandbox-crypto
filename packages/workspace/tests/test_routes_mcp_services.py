@@ -8,6 +8,7 @@ project lists every configured service."""
 from __future__ import annotations
 
 import hashlib
+import json
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -1005,3 +1006,32 @@ async def test_one_projects_unreadable_entry_leaves_the_others_pages_alone(
     assert (p2_found.path, p2_found.services) == ("unknown", [])
     assert p2_found.status_unavailable == UNREADABLE
     assert "served" not in text
+
+
+async def test_a_service_awaiting_its_classification_is_checked_and_shows_its_canary(
+    aiohttp_client: ClientFactory, aiohttp_server: ServerFactory, state_dir: Path, static_dir: Path
+) -> None:
+    """F9 in the workspace (MC-31): control's status says p1's web is left out awaiting
+    its classification, which p1's connector holds for listings only. The user's check of
+    it asks control, which lists it through p1's connector, and its canary is shown; a
+    service left out for any other reason is still refused unasked."""
+    other_projects(state_dir)
+    status: dict[str, Any] = json.loads(json.dumps(CONNECTOR_STATUS))
+    servers = status["projects"]["p1"]["servers"]
+    servers["web"] = {"state": "not_in_policy", "reason": "awaiting_classification"}
+    control, checks = await fake_control(aiohttp_server, status)
+    client = await workspace(
+        aiohttp_client, state_dir, static_dir, mcp_inventory=DEPLOYMENT, mcp_checks=checks
+    )
+
+    async def check() -> Any:
+        return await client.post(
+            "/api/v0/projects/p1/mcp-services/web/check", json={}, headers=origin(client)
+        )
+
+    response = await check()
+    assert response.status == 200, await response.text()
+    assert control.checked == [("p1", "web")]
+    servers["web"] = {"state": "not_in_policy", "reason": "awaiting_policy"}
+    await error_of(await check(), 404, "not_found")
+    assert control.checked == [("p1", "web")]

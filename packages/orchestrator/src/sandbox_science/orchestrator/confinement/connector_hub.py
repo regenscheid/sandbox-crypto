@@ -42,7 +42,7 @@ from pydantic import Field, JsonValue, ValidationError, model_validator
 
 from sandbox_science.contracts import SYSTEM_CLOCK, Clock
 from sandbox_science.contracts.clock import wait_or_sleep
-from sandbox_science.contracts.managed_connectors import Reason
+from sandbox_science.contracts.managed_connectors import Reason, listed_apart
 from sandbox_science.contracts.model import Contract, Identifier
 from sandbox_science.orchestrator.connectors import CONNECTION, ConnectorError
 from sandbox_science.orchestrator.continuity.records import Ownership
@@ -108,37 +108,20 @@ UNSENT: Final = {CONNECTION: "unsent"}
 """A request never sent, for want of a connected connector or of a free slot of one."""
 
 
-APPROVED: Final = frozenset({"awaiting_policy", "awaiting_ceiling"})
-"""The reasons the operator's approval ends (MC-13): a server left out for one, served in
-the owner's next registration, was approved. A freed slot or a classification is none."""
-
-
-@dataclass(frozen=True)
-class Approved:
-    """An approval control observed in an owner's registration (MC-43): ``server`` of
-    ``project`` served under the policy revision ``policy``, left out for ``before``."""
-
-    project: str
-    server: str
-    policy: str | None
-    before: str | None
-
-
-def said_approved(found: Approved) -> None:
-    """The observed approval as a log line of its own kind, apart from the records' own
-    changes (``managed change:``), since no record changed."""
-    _log.info(
-        "managed approval observed: %s/%s served under the policy revision %s, %s before",
-        found.project, found.server, found.policy or "unnamed", found.before,
-    )  # fmt: skip
+type Observer = Callable[[str, tuple[str, ...], Mapping[str, Reason], str | None], object]
+"""What control does with each changed registration it reads of a project: the servers its
+connector holds, those left out by reason, and the policy revision compiled against
+(``managed.approvals.Observations``, which records the operator's approvals, MC-43)."""
 
 
 class ConnectorRegistration(Contract):
     """The owner's registration of a project's connector (CS-10): its token's SHA-256 and
-    the servers it serves. A project that gets no server is registered with none and no
-    token, and no connection is ever accepted for it. Beside them, why the owner left out
-    each other server the records assign to the project (``left_out``, MC-15), and the
-    policy revision in force it compiled against (``policy``)."""
+    the servers its connector holds. A project that gets no server is registered with none
+    and no token, and no connection is ever accepted for it. Beside them, why the owner left
+    out each other server the records assign to the project (``left_out``, MC-15), and the
+    policy revision in force it compiled against (``policy``). A server awaiting its
+    classification is in both: its connector holds it for listings only (MC-31), so the
+    canaries and the user's check list it, and no run is offered it (``served``)."""
 
     token_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     servers: tuple[Identifier, ...] = Field(default=(), max_length=64)
@@ -149,7 +132,14 @@ class ConnectorRegistration(Contract):
     def _token_with_servers(self) -> ConnectorRegistration:
         if (self.token_sha256 is None) != (not self.servers):
             raise ValueError("a registration has a token exactly when it has servers")
+        listed_apart(self.servers, self.left_out)
         return self
+
+    @property
+    def served(self) -> tuple[str, ...]:
+        """The servers its runs may be offered: those its connector holds, but for any held
+        for listings only."""
+        return tuple(server for server in self.servers if server not in self.left_out)
 
     def presented(self, digest: bytes) -> bool:
         """Whether a connection that presented the token of SHA-256 ``digest`` holds this
@@ -258,12 +248,12 @@ class ConnectorHub:
         wait: float = CONNECTOR_WAIT,
         calls: int = CONNECTOR_CALLS,
         drain: float = RELAY_SECONDS,
-        approved: Callable[[Approved], None] | None = None,
+        observed: Observer | None = None,
     ) -> None:
         self._files = dict(registrations)
-        self.approved: Callable[[Approved], None] = approved or said_approved
-        """What control does with an approval it observes (``said_approved``): the seam a
-        store event of control's will use, once the events take its way."""
+        self.observed = observed
+        """What control does with each changed registration it reads: records the
+        operator's approvals it shows (MC-43); None records nothing."""
         self.image_revision = image_revision
         self.requests, self.listings = requests, listings
         self.clock, self.wait, self.calls, self.drain = clock, wait, calls, drain
@@ -277,7 +267,7 @@ class ConnectorHub:
         self._tasks: set[asyncio.Task[None]] = set()
         self._closing = False
         self._seen: dict[str, ConnectorRegistration] = {}
-        """Each project's last registration read, to tell an approval the owner followed."""
+        """Each project's last registration read: only a change of it is observed."""
 
     @property
     def projects(self) -> frozenset[str]:
@@ -286,15 +276,12 @@ class ConnectorHub:
     def registration(self, project: str) -> ConnectorRegistration | None:
         path = self._files.get(project)
         found = read_registration(path) if path is not None else None
-        last = self._seen.get(project)
-        if found is not None and found != last:
+        if found is not None and found != self._seen.get(project):
             self._seen[project] = found
-            before = last.left_out if last is not None else {}
-            for server in found.servers:
-                if (why := before.get(server)) in APPROVED:
-                    # An approval is the operator's, never the app's: control says it saw one
-                    # (MC-43), once, at its first read of the owner's new registration.
-                    self.approved(Approved(project, server, found.policy, why))
+            if self.observed is not None:
+                # An approval is the operator's, never the app's: control records that it
+                # saw one (MC-43), at its first read of the owner's new registration.
+                self.observed(project, found.servers, found.left_out, found.policy)
         return found
 
     def current(self, project: str) -> Link | None:

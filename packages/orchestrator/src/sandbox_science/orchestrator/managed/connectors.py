@@ -30,6 +30,7 @@ from sandbox_science.contracts.managed_connectors import (
 )
 from sandbox_science.orchestrator.control import ControlError, ControlStore
 from sandbox_science.orchestrator.documents import DocumentStore
+from sandbox_science.policy.effects import ACCEPTED
 
 from .records import Server
 from .store import UNREADABLE, ManagedRecords
@@ -76,8 +77,10 @@ def view(control: ControlStore, deployment: Collection[str]) -> View:
     # others are served as they are.
     found = ManagedRecords(control).records()
     with control.read() as tx:
+        # Control's observations of the owners' registrations change no record.
         (revision,) = tx.sql.execute(
-            "SELECT coalesce(max(event_id), 0) FROM managed_events WHERE outcome='done'"
+            "SELECT coalesce(max(event_id), 0) FROM managed_events WHERE outcome='done' "
+            "AND way!='owner'"
         ).fetchone()
     live = [record for record in found if record.status == "active"]
     invalid = tuple(f"{r.kind} {r.name}" for r in live if r.state == UNREADABLE)
@@ -149,9 +152,11 @@ def view(control: ControlStore, deployment: Collection[str]) -> View:
 
 def entry(name: str, server: Server) -> dict[str, JsonValue]:
     """The policy entry ``mcp.servers.<name>`` a project's policy revision needs before its
-    connector serves the server (MC-16): its URL, revision and ``auth`` naming the server's
-    provider. A server whose record names no URL takes the one the operator gives it.
-    No classification and no tool rule: those stay the operator's (MC-32, lane M4)."""
+    connector serves the server (MC-16): its URL, revision, ``auth`` naming the server's
+    provider, and ``classification: accepted``, so that the project's accepted revision
+    classifies it and it serves listings only until there is one (MC-32). A server whose
+    record names no URL takes the one the operator gives it. No tool rule: those stay the
+    operator's."""
     provider = server.provider or f"ss-mcp-{name}"
     auth: dict[str, JsonValue]
     if server.auth == "headers":
@@ -172,6 +177,7 @@ def entry(name: str, server: Server) -> dict[str, JsonValue]:
         "url": server.url or "https://<the server's URL>",
         "revision": server.revision,
         "auth": auth,
+        "classification": ACCEPTED,
     }
 
 

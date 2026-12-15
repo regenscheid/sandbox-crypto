@@ -23,19 +23,21 @@ from pydantic import TypeAdapter, ValidationError
 
 from sandbox_science.contracts.managed_connectors import ManagedConnectors
 from sandbox_science.orchestrator.confinement.connector_access import ConnectorAccess, ManagedSource
-from sandbox_science.orchestrator.confinement.connector_hub import Approved, ConnectorHub
+from sandbox_science.orchestrator.confinement.connector_hub import ConnectorHub
 from sandbox_science.orchestrator.confinement.server import ConnectorAccessSettings, create_app
 from sandbox_science.orchestrator.control import ControlError, ControlStore
 from sandbox_science.orchestrator.control.store import store_path
 from sandbox_science.orchestrator.managed import (
+    Actor,
     Assignment,
     Behind,
     ManagedRecords,
     Project,
     Server,
 )
+from sandbox_science.orchestrator.managed.approvals import Observations
 from sandbox_science.orchestrator.managed.connectors import entry, view
-from sandbox_science.policy.model import McpAuth
+from sandbox_science.policy.model import McpAuth, McpServer
 from sandbox_science.testing import FakeClock
 
 from .managed_support import OPERATOR, assign, unparsed, unreadable_name
@@ -101,8 +103,10 @@ def test_the_records_give_the_owners_each_connector_projects_servers(tmp_path: P
 
 
 def test_the_policy_entry_a_server_needs_names_its_provider(tmp_path: Path) -> None:
-    """MC-16: the entry for each auth mode, its headers bound to the server's provider, and
-    none a classification or a tool rule, which stay the operator's."""
+    """MC-16 and MC-32: the entry for each auth mode, its headers bound to the server's
+    provider, ``classification: accepted``, so that the project's accepted revision alone
+    classifies it, and no tool rule, which stays the operator's. It is an entry the policy
+    takes."""
     assert entry("research", ACCESS) == {
         "url": "https://research-mcp.example/mcp",
         "revision": "2025-11-25",
@@ -110,7 +114,9 @@ def test_the_policy_entry_a_server_needs_names_its_provider(tmp_path: Path) -> N
             "mode": "headers",
             "headers": {"CF-Access-Client-Id": "${provider:research-access.CF_ACCESS_CLIENT_ID}"},
         },
+        "classification": "accepted",
     }
+    assert McpServer.model_validate(entry("research", ACCESS)).classification == "accepted"
     keyed = entry("keys", Server(auth="bearer", headers={"Authorization": "KEY"}))
     assert keyed["auth"] == {
         "mode": "bearer",
@@ -285,49 +291,154 @@ def test_a_run_is_offered_only_what_the_records_still_assign(tmp_path: Path) -> 
     control.close()
 
 
+SERVERS = ("closed", "docs", "papers", "web", "wiki")
+
+
+def observed_hub(path: Path, control: ControlStore) -> ConnectorHub:
+    """Control's hub over ``path``, recording what it reads in ``control`` as it reads it."""
+    observations = Observations(control)
+    return ConnectorHub({"crypto": path}, image_revision="r", observed=observations.record)
+
+
 def test_control_observes_an_approval_in_the_owners_registration(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     """F6's control side and MC-43: a server the owner left out awaiting its policy or the
-    ceiling, served in its next registration after the operator's approval, is said as an
-    approval observed, with the revision, once, in a line of its own kind, through the seam
-    a store event will use; one served once a slot freed, or left out by its rules, is no
-    approval of the operator's and is not said."""
+    ceiling, held in a later registration after the operator's approval, is recorded as an
+    event ``approved`` of the way ``owner``, with the revision, once, and said in a line of
+    its own kind; the wait before it as an event ``awaiting``. One served once a slot freed,
+    or left out by its rules, is no approval of the operator's: no event, nothing said.
+    Neither is a change of a record: no ``managed change:`` line, and the records' revision
+    the owners follow does not move."""
+    state = tmp_path / "state"
+    assign(state, {"crypto": SERVERS})
+    control = ControlStore(store_path(state))
+    records = ManagedRecords(control)
     path = tmp_path / "crypto.json"
-    seen: list[Approved] = []
-    hub = ConnectorHub({"crypto": path}, image_revision="r", approved=seen.append)
-    said = ConnectorHub({"crypto": path}, image_revision="r")
+    hub = observed_hub(path, control)
 
     def registered(found: dict[str, object]) -> None:
         path.write_text(json.dumps({"token_sha256": "0" * 64, **found}))
         path.chmod(0o600)
 
+    def observations() -> list[tuple[str, str, dict[str, object]]]:
+        return [
+            (e.operation, e.name, e.detail)
+            for e in reversed(records.events(kind="assignment"))
+            if e.actor.way == "owner"
+        ]
+
+    before = view(control, ("crypto",)).served.revision
+    first = "sha256:" + "1" * 64
     left = {
         "web": "awaiting_policy",
         "wiki": "awaiting_ceiling",
         "docs": "awaiting_slot",
         "closed": "not_in_policy",
     }
-    registered({"servers": ["papers"], "left_out": left})
-    assert hub.registration("crypto") is not None
-    assert said.registration("crypto") is not None
+    registered({"servers": ["papers"], "left_out": left, "policy": first})
     caplog.set_level(logging.INFO)
+    assert hub.registration("crypto") is not None
     revision = "sha256:" + "2" * 64
-    registered({"servers": ["closed", "docs", "papers", "web", "wiki"], "policy": revision})
+    registered({"servers": list(SERVERS), "policy": revision})
     for _ in range(3):
         hub.registration("crypto")
-        said.registration("crypto")
-    assert seen == [
-        Approved("crypto", "web", revision, "awaiting_policy"),
-        Approved("crypto", "wiki", revision, "awaiting_ceiling"),
+    assert observations() == [
+        ("awaiting", "crypto/web", {"reason": "awaiting_policy", "policy": first}),
+        ("awaiting", "crypto/wiki", {"reason": "awaiting_ceiling", "policy": first}),
+        ("approved", "crypto/web", {"before": "awaiting_policy", "policy": revision}),
+        ("approved", "crypto/wiki", {"before": "awaiting_ceiling", "policy": revision}),
     ]
+    (event,) = [e for e in records.events(name="crypto/web") if e.operation == "approved"]
+    assert (event.actor.way, event.actor.name, event.before, event.after) == (
+        "owner",
+        "control",
+        1,
+        1,
+    )
     lines = [r.getMessage() for r in caplog.records if "observed" in r.getMessage()]
     assert lines == [
         f"managed approval observed: crypto/{server} served under the policy revision "
-        f"{revision}, {before} before"
-        for server, before in (("web", "awaiting_policy"), ("wiki", "awaiting_ceiling"))
+        f"{revision}, {why} before"
+        for server, why in (("web", "awaiting_policy"), ("wiki", "awaiting_ceiling"))
     ]
     assert not any(r.getMessage().startswith("managed change:") for r in caplog.records)
+    assert view(control, ("crypto",)).served.revision == before
+    control.close()
+
+
+def test_an_approval_is_recorded_once_across_polls_and_restarts(tmp_path: Path) -> None:
+    """MC-43: control writes an observation once per change of what it sees, whatever its
+    polls and restarts: a restarted control reading the same registration again writes
+    nothing; an approval made while control was down is recorded at its first read; and a
+    server approved into awaiting its classification, which its connector holds for
+    listings only (MC-31), is an approval of the operator's, while its later acceptance by
+    an admin is not (the worker records that)."""
+    state = tmp_path / "state"
+    assign(state, {"crypto": SERVERS})
+    path = tmp_path / "crypto.json"
+
+    def registered(found: dict[str, object]) -> None:
+        path.write_text(json.dumps(found))
+        path.chmod(0o600)
+
+    def restarted() -> tuple[ControlStore, ConnectorHub]:
+        control = ControlStore(store_path(state))
+        return control, observed_hub(path, control)
+
+    def observed(control: ControlStore) -> list[str]:
+        return [
+            f"{e.operation} {e.name}"
+            for e in reversed(ManagedRecords(control).events(kind="assignment"))
+            if e.actor.way == "owner"
+        ]
+
+    token = {"token_sha256": "0" * 64}
+    registered({**token, "servers": ["papers"], "left_out": {"web": "awaiting_policy"}})
+    control, hub = restarted()
+    hub.registration("crypto")
+    control.close()
+    control, hub = restarted()  # the same registration, read again after a restart
+    for _ in range(3):
+        hub.registration("crypto")
+    assert observed(control) == ["awaiting crypto/web"]
+    control.close()
+    # Approved into listings only while control was down.
+    listed = {"web": "awaiting_classification"}
+    registered({**token, "servers": ["papers", "web"], "left_out": listed})
+    control, hub = restarted()
+    hub.registration("crypto")
+    assert observed(control) == ["awaiting crypto/web", "approved crypto/web"]
+    # An admin's acceptance serves it: no approval of the operator's.
+    registered({**token, "servers": ["papers", "web"]})
+    hub.registration("crypto")
+    control.close()
+    control, hub = restarted()
+    hub.registration("crypto")
+    assert observed(control) == ["awaiting crypto/web", "approved crypto/web"]
+    control.close()
+
+
+def test_an_observation_is_no_operation_and_is_recorded_off_the_loop(tmp_path: Path) -> None:
+    """The way ``owner`` is control's observations' alone: no operation, from the app, the
+    CLI or a file, may be made as it. ``Observations`` records each registration it is
+    given on a thread of its own, in order, and has recorded every one once closed; one
+    given after, as control stops, is not recorded and raises nothing."""
+    state = tmp_path / "state"
+    assign(state, {"crypto": ("web",)})
+    control = ControlStore(store_path(state))
+    records = ManagedRecords(control)
+    owner = Actor(way="owner", name="control")
+    with pytest.raises(ControlError, match="observation of an owner's") as refused:
+        records.add(owner, "server", "other", Server())
+    assert refused.value.kind == "policy_denied"
+    observations = Observations(control)
+    observations("crypto", (), {"web": "awaiting_ceiling"}, None)
+    observations("crypto", ("web",), {}, "sha256:" + "3" * 64)
+    observations.close()
+    assert [e.operation for e in records.events(name="crypto/web")][:2] == ["approved", "awaiting"]
+    observations("crypto", (), {"web": "awaiting_policy"}, None)  # stopping: not recorded
+    control.close()
 
 
 async def test_the_owners_read_the_managed_connectors_each_with_its_own_token(

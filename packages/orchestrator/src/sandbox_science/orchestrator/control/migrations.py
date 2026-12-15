@@ -4507,7 +4507,9 @@ def _managed_records(schema: Schema) -> None:
     (``interactive`` or ``file:<label>``) and its status, a removed one kept as a tombstone;
     and their events, written once: an update, a deletion, and an insert that would
     replace a row, of either table are refused but as the operations make them. No row
-    holds a secret value. Each source the control
+    holds a secret value. An event's way is ``owner`` for control's observation of an
+    owner's registration (``managed.approvals``), which changes no record (lane M4, while
+    this version was unreleased). Each source the control
     store has imports of, but the built-in skills, becomes an interactive source record
     from its latest import (MC-50, "CLI-pinned packs"), with its event."""
     for statement in (
@@ -4540,7 +4542,7 @@ BEGIN SELECT RAISE(ABORT, 'a managed record moves one revision at a time'); END"
     event_id INTEGER PRIMARY KEY,
     at TEXT NOT NULL CHECK (length(at) BETWEEN 1 AND 64),
     actor TEXT NOT NULL CHECK (json_valid(actor) AND length(CAST(actor AS BLOB)) <= 4096),
-    way TEXT NOT NULL CHECK (way IN ('app', 'cli', 'file', 'migration')),
+    way TEXT NOT NULL CHECK (way IN ('app', 'cli', 'file', 'migration', 'owner')),
     operation TEXT NOT NULL CHECK (length(operation) BETWEEN 1 AND 32),
     kind TEXT CHECK (kind IS NULL OR kind IN {_MANAGED_KINDS}),
     name TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND 200),

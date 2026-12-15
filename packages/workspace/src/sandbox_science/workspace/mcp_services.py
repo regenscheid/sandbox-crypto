@@ -148,9 +148,11 @@ class ProjectServices:
         return self.status.servers.get(name) if self.status is not None else None
 
     def out_of_policy(self, name: str) -> bool:
-        """Whether control says the project's policy leaves the service ``name`` out."""
+        """Whether control says the project's policy leaves the service ``name`` out, its
+        connector not holding it even for listings (one awaiting its classification it
+        holds, MC-31: it is checked and has canaries)."""
         found = self.state(name)
-        return found is not None and found.state == "not_in_policy"
+        return found is not None and found.state == "not_in_policy" and not found.listed
 
     @property
     def no_connector(self) -> bool:

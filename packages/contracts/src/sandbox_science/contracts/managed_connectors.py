@@ -7,12 +7,14 @@ credential headers and provider, and the records' revision. Control answers it (
 the host launcher on its own listener; no value of a credential is in it.
 
 What an owner leaves out of a project's connector it reports with the project's
-registration, by reason (``Reason``, MC-15), and control shows it in its status.
+registration, by reason (``Reason``, MC-15), and control shows it in its status. A server
+awaiting its classification (``LISTED``) is the one reason whose server the connector
+holds, for listings only (MC-31).
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from typing import Annotated, Final, Literal
 
 from pydantic import AfterValidator, Field, StringConstraints, model_validator
@@ -32,6 +34,7 @@ type Reason = Literal[
     "awaiting_slot",
     "provider_not_attached",
     "invalid_record",
+    "awaiting_classification",
     "not_in_policy",
 ]
 """Why a server assigned to a connector project is not served there (MC-15):
@@ -42,8 +45,16 @@ pool ceiling does not admit it or its host; ``refused_floor``, its host is on th
 applied, an ``oauth`` server not connected); ``awaiting_slot``, the project waits for a
 connector's place (MC-28); ``provider_not_attached``, its provider is not one the owner's
 configuration lets it attach; ``invalid_record``, its stored record cannot be read as one,
-and control holds it back; ``not_in_policy``, anything else that leaves it out, such as a
-policy that admits none of its tools."""
+and control holds it back; ``awaiting_classification``, its policy, the floor and the
+ceiling admit it but its policy classifies it ``accepted`` and no classification of the
+project's is in force (MC-31): its connector holds it for listings only, so the owner
+registers it among the servers too, and runs are not offered it; ``not_in_policy``,
+anything else that leaves it out, such as a policy that admits none of its tools."""
+
+LISTED: Final[Reason] = "awaiting_classification"
+"""The reason of a server a project's connector holds for listings only (MC-31): its
+registration names it among the servers and among those left out, and no run is offered
+it."""
 
 # The one place of the names a managed server and its credential take: the records, the
 # launcher's and the site's configurations, which become records, and the policy's own
@@ -62,6 +73,19 @@ ServerName = Annotated[str, StringConstraints(pattern=rf"^{SERVER_NAME}$")]
 ProviderName = Annotated[str, StringConstraints(pattern=rf"^{PROVIDER_NAME}$")]
 HeaderName = Annotated[str, StringConstraints(pattern=rf"^{HEADER_NAME}$")]
 ProviderKey = Annotated[str, StringConstraints(pattern=rf"^{PROVIDER_KEY}$")]
+
+
+def listed_apart(servers: Collection[str], left_out: Mapping[str, str]) -> None:
+    """Refuse a registration's servers and those left out that disagree: a server may be
+    in both only awaiting its classification (``LISTED``), held for listings only, and a
+    server awaiting its classification is always held. Raises ValueError."""
+    both = set(servers) & set(left_out)
+    held = {server for server, reason in left_out.items() if reason == LISTED}
+    if both != held:
+        raise ValueError(
+            "a server both served and left out is one awaiting its classification, which "
+            "its connector holds for listings only"
+        )
 
 
 def distinct_headers[T: Mapping[str, str]](headers: T) -> T:
