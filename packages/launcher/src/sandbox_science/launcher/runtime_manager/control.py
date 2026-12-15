@@ -27,6 +27,7 @@ from pydantic import Field, TypeAdapter, ValidationError
 
 from sandbox_science.contracts.managed_connectors import ManagedConnectors
 from sandbox_science.contracts.model import Contract
+from sandbox_science.contracts.sealing import CredentialReport, ManagedCredentials
 from sandbox_science.launcher.config import LauncherError
 
 _ANSWER_BYTES = 4096
@@ -76,6 +77,8 @@ class PendingFetch(Contract):
 
 _PENDING = TypeAdapter(list[PendingFetch])
 _FETCHES_BYTES = 1024 * 1024
+_CREDENTIALS_BYTES = 4 * 1024 * 1024
+"""What the registrar has to do: 64 envelopes, well within."""
 _RESULT_WAIT = 300.0
 """Seconds control may take to check and import a fetch's result before it answers."""
 
@@ -257,6 +260,31 @@ class ControlClient:
         raise ControlError(
             f"control answered project {project}'s connector unregister with HTTP {status}" + said
         )
+
+    def credentials(self) -> ManagedCredentials:
+        """The credentials pending and the providers to delete (MC-20): envelopes only the
+        registrar's key opens, never a value."""
+        status, value = self._call(
+            "GET", "/managed/credentials", answer=_CREDENTIALS_BYTES, token=True
+        )
+        if status != 200:
+            raise ControlError(
+                f"control answered the credentials with HTTP {status}" + _message(value)
+            )
+        try:
+            return ManagedCredentials.model_validate(value)
+        except ValidationError:
+            raise ControlError("control's credentials are not ones the manager reads") from None
+
+    def credential_report(self, server: str, report: CredentialReport) -> None:
+        """Tell control the registrar's outcome for ``server``'s credential."""
+        body = report.model_dump_json().encode()
+        status, value = self._call("POST", f"/managed/credentials/{server}", body)
+        if status != 200:
+            raise ControlError(
+                f"control answered {server}'s credential outcome with HTTP {status}"
+                + _message(value)
+            )
 
     def fetches(self) -> list[PendingFetch]:
         """The open fetches of the managed skill sources, oldest first (MC-36)."""

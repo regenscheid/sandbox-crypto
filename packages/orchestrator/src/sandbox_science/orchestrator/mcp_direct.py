@@ -109,6 +109,9 @@ class DirectServer:
     url: str
     credentials: Mapping[str, str] = field(default_factory=dict[str, str])
     tools: ToolAdmission = field(default_factory=ToolAdmission)
+    scheme: str | None = None
+    """A bearer server's scheme: its one credential header is ``<scheme> <placeholder>``
+    (docs/specs/managed-connectors-and-skills.md, MC-24)."""
 
 
 MAX_REPORTED_TOOLS: Final = 2048
@@ -429,12 +432,13 @@ class DirectClient:
             headers["MCP-Protocol-Version"] = PROTOCOL
             if mcp_session:
                 headers["Mcp-Session-Id"] = mcp_session
-        for name, variable in self._servers[server].credentials.items():
+        declared = self._servers[server]
+        for name, variable in declared.credentials.items():
             value = self._environ.get(variable, "")
             if not _PLACEHOLDER.fullmatch(value):
                 # Only a placeholder leaves: the harness never sends a credential it holds.
                 raise ConnectorError("unavailable", f"{variable} holds no OpenShell placeholder")
-            headers[name] = value
+            headers[name] = f"{declared.scheme} {value}" if declared.scheme else value
         return headers
 
 

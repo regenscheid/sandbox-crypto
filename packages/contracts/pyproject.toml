@@ -9,6 +9,12 @@ dependencies = [
     "pydantic>=2.9",
 ]
 
+[project.optional-dependencies]
+# sealing.py's seal, unseal and generate (the launcher depends on it already).
+sealing = [
+    "cryptography>=43",
+]
+
 [build-system]
 requires = ["hatchling>=1.25"]
 build-backend = "hatchling.build"

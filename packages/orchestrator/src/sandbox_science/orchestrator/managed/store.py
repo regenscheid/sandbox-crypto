@@ -75,8 +75,12 @@ _ROW: Final = (
     "SELECT kind,name,revision,owner,status,body,detached_from,changed FROM managed_records"
 )
 
+_SECURE_DELETE: Final = {0: "OFF", 1: "ON", 2: "FAST"}
 _HELD: ContextVar[list[tuple[object, ...]] | None] = ContextVar("managed_log", default=None)
 """The log lines of the change being made, which are logged once it commits."""
+_CLEARED: ContextVar[list[str] | None] = ContextVar("managed_cleared", default=None)
+"""The servers whose envelope the change being made cleared, after which the store's
+write-ahead log is truncated (``truncated``)."""
 _TOLERANT: ContextVar[bool] = ContextVar("managed_tolerant", default=False)
 """Whether reads take a stored record that no longer parses (``tolerant``)."""
 UNREADABLE: Final = "unreadable"
@@ -249,10 +253,12 @@ class ManagedRecords:
         kind: Kind | None,
         name: str,
         action: Callable[[sqlite3.Connection], T],
+        refusal: Mapping[str, object] | None = None,
     ) -> T:
         """Make ``action``'s change in one transaction, once ``actor`` may change records
         at all, its log lines logged once it commits; a refusal by a check is an event of
-        its own (MC-43)."""
+        its own (MC-43), with ``refusal`` beside its reason (who asked for it, when that is
+        not ``actor``)."""
         try:
             authorized(actor)
             with held() as lines:
@@ -262,6 +268,7 @@ class ManagedRecords:
                 except sqlite3.IntegrityError as error:
                     raise ControlError(INVALID_REQUEST, refused(error)) from None
                 emit(lines)
+                truncated(self.control)
             return made
         except ControlError as error:
             if error.kind in _REFUSALS:
@@ -269,7 +276,8 @@ class ManagedRecords:
                 # its event fits.
                 said = error.message
                 reason: dict[str, object] = {
-                    "reason": said if len(said) <= _REASON else f"{said[:_REASON]}…"
+                    "reason": said if len(said) <= _REASON else f"{said[:_REASON]}…",
+                    **(refusal or {}),
                 }
                 with self.control.write() as tx:
                     event(tx.sql, actor, operation, kind, name, 0, 0, reason, "refused")
@@ -287,20 +295,25 @@ def put(
     operation: str = "add",
     note: Mapping[str, object] | None = None,
     adopt: bool = False,
+    sealed: bool = False,
 ) -> Record:
     """Make or change a record, in the open change ``db``: ``add`` makes one that is not
-    there or is a tombstone, ``change`` one that is, and ``adopt`` (a file's apply with
-    ``--adopt``) takes an interactive record into the file."""
+    there or is a tombstone, ``change`` one that is, ``set`` either, and ``adopt`` (a file's
+    apply with ``--adopt``) takes an interactive record into the file. Only ``sealed``, the
+    setting of a credential with its envelope (``credentials.set_sealed``), writes a
+    credential that is not ``external``."""
     with tolerant():  # a change writes a sound body over one that no longer parses
         found = _current(db, actor, kind, name, expected, owned=not adopt)
     live = found is not None and found.status != "removed"
-    if not adopt and (operation == "change") != live:
+    if not adopt and operation != "set" and (operation == "change") != live:
         raise ControlError(
             NOT_FOUND if operation == "change" else CONFLICT,
             f"there is {'no' if operation == 'change' else 'already a'} {kind} {name}",
         )
     if not isinstance(body, BODIES[kind]):
         raise ControlError(INVALID_REQUEST, f"not a {kind}'s body")
+    if isinstance(body, Server):
+        _adoption(db, actor, name, body, found if live else None)
     if len(_json(body).encode()) > MAX_BODY:
         raise ControlError(INVALID_REQUEST, f"a {kind} is at most {MAX_BODY} bytes as JSON")
     if not live and kind in _COUNTED:
@@ -311,7 +324,10 @@ def put(
             raise ControlError(
                 CONFLICT, f"a deployment has at most {_COUNTED[kind]} of kind {kind}"
             )
-    _check(db, kind, name, body)
+    _check(db, kind, name, body, sealed=sealed)
+    if isinstance(body, Credential) and body.state == "external":
+        # The operator's provider now: an envelope pending is no one's to open.
+        clear_envelopes(db, name)
     if found is None:
         found = Record(
             kind=kind, name=name, revision=0, owner=actor.owner, status="removed",
@@ -319,7 +335,69 @@ def put(
         )  # fmt: skip
     detached = None if adopt else found.detached_from
     keep = found.status if live else "active"
-    return _store(db, actor, operation, found, actor.owner, keep, body, detached, note)
+    stored = _store(db, actor, operation, found, actor.owner, keep, body, detached, note)
+    if (
+        isinstance(body, Server)
+        and live
+        and found.state != UNREADABLE  # a record mended: what it named is not known
+        and isinstance(found.body, Server)
+    ):
+        before = found.body.provider or f"ss-mcp-{name}"
+        if (body.provider or f"ss-mcp-{name}") != before:
+            _moved(db, actor, name, before)
+    return stored
+
+
+def _moved(db: sqlite3.Connection, actor: Actor, name: str, before: str) -> None:
+    """Server ``name`` moved from the provider ``before`` to another: the operator's value
+    its credential stands for (``external``, or ``inherited`` by a setting pending) is in
+    ``before``, which it names from now on, so that the server waits for a credential in
+    its new provider rather than being served from one that may hold none (MC-15, MC-50).
+    A value the registrar applied names its provider already."""
+    with tolerant():
+        held = row(db, "credential", name)
+    if held is None or held.status != "active" or not isinstance(held.body, Credential):
+        return
+    body = held.body
+    if (body.state == "external" or body.inherited) and body.provider is None:
+        moved = Credential.model_validate({**body.model_dump(), "provider": before})
+        kept_as(db, actor, "change", held, moved, {"server_moved_from": before})
+
+
+def _adoption(
+    db: sqlite3.Connection,
+    actor: Actor,
+    name: str,
+    body: Server,
+    found: Record | None,
+) -> None:
+    """Who may name a server's adopted provider (MC-50): the operator's provider, which
+    the registrar would write a value into. The app names none, changes none and drops
+    none: a server the app adds gets ``ss-mcp-<name>``. And a record the app and the CLI
+    own (``interactive``) may not newly name a provider a record of another owner, a
+    file's, adopts, so that no interactive record writes a file's provider."""
+    before = getattr(found.body, "provider", None) if found is not None else None
+    if body.provider == before:
+        return
+    if actor.way == "app":
+        raise ControlError(
+            POLICY_DENIED,
+            "a server's adopted provider is the operator's (MC-50): the CLI or a file names, "
+            "changes or drops it; a server the app adds gets ss-mcp-<name>",
+        )
+    if body.provider is None or actor.owner != INTERACTIVE:
+        return  # dropped, or a file's record: the record ``put`` makes is its owner's
+    for other, held_by in db.execute(
+        "SELECT name, owner FROM managed_records WHERE kind='server' AND status!='removed' "
+        "AND name!=? AND json_extract(body, '$.provider')=?",
+        (name, body.provider),
+    ).fetchall():
+        if held_by != INTERACTIVE:
+            raise ControlError(
+                CONFLICT,
+                f"the provider {body.provider} is adopted by server {other}, owned by "
+                f"{held_by}: an interactive server may not name it",
+            )
 
 
 def status(
@@ -374,6 +452,9 @@ def _removed(
     found = _current(db, actor, kind, name, expected, repair=True)
     if found is None or found.status == "removed":
         raise ControlError(NOT_FOUND, f"there is no {kind} {name}")
+    if kind == "credential":
+        # Its envelope pending, if any, is no one's to open now (MC-45).
+        clear_envelopes(db, name)
     if kind == "source":
         pinned = [
             p
@@ -412,6 +493,44 @@ def _removed(
     return _store(
         db, actor, "remove", found, found.owner, "removed", found.body, found.detached_from, note
     )
+
+
+def kept_as(
+    db: sqlite3.Connection,
+    actor: Actor,
+    operation: str,
+    found: Record,
+    body: Body,
+    note: Mapping[str, object] | None = None,
+) -> Record:
+    """A change of ``found``'s body alone, its owner, status and detachment kept: the
+    registrar's outcome of a credential (``credentials.report``), whoever owns it."""
+    return _store(
+        db, actor, operation, found, found.owner, found.status, body, found.detached_from, note
+    )
+
+
+def clear_envelopes(db: sqlite3.Connection, server: str) -> None:
+    """Clear ``server``'s envelope pending, if any: its row, and so its write ID, is kept.
+    SQLite overwrites what it clears with zeros (``secure_delete``), so that its ciphertext
+    stays in no free page of the file; once the change commits, the write-ahead log, which
+    still holds the pages that held it, is checkpointed and truncated (``truncated``)."""
+    (was,) = db.execute("PRAGMA secure_delete").fetchone()
+    db.execute("PRAGMA secure_delete=ON")
+    try:
+        done = db.execute(
+            "UPDATE managed_envelopes SET envelope=NULL WHERE server=? AND envelope IS NOT NULL",
+            (server,),
+        )
+    finally:
+        db.execute(f"PRAGMA secure_delete={_SECURE_DELETE.get(int(was), 'OFF')}")
+    if done.rowcount:
+        db.execute(
+            "INSERT INTO managed_wal_debt VALUES(1, 1, 0) "
+            "ON CONFLICT(id) DO UPDATE SET cleared=cleared+1"
+        )
+        if (cleared := _CLEARED.get()) is not None:
+            cleared.append(server)
 
 
 def row(db: sqlite3.Connection, kind: str, name: str) -> Record | None:
@@ -466,10 +585,37 @@ def held() -> Generator[list[tuple[object, ...]]]:
     change has committed: a change rolled back, such as a dry run, logs none."""
     lines: list[tuple[object, ...]] = []
     token = _HELD.set(lines)
+    cleared = _CLEARED.set([])
     try:
         yield lines
     finally:
+        _CLEARED.reset(cleared)
         _HELD.reset(token)
+
+
+def truncated(control: ControlStore) -> None:
+    """After a change ``held`` that cleared an envelope has committed: the store's
+    write-ahead log checkpointed and truncated, so that the pages that held the envelope
+    are left in neither file (``settle``)."""
+    if _CLEARED.get():
+        settle(control)
+
+
+def settle(control: ControlStore) -> None:
+    """The store's write-ahead log checkpointed and truncated if a change cleared an
+    envelope since it last was, whichever process made it (``managed_wal_debt``): one a
+    reader kept from finishing then, in the CLI's or the workspace's process, is made at
+    control's next poll for the registrar (``credentials.pending``)."""
+    with control.read() as tx:
+        found = tx.sql.execute(
+            "SELECT cleared, truncated FROM managed_wal_debt WHERE id=1"
+        ).fetchone()
+    if found is None or found[0] <= found[1] or not control.truncate_log():
+        return
+    with control.write() as tx:
+        tx.sql.execute(
+            "UPDATE managed_wal_debt SET truncated=max(truncated, ?) WHERE id=1", (found[0],)
+        )
 
 
 def emit(lines: list[tuple[object, ...]]) -> None:
@@ -542,7 +688,7 @@ def authorized(actor: Actor) -> None:
         )
 
 
-def _check(db: sqlite3.Connection, kind: str, name: str, body: Body) -> None:
+def _check(db: sqlite3.Connection, kind: str, name: str, body: Body, *, sealed: bool) -> None:
     """What a record's body must agree with in the other records."""
     if isinstance(body, Credential):
         server = row(db, "server", name)
@@ -552,9 +698,18 @@ def _check(db: sqlite3.Connection, kind: str, name: str, body: Body) -> None:
             raise ControlError(
                 INVALID_REQUEST, f"server {name}'s credential holds {server.body.keys()}"
             )
-        if body.state != "external":
+        if body.state != "external" and not sealed:
             raise ControlError(
-                INVALID_REQUEST, "a sealed credential needs the registrar's key, not built yet"
+                INVALID_REQUEST,
+                "a credential is set with its sealed envelope (credential set), or is external",
+            )
+        if body.state == "external" and server.body.provider is None:
+            # Its own provider, ss-mcp-<name>, is the registrar's alone to make (MC-50).
+            raise ControlError(
+                INVALID_REQUEST,
+                f"server {name} adopts no provider: an external credential is in the "
+                "operator's provider the server adopts (provider); its own, ss-mcp-<name>, "
+                "takes a sealed one (credential set)",
             )
     if isinstance(body, Assignment):
         project, server = name.split("/")
@@ -664,11 +819,8 @@ def state(db: sqlite3.Connection, kind: str, name: str, status: str, body: Body)
                 held = None if found is None else Credential.model_validate_json(found[0])
             except ValidationError:
                 held = None  # one that no longer parses applies nothing
-            if (
-                held is None
-                or held.keys != body.keys()
-                or held.state not in ("applied", "external")
-            ):
+            provider = body.provider or f"ss-mcp-{name}"
+            if held is None or held.keys != body.keys() or not held.holds_value(provider):
                 return "awaiting_credential"
     return "unknown"
 

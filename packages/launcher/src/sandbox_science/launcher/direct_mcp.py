@@ -334,6 +334,8 @@ def _egress(
                 "url": declared[name].url,
                 "credentials": dict(server.credentials),
                 "tools": admitted.model_dump(mode="json"),
+                # Only with one, so that a connector of an earlier image reads the rest.
+                **({"scheme": server.scheme} if server.scheme is not None else {}),
             }
             if listed:
                 # Held for listings only (MC-31): its connector lists it, for the canaries,

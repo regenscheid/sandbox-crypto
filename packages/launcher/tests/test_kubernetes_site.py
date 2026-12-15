@@ -1820,3 +1820,89 @@ def test_the_helper_policy_is_checked_without_an_assert(tmp_path, monkeypatch):
     )
     with pytest.raises(BundleError, match="not the helper policy its hosts make"):
         plan(site, bundle)
+
+
+def test_connectors_give_the_manager_the_registrars_key_and_control_its_public_half(tmp_path):
+    """MC-19: with ``[connectors]`` the site makes the registrar's key pair at each render:
+    its private half is a key of the manager's Secret and no other, its public half
+    control's settings; another render makes another pair."""
+    from sandbox_science.contracts import sealing
+    from sandbox_science.launcher.runtime_manager.settings import RuntimeManagerSettings
+
+    output = generate(tmp_path, connectors=CONNECTORS)
+    secrets = output / "secrets"
+    private = sealing.RegistrarKey.model_validate_json(
+        (secrets / "runtime-manager/sealing-key.json").read_text()
+    )
+    control = ControlSettings.model_validate_json((secrets / "control/control.json").read_text())
+    assert control.sealing is not None
+    assert control.sealing == sealing.public(private)
+    assert control.sealing.deployment == private.deployment
+    manager = RuntimeManagerSettings.model_validate_json(
+        (secrets / "runtime-manager/runtime-manager.json").read_text()
+    )
+    assert manager.connectors is not None
+    assert str(manager.connectors.sealing_key_file) == "/private/sealing-key.json"
+    holders = [
+        path.relative_to(secrets).as_posix()
+        for path in secrets.rglob("*")
+        if path.is_file()
+        and "PRIVATE KEY" in path.read_text(errors="replace")
+        and "-----BEGIN PRIVATE KEY-----" in path.read_text(errors="replace")
+        and private.private_key.splitlines()[1] in path.read_text(errors="replace")
+    ]
+    assert holders == ["runtime-manager/sealing-key.json"]
+    (tmp_path / "again").mkdir()
+    again = generate(tmp_path / "again", connectors=CONNECTORS) / "secrets/control/control.json"
+    other = ControlSettings.model_validate_json(again.read_text())
+    assert other.sealing is not None
+    assert other.sealing.id != control.sealing.id
+
+
+def test_a_sites_sealing_key_is_made_once_and_kept_across_renders(tmp_path):
+    """MC-19: with ``sealing_key`` the first render makes the registrar's key pair in that
+    file, mode 600, and later renders reuse it, so what is sealed to it stays good; without
+    it the site says each render makes a new pair. A key open to other users, another
+    deployment's, and the field without ``[connectors]`` are refused."""
+    from sandbox_science.contracts import sealing
+
+    key = tmp_path / "sealing-key.json"
+    values = site_values(tmp_path, connectors=CONNECTORS)
+    site = site_file(tmp_path, {**values, "sealing_key": str(key)})
+
+    def rendered(output: Path) -> sealing.SealingKey:
+        write(output, plan(*load(site)))
+        control = output / "secrets/control/control.json"
+        found = ControlSettings.model_validate_json(control.read_text()).sealing
+        assert found is not None
+        return found
+
+    first = rendered(tmp_path / "first")
+    assert stat.S_IMODE(key.stat().st_mode) == 0o600
+    made = sealing.RegistrarKey.model_validate_json(key.read_text())
+    assert first == sealing.public(made)
+    assert rendered(tmp_path / "second") == first
+    held = tmp_path / "second/secrets/runtime-manager/sealing-key.json"
+    assert sealing.RegistrarKey.model_validate_json(held.read_text()) == made
+    readme = " ".join((tmp_path / "second/README.md").read_text().split())
+    assert "`secrets/runtime-manager/sealing-key.json` is the registrar's private key" in readme
+    assert "delete it with the rest of this directory once the Secrets exist" in readme
+    assert not [notice for notice in site_notices(*load(site)) if "sealing_key" in notice]
+    unkept = tmp_path / "unkept.toml"
+    unkept.write_text(toml.dumps(values))
+    assert [notice for notice in site_notices(*load(unkept)) if "without sealing_key" in notice]
+
+    key.chmod(0o640)
+    with pytest.raises(BundleError, match="open to other users"):
+        plan(*load(site))
+    key.chmod(0o600)
+    key.write_text(sealing.generate("elsewhere/other").model_dump_json())
+    with pytest.raises(BundleError, match="the key of elsewhere/other, not of"):
+        plan(*load(site))
+    key.write_text('{"deployment": "test-not-a-key"}')
+    with pytest.raises(BundleError, match="not the registrar's key"):
+        plan(*load(site))
+    (tmp_path / "plain").mkdir()
+    plain = site_values(tmp_path / "plain")
+    with pytest.raises(BundleError, match=r"for a bundle with \[connectors\] only"):
+        plan(*load(site_file(tmp_path / "plain", {**plain, "sealing_key": str(key)})))

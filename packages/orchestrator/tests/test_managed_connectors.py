@@ -175,7 +175,11 @@ def test_a_record_that_no_longer_reads_is_held_back_alone(
     and name, and ``invalid_record`` where it is assigned; every other server stays served.
     A server whose name its kind no longer takes is held back the same way."""
     state = tmp_path / "state"
-    research = Server(auth="headers", headers={"CF-Access-Client-Id": "CF_ACCESS_CLIENT_ID"})
+    research = Server(
+        auth="headers",
+        headers={"CF-Access-Client-Id": "CF_ACCESS_CLIENT_ID"},
+        provider="research-access",  # its credential the operator's, external
+    )
     assign(state, {"crypto": ("research", "papers")}, {"research": research})
     unparsed(
         state,
@@ -816,7 +820,11 @@ def test_the_status_says_which_assigned_server_no_longer_reads_and_which_provide
     from sandbox_science.orchestrator.confinement.server import _mcp_status
 
     state = tmp_path / "state"
-    research = Server(auth="headers", headers={"CF-Access-Client-Id": "CF_ACCESS_CLIENT_ID"})
+    research = Server(
+        auth="headers",
+        headers={"CF-Access-Client-Id": "CF_ACCESS_CLIENT_ID"},
+        provider="research-access",  # its credential the operator's, external
+    )
     assign(state, {"crypto": ("research", "papers", "wiki")}, {"research": research})
     unparsed(state, "server", "research", json.dumps({"auth": "headers", "headers": {"X": "x"}}))
     control = ControlStore(store_path(state))

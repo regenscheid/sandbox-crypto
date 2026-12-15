@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
-"""The fetches' routes on control's manager listener (docs/specs/managed-connectors-and-
-skills.md, MC-36, MC-37), which only the runtime manager's token reaches:
+"""The managed records' routes for their owners on control's manager listener
+(docs/specs/managed-connectors-and-skills.md), which only the runtime manager's token
+reaches. The fetches' (MC-36, MC-37):
 
 - ``GET /managed/fetches``: the open fetches, each with its source's origin, ref and path;
 - ``POST /managed/fetches/{id}/state``: the manager's word on one, ``running``,
@@ -9,6 +10,15 @@ skills.md, MC-36, MC-37), which only the runtime manager's token reaches:
   bytes, the one route whose bound is that large. It is checked against its commit before
   anything of it is kept (``skills/objects.py``): one that does not check fails the fetch,
   with why, and keeps nothing (F11).
+
+The registrar's (MC-20), which the host's control serves on its own listener as well, with
+the launcher's fence token:
+
+- ``GET /managed/credentials``: the envelopes pending, each with its server's provider and
+  headers, and the providers of the registrar's whose credential is gone
+  (``credentials.pending``): never a value, and an envelope only the registrar opens;
+- ``POST /managed/credentials/{server}``: its outcome (``CredentialReport``), which clears
+  the envelope; a report of a write no longer pending is refused (409).
 """
 
 from __future__ import annotations
@@ -21,15 +31,18 @@ from aiohttp import web
 from pydantic import StringConstraints, ValidationError
 
 from sandbox_science.contracts.model import Contract
+from sandbox_science.contracts.sealing import CredentialReport
 from sandbox_science.orchestrator.control import ControlError
+from sandbox_science.orchestrator.control.errors import NOT_FOUND
 from sandbox_science.orchestrator.skills.objects import MAX_RESULT, verified
 
-from . import fetches
+from . import credentials, fetches
 from .store import ManagedRecords
 
 type BodyOf = Callable[[web.Request, int], Awaitable[bytes | web.Response]]
 """The listener's own read of a request: its token checked, its body within a bound."""
 _STATE_BYTES = 4096
+_REPORT_BYTES = 4096
 
 
 class _State(Contract):
@@ -93,6 +106,33 @@ def add_routes(
     app.router.add_get("/managed/fetches", open_fetches)
     app.router.add_post("/managed/fetches/{fetch:[0-9]{1,18}}/state", state)
     app.router.add_post("/managed/fetches/{fetch:[0-9]{1,18}}/result", result)
+
+
+def add_credential_routes(app: web.Application, records: ManagedRecords, body_of: BodyOf) -> None:
+    """The registrar's routes (MC-20) on ``app``, behind ``body_of``'s token."""
+
+    async def credentials_pending(request: web.Request) -> web.Response:
+        if isinstance(body := await body_of(request, 0), web.Response):
+            return body
+        found = await asyncio.to_thread(credentials.pending, records)
+        return web.json_response(found.model_dump(mode="json"))
+
+    async def outcome(request: web.Request) -> web.Response:
+        if isinstance(body := await body_of(request, _REPORT_BYTES), web.Response):
+            return body
+        try:
+            said = CredentialReport.model_validate_json(body)
+        except ValidationError:
+            return _refused(400, "expected a credential report")
+        server = request.match_info["server"]
+        try:
+            made = await asyncio.to_thread(credentials.report, records, server, said)
+        except ControlError as error:
+            return _refused(404 if error.kind == NOT_FOUND else 409, error.message)
+        return web.json_response({"server": server, "state": made.state})
+
+    app.router.add_get("/managed/credentials", credentials_pending)
+    app.router.add_post("/managed/credentials/{server:[a-z0-9-]{1,56}}", outcome)
 
 
 def _fetch(request: web.Request) -> int:

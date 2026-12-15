@@ -4622,6 +4622,63 @@ BEGIN SELECT RAISE(ABORT, 'a managed fetch is kept as it ended'); END""",
         schema.execute(statement)
 
 
+def _managed_envelopes(schema: Schema) -> None:
+    """Version 102: the sealed credentials of the managed servers
+    (docs/specs/managed-connectors-and-skills.md, MC-18 to MC-22, MC-45): one row for each
+    write of a credential, its write ID taken once, with its server, the sealing key's ID,
+    the envelope's SHA-256 and the envelope itself while it is pending, which the registrar
+    alone can open; once the registrar reports on it, or the credential is set again,
+    withdrawn or removed, the envelope is cleared and the row kept, so that its write ID is
+    never taken again. A server has at most one envelope pending. And the registrar's
+    providers, ``ss-mcp-<server>``, that may hold a value: one is recorded when an envelope
+    for it is handed to the registrar, before the registrar can write it, and forgotten only
+    once the registrar reports it deleted (``managed_providers``). And how many changes
+    cleared an envelope, against how many the write-ahead log was truncated after, whichever
+    process made them (``managed_wal_debt``), so that control's poll truncates it when the
+    CLI or the workspace could not. No row holds a value."""
+    for statement in (
+        """CREATE TABLE managed_envelopes (
+    write_id TEXT PRIMARY KEY CHECK (length(write_id) = 32 AND write_id NOT GLOB '*[^0-9a-f]*'),
+    server TEXT NOT NULL CHECK (length(server) BETWEEN 1 AND 56
+        AND server NOT GLOB '*[^a-z0-9-]*'),
+    key_id TEXT NOT NULL CHECK (length(key_id) = 64 AND key_id NOT GLOB '*[^0-9a-f]*'),
+    digest TEXT NOT NULL CHECK (length(digest) = 64 AND digest NOT GLOB '*[^0-9a-f]*'),
+    envelope TEXT CHECK (envelope IS NULL OR (json_valid(envelope)
+        AND length(CAST(envelope AS BLOB)) <= 65536)),
+    created TEXT NOT NULL CHECK (length(created) BETWEEN 1 AND 64)
+) STRICT""",
+        "CREATE UNIQUE INDEX managed_envelopes_pending ON managed_envelopes(server) "
+        "WHERE envelope IS NOT NULL",
+        """CREATE TRIGGER managed_envelopes_cleared BEFORE UPDATE ON managed_envelopes
+WHEN NEW.write_id != OLD.write_id OR NEW.server != OLD.server OR NEW.key_id != OLD.key_id
+    OR NEW.digest != OLD.digest OR NEW.created != OLD.created OR NEW.envelope IS NOT NULL
+BEGIN SELECT RAISE(ABORT, 'a managed envelope is only ever cleared'); END""",
+        """CREATE TRIGGER managed_envelopes_kept BEFORE DELETE ON managed_envelopes
+BEGIN SELECT RAISE(ABORT, 'a managed write ID is kept, so that none is taken twice'); END""",
+        # An INSERT OR REPLACE deletes the row it replaces without the delete trigger, on
+        # the write ID or on the one envelope pending a server alike.
+        """CREATE TRIGGER managed_envelopes_once BEFORE INSERT ON managed_envelopes
+WHEN EXISTS (SELECT 1 FROM managed_envelopes WHERE write_id = NEW.write_id)
+    OR (NEW.envelope IS NOT NULL AND EXISTS (SELECT 1 FROM managed_envelopes
+        WHERE server = NEW.server AND envelope IS NOT NULL))
+BEGIN
+    SELECT RAISE(ABORT, 'a managed write ID is taken once, one envelope pending a server');
+END""",
+        """CREATE TABLE managed_providers (
+    server TEXT PRIMARY KEY CHECK (length(server) BETWEEN 1 AND 56
+        AND server NOT GLOB '*[^a-z0-9-]*'),
+    provider TEXT NOT NULL CHECK (provider = 'ss-mcp-' || server),
+    since TEXT NOT NULL CHECK (length(since) BETWEEN 1 AND 64)
+) STRICT""",
+        """CREATE TABLE managed_wal_debt (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    cleared INTEGER NOT NULL CHECK (cleared >= 0),
+    truncated INTEGER NOT NULL CHECK (truncated >= 0)
+) STRICT""",
+    ):
+        schema.execute(statement)
+
+
 MIGRATIONS: Final[tuple[Migration, ...]] = (
     _baseline,
     _projects,
@@ -4723,6 +4780,7 @@ MIGRATIONS: Final[tuple[Migration, ...]] = (
     _figure_findings,
     _managed_records,
     _managed_fetches,
+    _managed_envelopes,  # version 102, lane M3's
 )
 """``MIGRATIONS[0]`` creates the baseline in an empty database, and ``MIGRATIONS[i]``
 takes a database in version ``BASELINE + i - 1`` to ``BASELINE + i``."""

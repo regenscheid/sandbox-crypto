@@ -2407,6 +2407,7 @@ def test_the_direct_path_is_bounded_and_names_its_servers():
         ({"servers": {}}, "servers"),
         ({"about": {"other": "x"}}, "mcp_direct.about and index"),
         ({"provider_secret": "Not_A_Name"}, "provider_secret"),
+        ({"provider": "ss-mcp-crypto-research-mcp"}, "registrar's own"),
     ):
         with pytest.raises(Exception, match=message):
             configured(values() | {"mcp_direct": DIRECT | change})

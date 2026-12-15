@@ -6,6 +6,7 @@ their login name, credentials never taken as an argument, and ``apply`` with its
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -13,10 +14,12 @@ from typing import Any
 
 import pytest
 
+from sandbox_science.contracts import sealing
 from sandbox_science.orchestrator import cli
 from sandbox_science.orchestrator.control import ControlStore
 from sandbox_science.orchestrator.control.store import store_path
 from sandbox_science.orchestrator.managed import ManagedRecords
+from sandbox_science.orchestrator.managed.credentials import pending, record_key
 
 SECRET = "test-secret-0123456789"
 
@@ -171,10 +174,13 @@ def test_a_credential_file_must_be_the_operators_own_and_private(tmp_path, capsy
     assert "gives no TOKEN" in err
 
 
-def test_a_read_credential_waits_for_sealing_and_nothing_is_stored(tmp_path, capsys, monkeypatch):
-    """MC-9, MC-19: read from a file or the environment, it is sealed in the operator's
-    process, which needs the registrar's key of lane M3: until then nothing is stored,
-    and no output, record or event holds the value."""
+def test_a_read_credential_is_sealed_and_stored_as_its_envelope_alone(
+    tmp_path, capsys, monkeypatch
+):
+    """F4 (the CLI), MC-9, MC-19: read from a file or the environment, it is sealed in the
+    operator's process to the registrar's key control recorded and stored only as its
+    envelope; no output, file of the store, record or event holds the value, and the
+    envelope opens with the registrar's key alone. Without a key nothing is stored."""
     _run(
         capsys,
         tmp_path,
@@ -190,14 +196,29 @@ def test_a_read_credential_waits_for_sealing_and_nothing_is_stored(tmp_path, cap
     values.write_text(f'TOKEN="{SECRET}"\n')
     os.chmod(values, 0o600)
     monkeypatch.setenv("PAPERS_TOKEN", SECRET)
-    for given in (["--from-file", str(values)], ["--from-env", "TOKEN=PAPERS_TOKEN"]):
-        status, _, err = _run(capsys, tmp_path, "credential", "set", "papers", *given)
-        assert (status, "registrar's public key" in err, SECRET in err) == (1, True, False)
+    status, _, err = _run(
+        capsys, tmp_path, "credential", "set", "papers", "--from-file", str(values)
+    )
+    assert (status, "no sealing key" in err, SECRET in err) == (1, True, False)
+    key = sealing.generate("host-0123456789abcdef")
+    record_key(tmp_path, sealing.public(key))
+    status, shown, _ = _run(capsys, tmp_path, "key")
+    assert (status, shown["id"]) == (0, sealing.public(key).id)
+    for expected, given in (
+        (0, ["--from-file", str(values)]),
+        (1, ["--from-env", "TOKEN=PAPERS_TOKEN"]),
+    ):
+        status, made, err = _run(
+            capsys, tmp_path, "credential", "set", "papers", *given, "--expected", str(expected)
+        )
+        assert (status, made["body"]["state"], SECRET in json.dumps(made)) == (0, "pending", False)
+        assert ("not a revocation" in err) == bool(expected)  # MC-23: a rotation says so
     for stored in tmp_path.glob(f"{store_path(tmp_path).name}*"):
         assert SECRET.encode() not in stored.read_bytes()
     records = _records(tmp_path)
-    assert records.record("server", "papers").state == "awaiting_credential"
     assert SECRET not in json.dumps([e.model_dump(mode="json") for e in records.events()])
+    (job,) = pending(records).pending
+    assert sealing.unseal(key, job.envelope, job.bound(key.deployment)) == {"TOKEN": SECRET}
     records.control.close()
     monkeypatch.delenv("PAPERS_TOKEN")
     status, _, err = _run(
@@ -328,3 +349,52 @@ def test_a_server_naming_one_header_twice_in_two_cases_is_refused(tmp_path, caps
     assert status == 1
     assert "differ only in case" in err
     assert _records(tmp_path).records() == []
+
+
+def test_a_credential_sealed_on_the_operators_machine_goes_in_as_its_envelope_alone(
+    tmp_path, capsys, monkeypatch
+):
+    """MC-9, MC-21 in Kubernetes: ``seal``, with no control store, seals to the key
+    ``managed key`` printed for the server ``managed show`` printed; ``credential set
+    --envelope -`` in control's container then takes the envelope alone, so no value
+    enters it. A seal for another server's record, or another key's ID, is refused."""
+    state = tmp_path / "deployment"
+    _run(
+        capsys,
+        state,
+        "server",
+        "add",
+        "papers",
+        "--auth",
+        "bearer",
+        "--header",
+        "Authorization=TOKEN",
+    )
+    key = sealing.generate("research/atlas-test")
+    record_key(state, sealing.public(key))
+    printed = tmp_path / "printed"
+    printed.mkdir()
+    for name, argv in (("key.json", ["key"]), ("server.json", ["show", "server", "papers"])):
+        status, shown, _ = _run(capsys, state, *argv)
+        (printed / name).write_text(json.dumps(shown))
+    values = tmp_path / "papers.env"
+    values.write_text(f"TOKEN={SECRET}\n")
+    values.chmod(0o600)
+    argv = ["managed", "seal", "papers", "--key", str(printed / "key.json"), "--server",
+            str(printed / "server.json"), "--from-file", str(values)]  # fmt: skip
+    assert cli.main(argv) == 0
+    envelope = capsys.readouterr().out
+    assert SECRET not in envelope
+    monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(envelope.encode())))
+    status, made, _ = _run(capsys, state, "credential", "set", "papers", "--envelope", "-")
+    assert (status, made["body"]["state"]) == (0, "pending")
+    records = _records(state)
+    (job,) = pending(records).pending
+    assert sealing.unseal(key, job.envelope, job.bound(key.deployment)) == {"TOKEN": SECRET}
+    records.control.close()
+    assert cli.main([*argv[:2], "notes", *argv[3:]]) == 1
+    assert "not server notes shown" in capsys.readouterr().err
+    other = json.loads((printed / "key.json").read_text()) | {"id": "0" * 64}
+    (printed / "key.json").write_text(json.dumps(other))
+    assert cli.main(argv) == 1
+    assert "another key's ID" in capsys.readouterr().err

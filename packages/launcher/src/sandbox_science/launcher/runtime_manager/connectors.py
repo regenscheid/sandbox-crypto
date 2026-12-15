@@ -112,6 +112,7 @@ from sandbox_science.launcher.connectors import (
     NO_PROJECT,
     Compiled,
     Fence,
+    attachable,
     inputs,
     managed_servers,
     older,
@@ -267,6 +268,9 @@ class CurrentRecord(Contract):
     settings: str = Field(min_length=2, max_length=_CURRENT_BYTES // 2)
     left_out: dict[str, str] = Field(default_factory=dict[str, str], max_length=64)
     """The servers its compile left out, by reason, which each attach registers (MC-15)."""
+    providers: tuple[str, ...] | None = Field(default=None, max_length=16)
+    """The providers its sandbox attaches; None in a record of before, which may attach
+    any (MC-45)."""
 
 
 class SlotRecord(Contract):
@@ -350,6 +354,8 @@ class Held:
     instance: str | None = None
     """The control instance it was attached under."""
     output: asyncio.Task[None] | None = None
+    providers: tuple[str, ...] | None = None
+    """The providers its sandbox attaches; None when not known, which may be any."""
 
 
 @dataclass
@@ -418,7 +424,7 @@ def compile_fence(
         python=settings.python,
         classifications=direct_mcp.worker_classifications(answer),
         providers=providers,
-        attachable=connectors.providers,
+        attachable=attachable(managed, project, connectors.providers),
     )
     platform = compile_connector(
         ConnectorTarget(
@@ -1284,6 +1290,7 @@ class ConnectorSandboxes:
                     owned,
                     record,
                     dict(current.left_out),
+                    providers=current.providers,
                 )
             else:
                 others.append((record, owned))
@@ -1694,6 +1701,7 @@ class ConnectorSandboxes:
             record = private_dir(directory / "records") / (
                 f"{secrets.token_hex(6)}-{_CLAIMS[index]}.json"
             )
+            attached = self._providers(project, compiled.egress)
             try:
                 owned = await runtime_owner.create_owned(
                     FileOwnership(record),
@@ -1703,7 +1711,7 @@ class ConnectorSandboxes:
                     timeout=self.settings.start_timeout,
                     driver_config=driver,
                     clock=self.clock,
-                    providers=self._providers(project, compiled.egress),
+                    providers=attached,
                     project=project,
                     labels={CLAIMS_LABEL: claims_label(pair), CLAIM_LABEL: _CLAIMS[index]},
                     prefix=runtime_owner.CONNECTOR_PREFIX,
@@ -1722,6 +1730,7 @@ class ConnectorSandboxes:
                 owned,
                 record,
                 dict(egress.left_out),
+                providers=attached,
             )
             try:
                 await self._bind(project, owned, compiled)
@@ -1811,10 +1820,11 @@ class ConnectorSandboxes:
         return holders
 
     def _providers(self, project: str, egress: direct_mcp.DirectEgress) -> tuple[str, ...]:
-        """The providers the connector's endpoints bind that the site names (CS-6): the
-        compile left out a server whose policy binds any other, so a binding of another is
-        said, and is not attached."""
-        named = set(self.connectors.providers)
+        """The providers the connector's endpoints bind that the site names, or the
+        registrar made for the project's servers (CS-6, MC-20): the compile left out a
+        server whose policy binds any other, so a binding of another is said, and is not
+        attached."""
+        named = set(attachable(self.managed, project, self.connectors.providers))
         for provider in egress.providers:
             if provider not in named:
                 self.say(
@@ -1822,6 +1832,46 @@ class ConnectorSandboxes:
                     "site does not name: it is not attached"
                 )
         return tuple(provider for provider in egress.providers if provider in named)
+
+    def attaching(self, provider: str) -> bool:
+        """Whether a connector sandbox this manager records may attach ``provider``
+        (MC-45): its held connector or a retiring one that attaches it, or one recorded
+        whose making it does not hold (at a start, or in its deletion), or whose providers
+        it does not know (a record of before), which may. A record that cannot be read may
+        too."""
+        for project in self.projects:
+            folder = self.root / project
+            if not folder.is_dir():
+                continue
+            try:
+                found = recorded(folder)
+            except LauncherError:
+                return True
+            held = self.held.get(project)
+            for record, _ in found:
+                made = held if held is not None and held.record == record else None
+                made = made or self.retiring_held.get(record)
+                if made is None or made.providers is None or provider in made.providers:
+                    return True
+        return False
+
+    async def reattach(self, provider: str) -> None:
+        """Each running connector that attaches ``provider``, whichever server it is for,
+        attached again after its update, which closed its connections (CS-31): its new
+        process takes the new value. One whose providers are not known is attached again
+        too; one that does not attach is its recovery's."""
+        for project in self.projects:
+            async with self.locks[project]:
+                held = self.held.get(project)
+                if held is None or held.process is None:
+                    continue
+                if held.providers is not None and provider not in held.providers:
+                    continue
+                try:
+                    await self._attach(project, held)
+                except Exception as exc:  # said; its recovery attaches it
+                    self.say(f"project {project}'s connector was not attached again after "
+                             f"its provider's update: {_reason(exc)}")  # fmt: skip
 
     def _remember(self, project: str, held: Held) -> None:
         current = CurrentRecord(
@@ -1831,6 +1881,7 @@ class ConnectorSandboxes:
             servers=held.servers,
             settings=held.settings,
             left_out=held.left_out,
+            providers=held.providers,
         )
         write_private(self.directory(project) / CURRENT, current.model_dump_json() + "\n")
 

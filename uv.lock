@@ -1737,8 +1737,17 @@ dependencies = [
     { name = "pydantic" },
 ]
 
+[package.optional-dependencies]
+sealing = [
+    { name = "cryptography" },
+]
+
 [package.metadata]
-requires-dist = [{ name = "pydantic", specifier = ">=2.9" }]
+requires-dist = [
+    { name = "cryptography", marker = "extra == 'sealing'", specifier = ">=43" },
+    { name = "pydantic", specifier = ">=2.9" },
+]
+provides-extras = ["sealing"]
 
 [[package]]
 name = "sandbox-science-event-store"

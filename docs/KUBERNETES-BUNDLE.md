@@ -160,7 +160,7 @@ corresponding cluster authority; this is not a replacement for cluster Secret po
 | `secrets.worker` | `worker.toml`, `worker.crt`, `worker.key` |
 | `secrets.middleware` | `middleware.toml`, `middleware.crt`, `middleware.key` |
 | optional `secrets.cache` | `cache.toml` |
-| `secrets.runtime_manager` | `runtime-manager.json`, `control-models.json`, `manager-control.token`, `model.key`, `control-ca.crt`, and the OpenShell CLI profile `active-gateway`, `gateway-metadata.json`, `gateway-ca.crt`, `gateway-tls.crt`, `gateway-tls.key`; with `[mcp_direct]` also `manager-worker.token`, `agent-mcp-project-policy.yaml`, `agent-mcp-ceiling.yaml` and `agent-mcp-targets.yaml` ([the direct MCP path](#the-direct-mcp-path-opt-in)) |
+| `secrets.runtime_manager` | `runtime-manager.json`, `control-models.json`, `manager-control.token`, `model.key`, `control-ca.crt`, and the OpenShell CLI profile `active-gateway`, `gateway-metadata.json`, `gateway-ca.crt`, `gateway-tls.crt`, `gateway-tls.key`; with `[mcp_direct]` also `manager-worker.token`, `agent-mcp-project-policy.yaml`, `agent-mcp-ceiling.yaml` and `agent-mcp-targets.yaml` ([the direct MCP path](#the-direct-mcp-path-opt-in)), and with `[connectors]` too `sealing-key.json`, the registrar's private key ([connector sandboxes](#connector-sandboxes-opt-in)) |
 
 The runtime manager's Secret is its own (no other service may name it) and takes no
 `extra_files`. No other service's `extra_files` may name `manager-control.token`,
@@ -350,6 +350,7 @@ file:
 | `[openshell]` | The gateway `endpoint` (`https://host:port`; only the trusted manager and worker use it, so `https://openshell.openshell.svc:8080` works on any cluster domain, and the chart's server certificate covers `openshell.openshell.svc`), `gateway_id` (`openshell`), the middleware's `registration` (`sandbox-science-policy`), optional `audience` and `admin_hosts` (the deployment's own public addresses are the bundle's `network.owner_addresses`, [below](#explicit-network-authority)), `jwt_public_key` (the gateway's extension-token public key, from OpenShell's own Secrets), and the `manager` and `worker` client identities, each `ca`, `certificate` and `key` PEM paths issued by the gateway's client CA (prep step 5.1) |
 | `[cache]` | Exactly when the bundle has `secrets.cache`: the package cache's settings besides its listener, URL and directories (`cache_dir`, and `worker_state_dir`, the worker's state on the same PVC, whose environments' lockfiles pin files against eviction). It must enable at least one ecosystem (`pypi`, `conda`, `cargo`, `go`, `npm`, `opam`, `hackage`; `{}` takes that ecosystem's defaults): a cache with none answers 404 to every request, so `site` refuses it |
 | `[extra_files.<service>]` | A file for each other key the bundle's `extra_files` names, such as `s3-credentials` |
+| `sealing_key` | With `[connectors]`: a private file for the registrar's key pair, which the first render makes there (mode 600) and each later render reads, so that the credentials sealed to its key stay good; without it each render makes a new pair ([connector sandboxes](#connector-sandboxes-opt-in)) |
 
 A placement is `runtime_class_name` (`kata` or `kata-*`, default `kata`), the
 `node_selector` labels the site's Kata nodes carry, and `requests` and `limits`
@@ -654,6 +655,56 @@ fills in for a server a project's policy does not declare yet. The manager's `bi
 worker client acts for every project of the site, the connector projects of `mcp_direct`
 first, so that a project made a connector project needs no new worker client (MC-27).
 
+The runtime manager is also the **registrar** of the managed servers' credentials ([M3 as
+built](specs/managed-connectors-and-skills.md#m3-as-built)): `site` makes its key pair, the
+private half `sealing-key.json` in the manager's Secret alone (no other service's
+`extra_files` may name it), the public half in `control.json`'s `sealing`, which control
+records at its start and `managed key` prints. Name a private file for the pair in the site,
+such as `sealing_key = "secure/sealing-key.json"`: the first render makes it there, mode
+600, and each later render reads it, so that what is sealed to it stays good. Without
+`sealing_key` each render makes a new pair, which fails the credentials still pending under
+the old one, to be entered again, and has the next `managed apply` seal each file's
+credential again; `site` says so in a notice. Once the Secrets are created, delete the
+rendered `secrets/runtime-manager/sealing-key.json`, or the whole rendered `secrets`
+directory, as the generated README says. A credential is sealed to the key where it is
+entered and stored only as an envelope; at each poll the manager reads the envelopes pending
+(`GET /managed/credentials` on the manager listener), opens each in a hardened process of
+its own, creates or updates the server's provider with the gateway CLI profile it already
+holds, reports the outcome, and attaches again each connector that attaches that provider.
+It deletes the `ss-mcp-<name>` provider it made for a server once no server uses it and no
+connector sandbox attaches it, and never another provider. Only the CLI and a file adopt a
+provider for a server, or set the credential of a server that adopts one: the app's admins
+cannot write the operator's providers, and `[mcp_direct] provider` may not be named
+`ss-mcp-…`, the registrar's own. The manager remembers, on its volume
+(`/var/lib/sandbox-science/runtime/registrar-writes.json`), the newest credential it took
+for each server, and applies none sealed earlier, so that a restored control store puts no
+old value back. On a new volume, or with that file lost, it takes nothing sealed before its
+first poll: set credentials once the runtime manager runs, after its log says so (`kubectl
+-n <namespace> logs deploy/<name>-runtime-manager | grep 'registrar memory begun at'`), and
+set again any it refuses. A refusal for an envelope's time names the sealer's clock and the
+manager's; if the manager's clock ran ahead when its memory was begun, it refuses what is
+sealed after its clock is put right and says so: delete the file (`kubectl -n <namespace>
+exec deploy/<name>-runtime-manager -- rm
+/var/lib/sandbox-science/runtime/registrar-writes.json`), then set those credentials again.
+A file's `credential_file` is for a host, since in the cluster it would put the value in the
+control container. To set a credential, a file's server's too, without its value entering
+the control container, seal it on your own machine and pass the envelope in:
+
+```bash
+kubectl -n <namespace> exec deploy/<name>-app -c control -- sandbox-science-harness managed key \
+  --state-dir /var/lib/sandbox-science/control > key.json
+kubectl -n <namespace> exec deploy/<name>-app -c control -- sandbox-science-harness managed show server \
+  notes --state-dir /var/lib/sandbox-science/control > server.json
+sandbox-science-harness managed seal notes --key key.json --server server.json \
+  --from-file secure/notes.env \
+  | kubectl -n <namespace> exec -i deploy/<name>-app -c control -- sandbox-science-harness managed \
+    credential set notes --envelope - --state-dir /var/lib/sandbox-science/control
+```
+
+`key.json` can be checked against the rendered `secrets/control/control.json`'s `sealing`
+before it is trusted: control serves the key, and a compromised control could serve its
+own.
+
 An older `[mcp_direct] project = "<p>"` is read as `projects = ["<p>"]`, and `site` and
 `check --site` say so in a notice: write `projects`. Without `[connectors]`, `projects` and a
 server's `projects` are refused, and the render and the Secrets are the direct path's as they
@@ -692,7 +743,7 @@ entry for it names `key`, the provider's key that holds its token (and `header`,
 `Authorization`): until then it is left out, `awaiting_policy`, the status's `approval`
 the entry with `key` added. A stored record that no longer reads is held back alone,
 `invalid_record` in the status, for the operator to remove or disable with the `managed`
-commands ([MCP connectors](MCP-CONNECTORS.md#managed-records-lanes-m1-and-m2)). An anchor
+commands ([MCP connectors](MCP-CONNECTORS.md#managed-records-lanes-m1-to-m3)). An anchor
 slot record (`slot.json`) the manager cannot read holds every slot until it is mended or
 removed, said once in its log; one of a project whose connector runs is written again
 from the claim that connector mounts. The first start with anchor slots replaces each connector, which holds no state; the

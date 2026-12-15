@@ -5,7 +5,8 @@
 A record is a kind and a name, a revision, an owner (``interactive``, or ``file:<label>``
 for a declarative file's), a status (``active``, ``disabled`` for a server turned off, or
 ``removed``, a tombstone) and a body of its kind. No body holds a secret value: a
-credential is its key names and state, and its sealed envelope is lane M3's.
+credential is its key names, its state and what its latest write was sealed for, and its
+sealed envelope is kept apart (``credentials.py``).
 """
 
 from __future__ import annotations
@@ -21,10 +22,12 @@ from sandbox_science.contracts.managed_connectors import (
     PROVIDER_NAME,
     SERVER_NAME,
     HeaderName,
+    OperatorProviderName,
     ProviderKey,
     distinct_headers,
 )
 from sandbox_science.contracts.model import Sha256, UserName
+from sandbox_science.contracts.sealing import KeyId, WriteId
 
 KINDS: Final = ("server", "credential", "project", "assignment", "source")
 type Kind = Literal["server", "credential", "project", "assignment", "source"]
@@ -151,8 +154,9 @@ class Server(Contract):
         default=(), max_length=32
     )
     """``oauth``'s scopes, if the record lists its own (MC-54)."""
-    provider: ProviderName | None = None
-    """An adopted provider (MC-50); None for ``ss-mcp-<name>``."""
+    provider: OperatorProviderName | None = None
+    """An adopted provider, the operator's (MC-50), never ``ss-mcp-…``; None for
+    ``ss-mcp-<name>``."""
     about: About = ""
     index: bool = True
     behind: dict[ProviderName, Behind] = Field(default_factory=dict[str, Behind], max_length=32)
@@ -177,10 +181,50 @@ class Server(Contract):
 class Credential(Contract):
     """A server's credential, never its values (MC-1, MC-22). ``external`` is a provider the
     operator registers (MC-50); ``pending``, ``applied`` and ``failed`` are the registrar's
-    states for a sealed envelope (MC-18 to MC-20), lane M3's."""
+    states for a sealed envelope (MC-18 to MC-20), which the store keeps apart from the
+    record (``managed_envelopes``), so that no record, event or answer holds one."""
 
     keys: tuple[ProviderKey, ...] = Field(min_length=1, max_length=MAX_KEYS)
     state: Literal["pending", "applied", "failed", "external"]
+    write: WriteId | None = None
+    """The write ID of its latest setting, which its envelope was sealed for (MC-19)."""
+    sealed_to: KeyId | None = None
+    """The ID of the sealing key its envelope was sealed to."""
+    digest: Sha256 | None = None
+    """The envelope's SHA-256."""
+    set_by: UserName | None = None
+    set_at: Annotated[str, StringConstraints(max_length=64)] | None = None
+    applied_at: Annotated[str, StringConstraints(max_length=64)] | None = None
+    """When the registrar last applied a value of it: its provider holds one since, through
+    a later setting that is pending or failed (a rotation, MC-23)."""
+    inherited: bool = False
+    """Set over an ``external`` credential: the operator's value is in its adopted provider
+    until the registrar applies this one (MC-50)."""
+    provider: ProviderName | None = None
+    """The provider the registrar last put a value into; or, for the operator's value
+    (``external``, ``inherited``), the provider its server had when it moved to another."""
+    revision: Annotated[str, StringConstraints(pattern=r"^[\x21-\x7e]{1,128}$")] | None = None
+    """The provider's revision as the gateway reported it at the last apply."""
+    reason: Annotated[str, StringConstraints(max_length=2000)] | None = None
+    """Why the registrar could not apply the latest setting; never a value (MC-22)."""
+
+    @model_validator(mode="after")
+    def _sealed(self) -> Self:
+        written = (self.write, self.sealed_to, self.digest)
+        if (self.state == "external") != all(item is None for item in written):
+            raise ValueError("a sealed credential names its write, key and digest; none else")
+        return self
+
+    def holds_value(self, provider: str) -> bool:
+        """Whether ``provider``, its server's provider now, holds a value of it: the one the
+        registrar last applied, if it applied it to that provider, through a later setting
+        still pending or failed; or the operator's (``external``, or a setting still pending
+        over it, ``inherited``), in the provider the server had when it moved to another,
+        if it did (``provider``), else in whichever it has. A server moved to another
+        provider waits for its credential there (MC-15)."""
+        if self.applied_at is not None and self.provider == provider:
+            return True
+        return (self.state == "external" or self.inherited) and self.provider in (None, provider)
 
 
 class Project(Contract):

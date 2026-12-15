@@ -39,6 +39,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 from sandbox_science.contracts.openshell_version import OPENSHELL_VERSION
+from sandbox_science.contracts.sealing import RegistrarKey, SealingError, generate, public
 from sandbox_science.policy import load_ceiling, load_policy, parse_policy
 from sandbox_science.policy.errors import PolicyLoadError
 from sandbox_science.policy.helpers import HELPERS, helper_hosts
@@ -69,6 +70,7 @@ from .kubernetes_config import (
     FORWARD_AUTH_SECRET,
     GATEWAY_PROFILE,
     MANAGED_FILE,
+    SEALING_KEY,
     BundleConfig,
     BundleError,
     Secret,
@@ -687,8 +689,9 @@ def _manager_document(settings: RuntimeManagerSettings) -> dict[str, Any]:
             document.pop(key, None)
     mcp = document.get("mcp")
     for server in cast(dict[str, dict[str, Any]], mcp["servers"] if mcp else {}).values():
-        if server.get("projects") is None:
-            server.pop("projects", None)
+        for key in ("projects", "scheme"):
+            if server.get(key) is None:
+                server.pop(key, None)
     return document
 
 
@@ -729,6 +732,7 @@ def manager_connectors(site: Site, bundle: BundleConfig, url: str) -> ManagerCon
         providers=(direct.provider,),
         placement=checked,
         anchor=ManagerAnchor(slots=anchor_claims(bundle)),
+        sealing_key_file=Path(PRIVATE, SEALING_KEY),
     )
 
 
@@ -865,6 +869,37 @@ def _forward_auth_secret(site: Site, bundle: BundleConfig) -> dict[str, bytes]:
     return {FORWARD_AUTH_SECRET: value}
 
 
+def sealing_key(site: Site, bundle: BundleConfig) -> RegistrarKey | None:
+    """The registrar's key pair, with ``[connectors]``: the site's ``sealing_key`` file's,
+    made there once when it is missing, mode 600; else a new pair at each render, which
+    fails the envelopes still pending under the last one, to be entered again."""
+    deployment = f"{bundle.namespace}/{bundle.name}"
+    path = site.sealing_key
+    if bundle.connectors is None:
+        if path is not None:
+            raise BundleError("sealing_key is for a bundle with [connectors] only")
+        return None
+    if path is None:
+        return generate(deployment)
+    if not path.exists():
+        made = generate(deployment)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+        try:
+            with os.fdopen(os.open(path, flags, 0o600), "w", encoding="utf-8") as stream:
+                stream.write(made.model_dump_json() + "\n")
+        except OSError as exc:
+            raise BundleError(f"cannot write the sealing key {path}: {exc.strerror}") from None
+        return made
+    try:
+        found = RegistrarKey.model_validate_json(_read(path, private=True))
+        public(found)  # a P-256 key
+    except (ValueError, SealingError):  # a ValidationError is a ValueError
+        raise BundleError(f"{path} is not the registrar's key that site makes") from None
+    if found.deployment != deployment:
+        raise BundleError(f"{path} is the key of {found.deployment}, not of {deployment}")
+    return found
+
+
 def site_notices(site: Site, bundle: BundleConfig) -> tuple[str, ...]:
     """What a valid site gives some projects and not others, in plain words: with
     ``[mcp_direct]``, the connectors reach the runs of its one project alone, since the
@@ -919,6 +954,12 @@ def _connector_notices(site: Site, bundle: BundleConfig) -> tuple[str, ...]:
             else "[fetches] without [skills] source_hosts: the helper policy lists no host, so "
             "every managed skill source's fetch waits for its host"
         )
+    if site.sealing_key is None:
+        found.append(
+            "[connectors] without sealing_key: each render makes a new sealing key, which fails "
+            "the credentials still pending under the last one; set sealing_key = "
+            '"secure/sealing-key.json" in the site file to keep one'
+        )
     if bundle.runtime_manager.volumes is None:
         found.append(
             "[connectors] without [runtime_manager.volumes]: nothing would notice an OpenShell "
@@ -961,11 +1002,17 @@ def plan(site: Site, bundle: BundleConfig) -> dict[str, bytes]:
             raise BundleError(error_text(exc)) from None
     helpers = helper_policy(site) if bundle.fetches is not None else None
     models = control_models(site.model, site.skills, site.runtime.revision)
+    # The registrar's key pair (MC-19): its private half for the manager's Secret alone,
+    # its public half in control's settings.
+    registrar = sealing_key(site, bundle)
+    control = control_settings(site, bundle)
+    if registrar is not None:
+        control["sealing"] = public(registrar).model_dump(mode="json")
     gateway = bundle.runtime_manager.openshell_gateway
     profile = _cli_tree(gateway, site.openshell.endpoint, manager_identity)
     content: dict[str, dict[str, bytes]] = {
         "control": {
-            "control.json": _json(control_settings(site, bundle)),
+            "control.json": _json(control),
             "runtime-manager-token.sha256": _digest(tokens["manager"]).encode(),
             "worker-token": tokens["harness"].encode(),
             "control.crt": certificates["control"][0],
@@ -1006,6 +1053,9 @@ def plan(site: Site, bundle: BundleConfig) -> dict[str, bytes]:
                 }
                 if bundle.mcp_direct is not None
                 else {}
+            ),
+            **(
+                {SEALING_KEY: registrar.model_dump_json().encode()} if registrar is not None else {}
             ),
         },
     }
@@ -1366,12 +1416,20 @@ def _readme(site: Site, bundle: BundleConfig) -> str:
         if ingress is not None and forward is not None and forward.enabled
         else ""
     )
+    sealing = (
+        "\n\nWith connector sandboxes, `secrets/runtime-manager/sealing-key.json` is the\n"
+        "registrar's private key, which opens every credential sealed to this deployment:\n"
+        "delete it with the rest of this directory once the Secrets exist, and keep the\n"
+        "site's `sealing_key` file, if any, as private as this directory."
+        if bundle.connectors is not None
+        else ""
+    )
     return f"""# Secrets for {name} in {ns}
 
 Generated by `sandbox-science-kubernetes site`. Every file here is private (mode 600,
 directories 700); keep this directory off shared storage and delete it once the Secrets
 exist. The private CA's key was never written: to renew a certificate or rotate a
-token, generate a new directory, replace every Secret and recreate the Pods.
+token, generate a new directory, replace every Secret and recreate the Pods.{sealing}
 
 - `secrets/<service>/`: one directory per Secret, exactly the keys the bundle projects.
 - `secrets.sh`: `kubectl create secret generic` for each, from these files only.

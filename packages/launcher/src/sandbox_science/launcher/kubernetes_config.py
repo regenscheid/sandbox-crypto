@@ -25,7 +25,12 @@ from pydantic import (
 from pydantic_core import ErrorDetails, PydanticCustomError
 
 from sandbox_science.contracts import project_id_label_problem
-from sandbox_science.contracts.managed_connectors import HEADER_NAME, PROVIDER_KEY, ServerName
+from sandbox_science.contracts.managed_connectors import (
+    HEADER_NAME,
+    PROVIDER_KEY,
+    OperatorProviderName,
+    ServerName,
+)
 from sandbox_science.policy.floor import MAX_OWNER_ADDRESSES
 from sandbox_science.policy.hosts import IPNetwork, parse_network
 from sandbox_science.policy.kubernetes import KubernetesResources
@@ -101,11 +106,15 @@ DIRECT_CHECK_FILES: dict[str, tuple[str, ...]] = {
 """With ``[mcp_direct]``, the workspace's token for the user's availability check
 (``POST /mcp-check``, D98) and, with ``[connectors]``, for control's status (``GET
 /mcp-status``), and its SHA-256, which control keeps; no other Secret holds the token."""
+SEALING_KEY = "sealing-key.json"
+"""With ``[connectors]``, the registrar's private key, a key of the manager's Secret alone
+(docs/specs/managed-connectors-and-skills.md, MC-19): the manager puts the managed
+servers' sealed credentials into their providers with it; control has its public half."""
 MANAGED_FILE = "managed.toml"
 """With ``[connectors]``, the site's managed file (label ``site``), a key of control's Secret
 that control applies at each start (docs/specs/managed-connectors-and-skills.md, MC-50)."""
 MANAGER_ONLY = frozenset(
-    (*GATEWAY_PROFILE, "manager-control.token", "model.key", *DIRECT_MANAGER_FILES)
+    (*GATEWAY_PROFILE, "manager-control.token", "model.key", *DIRECT_MANAGER_FILES, SEALING_KEY)
 )
 """Keys no other service's projection may name: the gateway credential stays in the
 manager's Pod (KRB-1)."""
@@ -904,8 +913,9 @@ class McpDirect(Model):
     index: (
         tuple[Annotated[str, StringConstraints(pattern=rf"^{_SERVER}(?:/{_SERVER})?$")], ...] | None
     ) = None
-    provider: Name = "crypto-research-mcp"
-    """The OpenShell provider with the servers' credentials."""
+    provider: OperatorProviderName = "crypto-research-mcp"
+    """The OpenShell provider with the servers' credentials, the operator's: never named
+    ``ss-mcp-…``, the registrar's own."""
     canaries: McpCanaries = Field(default_factory=McpCanaries)
     provider_secret: Name
     """The Secret with the provider's ``CF_ACCESS_CLIENT_ID`` and ``CF_ACCESS_CLIENT_SECRET``,
@@ -1288,6 +1298,8 @@ def projected_files(config: BundleConfig, role: str) -> tuple[str, ...]:
         files = (*files, *DIRECT_CHECK_FILES.get(role, ()))
         if role == "control" and config.connectors is not None:
             files = (*files, MANAGED_FILE)
+        if role == "runtime-manager" and config.connectors is not None:
+            files = (*files, SEALING_KEY)
     ingress = config.ingress
     forward = ingress.forward_auth if ingress is not None else None
     if role == "workspace" and forward is not None and forward.shared_secret:

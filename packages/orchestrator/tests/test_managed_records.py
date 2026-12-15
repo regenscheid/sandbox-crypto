@@ -59,8 +59,12 @@ def records(tmp_path: Path) -> Iterator[ManagedRecords]:
     control.close()
 
 
-def _assigned(records: ManagedRecords, actor: Actor = ADMIN) -> None:
-    records.add(actor, "server", "papers", ACCESS)
+ADOPTED = ACCESS.model_copy(update={"provider": "research-access"})
+"""``ACCESS`` adopting the operator's provider, whose credential the operator registers."""
+
+
+def _assigned(records: ManagedRecords, actor: Actor = ADMIN, server: Server = ACCESS) -> None:
+    records.add(actor, "server", "papers", server)
     records.add(actor, "project", "crypto", Project())
     records.add(actor, "assignment", "crypto/papers", Assignment())
 
@@ -217,7 +221,7 @@ def test_undo_makes_the_inverse_of_a_records_latest_change(records):
 def test_disable_keeps_the_assignments_and_restore_gives_them_back(records):
     """MC-45: a disabled server is unassigned from every project as each assignment's
     state; its records stay, and restore assigns it again."""
-    _assigned(records)
+    _assigned(records, OPERATOR, ADOPTED)
     records.add(SITE, "credential", "papers", Credential(keys=ACCESS.keys(), state="external"))
     records.disable(ADMIN, "papers", expected=1)
     assert records.record("assignment", "crypto/papers").state == "disabled"
@@ -226,7 +230,7 @@ def test_disable_keeps_the_assignments_and_restore_gives_them_back(records):
 
 
 def test_removing_a_server_removes_its_assignments_and_credential_with_it(records):
-    _assigned(records, OPERATOR)
+    _assigned(records, OPERATOR, ADOPTED)
     records.add(OPERATOR, "credential", "papers", Credential(keys=ACCESS.keys(), state="external"))
     records.remove(OPERATOR, "server", "papers", expected=1)
     assert records.records() == [records.record("project", "crypto")]
@@ -267,7 +271,9 @@ def test_states_say_what_the_records_alone_tell(records):
     _assigned(records)
     assert records.record("server", "papers").state == "awaiting_credential"
     assert records.record("assignment", "crypto/papers").state == "awaiting_credential"
-    records.add(ADMIN, "credential", "papers", Credential(keys=ACCESS.keys(), state="external"))
+    # The operator's provider, adopted, holds the operator's value (external).
+    records.change(OPERATOR, "server", "papers", ADOPTED, expected=1)
+    records.add(OPERATOR, "credential", "papers", Credential(keys=ACCESS.keys(), state="external"))
     assert records.record("assignment", "crypto/papers").state == "unknown"
     records.add(ADMIN, "server", "portal", Server(auth="oauth"))
     assert records.record("server", "portal").state == "awaiting_connection"
@@ -275,15 +281,19 @@ def test_states_say_what_the_records_alone_tell(records):
 
 
 def test_a_credential_names_its_servers_keys_and_never_a_value(records):
-    """MC-1, MC-22: only key names and a state, and only ``external`` until the sealing
-    of lane M3."""
+    """MC-1, MC-22: key names, a state and what its write was sealed for; the operations
+    that write records take only ``external``, a sealed one coming with its envelope
+    (``credentials.set_sealed``, lane M3)."""
     records.add(OPERATOR, "server", "papers", ACCESS)
     with pytest.raises(ControlError, match="holds"):
         records.add(OPERATOR, "credential", "papers", Credential(keys=("OTHER",), state="external"))
-    with pytest.raises(ControlError, match="registrar"):
-        records.add(
-            OPERATOR, "credential", "papers", Credential(keys=ACCESS.keys(), state="pending")
-        )
+    sealed = Credential(
+        keys=ACCESS.keys(), state="pending", write="0" * 32, sealed_to="0" * 64, digest="0" * 64
+    )
+    with pytest.raises(ControlError, match="sealed envelope"):
+        records.add(OPERATOR, "credential", "papers", sealed)
+    with pytest.raises(ValueError, match="sealed credential names"):
+        Credential(keys=ACCESS.keys(), state="pending")
     with pytest.raises(ValueError, match="extra"):
         Credential.model_validate({"keys": ["A"], "state": "external", "value": "test-secret-1"})
 
@@ -316,8 +326,9 @@ def test_the_stored_rows_hold_exactly_their_columns_and_a_credential_its_key_nam
     tmp_path, records
 ):
     """MC-1, MC-22: no column but the record's own and the event's, and a credential's body
-    is its key names and state, the sealed envelope being lane M3's."""
-    records.add(OPERATOR, "server", "papers", ACCESS)
+    is its key names, its state and its sealed write's metadata, the envelope kept apart
+    (``managed_envelopes``, version 102)."""
+    records.add(OPERATOR, "server", "papers", ADOPTED)
     records.add(OPERATOR, "credential", "papers", Credential(keys=ACCESS.keys(), state="external"))
     with records.control.read() as tx:
         columns = {
@@ -339,7 +350,12 @@ def test_the_stored_rows_hold_exactly_their_columns_and_a_credential_its_key_nam
     assert json.loads(body) == {
         "keys": ["CF_ACCESS_CLIENT_ID", "CF_ACCESS_CLIENT_SECRET"],
         "state": "external",
-    }
+        **dict.fromkeys(
+            ("write", "sealed_to", "digest", "set_by", "set_at", "applied_at", "provider",
+             "revision", "reason"),
+        ),
+        "inherited": False,
+    }  # fmt: skip
 
 
 def test_a_url_carrying_a_credential_is_refused_without_saying_it_again(records):

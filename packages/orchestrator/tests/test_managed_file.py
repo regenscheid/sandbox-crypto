@@ -46,6 +46,7 @@ revision = "2025-11-25"
 auth = "headers"
 headers.CF-Access-Client-Id = "CF_ACCESS_CLIENT_ID"
 headers.CF-Access-Client-Secret = "CF_ACCESS_CLIENT_SECRET"
+provider = "crypto-research-mcp"
 credential = "external"
 about = "Cryptography research servers"
 """
@@ -186,14 +187,18 @@ def test_a_detached_record_is_diverged_then_gone_and_adopt_takes_it_back(tmp_pat
 
 def test_a_file_holds_no_credential_value(tmp_path, records):
     """MC-9: a key the form lacks, as a value would be, is refused; a credential file is
-    sealed on the operator's machine, which waits for the registrar's key (lane M3)."""
+    sealed to the registrar's key on the operator's machine, so without a key recorded its
+    step is refused, and nothing is applied (test_managed_credentials seals one)."""
     with pytest.raises(ControlError, match="Extra inputs"):
         load(_file(tmp_path, PAPERS, 'value = "test-secret-1"\n'))
+    with pytest.raises(ControlError, match="external or read from a file"):
+        load(_file(tmp_path, PAPERS, 'credential = "external"\ncredential_file = "a.env"\n'))
     path = _file(tmp_path, PAPERS, 'credential_file = "secure/papers.env"\n')
     found, digest = load(path)
     (refused,) = [step for step in plan(records, found, digest).steps if step.action == "refused"]
     assert (refused.kind, refused.name) == ("credential", "papers")
-    with pytest.raises(ControlError, match="registrar's public key"):
+    assert "not recorded" in (refused.reason or "")
+    with pytest.raises(ControlError, match="not recorded"):
         apply(records, found, digest, by="cli:andy")
     assert records.records() == []
 
@@ -355,7 +360,10 @@ def test_the_dry_run_refuses_what_the_apply_would_and_changes_nothing(tmp_path, 
     """The dry run makes the steps in a transaction it rolls back, so the operations'
     checks refuse there as in the apply: a credential whose keys no longer match its
     detached server, and a dropped server whose assignment another owner holds."""
-    first = '[servers.papers]\nauth = "headers"\ncredential = "external"\nheaders.X-A = "A"\n'
+    first = (
+        '[servers.papers]\nauth = "headers"\nprovider = "papers-access"\n'
+        'credential = "external"\nheaders.X-A = "A"\n'
+    )
     _apply(records, _file(tmp_path, first, PAPERS.replace("papers", "notes")))
     records.detach(OPERATOR, "server", "papers", expected=1)
     records.add(OPERATOR, "project", "crypto", Project())

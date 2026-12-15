@@ -12,7 +12,12 @@ OpenShell 0.1.3.
 
 ``provider create`` and ``update`` read their credentials from the environment, as
 ``--credential KEY`` does, and say the values on stdout and stderr, as a careless CLI
-could: the caller must not show them. With ``FAKE_OPENSHELL_CALLS``, each call's
+could: the caller must not show them. The SHA-256 of each value a provider holds is kept
+in the state's ``provider_values`` (by provider and key), never the value; its profile in
+``provider_types``, and its update count in ``provider_revisions``, which ``provider
+list`` gives as ``revision``;
+``provider profile import`` keeps the profile's ``id`` and its file in ``profile_files``,
+and ``provider delete`` removes providers. With ``FAKE_OPENSHELL_CALLS``, each call's
 arguments, environment and core-file limit go there, a JSON line each.
 
 The runtime manager's tests drive it through the state file as well: its
@@ -147,7 +152,7 @@ def load() -> dict[str, Any]:
     return json.loads(state_file.read_text())
 
 
-def register(name: str, keys: list[str], what: str) -> None:
+def register(name: str, keys: list[str], what: str, kind: str | None = None) -> None:
     for stream in (sys.stdout, sys.stderr):
         print(" ".join(f"{key}={os.environ.get(key)}" for key in keys), file=stream)
     if "provider-fails" in behaviours() or not all(os.environ.get(key) for key in keys):
@@ -155,8 +160,21 @@ def register(name: str, keys: list[str], what: str) -> None:
     state = load()
     if name not in state["providers"]:
         state["providers"].append(name)
+    if kind is not None:
+        state.setdefault("provider_types", {})[name] = kind
+    revisions = state.setdefault("provider_revisions", {})
+    revisions[name] = revisions.get(name, 0) + 1
+    digests = {key: hashlib.sha256(os.environ[key].encode()).hexdigest() for key in keys}
+    state.setdefault("provider_values", {})[name] = digests
     save(state)
     note(f"provider {what} {name} {' '.join(keys)}")
+
+
+def credential_keys(rest: list[str]) -> list[str] | None:
+    """The keys of ``--credential KEY`` pairs, or None if ``rest`` is anything else."""
+    if len(rest) % 2 or not rest or any(flag != "--credential" for flag in rest[::2]):
+        return None
+    return rest[1::2]
 
 
 def save(state: dict[str, Any]) -> None:
@@ -564,22 +582,51 @@ match args:
         if not Path(profile).is_file():
             print(f"error: no profile at {profile}", file=sys.stderr)
             sys.exit(1)
+        text = Path(profile).read_text()
+        named = [line[3:].strip() for line in text.splitlines() if line.startswith("id:")]
         if step == "import":
             state = load()
-            state["profiles"] = [*state.get("profiles", []), "cloudflare-access"]
+            found = named[0] if named else "cloudflare-access"
+            state["profiles"] = [*state.get("profiles", []), found]
+            state.setdefault("profile_files", {})[found] = text
             save(state)
         note(f"provider profile {step} {Path(profile).name}")
-    case [
-        "provider", "create", "--name", name, "--type", kind,
-        "--credential", one, "--credential", two,
-    ]:  # fmt: skip
-        register(name, [one, two], f"create {kind}")
-    case ["provider", "update", name, "--credential", one, "--credential", two, "--wait"]:
+    case ["provider", "create", "--name", name, "--type", kind, *rest] if (
+        keys := credential_keys(rest)
+    ) is not None:
+        if kind not in {"cloudflare-access", *load().get("profiles", [])}:
+            print(f"error: no provider profile {kind}", file=sys.stderr)
+            sys.exit(1)
+        if name in load()["providers"]:
+            print(f"error: provider {name} exists", file=sys.stderr)
+            sys.exit(1)
+        register(name, keys, f"create {kind}", kind)
+    case ["provider", "update", name, *rest, "--wait"] if (
+        keys := credential_keys(rest)
+    ) is not None:
         if name not in load()["providers"]:
             sys.exit(1)
-        register(name, [one, two], "update")
+        register(name, keys, "update")
+    case ["provider", "delete", *names] if names:
+        state = load()
+        for name in names:
+            if name in state["providers"]:
+                state["providers"].remove(name)
+            for key in ("provider_types", "provider_values"):
+                state.get(key, {}).pop(name, None)
+            note(f"provider delete {name}")
+        save(state)
     case ["provider", "list", "-o", "json"]:
-        providers = [{"name": name, "type": "cloudflare-access"} for name in load()["providers"]]
+        state = load()
+        types, revisions = state.get("provider_types", {}), state.get("provider_revisions", {})
+        providers = [
+            {
+                "name": name,
+                "type": types.get(name, "cloudflare-access"),
+                **({"revision": str(revisions[name])} if name in revisions else {}),
+            }
+            for name in state["providers"]
+        ]
         print(json.dumps({"providers": providers}))
     case ["sandbox", "get", name, "-o", "json"]:
         if "get-fails" in behaviours():

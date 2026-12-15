@@ -81,8 +81,9 @@ from pydantic import (
 from sandbox_science.contracts import project_id_label_problem
 from sandbox_science.contracts.managed_connectors import (
     HeaderName,
+    OperatorProviderName,
     ProviderKey,
-    ProviderName,
+    Scheme,
     ServerName,
 )
 
@@ -584,6 +585,10 @@ class McpDirectServer(_Strict):
     holds its OpenShell placeholder: the provider's, never a value. Both as the managed
     records and the policy take them (``contracts.managed_connectors``), since ``up`` makes
     records of them."""
+    scheme: Scheme | None = None
+    """A bearer server's scheme, which its connector sends before the placeholder, as
+    ``<scheme> <placeholder>`` (docs/specs/managed-connectors-and-skills.md, MC-24): a
+    managed record's, which the owners take."""
     projects: tuple[Identifier, ...] | None = Field(default=None, min_length=1)
     """The connector projects this server is for, a narrowing of ``[mcp_direct] projects``;
     by default every one."""
@@ -607,10 +612,11 @@ class McpDirectConfig(_Strict):
     """The one project of an older configuration, read as ``projects = [project]``."""
     max_connectors: int = Field(default=DEFAULT_CONNECTORS, ge=1, le=MAX_CONNECTORS)
     """At most this many projects get connector sandboxes (CS-1)."""
-    providers: tuple[ProviderName, ...] = Field(default=(), max_length=16)
+    providers: tuple[OperatorProviderName, ...] = Field(default=(), max_length=16)
     """The OpenShell providers with the servers' credentials, each attached to the connector
     sandboxes whose endpoints bind it: their processes hold its placeholders, never the
-    values."""
+    values. None is named ``ss-mcp-…``, the registrar's own, so that no server's credential
+    is written into one of these by its name."""
     about: dict[
         IndexKey, Annotated[str, StringConstraints(max_length=200), AfterValidator(_said)]
     ] = Field(default_factory=dict[str, str])
