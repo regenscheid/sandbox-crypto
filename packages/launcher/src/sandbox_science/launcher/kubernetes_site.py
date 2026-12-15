@@ -66,12 +66,14 @@ from .kubernetes_config import (
     CHECKPOINT_UPLOAD_KEYS,
     FORWARD_AUTH_SECRET,
     GATEWAY_PROFILE,
+    MANAGED_FILE,
     BundleConfig,
     BundleError,
     Secret,
     projected_files,
 )
 from .kubernetes_site_config import Identity, Site
+from .managed_file import site_document
 from .orchestrator import checks, control_models, run_settings, runtime_target
 from .parts import worker_client
 from .runtime_manager.settings import (
@@ -305,6 +307,8 @@ def control_settings(site: Site, bundle: BundleConfig) -> dict[str, Any]:
             # The workspace's token for the user's availability check and control's
             # status, which names each project's services (CS-20).
             "check_token_sha256_file": f"{PRIVATE}/{CHECK_DIGEST}",
+            # The servers, projects and packs as records, which control applies (MC-50).
+            "managed_file": f"{PRIVATE}/{MANAGED_FILE}",
         }
     else:
         connectors = _direct_settings(bundle)
@@ -840,6 +844,8 @@ def plan(site: Site, bundle: BundleConfig) -> dict[str, bytes]:
             "control": {CHECK_DIGEST: _digest(token).encode()},
             "workspace": {CHECK_TOKEN: token.encode()},
         }
+    if bundle.mcp_direct is not None and bundle.connectors is not None:
+        check["control"][MANAGED_FILE] = site_document(site, bundle).encode()
     models = control_models(site.model, site.skills, site.runtime.revision)
     gateway = bundle.runtime_manager.openshell_gateway
     profile = _cli_tree(gateway, site.openshell.endpoint, manager_identity)

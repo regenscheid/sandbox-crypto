@@ -366,6 +366,10 @@ match (name, args[:2]):
             print(json.dumps({**imported, "unchanged": False}, indent=2))
         else:
             print(json.dumps({"source": option("--source"), "pinned": imported, "changes": None}))
+    case ("sandbox-science-harness", ["managed", "apply"]):
+        # up's apply of its config as the file launcher (MC-50), which names its label.
+        note(f"managed apply {tomllib.loads(Path(args[2]).read_text())['label']}")
+        print(json.dumps({"label": "launcher", "applied": True}))
     case ("sandbox-science-control", ["--settings", *_]):
         for seen in ("LEAK_CHECK", "PASSED_ON"):
             if seen in os.environ:

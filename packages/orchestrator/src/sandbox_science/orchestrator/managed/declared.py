@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import sqlite3
 import tomllib
 from pathlib import Path
@@ -25,8 +26,9 @@ from pydantic import Field, StringConstraints, ValidationError, model_validator
 
 from sandbox_science.contracts import Contract
 from sandbox_science.contracts.model import Sha256
-from sandbox_science.orchestrator.control import ControlError
+from sandbox_science.orchestrator.control import ControlError, ControlStore
 from sandbox_science.orchestrator.control.errors import CONFLICT, INVALID_REQUEST
+from sandbox_science.orchestrator.control.store import store_path
 
 from . import store
 from .records import (
@@ -48,6 +50,8 @@ from .records import (
     Source,
     Text,
 )
+
+_log = logging.getLogger(__name__)
 
 MAX_BYTES: Final = 262144
 _ORDER: Final[tuple[Kind, ...]] = ("server", "credential", "project", "assignment", "source")
@@ -256,6 +260,23 @@ def apply(
         with records.control.write() as tx:
             store.event(tx.sql, actor, "apply", None, found.label, 0, 0, said, "refused")
         raise
+
+
+def apply_at_start(state_dir: Path, path: Path) -> Plan | None:
+    """Control's apply of the site's file at each start (MC-50). Nothing reads the records
+    to serve a run yet (lane M2), so a refusal is logged and control starts as before."""
+    control = ControlStore(store_path(state_dir))
+    try:
+        found, digest = load(path)
+        made = apply(store.ManagedRecords(control), found, digest, by="control at its start")
+    except ControlError as error:
+        _log.warning("managed records: %s was not applied: %s", path, error.message)
+        return None
+    finally:
+        control.close()
+    changed = sum(step.action in ("add", "change", "remove", "adopt") for step in made.steps)
+    _log.info("managed records: applied the file %s (%s): %d changes", found.label, digest, changed)
+    return made
 
 
 def _removal(step: Step) -> int:

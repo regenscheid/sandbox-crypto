@@ -5,6 +5,7 @@ fixtures F2 and F3)."""
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterator
 from pathlib import Path
 from typing import cast
@@ -18,12 +19,14 @@ from sandbox_science.orchestrator.managed import (
     Actor,
     ManagedRecords,
     Plan,
+    Project,
     Server,
     Source,
     apply,
     load,
     plan,
 )
+from sandbox_science.orchestrator.managed.declared import apply_at_start
 
 OPERATOR = Actor(way="cli", name="andy")
 ADMIN = Actor(way="app", name="alice", admin=True)
@@ -242,3 +245,24 @@ def test_the_three_ways_make_one_record_shape_with_the_same_events_but_the_way(t
         control.close()
     assert found["app"][:2] == found["cli"][:2] == found["file"][:2]
     assert [found[way][2] for way in ("app", "cli", "file")] == ["app", "cli", "file"]
+
+
+def test_control_applies_its_file_at_start_and_a_refusal_lets_it_start(tmp_path, caplog):
+    """MC-50: control's apply at each start; nothing reads the records yet, so a refused
+    file is logged and control goes on."""
+    state = tmp_path / "state"
+    path = _file(tmp_path, ACCESS, label="site")
+    made = apply_at_start(state, path)
+    assert made is not None
+    assert made.applied
+    assert apply_at_start(state, path) is not None
+    control = ControlStore(store_path(state))
+    records = ManagedRecords(control)
+    assert {r.owner for r in records.records()} == {"file:site"}
+    records.detach(Actor(way="cli", name="andy"), "server", "crypto-research-mcp", expected=1)
+    records.add(Actor(way="cli", name="andy"), "project", "crypto", Project())
+    control.close()
+    other = _file(tmp_path, "[projects.crypto]\n", label="site")
+    assert apply_at_start(state, other) is None
+    assert "was not applied" in caplog.text
+    assert json.dumps([r.message for r in caplog.records])

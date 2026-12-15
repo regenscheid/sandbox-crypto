@@ -100,6 +100,9 @@ DIRECT_CHECK_FILES: dict[str, tuple[str, ...]] = {
 """With ``[mcp_direct]``, the workspace's token for the user's availability check
 (``POST /mcp-check``, D98) and, with ``[connectors]``, for control's status (``GET
 /mcp-status``), and its SHA-256, which control keeps; no other Secret holds the token."""
+MANAGED_FILE = "managed.toml"
+"""With ``[connectors]``, the site's managed file (label ``site``), a key of control's Secret
+that control applies at each start (docs/specs/managed-connectors-and-skills.md, MC-50)."""
 MANAGER_ONLY = frozenset(
     (*GATEWAY_PROFILE, "manager-control.token", "model.key", *DIRECT_MANAGER_FILES)
 )
@@ -1238,8 +1241,8 @@ def skipped_checks(config: BundleConfig) -> tuple[str, ...]:
 def projected_files(config: BundleConfig, role: str) -> tuple[str, ...]:
     """The keys ``role``'s Secret must hold: ``REQUIRED_FILES``'s, and with ``[mcp_direct]``
     the runtime manager's direct MCP ones and the availability check's token (the
-    workspace's) and its digest (control's); with a package cache, the attribution key the
-    middleware and the cache share."""
+    workspace's) and its digest (control's), and with ``[connectors]`` too control's managed
+    file; with a package cache, the attribution key the middleware and the cache share."""
     files = REQUIRED_FILES[role]
     if config.checkpoint is not None and role == "worker":
         files = (*files, *CHECKPOINT_WORKER_FILES)
@@ -1247,6 +1250,8 @@ def projected_files(config: BundleConfig, role: str) -> tuple[str, ...]:
         if role == "runtime-manager":
             files = (*files, *DIRECT_MANAGER_FILES)
         files = (*files, *DIRECT_CHECK_FILES.get(role, ()))
+        if role == "control" and config.connectors is not None:
+            files = (*files, MANAGED_FILE)
     ingress = config.ingress
     forward = ingress.forward_auth if ingress is not None else None
     if role == "workspace" and forward is not None and forward.shared_secret:

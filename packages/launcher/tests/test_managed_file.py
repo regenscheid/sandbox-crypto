@@ -1,0 +1,217 @@
+# SPDX-License-Identifier: MIT
+"""The deployment's configured servers, connector projects and packs as a managed file
+(docs/specs/managed-connectors-and-skills.md, MC-50; fixture F14): the site's, written
+into control's Secret with ``[connectors]`` and applied by control at its start, and the
+host config's, which ``up`` applies as the file ``launcher``. The records are read back
+through the orchestrator's operations, as control and the CLI read them."""
+
+from __future__ import annotations
+
+import asyncio
+import stat
+import tomllib
+from pathlib import Path
+from typing import Any, cast
+
+from sandbox_science.launcher import managed_file, toml
+from sandbox_science.launcher.config import load_config
+from sandbox_science.launcher.kubernetes_config import MANAGED_FILE, projected_files
+from sandbox_science.launcher.kubernetes_config import load as load_bundle
+from sandbox_science.launcher.managed_file import host_document
+from sandbox_science.launcher.state import Layout
+from sandbox_science.orchestrator.confinement.server import ControlSettings
+from sandbox_science.orchestrator.control import ControlStore
+from sandbox_science.orchestrator.control.store import store_path
+from sandbox_science.orchestrator.managed import ManagedRecords, Server, apply, load
+from sandbox_science.orchestrator.managed.declared import apply_at_start
+
+from .test_kubernetes_site import CONNECTORS, generate, site_file, site_values
+
+TWO_PROJECTS: dict[str, Any] = {
+    "projects": ["crypto", "notes"],
+    "servers": {
+        "crypto-research-mcp": {
+            "credentials": {
+                "CF-Access-Client-Id": "CF_ACCESS_CLIENT_ID",
+                "CF-Access-Client-Secret": "CF_ACCESS_CLIENT_SECRET",
+            }
+        },
+        "papers": {"projects": ["notes"]},
+    },
+    "about": {
+        "crypto-research-mcp": "Cryptography research servers",
+        "crypto-research-mcp/e-print-mcp": "IACR ePrint papers",
+    },
+    "index": ["crypto-research-mcp/e-print-mcp"],
+    "provider": "research-portal",
+    "provider_secret": "test-mcp-provider",
+}
+
+
+def _records(state: Path) -> dict[tuple[str, str], Any]:
+    control = ControlStore(store_path(state))
+    try:
+        return {(r.kind, r.name): r for r in ManagedRecords(control).records()}
+    finally:
+        control.close()
+
+
+def test_control_starts_with_the_sites_mcp_direct_as_file_owned_records(tmp_path):
+    """F14: the same projects, servers and provider as control's and the manager's
+    settings, owned by the file ``site``, each credential ``external``."""
+    output = generate(tmp_path, direct=True, connectors=CONNECTORS)
+    secrets = output / "secrets/control"
+    control = ControlSettings.model_validate_json((secrets / "control.json").read_text())
+    assert str(control.managed_file) == f"/private/{MANAGED_FILE}"
+    connectors = control.connectors
+    assert connectors is not None
+    made = apply_at_start(tmp_path / "state", secrets / MANAGED_FILE)
+    assert made is not None
+    records = _records(tmp_path / "state")
+    assert {r.owner for r in records.values()} == {"file:site"}
+    assert {name for kind, name in records if kind == "project"} == set(connectors.projects)
+    assert {name for kind, name in records if kind == "server"} == set(connectors.servers)
+    for project, entry in connectors.projects.items():
+        assigned = {name.partition("/")[2] for kind, name in records if kind == "assignment"}
+        assert {n for k, n in records if k == "assignment" and n.startswith(f"{project}/")}
+        assert assigned == set(entry.servers)
+    server = cast(Server, records["server", "crypto-research-mcp"].body)
+    assert server.provider == "crypto-research-mcp"  # the bundle's provider, adopted
+    assert server.about == connectors.about["crypto-research-mcp"]
+    credential = records["credential", "crypto-research-mcp"]
+    assert (credential.state, credential.body.keys) == ("external", ("CF_ACCESS_CLIENT_ID",))
+    # Control's next start changes nothing.
+    again = apply_at_start(tmp_path / "state", secrets / MANAGED_FILE)
+    assert again is not None
+    assert {step.action for step in again.steps} == {"unchanged"}
+
+
+def test_the_sites_servers_projects_and_purposes_keep_their_narrowings(tmp_path):
+    """MC-30: each assignment as the configuration names it, a server named for some
+    projects in those alone; what the index says of a server behind a portal is kept."""
+    values = site_values(tmp_path, direct=True, connectors=CONNECTORS)
+    bundle = tmp_path / "inputs/bundle.toml"
+    document = tomllib.loads(bundle.read_text())
+    document["mcp_direct"] = TWO_PROJECTS
+    bundle.write_text(toml.dumps(document))
+    site = site_file(tmp_path, values)
+    from sandbox_science.launcher.kubernetes_site import plan, write
+    from sandbox_science.launcher.kubernetes_site_config import load as load_site
+
+    output = tmp_path / "out"
+    write(output, plan(*load_site(site)))
+    apply_at_start(tmp_path / "state", output / "secrets/control" / MANAGED_FILE)
+    records = _records(tmp_path / "state")
+    assert sorted(name for kind, name in records if kind == "assignment") == [
+        "crypto/crypto-research-mcp",
+        "notes/crypto-research-mcp",
+        "notes/papers",
+    ]
+    portal = cast(Server, records["server", "crypto-research-mcp"].body)
+    assert (portal.provider, portal.index) == ("research-portal", False)
+    assert portal.behind["e-print-mcp"].model_dump() == {
+        "about": "IACR ePrint papers",
+        "index": True,
+    }
+    papers = cast(Server, records["server", "papers"].body)
+    assert (papers.auth, papers.provider) == ("none", None)
+    assert ("credential", "papers") not in records
+
+
+def test_only_a_site_with_connectors_gives_control_a_managed_file(tmp_path):
+    """Without ``[connectors]`` the Secrets stay as before connector sandboxes."""
+    output = generate(tmp_path, direct=True)
+    assert not (output / "secrets/control" / MANAGED_FILE).exists()
+    bundle = load_bundle(tmp_path / "inputs/bundle.toml")
+    assert MANAGED_FILE not in projected_files(bundle, "control")
+
+
+def test_up_applies_the_host_configs_mcp_direct_and_packs_as_the_file_launcher(
+    make_config, tmp_path
+):
+    """MC-50 on a host: the connector projects and their servers, the provider of
+    ``provider_env_file`` as each server's, and each pack a source."""
+    from .test_direct_mcp import direct_files
+
+    direct_files(tmp_path)
+    config = load_config(
+        make_config(
+            {
+                "mcp_direct": {
+                    "servers": {
+                        "papers": {
+                            "url": "https://mcp.example.test/mcp",
+                            "credentials": {"CF-Access-Client-Id": "CF_ACCESS_CLIENT_ID"},
+                        }
+                    },
+                    "providers": ["crypto-research-mcp"],
+                    "index": ["papers"],
+                },
+                "skills": {"packs": {"crypto": {"git": "https://git.example/crypto.git"}}},
+            }
+        )
+    )
+    path = tmp_path / "launcher.toml"
+    path.write_text(host_document(config))
+    found, digest = load(path)
+    control = ControlStore(store_path(tmp_path / "state"))
+    try:
+        made = apply(ManagedRecords(control), found, digest, by="up")
+    finally:
+        control.close()
+    assert {f"{s.kind}/{s.name}": s.action for s in made.steps} == {
+        "server/papers": "add",
+        "credential/papers": "add",
+        "project/crypto": "add",
+        "assignment/crypto/papers": "add",
+        "source/crypto": "add",
+    }
+    records = _records(tmp_path / "state")
+    server = cast(Server, records["server", "papers"].body)
+    assert (server.url, server.provider, server.index) == (
+        "https://mcp.example.test/mcp",
+        "crypto-research-mcp",
+        True,
+    )
+    assert records["source", "crypto"].body.origin == "https://git.example/crypto.git"
+    assert {r.owner for r in records.values()} == {"file:launcher"}
+
+
+def test_a_host_config_without_connectors_is_an_empty_file(make_config):
+    config = load_config(make_config())
+    assert tomllib.loads(host_document(config)) == {
+        "label": "launcher",
+        "servers": {},
+        "projects": {},
+        "sources": {},
+    }
+
+
+class _Harness:
+    """Stands for the supervisor: the harness's ``managed apply`` exits ``status``."""
+
+    def __init__(self, status: int) -> None:
+        self.status = status
+        self.argv: list[str] = []
+
+    async def outcome(self, name: str, argv: list[str], *_: object) -> tuple[int, str]:
+        self.argv = argv
+        return self.status, "error: conflict: the file cannot be applied: server papers\n"
+
+
+def test_up_says_when_the_file_is_refused_and_goes_on(make_config):
+    """MC-50: nothing reads the records yet, so ``up`` says what was refused and starts."""
+    config = load_config(make_config())
+    layout = Layout(config.state_dir)
+    layout.make()
+    refused = _Harness(1)
+    said = asyncio.run(managed_file.apply(config, layout, cast(Any, refused), {}))
+    assert said == [
+        "managed records: the config was not applied as the file launcher: "
+        "error: conflict: the file cannot be applied: server papers"
+    ]
+    written = Path(refused.argv[3])
+    assert refused.argv[1:3] == ["managed", "apply"]
+    assert stat.S_IMODE(written.stat().st_mode) == 0o600
+    assert tomllib.loads(written.read_text())["label"] == "launcher"
+    assert asyncio.run(managed_file.apply(config, layout, cast(Any, _Harness(0)), {})) == []

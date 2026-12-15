@@ -47,6 +47,7 @@ from sandbox_science.orchestrator.harness import (
     Stores,
 )
 from sandbox_science.orchestrator.jobstate import JobState
+from sandbox_science.orchestrator.managed.declared import apply_at_start
 from sandbox_science.orchestrator.mathcheck import MathChecker
 from sandbox_science.orchestrator.mcp_canaries import (
     INTERVAL,
@@ -311,6 +312,10 @@ class ControlSettings(Contract):
     """The SHA-256 of the workspace's token for ``POST /mcp-check``, the user's "Check
     availability" of a ``direct`` server: one listing by the runtime's client, as a canary's
     (``list_mcp_tools``). Without it, or without ``direct``, the route answers 404."""
+    managed_file: Path | None = None
+    """The site's managed file, whose servers, connector projects and packs control applies
+    as records at each start (docs/specs/managed-connectors-and-skills.md, MC-50); nothing
+    reads them to serve a run yet."""
     fence_token_sha256_file: Path | None = None
     """The SHA-256 of the host launcher's token for ``POST /connectors/fence``: its fence of
     a connector project whose registration it removed or replaced reaches control at once,
@@ -1231,6 +1236,8 @@ def main() -> None:
     args = parser.parse_args()
     configure_logging("control")
     settings = ControlSettings.model_validate_json(args.settings.read_text(encoding="utf-8"))
+    if settings.managed_file is not None:
+        apply_at_start(settings.state_dir, settings.managed_file)
     host, port = bind_address(settings.listen)
     web.run_app(
         create_app(settings),
