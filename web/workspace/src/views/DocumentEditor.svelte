@@ -124,6 +124,9 @@
   $effect(() => {
     dirty = open && !pristine;
   });
+  /** On a page that lands in the editor, a draft nobody touched has nothing to save or
+   * discard: Discard there only throws away unsaved changes, the editor staying open. */
+  const untouched = $derived(auto && pristine);
   /** The revision the draft is the text of, with its block map: comments anchor in it. */
   const anchored = $derived.by(() => {
     if (!pristine) return null;
@@ -586,9 +589,18 @@
           placeholder="What changed? (optional)"
         /></label
       >
-      <button type="button" disabled={busy} onclick={discard}>Discard</button>
-      <button type="button" class="primary-button" disabled={busy} onclick={save}
-        >{busy ? 'Saving…' : 'Save'}</button
+      <button
+        type="button"
+        disabled={busy || untouched}
+        title={untouched ? 'Nothing to discard: no unsaved changes' : 'Throw away unsaved changes'}
+        onclick={discard}>Discard</button
+      >
+      <button
+        type="button"
+        class="primary-button"
+        disabled={busy || untouched}
+        title={untouched ? 'Nothing to save: no unsaved changes' : undefined}
+        onclick={save}>{busy ? 'Saving…' : 'Save'}</button
       >
     </div>
     {#if !persisted}<p role="alert">

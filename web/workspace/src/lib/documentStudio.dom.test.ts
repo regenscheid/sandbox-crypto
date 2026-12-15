@@ -231,6 +231,24 @@ it('stays in the editor after a save, on the revision the save made', async () =
   expect(editor.textContent).toContain('Last words, and more.');
 });
 
+it('offers Save and Discard only for unsaved changes, and Discard keeps the editor', async () => {
+  const documents = server();
+  const { root } = await open();
+  await shown(() => rich(root));
+  expect(button(root, 'Discard')!.disabled).toBe(true);
+  expect(button(root, 'Save')!.disabled).toBe(true);
+  await type(root, first.replace('Last words.', 'Words to throw away.'));
+  expect(button(root, 'Discard')!.disabled).toBe(false);
+  expect(button(root, 'Save')!.disabled).toBe(false);
+  button(root, 'Discard')!.click();
+  await shown(() => draft(root)?.value === first);
+  // Back to the saved text, still in the editor, with nothing left to save or discard.
+  expect(root.querySelector('.document-reading')).toBeNull();
+  expect(button(root, 'Discard')!.disabled).toBe(true);
+  expect(button(root, 'Save')!.disabled).toBe(true);
+  expect(documents.saves).toEqual([]);
+});
+
 it('follows a newer revision while nothing is unsaved, and keeps a draft that is', async () => {
   const documents = server();
   const { root, given } = await open({ observedHead: 1 });
