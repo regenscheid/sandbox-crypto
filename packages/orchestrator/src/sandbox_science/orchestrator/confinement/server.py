@@ -834,8 +834,9 @@ def create_app(settings: ControlSettings) -> web.Application:
                     checker=MathChecker(checks.node, checks.math_launcher, checks.math_bundle)
                     if checks
                     else None,
+                    figures=figures,
                 )
-                service = lifecycle.service = RunService(harness, figures=figures)
+                service = lifecycle.service = RunService(harness)
                 selection = Selection(service, settings.projects)
                 if lifecycle.draining:
                     raise web.HTTPServiceUnavailable(text="control service is draining")

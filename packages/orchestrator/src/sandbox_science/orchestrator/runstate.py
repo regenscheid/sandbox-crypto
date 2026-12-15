@@ -1181,6 +1181,34 @@ class RunState:
             for seq, at, kind, data, pins in rows
         ]
 
+    def answers(
+        self, project: str, session: str, run: str, *, after: int = 0, limit: int = PAGE
+    ) -> list[RunEvent]:
+        """The run's agent messages (``assistant`` events) after ``after`` that may hold a
+        figure, in order: one whose write pinned references, or whose text names a
+        ``vega-lite`` fence (docs/specs/figures.md, FG-22)."""
+        with self.control.read() as tx:
+            rows = tx.sql.execute(
+                "SELECT e.seq, e.at, e.kind, e.data, c.pins FROM run_events e "
+                "LEFT JOIN chat_pins c ON c.project_id = e.project_id "
+                "AND c.session_id = e.session_id AND c.source = 'event' "
+                "AND c.key = e.run || ':' || e.seq WHERE e.project_id = ? "
+                "AND e.session_id = ? AND e.run = ? AND e.seq > ? AND e.kind = 'assistant' "
+                "AND (c.pins IS NOT NULL OR instr(e.data, 'vega-lite')) "
+                "ORDER BY e.seq LIMIT ?",
+                (project, session, run, after, max(1, min(limit, PAGE))),
+            ).fetchall()
+        return [
+            RunEvent(
+                seq=seq,
+                at=datetime.fromisoformat(at),
+                kind=kind,
+                data=cast(dict[str, JsonValue], json.loads(data)),
+                pins=json.loads(pins) if pins else [],
+            )
+            for seq, at, kind, data, pins in rows
+        ]
+
 
 def _check_text(text: str) -> None:
     if not text.strip() or len(text.encode()) > MAX_MESSAGE_BYTES:

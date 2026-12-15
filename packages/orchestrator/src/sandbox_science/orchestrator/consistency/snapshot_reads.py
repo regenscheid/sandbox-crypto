@@ -1132,7 +1132,7 @@ def open_findings(
             "SELECT finding_id,severity,category,statement,anchors,remedy,"  # noqa: S608 - fixed SQL
             "status,revision,reflags,supersedes,recheck,dismissal,session FROM review_findings f "
             "WHERE project=? AND (session=? OR finding_id IN (SELECT value FROM json_each(?))) "
-            "AND category!='math' "
+            "AND category NOT IN ('math','figure') "
             f"AND (status IN ('open','stale') OR {pending}) ORDER BY CASE WHEN "
             "finding_id IN (SELECT value FROM json_each(?)) THEN 0 "
             f"WHEN {pending} THEN 1 WHEN status='open' THEN 2 ELSE 3 END,f.rowid "

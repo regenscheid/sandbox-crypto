@@ -9,21 +9,25 @@ checks each such text at its current revision: each ``vega-lite`` fence through 
 figure checker (``figurecheck``), with its pinned data's bytes, and each reference to a
 recorded file by its pin. The results replace the text's earlier ones in
 ``figure_checks``, by the block (or the statement) and the figure's place in it, so only
-the current revision has results. A figure whose fence, data and checker are unchanged
-keeps its result. Without a configured checker, charts are ``unavailable``.
+the current revision has results, and the figure check's findings follow them in the same
+change (``figurefindings``, FG-22). A figure whose fence, data and checker are unchanged
+keeps its result. Without a configured checker, charts are ``unavailable``. A run's
+closing drains its project's texts too, and checks the figures of its own chat messages
+(``check_texts``), which are recorded nowhere.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import sqlite3
 import time
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final
 
 from sandbox_science.contracts.artifact_inventory import ArtifactLink
 
@@ -45,6 +49,9 @@ from .figurecheck import (
     Problem,
     identity,
 )
+
+if TYPE_CHECKING:
+    from .figurefindings import FigureFindings
 
 _log = logging.getLogger(__name__)
 
@@ -104,6 +111,19 @@ def _record(tx: Tx, event: ControlEvent) -> None:
     )
 
 
+@dataclass(frozen=True)
+class Checked:
+    """One figure of a checked text: its block (or ``statement``, or ``text`` in chat), its
+    place there (``chart:<n>``, ``file:<n>``), the SHA-256 of its input, its path for a
+    file, and its result."""
+
+    place: str
+    figure: str
+    digest: str
+    path: str | None
+    result: FigureCheck
+
+
 @dataclass
 class _Figure:
     place: str
@@ -125,6 +145,9 @@ class _Text:
     revision: int
     seq: int
     figures: list[_Figure]
+    complete: bool = True
+    """Whether its revision was read whole: a figure missing from one that was not is not
+    gone, and its finding is not resolved."""
 
 
 class FigureChecks:
@@ -139,20 +162,44 @@ class FigureChecks:
     ) -> None:
         self.documents, self.checker, self.clock = documents, checker, clock
         self.inventory = ArtifactInventory(documents)
+        # The ledger reads these checks' results, and the review store the ledger: the
+        # findings, which are the review store's, are imported once checks are made.
+        from .consistency.findings import Findings
+        from .consistency.store import ReviewStore
+        from .figurefindings import FigureFindings
 
-    async def drain(self) -> int:
-        """Check the figures of up to ``TEXTS_PER_DRAIN`` saved texts that are due, while
-        the drain has read less than ``DRAIN_BYTES`` of data; how many. A text whose check
-        fails is logged and dropped, never retried each look (security review of #514)."""
-        if self.documents.control.missing or not (rows := await threaded(self._due)):
-            return 0
+        self.findings: FigureFindings = FigureFindings(Findings(ReviewStore(documents)))
+        self._draining = asyncio.Lock()
+        """One drain at a time: the run service's and the runs' closings share them."""
+
+    async def drain(self, project: str | None = None) -> int:
+        """Check the figures of up to ``TEXTS_PER_DRAIN`` saved texts that are due, of
+        ``project`` alone when it is given, as a run's closing asks, once no other drain
+        of these checks runs; how many (``_drain``)."""
+        async with self._draining:
+            return await self._drain(project)
+
+    async def _checker(self) -> tuple[FigureChecker | None, str, str]:
+        """The checker to use, its version, and why a chart is unavailable without one."""
         checker, version = self.checker, "none"
         if checker is not None:
             try:
                 version = await threaded(checker.version)
             except (OSError, ValueError):
                 checker = None
-        why = "no figure checker is configured" if self.checker is None else UNREADABLE
+        return (
+            checker,
+            version,
+            ("no figure checker is configured" if self.checker is None else UNREADABLE),
+        )
+
+    async def _drain(self, project: str | None) -> int:
+        """Check the figures of up to ``TEXTS_PER_DRAIN`` saved texts that are due, while
+        the drain has read less than ``DRAIN_BYTES`` of data; how many. A text whose check
+        fails is logged and dropped, never retried each look (security review of #514)."""
+        if self.documents.control.missing or not (rows := await threaded(self._due, project)):
+            return 0
+        checker, version, why = await self._checker()
         read = done = 0
         for row in rows:
             if read >= DRAIN_BYTES:
@@ -193,12 +240,38 @@ class FigureChecks:
                 item.chart = None  # its data go with it
         return read
 
-    def _due(self) -> list[tuple[str, str, str, int]]:
+    async def check_texts(
+        self, project: str, texts: Sequence[tuple[str, Sequence[Json]]]
+    ) -> list[list[Checked]]:
+        """Check the figures of texts recorded nowhere, such as an agent's chat messages
+        (FG-22): each text with the pins its write gave it; each one's figures with their
+        results, which are not recorded. Together they are checked as one text is, within
+        its bounds."""
+        checker, version, why = await self._checker()
+        found: list[list[_Figure]] = []
+        for body, pins in texts:
+            try:
+                parsed = parse(normalize_newlines(body), documents=False)
+            except DocumentError:
+                found.append([])
+                continue
+            found.append(_figures(parsed, ["text"] * len(parsed.blocks), list(pins), version))
+        every = [item for items in found for item in items]
+        for number, item in enumerate(every):
+            if item.chart is not None:  # its ID unique in the batch, as one text's are
+                item.chart = item.chart.model_copy(update={"id": f"c{number}"})
+        await self._check(_Text("chat", "", project, 0, 0, every), checker, why)
+        return [
+            [Checked(i.place, i.figure, i.digest, i.path, i.result) for i in items if i.result]
+            for items in found
+        ]
+
+    def _due(self, project: str | None) -> list[tuple[str, str, str, int]]:
         with self.documents.control.read() as tx:
             return tx.sql.execute(
                 "SELECT subject_type,subject_id,project,seq FROM figure_sources "
-                "WHERE after<=? ORDER BY seq LIMIT ?",
-                (self.clock(), TEXTS_PER_DRAIN),
+                "WHERE after<=? AND (? IS NULL OR project=?) ORDER BY seq LIMIT ?",
+                (self.clock(), project, project, TEXTS_PER_DRAIN),
             ).fetchall()
 
     def _load(self, version: str, kind: str, subject: str, project: str, seq: int) -> _Text:
@@ -255,6 +328,8 @@ class FigureChecks:
             ).fetchone()
         )
         revision = 0 if found is None else found[0]
+        # A deleted document holds no figure; one that cannot be read may still.
+        complete = found is not None
         if found is not None and not found[4]:
             pins: list[Json] = json.loads(found[3] or "[]")
             try:
@@ -263,11 +338,12 @@ class FigureChecks:
                     parsed, places = mapped.parsed, list(mapped.block_ids)
                 else:
                     saved = STATEMENTS.read(db, subject, found[1], full=False)
+                    complete = saved is not None
                     text = "" if saved is None else str(saved["body"])
                     parsed = parse(normalize_newlines(text), documents=False)
                     places = ["statement"] * len(parsed.blocks)
             except DocumentError:
-                parsed, places = None, []
+                parsed, places, complete = None, [], False
             if parsed is not None:
                 figures = _figures(parsed, places, pins, version)
         known = {
@@ -280,7 +356,7 @@ class FigureChecks:
         }
         for item in figures:
             item.result = item.result or known.get((item.place, item.figure, item.digest))
-        return _Text(kind, subject, project, revision, seq, figures)
+        return _Text(kind, subject, project, revision, seq, figures, complete)
 
     def _data(self, project: str, item: _Figure, shared: dict[str, str], room: int) -> int:
         """Read a chart's pinned data, each file once for its SHA-256 in ``shared``, within
@@ -351,6 +427,20 @@ class FigureChecks:
                         now,
                     ),
                 )
+            # The check's findings for the agent runs that wrote the figures (FG-22).
+            self.findings.observe(
+                db,
+                text.kind,
+                text.subject,
+                text.project,
+                text.revision,
+                [
+                    Checked(item.place, item.figure, item.digest, item.path, item.result)
+                    for item in text.figures
+                    if item.result is not None
+                ],
+                complete=text.complete,
+            )
             # A check the checker's own trouble left unavailable is tried again later,
             # at most RETRIES times, each wait four times the last; else the text is done.
             again = any(
