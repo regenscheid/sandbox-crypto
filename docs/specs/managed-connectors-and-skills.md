@@ -958,10 +958,14 @@ the limits.
   allowed: it changes no record. The ask is an event `fetch` of the source, and its
   ending, or its first wait for the host, an event `fetched`, attributed to who asked, or
   to who cancelled it or removed its source; the source record's revision is unchanged by
-  either. Removing a source fails its open fetch. The import checks, in its own
-  transaction, that its fetch is still open, so a cancel that lands while a pack is read
-  keeps no import, and the host's owner goes on with its other fetches. A fetch never
-  moves a pin. The owner's
+  either. Removing a source fails its open fetch. A fetch's pass runs before its import,
+  and the import and the fetch's ending `done` are one transaction that first finds the
+  fetch still open. So a cancel, or the source's removal, at any time before that keeps
+  no import, which no pin could then name: what stays is content no import names, the
+  snapshot's files and skills, and what the pass derived and embedded for it, kept by
+  snapshot as a cache; what the pass cost is an event `pass` of the source, since the
+  fetch that ended keeps nothing more. A cancel after that finds no open fetch. The host's
+  owner goes on with its other fetches. A fetch never moves a pin. The owner's
   reasons lose their control characters. The import is recorded as made by who asked the
   fetch. The source record's own `state` stays `unknown`: `awaiting_source_host` is its
   fetch's state.
@@ -1031,13 +1035,16 @@ the limits.
   under; every object must chain to the commit (its tree, the trees under it, the blobs
   they name, the tag naming the commit); a tree under the pack's directory that is
   missing, another commit than a full hash asked (in either case, as git reads one), a tree
-  entry named with a `/` or nothing, a tree over 64 folders deep, more than 4 × 4,096 + 2
+  entry named with a `/` or nothing, a mode of anything but octal digits (no sign, space or
+  underscore, as git reads one), a tree over 64 folders deep, more than 4 × 4,096 + 2
   objects, or more than 4 × 4,096 entries visited, trees and every revisit of a tree shared
   by several paths included (a few trees naming the next twice would otherwise make the walk
   exponential), an entry's mode over 7 bytes or name over 255 bytes, both bounded before
   either is sliced or decoded, or more than 16 Mi characters of paths built (every path
   below a folder repeats its name), refuse it; and so does any other failure in reading the
-  result, which the check turns into its refusal rather than an error of control's. The
+  result, which the check turns into its refusal rather than an error of control's, and
+  logs by its kind, with where it was at debug, so that a fault of control's own stays
+  seen. The
   visits count what the walk reads, not what `from_git` lists: the top's own entries, the
   siblings on the pack's path and the trees, as the fetch program's `ls-tree -r -t` counts
   trees too; so a repository with over 16,384 entries at its top, along the pack's path or
@@ -1067,7 +1074,11 @@ the limits.
   character as a token, since text no tokenizer has seen, such as rare characters, can cost
   a token a byte; and the whole answer); past it, `refused`. The owner's crypto packs come
   to 92,580 and 93,564 tokens by it (`crypto-analysis-skills` and its `-general` sibling, at
-  their default branches on 2026-12-15). The pass's
+  their default branches on 2026-12-15), near the 100,000 the owner accepted, so a pack that
+  grows a little passes it. The budget is the operator's setting: `[skills] pass_budget` in
+  the host's config, which `up` gives the fetch owner (`--pass-budget`), and in a site's
+  file, which `site` writes into control's settings as `fetch_pass_budget` with
+  `[fetches]`; 100,000 by default. The pass's
   call is made once: a fetch's budget counts it once, and the next fetch of the same commit,
   which keeps the import, runs a pass that failed again. Only the host's owner has a runner (the gateway, as `skills import`
   calls it, its calls for no project): control has no model connection for a fetch, so a
