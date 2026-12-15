@@ -595,9 +595,12 @@ in force. The manager compiles before it deletes the old sandbox
 ## Connector sandboxes (opt-in)
 
 Off by default: without `[connectors]`, `[mcp_direct]` serves its one project on the direct
-path, as above. With it, each project `[mcp_direct] projects` names gets a connector sandbox
-of its own, which makes that project's MCP requests under that project's policy, and the
-agent runtime's sandbox makes none ([connector sandboxes](specs/connector-sandboxes.md),
+path, as above. With it, each connector project of the managed records gets a connector
+sandbox of its own, which makes that project's MCP requests under that project's policy, and
+the agent runtime's sandbox makes none; `[mcp_direct] projects` and its servers are the
+records the site's file makes first, and the app, the CLI or another file can make any
+project of the site a connector project, or assign it a server, without a render
+([managed connectors](specs/managed-connectors-and-skills.md#m2-as-built), MC-25 to MC-28) ([connector sandboxes](specs/connector-sandboxes.md),
 [MCP connectors](MCP-CONNECTORS.md#connectors-for-every-project-proposed)). It needs
 `[sandboxes]`. Keep it off until the lab on a cluster has run: the connector sandboxes the
 manager makes have not run on one yet. Each project's page then shows its own services in
@@ -632,9 +635,19 @@ the managed file `site` (`managed.toml` in control's Secret, `control.json`'s
 `managed_file`), which control applies as records at each start: the same projects,
 servers and provider, owned by the file, each credential `external`, read-only to the
 `sandbox-science-harness managed` commands (run in the control container with
-`--state-dir /var/lib/sandbox-science/control`) until detached. Nothing reads the records
-to serve a run yet, so a file control cannot apply is logged and control starts all the
-same ([M1 as built](specs/managed-connectors-and-skills.md#m1-as-built)).
+`--state-dir /var/lib/sandbox-science/control`) until detached. Control serves runs by the
+records, and the runtime manager reads them from control at each poll (`GET
+/managed/connectors` on the manager listener, with its token), so a change takes effect
+within a poll and a connector's replacement; a file control cannot apply is logged, and
+control starts with the records as they were ([M1 as
+built](specs/managed-connectors-and-skills.md#m1-as-built), [M2 as
+built](specs/managed-connectors-and-skills.md#m2-as-built)). `control.json` keeps the
+connector listener, the canaries, `max` and where it keeps each project's token and
+registration (`connectors.directory`, `/run/sandbox-science/runtime-credentials/connectors/
+<project>/`), and the operator's command forms (`approval_commands`), which control's status
+fills in for a server a project's policy does not declare yet. The manager's `binding_only`
+worker client acts for every project of the site, the connector projects of `mcp_direct`
+first, so that a project made a connector project needs no new worker client (MC-27).
 
 An older `[mcp_direct] project = "<p>"` is read as `projects = ["<p>"]`, and `site` and
 `check --site` say so in a notice: write `projects`. Without `[connectors]`, `projects` and a
@@ -660,19 +673,28 @@ sandboxes at the manager's next start, and at `request stop --delete`, deleted b
 tried again with backoff, and unbound; `kubectl apply` prunes nothing, so delete its anchor
 claims then: `kubectl -n <sandbox namespace> delete pvc -l
 sandbox-science.io/connector-project=<project>,sandbox-science.io/connector-namespace=<namespace>`.
+A project the records no longer make a connector project is fenced at the manager's next
+poll, its connector retired and its sandboxes deleted, and its slot freed once none is
+left. The first start with anchor slots replaces each connector, which holds no state; the
+earlier per-project claims are left to delete by hand with the same command, naming
+`sandbox-science.io/connector-project` without a value.
 
 - **The anchor claims.** OpenShell 0.1.10 gives every sandbox a workspace claim of the
   gateway's default size in its one class, which a replacement leaves Released with a
   retaining class, unless the sandbox's driver config mounts a claim of its own at or under
   `/sandbox`. A connector needs no persistent workspace, and is replaced at every new policy
-  or classification revision of its project, so each connector sandbox mounts one of its
-  project's two anchor claims instead, read-only at `/sandbox/.anchor`, and OpenShell makes
-  it no workspace claim. The renderer puts both in the sandbox namespace as
-  `<name>-anchor-<10 hex>-a` and `-b`, the hex hashing the bundle's namespace, the OpenShell
-  workspace and the project together, so that two instances sharing a sandbox namespace never
-  name the same claim (two projects whose names would collide are refused); their labels
-  `sandbox-science.io/connector-project` and `sandbox-science.io/connector-namespace` say
-  whose they are. Each is read-write-once, `size` (16Mi to 1Gi) in `storage_class`, and
+  or classification revision of its project, so each connector sandbox mounts one of the two
+  anchor claims of a slot instead, read-only at `/sandbox/.anchor`, and OpenShell makes it
+  no workspace claim. The renderer makes `[connectors] max` slots (MC-28), each two claims in
+  the sandbox namespace, `<name>-anchor-<10 hex>-<slot>-a` and `-b`, the hex hashing the
+  bundle's namespace, the OpenShell workspace and the slot together, so that two instances
+  sharing a sandbox namespace never name the same claim; their labels
+  `sandbox-science.io/connector-slot` and `sandbox-science.io/connector-namespace` say whose
+  they are. The manager gives a connector project a free slot when its first connector is
+  made, records it on its volume (`connectors/<project>/slot.json`), and frees it once the
+  project has no connector and every sandbox of its is confirmed deleted; a project that
+  finds every slot held waits, its servers `awaiting_slot` in control's status and its runs
+  told so, until one frees or the operator raises `max` and renders. Each is read-write-once, `size` (16Mi to 1Gi) in `storage_class`, and
   labelled `openshell.ai/sandbox-attachable: "true"` and
   `openshell.ai/sandbox-attachable-workspace: <openshell_workspace>`, which OpenShell's
   resource admission requires of a claim a sandbox names; with `[runtime_manager.volumes]`
@@ -687,9 +709,9 @@ sandbox-science.io/connector-project=<project>,sandbox-science.io/connector-name
   strict locality, is one), not one that keeps a claim's data on its node; a claim just freed
   may take a moment to detach from its node. One read-write-many claim could serve every
   connector, but Longhorn serves one through a share-manager Pod that every connector would
-  then depend on; with two claims for each project, a claim's failure stops that project's
+  then depend on; with two claims for each slot, a claim's failure stops that slot's project's
   connector alone. The bundle is refused without the anchor, and the manager makes no
-  connector sandbox without its project's claims; it never creates or deletes them. With
+  connector sandbox without a slot's claims; it never creates or deletes them. With
   `[runtime_manager.volumes]` on, each look flags any connector sandbox's own workspace claim
   (`workspace-<workspace>--ss-conn-<10 hex>`) as an error, in its log, `request status` and
   the status note, and touches none.

@@ -369,7 +369,9 @@ no placeholder             record; mcp_request(relay)          revision) ─► 
 
 ## Configuration
 
-- CS-21. **Which projects.** Each project `[mcp_direct] projects` names (projects of
+- CS-21. *Amended by MC-25 to MC-27 ([managed connectors](managed-connectors-and-skills.md#m2-as-built),
+  built): the projects and their servers are the managed records', the configuration's keys
+  being one file's records, and the owners follow them at each poll.* **Which projects.** Each project `[mcp_direct] projects` names (projects of
   `[[projects]]`) gets the deployment's servers (`[mcp_direct.servers]`) under its own
   policy, and `[mcp_direct.servers.NAME] projects` narrows one server to some of them. Nothing
   widens silently: `[mcp_direct] project`, the one project of today's configurations
@@ -753,7 +755,10 @@ no placeholder             record; mcp_request(relay)          revision) ─► 
   and status note, so the rollout needs no `request replace` of its own.
 ## The workspace claim in Kubernetes
 
-- CS-39. **A connector sandbox gets no workspace claim of its own.** OpenShell 0.1.10's
+- CS-39. *Amended by MC-28 ([managed connectors](managed-connectors-and-skills.md#m2-as-built),
+  built): the claims are rendered by slot, `[connectors] max` pairs, and the manager gives
+  each connector project a slot; what follows of a project's two claims is of its slot's.*
+  **A connector sandbox gets no workspace claim of its own.** OpenShell 0.1.10's
   Kubernetes driver gives every sandbox a read-write-once workspace claim of the gateway's
   default size in its one class (`workspace_default_storage_size`, `workspace_storage_class`),
   which a retaining class leaves Released after each deletion, unless the sandbox's driver
