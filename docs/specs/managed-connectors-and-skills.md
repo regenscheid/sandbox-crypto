@@ -1779,7 +1779,8 @@ the browser, under these limits.
   links beside it): the summary line; server cards with every MC-46 fact and action, and
   for each project awaiting the operator its entry as YAML (`mcp.servers.<name>` nested,
   any string YAML could read as another type quoted) and its command, each to copy; the
-  projects table, each change asking first and naming the project; source cards; the
+  projects table, each change asking first and naming the project; source cards, with
+  Pin in a project and Unpin beside each pin, each naming its project; the
   pending approvals, a source waiting for its host among them with the helper policy's
   command in words; and the activity with Undo. Forms and confirmations open beside their
   button (`Popover`, `ConfirmAction`), never in a side panel. A member sees every control

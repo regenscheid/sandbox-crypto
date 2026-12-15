@@ -276,6 +276,30 @@ describe('Settings → Connectors & skills', () => {
   });
 });
 
+describe('a source’s pins on the Settings page', () => {
+  it('lets an admin pin a fetched revision in a project, and unpin one', async () => {
+    setViewer(ADMIN);
+    const sent = serve(managedOverview());
+    const target = place(ManagedPage);
+    await settle();
+    const pack = card(target, 'Source pack');
+    button(pack, 'Pin in a project').click();
+    flushSync();
+    const dialog = pack.querySelector('.action-popover')!;
+    const [project] = dialog.querySelectorAll<HTMLSelectElement>('select');
+    type(project!, 'p2');
+    button(dialog, 'Pin').click();
+    await settle();
+    const pinned = sent.find((item) => item.url.endsWith('/projects/p2/sources/pack/pin'))!;
+    expect(JSON.parse(pinned.body)).toEqual({ revision: 'c'.repeat(40) });
+    button(pack, 'Unpin').click();
+    flushSync();
+    button(pack, 'Unpin it').click();
+    await settle();
+    expect(sent.some((item) => item.url.endsWith('/projects/p1/sources/pack/unpin'))).toBe(true);
+  });
+});
+
 describe('a project’s Connectors page', () => {
   it('shows its servers and lets an admin assign and unassign them', async () => {
     setViewer(ADMIN);

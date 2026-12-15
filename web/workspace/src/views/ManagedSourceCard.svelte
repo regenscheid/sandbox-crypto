@@ -2,7 +2,8 @@
 <!-- One skill-pack source (docs/specs/managed-connectors-and-skills.md, MC-34 to MC-41,
      MC-46): where it fetches from, its latest fetch and how it went, its latest fetched
      revision with the license line, the projects that pin it at which revision, and the
-     admin's Fetch, Cancel, Edit, Remove and Detach. A fetch's report is the import's, the
+     admin's Fetch, Cancel, Pin in a project, Unpin, Edit, Remove and Detach, each pin and
+     unpin naming its project (MC-30). A fetch's report is the import's, the
      pack's text shown as text. A commit's word that it is signed is recorded, never
      verified, so it is shown as no more than that. -->
 <script lang="ts">
@@ -36,6 +37,15 @@
     latest?.detail.signed instanceof Array ? (latest.detail.signed as string[]) : [],
   );
   let editing = $state(false);
+  let pinning = $state(false);
+  let pinProject = $state('');
+  let pinRevision = $state<number | null>(null);
+  let pinBusy = $state(false);
+  let pinError = $state<unknown>(null);
+  const projects = $derived(overview.projects.filter((item) => item.known));
+  const chosen = $derived(
+    source.revisions.find((item) => item.import_id === pinRevision) ?? source.revisions[0] ?? null,
+  );
   let busy = $state(false);
   let failure = $state<unknown>(null);
   let report = $state<SkillImportView | null>(null);
@@ -66,6 +76,21 @@
       failure = caught;
     } finally {
       busy = false;
+    }
+  }
+
+  async function pinIt() {
+    if (pinBusy || chosen === null || !pinProject) return;
+    pinBusy = true;
+    pinError = null;
+    try {
+      await api.pinSource(pinProject, source.name, chosen.commit ?? chosen.archive_sha256);
+      pinning = false;
+      await changed();
+    } catch (caught) {
+      pinError = caught;
+    } finally {
+      pinBusy = false;
     }
   }
 
@@ -128,11 +153,29 @@
     </dd>
     <dt>Pinned in</dt>
     <dd>
-      {#each source.pins as pin, at (pin.project)}<a href={skillsHref(pin.project)}
-          >{visible(pin.project)}</a
-        >
-        at <code>{pin.revision.slice(0, 12)}</code>{#if pin.owner.startsWith('file:')}
-          (the file {visible(pin.owner.slice(5))}){/if}{at < source.pins.length - 1 ? '; ' : ''}
+      {#each source.pins as pin (pin.project)}
+        {@const pinBlock =
+          blocked ??
+          (pin.owner.startsWith('file:')
+            ? `Pinned by the file ${visible(pin.owner.slice(5))}: change it there.`
+            : null)}
+        <div class="pinned">
+          <a href={skillsHref(pin.project)}>{visible(pin.project)}</a>
+          at <code>{pin.revision.slice(0, 12)}</code>{#if pin.owner.startsWith('file:')}
+            (the file {visible(pin.owner.slice(5))}){/if}
+          <ConfirmAction
+            label="Unpin"
+            confirm="Unpin it"
+            disabled={pinBlock !== null}
+            title={pinBlock}
+            action={() => api.unpinSource(pin.project, source.name).then(changed)}
+          >
+            <p>
+              Unpin <code>{visible(source.name)}</code> in <strong>{visible(pin.project)}</strong>?
+              Runs started from now are not given its skills; running runs keep theirs.
+            </p>
+          </ConfirmAction>
+        </div>
       {:else}No project.{/each}
     </dd>
   </dl>
@@ -189,6 +232,52 @@
         >
       {/if}
     {/if}
+    {#if source.revisions.length}
+      <Popover
+        label="Pin in a project"
+        bind:open={pinning}
+        disabled={blocked !== null}
+        title={blocked}
+      >
+        <h4>Pin {visible(source.name)} in a project</h4>
+        <label
+          >Project <select
+            value={pinProject}
+            onchange={(event) => (pinProject = event.currentTarget.value)}
+            ><option value="" disabled>Choose a project</option
+            >{#each projects as item (item.project)}<option value={item.project}
+                >{visible(item.project)}</option
+              >{/each}</select
+          ></label
+        >
+        <label
+          >Revision <select
+            value={chosen?.import_id ?? ''}
+            onchange={(event) => (pinRevision = Number(event.currentTarget.value))}
+            >{#each source.revisions as item (item.import_id)}<option value={item.import_id}
+                >{(item.commit ?? item.archive_sha256 ?? '').slice(0, 12)} · {formatTime(
+                  item.created,
+                )} · {item.skills} skills</option
+              >{/each}</select
+          ></label
+        >
+        {#if chosen}<p class="muted">{licenseLine(chosen.license)}</p>{/if}
+        <p class="muted">
+          Runs of that project started from now get it; running runs keep theirs. Its Skills page
+          shows what the revision adds and removes against its current pin.
+        </p>
+        {#if pinError}<ErrorMessage error={pinError} />{/if}
+        <div class="buttons">
+          <button
+            type="button"
+            class="primary-button"
+            disabled={pinBusy || !pinProject || chosen === null}
+            onclick={() => void pinIt()}>{pinBusy ? 'Pinning…' : 'Pin'}</button
+          >
+          <button type="button" disabled={pinBusy} onclick={() => (pinning = false)}>Cancel</button>
+        </div>
+      </Popover>
+    {/if}
     {#if label}
       <ConfirmAction
         label="Detach"
@@ -243,6 +332,16 @@
 </article>
 
 <style>
+  .pinned {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+  .pinned :global(button) {
+    min-height: 26px;
+    font-size: 12px;
+  }
   .fetch-report {
     margin: 6px 0;
     padding: 8px 10px;
