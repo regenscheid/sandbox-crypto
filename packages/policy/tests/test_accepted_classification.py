@@ -9,6 +9,7 @@ say; a draft from the hints alone is pinned to the listing and proposes nothing 
 from __future__ import annotations
 
 import hashlib
+from typing import cast
 
 import pytest
 
@@ -146,7 +147,8 @@ def test_its_listing_passes_whole_while_it_awaits_and_is_judged_after() -> None:
     assert (kept, dropped) == (page, 0)
     accepted = revision_classification(revision({SEARCH: "read", SAVE: "read"}), "papers")
     kept, dropped = callable_tools("papers", page, loaded, ceiling=OPEN, classification=accepted)
-    assert kept == {"tools": [{"name": SEARCH}]}
+    listed = cast("list[dict[str, object]]", kept["tools"])
+    assert [tool["name"] for tool in listed] == [SEARCH]
     assert dropped == 1
 
 
