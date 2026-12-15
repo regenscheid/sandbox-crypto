@@ -1995,7 +1995,7 @@ export interface ManagedProject {
   connector: ManagedConnector | null;
 }
 
-/** A fetched revision of a source: an import, which a project may pin. */
+/** A fetched revision of a source: an import, which a project may pin, with where it was fetched from. */
 export interface ManagedRevision {
   import_id: number;
   commit: string | null;
@@ -2003,6 +2003,9 @@ export interface ManagedRevision {
   created: string;
   skills: number;
   license: Record<string, JsonValue> | null;
+  origin: string;
+  ref: string | null;
+  other_origin: boolean;
 }
 
 /** A server of the deployment (MC-1, MC-24), with its credential and assignments. */

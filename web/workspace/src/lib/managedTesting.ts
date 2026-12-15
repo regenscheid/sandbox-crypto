@@ -186,6 +186,9 @@ export function managedOverview(): ManagedOverview {
             created: '2026-12-15T09:31:00+00:00',
             skills: 2,
             license: { file: 'LICENSE', line: 'MIT License' },
+            origin: 'https://github.com/owner/pack',
+            ref: 'main',
+            other_origin: false,
           },
         ],
         pins: [

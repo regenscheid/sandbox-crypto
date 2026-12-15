@@ -14,14 +14,20 @@ Authentik keeps whatever the username becomes.
 The admin-only actions call ``require_admin``: accepting or editing an MCP service's
 classification and re-accepting its tool list after drift (CL-3, CL-4), drafting one from
 a reported listing's hints, a project-scope grant, clearing a hold, resolving a recovery,
-deciding a resource extension, changing the agents' model settings, and every change of
-the managed connectors and skills: a server, its credential (only with an admin group), a
-connector project, an assignment, a skill source, a fetch, a pin or an unpin, a detach and
-an undo (managed.py, docs/specs/managed-connectors-and-skills.md, MC-42). Each is logged
+deciding a resource extension and changing the agents' model settings. Each is logged
 with the user's name, and so is each answer to a permission request and each revoked
 grant (``log_action``). Turning a configured MCP
 service back on is admin-only too; the connector settings refuse it in the transaction
 that writes them (``widen``), so that no change between a check and the write slips by.
+
+Every change of the managed connectors and skills (managed.py, docs/specs/managed-
+connectors-and-skills.md, MC-42) calls ``require_managed_admin``, which is stricter: a
+server, a connector project, an assignment, a skill source, a fetch, a pin or an unpin, a
+detach and an undo are an admin's, and without an admin group they are the operator's
+login link's alone, refused to every user Authentik admits (D104 as amended for MC-42), so
+that a deployment that names no admin group does not let every user rewire what agents
+reach. A server's credential is set and withdrawn through the app only with an admin
+group, the login link included (``managed_credentials.require_credential_admin``).
 
 Where a write records an ``Author``, it is the session's (``author``): the operator's is
 ``USER``, as before, and an Authentik user's is ``authentik:<username>``, so that no
@@ -127,6 +133,25 @@ def require_admin(request: web.Request, action: str) -> None:
             f"{action} is for the workspace's admins: members of the Authentik group {group}",
         )
     _log.info("admin action: %s by %s (%s login)", action, found.user, found.login)
+
+
+def require_managed_admin(request: web.Request, action: str) -> None:
+    """Refuse ``action``, a change of the managed connectors and skills (MC-42), unless
+    the request's user is an admin and, while no admin group is configured, unless it is
+    the operator's login link. A session Authentik's token opened is ``forward`` from the
+    moment it opens (app.py), never the login link's, whatever the request says; without
+    an admin group it would make every user Authentik admits an admin (D104)."""
+    found = identity(request)
+    if found.login != "token" and not request.app.get(ADMIN_GROUP):
+        _log.warning("refused %s to %s: no admin group is configured", action, found.user)
+        raise ProjectError(
+            ErrorKind.POLICY_DENIED,
+            f"{action} through the app needs an admin group, which this workspace has not: "
+            "without one every user Authentik admits would be an admin (D104). The operator "
+            "names one ([ingress.forward_auth] admin_group, or serve's "
+            "--forward-auth-admin-group), or makes the change with the CLI or the login link",
+        )
+    require_admin(request, action)
 
 
 def log_action(request: web.Request, action: str) -> None:

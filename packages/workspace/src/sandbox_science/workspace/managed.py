@@ -13,20 +13,27 @@ fetches, its fetched revisions and the projects that pin it. ``GET …/events`` 
 events, newest first, each with whether undo reverses it (MC-44), and ``GET
 …/sources/{source}/revisions/{revision}`` one fetched revision's import report.
 
-Every write is an admin's (``require_admin``, D104, MC-42), refused 403 to anyone else
-before anything is read or written, and made through the same operations as the CLI's
-(``ManagedRecords``, ``fetches``, ``pins``), in the workspace's writer, with an ``Actor`` of
-the way ``app`` that names the session's user, their Authentik ``sub`` and whether they
-are an admin: never anything the request's body says. Each names the revision it read
-(``expected``, MC-3), so that a stale one is a conflict that changes nothing, and a record
-a file owns is refused until it is detached (MC-8); the store checks both, and writes
-each change, and each refusal of an admin's, as an event (MC-43). A credential's
-withdrawal needs an admin group, as its setting does (``managed_credentials``). The guard
-takes a write only from the server's own origin, with the session's cookie (app.py).
+Every write is an admin's (``require_managed_admin``, D104 as amended for MC-42), refused
+403 to anyone else before anything is read or written; without an admin group, it is the
+operator's login link's alone, refused to every user Authentik admits, who would all be
+admins then. Each is made through the same operations as the CLI's (``ManagedRecords``,
+``fetches``, ``pins``), in the workspace's writer, with an ``Actor`` of the way ``app``
+that names the session's user, their Authentik ``sub`` and whether they are an admin:
+never anything the request's body says. Each names the revision it read (``expected``,
+MC-3), so that a stale one is a conflict that changes nothing, and a record a file owns is
+refused until it is detached (MC-8); the store checks both, and writes each change, and
+each refusal of an admin's, as an event (MC-43). An undo is the store's too, which
+refuses the app what the routes refuse it (an adopted provider, the servers behind a
+portal, an archive) and a removal that went with another's; one that makes a connector
+project or an assignment again needs the project to be one of the deployment's, as the
+routes do. A credential's withdrawal needs an admin group, as its setting does
+(``managed_credentials``). The guard takes a write only from the server's own origin,
+with the session's cookie (app.py).
 
 No answer holds a credential's value or envelope (MC-22): a server's credential shows its
 key names, its state, who set it and when, and when it was applied. A body that does not
-read is refused naming the fields that do not, never with what they held.
+read is refused naming the fields that do not, never with what they held, nor with a
+dictionary's key, which is input too.
 """
 
 from __future__ import annotations
@@ -36,6 +43,7 @@ import re
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import PurePath
 from typing import Annotated, Final, Literal, cast
 from urllib.parse import urlsplit
 
@@ -58,13 +66,15 @@ from sandbox_science.orchestrator.managed import (
     pins,
 )
 from sandbox_science.orchestrator.managed.credentials import served_key
+from sandbox_science.orchestrator.managed.owner import source_host
 from sandbox_science.orchestrator.managed.records import KINDS, NAMES, Credential
-from sandbox_science.orchestrator.managed.store import UNREADABLE, has_undo
+from sandbox_science.orchestrator.managed.store import UNREADABLE, has_undo, undo_refusal
 from sandbox_science.orchestrator.projects import ProjectError, ProjectStore
 from sandbox_science.orchestrator.skills import Imported, SkillStore
+from sandbox_science.orchestrator.skills.sources import shown_origin
 
 from .context import CONTEXT, json_body
-from .identity import ADMIN_GROUP, identity, operator, require_admin
+from .identity import ADMIN_GROUP, identity, operator, require_managed_admin
 from .managed_credentials import require_credential_admin
 from .mcp_metadata import ProjectStatus, StatusRead
 from .mcp_services import CONFIGURATION, Configuration
@@ -87,9 +97,10 @@ NOT_REVOKED: Final = (
 _SERVER: Final = re.compile(NAMES["server"])
 _PROJECT: Final = re.compile(NAMES["project"])
 _SOURCE: Final = re.compile(NAMES["source"])
-_SCP: Final = re.compile(r"[^@/\s]+@([A-Za-z0-9.-]+):")
 _NUMBER: Final = re.compile(r"[1-9][0-9]{0,17}")
 _WAYS: Final = ("app", "cli", "file", "migration", "owner")
+_RECORD_FIELDS: Final = frozenset(Server.model_fields) | frozenset(Source.model_fields)
+"""The words a body's error may name although the body gave them: a record's fields."""
 
 
 class ManagedMeta(Contract):
@@ -217,7 +228,8 @@ class ManagedFetch(Contract):
 
 
 class ManagedRevision(Contract):
-    """A fetched revision of a source: an import, which a project may pin."""
+    """A fetched revision of a source: an import, which a project may pin, with where it
+    was fetched from."""
 
     import_id: int
     commit: str | None
@@ -225,6 +237,14 @@ class ManagedRevision(Contract):
     created: str
     skills: int
     license: dict[str, JsonValue] | None = None
+    origin: str
+    """The git URL (without a credential) or repository path, or the archive's name, as
+    the import recorded it."""
+    ref: str | None = None
+    """The ref it was fetched at; None for the repository's default branch, or an archive."""
+    other_origin: bool = False
+    """Whether it came from another origin than the source's now: fetched before the
+    source's origin changed, or imported under its name from elsewhere."""
 
 
 class ManagedPin(Contract):
@@ -430,8 +450,10 @@ async def overview(request: web.Request) -> web.Response:
 
 
 async def events(request: web.Request) -> web.Response:
-    """The events, newest first, a page at a time, filtered by record, way or actor."""
+    """The events, newest first, a page at a time, filtered by record, way or actor; each
+    with whether the app's undo reverses it now."""
     asked = _events_query(request)
+    actor = _actor(request)
 
     def view() -> ManagedEvents:
         records = ManagedRecords.of(document_store(request))
@@ -446,8 +468,9 @@ async def events(request: web.Request) -> web.Response:
         )
         shown, more = found[: asked.limit], len(found) > asked.limit
         current = {(r.kind, r.name): r for r in records.records(removed=True)}
+        known = frozenset(request.app[CONTEXT].projects.project_ids())
         return ManagedEvents(
-            events=[_event(item, current) for item in shown],
+            events=[_event(item, current, known, actor) for item in shown],
             next_before=shown[-1].event if more and shown else None,
         )
 
@@ -484,7 +507,7 @@ async def revision(request: web.Request) -> web.Response:
 
 async def server_written(request: web.Request, *, verb: str) -> web.Response:
     """Add a server, assigned to no project (MC-30), or change one's fields."""
-    require_admin(request, f"{verb} of a managed server")
+    require_managed_admin(request, f"{verb} of a managed server")
     name = _name(request, "server", _SERVER)
     asked = await _body(request, ServerAsk, "server")
     actor = _actor(request)
@@ -522,7 +545,7 @@ async def server_written(request: web.Request, *, verb: str) -> web.Response:
 async def server_status(request: web.Request, *, verb: str) -> web.Response:
     """Disable a server (unassigned from every project, its records kept, MC-45), restore
     it, or remove it with its assignments and credential."""
-    require_admin(request, f"{verb} of a managed server")
+    require_managed_admin(request, f"{verb} of a managed server")
     name = _name(request, "server", _SERVER)
     asked = await _body(request, ChangeAsk, verb)
     actor = _actor(request)
@@ -555,7 +578,7 @@ async def withdraw_credential(request: web.Request, *, verb: str) -> web.Respons
 
 async def connector_project(request: web.Request, *, verb: str) -> web.Response:
     """Make a project of the deployment a connector project (MC-14, MC-27), or stop it."""
-    require_admin(request, f"{verb} of a connector project")
+    require_managed_admin(request, f"{verb} of a connector project")
     project = _name(request, "project", _PROJECT)
     asked = await _body(request, ChangeAsk, "connector project")
     actor = _actor(request)
@@ -573,7 +596,7 @@ async def connector_project(request: web.Request, *, verb: str) -> web.Response:
 async def assignment(request: web.Request, *, verb: str) -> web.Response:
     """Assign a server to a connector project, or unassign it: each names its project
     (MC-30)."""
-    require_admin(request, f"{verb} of a managed server")
+    require_managed_admin(request, f"{verb} of a managed server")
     project = _name(request, "project", _PROJECT)
     server = _name(request, "server", _SERVER)
     asked = await _body(request, ChangeAsk, verb)
@@ -590,7 +613,7 @@ async def assignment(request: web.Request, *, verb: str) -> web.Response:
 
 async def source_written(request: web.Request, *, verb: str) -> web.Response:
     """Add a git source, pinned in no project (MC-30), or change one's fields."""
-    require_admin(request, f"{verb} of a skill source")
+    require_managed_admin(request, f"{verb} of a skill source")
     name = _name(request, "source", _SOURCE)
     asked = await _body(request, SourceAsk, "source")
     actor = _actor(request)
@@ -617,7 +640,7 @@ async def source_written(request: web.Request, *, verb: str) -> web.Response:
 
 async def source_removed(request: web.Request, *, verb: str) -> web.Response:
     """Remove a source: refused while a project pins it; its imports are kept (MC-45)."""
-    require_admin(request, "removal of a skill source")
+    require_managed_admin(request, "removal of a skill source")
     name = _name(request, "source", _SOURCE)
     asked = await _body(request, ChangeAsk, "removal")
     actor = _actor(request)
@@ -628,7 +651,9 @@ async def source_removed(request: web.Request, *, verb: str) -> web.Response:
 
 async def fetch(request: web.Request, *, verb: str) -> web.Response:
     """Ask a fetch of a git source at its ref or another (MC-38), or cancel its open one."""
-    require_admin(request, "a fetch of a skill source" if verb == "fetch" else "a fetch's cancel")
+    require_managed_admin(
+        request, "a fetch of a skill source" if verb == "fetch" else "a fetch's cancel"
+    )
     name = _name(request, "source", _SOURCE)
     actor = _actor(request)
     ref = (await _body(request, FetchAsk, "fetch")).ref if verb == "fetch" else None
@@ -647,7 +672,7 @@ async def fetch(request: web.Request, *, verb: str) -> web.Response:
 async def pin(request: web.Request, *, verb: str) -> web.Response:
     """Pin a fetched revision of a source in a project, by default its latest, or unpin
     the source there, for runs started afterwards (MC-41)."""
-    require_admin(request, f"{'a pin' if verb == 'pin' else 'an unpin'} of a skill source")
+    require_managed_admin(request, f"{'a pin' if verb == 'pin' else 'an unpin'} of a skill source")
     project = _name(request, "project", _PROJECT)
     source = _name(request, "source", _SOURCE)
     if verb == "pin":
@@ -680,8 +705,13 @@ async def pin(request: web.Request, *, verb: str) -> web.Response:
 async def detach(request: web.Request, *, verb: str) -> web.Response:
     """Make a file's record interactive (MC-8): logged, and the file's later applies leave
     it alone, so that the app and the CLI may change it."""
-    require_admin(request, "detaching a file's record")
+    require_managed_admin(request, "detaching a file's record")
     asked = await _body(request, DetachAsk, "detach")
+    # As a path's name: one no record could have is refused before anything is read.
+    if re.fullmatch(NAMES[asked.kind], asked.name) is None or (
+        asked.kind == "source" and asked.name == "builtin"
+    ):
+        raise ProjectError(ErrorKind.INVALID_REQUEST, f"that cannot name a {asked.kind}")
     actor = _actor(request)
     return await _written(
         request,
@@ -690,15 +720,27 @@ async def detach(request: web.Request, *, verb: str) -> web.Response:
 
 
 async def undo(request: web.Request, *, verb: str) -> web.Response:
-    """The inverse of a record's latest change, as a new change (MC-44)."""
-    require_admin(request, "an undo of a managed change")
+    """The inverse of a record's latest change, as a new change (MC-44): the store's, which
+    refuses the app what its routes refuse it. One that makes a connector project or an
+    assignment again needs the project to be one of the deployment's, as the routes that
+    make them do (MC-27)."""
+    require_managed_admin(request, "an undo of a managed change")
     named = request.match_info["event"]
     if _NUMBER.fullmatch(named) is None:
         raise ProjectError(ErrorKind.INVALID_REQUEST, "an event is a number")
     event = int(named)
     await _body(request, EmptyAsk, "undo")
     actor = _actor(request)
-    return await _written(request, lambda records: records.undo(actor, event))
+    projects = request.app[CONTEXT].projects
+
+    def write(records: ManagedRecords) -> Record:
+        found = records.event(event)  # an event never changes: what it names stays so
+        project = _remade(found) if found is not None else None
+        if project is not None:
+            projects.get(project)  # not found, for a project the deployment has not
+        return records.undo(actor, event)
+
+    return await _written(request, write)
 
 
 # The parts.
@@ -731,11 +773,40 @@ def _model[T: BaseModel](model: type[T], raw: object, what: str) -> T:
         return model.model_validate(raw)
     except ValidationError as error:
         problems = "; ".join(
-            f"{'.'.join(map(str, item['loc'])) or 'body'}: {item['msg']}" for item in error.errors()
+            dict.fromkeys(
+                f"{_field(model, item['loc'])}: {item['msg']}"
+                for item in error.errors(include_input=False, include_url=False)
+            )
         )
         raise ProjectError(
             ErrorKind.INVALID_REQUEST, f"invalid {what}: {problems}"[:2000]
         ) from None
+
+
+def _field(model: type[BaseModel], where: tuple[int | str, ...]) -> str:
+    """The fields an error's location names, as far as they are ``model``'s: never a
+    dictionary's key, such as a header's name, nor a field the body made up, both of which
+    are input that a value pasted into the wrong field would be said again with, nor a
+    list's index. A made-up field that is one of a record's own, such as a server's
+    ``provider``, which the app does not set, is named: it is a word of the records'."""
+    named: list[str] = []
+    found: type[BaseModel] | None = model
+    for part in where:
+        if found is None or not isinstance(part, str):
+            break
+        fields = found.model_fields
+        if part not in fields:
+            if part in _RECORD_FIELDS:
+                named.append(part)
+            break
+        named.append(part)
+        annotation = fields[part].annotation
+        found = (
+            annotation
+            if isinstance(annotation, type) and issubclass(annotation, BaseModel)
+            else None
+        )
+    return ".".join(named) or "body"
 
 
 async def _written(
@@ -794,10 +865,15 @@ def _events_query(request: web.Request) -> _EventsQuery:
     return _EventsQuery(kind, name, way, actor, before, limit)
 
 
-def _event(item: Event, current: dict[tuple[str, str], Record]) -> ManagedEvent:
+def _event(
+    item: Event, current: dict[tuple[str, str], Record], known: frozenset[str], actor: Actor
+) -> ManagedEvent:
+    """An event as the activity shows it, with whether the app's undo reverses it now: the
+    record's latest change, which has an inverse, of a record the app may change, which the
+    store's undo would not refuse the app (``undo_refusal``), and which makes no connector
+    project or assignment again in a project the deployment has not."""
     record = current.get((item.kind, item.name)) if item.kind is not None else None
-    changes = item.detail.get("changes")
-    touches_provider = isinstance(changes, dict) and "provider" in changes
+    remade = _remade(item)
     reversible = (
         item.outcome == "done"
         and has_undo(item.operation, item.kind)
@@ -805,8 +881,8 @@ def _event(item: Event, current: dict[tuple[str, str], Record]) -> ManagedEvent:
         and record.revision == item.after
         and record.owner == INTERACTIVE
         and record.state != UNREADABLE
-        # A server's adopted provider is the operator's: the app changes none (MC-50).
-        and not (item.kind == "server" and touches_provider)
+        and undo_refusal(actor, item.operation, item.kind, item.detail, record) is None
+        and (remade is None or remade in known)
     )
     return ManagedEvent(
         event=item.event,
@@ -824,6 +900,14 @@ def _event(item: Event, current: dict[tuple[str, str], Record]) -> ManagedEvent:
     )
 
 
+def _remade(found: Event) -> str | None:
+    """The project an undo of ``found`` makes a connector project, or assigns a server in,
+    again (the inverse of either's removal); None for any other."""
+    if found.operation != "remove" or found.kind not in ("project", "assignment"):
+        return None
+    return found.name.partition("/")[0]
+
+
 def _meta(found: Record, applied: dict[str, str | None]) -> ManagedMeta:
     label = found.owner.removeprefix("file:") if found.owner.startswith("file:") else None
     return ManagedMeta(
@@ -837,18 +921,14 @@ def _meta(found: Record, applied: dict[str, str | None]) -> ManagedMeta:
     )
 
 
-def _host(origin: str | None) -> str | None:
-    """The host of a server's URL or a source's git origin (``https://…``, ``ssh://…`` or
-    ``user@host:path``); None for a local path."""
-    if not origin:
+def _host(url: str | None) -> str | None:
+    """The host of a server's URL."""
+    if not url:
         return None
-    if "://" in origin:
-        try:
-            return urlsplit(origin).hostname
-        except ValueError:
-            return None
-    found = _SCP.match(origin)
-    return found.group(1).lower() if found else None
+    try:
+        return urlsplit(url).hostname
+    except ValueError:
+        return None
 
 
 def _overview(
@@ -938,12 +1018,7 @@ def _overview(
         for item in sound
         if item.kind == "source" and isinstance(item.body, Source)
     ]
-    tokens, costs = 0, list[float]()
-    for found_fetch in fetches.fetches(records, limit=1000):
-        used, cost = _pass_used(found_fetch.detail)
-        tokens += used
-        if cost is not None:
-            costs.append(cost)
+    tokens, cost = fetches.pass_usage(records, limit=1000)
     try:
         served_key(documents)
         sealing = True
@@ -967,26 +1042,10 @@ def _overview(
         invalid=invalid,
         removed=removed,
         pass_tokens=tokens,
-        pass_cost=sum(costs) if costs else None,
+        pass_cost=cost,
         max=status.max if status is not None else None,
         status_at=read.at if read is not None else None,
         status_unavailable=unavailable,
-    )
-
-
-def _pass_used(detail: dict[str, object]) -> tuple[int, float | None]:
-    """What a fetch's import pass took: its estimated tokens, and its cost where the
-    gateway reported one (MC-39); none for a pass skipped or refused."""
-    ran = detail.get("pass")
-    if not isinstance(ran, dict) or "refused" in ran or "skipped" in ran:
-        return 0, None
-    said = cast(dict[str, object], ran)
-    estimated = said.get("estimated")
-    derived = said.get("derived")
-    cost = cast(dict[str, object], derived).get("cost") if isinstance(derived, dict) else None
-    return (
-        estimated if isinstance(estimated, int) and not isinstance(estimated, bool) else 0,
-        float(cost) if isinstance(cost, int | float) and not isinstance(cost, bool) else None,
     )
 
 
@@ -1057,12 +1116,13 @@ def _source(
         meta=_meta(found, applied),
         kind=body.kind,
         origin=body.origin,
-        host=_host(body.origin) if body.kind == "git" else None,
+        # The host a fetch owner fetches from: an https or SSH origin's alone (MC-35).
+        host=source_host(body.origin, ("https", "ssh")) if body.kind == "git" else None,
         ref=body.ref,
         path=body.path,
         model_pass=body.model_pass,
         fetches=[_fetch(item) for item in fetches.fetches(records, found.name, limit=FETCHES)],
-        revisions=[_revision(item) for item in skills.imports(found.name)[:REVISIONS]],
+        revisions=[_revision(item, body) for item in skills.imports(found.name, limit=REVISIONS)],
         pins=held,
     )
 
@@ -1081,7 +1141,7 @@ def _fetch(found: fetches.Fetch) -> ManagedFetch:
     )
 
 
-def _revision(found: Imported) -> ManagedRevision:
+def _revision(found: Imported, source: Source) -> ManagedRevision:
     named = found.report.get("license")
     skills = found.report.get("skills")
     return ManagedRevision(
@@ -1091,7 +1151,21 @@ def _revision(found: Imported) -> ManagedRevision:
         created=found.created,
         skills=len(cast(list[object], skills)) if isinstance(skills, list) else 0,
         license=cast(dict[str, JsonValue], named) if isinstance(named, dict) else None,
+        origin=found.origin,
+        ref=found.ref,
+        other_origin=not _from_origin(found, source),
     )
+
+
+def _from_origin(found: Imported, source: Source) -> bool:
+    """Whether an import came from ``source``'s origin as it is now, as the import records
+    one: a git URL without a credential (``shown_origin``), and an archive by its name. A
+    repository's local path is compared as written."""
+    if found.kind != source.kind:
+        return False
+    if source.kind == "archive":
+        return found.origin == PurePath(source.origin).name
+    return found.origin in (source.origin, shown_origin(source.origin))
 
 
 def _import_view(found: Imported) -> SkillImportView:

@@ -25,6 +25,7 @@ from sandbox_science.orchestrator.documents import USER
 from sandbox_science.orchestrator.managed import (
     Actor,
     Assignment,
+    Behind,
     Credential,
     ManagedFile,
     ManagedRecords,
@@ -39,7 +40,15 @@ from sandbox_science.orchestrator.managed.credentials import pending, record_key
 from sandbox_science.orchestrator.skills import SkillStore, from_archive, snapshot
 
 from .authentik_support import ADMINS, USERS, Authentik, as_user
-from .route_support import ClientFactory, ServerFactory, error_of, fake_control, origin, workspace
+from .route_support import (
+    ClientFactory,
+    ServerFactory,
+    error_of,
+    fake_control,
+    log_in,
+    origin,
+    workspace,
+)
 
 OPERATOR = Actor(way="cli", name="andy")
 VALUE = "test-secret-managed-route-value-0123456789"
@@ -209,6 +218,8 @@ async def test_a_stale_revision_is_a_conflict_that_changes_nothing(
     conflict = await them.post("/servers/notes/change", second, them.admin)
     error = await error_of(conflict, 409, "conflict")
     assert "revision 2, not 1" in error["message"]
+    # The revision it is at, by which the page tells a record that moved (review of M6).
+    assert error["details"] == {"revision": 2}
     found = records.record("server", "notes")
     assert isinstance(found.body, Server)
     assert (found.revision, found.body.about) == (2, "First")
@@ -510,6 +521,10 @@ async def test_a_name_no_record_could_have_is_refused_before_any_event(
     ):
         response = await them.post(path, {"expected": 0}, them.admin)
         await error_of(response, 400, "invalid_request")
+    # A detach's name is the body's, refused alike (review of M6).
+    for kind, name in (("server", "Not_A_Name"), ("assignment", "p1"), ("source", "builtin")):
+        body = {"kind": kind, "name": name, "expected": 1}
+        await error_of(await them.post("/detach", body, them.admin), 400, "invalid_request")
     assert records.events() == []
 
 
@@ -534,7 +549,138 @@ async def test_a_body_that_does_not_read_names_the_field_never_what_it_held(
         await them.post("/servers/notes/add", extra, them.admin), 400, "invalid_request"
     )
     assert "provider" in error["message"]
+    # A dictionary's key, and a field the body made up, are input too (review of M6, P2):
+    # a value pasted as a header's name is never said again.
+    pasted = "test-secret pasted as a header name"
+    for server in (
+        {**NOTES, "headers": {pasted: "NOTES_TOKEN"}},
+        {**NOTES, "headers": {"Authorization": pasted}},
+        {**NOTES, pasted: "x"},
+    ):
+        body = {"expected": 0, "server": server}
+        answer = await them.post("/servers/notes/add", body, them.admin)
+        error = await error_of(answer, 400, "invalid_request")
+        assert pasted not in error["message"]
+        assert error["message"].startswith("invalid server: ")
     assert records.records() == []
+
+
+async def test_undo_makes_nothing_the_routes_refuse(
+    aiohttp_client: ClientFactory, state_dir: Path, static_dir: Path, records: ManagedRecords
+) -> None:
+    """MC-44, review of M6 (P3, P4, P7): undo is neither offered nor made for the removal
+    of an assignment that went with its server's, which would put it on a server made
+    again under that name; for a connector project the deployment has not; or for a
+    change of the servers behind a portal, which are the operator's. A removal of a
+    known project's connector is undone."""
+    them = await users(aiohttp_client, state_dir, static_dir)
+    for path, body in (
+        ("/servers/notes/add", {"expected": 0, "server": NOTES}),
+        ("/projects/p1/add", {"expected": 0}),
+        ("/projects/p1/servers/notes/assign", {"expected": 0}),
+        ("/servers/notes/remove", {"expected": 1}),
+    ):
+        made = await them.post(path, body, them.admin)
+        assert made.status == 200, await made.text()
+    listed = (await them.read("/events"))["events"]
+    went = next(e for e in listed if e["kind"] == "assignment" and e["operation"] == "remove")
+    assert went["detail"]["with"] == "server/notes"
+    assert went["undo"] is False
+    other = {"url": "https://other.example.test/mcp", "auth": "none", "about": "Another"}
+    again = await them.post("/servers/notes/add", {"expected": 2, "server": other}, them.admin)
+    assert again.status == 200, await again.text()
+    refused = await them.post(f"/events/{went['event']}/undo", {}, them.admin)
+    assert "went with the removal" in (await error_of(refused, 400, "invalid_request"))["message"]
+    assert records.record("assignment", "p1/notes").status == "removed"
+    records.add(OPERATOR, "project", "ghost", Project())
+    assert (await them.post("/projects/ghost/remove", {"expected": 1}, them.admin)).ok
+    assert (await them.post("/projects/p1/remove", {"expected": 1}, them.admin)).ok
+    listed = (await them.read("/events"))["events"]
+    ghost, known = (
+        next(e for e in listed if e["name"] == name and e["operation"] == "remove")
+        for name in ("ghost", "p1")
+    )
+    assert (ghost["undo"], known["undo"]) == (False, True)
+    gone = await them.post(f"/events/{ghost['event']}/undo", {}, them.admin)
+    await error_of(gone, 404, "not_found")
+    assert records.record("project", "ghost").status == "removed"
+    undone = await them.post(f"/events/{known['event']}/undo", {}, them.admin)
+    assert undone.status == 200, await undone.text()
+    portal = Server(url="https://portal.example.test/mcp", behind={"alpha": Behind(about="first")})
+    records.add(OPERATOR, "server", "portal", portal)
+    second = portal.model_copy(update={"behind": {"alpha": Behind(about="second")}})
+    records.change(OPERATOR, "server", "portal", second, expected=1)
+    (latest, *_) = (await them.read("/events?kind=server&name=portal"))["events"]
+    assert latest["undo"] is False
+    behind = await them.post(f"/events/{latest['event']}/undo", {}, them.admin)
+    await error_of(behind, 403, "policy_denied")
+    found = records.record("server", "portal").body
+    assert isinstance(found, Server)
+    assert found.behind["alpha"].about == "second"
+
+
+async def test_the_app_pins_a_managed_sources_revision_alone(
+    aiohttp_client: ClientFactory,
+    state_dir: Path,
+    static_dir: Path,
+    records: ManagedRecords,
+    tmp_path: Path,
+) -> None:
+    """MC-41, review of M6 (P8): the app pins a revision of a source the records hold and
+    have not removed, so that every pin it makes is one the Settings page shows; a pack
+    the CLI imported under a name no record holds is the CLI's to pin."""
+    them = await users(aiohttp_client, state_dir, static_dir)
+    skills = SkillStore(records.control)
+    skills.add("pack", snapshot(from_archive(_archive(tmp_path, "alpha"))), USER)
+    unmanaged = await them.post("/projects/p1/sources/pack/pin", {}, them.admin)
+    await error_of(unmanaged, 404, "not_found")
+    records.add(OPERATOR, "source", "pack", Source(kind="git", origin="https://example.org/p.git"))
+    records.remove(OPERATOR, "source", "pack", expected=1)
+    removed = await them.post("/projects/p1/sources/pack/pin", {}, them.admin)
+    assert "no managed source pack" in (await error_of(removed, 404, "not_found"))["message"]
+    assert "pack" not in [pin.source for pin in skills.pins("p1")]
+
+
+async def test_a_fetched_revision_says_where_it_came_from(
+    aiohttp_client: ClientFactory,
+    state_dir: Path,
+    static_dir: Path,
+    records: ManagedRecords,
+    tmp_path: Path,
+) -> None:
+    """Review of M6 (P9): each fetched revision names the origin and ref it was fetched
+    from, and says when that is not the source's origin now, so that one fetched before
+    the origin changed does not pass for one of the new origin; and a source's host is
+    one a fetch owner fetches from, https's or SSH's alone (MC-35)."""
+    them = await users(aiohttp_client, state_dir, static_dir)
+    skills = SkillStore(records.control)
+    first = _archive(tmp_path, "alpha")
+    records.add(OPERATOR, "source", "pack", Source(kind="archive", origin=str(first)))
+    skills.add("pack", snapshot(from_archive(first)), USER)
+    (shown,) = (await them.read())["sources"][0]["revisions"]
+    assert (shown["origin"], shown["ref"], shown["other_origin"]) == (first.name, None, False)
+    second = _archive(tmp_path, "beta")
+    moved = Source(kind="archive", origin=str(second))
+    records.change(OPERATOR, "source", "pack", moved, expected=1)
+    skills.add("pack", snapshot(from_archive(second)), USER)
+    revisions = (await them.read())["sources"][0]["revisions"]
+    assert [(item["origin"], item["other_origin"]) for item in revisions] == [
+        (second.name, False),
+        (first.name, True),
+    ]
+    for at, (origin_, host) in enumerate(
+        (
+            ("https://example.org/o/p.git", "example.org"),
+            ("git@example.org:o/p.git", "example.org"),
+            ("http://example.org/o/p.git", None),
+            ("git://example.org/o/p.git", None),
+        )
+    ):
+        name = f"git{at}"
+        source = {"expected": 0, "source": {"git": origin_}}
+        assert (await them.post(f"/sources/{name}/add", source, them.admin)).ok
+        (found,) = [item for item in (await them.read())["sources"] if item["name"] == name]
+        assert found["host"] == host, origin_
 
 
 async def test_a_project_of_another_deployment_gets_no_connector_here(
@@ -594,21 +740,67 @@ async def test_a_change_keeps_the_operators_provider_and_servers_behind(
     assert shown["credential"]["state"] == "external"
 
 
-async def test_without_an_admin_group_every_user_changes_the_records(
+@pytest.mark.parametrize(("path", "body"), WRITES, ids=[path for path, _ in WRITES])
+async def test_without_an_admin_group_no_authentik_user_changes_the_records(
+    aiohttp_client: ClientFactory,
+    state_dir: Path,
+    static_dir: Path,
+    records: ManagedRecords,
+    path: str,
+    body: Json,
+) -> None:
+    """D104 as amended for MC-42 (review of M6, P1): without an admin group every user
+    Authentik admits is an admin, so each managed write is refused them, saying why and
+    what to do, before anything is read or written."""
+    records.add(OPERATOR, "server", "papers", Server(auth="none"))
+    before = (records.records(removed=True), records.events())
+    them = await users(aiohttp_client, state_dir, static_dir, admin_group=False)
+    refused = await error_of(await them.post(path, body, them.member), 403, "policy_denied")
+    assert "needs an admin group" in refused["message"]
+    assert (records.records(removed=True), records.events()) == before
+
+
+async def test_without_an_admin_group_the_login_link_alone_changes_the_records(
     aiohttp_client: ClientFactory, state_dir: Path, static_dir: Path, records: ManagedRecords
 ) -> None:
-    """D104: without an admin group every user is an admin, and the page says so; the
-    records name the user as ever."""
-    them = await users(aiohttp_client, state_dir, static_dir, admin_group=False)
-    made = await them.post(
-        "/sources/pack/add",
-        {"expected": 0, "source": {"git": "https://example.org/p.git"}},
-        them.member,
+    """Review of M6, P1 and P1b: without an admin group, an Authentik user removes no
+    server, so takes no credential with it and has no provider deleted; the operator's
+    login link, which no Authentik token passes for, whatever its username, keeps
+    changing the records, as a host without Authentik needs."""
+    key = sealing.generate("research/atlas-test")
+    record_key(state_dir, sealing.public(key))
+    records.add(OPERATOR, "server", "notes", Server.model_validate(NOTES))
+    envelope = sealing.seal(sealing.public(key), bound(key), {"NOTES_TOKEN": VALUE})
+    from sandbox_science.orchestrator.managed.credentials import set_sealed
+
+    set_sealed(records, OPERATOR, "notes", envelope, expected=0)
+    authentik = Authentik()
+    client = await workspace(
+        aiohttp_client, state_dir, static_dir, login=False, forward_auth=authentik.verifier()
+    )
+    here = origin(client)
+    for user in ("bob", "user"):
+        headers = {**as_user(authentik.token(user)), **here}
+        removed = await client.post(
+            "/api/v0/managed/servers/notes/remove", json={"expected": 1}, headers=headers
+        )
+        await error_of(removed, 403, "policy_denied")
+    assert records.record("credential", "notes").status == "active"
+    assert pending(records).removed == ()
+    await log_in(client)
+    made = await client.post(
+        "/api/v0/managed/sources/pack/add",
+        json={"expected": 0, "source": {"git": "https://example.org/p.git"}},
+        headers=here,
     )
     assert made.status == 200, await made.text()
-    (event,) = records.events()
-    assert (event.actor.name, event.actor.admin) == ("authentik:bob", True)
-    assert isinstance(records.record("source", "pack").body, Source)
+    event = records.events(limit=1)[0]
+    assert (event.actor.way, event.actor.name, event.actor.admin) == ("app", "user", True)
+    # A credential is still not the app's to set or withdraw without an admin group (M3).
+    withdrawn = await client.post(
+        "/api/v0/managed/servers/notes/credential/withdraw", json={"expected": 1}, headers=here
+    )
+    await error_of(withdrawn, 403, "policy_denied")
 
 
 async def test_the_import_passes_usage_is_the_deployments(
