@@ -1201,7 +1201,7 @@ def _mcp_status(
         latest = canaries.get(project, {})
         servers: dict[str, ServerStatus] = {}
         for server in managed.assigned.get(project, ()):
-            held = managed.held.get(server)
+            held = managed.reason(project, server)
             why = registration.left_out.get(server) if registration is not None else None
             if held is not None or why is not None:
                 reason = held or why

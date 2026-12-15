@@ -17,6 +17,7 @@ an admin's change of the records, and a worker that answers each project's fence
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Sequence
 from typing import Any, cast
@@ -316,6 +317,68 @@ def test_a_slot_record_that_cannot_be_read_holds_every_slot(site: Site) -> None:
     assert (old / "slot.json").exists()
     (old / "slot.json").write_text(json.dumps({"slot": 0}))
     assert sandboxes._take_slot("crypto") == tuple(SLOTS[1])
+
+
+def readable_slot(site: Site, project: str) -> int | None:
+    """``slot_of``, or None while the record cannot be read."""
+    try:
+        return slot_of(site, project)
+    except ValueError:
+        return None
+
+
+async def test_an_unreadable_slot_record_leaves_its_projects_connector_running(
+    site: Site,
+) -> None:
+    """Second re-check of M2, NL-2: crypto's own slot record, become unreadable, is no
+    change of its running connector's anchor claim: the manager writes the record again
+    from the claim the connector mounts, and the connector is neither fenced nor
+    replaced."""
+    site.set_fake(providers=[SERVER])
+    site.control.managed = managed({"crypto": [SERVER]})
+    found = worker(site)
+    held = manager(site, found)
+    async with serving(held):
+        assert await site.ask(held, "bootstrap") is None
+        await eventually(lambda: connected(site, "crypto"), describe="crypto's connector")
+        (crypto,) = of(site, "crypto")
+        assert slot_of(site, "crypto") == 0
+        (site.root / "connectors" / "crypto" / "slot.json").write_text("{not json")
+        await eventually(
+            lambda: readable_slot(site, "crypto") == 0, describe="its record written again"
+        )
+        for _ in range(10):  # polls after it: still the same connector
+            await asyncio.sleep(0.05)
+            assert of(site, "crypto") == [crypto]
+        assert connected(site, "crypto")
+    assert no_claim_twice(site) == []
+
+
+def test_a_slot_record_is_written_again_only_from_a_slot_no_other_record_holds(
+    site: Site,
+) -> None:
+    """Second re-check of M2, NL-2: the claim a connector mounts gives its project's
+    unreadable record back its slot, said once; never a slot another project's record
+    holds, nor a claim of no slot, either of which is a change of its anchor claim."""
+    said: list[str] = []
+    settings = site.settings(**connector_settings(site))
+    sandboxes = ConnectorSandboxes(
+        settings, cli=cast(Any, None), env={}, control=cast(Any, None), api=cast(Any, None),
+        read=cast(Any, None), say=said.append,
+    )  # fmt: skip
+    for project in PROJECTS:
+        (site.root / "connectors" / project / "slot.json").unlink()
+    crypto = site.root / "connectors" / "crypto" / "slot.json"
+    lattice = site.root / "connectors" / "lattice" / "slot.json"
+    lattice.write_text(json.dumps({"slot": 1}))
+    crypto.write_text("{not json")
+    assert sandboxes._unclaimed("crypto", SLOTS[1][0]) == "anchor claim"  # lattice's slot
+    assert sandboxes._unclaimed("crypto", "no-slots-claim") == "anchor claim"
+    assert crypto.read_text() == "{not json"
+    assert sandboxes._unclaimed("crypto", SLOTS[0][1]) is None
+    assert json.loads(crypto.read_text()) == {"slot": 0}
+    assert sum("written again" in line for line in said) == 1
+    assert sandboxes._unclaimed("crypto", SLOTS[0][0]) is None
 
 
 async def test_a_dropped_projects_connector_stays_held_until_its_fence_is_made(

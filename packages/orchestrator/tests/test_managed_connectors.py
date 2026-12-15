@@ -463,3 +463,31 @@ def test_the_status_says_which_assigned_server_no_longer_reads_and_which_provide
     assert servers["wiki"].approval is not None
     assert servers["wiki"].approval.command == commands["provider"]
     assert servers["papers"].state == "served"
+
+
+def test_an_assignment_that_no_longer_reads_serves_its_server_to_none(tmp_path: Path) -> None:
+    """Second re-check of M2, NL-1: an assignment whose own body no longer reads holds its
+    server back from its project alone, ``invalid_record`` there in the status, while the
+    server stays served to each project a sound assignment gives it."""
+    from sandbox_science.orchestrator.confinement.connector_hub import ProjectConnector
+    from sandbox_science.orchestrator.confinement.server import _mcp_status
+
+    state = tmp_path / "state"
+    assign(state, {"crypto": ("research", "papers"), "lattice": ("papers",)})
+    unparsed(state, "assignment", "crypto/papers", json.dumps({"extra": 1}))
+    control = ControlStore(store_path(state))
+    found = view(control, ("crypto", "lattice"))
+    control.close()
+    assert found.served.projects == {"crypto": ("research",), "lattice": ("papers",)}
+    assert set(found.served.servers) == {"papers", "research"}
+    assert found.assigned["crypto"] == ("papers", "research")
+    assert found.invalid == ("assignment crypto/papers",)
+    assert (found.reason("crypto", "papers"), found.reason("lattice", "papers")) == (
+        "invalid_record",
+        None,
+    )
+    up = ProjectConnector(connected=True, since=None)
+    status = _mcp_status({"crypto": up, "lattice": up}, {}, found, {}, {})
+    papers = status.projects["crypto"].servers["papers"]
+    assert (papers.reason, papers.approval) == ("invalid_record", None)
+    assert status.projects["lattice"].servers["papers"].reason is None

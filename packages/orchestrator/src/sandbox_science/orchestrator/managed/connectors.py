@@ -55,6 +55,13 @@ class View:
     invalid: tuple[str, ...] = ()
     """The stored records that no longer read as their kind, as ``KIND NAME``: each held
     back alone, a server ``invalid_record`` where it is assigned."""
+    held_in: dict[str, dict[str, Reason]] = field(default_factory=dict[str, dict[str, Reason]])
+    """Each project's servers held back for it alone: one whose assignment to it no longer
+    reads, ``invalid_record``, served to no project by that assignment."""
+
+    def reason(self, project: str, server: str) -> Reason | None:
+        """Why the records hold ``server`` back from ``project``, or None."""
+        return self.held_in.get(project, {}).get(server) or self.held.get(server)
 
 
 EMPTY: Final = View(ManagedConnectors(revision=0, servers={}, projects={}))
@@ -104,7 +111,19 @@ def view(control: ControlStore, deployment: Collection[str]) -> View:
         for project in connectors
         if project in deployment
     }
-    given = {name for names in assigned.values() for name in names if name not in held}
+    # An assignment that no longer reads holds its server back from its project alone.
+    held_in: dict[str, dict[str, Reason]] = {}
+    for record in live:
+        project, _, server = record.name.partition("/")
+        if record.kind == "assignment" and record.state == UNREADABLE and project in assigned:
+            held_in.setdefault(project, {})[server] = "invalid_record"
+    projects = {
+        project: tuple(
+            name for name in names if name not in held and name not in held_in.get(project, {})
+        )
+        for project, names in assigned.items()
+    }
+    given = {name for names in projects.values() for name in names}
     served = ManagedConnectors(
         revision=int(revision),
         servers={
@@ -112,10 +131,7 @@ def view(control: ControlStore, deployment: Collection[str]) -> View:
             for name, server in servers.items()
             if name in given
         },
-        projects={
-            project: tuple(name for name in names if name not in held)
-            for project, names in assigned.items()
-        },
+        projects=projects,
     )
     about: dict[str, str] = {}
     keys: dict[str, bool] = {}
@@ -128,7 +144,7 @@ def view(control: ControlStore, deployment: Collection[str]) -> View:
                 about[f"{name}/{behind}"] = said.about
             keys[f"{name}/{behind}"] = said.index
     shown = None if all(keys.values()) else tuple(sorted(k for k, v in keys.items() if v))
-    return View(served, assigned, held, servers, about, shown, outside, invalid)
+    return View(served, assigned, held, servers, about, shown, outside, invalid, held_in)
 
 
 def entry(name: str, server: Server) -> dict[str, JsonValue]:

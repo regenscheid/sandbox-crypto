@@ -1301,10 +1301,37 @@ class ConnectorSandboxes:
         await self._make(project, answer, now, None)
 
     def _unclaimed(self, project: str, claim: str) -> str | None:
-        """Whether ``claim`` is no longer one of the project's slot's anchor claims, as a
-        line says it."""
-        pair = self._pair(project)
+        """Whether ``claim``, the one the project's connector mounts, is no longer one of
+        its slot's anchor claims, as a line says it. A slot record of the project's that
+        cannot be read is written again from that claim, when no other record holds its
+        slot, rather than taken for a change that would retire the running connector and
+        leave it waiting for a slot its own record keeps from every project."""
+        try:
+            pair = self._claims(project)
+        except LauncherError:
+            pair = self._reclaim(project, claim)
         return None if pair is not None and claim in pair else "anchor claim"
+
+    def _reclaim(self, project: str, claim: str) -> tuple[str, str] | None:
+        """The slot whose claims hold ``claim``, which ``project``'s connector mounts,
+        recorded again as the project's in place of a record that cannot be read; None
+        when no slot holds it, or another project's record does."""
+        pairs = self.connectors.anchor.slots if self.connectors.anchor is not None else ()
+        slot = next((i for i, pair in enumerate(pairs) if claim in pair), None)
+        if slot is None:
+            return None
+        for found in self.root.glob(f"*/{SLOT}") if self.root.is_dir() else ():
+            if found.parent.name != project:
+                with contextlib.suppress(LauncherError):
+                    if self._slot(found.parent.name) == slot:
+                        return None
+        write_private(self.directory(project) / SLOT, SlotRecord(slot=slot).model_dump_json())
+        self.unread_slots.discard(self.root / project / SLOT)
+        self.say(
+            f"project {project}'s anchor slot record is written again from the claim its "
+            f"connector mounts: slot {slot}"
+        )
+        return pairs[slot]
 
     # The anchor slots (MC-28).
 
@@ -1328,9 +1355,14 @@ class ConnectorSandboxes:
         """The anchor claims of the slot ``project`` holds, or None: none for a record that
         cannot be read."""
         try:
-            slot = self._slot(project)
+            return self._claims(project)
         except LauncherError:
             return None
+
+    def _claims(self, project: str) -> tuple[str, str] | None:
+        """The anchor claims of the slot ``project`` holds, or None. Raises LauncherError
+        for a record that cannot be read."""
+        slot = self._slot(project)
         pairs = self.connectors.anchor.slots if self.connectors.anchor is not None else ()
         return pairs[slot] if slot is not None and slot < len(pairs) else None
 
