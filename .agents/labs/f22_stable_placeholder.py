@@ -1197,13 +1197,21 @@ def collect(lab: Lab) -> None:
 
 # analysis
 
+# OpenShell 0.1.12 stamps its log lines with epoch seconds: [1797352824.160].
+STAMP_EPOCH = re.compile(r"^\[(\d{9,11}\.\d+)\]")
 STAMP_ISO = re.compile(r"(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?Z")
 STAMP_CLOCK = re.compile(r"\[(\d{2}):(\d{2}):(\d{2})\.(\d{3})\]")
-NOTABLE = re.compile(r"(?i)stable|placeholder|withheld|revok|activat|epoch|superseded")
+NOTABLE = re.compile(
+    r"(?i)placeholder|withheld|revoked|revocation|activat|superseded|stable credential"
+)
 
 
 def log_time(line: str, ref: float) -> float | None:
-    """A log line's own time: an ISO stamp, or a bracketed clock time on ``ref``'s day (UTC)."""
+    """A log line's own time: OpenShell's epoch stamp, an ISO stamp, or a bracketed clock time
+    on ``ref``'s day (UTC)."""
+    found = STAMP_EPOCH.match(line)
+    if found:
+        return float(found[1])
     found = STAMP_ISO.search(line)
     if found:
         day = calendar.timegm(time.strptime(found[1], "%Y-%m-%d"))
@@ -1233,7 +1241,7 @@ def openshell_lines(path: Path, ref: float) -> list[dict[str, Any]]:
             kind = "config"
         elif "generation is stale" in line:
             kind = "stale-close"
-        elif NOTABLE.search(line):
+        elif NOTABLE.search(line) and " ALLOWED " not in line and "DNS mapped" not in line:
             kind = "notable"
         else:
             continue
