@@ -955,7 +955,9 @@ F8, with the fake OpenShell CLI, under these limits.
   looser checks could have let one in), is held back alone rather than failing the read:
   reads take it in the state `unreadable` (`managed.store.tolerant`), control logs it at
   error with its kind and name, its status says `invalid_record` for the server where it
-  is assigned, with no approval, and every other server is served. The operator repairs
+  is assigned, with no approval, and every other server is served. An assignment that no
+  longer reads holds its server back from its own project alone, `invalid_record` there,
+  the server served to each project a sound assignment gives it. The operator repairs
   it: `managed show`, `server disable`, `restore` and `remove`, `unassign`, `credential
   withdraw` and `detach` take it by its stored name, a `server change` writes a sound body
   over one whose name still reads, and a file's next apply writes its own record over it.
@@ -1047,10 +1049,16 @@ F8, with the fake OpenShell CLI, under these limits.
 - **Bearer servers** (MC-16): the file makes a server whose entry in the deployment's
   policy (the site's, or `[worker] policy`) is a `bearer` one, with one credential header,
   a `bearer` record, so that its approval is that entry with `key` added rather than a
-  change of mode; a project's own policy is matched as it stands.
+  change of mode. A server's mode, `bearer` or `headers`, follows the deployment's policy
+  alone: a project whose own policy sends the server's credential the other way is
+  proposed an entry in the deployment's mode, and what is served is unaffected, since
+  each project's policy is matched as it stands.
 - **An anchor slot record that cannot be read** (MC-28) may hold any slot, so the manager
-  gives no slot while one is there, says so once, and keeps it, with its project's slot,
-  until the operator mends or removes it.
+  gives no other project a slot while one is there, and says so once. The project whose
+  record it is keeps its running connector: the claim the connector mounts names its
+  slot, and the manager writes the record again from it, unless another project's record
+  holds that slot, which is a change of its anchor claim. A project with no connector
+  waits, its record kept until the operator mends or removes it.
 - **Upgrading.** Control's and the manager's settings of M1 are refused: render the site,
   or run `up`, again. The first M2 start then follows the records alone: if the site's or
   the launcher's file is refused then (logged at error by control, printed by `up`), the

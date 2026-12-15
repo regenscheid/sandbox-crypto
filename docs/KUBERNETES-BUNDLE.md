@@ -693,7 +693,8 @@ the entry with `key` added. A stored record that no longer reads is held back al
 `invalid_record` in the status, for the operator to remove or disable with the `managed`
 commands ([MCP connectors](MCP-CONNECTORS.md#managed-records-lanes-m1-and-m2)). An anchor
 slot record (`slot.json`) the manager cannot read holds every slot until it is mended or
-removed, said once in its log. The first start with anchor slots replaces each connector, which holds no state; the
+removed, said once in its log; one of a project whose connector runs is written again
+from the claim that connector mounts. The first start with anchor slots replaces each connector, which holds no state; the
 earlier per-project claims are left to delete by hand with the same command, naming
 `sandbox-science.io/connector-project` without a value.
 

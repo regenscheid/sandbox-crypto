@@ -221,8 +221,9 @@ owners and control follow them, in place of `[mcp_direct]`, which is the first f
   record that no longer reads as its kind (a body or a name an earlier version's looser
   checks let in) is held back alone: `managed list` and `show` give it in the state
   `unreadable`, control logs it at error with its kind and name, its status says
-  `invalid_record` for the server in each project it is assigned to, and every other
-  server is served. The operator repairs it: `managed show`, `server disable`, `restore`
+  `invalid_record` for the server in each project it is assigned to (an assignment that
+  no longer reads, for its own project alone), and every other server is served. The
+  operator repairs it: `managed show`, `server disable`, `restore`
   and `remove`, `unassign`, `credential withdraw` and `detach` act on it by its stored
   name, a `server change` writes a sound body over one whose name still reads, and a
   file's next apply writes its own record over it. Its servers are those assigned to it, active and not held back by the
@@ -286,8 +287,9 @@ owners and control follow them, in place of `[mcp_direct]`, which is the first f
   (and its `header`, when not `Authorization`): add `key: <the config's variable for it>`
   to `mcp.servers.<name>.auth` in each project's policy, and grant it. The file makes such
   a server a `bearer` record from the deployment's own policy, so the status's `approval`
-  is that entry with `key` added; a project policy whose entry differs from the
-  deployment's is matched as it stands. Until then the server is left out,
+  is that entry with `key` added. The mode follows the deployment's policy alone: a
+  project policy whose entry uses the other mode is proposed an entry in the
+  deployment's, and is matched as it stands, so what is served is unaffected. Until then the server is left out,
   `awaiting_policy`.
 - **What the config takes.** `[mcp_direct]`'s server names (a-z, 0-9 and `-`, at most
   56), credential headers (A-Z, a-z, 0-9 and `-`), their variables (A-Z, 0-9 and `_`, led
