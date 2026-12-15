@@ -15,10 +15,23 @@ deployment starts all the same.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from pathlib import Path
+from typing import Final
 from urllib.parse import urlsplit, urlunsplit
 
+from pydantic import TypeAdapter, ValidationError
+
+from sandbox_science.contracts.managed_connectors import (
+    ConnectorServer,
+    ProviderName,
+    ServerName,
+)
+from sandbox_science.policy import load_policy
+from sandbox_science.policy.errors import PolicyLoadError
+from sandbox_science.policy.model import BearerAuth
+
 from . import parts, toml
-from .config import LauncherConfig, SkillPackConfig
+from .config import LauncherConfig, LauncherError, SkillPackConfig
 from .kubernetes_config import MANAGED_FILE, BundleConfig
 from .kubernetes_site_config import Site
 from .state import Layout
@@ -33,13 +46,19 @@ def document(
     index: tuple[str, ...] | None,
     provider: str | None,
     packs: Mapping[str, SkillPackConfig],
+    bearer: frozenset[str] = frozenset(),
 ) -> str:
     """The file: each server with its credential headers, the projects it is named for
     (None for every connector project) and its URL; ``about`` and ``index`` as
-    ``[mcp_direct]`` gives them, a ``SERVER/BEHIND`` key for a server behind a portal."""
+    ``[mcp_direct]`` gives them, a ``SERVER/BEHIND`` key for a server behind a portal. A
+    server of ``bearer``, whose policy sends its credential as a bearer token, is a
+    ``bearer`` record with its one header. Raises LauncherError, naming the server and the
+    rule, for one the managed records could not take, so that the file is never made to be
+    refused at control's start."""
     found: dict[str, object] = {"label": label}
     listed: dict[str, object] = {}
     for name, (headers, _, url) in servers.items():
+        _check(name, headers, provider if headers else None, about, index)
         behind = sorted(
             {
                 key.partition("/")[2]
@@ -47,9 +66,10 @@ def document(
                 if key.startswith(f"{name}/")
             }
         )
+        auth = "headers" if headers else "none"
         listed[name] = {
             "url": url,
-            "auth": "headers" if headers else "none",
+            "auth": "bearer" if name in bearer and len(headers) == 1 else auth,
             "headers": dict(headers) if headers else None,
             "credential": "external" if headers else None,
             "provider": provider if headers else None,
@@ -83,6 +103,58 @@ def document(
         for name, pack in packs.items()
     }
     return toml.dumps(found)
+
+
+def _check(
+    name: str,
+    headers: Mapping[str, str],
+    provider: str | None,
+    about: Mapping[str, str],
+    index: tuple[str, ...] | None,
+) -> None:
+    """Whether the server's name, headers, provider and the servers behind it are ones the
+    managed records take (``contracts.managed_connectors``); a LauncherError naming the
+    first rule it breaks otherwise."""
+    rules = (
+        (_SERVER.validate_python, name, "a server's name: a-z, 0-9 and '-', at most 56"),
+        (_SERVER_OF.validate_python, {"headers": dict(headers), "provider": provider},
+         "credential headers of A-Z, a-z, 0-9 and '-', none twice in any case, each with a "
+         "provider key of A-Z, 0-9 and '_', led by A-Z, and a provider of a-z, 0-9 and '-'"),
+    )  # fmt: skip
+    behind = {
+        key.partition("/")[2] for key in (*about, *(index or ())) if key.startswith(f"{name}/")
+    }
+    for check, value, rule in rules:
+        try:
+            check(value)
+        except ValidationError:
+            raise LauncherError(f"server {name} cannot be a managed record: {rule}") from None
+    for server in behind:
+        try:
+            _PROVIDER.validate_python(server)
+        except ValidationError:
+            raise LauncherError(
+                f"{name}/{server} cannot be a managed record's: a-z, 0-9 and '-'"
+            ) from None
+
+
+_SERVER: Final = TypeAdapter(ServerName)
+_PROVIDER: Final = TypeAdapter(ProviderName)
+_SERVER_OF: Final = TypeAdapter(ConnectorServer)
+
+
+def bearer_servers(policy: Path) -> frozenset[str]:
+    """The servers ``policy`` sends a bearer token to, which the file makes ``bearer``
+    records, so that an approval proposes adding the bearer entry's ``key`` rather than
+    changing its mode; none when the policy cannot be read, whose load says why."""
+    try:
+        loaded = load_policy(policy)
+    except (OSError, PolicyLoadError):
+        return frozenset()
+    servers = loaded.policy.mcp.servers
+    return frozenset(
+        name for name, server in servers.items() if isinstance(server.auth, BearerAuth)
+    )
 
 
 def _shown_origin(origin: str) -> str:
@@ -119,6 +191,7 @@ def host_document(config: LauncherConfig) -> str:
         direct.index if direct is not None else None,
         provider,
         config.skills.packs,
+        bearer_servers(Path(config.worker.policy)),
     )
 
 
@@ -132,16 +205,21 @@ def site_document(site: Site, bundle: BundleConfig) -> str:
     }
     return document(
         "site", servers, bundle.connector_projects(), direct.about, direct.index,
-        direct.provider, site.skills.packs,
+        direct.provider, site.skills.packs, bearer_servers(Path(site.worker_policy)),
     )  # fmt: skip
 
 
 async def apply(
     config: LauncherConfig, layout: Layout, supervisor: Supervisor, env: Mapping[str, str]
 ) -> list[str]:
-    """``up``'s apply of the file ``launcher``: what it says when the apply is refused."""
+    """``up``'s apply of the file ``launcher``: what it says when the apply is refused, or
+    when the file is not made, for a server the records could not take."""
     path = layout.root / f"launcher-{MANAGED_FILE}"
-    path.write_text(host_document(config), encoding="utf-8")
+    try:
+        made = host_document(config)
+    except LauncherError as exc:
+        return [_refused(str(exc))]
+    path.write_text(made, encoding="utf-8")
     path.chmod(0o600)
     argv = [
         str(parts.commands(config) / parts.HARNESS), "managed", "apply", str(path),
@@ -153,8 +231,12 @@ async def apply(
     if status == 0:
         return []
     said = text.strip().splitlines()[-1:] or ["no output"]
-    return [
-        f"error: managed records: the config was not applied as the file launcher: {said[0]}; "
+    return [_refused(said[0])]
+
+
+def _refused(why: str) -> str:
+    return (
+        f"error: managed records: the config was not applied as the file launcher: {why}; "
         "the connectors follow the records as they stand, so a connector project the config "
         "names and the records do not gets no connector"
-    ]
+    )

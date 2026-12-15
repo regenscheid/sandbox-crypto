@@ -313,11 +313,12 @@ class ControlSettings(Contract):
     managed_file: Path | None = None
     """The site's managed file, whose servers, connector projects and packs control applies
     as records at each start (docs/specs/managed-connectors-and-skills.md, MC-50)."""
-    approval_commands: dict[Literal["policy", "ceiling", "max"], str] = Field(
-        default_factory=dict[Literal["policy", "ceiling", "max"], str], max_length=3
+    approval_commands: dict[Literal["policy", "ceiling", "max", "provider"], str] = Field(
+        default_factory=dict[Literal["policy", "ceiling", "max", "provider"], str], max_length=4
     )
     """The deployment's forms of the operator's approvals (MC-16), which the site generator
-    and the launcher write: ``policy``'s with ``{project}`` where the project goes."""
+    and the launcher write: ``policy``'s with ``{project}`` where the project goes; the
+    pool ceiling's, the slots' and the providers an owner attaches (``provider``)."""
     fence_token_sha256_file: Path | None = None
     """The SHA-256 of the host launcher's token for ``POST /connectors/fence``: its fence of
     a connector project whose registration it removed or replaced reaches control at once,
@@ -1187,7 +1188,7 @@ def _mcp_status(
     registrations: Mapping[str, ConnectorRegistration | None],
     managed: View,
     canaries: Mapping[str, Mapping[str, CanaryResult]],
-    commands: Mapping[Literal["policy", "ceiling", "max"], str],
+    commands: Mapping[Literal["policy", "ceiling", "max", "provider"], str],
 ) -> McpStatus:
     """What ``GET /mcp-status`` says: each connector project's connector, and each server
     the records assign to that project (MC-26) as the project gets it, with its latest
@@ -1254,7 +1255,7 @@ def _approval(
     reason: Reason,
     managed: View,
     registration: ConnectorRegistration | None,
-    commands: Mapping[Literal["policy", "ceiling", "max"], str],
+    commands: Mapping[Literal["policy", "ceiling", "max", "provider"], str],
 ) -> Approval | None:
     """What approves a server left out for ``reason`` (MC-16): for ``awaiting_policy`` the
     entry the project's policy needs, the revision it was compared with and the command;
@@ -1267,9 +1268,14 @@ def _approval(
             compared=registration.policy if registration is not None else None,
             command=command.replace("{project}", project) if command is not None else None,
         )
-    if reason not in ("awaiting_ceiling", "awaiting_slot"):
+    asked: dict[str, Literal["ceiling", "max", "provider"]] = {
+        "awaiting_ceiling": "ceiling",
+        "awaiting_slot": "max",
+        "provider_not_attached": "provider",
+    }
+    if reason not in asked:
         return None
-    said = commands.get("ceiling" if reason == "awaiting_ceiling" else "max")
+    said = commands.get(asked[reason])
     return Approval(command=said) if said is not None else None
 
 

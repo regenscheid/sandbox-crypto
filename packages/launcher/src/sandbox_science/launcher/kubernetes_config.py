@@ -25,6 +25,7 @@ from pydantic import (
 from pydantic_core import ErrorDetails, PydanticCustomError
 
 from sandbox_science.contracts import project_id_label_problem
+from sandbox_science.contracts.managed_connectors import HEADER_NAME, PROVIDER_KEY, ServerName
 from sandbox_science.policy.floor import MAX_OWNER_ADDRESSES
 from sandbox_science.policy.hosts import IPNetwork, parse_network
 from sandbox_science.policy.kubernetes import KubernetesResources
@@ -824,8 +825,10 @@ class Checkpoint(Model):
         return self
 
 
-_HEADER = r"^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,128}$"
-_VARIABLE = r"^[A-Za-z_][A-Za-z0-9_]{0,127}$"
+_HEADER = rf"^{HEADER_NAME}$"
+"""A credential header's name, as the managed records and the policy take it (MC-16)."""
+_VARIABLE = rf"^{PROVIDER_KEY}$"
+"""A provider's key, as the managed records and the policy's placeholders take it."""
 _SERVER = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 _PROJECT = r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
 DEFAULT_CONNECTORS = 8
@@ -892,9 +895,8 @@ class McpDirect(Model):
     ) = None
     """With ``[connectors]``, the projects that get connector sandboxes, each a site project
     (docs/specs/connector-sandboxes.md, CS-21)."""
-    servers: dict[Annotated[str, StringConstraints(pattern=_PROJECT)], McpDirectServer] = Field(
-        min_length=1, max_length=64
-    )
+    servers: dict[ServerName, McpDirectServer] = Field(min_length=1, max_length=64)
+    """Each server, by a name the managed records take (``contracts.managed_connectors``)."""
     about: dict[
         Annotated[str, StringConstraints(pattern=rf"^{_SERVER}(?:/{_SERVER})?$")],
         Annotated[str, StringConstraints(max_length=200)],

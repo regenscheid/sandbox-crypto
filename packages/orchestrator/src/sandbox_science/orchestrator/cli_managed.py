@@ -117,9 +117,12 @@ def _action(records: ManagedRecords, args: argparse.Namespace, actor: Actor) -> 
 
 
 def _shown(found: BaseModel | list[Any]) -> object:
+    """``found`` as JSON; a record that no longer parses as it is stored, unchecked."""
     if isinstance(found, list):
-        return [item.model_dump(mode="json") for item in cast(list[BaseModel], found)]
-    return found.model_dump(mode="json")
+        return [
+            item.model_dump(mode="json", warnings=False) for item in cast(list[BaseModel], found)
+        ]
+    return found.model_dump(mode="json", warnings=False)
 
 
 def _login() -> str:

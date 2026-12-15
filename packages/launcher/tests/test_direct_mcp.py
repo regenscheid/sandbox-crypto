@@ -177,7 +177,8 @@ def test_on_a_host_the_runtime_has_no_mcp_egress_and_control_has_the_connectors(
         f"policy add --settings {layout.worker_settings} --project {{project}}"
         in (commands["policy"])
     )
-    assert set(commands) == {"policy", "ceiling", "max"}
+    assert set(commands) == {"policy", "ceiling", "max", "provider"}
+    assert "[mcp_direct] providers" in commands["provider"]
 
 
 def test_control_is_told_each_projects_own_servers(make_config: Any, tmp_path: Path) -> None:
@@ -674,9 +675,10 @@ def test_a_bearer_server_sends_only_the_header_and_key_its_policy_names(tmp_path
 
 
 def test_a_server_whose_provider_its_owner_does_not_attach_is_left_out(tmp_path: Path) -> None:
-    """Review of M2, L4: the operator's providers gate what either owner attaches; a server
-    whose policy binds its own provider, which the operator's list lacks, is left out,
-    ``awaiting_credential``, never shown served without its provider."""
+    """Review of M2, L4 and its re-check's L-c: the operator's providers gate what either
+    owner attaches; a server whose policy binds its own provider, which the operator's list
+    lacks, is left out, ``provider_not_attached``, never shown served without its
+    provider."""
     from sandbox_science.policy import parse_policy
 
     site = direct_files(tmp_path)
@@ -693,7 +695,7 @@ def test_a_server_whose_provider_its_owner_does_not_attach_is_left_out(tmp_path:
     assert (found.servers, found.providers, found.left_out) == (
         {},
         (),
-        {SERVER: "awaiting_credential"},
+        {SERVER: "provider_not_attached"},
     )
 
 
@@ -730,3 +732,60 @@ def test_a_connector_leaves_out_what_its_project_cannot_have_instead_of_refusing
             servers={SERVER: McpDirectServer.model_validate(DIRECT["servers"][SERVER])},
             python="/opt/sandbox-science/bin/python",
         )
+
+
+TWO_PROVIDERS = """apiVersion: sandbox-science/v0alpha1
+kind: ProjectPolicy
+metadata: {name: lattice}
+mcp:
+  servers:
+    keys:
+      url: https://keys.example.invalid/mcp
+      revision: "2025-11-25"
+      auth:
+        mode: headers
+        headers:
+%s
+      tools: {allow: ["*"]}
+"""
+
+
+def headed(site: Path, headers: str, credentials: dict[str, str]) -> direct_mcp.DirectEgress:
+    from sandbox_science.policy import parse_policy
+
+    return direct_mcp.compile_connector_egress(
+        policy=parse_policy(TWO_PROVIDERS % headers),
+        ceiling=site / "pool-ceiling.yaml",
+        targets=site / "targets.yaml",
+        project="lattice",
+        servers={"keys": McpDirectServer(credentials=credentials)},
+        python="/opt/sandbox-science/bin/python",
+        providers={"keys": {"first", "second"}},
+        attachable=("first", "second"),
+    )
+
+
+def test_a_server_whose_policy_binds_no_one_provider_is_not_shown_served(
+    tmp_path: Path,
+) -> None:
+    """Re-check of M2, L-d: a headers policy naming two providers binds neither, so no
+    credential reaches the server's calls: it is left out, ``awaiting_policy``, never
+    served while every call fails."""
+    site = direct_files(tmp_path)
+    two = '          X-Id: "${provider:first.ID}"\n          X-Secret: "${provider:second.SECRET}"'
+    found = headed(site, two, {"X-Id": "ID", "X-Secret": "SECRET"})
+    assert (found.servers, found.left_out) == ({}, {"keys": "awaiting_policy"})
+    assert any("binds no one provider" in f.message for f in found.findings)
+    one = '          X-Id: "${provider:first.ID}"'
+    assert list(headed(site, one, {"X-Id": "ID"}).servers) == ["keys"]
+
+
+def test_a_header_is_compared_with_the_one_its_policy_names_never_folded(
+    tmp_path: Path,
+) -> None:
+    """Re-check of M2, L-b: a policy that names a header twice in two cases names neither
+    for certain, so a record's header is checked against each alike and not served."""
+    site = direct_files(tmp_path)
+    twice = '          x-id: "${provider:first.OTHER}"\n          X-Id: "${provider:first.ID}"'
+    found = headed(site, twice, {"X-Id": "ID"})
+    assert (found.servers, found.left_out) == ({}, {"keys": "awaiting_policy"})

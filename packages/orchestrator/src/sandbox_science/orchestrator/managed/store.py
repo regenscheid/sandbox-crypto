@@ -21,7 +21,7 @@ from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime
-from typing import Final
+from typing import Any, Final, cast
 
 from pydantic import ValidationError
 
@@ -78,6 +78,12 @@ _ROW: Final = (
 type _Action = Callable[[sqlite3.Connection], Record]
 _HELD: ContextVar[list[tuple[object, ...]] | None] = ContextVar("managed_log", default=None)
 """The log lines of the change being made, which are logged once it commits."""
+_TOLERANT: ContextVar[bool] = ContextVar("managed_tolerant", default=False)
+"""Whether reads take a stored record that no longer parses (``tolerant``)."""
+UNREADABLE: Final = "unreadable"
+"""The state of a stored record that no longer parses as its kind, or whose name its kind
+no longer takes: shown, held back from the owners, and removable or disabled, never
+changed."""
 
 
 class ManagedRecords:
@@ -86,10 +92,14 @@ class ManagedRecords:
     def __init__(self, control: ControlStore) -> None:
         self.control = control
 
-    def records(self, kind: str | None = None, *, removed: bool = False) -> list[Record]:
+    def records(
+        self, kind: str | None = None, *, removed: bool = False, strict: bool = False
+    ) -> list[Record]:
+        """The records, of ``kind`` or all: a stored record that no longer parses is listed
+        in the state ``unreadable``, unless ``strict``, which refuses the whole read."""
         if self.control.missing:
             return []
-        with self.control.read() as tx:
+        with self.control.read() as tx, tolerant(not strict):
             rows = tx.sql.execute(
                 f"{_ROW} WHERE (? IS NULL OR kind=?) AND (? OR status!='removed') "
                 "ORDER BY kind,name",
@@ -98,7 +108,7 @@ class ManagedRecords:
             return [_record(tx.sql, row) for row in rows]
 
     def record(self, kind: str, name: str) -> Record:
-        with self.control.read() as tx:
+        with self.control.read() as tx, tolerant():
             found = row(tx.sql, kind, name)
             if found is None:
                 raise ControlError(NOT_FOUND, f"there is no {kind} {name}")
@@ -179,13 +189,20 @@ class ManagedRecords:
         action, which that file's later applies leave alone."""
 
         def detach(db: sqlite3.Connection) -> Record:
-            found = _current(db, actor, kind, name, expected, owned=False)
-            if found is None or found.status == "removed" or not found.owner.startswith("file:"):
-                raise ControlError(INVALID_REQUEST, f"{kind} {name} is not a file's record")
-            if actor.way == "file":
-                raise ControlError(POLICY_DENIED, "a file does not detach records")
-            label = found.owner.removeprefix("file:")
-            return _store(db, actor, "detach", found, INTERACTIVE, found.status, found.body, label)
+            with tolerant():  # a file's record that no longer parses is detached to repair
+                found = _current(db, actor, kind, name, expected, owned=False, repair=True)
+                if (
+                    found is None
+                    or found.status == "removed"
+                    or not found.owner.startswith("file:")
+                ):
+                    raise ControlError(INVALID_REQUEST, f"{kind} {name} is not a file's record")
+                if actor.way == "file":
+                    raise ControlError(POLICY_DENIED, "a file does not detach records")
+                label = found.owner.removeprefix("file:")
+                return _store(
+                    db, actor, "detach", found, INTERACTIVE, found.status, found.body, label
+                )
 
         return self._write(actor, "detach", kind, name, detach)
 
@@ -267,7 +284,8 @@ def put(
     """Make or change a record, in the open change ``db``: ``add`` makes one that is not
     there or is a tombstone, ``change`` one that is, and ``adopt`` (a file's apply with
     ``--adopt``) takes an interactive record into the file."""
-    found = _current(db, actor, kind, name, expected, owned=not adopt)
+    with tolerant():  # a change writes a sound body over one that no longer parses
+        found = _current(db, actor, kind, name, expected, owned=not adopt)
     live = found is not None and found.status != "removed"
     if not adopt and (operation == "change") != live:
         raise ControlError(
@@ -307,16 +325,18 @@ def status(
     note: Mapping[str, object] | None = None,
 ) -> Record:
     """Disable a server, which every assignment then takes as unassigned, or restore it,
-    which assigns it again (MC-45)."""
-    found = _current(db, actor, "server", server, expected)
-    if found is None or found.status == "removed":
-        raise ControlError(NOT_FOUND, f"there is no server {server}")
-    if found.status == wanted:
-        raise ControlError(CONFLICT, f"server {server} is {wanted} already")
-    operation = "disable" if wanted == "disabled" else "restore"
-    return _store(
-        db, actor, operation, found, found.owner, wanted, found.body, found.detached_from, note
-    )
+    which assigns it again (MC-45); one whose stored record no longer parses too, so that
+    the operator can repair it."""
+    with tolerant():
+        found = _current(db, actor, "server", server, expected, repair=True)
+        if found is None or found.status == "removed":
+            raise ControlError(NOT_FOUND, f"there is no server {server}")
+        if found.status == wanted:
+            raise ControlError(CONFLICT, f"server {server} is {wanted} already")
+        operation = "disable" if wanted == "disabled" else "restore"
+        return _store(
+            db, actor, operation, found, found.owner, wanted, found.body, found.detached_from, note
+        )
 
 
 def remove(
@@ -329,8 +349,22 @@ def remove(
     note: Mapping[str, object] | None = None,
 ) -> Record:
     """Remove a record, as a tombstone, with the assignments and the credential that
-    depend on it (MC-45). A source a project pins is refused, naming the projects."""
-    found = _current(db, actor, kind, name, expected)
+    depend on it (MC-45), any that no longer parses too, so that the operator can repair
+    it. A source a project pins is refused, naming the projects."""
+    with tolerant():
+        return _removed(db, actor, kind, name, expected=expected, note=note)
+
+
+def _removed(
+    db: sqlite3.Connection,
+    actor: Actor,
+    kind: Kind,
+    name: str,
+    *,
+    expected: int,
+    note: Mapping[str, object] | None = None,
+) -> Record:
+    found = _current(db, actor, kind, name, expected, repair=True)
     if found is None or found.status == "removed":
         raise ControlError(NOT_FOUND, f"there is no {kind} {name}")
     if kind == "source":
@@ -351,7 +385,7 @@ def remove(
             ).fetchall()
         ]:
             with_it = {"with": f"{kind}/{name}"}
-            remove(
+            _removed(
                 db, actor, depending.kind, depending.name, expected=depending.revision, note=with_it
             )
     return _store(
@@ -394,6 +428,18 @@ def event(
 
 
 @contextmanager
+def tolerant(on: bool = True) -> Generator[None]:
+    """Reads within take a stored record that no longer parses, in the state
+    ``unreadable``, rather than refusing: what the CLI shows, control holds back, and the
+    operator removes or disables."""
+    token = _TOLERANT.set(on)
+    try:
+        yield
+    finally:
+        _TOLERANT.reset(token)
+
+
+@contextmanager
 def held() -> Generator[list[tuple[object, ...]]]:
     """Hold back the log lines of the events written within, for ``emit`` to log once their
     change has committed: a change rolled back, such as a dry run, logs none."""
@@ -416,19 +462,33 @@ def refused(error: sqlite3.Error) -> str:
 
 
 def _current(
-    db: sqlite3.Connection, actor: Actor, kind: str, name: str, expected: int, *, owned: bool = True
+    db: sqlite3.Connection,
+    actor: Actor,
+    kind: str,
+    name: str,
+    expected: int,
+    *,
+    owned: bool = True,
+    repair: bool = False,
 ) -> Record | None:
     """The record a change of ``actor`` starts from, once the checks every change makes
     pass: who may change records at all (MC-42), the name, the revision read (MC-3), and
-    that a live record is the actor's own way's to change (MC-8)."""
+    that a live record is the actor's own way's to change (MC-8). A ``repair`` (a removal
+    or a status change) also takes a stored record whose name its kind no longer takes, or
+    whose body no longer parses."""
     _authorized(actor)
+    live = db.execute(
+        "SELECT 1 FROM managed_records WHERE kind=? AND name=? AND status!='removed'",
+        (kind, name),
+    ).fetchone()
     if (
         kind not in NAMES
-        or re.fullmatch(NAMES[kind], name) is None
+        or (re.fullmatch(NAMES[kind], name) is None and not (repair and live))
         or (kind, name) == ("source", "builtin")
     ):
         raise ControlError(INVALID_REQUEST, f"{name!r} cannot name a {kind}")
-    found = row(db, kind, name)
+    with tolerant(repair or _TOLERANT.get()):
+        found = row(db, kind, name)
     revision = 0 if found is None else found.revision
     if revision != expected:
         raise ControlError(
@@ -490,7 +550,7 @@ def _store(
     detached: str | None,
     note: Mapping[str, object] | None = None,
 ) -> Record:
-    old = found.body.model_dump(mode="json") if found.revision else {}
+    old = found.body.model_dump(mode="json", warnings=False) if found.revision else {}
     new = json.loads(_json(body))
     changes = {
         key: [old.get(key), new.get(key)]
@@ -517,23 +577,36 @@ def _store(
 
 def _record(db: sqlite3.Connection, found: tuple[object, ...]) -> Record:
     kind, name, revision, owner, wanted, body, detached, changed = found
+    fields: dict[str, object] = {
+        "kind": kind,
+        "name": name,
+        "revision": revision,
+        "owner": owner,
+        "status": wanted,
+        "detached_from": detached,
+        "changed": changed,
+    }
     try:
+        if re.fullmatch(NAMES[str(kind)], str(name)) is None:
+            raise ValueError(f"{kind} {name} is not a name its kind takes")
         parsed = BODIES[str(kind)].model_validate_json(str(body))
-    except (KeyError, ValidationError):
-        raise ControlError(INTERNAL, f"invalid stored {kind} {name}") from None
-    return Record.model_validate(
-        {
-            "kind": kind,
-            "name": name,
-            "revision": revision,
-            "owner": owner,
-            "status": wanted,
-            "body": parsed,
-            "detached_from": detached,
-            "changed": changed,
-            "state": state(db, str(kind), str(name), str(wanted), parsed),
-        }
-    )
+        made = state(db, str(kind), str(name), str(wanted), parsed)
+        return Record.model_validate({**fields, "body": parsed, "state": made})
+    except (KeyError, ValueError):  # a ValidationError is one
+        if not _TOLERANT.get():
+            raise ControlError(INTERNAL, f"invalid stored {kind} {name}") from None
+    # As it is stored, unchecked: only shown, held back, removed or disabled.
+    model = BODIES.get(str(kind), Server)
+    try:
+        raw = cast(dict[str, object], json.loads(str(body)))
+    except ValueError:
+        raw = {}
+    kept: dict[str, Any] = {k: v for k, v in raw.items() if k in model.model_fields}
+    return Record.model_construct(
+        kind=kind, name=name, revision=revision, owner=owner, status=wanted,
+        detached_from=detached, changed=changed, body=model.model_construct(**kept),
+        state=UNREADABLE,
+    )  # fmt: skip
 
 
 def state(db: sqlite3.Connection, kind: str, name: str, status: str, body: Body) -> str:
@@ -548,8 +621,11 @@ def state(db: sqlite3.Connection, kind: str, name: str, status: str, body: Body)
     if isinstance(body, Credential):
         return body.state
     if kind == "assignment":
-        server = row(db, "server", name.split("/")[1])
-        return "removed" if server is None else server.state
+        with tolerant():  # an assignment reads, whatever its server's record does
+            server = row(db, "server", name.split("/")[1])
+        if server is None:
+            return "removed"
+        return "invalid_record" if server.state == UNREADABLE else server.state
     if isinstance(body, Server):
         if body.auth == "oauth":
             return "awaiting_connection"
@@ -559,7 +635,10 @@ def state(db: sqlite3.Connection, kind: str, name: str, status: str, body: Body)
                 "AND status='active'",
                 (name,),
             ).fetchone()
-            held = None if found is None else Credential.model_validate_json(found[0])
+            try:
+                held = None if found is None else Credential.model_validate_json(found[0])
+            except ValidationError:
+                held = None  # one that no longer parses applies nothing
             if (
                 held is None
                 or held.keys != body.keys()
@@ -570,7 +649,7 @@ def state(db: sqlite3.Connection, kind: str, name: str, status: str, body: Body)
 
 
 def _json(body: Body) -> str:
-    return json.dumps(body.model_dump(mode="json"), sort_keys=True)
+    return json.dumps(body.model_dump(mode="json", warnings=False), sort_keys=True)
 
 
 def _now() -> str:

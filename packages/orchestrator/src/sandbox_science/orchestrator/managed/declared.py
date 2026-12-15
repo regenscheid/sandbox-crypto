@@ -306,6 +306,13 @@ def _tried(db: sqlite3.Connection, found: ManagedFile, digest: str, adopt: froze
     """The plan, its steps made in ``db`` through the operations, each in a savepoint: a
     step a check refuses is rolled back and becomes ``refused``, with the check's reason,
     and the later steps go on, so that the plan names every refusal."""
+    with store.tolerant():  # a record that no longer parses is changed to the file's
+        return _tried_steps(db, found, digest, adopt)
+
+
+def _tried_steps(
+    db: sqlite3.Connection, found: ManagedFile, digest: str, adopt: frozenset[str]
+) -> Plan:
     actor = _actor(found, digest)
     steps = _steps(db, found, adopt)
     bodies = wanted(found)
@@ -360,7 +367,8 @@ def _steps(db: sqlite3.Connection, found: ManagedFile, adopt: frozenset[str]) ->
         ):
             action = "add"
         elif current.owner == own:
-            action = "unchanged" if current.body == body else "change"
+            sound = current.state != store.UNREADABLE
+            action = "unchanged" if current.body == body and sound else "change"
         elif (
             current.owner == INTERACTIVE
             and current.detached_from == found.label

@@ -1500,6 +1500,9 @@ def test_connectors_give_control_each_projects_registration_and_the_manager_its_
         "policy add --settings /private/worker.toml --project {project} /dev/stdin < "
         "{project}.yaml"
     )
+    # Re-check of M2, L-c: what attaches a provider is the site's own setting.
+    assert set(control.approval_commands) == {"policy", "ceiling", "max", "provider"}
+    assert "the site's [mcp_direct] provider" in control.approval_commands["provider"]
     # Every project of the site, any of which the records may make a connector project
     # without a render (MC-27), the site's connector projects first.
     projects = control.projects

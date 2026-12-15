@@ -288,6 +288,13 @@ def _egress(
                 continue
             binding = endpoint.credential_binding
             accepted = providers.get(name, ()) if providers is not None else None
+            if accepted is not None and server.credentials and binding is None:
+                # Its policy binds no one provider: no credential reaches its calls (two
+                # providers named, say), so it is not shown served while every call fails.
+                why = "its policy binds no one provider for the server's credential headers"
+                left.append(_left_out(project, name, why))
+                reasons[name] = "awaiting_policy"
+                continue
             if accepted is not None and binding is not None and binding.provider not in accepted:
                 why = f"its policy binds the provider {binding.provider}, not the server's"
                 left.append(_left_out(project, name, why))
@@ -300,7 +307,7 @@ def _egress(
             ):
                 why = f"its provider {binding.provider} is not one its owner attaches"
                 left.append(_left_out(project, name, why))
-                reasons[name] = "awaiting_credential"
+                reasons[name] = "provider_not_attached"
                 continue
             if accepted is not None and not _headers_agree(server, declared[name].auth):
                 why = "its policy does not name the server's credential headers and keys"
@@ -367,19 +374,24 @@ def _headers_agree(server: McpDirectServer, auth: McpAuth) -> bool:
     never puts a placeholder in a header, or a key in one, the operator did not approve. A
     ``bearer`` policy names its one header and key (``BearerAuth.header``, ``key``), which
     the record must send exactly; one that names no key approves no record's."""
-    if not server.credentials:
+    sent = list(server.credentials.items())
+    if not sent:
         return True
     if isinstance(auth, BearerAuth):
-        sent = {header.lower(): key for header, key in server.credentials.items()}
-        return auth.key is not None and sent == {auth.header.lower(): auth.key}
+        if auth.key is None or len(sent) != 1:
+            return False
+        ((header, key),) = sent
+        return header.lower() == auth.header.lower() and key == auth.key
     if not isinstance(auth, HeadersAuth):
         return False
-    named = {header.lower(): value for header, value in auth.headers.items()}
-    for header, key in server.credentials.items():
-        found = _PLACEHOLDER.search(named.get(header.lower(), ""))
+    for header, key in sent:
+        # Each header the record sends, against each the policy names alike, never one of
+        # several folded into another.
+        named = [v for h, v in auth.headers.items() if h.lower() == header.lower()]
+        found = _PLACEHOLDER.search(named[0]) if len(named) == 1 else None
         if found is None or found.group(1) != key:
             return False
-    return True
+    return len({header.lower() for header, _ in sent}) == len(sent)
 
 
 def _bound(name: str, host: str, pool: PoolCeiling) -> Reason:

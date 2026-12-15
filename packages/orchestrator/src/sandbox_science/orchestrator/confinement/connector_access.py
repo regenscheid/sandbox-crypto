@@ -84,14 +84,20 @@ class ManagedSource:
         try:
             found = view(self.control, self.deployment)
         except (ControlError, sqlite3.Error, ValueError) as exc:
-            # One record that cannot be read fails the whole read: dropping it would retire
-            # whatever it served, unasked.
+            # A read that fails as a whole keeps the last: an empty answer would retire every
+            # connector, unasked. One record that no longer reads is the view's to hold back.
             why = str(exc)[:200]
             if why != self._failing:
                 stands = "the last read stands" if self._view is not None else "none is given"
                 _log.error("the managed connectors cannot be read, %s: %s", stands, why)
             self._failing = why
             return self._view
+        if found.invalid and found.invalid != (self._view.invalid if self._view else ()):
+            _log.error(
+                "the managed records hold records that no longer read as their kind, held "
+                "back alone (managed show, then disable or remove, repairs them): %s",
+                ", ".join(found.invalid),
+            )
         last = self._view.outside if self._view is not None else ()
         if found.outside != last and found.outside:
             _log.warning(

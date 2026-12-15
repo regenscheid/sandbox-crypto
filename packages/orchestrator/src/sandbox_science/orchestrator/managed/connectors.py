@@ -32,7 +32,7 @@ from sandbox_science.orchestrator.control import ControlError, ControlStore
 from sandbox_science.orchestrator.documents import DocumentStore
 
 from .records import Server
-from .store import ManagedRecords
+from .store import UNREADABLE, ManagedRecords
 
 _log = logging.getLogger(__name__)
 
@@ -52,6 +52,9 @@ class View:
     """The index's keys whose tools it lists one by one; None lists every one."""
     outside: tuple[str, ...] = ()
     """Connector projects the records name that are not of the deployment (MC-27)."""
+    invalid: tuple[str, ...] = ()
+    """The stored records that no longer read as their kind, as ``KIND NAME``: each held
+    back alone, a server ``invalid_record`` where it is assigned."""
 
 
 EMPTY: Final = View(ManagedConnectors(revision=0, servers={}, projects={}))
@@ -62,33 +65,40 @@ def view(control: ControlStore, deployment: Collection[str]) -> View:
     ``deployment``, the deployment's projects."""
     if control.missing:
         return EMPTY
+    # A record that no longer reads as its kind (``unreadable``) is held back alone: the
+    # others are served as they are.
     found = ManagedRecords(control).records()
     with control.read() as tx:
         (revision,) = tx.sql.execute(
             "SELECT coalesce(max(event_id), 0) FROM managed_events WHERE outcome='done'"
         ).fetchone()
+    live = [record for record in found if record.status == "active"]
+    invalid = tuple(f"{r.kind} {r.name}" for r in live if r.state == UNREADABLE)
+    broken = {r.name for r in live if r.kind == "server" and r.state == UNREADABLE}
     servers = {
         record.name: record.body
-        for record in found
-        if record.kind == "server" and record.status == "active" and isinstance(record.body, Server)
+        for record in live
+        if record.kind == "server"
+        and record.state != UNREADABLE
+        and isinstance(record.body, Server)
     }
-    held: dict[str, Reason] = {}
-    for record in found:
+    held: dict[str, Reason] = dict.fromkeys(broken, "invalid_record")
+    for record in live:
         if record.kind == "server" and record.name in servers:
             if record.state == "awaiting_credential":
                 held[record.name] = "awaiting_credential"
             elif record.state == "awaiting_connection":
                 held[record.name] = "awaiting_connection"
-    connectors = sorted(r.name for r in found if r.kind == "project" and r.status == "active")
+    connectors = sorted(r.name for r in live if r.kind == "project" and r.state != UNREADABLE)
     outside = tuple(project for project in connectors if project not in deployment)
     assigned: dict[str, tuple[str, ...]] = {
         project: tuple(
             sorted(
                 r.name.partition("/")[2]
-                for r in found
+                for r in live
                 if r.kind == "assignment"
                 and r.name.partition("/")[0] == project
-                and r.name.partition("/")[2] in servers
+                and r.name.partition("/")[2] in servers.keys() | broken
             )
         )
         for project in connectors
@@ -118,7 +128,7 @@ def view(control: ControlStore, deployment: Collection[str]) -> View:
                 about[f"{name}/{behind}"] = said.about
             keys[f"{name}/{behind}"] = said.index
     shown = None if all(keys.values()) else tuple(sorted(k for k, v in keys.items() if v))
-    return View(served, assigned, held, servers, about, shown, outside)
+    return View(served, assigned, held, servers, about, shown, outside, invalid)
 
 
 def entry(name: str, server: Server) -> dict[str, JsonValue]:
@@ -160,5 +170,7 @@ def purposes(documents: DocumentStore) -> dict[str, str] | None:
     return {
         record.name: record.body.about
         for record in found
-        if record.status == "active" and isinstance(record.body, Server)
+        if record.status == "active"
+        and record.state != UNREADABLE
+        and isinstance(record.body, Server)
     }

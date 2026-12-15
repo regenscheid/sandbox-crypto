@@ -17,6 +17,13 @@ from urllib.parse import parse_qsl, urlsplit
 from pydantic import AfterValidator, Field, StringConstraints, model_validator
 
 from sandbox_science.contracts import Contract
+from sandbox_science.contracts.managed_connectors import (
+    PROVIDER_NAME,
+    SERVER_NAME,
+    HeaderName,
+    ProviderKey,
+    distinct_headers,
+)
 from sandbox_science.contracts.model import Sha256, UserName
 
 KINDS: Final = ("server", "credential", "project", "assignment", "source")
@@ -37,11 +44,13 @@ MAX_BODY: Final = 65536
 INTERACTIVE: Final = "interactive"
 """The owner of what the app and the CLI make, and of what is detached from a file."""
 
-NAME: Final = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+NAME: Final = PROVIDER_NAME
 """A file's label and a provider's name: a label value, as the policy's names are."""
-SERVER: Final = r"[a-z0-9](?:[a-z0-9-]{0,54}[a-z0-9])?"
+SERVER: Final = SERVER_NAME
 """A server's name: a policy server name short enough that its provider, ``ss-mcp-<name>``,
-is a policy name too, so that the entry its approval needs is one the policy takes (MC-16)."""
+is a policy name too, so that the entry its approval needs is one the policy takes (MC-16).
+The patterns are the contracts' (``contracts.managed_connectors``), which the launcher's
+and the site's configurations take too."""
 PROJECT: Final = r"[A-Za-z0-9](?:[A-Za-z0-9._-]{0,61}[A-Za-z0-9])?"
 """A connector project: a project ID that can label a sandbox."""
 SOURCE: Final = r"[a-z0-9-]{1,64}"
@@ -59,10 +68,6 @@ ServerName = Annotated[str, StringConstraints(pattern=rf"^{SERVER}$")]
 ProjectName = Annotated[str, StringConstraints(pattern=rf"^{PROJECT}$")]
 Label = Annotated[str, StringConstraints(pattern=rf"^{NAME}$")]
 ProviderName = Annotated[str, StringConstraints(pattern=rf"^{NAME}$")]
-HeaderName = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9-]{1,128}$")]
-"""A credential header's name as the policy's ``headers`` take it."""
-ProviderKey = Annotated[str, StringConstraints(pattern=r"^[A-Z][A-Z0-9_]{0,127}$")]
-"""A provider's key as the policy's placeholders name it (``${provider:NAME.KEY}``)."""
 About = Annotated[str, StringConstraints(max_length=200)]
 
 
@@ -135,10 +140,11 @@ class Server(Contract):
     )
     """The MCP revision it speaks."""
     auth: Literal["headers", "bearer", "oauth", "none"] = "none"
-    headers: dict[HeaderName, ProviderKey] = Field(
-        default_factory=dict[str, str], max_length=MAX_KEYS
-    )
-    """Each credential header and the provider key it takes; one for ``bearer``."""
+    headers: Annotated[
+        dict[HeaderName, ProviderKey], AfterValidator(distinct_headers), Field(max_length=MAX_KEYS)
+    ] = Field(default_factory=dict[str, str])
+    """Each credential header and the provider key it takes, no two differing only in case;
+    one for ``bearer``."""
     scheme: Annotated[str, StringConstraints(pattern=r"^[A-Za-z][A-Za-z0-9-]{0,31}$")] | None = None
     """``bearer``'s scheme, such as ``Bearer``; none sends the placeholder alone."""
     scopes: tuple[Annotated[str, StringConstraints(pattern=r"^[\x21-\x7e]{1,128}$")], ...] = Field(

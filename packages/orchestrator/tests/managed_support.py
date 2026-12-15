@@ -85,3 +85,31 @@ def assign(
                 records.add(OPERATOR, "assignment", f"{project}/{server}", Assignment())
     finally:
         control.close()
+
+
+def unparsed(state: Path, kind: str, name: str, body: str) -> None:
+    """A stored record changed under the operations, as an earlier version's looser checks
+    could have left it."""
+    control = ControlStore(store_path(state))
+    with control.write() as tx:
+        tx.sql.execute("DROP TRIGGER IF EXISTS managed_records_forward")
+        tx.sql.execute(
+            "UPDATE managed_records SET body=? WHERE kind=? AND name=?", (body, kind, name)
+        )
+    control.close()
+
+
+def unreadable_name(state: Path, project: str) -> str:
+    """A server, assigned to ``project``, stored under a name of 60 characters, as the
+    policy's names allow and the records' do not: an earlier version's looser checks could
+    have left one."""
+    name = "l" * 60
+    control = ControlStore(store_path(state))
+    with control.write() as tx:
+        for kind, named in (("server", name), ("assignment", f"{project}/{name}")):
+            tx.sql.execute(
+                "INSERT INTO managed_records VALUES(?,?,1,'interactive','active',?,NULL,'now')",
+                (kind, named, "{}"),
+            )
+    control.close()
+    return name

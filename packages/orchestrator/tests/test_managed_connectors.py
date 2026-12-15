@@ -13,7 +13,7 @@ import json
 import logging
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import aiohttp
 import pytest
@@ -38,7 +38,7 @@ from sandbox_science.orchestrator.managed.connectors import entry, view
 from sandbox_science.policy.model import McpAuth
 from sandbox_science.testing import FakeClock
 
-from .managed_support import OPERATOR, assign
+from .managed_support import OPERATOR, assign, unparsed, unreadable_name
 from .test_confinement_control import private
 from .test_confinement_credentials import FIRST, MANAGER, configured
 from .test_confinement_tls import worker_ready
@@ -131,8 +131,7 @@ def test_a_read_that_fails_keeps_the_last_one_and_before_any_gives_none(
 ) -> None:
     """A read of the records that fails changes nothing a run sees: the last read stands.
     Before the first good read there is none, never an empty set, which the owners would
-    follow by retiring every connector; and one stored record that cannot be read fails the
-    whole read, loudly, rather than dropping what it gives."""
+    follow by retiring every connector."""
     state = tmp_path / "state"
     assign(state, {"crypto": ("papers",)})
     good = store_path(state).read_bytes()
@@ -148,17 +147,48 @@ def test_a_read_that_fails_keeps_the_last_one_and_before_any_gives_none(
     found = source()
     assert found is not None
     assert found.served.projects == {"crypto": ("papers",)}
-    with control.write() as tx:  # one record that no longer parses
-        tx.sql.execute("DROP TRIGGER managed_records_forward")
-        tx.sql.execute(
-            'UPDATE managed_records SET body=\'{"auth": "none", "stray": 1}\' WHERE kind=\'server\''
-        )
+    control.close()
+    store_path(state).write_bytes(b"not a database")
     clock.advance(5)
     caplog.set_level(logging.ERROR)
     again = source()
     assert again is not None
     assert again.served.projects == {"crypto": ("papers",)}
     assert any("the last read stands" in r.getMessage() for r in caplog.records)
+
+
+def test_a_record_that_no_longer_reads_is_held_back_alone(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Re-check of M2, N1: one stored server that no longer reads as one (a key the policy
+    could not take, as M1's checks let in) is held back alone, said at error with its kind
+    and name, and ``invalid_record`` where it is assigned; every other server stays served.
+    A server whose name its kind no longer takes is held back the same way."""
+    state = tmp_path / "state"
+    research = Server(auth="headers", headers={"CF-Access-Client-Id": "CF_ACCESS_CLIENT_ID"})
+    assign(state, {"crypto": ("research", "papers")}, {"research": research})
+    unparsed(
+        state,
+        "server",
+        "research",
+        json.dumps({"auth": "headers", "headers": {"CF-Access-Client-Id": "cf_id"}}),
+    )
+    long = unreadable_name(state, "crypto")
+    control = ControlStore(store_path(state))
+    caplog.set_level(logging.ERROR)
+    source = ManagedSource(control, ("crypto",), clock=FakeClock())
+    found = source()
+    assert found is not None
+    assert found.served.projects == {"crypto": ("papers",)}
+    assert found.assigned == {"crypto": tuple(sorted((long, "papers", "research")))}
+    assert found.held == {"research": "invalid_record", long: "invalid_record"}
+    assert set(found.invalid) == {
+        "server research",
+        f"server {long}",
+        f"assignment crypto/{long}",  # its name its kind no longer takes either
+    }
+    (said,) = [r for r in caplog.records if "no longer read as their kind" in r.getMessage()]
+    assert "server research" in said.getMessage()
     control.close()
 
 
@@ -392,3 +422,44 @@ def test_a_record_whose_approval_the_policy_could_not_take_is_refused(tmp_path: 
     ):
         auth.validate_python(entry(longest, server)["auth"])
     records.control.close()
+
+
+def test_the_status_says_which_assigned_server_no_longer_reads_and_which_provider_waits(
+    tmp_path: Path,
+) -> None:
+    """Re-check of M2, N1 and L-c: control's status says ``invalid_record`` for a server
+    whose stored record no longer reads, where it is assigned, with no approval (the
+    operator mends or removes the record); and ``provider_not_attached`` for one whose
+    provider the owner does not attach, with the deployment's setting that attaches it."""
+    from sandbox_science.orchestrator.confinement.connector_hub import (
+        ConnectorRegistration,
+        ProjectConnector,
+    )
+    from sandbox_science.orchestrator.confinement.server import _mcp_status
+
+    state = tmp_path / "state"
+    research = Server(auth="headers", headers={"CF-Access-Client-Id": "CF_ACCESS_CLIENT_ID"})
+    assign(state, {"crypto": ("research", "papers", "wiki")}, {"research": research})
+    unparsed(state, "server", "research", json.dumps({"auth": "headers", "headers": {"X": "x"}}))
+    control = ControlStore(store_path(state))
+    found = view(control, ("crypto",))
+    control.close()
+    registration = ConnectorRegistration(
+        token_sha256="0" * 64, servers=("papers",), left_out={"wiki": "provider_not_attached"}
+    )
+    commands: dict[Literal["policy", "ceiling", "max", "provider"], str] = {
+        "provider": "[mcp_direct] providers in the launcher's config, then up"
+    }
+    status = _mcp_status(
+        {"crypto": ProjectConnector(connected=True, since=None)},
+        {"crypto": registration},
+        found,
+        {},
+        commands,
+    )
+    servers = status.projects["crypto"].servers
+    assert (servers["research"].reason, servers["research"].approval) == ("invalid_record", None)
+    assert servers["wiki"].reason == "provider_not_attached"
+    assert servers["wiki"].approval is not None
+    assert servers["wiki"].approval.command == commands["provider"]
+    assert servers["papers"].state == "served"

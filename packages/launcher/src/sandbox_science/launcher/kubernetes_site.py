@@ -44,7 +44,7 @@ from sandbox_science.policy.errors import PolicyLoadError
 from sandbox_science.policy.openshell import load_targets
 
 from . import direct_mcp, toml
-from .config import LauncherError, McpDirectServer, RunServiceConfig
+from .config import LauncherError, McpDirectServer, RunServiceConfig, error_text
 from .kubernetes_bundle import (
     CONNECTOR_PORT,
     CONTROL_PORT,
@@ -302,6 +302,8 @@ def approval_commands(bundle: BundleConfig) -> dict[str, str]:
         "ceiling": "the site's pool ceiling, then site and a deploy of the new Secrets, and a "
         "restart of the pool, the middleware and the runtime manager",
         "max": "[connectors] max in the site file, then site and a deploy",
+        "provider": "the site's [mcp_direct] provider, the one the connectors attach, then "
+        "site and a deploy",
     }
 
 
@@ -858,7 +860,10 @@ def plan(site: Site, bundle: BundleConfig) -> dict[str, bytes]:
             "workspace": {CHECK_TOKEN: token.encode()},
         }
     if bundle.mcp_direct is not None and bundle.connectors is not None:
-        check["control"][MANAGED_FILE] = site_document(site, bundle).encode()
+        try:
+            check["control"][MANAGED_FILE] = site_document(site, bundle).encode()
+        except LauncherError as exc:  # a server the records could not take: never rendered
+            raise BundleError(error_text(exc)) from None
     models = control_models(site.model, site.skills, site.runtime.revision)
     gateway = bundle.runtime_manager.openshell_gateway
     profile = _cli_tree(gateway, site.openshell.endpoint, manager_identity)

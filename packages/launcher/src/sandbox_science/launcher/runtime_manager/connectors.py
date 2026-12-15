@@ -841,6 +841,8 @@ class ConnectorSandboxes:
         """The connector projects whose connector waits for an anchor slot (MC-28)."""
         self.dropped: set[str] = set()
         """The projects the records no longer make connector projects, said once each."""
+        self.unread_slots: set[Path] = set()
+        """The slot records that could not be read, said once each."""
         self.held: dict[str, Held] = {}
         self.tried: dict[str, MadeFrom] = {}
         """Each project's inputs at the last attempt the poll fenced for, whatever came of it."""
@@ -1307,25 +1309,43 @@ class ConnectorSandboxes:
     # The anchor slots (MC-28).
 
     def _slot(self, project: str) -> int | None:
-        """The slot ``project`` holds, by its record, or None."""
-        with contextlib.suppress(LauncherError, ValueError):
-            data = read_bounded(self.root / project / SLOT)
+        """The slot ``project`` holds, by its record, or None for none. Raises LauncherError
+        for a record that cannot be read, which says nothing of which slot it held."""
+        path = self.root / project / SLOT
+        try:
+            data = read_bounded(path)
             return None if data is None else SlotRecord.model_validate_json(data).slot
-        return None
+        except (LauncherError, ValueError) as exc:
+            if path not in self.unread_slots:
+                self.unread_slots.add(path)
+                self.say(
+                    f"project {project}'s anchor slot record cannot be read ({_reason(exc)}): "
+                    "no slot is given to any project until it is mended or removed"
+                )
+            raise LauncherError(f"project {project}'s anchor slot record cannot be read") from None
 
     def _pair(self, project: str) -> tuple[str, str] | None:
-        """The anchor claims of the slot ``project`` holds, or None."""
-        slot = self._slot(project)
+        """The anchor claims of the slot ``project`` holds, or None: none for a record that
+        cannot be read."""
+        try:
+            slot = self._slot(project)
+        except LauncherError:
+            return None
         pairs = self.connectors.anchor.slots if self.connectors.anchor is not None else ()
         return pairs[slot] if slot is not None and slot < len(pairs) else None
 
     def _free_slot(self) -> int | None:
         """A slot no project holds, or None: each held one is recorded on the volume, a
         project's the settings no longer name included, whose claim a sandbox it left may
-        still mount until its start's pass deletes it, and its directory with it."""
+        still mount until its start's pass deletes it, and its directory with it. A record
+        that cannot be read may hold any slot, so none is free while one is there."""
         held: set[int] = set()
         for found in self.root.glob(f"*/{SLOT}") if self.root.is_dir() else ():
-            if (slot := self._slot(found.parent.name)) is not None:
+            try:
+                slot = self._slot(found.parent.name)
+            except LauncherError:
+                return None
+            if slot is not None:
                 held.add(slot)
         return next((i for i in range(len(anchor_slots(self.connectors))) if i not in held), None)
 
@@ -1346,8 +1366,11 @@ class ConnectorSandboxes:
     def _release_slot(self, project: str) -> None:
         """Free ``project``'s slot once it has no connector and no record of a sandbox of its
         is left, every one confirmed deleted (MC-28)."""
-        if self._slot(project) is None or project in self.held:
-            return
+        try:
+            if self._slot(project) is None or project in self.held:
+                return
+        except LauncherError:
+            return  # kept, and said: it is the operator's to mend
         if self._named(project) and project in self.wanted:
             return
         if recorded(self.directory(project)):

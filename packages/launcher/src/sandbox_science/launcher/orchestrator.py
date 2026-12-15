@@ -212,6 +212,8 @@ def approval_commands(config: LauncherConfig, layout: Layout) -> dict[str, str]:
         "{project} {project}.yaml",
         "ceiling": f"the pool ceiling, {environments.ceiling}, then sandbox-science up",
         "max": "[mcp_direct] max_connectors in the launcher's config, then sandbox-science up",
+        "provider": "[mcp_direct] providers in the launcher's config, the providers the "
+        "connectors may attach, then sandbox-science up",
     }
 
 

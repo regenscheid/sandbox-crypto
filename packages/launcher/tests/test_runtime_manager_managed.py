@@ -292,6 +292,32 @@ def test_a_slot_a_project_the_settings_dropped_still_holds_is_given_to_none(
     assert sandboxes._take_slot("lattice") == tuple(SLOTS[0])
 
 
+def test_a_slot_record_that_cannot_be_read_holds_every_slot(site: Site) -> None:
+    """Re-check of M2: a slot record that cannot be read may hold any slot, so none is
+    given to a project while it is there, said once; mended or removed, slots are given
+    again. The project whose record it is keeps it, for the operator to mend."""
+    said: list[str] = []
+    settings = site.settings(**connector_settings(site))
+    sandboxes = ConnectorSandboxes(
+        settings, cli=cast(Any, None), env={}, control=cast(Any, None), api=cast(Any, None),
+        read=cast(Any, None), say=said.append,
+    )  # fmt: skip
+    for project in PROJECTS:
+        (site.root / "connectors" / project / "slot.json").unlink()
+    old = site.root / "connectors" / "dropped"
+    old.mkdir(mode=0o700)
+    (old / "slot.json").write_text("{not json")
+    assert sandboxes._free_slot() is None
+    assert sandboxes._take_slot("crypto") is None
+    assert sandboxes._take_slot("lattice") is None
+    assert len([line for line in said if "dropped's anchor slot record" in line]) == 1
+    assert "no slot is given to any project" in said[0]
+    sandboxes._release_slot("dropped")
+    assert (old / "slot.json").exists()
+    (old / "slot.json").write_text(json.dumps({"slot": 0}))
+    assert sandboxes._take_slot("crypto") == tuple(SLOTS[1])
+
+
 async def test_a_dropped_projects_connector_stays_held_until_its_fence_is_made(
     site: Site,
 ) -> None:
