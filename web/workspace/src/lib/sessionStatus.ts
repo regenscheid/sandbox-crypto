@@ -13,6 +13,7 @@ export interface ChatSignals {
   lease: string | null;
   /** Questions the run holding the session waits on. */
   questions: number;
+  /** Messages or work requests held for the user. */
   held: boolean;
 }
 
@@ -33,7 +34,7 @@ export interface StatusInput {
   running: boolean;
   /** Questions the run holding the session waits on. */
   questions: number;
-  /** Messages held until the user resumes. */
+  /** Messages or work requests held for the user. */
   held: boolean;
   /** The recovery status: unfinished work, a Resume or run in progress, an automatic retry
    * it waits for, and what failed when the model service could not be reached. */

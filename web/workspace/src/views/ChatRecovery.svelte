@@ -8,7 +8,7 @@
 -->
 <script lang="ts">
   import type { StatusPage } from '../lib/api-types';
-  import { retryText } from '../lib/chat';
+  import { blockedText, retryText } from '../lib/chat';
   import { get } from '../lib/http';
   import { initialPoll, Poller, type PollState } from '../lib/poller';
   import { visible } from '../lib/text';
@@ -92,7 +92,8 @@
         The research stopped because the model service could not be reached. Nothing retries it
         automatically. Your message is held and shown once, and what you write meanwhile waits with
         it: Resume sends them, in the order you wrote them, once the service is back. Stop ends this
-        research instead, and new messages are then answered on their own.
+        research instead: what waited for it stays held for you to send again or discard, and new
+        messages are then answered on their own.
       </p>
       <p class="muted">What failed: {visible(unavailable)}</p>
     {:else}
@@ -104,13 +105,13 @@
             : `${recovery.unfinished} lines of research`} stopped before finishing. The plan, files and
           finished checks are kept; resuming picks up from the last saved step.
         {:else}
-          Your messages are held until you resume, or send one again or discard it where it shows.
+          What you wrote is held until you resume, or send each again or discard it where it shows.
         {/if}
       </p>
       {#if refused}<p class="muted">The last resume did not start: {refused}</p>{/if}
     {/if}
     {#each blocked as work (work.work)}
-      <p class="muted">Blocked: {work.reason ?? 'Review this work before resuming.'}</p>
+      <p class="muted">Blocked: {blockedText(work.reason)}</p>
     {/each}
     <div class="actions">
       <button class="primary-button" disabled={busy} onclick={resume}>Resume research</button>

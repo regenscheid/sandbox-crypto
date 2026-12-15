@@ -112,6 +112,7 @@ describe('the chat feed', () => {
         run: lease('run-1'),
         service: true,
         environment: null,
+        requests: [],
       }),
       events: async () => ({ state: 'active' as const, events: [] }),
     };

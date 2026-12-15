@@ -3,13 +3,15 @@
 // shows the user's message once, however many runs it was given to, with its held state
 // where it shows; the recovery card says what failed and that nothing retries it; and an
 // automatic retry after a brief failure can always be stopped. A held message no Resume
-// would send, as a Stop's, offers Send again and Discard where it shows (RS-11, RS-12).
+// would send, as a Stop's, offers Send again and Discard where it shows (RS-11, RS-12), and
+// so does a held work request; what waits for the model service can be discarded.
 import { flushSync, mount, unmount } from 'svelte';
 import { afterEach, expect, it, vi } from 'vitest';
 import ChatRecovery from '../views/ChatRecovery.svelte';
 import ChatRun from '../views/ChatRun.svelte';
 import ChatWaiting from '../views/ChatWaiting.svelte';
-import type { ChatMessage, RunEvent, StatusPage } from './api-types';
+import HeldRequests from '../views/HeldRequests.svelte';
+import type { ChatMessage, HeldRequest, RunEvent, StatusPage } from './api-types';
 import { shownMessages } from './chat';
 
 const mounted: ReturnType<typeof mount>[] = [];
@@ -136,6 +138,21 @@ it('offers neither where the Resume of its research sends it', () => {
   expect(asked(target)).toEqual([]);
 });
 
+it('offers both where Send again stops research the Resume would not continue now', () => {
+  const older: ChatMessage = { ...held, reason: 'interrupted', release: 'stops_research' };
+  const settle = vi.fn();
+  const target = document.createElement('div');
+  document.body.append(target);
+  mounted.push(mount(ChatWaiting, { target, props: { messages: [older], settle } }));
+  flushSync();
+  expect(target.querySelector('.meta')?.textContent).toBe(
+    'Held: its run was interrupted before answering it. Resume would not continue that research now: Send again stops that earlier research and sends it fresh; Discard stops it too',
+  );
+  expect(asked(target)).toEqual(['Send again', 'Discard']);
+  target.querySelector<HTMLButtonElement>('.held-actions button')!.click();
+  expect(settle).toHaveBeenCalledWith(older, 'resend');
+});
+
 it('lists what is written while the model service is down as waiting for it', () => {
   const written: ChatMessage = {
     ...held,
@@ -163,12 +180,48 @@ it('lists what is written while the model service is down as waiting for it', ()
   flushSync();
   const states = [...target.querySelectorAll('.meta')].map((item) => item.textContent);
   expect(states).toEqual([
-    'Waiting for the model service: Resume answers it with the rest, in order',
+    'Waiting for the model service: Resume answers it with the rest, in order, or discard it',
     'Held: 5 runs failed in a row. Send it again, or discard it',
   ]);
+  // What waits for the model service may be dropped, not sent again: it waits already.
+  expect(asked(target)).toEqual(['Discard', 'Send again', 'Discard']);
+  const [drop, resend] = target.querySelectorAll<HTMLButtonElement>('.held-actions button');
+  drop!.click();
+  resend!.click();
+  expect(settle.mock.calls).toEqual([
+    [written, 'discard'],
+    [legacy, 'resend'],
+  ]);
+});
+
+it('lists the held work requests, with Send again and Discard where no Resume sends one', () => {
+  const request = (id: string, release: HeldRequest['release']): HeldRequest => ({
+    request_id: id,
+    thread_id: `thread-${id}`,
+    document_id: 'doc-1',
+    text: `<b>Explain ${id}.</b>`,
+    created_at: 1797356134,
+    reason: 'user_stop',
+    release,
+  });
+  const stopped = request('req-1', 'send_again');
+  const resumed = { ...request('req-2', 'tree_resume'), reason: 'interrupted' };
+  const settle = vi.fn();
+  const target = document.createElement('div');
+  document.body.append(target);
+  mounted.push(mount(HeldRequests, { target, props: { requests: [stopped, resumed], settle } }));
+  flushSync();
+  const states = [...target.querySelectorAll('.meta')].map((item) => item.textContent);
+  expect(states).toEqual([
+    'Work request on a document · Held: you stopped its research before it answered it. Send it again, or discard it',
+    'Work request on a document · Held: its run was interrupted before answering it. Resume continues its research, which answers it',
+  ]);
+  expect(target.querySelector('b')).toBeNull(); // the comment's words, as text
+  expect(target.textContent).toContain('<b>Explain req-1.</b>');
   expect(asked(target)).toEqual(['Send again', 'Discard']);
-  target.querySelector<HTMLButtonElement>('.held-actions button')!.click();
-  expect(settle).toHaveBeenCalledWith(legacy, 'resend');
+  const [, discard] = target.querySelectorAll<HTMLButtonElement>('.held-actions button');
+  discard!.click();
+  expect(settle).toHaveBeenCalledWith(stopped, 'discard');
 });
 
 const page = (update: Partial<StatusPage>): StatusPage => ({

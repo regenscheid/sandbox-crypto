@@ -26,6 +26,7 @@
     startingText,
     type ChatMessage,
     type ChatView,
+    type HeldRequest,
     type SettleAction,
     type WatchedRun,
   } from '../lib/chat';
@@ -57,6 +58,7 @@
   import ChatRecovery from './ChatRecovery.svelte';
   import ChatRun from './ChatRun.svelte';
   import ChatWaiting from './ChatWaiting.svelte';
+  import HeldRequests from './HeldRequests.svelte';
   import BrandMark from './BrandMark.svelte';
   import ErrorMessage from './ErrorMessage.svelte';
   import HiddenBanner from './HiddenBanner.svelte';
@@ -192,7 +194,9 @@
         .map((message) => [message.message_id, message]),
     ),
   );
-  const held = $derived(heldMessages.size > 0);
+  /** The session's work requests held for the user, as its held messages are. */
+  const requests = $derived(chat?.requests ?? []);
+  const held = $derived(heldMessages.size > 0 || requests.length > 0);
   /** The messages whose bubble in a transcript says how they wait: the held ones, and those
    * sent again and not yet answered. */
   const marked = $derived(
@@ -360,9 +364,7 @@
     failed = sent ? null : { text, attachments: files };
     if (!sent) outgoing = null;
     if (sent) {
-      // Writing again queues the held messages no research work was offered: read them
-      // again, now.
-      feed?.recheck();
+      // A new message sends no held input (RS-12): read the chat again now, for its place.
       feedPoller?.poke();
       if (draft.text === text) draft.text = '';
       uploads.files = attachments.filter((file) => !files.includes(file.upload_id));
@@ -376,6 +378,15 @@
   async function settle(message: ChatMessage, action: SettleAction) {
     const request = () =>
       chatApi.settle(projectId, sessionId, message.message_id, action).then(() => undefined);
+    if (await submit(asking, request)) {
+      feed?.recheck();
+      feedPoller?.poke();
+    }
+  }
+  /** The same for a held work request (RS-6b, RS-12). */
+  async function settleRequest(item: HeldRequest, action: SettleAction) {
+    const request = () =>
+      chatApi.settleRequest(projectId, sessionId, item.request_id, action).then(() => undefined);
     if (await submit(asking, request)) {
       feed?.recheck();
       feedPoller?.poke();
@@ -457,6 +468,7 @@
         {settle}
         busy={asking.busy}
       />
+      <HeldRequests {requests} settle={settleRequest} busy={asking.busy} />
       <ChatRecovery {projectId} {sessionId} {held} busy={asking.busy} {closed} {resume} {stop} />
       {#if asking.error}<ErrorMessage error={asking.error} />{/if}
     {/if}

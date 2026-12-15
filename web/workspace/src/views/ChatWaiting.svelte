@@ -5,12 +5,14 @@
   shown as text, never as HTML. `sending` is the user's message on its way, shown at once
   rather than at the chat's next read. A held message that no Resume would send now offers
   Send again and Discard (`settle`); a queued one says when it waits for the model service
-  (`waitingForModel`). Props only, so the chat panel's polling stays in ChatPanel.svelte.
+  (`waitingForModel`), and offers Discard. Props only, so the chat panel's polling stays in
+  ChatPanel.svelte.
 -->
 <script lang="ts">
   import {
     CONTINUATION_AUTHOR,
     messageState,
+    settleable,
     type ChatMessage,
     type SettleAction,
   } from '../lib/chat';
@@ -31,7 +33,8 @@
     sending?: string | null;
     /** The research a queued message would join waits for the model service. */
     waitingForModel?: boolean;
-    /** Send a held message again, or discard it, where no Resume would send it now. */
+    /** Send a held message again, or discard it, where no Resume would send it now; or
+     * discard one that waits for the model service. */
     settle?: ((message: ChatMessage, action: SettleAction) => void) | null;
     /** A request of the chat's is on its way: its buttons wait. */
     busy?: boolean;
@@ -55,8 +58,15 @@
           <span class="meta">{messageState(message, waitingForModel)}</span>
           <span class="text">{split.text}</span>
           <FileChips files={split.files} />
-          {#if settle && message.state === 'held' && message.release === 'send_again'}
-            <HeldActions {message} {settle} {busy} />
+          {#if settle && message.state === 'held' && settleable(message.release)}
+            <HeldActions act={(action) => settle?.(message, action)} {busy} />
+          {:else if settle && message.state === 'queued' && waitingForModel && message.offered === null}
+            <HeldActions
+              act={(action) => settle?.(message, action)}
+              {busy}
+              resend={false}
+              label="This waiting message"
+            />
           {/if}
         </li>
       {/if}

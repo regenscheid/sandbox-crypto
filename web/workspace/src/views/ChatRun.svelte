@@ -13,6 +13,7 @@
     isContinuation,
     messageState,
     placeQuestions,
+    settleable,
     thinking,
     type ChatMessage,
     type SettleAction,
@@ -170,8 +171,8 @@
       <li class="bubble user-message">
         <h3 class="sr-only">You</h3>
         {#if waits}<p class="meta held" role="status">{messageState(waits)}</p>{/if}
-        {#if waits && settle && waits.state === 'held' && waits.release === 'send_again'}
-          <HeldActions message={waits} {settle} {busy} />
+        {#if waits && settle && waits.state === 'held' && settleable(waits.release)}
+          <HeldActions act={(action) => settle?.(waits, action)} {busy} />
         {/if}
         {#if split.text.trim()}<Markdown source={split.text} pins={item.pins} {projectId} />{/if}
         <FileChips files={split.files} />
