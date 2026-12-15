@@ -164,7 +164,7 @@ class DraftTool(ClassifiedTool):
     (``projects/<project>.json``), else the revision granted to it last."""
 
 
-class DraftListing(Contract):
+class DraftSource(Contract):
     """The listing a hints draft was made from (protocol 29): its digest, when the worker
     took it, whose it was (``check``: the user's check or a canary, never a run's), and the
     project's policy revision then, which is the one in force when the draft was made."""
@@ -188,7 +188,7 @@ class ClassificationDraft(Contract):
     yaml: Annotated[str, StringConstraints(max_length=MAX_YAML_CHARS)]
     tools: list[DraftTool] = Field(max_length=MAX_TOOLS)
     source: Literal["model", "hints"] = "model"
-    listing: DraftListing | None = None
+    listing: DraftSource | None = None
     requested_by: AnsweredBy | None = None
 
 

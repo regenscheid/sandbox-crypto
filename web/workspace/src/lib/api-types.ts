@@ -91,6 +91,13 @@ export interface AnswerResult {
   granted: ProjectGrant[];
 }
 
+/** The user who answered (protocol 21), as the workspace's records name them: ``user`` for the operator's login link, ``authentik:<username>`` for a login through Authentik, with the Authentik token's ``sub``, which names the user whatever their username. */
+export interface AnsweredBy {
+  kind: "user";
+  user: string;
+  sub: string | null;
+}
+
 /** The permission requests of one kind recorded within the window, by how they stand now: waiting for an answer, approved, denied, or expired (unanswered past their deadline, or withdrawn by the worker as their operation ended). */
 export interface ApprovalCounts {
   kind: "mcp" | "network" | "packages" | "hold";
@@ -405,7 +412,7 @@ export interface ClassificationAccepted {
   widening_reasons: Record<string, string[]>;
 }
 
-/** A draft a model wrote for a project's server: the model's text, never in force. */
+/** A draft of a project's server's classification, never in force: a model's text (``source`` ``model``), or one the worker made from a listing's hints (``hints``, protocol 29), with that listing and the user who asked for it. */
 export interface ClassificationDraft {
   draft: string;
   server: string;
@@ -413,6 +420,9 @@ export interface ClassificationDraft {
   model: string | null;
   yaml: string;
   tools: DraftTool[];
+  source: "model" | "hints";
+  listing: DraftSource | null;
+  requested_by: AnsweredBy | null;
 }
 
 /** A configured server's classification in force for a project. */
@@ -1077,6 +1087,14 @@ export interface DraftListing {
   project: string;
   server: string;
   drafts: ClassificationDraft[];
+}
+
+/** The listing a hints draft was made from (protocol 29): its digest, when the worker took it, whose it was (``check``: the user's check or a canary, never a run's), and the project's policy revision then, which is the one in force when the draft was made. */
+export interface DraftSource {
+  listing: string;
+  reported_at: string;
+  scope: "check";
+  policy: string;
 }
 
 /** A draft's tool beside the one in force. */

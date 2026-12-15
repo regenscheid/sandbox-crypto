@@ -58,7 +58,7 @@ from sandbox_science.contracts.classifications import (
     ClassificationInForce,
     ClassificationSource,
     ClassifiedTool,
-    DraftListing,
+    DraftSource,
     DraftTool,
     DriftAccepted,
     DriftListing,
@@ -263,7 +263,7 @@ class ClassificationDesk:
         if left:
             _log.info("a hints draft of %s/%s leaves out %d tools", project, server, len(left))
         current = self._current(project, server, entry)
-        listing = DraftListing(
+        listing = DraftSource(
             listing=kept.report.listing, reported_at=kept.reported_at, policy=loaded.digest
         )
         about: dict[str, object] = {
@@ -879,7 +879,7 @@ class ClassificationDesk:
             yaml=draft.data.decode("utf-8", "replace"),
             tools=tools,
             source="hints" if hinted else "model",
-            listing=_about(DraftListing, draft.about.get("listing")) if hinted else None,
+            listing=_about(DraftSource, draft.about.get("listing")) if hinted else None,
             requested_by=_about(AnsweredBy, draft.about.get("requested_by")) if hinted else None,
         )
 
