@@ -51,6 +51,7 @@ from sandbox_science.orchestrator.control.errors import (
     CONFLICT,
     INVALID_REQUEST,
     NOT_FOUND,
+    POLICY_DENIED,
     UNAVAILABLE,
 )
 from sandbox_science.orchestrator.documents import DocumentStore
@@ -60,6 +61,7 @@ from .store import (
     UNREADABLE,
     ManagedRecords,
     clear_envelopes,
+    event,
     kept_as,
     now,
     put,
@@ -69,6 +71,8 @@ from .store import (
 
 MAX_BYTES: Final = 65536
 _VARIABLE: Final = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
+_BLANK: Final = " \t"
+_COMMENT: Final = re.compile(r"[ \t]+#")
 KEY_FILE: Final = "sealing-key.json"
 """The registrar's public key, in control's state directory, as control last started."""
 _KEY_BYTES: Final = 4096
@@ -207,6 +211,12 @@ def set_in(
             f"server {server} is {target.body.auth}: only a headers or bearer server takes "
             "a static credential",
         )
+    if actor.way == "app" and target.body.provider is not None:
+        raise ControlError(
+            POLICY_DENIED,
+            f"server {server}'s provider {target.body.provider} is the operator's (adopted, "
+            "MC-50): its credential is set with the CLI or a file",
+        )
     key = sealing_key(folder)
     if envelope.key != key.id:
         raise ControlError(CONFLICT, f"it was sealed to another key than the registrar's, {key.id}")
@@ -221,10 +231,9 @@ def set_in(
     sound = before is not None and before.state != UNREADABLE
     held = before.body if sound and before and isinstance(before.body, Credential) else None
     live = before is not None and before.status == "active" and held is not None
-    since = None
-    if live and held is not None and held.holds_value:
-        # Its provider holds a value meanwhile: the registrar's, or the operator's.
-        since = held.applied_at or now()
+    # Its provider holds a value meanwhile: the registrar's last, or the operator's.
+    since = held.applied_at if live and held is not None else None
+    inherited = live and held is not None and (held.state == "external" or held.inherited)
     body = Credential(
         keys=target.body.keys(),
         state="pending",
@@ -234,6 +243,7 @@ def set_in(
         set_by=actor.shown,
         set_at=now(),
         applied_at=since,
+        inherited=inherited,
         provider=held.provider if held is not None else None,
         revision=held.revision if live and held is not None else None,
     )
@@ -253,8 +263,13 @@ def set_in(
 def pending(records: ManagedRecords) -> ManagedCredentials:
     """What the registrar has to do (``GET /managed/credentials``): each envelope pending
     of a server that takes it, with the server's provider and headers, and each provider
-    of the registrar's whose credential is gone. Never a value: an envelope opens only with
-    the registrar's key."""
+    of the registrar's that no server uses now (``removed``). Never a value: an envelope
+    opens only with the registrar's key.
+
+    The registrar writes only the provider an envelope is handed out for, so that is when
+    control records ``ss-mcp-<server>`` as one that may hold a value (``managed_providers``),
+    before the registrar can write it: a report lost, a withdrawal, a removal or a switch to
+    an adopted provider then still lists it until the registrar reports it deleted."""
     if records.control.missing:
         return ManagedCredentials()
     waiting: list[PendingCredential] = []
@@ -292,31 +307,52 @@ def pending(records: ManagedRecords) -> ManagedCredentials:
                     envelope=sealed,
                 )
             )
-        for found in tx.sql.execute(
-            "SELECT name, json_extract(body, '$.provider') FROM managed_records "
-            "WHERE kind='credential' AND status='removed' "
-            "AND json_extract(body, '$.provider') IS NOT NULL ORDER BY name"
+    waiting = waiting[:MAX_PENDING]
+    if made := [job.server for job in waiting if job.provider == f"ss-mcp-{job.server}"]:
+        with records.control.write() as tx:
+            tx.sql.executemany(
+                "INSERT OR IGNORE INTO managed_providers VALUES(?,?,?)",
+                [(server, f"ss-mcp-{server}", now()) for server in made],
+            )
+    with records.control.read() as tx:
+        for server, provider in tx.sql.execute(
+            "SELECT server, provider FROM managed_providers ORDER BY server"
         ).fetchall():
-            name, provider = str(found[0]), str(found[1])
-            # Only a provider the registrar made: an adopted one is the operator's to delete.
-            if provider == f"ss-mcp-{name}":
-                removed.append(RemovedProvider(server=name, provider=provider))
-    return ManagedCredentials(
-        pending=tuple(waiting[:MAX_PENDING]), removed=tuple(removed[:MAX_PENDING])
-    )
+            if not uses(tx.sql, str(server)):
+                removed.append(RemovedProvider(server=str(server), provider=str(provider)))
+    return ManagedCredentials(pending=tuple(waiting), removed=tuple(removed[:MAX_PENDING]))
+
+
+def uses(db: sqlite3.Connection, server: str) -> bool:
+    """Whether ``server`` takes its value from ``ss-mcp-<server>`` now: an active or
+    disabled ``headers`` or ``bearer`` server that adopts no provider, with a credential not
+    withdrawn. A record that does not read is taken to use it: nothing is deleted on a
+    doubt."""
+    with tolerant():
+        target = row(db, "server", server)
+        held = row(db, "credential", server)
+    if target is None or target.status == "removed":
+        return False
+    if UNREADABLE in (target.state, held.state if held is not None else None):
+        return True
+    if not isinstance(target.body, Server) or target.body.auth not in STATIC:
+        return False
+    return target.body.provider is None and held is not None and held.status == "active"
 
 
 def report(records: ManagedRecords, server: str, said: CredentialReport) -> Record:
     """The registrar's outcome for ``server`` (MC-20): a write ``applied`` or ``failed``,
-    which clears its envelope, or a removed credential's provider ``deleted``. Attributed to
-    who set the credential, or who removed it, with the registrar named in the event. A
-    report of a write that is no longer the latest is refused, and changes nothing."""
+    which clears its envelope; ``waiting``, why a write is not applied yet, which the
+    record shows; or a provider of the registrar's that no server uses ``deleted``.
+    Attributed to who set the credential, or who last removed or changed it, with the
+    registrar named in the event, a refusal's too. A report of a write that is no longer
+    the latest is refused, and changes nothing."""
     with records.control.read() as tx:
-        operation = "remove" if said.state == "deleted" else "set"
         found = tx.sql.execute(
-            "SELECT actor FROM managed_events WHERE kind='credential' AND name=? "
-            "AND operation=? AND outcome='done' ORDER BY event_id DESC LIMIT 1",
-            (server, operation),
+            "SELECT actor FROM managed_events WHERE name=? AND outcome='done' "
+            "AND ((kind='credential' AND operation=?) OR (? AND kind='server' "
+            "AND operation IN ('change','remove'))) ORDER BY event_id DESC LIMIT 1",
+            (server, "remove" if said.state == "deleted" else "set", said.state == "deleted"),
         ).fetchone()
     try:
         who = Actor.model_validate_json(found[0]) if found is not None else None
@@ -336,10 +372,17 @@ def report(records: ManagedRecords, server: str, said: CredentialReport) -> Reco
         body = current.body
         note: dict[str, object] = {"by": "registrar", "provider": said.provider}
         if said.state == "deleted":
-            if current.status != "removed" or body.provider != said.provider:
-                raise ControlError(CONFLICT, f"{said.provider} is no removed credential's provider")
-            gone = _changed(body, provider=None, revision=None)
-            return kept_as(db, actor, "deleted", current, gone, note)
+            held = db.execute(
+                "SELECT provider FROM managed_providers WHERE server=?", (server,)
+            ).fetchone()
+            if held is None or held[0] != said.provider or uses(db, server):
+                raise ControlError(
+                    CONFLICT, f"{said.provider} is no provider of the registrar's to delete"
+                )
+            db.execute("DELETE FROM managed_providers WHERE server=?", (server,))
+            event(db, actor, "deleted", "credential", server, current.revision, current.revision,
+                  note)  # fmt: skip
+            return current
         if current.status == "removed" or body.state != "pending" or body.write != said.write:
             raise ControlError(
                 CONFLICT, f"write {said.write} is not {server}'s credential pending now"
@@ -350,6 +393,11 @@ def report(records: ManagedRecords, server: str, said: CredentialReport) -> Reco
         )
         if said.provider != wanted:
             raise ControlError(CONFLICT, f"{said.provider} is not server {server}'s provider")
+        if said.state == "waiting":
+            if body.reason == (said.reason or None):
+                return current  # said already
+            made = _changed(body, reason=said.reason or None)
+            return kept_as(db, actor, "waiting", current, made, {**note, "write": said.write})
         clear_envelopes(db, server)
         if said.state == "applied":
             made = _changed(
@@ -358,13 +406,15 @@ def report(records: ManagedRecords, server: str, said: CredentialReport) -> Reco
                 applied_at=now(),
                 provider=said.provider,
                 revision=said.revision,
-                reason=None,
+                reason=said.reason or None,  # such as an update that took though it failed
             )
         else:
             made = _changed(body, state="failed", reason=said.reason or None)
         return kept_as(db, actor, said.state, current, made, {**note, "write": said.write})
 
-    return records.write(actor, said.state, "credential", server, reported)
+    return records.write(
+        actor, said.state, "credential", server, reported, refusal={"by": "registrar"}
+    )
 
 
 def from_file(path: Path, keys: Collection[str]) -> dict[str, str]:
@@ -397,12 +447,15 @@ def from_file(path: Path, keys: Collection[str]) -> dict[str, str]:
         text = line.removesuffix("\r").strip()
         if not text or text.startswith("#"):
             continue
-        key, equals, value = text.removeprefix("export ").partition("=")
-        key, value = key.strip(), value.strip()
+        key, equals, raw_value = text.removeprefix("export ").partition("=")
+        key = key.strip()
         if not equals or _VARIABLE.fullmatch(key) is None:
             raise ControlError(INVALID_REQUEST, f"{path}, line {number}: not KEY=VALUE")
-        if len(value) > 1 and value[0] in "'\"" and value[-1] == value[0]:
-            value = value[1:-1]
+        value = _value(raw_value)
+        if value is None:
+            raise ControlError(
+                INVALID_REQUEST, f"{path}, line {number}, {key}: its quotes do not match"
+            )
         if key in keys:
             if key in found:
                 raise ControlError(INVALID_REQUEST, f"{path}: {key} is set twice")
@@ -416,10 +469,27 @@ def from_environment(
     """``keys``' values from the environment variables ``names`` gives each."""
     for key, variable in names.items():
         if _VARIABLE.fullmatch(variable) is None:
-            raise ControlError(INVALID_REQUEST, f"{key}: {variable!r} is not a variable's name")
+            # Never repeated: what was given may be the value itself, mistaken for a name.
+            raise ControlError(
+                INVALID_REQUEST, f"{key}: what --from-env names for it is not a variable's name"
+            )
     return _complete(
         {key: environ.get(variable, "") for key, variable in names.items()}, keys, "the environment"
     )
+
+
+def _value(raw: str) -> str | None:
+    """A value as ``access_provider`` reads the owner's file: unquoted, or within matching
+    quotes with only a comment after them, a ``#`` after spaces beginning an unquoted one's
+    comment; None if its quotes are wrong."""
+    value = raw.strip(_BLANK)
+    if value[:1] in ("'", '"'):
+        end = value.find(value[0], 1)
+        after = value[end + 1 :].strip(_BLANK) if end > 0 else "unclosed"
+        if after and not after.startswith("#"):
+            return None
+        return value[1:end].strip(_BLANK)
+    return _COMMENT.split(value, maxsplit=1)[0].strip(_BLANK)
 
 
 def _changed(body: Credential, **fields: object) -> Credential:

@@ -1819,8 +1819,8 @@ async def test_a_revision_that_does_not_compile_holds_no_place(sites: Sites) -> 
 async def test_the_hosts_registrar_waits_for_the_connectors_made_with_a_server(
     sites: Sites,
 ) -> None:
-    """MC-20 and MC-45 on a host: after its provider's update, each connector that serves
-    the server is attached again in its sandbox with a new token, and no other; once the
+    """MC-20 and MC-45 on a host: after its provider's update, each connector that attaches
+    the provider is attached again in its sandbox with a new token, and no other; once the
     records give no project the server, the owner says no connector sandbox attaches its
     provider only after the old sandbox is deleted."""
     site = sites()
@@ -1842,3 +1842,27 @@ async def test_the_hosts_registrar_waits_for_the_connectors_made_with_a_server(
         )
         await eventually(lambda: not owner.attaching(SERVER), timeout=60)
         assert crypto not in site.sandboxes()
+
+
+async def test_the_hosts_registrar_goes_by_the_provider_a_connector_attaches(
+    sites: Sites,
+) -> None:
+    """MC-50 and CS-31 on a host: both projects serve the server, lattice through a provider
+    of its own. Only lattice's sandbox attaches that provider, and its update attaches
+    lattice's connector again, not crypto's; the shared provider's update attaches crypto's
+    again, not lattice's."""
+    site = sites(
+        lattice=bound_to(OWN), providers=sorted({SERVER, OWN}), servers=dict(DIRECT["servers"])
+    )
+    owner = site.owner(poll=0.05, drain=0.3)
+    await owner.start()
+    assert set(owner.held) == set(PROJECTS)
+    tokens = {project: site.registered(project)["token_sha256"] for project in PROJECTS}
+    assert owner.attaching(OWN)
+    await owner.reattach(OWN)
+    assert site.registered("lattice")["token_sha256"] != tokens["lattice"]
+    assert site.registered("crypto")["token_sha256"] == tokens["crypto"]
+    tokens["lattice"] = site.registered("lattice")["token_sha256"]
+    await owner.reattach(SERVER)
+    assert site.registered("crypto")["token_sha256"] != tokens["crypto"]
+    assert site.registered("lattice")["token_sha256"] == tokens["lattice"]

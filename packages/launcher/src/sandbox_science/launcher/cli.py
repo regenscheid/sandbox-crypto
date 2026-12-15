@@ -377,6 +377,7 @@ def _registrar(
         report=control.report,
         attaching=owner.attaching,
         reattach=owner.reattach,
+        memory=orchestrator.sealing_key_file(layout).with_name("written.json"),
         say=owner.say,
     )
 

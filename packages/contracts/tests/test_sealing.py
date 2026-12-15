@@ -132,3 +132,40 @@ def test_the_associated_data_is_the_documented_canonical_json(key):
 def test_a_key_file_that_is_no_p256_key_is_refused():
     with pytest.raises(SealingError, match="no private key"):
         sealing.public(sealing.RegistrarKey(deployment=DEPLOYMENT, private_key="not a key"))
+
+
+def test_the_values_are_bounded_together_as_the_envelope_is(key):
+    """L3 of the review of M3: what the keys and values allow one by one need not fit an
+    envelope, so the plaintext is bounded as a whole, as UTF-8 JSON, a ``SealingError``
+    past it, never a validation error of the envelope's; a character outside ASCII counts
+    its own bytes, not an escape's twelve."""
+    headers = {f"X-H{index}": f"K{index}" for index in range(sealing.MAX_KEYS)}
+    wide = bound(headers=headers)
+    values = {f"K{index}": "a" * sealing.MAX_VALUE for index in range(sealing.MAX_KEYS)}
+    with pytest.raises(SealingError, match="together"):
+        sealing.seal(sealing.public(key), wide, values)
+    astral = "\U0001f511" * 8000  # 32,000 bytes as UTF-8; 96,000 as JSON escapes
+    two = {"CLIENT_ID": "id", "SECRET": astral}
+    envelope = sealing.seal(sealing.public(key), bound(), two)
+    assert len(sealing.plaintext(two)) == 4 * 8000 + len(b'{"CLIENT_ID":"id","SECRET":""}')
+    assert sealing.unseal(key, envelope, bound()) == two
+    # JSON.stringify's bytes, no spaces: a plaintext of exactly MAX_PLAINTEXT bytes, as the
+    # browser counts it, is sealed and opens, the registrar counting the same.
+    full = {"CLIENT_ID": "id", "SECRET": "\U0001f511" * 8184 + "\u00e9"}
+    assert len(sealing.plaintext(full)) == sealing.MAX_PLAINTEXT
+    assert sealing.unseal(key, sealing.seal(sealing.public(key), bound(), full), bound()) == full
+    largest = {"CLIENT_ID": "i" * sealing.MAX_VALUE, "SECRET": "s" * sealing.MAX_VALUE}
+    sealed = sealing.seal(sealing.public(key), bound(), largest)
+    assert len(sealed.sealed) <= sealing.MAX_SEALED
+
+
+def test_a_provider_key_that_changes_how_a_program_runs_is_no_key(key):
+    """A note of the review of M3: the registrar gives each value to a command as a
+    variable of its key's name, so no key names one that changes how a program runs, as
+    the records and the configurations take keys."""
+    for name in ("LD_PRELOAD", "SSLKEYLOGFILE", "HTTPS_PROXY", "MIMALLOC_VERBOSE", "PATH",
+                 "OTEL_EXPORTER_OTLP_ENDPOINT", "RUST_LOG", "XDG_CONFIG_HOME"):  # fmt: skip
+        with pytest.raises(ValidationError, match="changes how a program runs"):
+            bound(headers={"X-Key": name})
+    for name in ("CF_ACCESS_CLIENT_ID", "LANGFUSE_SECRET_KEY", "PATHWAY_TOKEN", "USER_TOKEN"):
+        assert bound(headers={"X-Key": name}).keys() == (name,)

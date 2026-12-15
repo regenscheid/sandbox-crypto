@@ -301,7 +301,8 @@ class FakeControl:
         return web.json_response(self.credentials)
 
     async def credential_report(self, request: web.Request) -> web.Response:
-        """The registrar's outcome: what it reports on is no longer asked."""
+        """The registrar's outcome: what it reports on is no longer asked, unless it
+        waits."""
         supplied = request.headers.get("Authorization", "").removeprefix("Bearer ")
         if (
             hashlib.sha256(supplied.encode()).digest()
@@ -314,7 +315,7 @@ class FakeControl:
         if said["state"] == "deleted":
             removed = self.credentials["removed"]
             self.credentials["removed"] = [item for item in removed if item["server"] != server]
-        else:
+        elif said["state"] != "waiting":
             waiting = self.credentials["pending"]
             self.credentials["pending"] = [item for item in waiting if item["server"] != server]
         return web.json_response({"server": server, "state": said["state"]})

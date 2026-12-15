@@ -195,6 +195,9 @@ class Credential(Contract):
     applied_at: Annotated[str, StringConstraints(max_length=64)] | None = None
     """When the registrar last applied a value of it: its provider holds one since, through
     a later setting that is pending or failed (a rotation, MC-23)."""
+    inherited: bool = False
+    """Set over an ``external`` credential: the operator's value is in its provider until
+    the registrar applies this one (MC-50)."""
     provider: ProviderName | None = None
     """The provider the registrar put a value into, until it deletes it (MC-45)."""
     revision: Annotated[str, StringConstraints(pattern=r"^[\x21-\x7e]{1,128}$")] | None = None
@@ -212,8 +215,11 @@ class Credential(Contract):
     @property
     def holds_value(self) -> bool:
         """Whether its provider holds a value of it: one the operator registers, or one the
-        registrar applied, through a later setting still pending or failed."""
-        return self.state in ("applied", "external") or self.applied_at is not None
+        registrar applied, through a later setting still pending or failed, or the
+        operator's that a setting still pending replaces."""
+        return (
+            self.state in ("applied", "external") or self.applied_at is not None or self.inherited
+        )
 
 
 class Project(Contract):

@@ -322,6 +322,12 @@ class Site(Model):
     )
     checkpoint: SiteCheckpoint | None = None
     """Files for the bundle's other ``extra_files``, such as S3 credentials, by service."""
+    sealing_key: ConfigPath | None = None
+    """With ``[connectors]``, a private file (mode 600) that keeps the registrar's key pair
+    across renders (docs/specs/managed-connectors-and-skills.md, MC-19), such as
+    ``secure/sealing-key.json``: ``site`` makes it there once, when it is missing, and
+    reuses it at every render after, so that a render fails no credential pending. Without
+    it each render makes a new pair. Rotating the pair is removing the file."""
     forward_auth_secret: ConfigPath | None = None
     """With the bundle's HS256 forward auth (D104): the Authentik provider's client secret,
     a private file (mode 600) the operator writes once from ``ak shell``

@@ -12,27 +12,35 @@ Its standard input is one ``PendingCredential`` as control gave it to the regist
    one that loads code (``LD_*``), writes no core file and cannot be traced
    (``access_provider.harden``), and refuses an OpenShell CLI that is not the user's or
    root's own, outside every git checkout (``access_provider.check_cli``);
-2. reads the registrar's key file, a regular file of the user's own that no one else may
-   read (``read_key``; in Kubernetes a copy, mode 600, in a volume mounted read-only);
-3. refuses a provider that is neither the server's own, ``ss-mcp-<server>``, nor one the
+2. refuses a provider that is neither the server's own, ``ss-mcp-<server>``, nor one the
    owner's configuration lets it attach (``--attachable``): control cannot have it write
    another provider;
-4. opens the envelope for the key's deployment and the job's server, write, provider,
+3. lists the gateway's providers, and waits, opening nothing, while the gateway does not
+   answer, or while an adopted provider, the operator's (MC-50), does not exist: it
+   updates one, never makes one; and refuses ``ss-mcp-<server>`` when it exists with
+   another profile than this shape's;
+4. reads the registrar's key file, a regular file of the user's own that no one else may
+   read (``read_key``; in Kubernetes a copy, mode 600, in a volume mounted read-only);
+5. opens the envelope for the key's deployment and the job's server, write, provider,
    headers and scheme (``sealing.unseal``): moved to another server, offered as another
    write, or for another provider or other headers, it does not open;
-5. refuses a provider key that names a variable of its own environment or one that
-   changes how a program runs (``RESERVED``), since each value reaches the provider's
+6. refuses a provider key that names a variable of its own environment or one that
+   changes how a program runs (``refused_key``), since each value reaches the provider's
    command as a variable of that name;
-6. creates the provider from a profile it generates for the server (``profile``: each key
-   ``auth_style: header`` with its header, or ``bearer`` for a bearer server's
-   ``Authorization``; no endpoints, D57), imported after ``lint`` when the gateway lacks
-   it; or, when the provider exists, updates it with ``--wait``;
-7. prints what it did and the provider's revision, as JSON.
+7. creates ``ss-mcp-<server>`` from a profile it generates for the server (``profile``:
+   each key ``auth_style: header`` with its header, or ``bearer`` in ``Authorization``; no
+   endpoints, D57), imported after ``lint`` when the gateway lacks it; or updates the
+   provider that exists with ``--wait``. One that fails may have taken all the same (an
+   update whose wait times out on one stuck sandbox): the gateway's listing tells, by the
+   provider made or its revision moved;
+8. prints what it did and the provider's revision, as JSON.
 
 It exits ``REFUSED`` when the credential itself cannot be applied (``RefusedError``: steps
-3 to 5, and a provider that exists for other headers), which the registrar reports
-``failed``, and ``WAIT`` for anything else, such as a gateway that does not answer or a key
-file the operator must mend, which leaves the credential pending, tried at the next poll.
+2, 5 and 6, a provider that exists for another shape, a key named by two headers), which
+the registrar reports ``failed``; ``TRIED`` when the command that got the values failed and
+did not take, which the registrar tries a few times; and ``WAIT`` for anything else, such
+as a gateway that does not answer or a key file the operator must mend, which leaves the
+credential pending.
 
 The values reach one child only, ``openshell provider create`` or ``update``, through that
 child's environment, as ``access_provider.register`` gives them; nothing that child says
@@ -54,6 +62,7 @@ from typing import Final, cast
 
 import yaml
 
+from sandbox_science.contracts.managed_connectors import reserved_key
 from sandbox_science.contracts.sealing import (
     PendingCredential,
     RegistrarKey,
@@ -71,21 +80,25 @@ from .access_provider import (
     provider_names,
 )
 
-RESERVED: Final = (
-    "LD_", "DYLD_", "PYTHON", "OPENSHELL", "SSL", "RUST", "GLIBC", "MALLOC", "LANG", "LC_",
-    "TZ", "TMP", "TEMP", "PATH", "HOME", "USER", "LOGNAME", "SHELL", "XDG_", "KUBE", "HTTP",
-    "NO_PROXY", "ALL_PROXY", "GRPC", "CURL", "GIT_", "IFS", "ENV", "BASH", "PS4", "TERM",
-    "OPENSSL", "NSS", "GCONV", "LOCPATH", "NLSPATH", "HOSTALIASES", "RES_OPTIONS",
-    "LOCALDOMAIN", "GODEBUG",
-)  # fmt: skip
-"""Prefixes of the variables a provider key may not be: they change how a program runs,
-where it connects or what it writes (``SSLKEYLOGFILE``, ``RUST_LOG``, ``HTTPS_PROXY``)."""
 _STDIN_BYTES: Final = 256 * 1024
 REFUSED: Final = 1
 """The exit status of a credential that cannot be applied: ``failed`` until set again."""
 WAIT: Final = 3
-"""The exit status of trouble that is not the credential's: it stays pending."""
+"""The exit status of trouble that is not the credential's, met before any command got its
+values: it stays pending."""
+TRIED: Final = 4
+"""The exit status of a ``provider create`` or ``update`` that got the values and failed,
+and did not take as far as the gateway's listing tells: the registrar tries it again a few
+times, then fails it, since each try puts the values in a command's environment and an
+update closes every attached sandbox's connections (CS-31)."""
+COMMANDS: Final = 7
+"""The OpenShell commands one credential takes at most, each within its own bound: the
+listing, the profiles', the lint, the import, the create or update, and two listings."""
 _KEY_BYTES: Final = 16 * 1024
+
+
+class TriedError(RegistrationError):
+    """The command that got the values failed, and nothing shows it took."""
 
 
 class RefusedError(RegistrationError):
@@ -159,7 +172,10 @@ def read_key(path: Path) -> RegistrarKey:
 
 
 def refused_key(key: str, environment: Mapping[str, str]) -> bool:
-    return key in environment or key.startswith(RESERVED)
+    """A key the values may not reach a command under: one that names a variable that
+    changes how a program runs (``reserved_key``, which the records refuse too) or one of
+    this process's own environment."""
+    return key in environment or reserved_key(key)
 
 
 def revision_of(listing: object, provider: str) -> str | None:
@@ -186,7 +202,7 @@ def revision_of(listing: object, provider: str) -> str | None:
     return None
 
 
-def _type_of(listing: object, provider: str) -> str | None:
+def type_of(listing: object, provider: str) -> str | None:
     found = cast(dict[str, object], listing) if isinstance(listing, dict) else {}
     items = found.get("providers")
     for item in cast(list[object], items) if isinstance(items, list) else []:
@@ -199,14 +215,31 @@ def _type_of(listing: object, provider: str) -> str | None:
 def register(
     job: PendingCredential, key_file: Path, *, cli: str, attachable: Sequence[str]
 ) -> dict[str, object]:
-    """Put ``job``'s values into its provider; what was done."""
+    """Put ``job``'s values into its provider; what was done. Nothing is opened while the
+    gateway does not answer, or for a provider the operator has not registered."""
     environment = dict(os.environ)
     check_environment(environment)
     openshell = OpenShell(check_cli(cli))
-    if job.provider != f"ss-mcp-{job.server}" and job.provider not in attachable:
+    own = job.provider == f"ss-mcp-{job.server}"
+    if not own and job.provider not in attachable:
         raise RefusedError(
             f"the provider {job.provider} is neither ss-mcp-{job.server} nor one the "
             "owner's configuration lets it attach"
+        )
+    listing = openshell.json("provider", "list")
+    exists = job.provider in provider_names(listing)
+    if not own and not exists:
+        # An adopted provider is the operator's (MC-50): the registrar updates it, never
+        # makes it.
+        raise RegistrationError(
+            f"the operator's provider {job.provider} does not exist: the operator registers "
+            "it, and its credential waits until then"
+        )
+    held, wanted = type_of(listing, job.provider), provider_type(job)
+    if own and exists and held not in (None, wanted):
+        raise RefusedError(
+            f"the provider {job.provider} exists for other headers: withdraw the credential, "
+            "wait for its provider's deletion, then set it again"
         )
     key = read_key(key_file)
     try:
@@ -216,18 +249,12 @@ def register(
     if refused := sorted(name for name in values if refused_key(name, environment)):
         raise RefusedError(
             f"{', '.join(refused)} cannot be a provider key: it names a variable that changes "
-            "how a program runs"
+            "how a program runs, or one of the registrar's own environment"
         )
     credentials = [option for name in sorted(values) for option in ("--credential", name)]
-    listing = openshell.json("provider", "list")
-    if job.provider in provider_names(listing):
-        wanted, held = provider_type(job), _type_of(listing, job.provider)
-        if job.provider == f"ss-mcp-{job.server}" and held not in (None, wanted):
-            raise RefusedError(
-                f"the provider {job.provider} exists for other headers: withdraw the "
-                "credential, wait for its provider's deletion, then set it again"
-            )
-        openshell.registered(["provider", "update", job.provider, *credentials, "--wait"], values)
+    before = revision_of(listing, job.provider)
+    if exists:
+        command = ["provider", "update", job.provider, *credentials, "--wait"]
         action = "updated"
     else:
         generated = profile(job)
@@ -237,13 +264,30 @@ def register(
                 path.write_text(yaml.safe_dump(generated, sort_keys=False), encoding="utf-8")
                 openshell.checked("provider", "profile", "lint", "-f", str(path))
                 openshell.checked("provider", "profile", "import", "-f", str(path))
-        kind = str(generated["id"])
-        openshell.registered(
-            ["provider", "create", "--name", job.provider, "--type", kind, *credentials], values
-        )
+        command = ["provider", "create", "--name", job.provider, "--type", wanted, *credentials]
         action = "created"
+    warning = None
+    try:
+        openshell.registered(command, values)
+    except RegistrationError as error:
+        # It may have taken all the same, as an update --wait that times out on one stuck
+        # sandbox has: the gateway's listing tells. A listing that does not answer tells
+        # nothing, and the values went to a command: a try all the same.
+        try:
+            after = openshell.json("provider", "list")
+        except RegistrationError:
+            raise TriedError(f"{error}; the listing after it did not answer") from None
+        took = (
+            job.provider in provider_names(after)
+            if action == "created"
+            else None not in (before, revision_of(after, job.provider))
+            and revision_of(after, job.provider) != before
+        )
+        if not took:
+            raise TriedError(str(error)) from None
+        warning = f"it took, though: {error}"
     revision = revision_of(openshell.json("provider", "list"), job.provider)
-    return {"action": action, "provider": job.provider, "revision": revision}
+    return {"action": action, "provider": job.provider, "revision": revision, "warning": warning}
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -268,6 +312,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     except RefusedError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return REFUSED
+    except TriedError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return TRIED
     except RegistrationError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return WAIT

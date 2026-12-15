@@ -97,3 +97,37 @@ async def test_an_admins_sealed_credential_is_stored_and_a_members_refused(
     assert VALUE not in logged
     assert envelope.sealed not in logged
     control.close()
+
+
+async def test_without_an_admin_group_the_app_sets_no_credential(
+    aiohttp_client: ClientFactory, state_dir: Path, static_dir: Path
+) -> None:
+    """A note of the review of M3 (D104): with no admin group every user is an admin, so
+    the app sets no credential at all, and says the operator's CLI does; the key is still
+    every user's to read."""
+    key = sealing.generate("research/atlas-test")
+    control = ControlStore(store_path(state_dir))
+    records = ManagedRecords(control)
+    records.add(Actor(way="cli", name="andy"), "server", "notes", NOTES)
+    record_key(state_dir, sealing.public(key))
+    client = await aiohttp_client(
+        create_app(ProjectStore(state_dir, readonly=True), static_dir, login_token=TOKEN)
+    )
+    assert (
+        await client.get("/login", params={"token": TOKEN}, allow_redirects=False)
+    ).status == 303
+    origin = {"Origin": str(client.make_url("/")).rstrip("/")}
+    assert (await client.get("/api/v0/managed/key", headers=origin)).status == 200
+    bound = sealing.Bound(
+        deployment=key.deployment, server="notes", write=sealing.new_write(),
+        provider="ss-mcp-notes", headers=NOTES.headers,
+    )  # fmt: skip
+    envelope = sealing.seal(sealing.public(key), bound, {"NOTES_TOKEN": VALUE})
+    body = {"expected": 0, "envelope": envelope.model_dump(mode="json")}
+    refused = await client.post(
+        "/api/v0/managed/servers/notes/credential", json=body, headers=origin
+    )
+    assert refused.status == 403
+    assert "needs an admin group" in (await refused.json())["error"]["message"]
+    assert pending(records).pending == ()
+    control.close()

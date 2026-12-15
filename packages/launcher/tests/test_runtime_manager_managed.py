@@ -14,7 +14,8 @@ an admin's change of the records, and a worker that answers each project's fence
 - MC-28: with every slot held, another connector project waits, its servers
   ``awaiting_slot``, and is made once a slot frees;
 - F5, the manager as the registrar (MC-20, CS-31): a credential set again updates the
-  server's provider, and each connector serving it is attached again in its sandbox;
+  server's provider, and each connector that attaches the provider, whichever server it
+  serves (MC-50), is attached again in its sandbox;
 - F13 (MC-45): a server served to two projects is removed: each connector is fenced and
   replaced without it, and only once no connector sandbox made with it is left is its
   provider, the registrar's, deleted.
@@ -40,7 +41,7 @@ from sandbox_science.launcher.runtime_owner import Owned
 from sandbox_science.launcher.state import private_dir
 
 from .test_connector_owner import Worker, bound_to
-from .test_direct_mcp import ROOT
+from .test_direct_mcp import LATTICE, ROOT
 from .test_runtime_manager import Site, eventually, serving
 from .test_runtime_manager import site as site
 from .test_runtime_manager_connectors import (
@@ -422,8 +423,9 @@ async def test_a_dropped_projects_connector_stays_held_until_its_fence_is_made(
 VALUE = "test-secret-rotated-client-id-0123456789"
 
 
-def registrar(site: Site) -> tuple[sealing.RegistrarKey, dict[str, Any]]:
-    """The registrar's key, in a private file, and the connectors' settings naming it."""
+def registrar(site: Site) -> tuple[sealing.SealingKey, dict[str, Any]]:
+    """The public half of the registrar's key, made in a private file, and the connectors'
+    settings naming that file."""
     key_file = private_dir(site.tmp_path / "sealing") / "registrar.json"
     key = make_key(key_file, "research/atlas-test")
     settings = connector_settings(site)["connectors"] | {"sealing_key_file": str(key_file)}
@@ -454,7 +456,7 @@ async def test_a_credential_set_again_updates_the_provider_and_attaches_its_conn
             deployment=key.deployment, server=SERVER, write=sealing.new_write(),
             provider=SERVER, headers=headers,
         )  # fmt: skip
-        envelope = sealing.seal(sealing.public(key), bound, {"CF_ACCESS_CLIENT_ID": VALUE})
+        envelope = sealing.seal(key, bound, {"CF_ACCESS_CLIENT_ID": VALUE})
         job = sealing.PendingCredential(
             server=SERVER, write=bound.write, provider=SERVER, headers=headers, envelope=envelope
         )
@@ -476,6 +478,59 @@ async def test_a_credential_set_again_updates_the_provider_and_attaches_its_conn
     assert VALUE not in json.dumps(site.status())
 
 
+async def test_an_update_attaches_again_each_connector_that_attaches_the_provider(
+    site: Site,
+) -> None:
+    """MC-50 with CS-31: servers may adopt one provider, and its update closes the
+    connections of each sandbox that attaches it, whichever server that serves. A
+    credential set for a server no project is given updates the provider it adopts, and
+    crypto's connector, which serves another server adopting it, is attached again."""
+    policy = (
+        (ROOT / "examples/policy.yaml")
+        .read_text()
+        .replace(f"    {SERVER}:\n      url:", "    mirror:\n      url:")
+        .replace(f"      classification: {SERVER}\n", "")
+    )
+    site.set_fake(providers=[SERVER])
+    headers = {"CF-Access-Client-Id": "CF_ACCESS_CLIENT_ID"}
+    site.control.managed = {
+        "revision": 1,
+        "servers": {
+            "mirror": {"headers": headers, "provider": SERVER},
+            "second": {"headers": headers, "provider": SERVER},
+        },
+        "projects": {"crypto": ["mirror"]},
+    }
+    key, connectors_ = registrar(site)
+    found = Worker({"crypto": policy.encode(), "lattice": LATTICE.encode()})
+    held = manager(site, found, connectors=connectors_)
+    async with serving(held):
+        assert await site.ask(held, "bootstrap") is None
+        await eventually(lambda: connected(site, "crypto"), describe="crypto's connector")
+        (sandbox,) = of(site, "crypto")
+        issued = len(site.control.connector_issues["crypto"])
+        bound = sealing.Bound(
+            deployment=key.deployment, server="second", write=sealing.new_write(),
+            provider=SERVER, headers=headers,
+        )  # fmt: skip
+        envelope = sealing.seal(key, bound, {"CF_ACCESS_CLIENT_ID": VALUE})
+        job = sealing.PendingCredential(
+            server="second", write=bound.write, provider=SERVER, headers=headers, envelope=envelope
+        )
+        assert site.control.credentials is not None
+        site.control.credentials["pending"] = [job.model_dump(mode="json")]
+        await eventually(lambda: site.control.credential_reports, describe="the outcome")
+        ((server, said),) = site.control.credential_reports
+        assert (server, said["state"]) == ("second", "applied")
+        await eventually(
+            lambda: (
+                len(site.control.connector_issues["crypto"]) > issued and connected(site, "crypto")
+            ),
+            describe="crypto's connector attached again",
+        )
+        assert of(site, "crypto") == [sandbox]
+
+
 async def test_a_removed_servers_provider_goes_after_every_connector_made_with_it(
     site: Site,
 ) -> None:
@@ -488,7 +543,8 @@ async def test_a_removed_servers_provider_goes_after_every_connector_made_with_i
         .read_text()
         .replace(f"${{provider:{SERVER}.", f"${{provider:{provider}.")
     )
-    site.set_fake(providers=[provider])
+    # Made by the registrar from a profile it generated: one it deletes.
+    site.set_fake(providers=[provider], provider_types={provider: "ss-mcp-" + "0a" * 12})
     credentials = {"CF-Access-Client-Id": "CF_ACCESS_CLIENT_ID"}
     site.control.managed = {
         "revision": 1,

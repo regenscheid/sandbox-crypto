@@ -11,13 +11,22 @@ which WebCrypto offers as well as the ``cryptography`` package:
   registrar's, each 65 bytes uncompressed, info = ``LABEL``), 32 bytes;
 - ``sealed`` = AES-256-GCM(the key, ``nonce``, 12 random bytes, the plaintext, the
   associated data), its 16-byte tag at its end;
-- the plaintext is the JSON object of each provider key and its value;
+- the plaintext is the JSON object of each provider key and its value, with no spaces, as
+  UTF-8, at most ``MAX_PLAINTEXT`` bytes: the bytes JavaScript's ``JSON.stringify`` and
+  ``TextEncoder`` make of it, which the registrar counts again when it opens one (the order
+  of its keys does not matter);
 - the associated data (``Bound.associated_data``) is ``{"deployment", "headers", "key",
   "provider", "scheme", "server", "version", "write"}`` as JSON with its keys sorted, no
   spaces and ASCII only, ``headers`` the list of ``[header, key]`` pairs sorted by header.
   So an envelope opens only for the deployment, the sealing key, the server, the
   credential's write ID, the provider and the headers it was sealed for: moved to another
   server, or offered as another write, it does not open.
+
+For the browser's WebCrypto (lane M6), which must make the same bytes (a test pins them):
+the associated data's keys in exactly this sorted order, ``"scheme": null`` when there is
+none (never left out), the headers sorted by code unit (JavaScript's default ``sort()``,
+never ``localeCompare``; header names are ASCII), and the sealing key's ID computed as the
+SHA-256 of the decoded point, never taken from the ``id`` the workspace serves with it.
 
 Every binary field is base64url without padding. The registrar's key pair is made by
 ``generate``: the private half is the registrar's alone (``RegistrarKey``, a file), the
@@ -58,9 +67,11 @@ LABEL: Final = b"sandbox-science managed credential v1"
 MAX_VALUE: Final = 8192
 """A credential value's characters, at most."""
 MAX_KEYS: Final = 16
-MAX_SEALED: Final = 48 * 1024
-"""An envelope's ``sealed`` field, base64url characters at most: 16 values, their keys and
-the JSON around them, sealed, fit within it."""
+MAX_PLAINTEXT: Final = 32 * 1024
+"""The plaintext's bytes, at most: the values with their keys as UTF-8 JSON, together."""
+MAX_SEALED: Final = -(-(MAX_PLAINTEXT + 16) * 4 // 3)
+"""An envelope's ``sealed`` field, base64url characters at most: the largest plaintext and
+its 16-byte tag."""
 _POINT: Final = 65
 """An uncompressed P-256 point's bytes."""
 
@@ -183,7 +194,8 @@ def new_write() -> str:
 
 def checked_values(values: Mapping[str, object], keys: tuple[str, ...]) -> dict[str, str]:
     """``values``, once each of ``keys`` has one and nothing else does, each printable and
-    of at most ``MAX_VALUE`` characters."""
+    of at most ``MAX_VALUE`` characters, and all of them, as ``plaintext`` makes them, at
+    most ``MAX_PLAINTEXT`` bytes."""
     if sorted(values) != list(keys):
         raise SealingError(f"the values are not exactly those of {', '.join(keys)}")
     found: dict[str, str] = {}
@@ -193,7 +205,17 @@ def checked_values(values: Mapping[str, object], keys: tuple[str, ...]) -> dict[
         if not value.isprintable():
             raise SealingError(f"{key}'s value has a control character")
         found[key] = value
+    if len(plaintext(found)) > MAX_PLAINTEXT:
+        raise SealingError(f"the values are over {MAX_PLAINTEXT} bytes together, as UTF-8 JSON")
     return found
+
+
+def plaintext(values: Mapping[str, str]) -> bytes:
+    """What is sealed: the values by key as JSON with no spaces, its keys sorted, as UTF-8
+    (a character outside ASCII as its own bytes, not escaped), as the browser's
+    ``JSON.stringify`` makes it, so that a plaintext the browser bounds opens here."""
+    found = json.dumps(values, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return found.encode("utf-8")
 
 
 def generate(deployment: str) -> RegistrarKey:
@@ -230,7 +252,7 @@ def seal(key: SealingKey, bound: Bound, values: Mapping[str, str]) -> Envelope:
 
     if key.deployment != bound.deployment:
         raise SealingError(f"the key is {key.deployment}'s, not {bound.deployment}'s")
-    plaintext = json.dumps(checked_values(values, bound.keys()), sort_keys=True).encode()
+    sealed_values = plaintext(checked_values(values, bound.keys()))
     recipient = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), decoded(key.key))
     own = ec.generate_private_key(ec.SECP256R1())
     point = own.public_key().public_bytes(
@@ -238,7 +260,7 @@ def seal(key: SealingKey, bound: Bound, values: Mapping[str, str]) -> Envelope:
     )
     aes = _key(own.exchange(ec.ECDH(), recipient), point, decoded(key.key))
     nonce = os.urandom(12)
-    sealed = AESGCM(aes).encrypt(nonce, plaintext, bound.associated_data(key.id))
+    sealed = AESGCM(aes).encrypt(nonce, sealed_values, bound.associated_data(key.id))
     return Envelope(
         key=key.id,
         write=bound.write,
@@ -269,7 +291,7 @@ def unseal(key: RegistrarKey, envelope: Envelope, bound: Bound) -> dict[str, str
     shared = _private(key).exchange(ec.ECDH(), sender)
     aes = _key(shared, decoded(envelope.ephemeral), decoded(mine.key))
     try:
-        plaintext = AESGCM(aes).decrypt(
+        opened = AESGCM(aes).decrypt(
             decoded(envelope.nonce), decoded(envelope.sealed), bound.associated_data(mine.id)
         )
     except InvalidTag:
@@ -277,7 +299,7 @@ def unseal(key: RegistrarKey, envelope: Envelope, bound: Bound) -> dict[str, str
             "it does not open for this deployment, server, write, provider and headers"
         ) from None
     try:
-        found = json.loads(plaintext)
+        found = json.loads(opened)
     except ValueError:
         raise SealingError("what it holds is not a JSON object") from None
     if not isinstance(found, dict):
@@ -341,8 +363,9 @@ class PendingCredential(Contract):
 
 
 class RemovedProvider(Contract):
-    """A provider the registrar put a value into whose credential is gone, withdrawn or
-    removed with its server: deleted once no connector sandbox attaches it (MC-45)."""
+    """A provider of the registrar's, ``ss-mcp-<server>``, that may hold a value and that
+    no server uses now: its credential withdrawn, removed with its server, or the server
+    moved to an adopted provider. Deleted once no connector sandbox attaches it (MC-45)."""
 
     server: ServerName
     provider: ProviderName
@@ -357,10 +380,11 @@ class ManagedCredentials(Contract):
 
 class CredentialReport(Contract):
     """``POST /managed/credentials/{server}``: the registrar's outcome (MC-20). ``applied``
-    and ``failed`` name the write they are of; ``deleted`` the provider of a credential
-    that is gone. A reason names no value (MC-22)."""
+    and ``failed`` name the write they are of, and ``waiting`` a write not applied yet and
+    why; ``deleted`` the provider of the registrar's that no server uses now. A reason names
+    no value (MC-22)."""
 
-    state: Literal["applied", "failed", "deleted"]
+    state: Literal["applied", "failed", "waiting", "deleted"]
     provider: ProviderName
     write: WriteId | None = None
     revision: Annotated[str, StringConstraints(pattern=r"^[\x21-\x7e]{1,128}$")] | None = None

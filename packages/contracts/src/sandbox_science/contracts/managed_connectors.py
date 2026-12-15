@@ -58,10 +58,44 @@ HEADER_NAME: Final = r"[A-Za-z0-9-]{1,128}"
 PROVIDER_KEY: Final = r"[A-Z][A-Z0-9_]{0,127}"
 """A provider's key, as the policy's placeholders name it (``${provider:NAME.KEY}``)."""
 
+RESERVED_KEYS: Final = frozenset(
+    {"PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "TZ", "TMPDIR", "TEMP", "TMP", "IFS",
+     "ENV", "PS4", "PWD", "CDPATH", "LANG", "LANGUAGE", "NO_PROXY", "ALL_PROXY", "HOSTALIASES",
+     "RES_OPTIONS", "LOCALDOMAIN", "LOCPATH", "NLSPATH", "GCONV_PATH", "GODEBUG",
+     "SSLKEYLOGFILE", "MALLOC_CONF"}
+)  # fmt: skip
+RESERVED_KEY_PREFIXES: Final = (
+    "LD_", "DYLD_", "PYTHON", "OPENSHELL", "SSL_", "OPENSSL_", "NSS_", "RUST_", "CARGO_",
+    "GLIBC_", "MALLOC_", "MIMALLOC_", "JEMALLOC_", "TCMALLOC_", "LC_", "XDG_", "KUBE", "HTTP_",
+    "HTTPS_", "FTP_", "GRPC_", "CURL_", "GIT_", "BASH_", "OTEL_", "TOKIO_", "SYSTEMD_", "DBUS_",
+)  # fmt: skip
+"""Provider keys no record takes: the registrar gives each value to ``openshell provider
+create`` or ``update`` as a variable of its key's name, and these are variables that change
+how a program runs, where it connects or what it writes (``LD_PRELOAD``, ``SSLKEYLOGFILE``,
+``HTTPS_PROXY``, ``RUST_LOG``, ``OTEL_EXPORTER_OTLP_ENDPOINT``). A denylist: the registrar
+also refuses a key that names a variable of its own environment."""
+
+
+def reserved_key(key: str) -> bool:
+    """Whether ``key`` names a variable that changes how a program runs."""
+    return key in RESERVED_KEYS or key.startswith(RESERVED_KEY_PREFIXES)
+
+
+def _unreserved(key: str) -> str:
+    if reserved_key(key):
+        raise ValueError(
+            "a provider key may not name a variable that changes how a program runs, such as "
+            "LD_*, PATH, HTTPS_PROXY or SSLKEYLOGFILE"
+        )
+    return key
+
+
 ServerName = Annotated[str, StringConstraints(pattern=rf"^{SERVER_NAME}$")]
 ProviderName = Annotated[str, StringConstraints(pattern=rf"^{PROVIDER_NAME}$")]
 HeaderName = Annotated[str, StringConstraints(pattern=rf"^{HEADER_NAME}$")]
-ProviderKey = Annotated[str, StringConstraints(pattern=rf"^{PROVIDER_KEY}$")]
+ProviderKey = Annotated[
+    str, StringConstraints(pattern=rf"^{PROVIDER_KEY}$"), AfterValidator(_unreserved)
+]
 Scheme = Annotated[str, StringConstraints(pattern=r"^[A-Za-z][A-Za-z0-9-]{0,31}$")]
 """A bearer server's scheme, such as ``Bearer``, which its client sends before the
 placeholder (MC-24)."""

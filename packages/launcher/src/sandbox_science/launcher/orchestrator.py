@@ -272,10 +272,10 @@ def prepare(config: LauncherConfig, layout: Layout) -> tuple[Path, Path]:
         write_private(fence, ensure_token(layout.token(parts.FENCE_CALLER)) + "\n")
         host["fence_token_sha256_file"] = str(fence)
         host["approval_commands"] = approval_commands(config, layout)
-        # The registrar's key pair, made once (MC-19): control gets its public half.
-        key = sealing_key_file(layout)
-        registrar.make_key(key, f"host-{secrets.token_hex(8)}")
-        host["sealing"] = registrar.public_key(key)
+        # The registrar's key pair, made once (MC-19): control gets its public half, the
+        # only half this process reads.
+        made = registrar.make_key(sealing_key_file(layout), f"host-{secrets.token_hex(8)}")
+        host["sealing"] = made.model_dump(mode="json")
     aliases = tuple(
         dict.fromkeys(
             alias

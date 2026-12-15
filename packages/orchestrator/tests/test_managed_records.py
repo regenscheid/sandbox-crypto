@@ -348,6 +348,7 @@ def test_the_stored_rows_hold_exactly_their_columns_and_a_credential_its_key_nam
             ("write", "sealed_to", "digest", "set_by", "set_at", "applied_at", "provider",
              "revision", "reason"),
         ),
+        "inherited": False,
     }  # fmt: skip
 
 

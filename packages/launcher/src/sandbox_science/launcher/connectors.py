@@ -1119,27 +1119,28 @@ class ConnectorOwner:
                 )
         return tuple(provider for provider in egress.providers if provider in named)
 
-    def attaching(self, server: str) -> bool:
-        """Whether a connector sandbox this ``up`` records may attach ``server``'s
-        provider (MC-45): its held connector or a retiring one that serves the server, or
-        one recorded that it holds no connector of, which may."""
+    def attaching(self, provider: str) -> bool:
+        """Whether a connector sandbox this ``up`` records may attach ``provider`` (MC-45):
+        its held connector or a retiring one whose endpoints bind it, or one recorded that it
+        holds no connector of, which may."""
         for project in self.projects:
             records = root(self.layout) / project / "records"
             held = self.held.get(project)
             for record in sorted(records.glob("*.json")) if records.is_dir() else ():
                 made = held if held is not None and held.record == record else None
                 made = made or self.retiring_held.get(record)
-                if made is None or server in made.compiled.egress.servers:
+                if made is None or provider in made.compiled.egress.providers:
                     return True
         return False
 
-    async def reattach(self, server: str) -> None:
-        """Each held connector that serves ``server`` attached again after its provider's
-        update, which closed its connections (CS-31): its new process takes the new value."""
+    async def reattach(self, provider: str) -> None:
+        """Each held connector whose endpoints bind ``provider`` attached again after its
+        update, which closed its connections (CS-31), whichever server it is for: its new
+        process takes the new value."""
         for project in self.projects:
             async with self.locks[project]:
                 held = self.held.get(project)
-                if held is None or server not in held.compiled.egress.servers:
+                if held is None or provider not in held.compiled.egress.providers:
                     continue
                 try:
                     await self._attach(project, held)

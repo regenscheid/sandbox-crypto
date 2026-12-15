@@ -75,6 +75,7 @@ _ROW: Final = (
     "SELECT kind,name,revision,owner,status,body,detached_from,changed FROM managed_records"
 )
 
+_SECURE_DELETE: Final = {0: "OFF", 1: "ON", 2: "FAST"}
 _HELD: ContextVar[list[tuple[object, ...]] | None] = ContextVar("managed_log", default=None)
 """The log lines of the change being made, which are logged once it commits."""
 _TOLERANT: ContextVar[bool] = ContextVar("managed_tolerant", default=False)
@@ -249,10 +250,12 @@ class ManagedRecords:
         kind: Kind | None,
         name: str,
         action: Callable[[sqlite3.Connection], T],
+        refusal: Mapping[str, object] | None = None,
     ) -> T:
         """Make ``action``'s change in one transaction, once ``actor`` may change records
         at all, its log lines logged once it commits; a refusal by a check is an event of
-        its own (MC-43)."""
+        its own (MC-43), with ``refusal`` beside its reason (who asked for it, when that is
+        not ``actor``)."""
         try:
             authorized(actor)
             with held() as lines:
@@ -269,7 +272,8 @@ class ManagedRecords:
                 # its event fits.
                 said = error.message
                 reason: dict[str, object] = {
-                    "reason": said if len(said) <= _REASON else f"{said[:_REASON]}…"
+                    "reason": said if len(said) <= _REASON else f"{said[:_REASON]}…",
+                    **(refusal or {}),
                 }
                 with self.control.write() as tx:
                     event(tx.sql, actor, operation, kind, name, 0, 0, reason, "refused")
@@ -304,6 +308,8 @@ def put(
         )
     if not isinstance(body, BODIES[kind]):
         raise ControlError(INVALID_REQUEST, f"not a {kind}'s body")
+    if isinstance(body, Server):
+        _adoption(db, actor, name, body, found if live else None)
     if len(_json(body).encode()) > MAX_BODY:
         raise ControlError(INVALID_REQUEST, f"a {kind} is at most {MAX_BODY} bytes as JSON")
     if not live and kind in _COUNTED:
@@ -326,6 +332,42 @@ def put(
     detached = None if adopt else found.detached_from
     keep = found.status if live else "active"
     return _store(db, actor, operation, found, actor.owner, keep, body, detached, note)
+
+
+def _adoption(
+    db: sqlite3.Connection,
+    actor: Actor,
+    name: str,
+    body: Server,
+    found: Record | None,
+) -> None:
+    """Who may name a server's adopted provider (MC-50): the operator's provider, which
+    the registrar would write a value into. The app names none, changes none and drops
+    none: a server the app adds gets ``ss-mcp-<name>``. And a record the app and the CLI
+    own (``interactive``) may not newly name a provider a record of another owner, a
+    file's, adopts, so that no interactive record writes a file's provider."""
+    before = getattr(found.body, "provider", None) if found is not None else None
+    if body.provider == before:
+        return
+    if actor.way == "app":
+        raise ControlError(
+            POLICY_DENIED,
+            "a server's adopted provider is the operator's (MC-50): the CLI or a file names, "
+            "changes or drops it; a server the app adds gets ss-mcp-<name>",
+        )
+    if body.provider is None or actor.owner != INTERACTIVE:
+        return  # dropped, or a file's record: the record ``put`` makes is its owner's
+    for other, held_by in db.execute(
+        "SELECT name, owner FROM managed_records WHERE kind='server' AND status!='removed' "
+        "AND name!=? AND json_extract(body, '$.provider')=?",
+        (name, body.provider),
+    ).fetchall():
+        if held_by != INTERACTIVE:
+            raise ControlError(
+                CONFLICT,
+                f"the provider {body.provider} is adopted by server {other}, owned by "
+                f"{held_by}: an interactive server may not name it",
+            )
 
 
 def status(
@@ -439,11 +481,19 @@ def kept_as(
 
 
 def clear_envelopes(db: sqlite3.Connection, server: str) -> None:
-    """Clear ``server``'s envelope pending, if any: its row, and so its write ID, is kept."""
-    db.execute(
-        "UPDATE managed_envelopes SET envelope=NULL WHERE server=? AND envelope IS NOT NULL",
-        (server,),
-    )
+    """Clear ``server``'s envelope pending, if any: its row, and so its write ID, is kept.
+    SQLite overwrites what it clears with zeros (``secure_delete``), so that its ciphertext
+    stays in no free page of the file, though its earlier page may stay in the write-ahead
+    log until the next checkpoint."""
+    (was,) = db.execute("PRAGMA secure_delete").fetchone()
+    db.execute("PRAGMA secure_delete=ON")
+    try:
+        db.execute(
+            "UPDATE managed_envelopes SET envelope=NULL WHERE server=? AND envelope IS NOT NULL",
+            (server,),
+        )
+    finally:
+        db.execute(f"PRAGMA secure_delete={_SECURE_DELETE.get(int(was), 'OFF')}")
 
 
 def row(db: sqlite3.Connection, kind: str, name: str) -> Record | None:

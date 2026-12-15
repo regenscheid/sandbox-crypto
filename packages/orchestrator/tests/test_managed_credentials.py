@@ -233,6 +233,10 @@ def test_a_rotation_keeps_the_server_served_and_a_failure_keeps_the_last_value(
     envelope = seal(records, "research", {"CLIENT_ID": "id", "CLIENT_SECRET": VALUE})
     set_sealed(records, OPERATOR, "research", envelope, expected=1)
     assert records.record("server", "research").state != "awaiting_credential"
+    inheriting = records.record("credential", "research").body
+    assert isinstance(inheriting, Credential)
+    # Nothing was applied: the operator's value is what the provider holds meanwhile.
+    assert (inheriting.applied_at, inheriting.inherited) == (None, True)
     # Made the operator's again, what is pending is cleared: no one will open it.
     records.change(OPERATOR, "credential", "research", external, expected=2)
     assert [job.server for job in pending(records).pending] == []
@@ -265,7 +269,7 @@ def test_a_removal_clears_what_is_pending_and_lists_the_registrars_provider_to_d
     (removal,) = [e for e in records.events(kind="server") if e.operation == "remove"]
     with pytest.raises(ControlError, match="has no undo"):
         records.undo(ADMIN, removal.event)
-    with pytest.raises(ControlError, match="no removed credential's provider"):
+    with pytest.raises(ControlError, match="no provider of the registrar's to delete"):
         report(records, "notes", CredentialReport(state="deleted", provider="ss-mcp-other"))
     report(records, "notes", CredentialReport(state="deleted", provider="ss-mcp-notes"))
     assert pending(records).removed == ()
@@ -274,7 +278,7 @@ def test_a_removal_clears_what_is_pending_and_lists_the_registrars_provider_to_d
         for e in records.events(kind="credential")
         if (e.operation, e.outcome) == ("deleted", "done")
     ]
-    assert deleted.actor.name == "alice"
+    assert (deleted.actor.name, deleted.detail["by"]) == ("alice", "registrar")
     assert removed.status == "removed"
     # Withdrawn alone, a credential's envelope pending is cleared too.
     set_sealed(
@@ -309,9 +313,17 @@ def test_the_store_keeps_each_write_id_and_only_ever_clears_an_envelope(
         ):
             with pytest.raises(sqlite3.IntegrityError):
                 db.execute(statement)
+        # A second envelope pending for the server, even one that would replace the first
+        # through the one-pending index, never deletes it (a note of the review of M3).
+        row = ("b" * 32, "notes", "0" * 64, "1" * 64, "{}", "t")
+        for verb in ("INSERT", "INSERT OR REPLACE"):
+            with pytest.raises(sqlite3.IntegrityError):
+                db.execute(f"{verb} INTO managed_envelopes VALUES(?,?,?,?,?,?)", row)
         db.execute("UPDATE managed_envelopes SET envelope=NULL")
         with pytest.raises(sqlite3.IntegrityError):
             db.execute("UPDATE managed_envelopes SET envelope='{}'")
+        with pytest.raises(sqlite3.IntegrityError):  # the registrar's provider is its server's
+            db.execute("INSERT INTO managed_providers VALUES('notes', 'crypto-research-mcp', 't')")
     finally:
         db.close()
 
@@ -434,3 +446,130 @@ async def test_the_registrars_routes_need_its_token_and_answer_no_value(
     logged = "\n".join(record.getMessage() for record in caplog.records)
     assert VALUE not in logged
     assert envelope.sealed not in logged
+
+
+def test_the_app_names_no_adopted_provider_and_sets_no_credential_of_one(
+    tmp_path: Path, records: ManagedRecords
+) -> None:
+    """H1 of the review of M3 (MC-8, MC-50): an adopted provider is the operator's, which
+    the registrar would write into: the app names none, changes none and sets the
+    credential of none; and no interactive record may newly name a provider a file's
+    record adopts, while several of one file's servers may share one."""
+    rogue = ACCESS.model_copy(update={"provider": "crypto-research-mcp"})
+    with pytest.raises(ControlError, match="adopted provider is the operator's"):
+        records.add(ADMIN, "server", "rogue", rogue)
+    with pytest.raises(ControlError, match="adopted provider is the operator's"):
+        records.change(ADMIN, "server", "research", rogue, expected=1)
+    records.change(OPERATOR, "server", "research", rogue, expected=1)
+    # Changing anything else of it, the provider kept, is the app's as before; dropping
+    # the provider is the operator's too.
+    records.change(ADMIN, "server", "research", rogue.model_copy(update={"about": "x"}), expected=2)
+    with pytest.raises(ControlError, match="adopted provider is the operator's"):
+        records.change(ADMIN, "server", "research", ACCESS, expected=3)
+    values = {"CLIENT_ID": "id", "CLIENT_SECRET": VALUE}
+    with pytest.raises(ControlError, match="is the operator's"):
+        set_sealed(records, ADMIN, "research", seal(records, "research", values), expected=0)
+    set_sealed(records, OPERATOR, "research", seal(records, "research", values), expected=0)
+    path = tmp_path / "site.toml"
+    path.write_text(
+        'label = "site"\n'
+        + "".join(
+            f'[servers.{name}]\nauth = "headers"\nprovider = "shared"\n'
+            'headers = { "X-Id" = "SHARED_ID" }\ncredential = "external"\n'
+            for name in ("first", "second")
+        )
+    )
+    found, digest = load(path)
+    apply(records, found, digest, by="operator")  # one file's servers share it
+    with pytest.raises(ControlError, match="adopted by server first, owned by file:site"):
+        records.add(OPERATOR, "server", "third", rogue.model_copy(update={"provider": "shared"}))
+    refused = [e for e in records.events(kind="server") if e.outcome == "refused"]
+    assert len(refused) == 4
+
+
+def test_a_provider_handed_out_is_listed_until_deleted_whatever_its_report_came_to(
+    tmp_path: Path, records: ManagedRecords
+) -> None:
+    """M2 of the review of M3: ``ss-mcp-<server>`` is recorded when an envelope for it is
+    handed to the registrar, before the registrar can write it, and listed for deletion
+    once no server uses it, until the registrar reports it deleted: after a report lost
+    and a withdrawal, and after the server moves to an adopted provider."""
+    set_sealed(records, ADMIN, "notes", seal(records, "notes", {"NOTES_TOKEN": VALUE}), expected=0)
+    assert [job.provider for job in pending(records).pending] == ["ss-mcp-notes"]
+    # Its report lost: control never hears that the registrar wrote it.
+    records.remove(ADMIN, "credential", "notes", expected=1)
+    (gone,) = pending(records).removed
+    assert (gone.server, gone.provider) == ("notes", "ss-mcp-notes")
+    report(records, "notes", CredentialReport(state="deleted", provider="ss-mcp-notes"))
+    assert pending(records).removed == ()
+    # Applied, then the server moved to an adopted provider: its own is no one's now.
+    set_sealed(records, ADMIN, "notes", seal(records, "notes", {"NOTES_TOKEN": VALUE}), expected=2)
+    applied(records, "notes")
+    assert pending(records).removed == ()
+    with pytest.raises(ControlError, match="no provider of the registrar's to delete"):
+        report(records, "notes", CredentialReport(state="deleted", provider="ss-mcp-notes"))
+    moved = NOTES.model_copy(update={"provider": "op"})
+    records.change(OPERATOR, "server", "notes", moved, expected=1)
+    (gone,) = pending(records).removed
+    assert gone.provider == "ss-mcp-notes"
+    report(records, "notes", CredentialReport(state="deleted", provider="ss-mcp-notes"))
+    assert pending(records).removed == ()
+
+
+def test_a_waiting_report_shows_why_on_the_record_and_a_refused_one_names_the_registrar(
+    tmp_path: Path, records: ManagedRecords
+) -> None:
+    """M3 and L5 of the review of M3: the registrar's ``waiting`` puts why on the pending
+    record, once for each new reason; a report control refuses is recorded as the
+    registrar's, never as the refused change of the person who set the credential."""
+    set_sealed(records, ADMIN, "notes", seal(records, "notes", {"NOTES_TOKEN": VALUE}), expected=0)
+    (job,) = pending(records).pending
+    said = CredentialReport(
+        state="waiting", provider=job.provider, write=job.write, reason="the gateway is away"
+    )
+    report(records, "notes", said)
+    report(records, "notes", said)
+    held = records.record("credential", "notes")
+    assert isinstance(held.body, Credential)
+    assert (held.state, held.body.reason, held.revision) == ("pending", "the gateway is away", 2)
+    stale = said.model_copy(update={"write": "0" * 32})
+    with pytest.raises(ControlError, match="not notes's credential pending"):
+        report(records, "notes", stale)
+    (refused,) = [e for e in records.events(kind="credential") if e.outcome == "refused"]
+    assert (refused.operation, refused.detail["by"]) == ("waiting", "registrar")
+
+
+def test_a_cleared_envelope_leaves_no_ciphertext_in_the_store_file(
+    tmp_path: Path, records: ManagedRecords
+) -> None:
+    """A note of the review of M3: what is cleared is overwritten (``secure_delete``), so
+    that the envelope's ciphertext is in no free page of the store once checkpointed. The
+    value is long enough that the shorter row written in the old one's place does not
+    cover it, as a short one's may."""
+    envelope = seal(records, "notes", {"NOTES_TOKEN": VALUE + "-" + "x" * 2000})
+    set_sealed(records, ADMIN, "notes", envelope, expected=0)
+    applied(records, "notes")
+    db = sqlite3.connect(store_path(tmp_path))
+    try:
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    finally:
+        db.close()
+    assert envelope.sealed[:64].encode() not in store_path(tmp_path).read_bytes()
+
+
+def test_a_credential_file_is_read_as_the_owners_file_is_and_no_name_is_repeated(
+    tmp_path: Path,
+) -> None:
+    """Notes and L4 of the review of M3: a comment after a value, unquoted or quoted, is no
+    part of it, as ``access_provider`` reads the owner's file; quotes that do not match are
+    refused; and what ``--from-env`` names is never repeated, since it may be the value."""
+    file = tmp_path / "values.env"
+    file.write_text("A=plain # the comment\nB = \"with # inside\"  # after\nC='x' trailing\n")
+    file.chmod(0o600)
+    with pytest.raises(ControlError, match="line 3, C: its quotes do not match"):
+        managed_credentials.from_file(file, ("A", "B"))
+    file.write_text('A=plain # the comment\nB = "with # inside"  # after\n')
+    assert managed_credentials.from_file(file, ("A", "B")) == {"A": "plain", "B": "with # inside"}
+    with pytest.raises(ControlError) as refused:
+        managed_credentials.from_environment({"A": "test-secret-sk/abc+123"}, ("A",), {})
+    assert "test-secret" not in refused.value.message

@@ -366,6 +366,7 @@ class RuntimeManager:
                 report=self.control.credential_report,
                 attaching=self.connectors.attaching,
                 reattach=self.connectors.reattach,
+                memory=self.root / "registrar-writes.json",
                 say=say,
                 clock=clock,
                 poll=connector_poll,

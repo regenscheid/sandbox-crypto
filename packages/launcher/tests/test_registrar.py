@@ -6,18 +6,28 @@ credentials the operator's CLI path seals:
 - F5: a pending envelope is opened in a process of its own, the provider created from a
   generated profile (each key in its header, no endpoint), the envelope cleared, the state
   ``applied`` with the provider's revision; set again, the provider is updated and each
-  connector serving it attached again; no value is in any output, journal or record;
+  connector that attaches it attached again; no value is in any output, journal or record;
 - an envelope offered as another server's, a provider the owner may not write, a key that
-  names a variable that changes how a program runs, and an envelope sealed to an earlier
-  key each fail, the provider untouched;
-- a removed server's provider is deleted only once no connector sandbox attaches it.
+  names a variable of the registrar's environment, an adopted provider the operator has not
+  registered, and an envelope sealed to an earlier key, each fail or wait, untouched;
+- an update that took though its command failed is applied; one that did not is tried a
+  few times, the record told why it waits, then failed; a process past its bound is killed
+  with every command it started;
+- a write from before the one last applied, as a restored store of control's gives again,
+  is refused; a report that was lost is made again, the provider left alone;
+- a provider of the registrar's that no server uses is deleted only once no connector
+  sandbox attaches it, and only if it is the registrar's: one item's trouble keeps no
+  other from going on.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Iterator
+import os
+import sys
+import time
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -25,11 +35,18 @@ import pytest
 import yaml
 
 from sandbox_science.contracts import sealing
-from sandbox_science.contracts.sealing import CredentialReport
+from sandbox_science.contracts.sealing import (
+    CredentialReport,
+    ManagedCredentials,
+    RegistrarKey,
+    RemovedProvider,
+)
+from sandbox_science.launcher import access_provider, sealed_provider
+from sandbox_science.launcher.config import LauncherError
 from sandbox_science.launcher.mcp import OpenShell
-from sandbox_science.launcher.registrar import Registrar, make_key
+from sandbox_science.launcher.registrar import TIMEOUT, TRIES, Registrar, make_key, public_file
 from sandbox_science.launcher.state import private_dir
-from sandbox_science.orchestrator.control import ControlStore
+from sandbox_science.orchestrator.control import ControlError, ControlStore
 from sandbox_science.orchestrator.control.store import store_path
 from sandbox_science.orchestrator.managed import Actor, Credential, ManagedRecords, Server
 from sandbox_science.orchestrator.managed.credentials import (
@@ -69,8 +86,8 @@ class Site:
         self.state = tmp_path / "state"
         self.records = ManagedRecords(ControlStore(store_path(self.state)))
         self.key_file = private_dir(tmp_path / "sealing") / "registrar.json"
-        self.key = make_key(self.key_file, "host-0123456789abcdef")
-        record_key(self.state, sealing.public(self.key))
+        self.public = make_key(self.key_file, "host-0123456789abcdef")
+        record_key(self.state, self.public)
         self.fake = tmp_path / "openshell.json"
         self.fake.write_text(json.dumps({"providers": [], "sandboxes": {}}))
         self.journal = tmp_path / "journal"
@@ -84,23 +101,42 @@ class Site:
         self.said: list[str] = []
         self.reattached: list[str] = []
         self.attached: set[str] = set()
+        self.reports: list[tuple[str, CredentialReport]] = []
 
-    def registrar(self, *, attachable: tuple[str, ...] = ()) -> Registrar:
-        async def reattach(server: str) -> None:
-            self.reattached.append(server)
+    @property
+    def key(self) -> RegistrarKey:
+        """The registrar's private key, as only its process reads it."""
+        return RegistrarKey.model_validate_json(self.key_file.read_text())
 
-        return Registrar(
+    def registrar(
+        self,
+        *,
+        attachable: tuple[str, ...] = (),
+        env: dict[str, str] | None = None,
+        read: Callable[[], ManagedCredentials] | None = None,
+        cli: Path | None = None,
+        timeout: float | None = None,
+    ) -> Registrar:
+        async def reattach(provider: str) -> None:
+            self.reattached.append(provider)
+
+        made = Registrar(
             key_file=self.key_file,
-            cli=OpenShell.at(str(self.cli), {}),
+            cli=OpenShell.at(str(cli or self.cli), env or {}),
             attachable=attachable,
-            read=lambda: pending(self.records),
+            read=read or (lambda: pending(self.records)),
             report=self.report,
-            attaching=lambda server: server in self.attached,
+            attaching=lambda provider: provider in self.attached,
             reattach=reattach,
+            memory=self.key_file.with_name("written.json"),
             say=self.said.append,
         )
+        if timeout is not None:
+            made.timeout = timeout
+        return made
 
     def report(self, server: str, said: CredentialReport) -> None:
+        self.reports.append((server, said))
         report(self.records, server, said)
 
     def credential(self, server: str) -> Credential:
@@ -111,14 +147,27 @@ class Site:
     def gateway(self) -> dict[str, Any]:
         return json.loads(self.fake.read_text())
 
-    def set(self, server: str, values: dict[str, str]) -> None:
+    def set(self, server: str, values: dict[str, str], actor: Actor = ADMIN) -> None:
         held = self.records.record("credential", server) if self.has(server) else None
         envelope = seal(self.records, server, values)
         expected = held.revision if held is not None else 0
-        set_sealed(self.records, ADMIN, server, envelope, expected=expected)
+        set_sealed(self.records, actor, server, envelope, expected=expected)
 
     def has(self, server: str) -> bool:
         return any(r.name == server for r in self.records.records("credential", removed=True))
+
+    def wrapped(self, name: str, script: str) -> Path:
+        """An OpenShell CLI that runs ``script`` (Python, with ``real`` the fake's path)
+        before handing every call to the fake."""
+        wrapper = self.tmp_path / name / "openshell"
+        wrapper.parent.mkdir()
+        wrapper.parent.chmod(0o755)
+        wrapper.write_text(
+            f"#!{sys.executable}\nimport os, subprocess, sys, time\nreal = {str(self.cli)!r}\n"
+            f"{script}\nos.execv(real, [real, *sys.argv[1:]])\n"
+        )
+        wrapper.chmod(0o755)
+        return wrapper
 
     def everything(self) -> str:
         """Every output of the run: the journal, the CLI's calls but the one that took the
@@ -150,12 +199,6 @@ def site(tmp_path: Path) -> Iterator[Site]:
     found.records.control.close()
 
 
-def applied(found: tuple[CredentialReport, bool] | None) -> tuple[CredentialReport, bool]:
-    """An outcome the registrar would report: never None, which leaves it pending."""
-    assert found is not None
-    return found
-
-
 def digest(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
 
@@ -164,7 +207,7 @@ async def test_a_pending_envelope_becomes_a_provider_from_a_generated_profile(si
     """F5 and MC-20, MC-24: the provider is created from the profile generated for the
     server (its key in its header, ``bearer`` for ``Authorization``, no endpoint), the
     envelope cleared and the state ``applied`` with the provider's revision. Set again,
-    it is updated and each connector serving it attached again (CS-31)."""
+    it is updated and each connector that attaches it attached again (CS-31)."""
     site.set("notes", {"NOTES_TOKEN": VALUE})
     await site.registrar().once()
     gateway = site.gateway()
@@ -194,7 +237,7 @@ async def test_a_pending_envelope_becomes_a_provider_from_a_generated_profile(si
     await site.registrar().once()
     assert site.gateway()["provider_values"]["ss-mcp-notes"] == {"NOTES_TOKEN": digest(OTHER)}
     assert site.credential("notes").revision == "2"
-    assert site.reattached == ["notes"]
+    assert site.reattached == ["ss-mcp-notes"]  # by its provider, whichever server's
     steps = site.journal.read_text().splitlines()
     assert steps[-1] == "openshell provider update ss-mcp-notes NOTES_TOKEN"
     assert f"openshell provider create {kind}" in "\n".join(steps)
@@ -221,28 +264,40 @@ async def test_an_envelope_offered_for_another_server_or_provider_fails_untouche
     (job,) = pending(site.records).pending
     registrar = site.registrar()
     moved = job.model_copy(update={"server": "research", "provider": "ss-mcp-research"})
-    outcome, _ = applied(await registrar.apply(moved))
+    outcome = (await registrar.apply(moved)).report
+    assert outcome is not None
     assert (outcome.state, "does not open" in outcome.reason) == ("failed", True)
     other = job.model_copy(update={"provider": "github-readonly"})
-    outcome, _ = applied(await registrar.apply(other))
+    outcome = (await registrar.apply(other)).report
+    assert outcome is not None
     assert (outcome.state, "github-readonly is neither" in outcome.reason) == ("failed", True)
-    outcome, _ = applied(await site.registrar(attachable=("github-readonly",)).apply(other))
+    site.fake.write_text(json.dumps({"providers": ["github-readonly"], "sandboxes": {}}))
+    outcome = (await site.registrar(attachable=("github-readonly",)).apply(other)).report
+    assert outcome is not None
     assert (outcome.state, "does not open" in outcome.reason) == ("failed", True)
-    assert site.gateway()["providers"] == []
+    assert site.gateway()["providers"] == ["github-readonly"]
     assert VALUE not in site.everything()
 
 
-async def test_a_key_naming_a_variable_that_changes_a_program_fails(site: Site) -> None:
-    """Each value reaches the provider's command as a variable of its key's name, so a key
-    such as ``LD_PRELOAD`` or ``SSLKEYLOGFILE`` fails rather than reaching it."""
-    for key in ("LD_PRELOAD", "SSLKEYLOGFILE", "PATH"):
-        name = f"x-{key.lower().replace('_', '-')}"
-        site.records.add(OPERATOR, "server", name, Server(auth="headers", headers={"X-Key": key}))
-        site.set(name, {key: VALUE})
-    await site.registrar().once()
-    for found in site.records.records("credential"):
-        assert found.state == "failed"
-        assert "cannot be a provider key" in (site.credential(found.name).reason or "")
+async def test_a_key_the_records_take_but_the_registrars_environment_has_fails(
+    site: Site,
+) -> None:
+    """Each value reaches the provider's command as a variable of its key's name: a key
+    that names a variable of the registrar's own environment fails rather than override
+    it; one that changes how a program runs the records refuse already, and a credential
+    control gives with one is no credential the process reads, also failed."""
+    site.set("notes", {"NOTES_TOKEN": VALUE})
+    await site.registrar(env={"NOTES_TOKEN": "test-secret-not-the-value"}).once()
+    assert site.records.record("credential", "notes").state == "failed"
+    assert "cannot be a provider key" in (site.credential("notes").reason or "")
+    with pytest.raises(ValueError, match="changes how a program runs"):
+        Server(auth="headers", headers={"X-Key": "LD_PRELOAD"})
+    site.set("notes", {"NOTES_TOKEN": VALUE})
+    (job,) = pending(site.records).pending
+    forged = job.model_construct(**{**dict(job), "headers": {"Authorization": "LD_PRELOAD"}})
+    outcome = (await site.registrar().apply(forged)).report
+    assert outcome is not None
+    assert (outcome.state, "not one control gives" in outcome.reason) == ("failed", True)
     assert site.gateway()["providers"] == []
     assert VALUE not in site.everything()
 
@@ -253,6 +308,7 @@ async def test_an_envelope_sealed_to_an_earlier_key_fails_and_is_entered_again(
     """MC-19: a new key pair fails the envelopes still pending under the old one."""
     site.set("notes", {"NOTES_TOKEN": VALUE})
     site.key_file.unlink()
+    public_file(site.key_file).unlink()
     make_key(site.key_file, "host-0123456789abcdef")
     await site.registrar().once()
     failed = site.records.record("credential", "notes")
@@ -261,15 +317,201 @@ async def test_an_envelope_sealed_to_an_earlier_key_fails_and_is_entered_again(
     assert site.records.record("server", "notes").state == "awaiting_credential"
 
 
-async def test_a_removed_servers_provider_is_deleted_once_nothing_attaches_it(
+async def test_an_adopted_provider_the_operator_has_not_registered_waits(site: Site) -> None:
+    """H1 of the review of M3 (MC-50): an adopted provider is the operator's, which the
+    registrar updates and never makes; without it the credential waits, opened by no one,
+    the record saying why, and is applied once the operator registers it."""
+    site.records.add(OPERATOR, "server", "portal", ACCESS.model_copy(update={"provider": "op"}))
+    site.set("portal", {"CLIENT_ID": "id", "CLIENT_SECRET": VALUE}, actor=OPERATOR)
+    registrar = site.registrar(attachable=("op",))
+    await registrar.once()
+    assert site.gateway()["providers"] == []
+    held = site.records.record("credential", "portal")
+    assert held.state == "pending"
+    assert "does not exist" in (site.credential("portal").reason or "")
+    site.fake.write_text(json.dumps({"providers": ["op"], "sandboxes": {}}))
+    await registrar.once()
+    assert site.records.record("credential", "portal").state == "applied"
+    assert site.reattached == ["op"]
+
+
+async def test_an_update_that_took_though_its_command_failed_is_applied(site: Site) -> None:
+    """M3 of the review of M3: ``provider update --wait`` that the gateway applies, then
+    fails (one stuck sandbox), is applied, as the gateway's revision moved, and each
+    connector attaching the provider is attached again, rather than updated at each poll."""
+    site.set("notes", {"NOTES_TOKEN": VALUE})
+    await site.registrar().once()
+    failing = site.wrapped(
+        "stuck",
+        "if sys.argv[1:3] == ['provider', 'update']:\n"
+        "    subprocess.run([real, *sys.argv[1:]], stdout=subprocess.DEVNULL,"
+        " stderr=subprocess.DEVNULL)\n"
+        "    sys.exit(1)",
+    )
+    site.set("notes", {"NOTES_TOKEN": OTHER})
+    registrar = site.registrar(cli=failing)
+    for _ in range(3):
+        await registrar.once()
+    assert site.gateway()["provider_revisions"]["ss-mcp-notes"] == 2  # updated once
+    credential = site.credential("notes")
+    assert (credential.state, credential.revision) == ("applied", "2")
+    assert "it took, though" in (credential.reason or "")
+    assert site.reattached == ["ss-mcp-notes"]
+
+
+async def test_an_update_that_did_not_take_is_tried_a_few_times_then_failed(site: Site) -> None:
+    """M3 of the review of M3: a create or update that got the values and failed is tried
+    ``TRIES`` times, the record told why it waits, then failed; never once a poll for
+    good, each try putting the values in a command's environment."""
+    site.set("notes", {"NOTES_TOKEN": VALUE})
+    refusing = site.wrapped(
+        "refusing",
+        "if sys.argv[1:3] == ['provider', 'create']:\n"
+        "    print('error: the gateway refused it', file=sys.stderr)\n"
+        "    sys.exit(1)",
+    )
+    registrar = site.registrar(cli=refusing)
+    for attempt in range(1, TRIES):
+        await registrar.once()
+        assert site.records.record("credential", "notes").state == "pending"
+        assert f"try {attempt} of {TRIES}" in (site.credential("notes").reason or "")
+    await registrar.once()
+    assert site.records.record("credential", "notes").state == "failed"
+    assert f"{TRIES} times" in (site.credential("notes").reason or "")
+    await registrar.once()  # nothing pending: no more tries
+    assert [said.state for _, said in site.reports] == ["waiting"] * (TRIES - 1) + ["failed"]
+    assert "provider create" not in site.journal.read_text()  # the wrapper refused each
+
+
+async def test_a_failed_update_the_gateway_cannot_then_list_counts_as_a_try(
     site: Site,
 ) -> None:
+    """M3 of the review of M3: when the listing after a failed create or update does not
+    answer, nothing tells whether it took, and the values went to a command: it counts as
+    one of the write's ``TRIES``, never as trouble that is not the credential's, which
+    would try it at every poll for good."""
+    site.set("notes", {"NOTES_TOKEN": VALUE})
+    await site.registrar().once()
+    marker = site.tmp_path / "updated"
+    flaky = site.wrapped(
+        "flaky",
+        "if sys.argv[1:3] == ['provider', 'update']:\n"
+        f"    open({str(marker)!r}, 'w').close()\n"
+        "    sys.exit(1)\n"
+        f"if sys.argv[1:3] == ['provider', 'list'] and os.path.exists({str(marker)!r}):\n"
+        f"    os.unlink({str(marker)!r})\n"
+        "    print('error: the gateway is not reachable', file=sys.stderr)\n"
+        "    sys.exit(1)",
+    )
+    site.set("notes", {"NOTES_TOKEN": OTHER})
+    registrar = site.registrar(cli=flaky)
+    for _ in range(TRIES):
+        await registrar.once()
+    credential = site.credential("notes")
+    assert site.records.record("credential", "notes").state == "failed"
+    assert "the listing after it did not answer" in (credential.reason or "")
+    assert site.gateway()["provider_revisions"]["ss-mcp-notes"] == 1  # never updated
+
+
+async def test_a_process_past_its_bound_is_killed_with_the_command_it_started(
+    site: Site,
+) -> None:
+    """L2 of the review of M3: at its bound the registrar kills its process and every
+    command it started, the ``openshell`` command with the values in its environment
+    among them, not only the process."""
+    site.set("notes", {"NOTES_TOKEN": VALUE})
+    marker = site.tmp_path / "slow.pid"
+    slow = site.wrapped(
+        "slow",
+        "if sys.argv[1:3] == ['provider', 'create']:\n"
+        f"    open({str(marker)!r}, 'w').write(str(os.getpid()))\n"
+        "    time.sleep(60)",
+    )
+    await site.registrar(cli=slow, timeout=3.0).once()
+    pid = int(marker.read_text())
+    deadline = time.monotonic() + 10
+    while _running(pid) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    assert not _running(pid)
+    assert site.records.record("credential", "notes").state == "pending"
+
+
+async def test_the_registrars_bound_covers_every_command_one_credential_runs(
+    site: Site,
+) -> None:
+    """L2 of the review of M3: one credential runs at most ``COMMANDS`` OpenShell commands,
+    as many as a create that took though it failed runs, each within its own bound; the
+    registrar's bound is past them all, so it never kills a process its commands' bounds
+    would have ended."""
+    site.set("notes", {"NOTES_TOKEN": VALUE})
+    failing = site.wrapped(
+        "took",
+        "if sys.argv[1:3] == ['provider', 'create']:\n"
+        "    subprocess.run([real, *sys.argv[1:]], stdout=subprocess.DEVNULL,"
+        " stderr=subprocess.DEVNULL)\n"
+        "    sys.exit(1)",
+    )
+    await site.registrar(cli=failing).once()
+    assert site.records.record("credential", "notes").state == "applied"
+    calls = site.calls.read_text().splitlines()
+    assert len(calls) == sealed_provider.COMMANDS
+    assert TIMEOUT > sealed_provider.COMMANDS * access_provider.TIMEOUT
+
+
+def _running(pid: int) -> bool:
+    status = Path(f"/proc/{pid}/status")
+    try:
+        return "zombie" not in status.read_text()
+    except FileNotFoundError:
+        return False
+
+
+async def test_a_write_from_before_the_one_applied_is_refused_and_a_lost_report_made_again(
+    site: Site,
+) -> None:
+    """L7 of the review of M3: the registrar remembers, in a file of its own, each server's
+    last write applied and every write it saw before; a store of control's restored to an
+    earlier state gives an older write again, which is refused rather than putting an old
+    value back. A report of the last write that was lost is made again, the provider left
+    alone."""
+    site.set("notes", {"NOTES_TOKEN": VALUE})
+    (old,) = pending(site.records).pending
+    registrar = site.registrar()
+    await registrar.once()
+    site.set("notes", {"NOTES_TOKEN": OTHER})
+    await registrar.once()
+    assert site.gateway()["provider_values"]["ss-mcp-notes"] == {"NOTES_TOKEN": digest(OTHER)}
+    restored = ManagedCredentials(pending=(old,))
+    reported: list[CredentialReport] = []
+    again = site.registrar(read=lambda: restored)
+    again.report = lambda server, said: reported.append(said)
+    await again.once()
+    assert [(said.state, "before the one last applied" in said.reason) for said in reported] == [
+        ("failed", True)
+    ]
+    assert site.gateway()["provider_values"]["ss-mcp-notes"] == {"NOTES_TOKEN": digest(OTHER)}
+    # The last write's report lost: made again, without updating the provider again.
+    site.set("notes", {"NOTES_TOKEN": VALUE})
+    lost = site.registrar()
+
+    def lose(server: str, said: CredentialReport) -> None:
+        raise LauncherError("control did not answer")
+
+    lost.report = lose
+    await lost.once()
+    revisions = site.gateway()["provider_revisions"]["ss-mcp-notes"]
+    await site.registrar().once()
+    assert site.records.record("credential", "notes").state == "applied"
+    assert site.gateway()["provider_revisions"]["ss-mcp-notes"] == revisions
+
+
+async def test_a_provider_of_the_registrars_goes_once_nothing_attaches_it(site: Site) -> None:
     """MC-45 and F13's end: removing a server lists its provider; while a connector
     sandbox may attach it, it is kept (said once); then it is deleted, and control told."""
     site.set("notes", {"NOTES_TOKEN": VALUE})
     await site.registrar().once()
     site.records.remove(ADMIN, "server", "notes", expected=1)
-    site.attached.add("notes")
+    site.attached.add("ss-mcp-notes")
     registrar = site.registrar()
     await registrar.once()
     await registrar.once()
@@ -280,14 +522,77 @@ async def test_a_removed_servers_provider_is_deleted_once_nothing_attaches_it(
     assert site.gateway()["providers"] == []
     assert "openshell provider delete ss-mcp-notes" in site.journal.read_text()
     assert pending(site.records).removed == ()
-    said = report  # the report is refused once made: the provider is no one's now
-    with pytest.raises(Exception, match="no removed credential's provider"):
-        said(site.records, "notes", CredentialReport(state="deleted", provider="ss-mcp-notes"))
+    with pytest.raises(ControlError, match="no provider of the registrar's"):
+        report(site.records, "notes", CredentialReport(state="deleted", provider="ss-mcp-notes"))
+
+
+async def test_the_registrar_deletes_only_its_own_providers_whatever_control_names(
+    site: Site,
+) -> None:
+    """M1 of the review of M3: control's list names what to delete, and the registrar
+    deletes only ``ss-mcp-<server>`` with a profile it generates: another provider, or one
+    of that name with another profile, is left and not reported deleted."""
+    site.fake.write_text(
+        json.dumps(
+            {
+                "providers": ["crypto-research-mcp", "ss-mcp-hand"],
+                "provider_types": {"ss-mcp-hand": "cloudflare-access"},
+                "sandboxes": {},
+            }
+        )
+    )
+    reported: list[tuple[str, CredentialReport]] = []
+    answer = ManagedCredentials(
+        removed=(
+            RemovedProvider(server="nothing", provider="crypto-research-mcp"),
+            RemovedProvider(server="hand", provider="ss-mcp-hand"),
+        )
+    )
+    registrar = site.registrar(read=lambda: answer)
+    registrar.report = lambda server, said: reported.append((server, said))
+    await registrar.once()
+    await registrar.once()
+    assert site.gateway()["providers"] == ["crypto-research-mcp", "ss-mcp-hand"]
+    assert reported == []
+    assert sum("registrar deletes only its own" in line for line in site.said) == 1
+    assert sum("not one the registrar generates" in line for line in site.said) == 1
+
+
+async def test_one_providers_deletion_that_fails_keeps_no_other_from_going(site: Site) -> None:
+    """L1 of the review of M3: each item is tried apart; one whose deletion fails at every
+    poll is said once, and the others go."""
+    generated = "ss-mcp-" + "0" * 24
+    names = ("aaa", "bbb", "ccc")
+    site.fake.write_text(
+        json.dumps(
+            {
+                "providers": [f"ss-mcp-{name}" for name in names],
+                "provider_types": {f"ss-mcp-{name}": generated for name in names},
+                "sandboxes": {},
+            }
+        )
+    )
+    refusing = site.wrapped(
+        "refusing",
+        "if sys.argv[1:] == ['provider', 'delete', 'ss-mcp-aaa']:\n"
+        "    print('error: provider is attached to a sandbox', file=sys.stderr)\n"
+        "    sys.exit(1)",
+    )
+    answer = ManagedCredentials(
+        removed=tuple(RemovedProvider(server=n, provider=f"ss-mcp-{n}") for n in names)
+    )
+    registrar = site.registrar(read=lambda: answer, cli=refusing)
+    registrar.report = lambda server, said: None
+    for _ in range(3):
+        await registrar.once()
+    assert site.gateway()["providers"] == ["ss-mcp-aaa"]
+    assert sum("ss-mcp-aaa is not deleted" in line for line in site.said) == 1
 
 
 async def test_a_gateway_that_does_not_answer_leaves_the_credential_pending(site: Site) -> None:
     """Trouble that is not the credential's, a gateway that refuses connections, fails no
-    credential: it stays pending, said once, and is applied once the gateway answers."""
+    credential and opens no envelope: it stays pending, said once and shown on the record,
+    and is applied once the gateway answers."""
     site.set("notes", {"NOTES_TOKEN": VALUE})
     site.fake.write_text(
         json.dumps({"providers": [], "sandboxes": {}, "behaviour": "gateway-refuses"})
@@ -296,10 +601,12 @@ async def test_a_gateway_that_does_not_answer_leaves_the_credential_pending(site
     await registrar.once()
     await registrar.once()
     assert site.records.record("credential", "notes").state == "pending"
+    assert site.credential("notes").reason is not None
     assert sum("waits" in line for line in site.said) == 1
     site.fake.write_text(json.dumps({"providers": [], "sandboxes": {}}))
     await registrar.once()
     assert site.records.record("credential", "notes").state == "applied"
+    assert site.credential("notes").reason is None
 
 
 def test_the_registrars_key_is_read_from_a_volume_root_but_only_if_it_is_private(
@@ -330,3 +637,24 @@ def test_the_registrars_key_is_read_from_a_volume_root_but_only_if_it_is_private
     key_file.write_text("{}")
     with pytest.raises(RegistrationError, match="not a registrar key"):
         read_key(key_file)
+
+
+def test_the_launcher_keeps_the_public_half_and_never_reads_the_private_one(
+    tmp_path: Path,
+) -> None:
+    """M5 of the review of M3: the pair is made once, the public half kept beside the
+    private one; later the launcher reads the public half alone, so a private key it could
+    not read is no matter to it, and a public half that is gone is said, never derived."""
+    key_file = private_dir(tmp_path / "sealing") / "registrar.json"
+    made = make_key(key_file, "host-0123456789abcdef")
+    assert made == sealing.public(RegistrarKey.model_validate_json(key_file.read_text()))
+    assert public_file(key_file).stat().st_mode & 0o777 == 0o600
+    os.chmod(key_file, 0o000)  # the launcher's process never opens it again
+    try:
+        assert make_key(key_file, "host-0123456789abcdef") == made
+        public_file(key_file).unlink()
+        with pytest.raises(LauncherError, match="cannot be read"):
+            make_key(key_file, "host-0123456789abcdef")
+        assert not public_file(key_file).exists()
+    finally:
+        os.chmod(key_file, 0o600)

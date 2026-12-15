@@ -1,66 +1,89 @@
 # SPDX-License-Identifier: MIT
 """The registrar (docs/specs/managed-connectors-and-skills.md, MC-18 to MC-23, MC-45): the
 Kubernetes runtime manager, or the launcher on a host, puts each managed server's sealed
-credential into its OpenShell provider, and deletes the provider of one that is gone.
+credential into its OpenShell provider, and deletes a provider of its own that no server
+uses.
 
 At each poll it asks control what there is to do (``GET /managed/credentials``):
 
 - **An envelope pending.** A process of its own (``sealed_provider``), hardened as
   ``access_provider``'s is, opens it with the registrar's key file and creates the
-  provider from a generated profile, or updates it; this process never holds a value. The
-  outcome goes to control (``POST /managed/credentials/{server}``), which clears the
-  envelope and records the state, ``applied`` with the provider's revision or ``failed``
-  with the reason, which names no value. A provider update closes every connection of
-  every sandbox it is attached to (CS-31), so each connector made with the server is then
-  attached again, its new process taking the new value (``reattach``). A rotation is not
-  a revocation (MC-23): a value copied before it keeps resolving in a running sandbox.
-- **A provider whose credential is gone** (withdrawn, or removed with its server): deleted
-  once no connector sandbox of the owner's may attach it (``attaching``), which the owners
-  know only after they have fenced and replaced the connectors made with the server and
-  deleted the old ones, so the calls in flight finish first (CS-30); control is then told.
-  Only a provider the registrar made, ``ss-mcp-<server>``, is deleted: an adopted one is
-  the operator's.
+  provider ``ss-mcp-<server>`` from a generated profile, or updates the provider; this
+  process never holds a value. The outcome goes to control (``POST
+  /managed/credentials/{server}``): ``applied`` with the provider's revision, which clears
+  the envelope; ``failed`` with the reason, which names no value; or ``waiting``, why it
+  is not applied yet, which the record shows. Trouble that is not the credential's leaves
+  it pending; a create or update that got the values and failed is tried ``TRIES`` times,
+  then ``failed``, since each try puts the values in a command's environment and an update
+  closes every attached sandbox's connections (CS-31). After an update each connector that
+  attaches the provider, whichever server it serves, is attached again (``reattach``), its
+  new process taking the new value. A rotation is not a revocation (MC-23).
+- **A write the registrar saw before the one it last applied** is refused, ``failed``: a
+  store of control's restored to an earlier state could otherwise put an old value back.
+  The registrar keeps, in a file of its own (``Memory``), each server's last write applied
+  and every write it saw before it.
+- **A provider of its own that no server uses** (its credential withdrawn or removed, or
+  its server moved to an adopted provider): deleted once no connector sandbox of the
+  owner's may attach it (``attaching``), which the owners know only after they have fenced
+  and replaced the connectors that attach it and deleted the old ones, so the calls in
+  flight finish first (CS-30); control is then told. Only ``ss-mcp-<server>`` with a
+  profile the registrar generates is deleted, whatever control names: an adopted provider,
+  or one an operator made by hand, is the operator's.
 
-A read or report that fails changes nothing and is tried at the next poll.
+Each item is tried apart: one that fails is said, once for each new reason, and tried at the
+next poll, the others going on.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import http.client
 import json
 import os
 import re
 import shutil
+import signal
 import sys
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final, Protocol, cast
 from urllib.parse import urlsplit
 
+from pydantic import Field, ValidationError
+
 from sandbox_science.contracts import SYSTEM_CLOCK, Clock
 from sandbox_science.contracts.clock import wait_or_sleep
+from sandbox_science.contracts.model import Contract
 from sandbox_science.contracts.sealing import (
     CredentialReport,
     ManagedCredentials,
     PendingCredential,
-    RegistrarKey,
+    RemovedProvider,
+    SealingKey,
+    WriteId,
     generate,
     public,
 )
 
-from . import sealed_provider
+from . import access_provider, sealed_provider
 from .access_provider import provider_names
 from .config import LauncherError, error_text
 from .state import write_private
 
 POLL: Final = 30.0
-TIMEOUT: Final = 300.0
-"""How long one credential's process may take: a profile's import, the provider's create
-or update, and the update's wait for its attached sandboxes."""
+TIMEOUT: Final = sealed_provider.COMMANDS * access_provider.TIMEOUT + 60.0
+"""How long one credential's process may take: each of its OpenShell commands within its
+own bound, and a margin; past it the process and every command it started are killed."""
+TRIES: Final = 3
+"""The tries of a create or update that got the values and failed, for one write."""
 _ERROR_BYTES: Final = 4096
 _CONTROL: Final = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
-
+GENERATED: Final = re.compile(r"ss-mcp-[0-9a-f]{24}")
+"""The profiles the registrar generates (``sealed_provider.provider_type``)."""
+MEMORY_WRITES: Final = 256
+"""The writes the registrar keeps of each server, the newest."""
 
 MAX_ANSWER: Final = 4 * 1024 * 1024
 """Control's answer of what there is to do: 64 envelopes, well within."""
@@ -117,25 +140,30 @@ class HostControl:
         self._call("POST", f"/managed/credentials/{server}", outcome.model_dump_json().encode())
 
 
-def make_key(path: Path, deployment: str) -> RegistrarKey:
-    """The registrar's key at ``path``, made, mode 600, when there is none (MC-19): a new
-    key pair fails the envelopes still pending under the old one."""
-    try:
-        return RegistrarKey.model_validate_json(path.read_bytes())
-    except FileNotFoundError:
-        pass
-    except (OSError, ValueError) as exc:  # a ValidationError is one
-        raise LauncherError(
-            f"the registrar's key {path} cannot be read: {error_text(exc)}"
-        ) from None
+def public_file(path: Path) -> Path:
+    """Where the public half of the registrar's key at ``path`` is kept beside it."""
+    return path.with_name(path.stem + ".public.json")
+
+
+def make_key(path: Path, deployment: str) -> SealingKey:
+    """The public half of the registrar's key at ``path``; the pair made when there is
+    none, the private half mode 600, the public half beside it (MC-19). This process reads
+    only the public half: the private one is the registrar's process's (``sealed_provider``).
+    A new pair fails the envelopes still pending under the old one."""
+    if path.exists():
+        try:
+            return SealingKey.model_validate_json(public_file(path).read_bytes())
+        except (OSError, ValueError) as exc:  # a ValidationError is one
+            raise LauncherError(
+                f"the registrar's public key {public_file(path)} cannot be read "
+                f"({error_text(exc)}): remove {path.parent} to make a new pair, and enter the "
+                "credentials pending under the old one again"
+            ) from None
     made = generate(deployment)
     write_private(path, made.model_dump_json() + "\n")
-    return made
-
-
-def public_key(path: Path) -> dict[str, object]:
-    """The public half of the registrar's key at ``path``, as control's settings name it."""
-    return public(RegistrarKey.model_validate_json(path.read_bytes())).model_dump(mode="json")
+    found = public(made)
+    write_private(public_file(path), found.model_dump_json() + "\n")
+    return found
 
 
 def absolute(cli: str, env: Mapping[str, str]) -> str:
@@ -148,8 +176,46 @@ def absolute(cli: str, env: Mapping[str, str]) -> str:
     return os.path.abspath(found)
 
 
+class Written(Contract):
+    """One server's writes as the registrar saw them: the last one applied, with the
+    provider's revision then, and every one it saw before that (``retired``), never to be
+    applied again; and the ones seen since (``seen``)."""
+
+    last: WriteId | None = None
+    revision: str | None = Field(default=None, max_length=128)
+    retired: tuple[WriteId, ...] = Field(default=(), max_length=MEMORY_WRITES)
+    seen: tuple[WriteId, ...] = Field(default=(), max_length=MEMORY_WRITES)
+
+
+class Memory(Contract):
+    servers: dict[str, Written] = Field(default_factory=dict[str, Written])
+
+
+@dataclass
+class _Outcome:
+    """What one credential's process came to: a report for control, or none."""
+
+    report: CredentialReport | None
+    updated: bool = False
+    waiting: str | None = None
+
+
+@dataclass
+class _Said:
+    """What was said once, by its subject, so that a repeat is not said again."""
+
+    last: dict[str, str] = field(default_factory=dict[str, str])
+
+    def new(self, subject: str, text: str) -> bool:
+        if self.last.get(subject) == text:
+            return False
+        self.last[subject] = text
+        return True
+
+
 class Registrar:
-    """One owner's registrar: its key file, its OpenShell CLI and its owner's connectors."""
+    """One owner's registrar: its key file, its OpenShell CLI, its own memory and its
+    owner's connectors."""
 
     def __init__(
         self,
@@ -161,6 +227,7 @@ class Registrar:
         report: Callable[[str, CredentialReport], None],
         attaching: Callable[[str], bool],
         reattach: Callable[[str], Awaitable[None]],
+        memory: Path,
         say: Callable[[str], None] = print,
         python: str = sys.executable,
         timeout: float = TIMEOUT,
@@ -169,12 +236,12 @@ class Registrar:
     ) -> None:
         self.key_file, self.cli, self.attachable = key_file, cli, tuple(attachable)
         self.read, self.report, self.attaching, self.reattach = read, report, attaching, reattach
-        self.say, self.python, self.timeout = say, python, timeout
+        self.memory_file, self.say, self.python, self.timeout = memory, say, python, timeout
         self.clock, self.poll = clock, poll
-        self.waiting: set[str] = set()
-        """The providers waiting for their connectors to go, said once each."""
-        self.trouble: dict[str, str] = {}
-        """Each server's credential that waits for trouble not its own, and why."""
+        self.said = _Said()
+        self.tries: dict[str, int] = {}
+        """The failed tries of each write's create or update (``TRIES``)."""
+        self.memory: Memory | None = None
 
     async def keep(self, stopping: asyncio.Event) -> None:
         """Do what control asks at each poll until ``stopping``; trouble is said and tried
@@ -183,54 +250,88 @@ class Registrar:
             try:
                 await self.once()
             except (LauncherError, OSError, ValueError) as exc:
-                self.say(f"credentials: {error_text(exc)}")
+                if self.said.new("poll", error_text(exc)):
+                    self.say(f"credentials: {error_text(exc)}")
             if await wait_or_sleep(self.clock, stopping, self.poll):
                 return
 
     async def once(self) -> None:
-        """One poll: every envelope pending applied, every provider whose credential is
-        gone deleted once nothing attaches it."""
+        """One poll: every envelope pending applied, every provider of the registrar's that
+        no server uses deleted once nothing attaches it; each apart from the others."""
         answer = await asyncio.to_thread(self.read)
+        self.said.last.pop("poll", None)
+        asked = {job.write for job in answer.pending}
+        self.tries = {write: tries for write, tries in self.tries.items() if write in asked}
         for job in answer.pending:
-            applied = await self.apply(job)
-            if applied is None:
-                continue  # its trouble is not the credential's: tried again at the next poll
-            outcome, updated = applied
             try:
-                await asyncio.to_thread(self.report, job.server, outcome)
+                await self._pending(job)
             except (LauncherError, OSError, ValueError) as exc:
-                self.say(f"server {job.server}'s credential: control took no outcome: "
-                         f"{error_text(exc)}")  # fmt: skip
-                continue
-            self.say(
-                f"server {job.server}'s credential {outcome.state} to {job.provider}"
-                + (f": {outcome.reason}" if outcome.reason else "")
-            )
-            if updated:
-                # A provider update closes every attached sandbox's connections (CS-31).
-                await self.reattach(job.server)
+                if self.said.new(f"server:{job.server}", error_text(exc)):
+                    self.say(f"server {job.server}'s credential: {error_text(exc)}")
         for gone in answer.removed:
-            if self.attaching(gone.server):
-                if gone.provider not in self.waiting:
-                    self.waiting.add(gone.provider)
-                    self.say(
-                        f"the provider {gone.provider} is deleted once no connector sandbox "
-                        "attaches it"
-                    )
-                continue
-            if gone.provider in provider_names(await self.cli.json("provider", "list")):
-                await self.cli.run("provider", "delete", gone.provider)
-            report = CredentialReport(state="deleted", provider=gone.provider)
-            await asyncio.to_thread(self.report, gone.server, report)
-            self.waiting.discard(gone.provider)
-            self.say(f"deleted the provider {gone.provider}: server {gone.server}'s credential "
-                     "is gone; revoke it upstream if it must stop working")  # fmt: skip
+            try:
+                await self._removed(gone)
+            except (LauncherError, OSError, ValueError) as exc:
+                if self.said.new(f"provider:{gone.provider}", error_text(exc)):
+                    self.say(f"the provider {gone.provider} is not deleted: {error_text(exc)}")
 
-    async def apply(self, job: PendingCredential) -> tuple[CredentialReport, bool] | None:
-        """``job`` put into its provider by ``sealed_provider`` in a process of its own; the
-        outcome, and whether an existing provider was updated; or None when its trouble is
-        not the credential's (the gateway, the CLI, the key file), which is said once, and
-        leaves it pending."""
+    # An envelope pending.
+
+    async def _pending(self, job: PendingCredential) -> None:
+        written = self._memory().servers.get(job.server, Written())
+        if job.write == written.last:
+            # Applied before, its report lost: told again, the provider left alone.
+            said = CredentialReport(
+                state="applied", provider=job.provider, write=job.write, revision=written.revision
+            )
+            await asyncio.to_thread(self.report, job.server, said)
+            return
+        if job.write in written.retired:
+            reason = (
+                "it is a write from before the one last applied, which control gives again "
+                "(its store restored to an earlier state?): set the credential again"
+            )
+            said = CredentialReport(
+                state="failed", provider=job.provider, write=job.write, reason=reason
+            )
+            await asyncio.to_thread(self.report, job.server, said)
+            self.say(f"server {job.server}'s credential failed: {reason}")
+            return
+        if job.write not in written.seen:
+            self._remember(job.server, written, seen=job.write)
+            written = self._memory().servers[job.server]
+        outcome = await self.apply(job)
+        if outcome.report is None:
+            reason = outcome.waiting or "it waits"
+            if self.said.new(f"server:{job.server}", reason):
+                self.say(f"server {job.server}'s credential waits: {reason}")
+                said = CredentialReport(
+                    state="waiting", provider=job.provider, write=job.write, reason=reason
+                )
+                await asyncio.to_thread(self.report, job.server, said)
+            return
+        if outcome.report.state == "applied":
+            # Remembered before control is told, so that a report lost is made again
+            # rather than the provider updated again.
+            self._remember(job.server, written, applied=job.write, revision=outcome.report.revision)
+        self.tries.pop(job.write, None)
+        self.said.last.pop(f"server:{job.server}", None)
+        reason = outcome.report.reason
+        self.say(
+            f"server {job.server}'s credential {outcome.report.state} to {job.provider}"
+            + (f": {reason}" if reason else "")
+        )
+        if outcome.updated:
+            # An update closes every attached sandbox's connections (CS-31), whichever
+            # server's they are: several servers may adopt one provider (MC-50). Before
+            # control is told, which may fail and not be tried again for this write.
+            await self.reattach(job.provider)
+        await asyncio.to_thread(self.report, job.server, outcome.report)
+
+    async def apply(self, job: PendingCredential) -> _Outcome:
+        """``job`` put into its provider by ``sealed_provider`` in a process of its own: the
+        report it comes to, and whether an existing provider was updated; or none, and why
+        it waits, for trouble that is not the credential's."""
         argv = [
             self.python, "-I", "-m", sealed_provider.__name__, "--key", str(self.key_file),
             "--openshell", absolute(self.cli.cli, self.cli.env),
@@ -245,37 +346,132 @@ class Registrar:
                 process.communicate(job.model_dump_json().encode()), self.timeout
             )
         except TimeoutError:
-            process.kill()
-            await process.wait()
-            return self._waits(job, f"its provider took over {self.timeout:g} s")
+            await _ended(process)
+            return self._tried(job, f"its provider took over {self.timeout:g} s")
+        except BaseException:
+            await _ended(process)
+            raise
         said = _CONTROL.sub(" ", errors[-_ERROR_BYTES:].decode("utf-8", "replace")).strip()
         said = said.removeprefix("error: ")[-1000:]
         if process.returncode == sealed_provider.REFUSED:
-            return self._failed(job, said or "it failed"), False
+            return _Outcome(self._failed(job, said or "it failed"))
+        if process.returncode == sealed_provider.TRIED:
+            return self._tried(job, said or "its provider's command failed")
         if process.returncode != 0:
             # Its process could not finish (the gateway, a signal): not the credential's.
-            return self._waits(job, said or f"its process ended with {process.returncode}")
-        self.trouble.pop(job.server, None)
+            return _Outcome(None, waiting=said or f"its process ended with {process.returncode}")
         try:
             done = cast(dict[str, object], json.loads(output))
-            revision = done.get("revision")
+            revision, warning = done.get("revision"), done.get("warning")
             made = CredentialReport(
                 state="applied",
                 provider=job.provider,
                 write=job.write,
                 revision=revision if isinstance(revision, str) else None,
+                reason=warning[:2000] if isinstance(warning, str) else "",
             )
         except (ValueError, AttributeError):
-            return self._failed(job, "its process answered no outcome"), False
-        return made, done.get("action") == "updated"
+            return self._tried(job, "its process answered no outcome")
+        return _Outcome(made, updated=done.get("action") == "updated")
 
-    def _waits(self, job: PendingCredential, reason: str) -> None:
-        if self.trouble.get(job.server) != reason:
-            self.trouble[job.server] = reason
-            self.say(f"server {job.server}'s credential waits: {reason}; tried again at each poll")
+    def _tried(self, job: PendingCredential, reason: str) -> _Outcome:
+        """A try that may have put the values in a command's environment: waiting until
+        ``TRIES`` of them, then failed."""
+        tries = self.tries.get(job.write, 0) + 1
+        self.tries[job.write] = tries
+        if tries < TRIES:
+            return _Outcome(None, waiting=f"{reason} (try {tries} of {TRIES})")
+        return _Outcome(self._failed(job, f"{reason}, {TRIES} times"))
 
     @staticmethod
     def _failed(job: PendingCredential, reason: str) -> CredentialReport:
         return CredentialReport(
             state="failed", provider=job.provider, write=job.write, reason=reason[:2000]
         )
+
+    # The registrar's memory of the writes it saw and applied (``Written``).
+
+    def _memory(self) -> Memory:
+        if self.memory is None:
+            try:
+                self.memory = Memory.model_validate_json(self.memory_file.read_bytes())
+            except FileNotFoundError:
+                self.memory = Memory()
+            except (OSError, ValidationError) as exc:
+                # Said, and begun anew: refusing every write would keep every credential
+                # from its provider, for a file only the registrar writes.
+                self.say(
+                    f"the registrar's memory {self.memory_file} cannot be read "
+                    f"({error_text(exc)}): it begins anew, without the writes it held"
+                )
+                self.memory = Memory()
+        return self.memory
+
+    def _remember(
+        self,
+        server: str,
+        written: Written,
+        *,
+        seen: str | None = None,
+        applied: str | None = None,
+        revision: str | None = None,
+    ) -> None:
+        if applied is not None:
+            retired = (*written.retired, *written.seen, applied)
+            written = Written(
+                last=applied,
+                revision=revision,
+                retired=tuple(dict.fromkeys(retired))[-MEMORY_WRITES:],
+            )
+        elif seen is not None:
+            written = written.model_copy(update={"seen": (*written.seen, seen)[-MEMORY_WRITES:]})
+        memory = self._memory()
+        self.memory = Memory(servers={**memory.servers, server: written})
+        write_private(self.memory_file, self.memory.model_dump_json() + "\n")
+
+    # A provider of the registrar's that no server uses.
+
+    async def _removed(self, gone: RemovedProvider) -> None:
+        if gone.provider != f"ss-mcp-{gone.server}":
+            # Control names a provider that is not the registrar's: never deleted.
+            if self.said.new(f"provider:{gone.provider}", "not ours"):
+                self.say(
+                    f"control lists the provider {gone.provider} for deletion for server "
+                    f"{gone.server}, whose provider would be ss-mcp-{gone.server}: the "
+                    "registrar deletes only its own, and leaves it"
+                )
+            return
+        if self.attaching(gone.provider):
+            if self.said.new(f"provider:{gone.provider}", "attached"):
+                self.say(
+                    f"the provider {gone.provider} is deleted once no connector sandbox attaches it"
+                )
+            return
+        listing = await self.cli.json("provider", "list")
+        if gone.provider in provider_names(listing):
+            kind = sealed_provider.type_of(listing, gone.provider)
+            if kind is not None and GENERATED.fullmatch(kind) is None:
+                if self.said.new(f"provider:{gone.provider}", "not generated"):
+                    self.say(
+                        f"the provider {gone.provider} has the profile {kind}, not one the "
+                        "registrar generates: it is the operator's, and left"
+                    )
+                return
+            await self.cli.run("provider", "delete", gone.provider)
+        report = CredentialReport(state="deleted", provider=gone.provider)
+        await asyncio.to_thread(self.report, gone.server, report)
+        self.said.last.pop(f"provider:{gone.provider}", None)
+        self.say(
+            f"deleted the provider {gone.provider}: no server uses it; revoke its value "
+            "upstream if it must stop working"
+        )
+
+
+async def _ended(process: asyncio.subprocess.Process) -> None:
+    """``process`` and every command it started killed: it leads a session of its own, so
+    its process group is theirs too, the ``openshell`` command with the values among them."""
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(process.pid, signal.SIGKILL)
+    with contextlib.suppress(ProcessLookupError):
+        process.kill()
+    await process.wait()
