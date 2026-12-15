@@ -102,6 +102,7 @@ from sandbox_science.contracts.classifications import (
     ClassificationDrafts,
     ClassificationInForce,
     ClassificationsInForce,
+    DraftRequest,
     DriftAcceptance,
     DriftAccepted,
     ListingReport,
@@ -707,6 +708,17 @@ class WorkerClient:
             max_bytes=MAX_CLASSIFICATION_DRAFTS_BYTES,
         )
         return list(found.root)
+
+    async def make_classification_draft(self, project_id: str, server: str) -> ClassificationDraft:
+        """Have the worker draft the project's server's classification from the latest
+        listing its client reported, from its hints alone (MC-32)."""
+        return await self._call(
+            "POST",
+            f"/v1/classifications/{_server(server)}/drafts",
+            ClassificationDraft,
+            DraftRequest(project=project_id, source="hints"),
+            max_bytes=MAX_CLASSIFICATION_DRAFTS_BYTES // MAX_DRAFTS,
+        )
 
     async def accept_classification_draft(
         self, server: str, draft: str, acceptance: ClassificationAcceptance

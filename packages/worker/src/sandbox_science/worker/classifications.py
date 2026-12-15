@@ -50,6 +50,7 @@ from sandbox_science.contracts import SYSTEM_CLOCK, Clock
 from sandbox_science.contracts.classifications import (
     MAX_DRIFT_LISTINGS,
     MAX_DRIFT_TOOLS,
+    MAX_TOOLS,
     ClassificationAccepted,
     ClassificationDraft,
     ClassificationInForce,
@@ -96,6 +97,7 @@ from sandbox_science.policy.classification import (
     server_classification,
     widening_reasons,
 )
+from sandbox_science.policy.classify_draft import hints_draft
 from sandbox_science.policy.detection import (
     ACCEPTED_RECORD,
     CLASSIFICATION_ACCEPTED,
@@ -105,7 +107,7 @@ from sandbox_science.policy.detection import (
     DriftSeen,
     pin_digest,
 )
-from sandbox_science.policy.effects import EffectClass, ToolEntry
+from sandbox_science.policy.effects import ACCEPTED, EffectClass, ToolEntry
 from sandbox_science.policy.evaluate import DEFAULT_FLOOR
 from sandbox_science.policy.mcp_listings import drift_record, listing_digest, listing_drift
 from sandbox_science.policy.mcp_wire import ListedTool
@@ -202,6 +204,55 @@ class ClassificationDesk:
         except StoreError as exc:
             raise PermissionStoreError(str(exc)) from exc
         return [self._draft(loaded, server, entry, current, draft, hints) for draft in stored]
+
+    def draft_from_hints(self, project: str, server: str) -> ClassificationDraft:
+        """Store a draft of the project's server made from the latest listing its client
+        reported, from its hints alone (MC-32): each tool pinned by the digest the report
+        gave it, ``read`` where its hint is, else ``unclassified``, never a model's word.
+        The server must be one the project's policy classifies ``accepted``, a server added
+        through the managed records: one with a checked-in classification keeps the
+        catalog's word, and one with none would not take a revision. A tool outside its
+        tool prefix, or whose name no classification holds, is left out. Blocking."""
+        loaded, entry = self._server(project, server)
+        if entry.classification != ACCEPTED:
+            raise ClassificationReviewError(
+                f"a draft from hints is for a server the project's policy classifies "
+                f"'accepted', and {server} is not one"
+            )
+        kept = next(
+            (found for found in self.kept.of(project) if found.report.server == server), None
+        )
+        if kept is None:
+            raise ClassificationReviewError(
+                f"no listing of {server} has been reported for the project yet: list it with "
+                "the project's check first",
+                "missing",
+            )
+        prefix = entry.tool_prefix or ""
+        tools = [
+            (tool.name.removeprefix(prefix), tool.digest, tool.hint)
+            for tool in kept.report.tools
+            if tool.name.startswith(prefix) and tool.name != prefix
+        ]
+        text, left = hints_draft(server, tools)
+        drafted = len(tools) - len(left)
+        if not drafted or drafted > MAX_TOOLS:
+            raise ClassificationReviewError(
+                f"the latest listing of {server} has {drafted} tools a classification can "
+                f"hold: a draft needs 1 to {MAX_TOOLS}",
+                "invalid",
+            )
+        if left:
+            _log.info("a hints draft of %s/%s leaves out %d tools", project, server, len(left))
+        current = self._current(project, server, entry)
+        try:
+            stored = self.store.add_classification_draft(
+                project, server, text.encode(), created_at=self.clock.now(), model=None
+            )
+        except StoreError as exc:
+            raise PermissionStoreError(str(exc)) from exc
+        hints = _hints(self._drift(self._drifts(), server, current, project))
+        return self._draft(loaded, server, entry, current, stored, hints)
 
     def export(self, project: str, server: str, revision: str) -> tuple[bytes, Acceptance | None]:
         """An accepted revision of the project's, its file exactly as stored, to check in

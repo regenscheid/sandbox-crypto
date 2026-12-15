@@ -8,7 +8,7 @@ import hashlib
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from aiohttp.test_utils import TestClient
 
@@ -140,6 +140,12 @@ class FakeClassifications:
                 ],
             }
         ]
+
+    async def make_classification_draft(self, project_id: str, server: str) -> object:
+        self.calls.append(("draft", project_id, server))
+        self._check()
+        drafts = await self.classification_drafts(project_id, server)
+        return cast(list[object], drafts)[0]
 
     def _once(self, operation: str, request: tuple[object, ...], answer: object) -> object:
         """As the worker keeps receipts: a replay answers the first result, another
@@ -541,3 +547,45 @@ async def test_on_connector_sandboxes_each_project_reviews_its_own_services(
     )
     await error_of(accept, 503, "unavailable")
     assert len(fake.calls) == calls  # nothing asked of the worker meanwhile
+
+
+async def test_a_draft_from_hints_is_an_admins_and_the_workers_to_make(
+    aiohttp_client: ClientFactory, state_dir: Path, static_dir: Path
+) -> None:
+    """MC-32 and MC-42: an admin asks the worker for a draft of a service's classification
+    from its listing's hints, which the workspace passes through with its project; a
+    member is refused before the worker is asked, as is any body but ``{"source":
+    "hints"}``, a service the project is not given, or a request from another origin."""
+    fake = FakeClassifications()
+    authentik = Authentik()
+    client = await workspace(
+        aiohttp_client,
+        state_dir,
+        static_dir,
+        login=False,
+        mcp_project="p1",
+        mcp_inventory=(ServiceConfig(name="papers", purpose="Papers"),),
+        mcp_classifications=fake,
+        forward_auth=authentik.verifier(ADMINS),
+    )
+    member = as_user(authentik.token("bob"))
+    admin = {**as_user(authentik.token("carol", (USERS, ADMINS))), **origin(client)}
+    path = BASE + "/mcp-services/papers/classification/drafts"
+    response = await client.post(
+        path, json={"source": "hints"}, headers={**member, **origin(client)}
+    )
+    assert ADMINS in (await error_of(response, 403, "policy_denied"))["message"]
+    for body in ({}, {"source": "model"}, {"source": "hints", "model": "main"}):
+        await error_of(await client.post(path, json=body, headers=admin), 400, "invalid_request")
+    elsewhere = path.replace("papers", "elsewhere")
+    await error_of(
+        await client.post(elsewhere, json={"source": "hints"}, headers=admin), 404, "not_found"
+    )
+    other = {**admin, "Origin": "https://untrusted.invalid"}
+    assert (await client.post(path, json={"source": "hints"}, headers=other)).status == 403
+    assert [call for call in fake.calls if call[0] == "draft"] == []
+    response = await client.post(path, json={"source": "hints"}, headers=admin)
+    assert response.status == 200, await response.text()
+    found = await response.json()
+    assert (found["project"], found["server"], found["draft"]) == ("p1", "papers", DRAFT)
+    assert ("draft", "p1", "papers") in fake.calls

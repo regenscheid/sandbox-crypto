@@ -182,6 +182,17 @@ class ClassificationDrafts(RootModel[list[ClassificationDraft]]):
     root: list[ClassificationDraft] = Field(max_length=MAX_DRAFTS)
 
 
+class DraftRequest(Contract):
+    """``POST /v1/classifications/{server}/drafts``: a draft of the project's server's
+    classification for an admin to review, made by the worker from the latest listing its
+    project's client reported (docs/specs/managed-connectors-and-skills.md, MC-32):
+    ``hints``, each tool ``read`` where its hint is and ``unclassified`` otherwise, with no
+    model call. A draft decides nothing until it is accepted."""
+
+    project: Identifier
+    source: Literal["hints"]
+
+
 class ClassificationAcceptance(Contract):
     """The user's acceptance of a draft, edited or not: the file to put in force. A retry
     with the same ``operation_id`` gets the first answer; another request with it is a
