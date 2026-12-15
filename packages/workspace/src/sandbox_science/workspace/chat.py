@@ -321,6 +321,21 @@ async def listed(request: web.Request) -> web.Response:
             service=state.service_running(),
             requests=Annotations(context.documents).held(project, session)[:MAX_HELD_REQUESTS],
         )
+        if any(m.state == "held" and m.release is None for m in listing.messages) or any(
+            r.release is None for r in listing.requests
+        ):
+            # A response consumed it, and no run's end has reconciled it yet: reconciled
+            # here, it is listed as delivered, as the service would list it (RS-9).
+            RunState(context.writer).reconcile_inputs(project, session)
+            Annotations(context.writer).reconcile_receipts(project, session)
+            listing = listing.model_copy(
+                update={
+                    "messages": state.messages(project, session, after=after),
+                    "requests": Annotations(context.documents).held(project, session)[
+                        :MAX_HELD_REQUESTS
+                    ],
+                }
+            )
         return listing, found.environment_id
 
     listing, environment = await asyncio.to_thread(read)

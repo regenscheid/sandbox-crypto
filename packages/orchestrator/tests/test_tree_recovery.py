@@ -844,6 +844,43 @@ async def test_legacy_missing_alias_blocks_before_new_model_dispatch(tmp_path: P
         state.projects.close()
 
 
+@pytest.mark.parametrize("kind", ["busy", "not_found"])
+async def test_only_a_lost_blueprint_marks_a_refusal_for_good(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    """L3 of the third round's review: a Resume that cannot read its tree's blueprint is
+    rejected, but marks the tree refused for good (``UNRESUMABLE``) only when the blueprint
+    is not there: a store that was busy or away leaves the next Resume to read it again."""
+    state, documents, works = prepare_tree(tmp_path)
+    model = ScriptedModel([ModelTurn("Must not run")])
+    harness = Harness(
+        cast(WorkerClient, RecoveryWorker()),
+        Role(model, "scripted"),
+        stores=state,
+        settings=Settings(min_isolation_tier=None),
+    )
+
+    def unreadable(self: Blueprints, project: str, session: str, work: str) -> Blueprint:
+        raise ControlError(kind, "the blueprint could not be read")
+
+    monkeypatch.setattr(Blueprints, "get", unreadable)
+    request = works.request("p", "s")
+    assert request is not None
+    try:
+        assert await drive(Recovery(harness, "p", "s", request), Sink(), asyncio.Event())
+        assert not model.requests
+        reason = works.get("p", "s", RUN).reason or ""
+        assert reason.startswith(f"{UNRESUMABLE}: ") == (kind == "not_found")
+        with state.projects.control.read() as tx:
+            (status,) = tx.sql.execute(
+                "SELECT status FROM research_resumes WHERE request=?", (request,)
+            ).fetchone()
+        assert status == "blocked"
+    finally:
+        documents.close()
+        state.projects.close()
+
+
 async def test_resume_can_be_interrupted_again_before_parent_admission(tmp_path: Path):
     from sandbox_science.orchestrator.context.history.operations import ToolJournal
     from sandbox_science.orchestrator.questions import Answer, Questions

@@ -308,6 +308,7 @@ export interface ChatMessage {
   offered: string | null;
   pins: Record<string, JsonValue>[];
   release: "tree_resume" | "stops_research" | "send_again" | null;
+  root: string | null;
 }
 
 /** How many check-ins a scope recorded and how they went. */
@@ -563,6 +564,7 @@ export interface CommentRequest {
   state: "queued" | "delivered" | "responded";
   delivered_run: string | null;
   responded_entry: string | null;
+  hold: "held" | "discarded" | null;
 }
 
 export interface CommentRequestAnchorInput {
@@ -1529,7 +1531,7 @@ export interface HeldCall {
   target: string;
 }
 
-/** A work request addressed to the session's main agent that a run of research work was offered and did not answer, or that the user's Stop held as it waited: held for the user, as a held chat message is (RS-6b, RS-12; the owner's decision of 2026-12-15). ``release`` says what sends it again, as ``ChatMessage.release`` does. */
+/** A work request addressed to the session's main agent that a run of research work was offered and did not answer before that run ended, or that the user's Stop held as it waited: held for the user, as a held chat message is (RS-6b, RS-12; the owner's decision of 2026-12-15). ``release`` says what sends it again, as ``ChatMessage.release`` does; none for one a response consumed, which reconciliation delivers. */
 export interface HeldRequest {
   request_id: string;
   thread_id: string;
@@ -1537,7 +1539,8 @@ export interface HeldRequest {
   text: string;
   created_at: number;
   reason: string;
-  release: "tree_resume" | "stops_research" | "send_again";
+  release: "tree_resume" | "stops_research" | "send_again" | null;
+  root: string | null;
 }
 
 export interface HistoryChunk {

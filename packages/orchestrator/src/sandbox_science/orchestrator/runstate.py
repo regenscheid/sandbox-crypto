@@ -36,7 +36,7 @@ from pydantic import Field, JsonValue
 from sandbox_science.contracts import SYSTEM_CLOCK, Clock, Identifier
 from sandbox_science.contracts.model import Contract, UserName
 
-from .continuity.holds import USER_STOP, Release, resumable, stop_tree
+from .continuity.holds import RUNNING, USER_STOP, Release, resumable, stop_tree, tree_live
 from .continuity.holds import waits_for_model as _waits_for_model
 from .continuity.outage import UNAVAILABLE
 from .control import ControlError, ControlStore
@@ -247,9 +247,15 @@ class ChatMessage(Contract):
     release: Release | None = None
     """For a held message, what sends it again (RS-11, RS-12): ``tree_resume``, the
     session's Resume, which continues the unfinished research it was offered to and
-    answers it there; ``send_again``, the user's Send again of this one message, or its
-    Discard: a Stop's hold, a hold no research work was offered, or one whose research the
-    session's Resume would not continue now. ``None`` for a message that is not held."""
+    answers it there; ``stops_research``, the user's Send again or Discard of this one
+    message, which stops the unfinished research the session's Resume would not continue
+    now; ``send_again``, the user's Send again or Discard: a Stop's hold, or a hold no
+    unfinished research was offered. ``None`` for a message that is not held, or that a
+    response consumed, which reconciliation delivers."""
+    root: str | None = None
+    """For a held message of unfinished research (``tree_resume``, ``stops_research``), the
+    root of that research: a Send again or Discard that stops it stops it for every item
+    held for it."""
 
     @property
     def platform(self) -> bool:
@@ -309,18 +315,25 @@ _RELEASE: Final = (
 )
 """What sends the held message ``m`` again (``ChatMessage.release``, ``continuity/holds``);
 none for one a response consumed, which reconciliation delivers."""
+_ROOT: Final = (
+    f"CASE WHEN m.state='held' AND NOT EXISTS ({_CONSUMED}) THEN (SELECT w.root "  # noqa: S608 - fixed fragments
+    "FROM research_attempts a JOIN research_work w USING(project,session,work) "
+    "WHERE a.project=m.project_id AND a.session=m.session_id AND a.run=m.offered "
+    "AND w.state NOT IN ('completed','stopped')) END"
+)
+"""The root of the unfinished research the held message ``m`` waits on (``ChatMessage.root``)."""
 _MESSAGE_COLUMNS: Final = (
     "m.message_id, m.number, m.text, m.author, m.created_at, m.state, m.run, m.reason, "  # noqa: S608 - fixed fragments
     "m.offered, (SELECT pins FROM chat_pins c WHERE c.project_id = m.project_id AND "
     "c.session_id = m.session_id AND c.source = 'message' AND c.key = m.message_id), "
-    f"{_RELEASE}"
+    f"{_RELEASE}, {_ROOT}"
 )
-_SETTLED_ROOT: Final = (
+_OFFERED_ROOT: Final = (
     "SELECT w.root FROM research_attempts a JOIN research_work w USING(project,session,work) "
-    "WHERE a.project=? AND a.session=? AND a.run=? AND w.state NOT IN ('completed','stopped')"
+    "WHERE a.project=? AND a.session=? AND a.run=?"
 )
-"""The root of the unfinished work a settled message was offered to, which its settling
-stops (``stops_research``)."""
+"""The root of the research work a settled message was offered to: refused while a run of
+it holds the session's lease, and stopped when it is unfinished (``stops_research``)."""
 
 
 class RunState:
@@ -568,9 +581,11 @@ class RunState:
         fresh input no longer attached to the work it was offered to, which a run receives
         as the user's own message rather than as one an earlier run left to finish
         (``SENT_AGAIN``). Unfinished research it was offered to is stopped in the same
-        write, so that no later Resume asks it again (``stops_research``). One the Resume
-        sends (``tree_resume``) is refused, and so is one a response consumed, which is
-        delivered instead. Asked again, the message is returned as it is."""
+        write, so that no later Resume asks it again (``stops_research``). Refused, a
+        conflict: one the Resume sends (``tree_resume``); one whose research a run holds
+        the session's lease for, as a stopped run does until it ends (``running``); and
+        one a response consumed, which is delivered instead. Asked again, the message is
+        returned as it is."""
         return self._settle(project, session, message_id, "queued", SENT_AGAIN)
 
     def discard(self, project: str, session: str, message_id: str) -> ChatMessage:
@@ -623,9 +638,20 @@ class RunState:
                     "Resume sends this message: it continues the research it was offered to",
                     {"reason": "tree_resume"},
                 )
-            if found.release == "stops_research" and found.offered is not None:
-                (root,) = db.execute(_SETTLED_ROOT, (project, session, found.offered)).fetchone()
-                stop_tree(db, project, session, str(root), now)
+            offered = (
+                None
+                if found.offered is None
+                else db.execute(_OFFERED_ROOT, (project, session, found.offered)).fetchone()
+            )
+            fresh = self._now().timestamp() - self.lease_seconds
+            if offered is not None and tree_live(db, project, session, str(offered[0]), fresh):
+                # Its run still holds the session, as a stopped one does until it ends: it
+                # may yet answer the message, and its research is never stopped from here.
+                raise ControlError(
+                    CONFLICT, "the research of this message runs now", {"reason": RUNNING}
+                )
+            if found.release == "stops_research" and offered is not None:
+                stop_tree(db, project, session, str(offered[0]), now)
             db.execute(
                 "UPDATE session_messages SET state=?,reason=?,updated_at=?,offered=CASE "
                 "WHEN ?='queued' THEN NULL ELSE offered END WHERE message_id=? "
@@ -1470,6 +1496,7 @@ def _message(row: tuple[object, ...]) -> ChatMessage:
             "offered": offered,
             "pins": json.loads(cast(str, pins)) if pins else [],
             "release": row[10],
+            "root": row[11],
         }
     )
 

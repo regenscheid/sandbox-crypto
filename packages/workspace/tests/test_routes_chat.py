@@ -9,10 +9,12 @@ from pathlib import Path
 from typing import Any
 
 from sandbox_science.contracts import EnvironmentState, ExecutionContext
+from sandbox_science.orchestrator.context.history import Archive, Entry
+from sandbox_science.orchestrator.context.history.usage import AnsweredUsage
 from sandbox_science.orchestrator.continuity.records import WorkRecords
 from sandbox_science.orchestrator.documents import USER, DocumentStore, store_path
 from sandbox_science.orchestrator.documents.annotations import Annotations
-from sandbox_science.orchestrator.projects import ProjectStore
+from sandbox_science.orchestrator.projects import ModelUsage, ProjectStore
 from sandbox_science.orchestrator.questions import Questions
 from sandbox_science.orchestrator.runstate import RunState
 from sandbox_science.testing import FakeClock
@@ -377,6 +379,40 @@ async def test_held_work_requests_are_listed_and_settled_as_held_messages_are(
         404,
         "not_found",
     )
+
+
+async def test_the_listing_delivers_held_input_a_response_consumed(
+    aiohttp_client: ClientFactory, state_dir: Path, static_dir: Path
+) -> None:
+    """L5 of the third round's review: a held message a model response consumed has no
+    release, and only reconciliation, at a run's end or a queued message's look, marked
+    it delivered. The listing reconciles it as it reads it: it is listed delivered."""
+    store = ProjectStore(state_dir)
+    try:
+        WorkRecords(store.control).admit("p1", "a", ROOT)
+        state = RunState(store.control)
+        state.post("p1", "a", "m-1", "The original question.", author="user")
+        state.acquire("p1", "a", ROOT, "a-service")
+        state.offer("p1", "a", ["m-1"], ROOT)
+        Archive(store.control).append(
+            "p1",
+            "a",
+            ROOT,
+            Entry("assistant", "assistant", "Answered."),
+            model_usage=AnsweredUsage(
+                ordinal=1, observed_at=datetime.now(UTC), usage=ModelUsage(cost=0)
+            ),
+            consumed={"messages": {"m-1"}},
+        )
+        state.release("p1", "a", "a-service")
+        state.hold("p1", "a", ["m-1"])
+        (held,) = state.messages("p1", "a")
+        assert (held.state, held.release) == ("held", None)
+    finally:
+        store.close()
+    client = await workspace(aiohttp_client, state_dir, static_dir)
+    (listed,) = (await (await client.get(SESSION + "/messages")).json())["messages"]
+    assert (listed["state"], listed["run"]) == ("delivered", ROOT)
 
 
 async def test_a_waiting_message_says_what_the_worker_is_making(

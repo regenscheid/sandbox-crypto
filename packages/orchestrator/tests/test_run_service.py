@@ -828,6 +828,67 @@ async def test_a_message_settled_from_research_resume_leaves_is_not_asked_again(
         await service.close()
 
 
+async def test_a_message_its_stopped_run_still_holds_waits_for_that_run_to_end(
+    harness: Harness,
+) -> None:
+    """H1 of the third round's review, for messages: after Stop, the stopped run holds the
+    session's lease until it ends, and may still answer what it was offered. Send again and
+    Discard refuse the message until then (409 ``running``); then it is the user's."""
+    post(harness, "m-1", "The original question.")
+    gate = Gate()
+    script = (Reply("Never sent.", before=gate), Reply("Answered it."))
+    async with serving(harness, *script, serve=False) as service:
+        await service.tick()
+        await asyncio.wait_for(gate.entered.wait(), 20)
+        first = service.active[PROJECT, SESSION].task
+        assert first is not None
+        WorkRecords(service.stores.projects.control).stop_session(PROJECT, SESSION)
+        (held,) = runs(harness).messages(PROJECT, SESSION)
+        assert (held.state, held.reason, held.release) == ("held", USER_STOP, "send_again")
+        for settle in (runs(harness).send_again, runs(harness).discard):
+            with pytest.raises(ControlError) as refused:
+                settle(PROJECT, SESSION, "m-1")
+            assert refused.value.details == {"reason": "running"}
+        await service.tick()  # sees the Stop: the run is cancelled at once
+        await first
+        gate.release.set()
+        await service.tick()  # lets the stopped run go
+        assert runs(harness).send_again(PROJECT, SESSION, "m-1").state == "queued"
+        await ran(service)
+        assert states(harness) == {"m-1": "delivered"}
+        await service.close()
+
+
+async def test_after_stop_a_message_the_run_had_not_taken_is_answered_on_its_own(
+    harness: Harness,
+) -> None:
+    """L2 of the third round's review, which the owner decided on 2026-12-15: a message the
+    user writes while a run works, which that run has not taken (it waits in a model call),
+    is not held by the user's Stop. It stays queued, and a run of its own answers it after
+    the Stop; what the stopped run was offered stays held."""
+    post(harness, "m-1", "Start the long computation.")
+    gate = Gate()
+    script = (Reply("Never sent.", before=gate), Reply("Answered m-2 after the Stop."))
+    async with serving(harness, *script, serve=False) as service:
+        await service.tick()
+        await asyncio.wait_for(gate.entered.wait(), 20)
+        first = service.active[PROJECT, SESSION].task
+        assert first is not None
+        post(harness, "m-2", "Also run it for n = 10^6.")
+        stopped = WorkRecords(service.stores.projects.control).stop_session(PROJECT, SESSION)
+        assert stopped.held == 1  # m-1 alone, which the run was offered
+        assert states(harness) == {"m-1": "held", "m-2": "queued"}
+        await service.tick()  # sees the Stop: the run is cancelled
+        await first
+        gate.release.set()
+        await ran(service)  # lets the stopped run go, and starts one for m-2
+        _, second = names(harness)
+        assert delivered_by(harness) == {"m-1": None, "m-2": second}
+        assert states(harness) == {"m-1": "held", "m-2": "delivered"}
+        assert len(harness.gateway.main) == 2
+        await service.close()
+
+
 async def stopped_first_run(service: RunService, gate: Gate) -> None:
     """The first run waits in its model call, and the user's Stop ends it there."""
     await service.tick()
@@ -1330,6 +1391,48 @@ def test_stop_ends_every_wait_for_the_model_and_holds_what_waited(tmp_path: Path
     with pytest.raises(ControlError) as late:  # no wait now: a queued message is sent
         holds.state.discard("p", "s", "m-late")
     assert late.value.details == {"reason": "queued"}
+    holds.projects.close()
+
+
+def test_a_childs_refusal_for_good_leaves_its_roots_input_to_the_resume(tmp_path: Path) -> None:
+    """M1 of the third round's review: a Resume refused for good for a delegated child
+    (say, a lost worker operation) does not take the root's input from the session's
+    Resume, which still claims the tree, continues its root and sends that input."""
+    holds = Holds(tmp_path)
+    root, child = PAUSED, "20261215T000000500000Z-child"
+    holds.post("m-1")
+    holds.works.admit("p", "s", root)
+    holds.works.admit("p", "s", child, parent=root)
+    holds.state.acquire("p", "s", root, "holder-root")
+    holds.state.offer("p", "s", ["m-1"], root)
+    holds.state.release("p", "s", "holder-root")
+    holds.works.block("p", "s", child, f"{UNRESUMABLE}: lost_operation: worker cannot tell")
+    holds.works.interrupt_run("p", "s", root)
+    holds.state.hold("p", "s", ["m-1"], "interrupted")
+    assert holds.held()["m-1"] == ("held", "interrupted", "tree_resume")
+    request = holds.works.request("p", "s")
+    assert request is not None
+    holds.claim(request)
+    assert holds.states() == {"m-1": "queued"}
+    holds.projects.close()
+
+
+def test_stop_ends_research_whose_latest_resume_failed(tmp_path: Path) -> None:
+    """L6 of the third round's review: research whose latest Resume failed, whatever the
+    cause, always has a way out: the user's Stop stops it, and its held input is then the
+    user's to send again."""
+    holds = Holds(tmp_path)
+    older, newer = PAUSED, "20261215T000003000000Z-newer"
+    holds.paused(older, "m-older")
+    holds.paused(newer, "m-newer")
+    request = holds.works.request("p", "s", older)  # the user resumes the older research
+    assert request is not None
+    holds.works.reject_queued("p", "s", request, "ValidationError: the saved inputs changed")
+    assert holds.held()["m-older"][2] == "stops_research"
+    stopped = holds.works.stop_session("p", "s")
+    assert holds.works.get("p", "s", older).state == "stopped"
+    assert stopped.stopped == 2  # the current research, and the one whose Resume failed
+    assert holds.held()["m-older"] == ("held", None, "send_again")
     holds.projects.close()
 
 

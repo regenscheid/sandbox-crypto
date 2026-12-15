@@ -21,7 +21,14 @@ from sandbox_science.orchestrator.notices import PLATFORM_AUTHORS
 from sandbox_science.orchestrator.projects import RunName, RunRecord, run_id_of, run_name
 
 from .effort import EffortAudit, ResumeEffort, read_override
-from .holds import USER_STOP, hold_requests, stop_tree, waiting_on_model, waiting_root
+from .holds import (
+    USER_STOP,
+    failed_resumes,
+    hold_requests,
+    stop_tree,
+    waiting_on_model,
+    waiting_root,
+)
 from .outage import unavailable_of, unavailable_reason
 
 State = Literal["running", "waiting", "paused", "blocked", "completed", "stopped"]
@@ -746,17 +753,19 @@ class WorkRecords:
         the owner's decision of 2026-12-15), in one transaction: the run that holds the
         session is cancelled, as its own Stop cancels it; every queued Resume, the user's
         or automatic recovery's, is blocked; and the session's current tree, with the
-        tree of a Resume that is queued or running, and every tree that waits for the
-        model service, is stopped where unfinished, so that automatic recovery neither
-        starts it nor waits to, and no wait for the model service is left. Input that a run
-        was offered and that waits to be tried again, the platform's own queued input, and
-        what the user wrote while the research waited for the model service, messages and
-        work requests alike, is held for the user (``user_stop``): Stop releases nothing by
-        itself. A stopped tree stays stopped,
-        and so does its held input (the owner's decision of 2026-12-15): a new message is
-        answered on its own, and only the user sends that input again, by the session's
-        Resume once no unfinished research waits for one, or by the message's own Send
-        again."""
+        tree of a Resume that is queued or running, every tree that waits for the model
+        service, and every tree whose latest Resume failed, whatever the cause, is stopped
+        where unfinished, so that automatic recovery neither starts it nor waits to, no
+        wait for the model service is left, and research whose Resume fails has a way out.
+        Input that a run was offered and that waits to be tried again, the platform's own
+        queued input, and what the user wrote while the research waited for the model
+        service, messages and work requests alike, is held for the user (``user_stop``):
+        Stop releases nothing by itself. A message the user wrote while a run worked, which
+        that run had not taken, stays queued, and is answered on its own after the Stop
+        (the owner's decision of 2026-12-15). A stopped tree stays stopped, and so does its
+        held input (the owner's decision of 2026-12-15): a new message is answered on its
+        own, and only the user sends that input again, by the session's Resume once no
+        unfinished research waits for one, or by the message's own Send again."""
         now = self.clock.now()
         with self.control.write() as tx:
             db = tx.sql
@@ -778,15 +787,19 @@ class WorkRecords:
                     (project, session, lease[0], now.isoformat()),
                 )
             waited = waiting_root(db, project, session)
-            roots = {
-                str(row[0])
-                for row in db.execute(
-                    "SELECT root FROM research_resumes WHERE project=? AND session=? "
-                    "AND status IN ('queued','running') UNION SELECT root "
-                    "FROM research_sessions WHERE project=? AND session=?",
-                    (project, session, project, session),
-                )
-            } | set(waiting_on_model(db, project, session))
+            roots = (
+                {
+                    str(row[0])
+                    for row in db.execute(
+                        "SELECT root FROM research_resumes WHERE project=? AND session=? "
+                        "AND status IN ('queued','running') UNION SELECT root "
+                        "FROM research_sessions WHERE project=? AND session=?",
+                        (project, session, project, session),
+                    )
+                }
+                | set(waiting_on_model(db, project, session))
+                | set(failed_resumes(db, project, session))
+            )
             resumes = db.execute(
                 "UPDATE research_resumes SET status='blocked',reason='user_stop' "
                 "WHERE project=? AND session=? AND status='queued'",

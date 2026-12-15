@@ -108,11 +108,13 @@ class Recovery:
             await threaded(
                 self.records.reject_queued, self.project, self.session, self.request, str(exc)
             )
-            # No later Resume finds the blueprint either: what the tree's runs were offered
-            # is the user's to send again or discard (RS-12).
-            await threaded(
-                self.records.block, self.project, self.session, root, f"{UNRESUMABLE}: {exc}"
-            )
+            if exc.kind == NOT_FOUND:
+                # No later Resume finds the blueprint either: what the tree's runs were
+                # offered is the user's to send again or discard (RS-12). A store that
+                # was busy or away is no such refusal: the next Resume reads it again.
+                await threaded(
+                    self.records.block, self.project, self.session, root, f"{UNRESUMABLE}: {exc}"
+                )
             return True
         began = blueprint.context.policy_revision
         project = None if began is None else await threaded(self.stores.projects.get, self.project)
