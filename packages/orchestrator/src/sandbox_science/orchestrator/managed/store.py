@@ -33,6 +33,7 @@ from sandbox_science.orchestrator.control.errors import (
     NOT_FOUND,
     POLICY_DENIED,
 )
+from sandbox_science.orchestrator.documents import DocumentStore
 
 from .records import (
     BODIES,
@@ -71,6 +72,19 @@ _INVERSE: Final = {
 }
 """The changes undo reverses besides a change of fields (MC-44); a removal of a server, a
 source or a credential, and a credential's setting, have none."""
+
+
+def has_undo(operation: str, kind: str | None) -> bool:
+    """Whether undo reverses a change of this operation and kind (MC-44), as ``undo`` does
+    for a record's latest change: a change of a record's fields, but a credential's, and
+    the changes ``_INVERSE`` names. A removal of a server, a source or a credential, a
+    credential's setting and the registrar's outcomes, a detach, a fetch, a pin and an
+    unpin have none."""
+    if kind is None:
+        return False
+    return (operation == "change" and kind != "credential") or (operation, kind) in _INVERSE
+
+
 _ROW: Final = (
     "SELECT kind,name,revision,owner,status,body,detached_from,changed FROM managed_records"
 )
@@ -94,6 +108,12 @@ class ManagedRecords:
 
     def __init__(self, control: ControlStore) -> None:
         self.control = control
+
+    @classmethod
+    def of(cls, documents: DocumentStore) -> ManagedRecords:
+        """The records kept in the documents' control store, as the workspace reads and
+        changes them: through its read-only store for a view, its writer for a change."""
+        return cls(documents.control)
 
     def records(
         self, kind: str | None = None, *, removed: bool = False, strict: bool = False
@@ -131,18 +151,31 @@ class ManagedRecords:
         return None if found is None else str(found[0])
 
     def events(
-        self, *, kind: str | None = None, name: str | None = None, limit: int = 100
+        self,
+        *,
+        kind: str | None = None,
+        name: str | None = None,
+        way: str | None = None,
+        actor: str | None = None,
+        before: int | None = None,
+        limit: int = 100,
     ) -> list[Event]:
-        """The events, newest first, of one record or all."""
+        """The events, newest first, of one record or all: of one way (``app``, ``cli``,
+        ``file``…) or one actor's (by the name it is shown by, such as ``cli:andy``),
+        before the event ``before``, for a page after another."""
         if self.control.missing:
             return []
         with self.control.read() as tx:
             rows = tx.sql.execute(
                 "SELECT event_id,at,actor,operation,kind,name,before,after,outcome,detail "
                 "FROM managed_events WHERE (? IS NULL OR kind=?) AND (? IS NULL OR name=?) "
+                "AND (? IS NULL OR way=?) AND (? IS NULL OR event_id<?) "
+                "AND (? IS NULL OR CASE way WHEN 'cli' THEN 'cli:' WHEN 'file' THEN 'file:' "
+                "ELSE '' END || json_extract(actor, '$.name')=?) "
                 "ORDER BY event_id DESC LIMIT ?",
-                (kind, kind, name, name, max(1, min(limit, 1000))),
-            ).fetchall()
+                (kind, kind, name, name, way, way, before, before, actor, actor,
+                 max(1, min(limit, 1000))),
+            ).fetchall()  # fmt: skip
         return [
             Event(
                 event=r[0],

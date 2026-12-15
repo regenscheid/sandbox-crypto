@@ -275,6 +275,11 @@ class McpServiceView(Contract):
     the direct path, where control gives no state."""
     since: datetime | None = None
     """With ``state``: since when the project's connector has been connected, or none has."""
+    reason: str | None = None
+    """With ``not_in_policy``, why control's status says the project's connector leaves the
+    service out (docs/specs/managed-connectors-and-skills.md, MC-15): such as
+    ``awaiting_policy``, ``awaiting_credential`` or ``awaiting_classification``, which its
+    connector holds for listings only."""
     unlisted: bool = False
     """Control's status names the service for the project, but the workspace was not given
     it, so no purpose is known: a configuration older than control's."""
@@ -437,6 +442,7 @@ def _inventory(
                 canary=canary_view(canaries.get(item.name)),
                 state=status.servers[item.name].state if status is not None else None,
                 since=status.servers[item.name].since if status is not None else None,
+                reason=status.servers[item.name].reason if status is not None else None,
                 unlisted=item.name in found.unlisted,
             )
             for item in found.services

@@ -12,9 +12,12 @@ past the limit ends the oldest of that user's own first), it compares ``sub``, w
 Authentik keeps whatever the username becomes.
 
 The admin-only actions call ``require_admin``: accepting or editing an MCP service's
-classification and re-accepting its tool list after drift (CL-3, CL-4), a project-scope
-grant, clearing a hold, resolving a recovery, deciding a resource extension and changing
-the agents' model settings. Each is logged with the user's name, and so is each answer to
+classification and re-accepting its tool list after drift (CL-3, CL-4), drafting one from
+a reported listing's hints, a project-scope grant, clearing a hold, resolving a recovery,
+deciding a resource extension, changing the agents' model settings, and every change of
+the managed connectors and skills: a server, its credential (only with an admin group), a
+connector project, an assignment, a skill source, a fetch, a pin or an unpin, a detach and
+an undo (managed.py, docs/specs/managed-connectors-and-skills.md, MC-42). Each is logged with the user's name, and so is each answer to
 a permission request and each revoked grant (``log_action``). Turning a configured MCP
 service back on is admin-only too; the connector settings refuse it in the transaction
 that writes them (``widen``), so that no change between a check and the write slips by.

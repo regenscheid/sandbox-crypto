@@ -1851,6 +1851,195 @@ export interface LockfileSelection {
   lockfile: LockfileRef | null;
 }
 
+/** What approves a server left out, as control's status says it (MC-16): the policy entry, the revision it was compared with and the operator's command; or the change for the ceiling, the slots and a provider. The operator's to copy and run. */
+export interface ManagedApproval {
+  entry: Record<string, JsonValue> | null;
+  compared: string | null;
+  command: string | null;
+}
+
+/** A server assigned to a connector project. */
+export interface ManagedAssignment {
+  project: string;
+  meta: ManagedMeta;
+  control: ManagedControlState | null;
+}
+
+export interface ManagedBehind {
+  about: string;
+  index: boolean;
+}
+
+/** A record a write made or changed. */
+export interface ManagedChange {
+  kind: string;
+  name: string;
+  meta: ManagedMeta;
+  note: string | null;
+}
+
+export interface ManagedConnector {
+  connected: boolean;
+  since: string | null;
+}
+
+/** A server's state for a project as control's status gives it (CS-20, MC-15). */
+export interface ManagedControlState {
+  state: "served" | "not_in_policy" | "connector_unavailable";
+  reason: string | null;
+  since: string | null;
+  approval: ManagedApproval | null;
+}
+
+/** A server's credential: its key names and state, never a value (MC-22). */
+export interface ManagedCredential {
+  meta: ManagedMeta;
+  keys: string[];
+  state: string;
+  set_by: string | null;
+  set_at: string | null;
+  applied_at: string | null;
+  inherited: boolean;
+  provider: string | null;
+  provider_revision: string | null;
+  reason: string | null;
+  sealed_to: string | null;
+}
+
+/** One change, refusal or apply (MC-43), and whether undo reverses it (MC-44). */
+export interface ManagedEvent {
+  event: number;
+  at: string;
+  actor: string;
+  way: string;
+  operation: string;
+  kind: string | null;
+  name: string;
+  before: number;
+  after: number;
+  outcome: "done" | "refused";
+  detail: Record<string, JsonValue>;
+  undo: boolean;
+}
+
+export interface ManagedEvents {
+  events: ManagedEvent[];
+  next_before: number | null;
+}
+
+/** A fetch of a source (MC-38): asked, running, awaiting its host, done or failed. */
+export interface ManagedFetch {
+  fetch: number;
+  ref: string | null;
+  state: "asked" | "running" | "awaiting_source_host" | "done" | "failed";
+  commit: string | null;
+  import_id: number | null;
+  asked_by: string;
+  asked: string;
+  changed: string;
+  detail: Record<string, JsonValue>;
+}
+
+/** A record's revision, owner, status and state, as the records alone tell it. */
+export interface ManagedMeta {
+  revision: number;
+  owner: string;
+  status: "active" | "disabled" | "removed";
+  state: string;
+  detached_from: string | null;
+  changed: string;
+  applied: string | null;
+}
+
+/** ``GET /api/v0/managed``: the managed records as the pages show them. */
+export interface ManagedOverview {
+  observed_at: string;
+  admin_group: string | null;
+  app_credentials: boolean;
+  sealing_key: boolean;
+  servers: ManagedServer[];
+  projects: ManagedProject[];
+  sources: ManagedSource[];
+  invalid: string[];
+  removed: Record<string, Record<string, number>>;
+  pass_tokens: number;
+  pass_cost: number | null;
+  max: number | null;
+  status_at: string | null;
+  status_unavailable: string | null;
+}
+
+export interface ManagedPin {
+  project: string;
+  import_id: number;
+  revision: string;
+  pinned: number;
+  owner: string;
+}
+
+/** A pin or an unpin: the revision, and the skills added, removed and changed. */
+export interface ManagedPinChange {
+  project: string;
+  source: string;
+  revision: string;
+  import_id: number;
+  changes: Record<string, JsonValue> | null;
+}
+
+/** A project of the deployment, and whether it gets a connector sandbox (MC-27). */
+export interface ManagedProject {
+  project: string;
+  known: boolean;
+  connector_project: ManagedMeta | null;
+  open_sessions: number;
+  connector: ManagedConnector | null;
+}
+
+/** A fetched revision of a source: an import, which a project may pin. */
+export interface ManagedRevision {
+  import_id: number;
+  commit: string | null;
+  archive_sha256: string | null;
+  created: string;
+  skills: number;
+  license: Record<string, JsonValue> | null;
+}
+
+/** A server of the deployment (MC-1, MC-24), with its credential and assignments. */
+export interface ManagedServer {
+  name: string;
+  meta: ManagedMeta;
+  url: string | null;
+  host: string | null;
+  mcp_revision: string;
+  auth: "headers" | "bearer" | "oauth" | "none";
+  headers: Record<string, string>;
+  scheme: string | null;
+  scopes: string[];
+  provider: string;
+  adopted: boolean;
+  about: string;
+  index: boolean;
+  behind: Record<string, ManagedBehind>;
+  credential: ManagedCredential | null;
+  assignments: ManagedAssignment[];
+}
+
+/** A skill-pack source (MC-34), its fetches, fetched revisions and pins. */
+export interface ManagedSource {
+  name: string;
+  meta: ManagedMeta;
+  kind: "git" | "archive";
+  origin: string;
+  host: string | null;
+  ref: string | null;
+  path: string | null;
+  model_pass: boolean;
+  fetches: ManagedFetch[];
+  revisions: ManagedRevision[];
+  pins: ManagedPin[];
+}
+
 /** The newest scheduled canary of a service: a bounded listing from the trusted side, not a tool call, and not the user's own check. */
 export interface McpCanary {
   at: string;
@@ -1906,6 +2095,7 @@ export interface McpServiceView {
   canary: McpCanary | null;
   state: "served" | "not_in_policy" | "connector_unavailable" | null;
   since: string | null;
+  reason: string | null;
   unlisted: boolean;
 }
 

@@ -120,6 +120,13 @@ from sandbox_science.workspace.ledger import (
     LedgerListing,
     LedgerWork,
 )
+from sandbox_science.workspace.managed import (
+    ManagedChange,
+    ManagedEvents,
+    ManagedFetch,
+    ManagedOverview,
+    ManagedPinChange,
+)
 from sandbox_science.workspace.mcp_services import McpInventory
 from sandbox_science.workspace.mcp_traffic import ProjectMcpTraffic
 from sandbox_science.workspace.memory import MemoryAnswer, MemoryHistory, MemoryProposals
@@ -198,6 +205,11 @@ MODELS: tuple[type[BaseModel], ...] = (
     MemoryAnswer,
     ProjectSkills,
     McpInventory,
+    ManagedOverview,
+    ManagedEvents,
+    ManagedChange,
+    ManagedFetch,
+    ManagedPinChange,
     ProjectMonitor,
     ProjectMcpTraffic,
     ClassificationListing,

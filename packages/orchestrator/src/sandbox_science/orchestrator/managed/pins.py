@@ -80,6 +80,18 @@ def unpinned(db: sqlite3.Connection, actor: Actor, project: str, source: str) ->
     return made
 
 
+def owners(records: store.ManagedRecords, project: str) -> dict[str, str]:
+    """Who owns each of ``project``'s pins, by source: a file's pin is read-only to the app
+    and the CLI (MC-8), as the workspace's pages show it."""
+    if records.control.missing:
+        return {}
+    with records.control.read() as tx:
+        held = tx.sql.execute(
+            "SELECT source FROM project_skill_pins WHERE project=? ORDER BY source", (project,)
+        ).fetchall()
+        return {source: owner(tx.sql, project, source) for (source,) in held}
+
+
 def owner(db: sqlite3.Connection, project: str, source: str) -> str:
     """Who owns ``project``'s pin of ``source``: who pinned it last, by its events."""
     found = db.execute(
