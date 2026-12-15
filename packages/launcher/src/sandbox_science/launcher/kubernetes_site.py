@@ -768,17 +768,21 @@ def manager_fetches(site: Site, bundle: BundleConfig) -> ManagerFetches:
         raise BundleError(f"[fetches] cannot make the manager's fetch sandboxes: {exc}") from None
 
 
-def helper_policy(site: Site) -> bytes:
+def helper_policy(site: Site, bundle: BundleConfig) -> bytes:
     """``bootstrap/helpers.yaml``: the deployment's first helper policy (MC-35), from the
-    site's ``[skills] source_hosts``: denying by default, and git upload-pack to those hosts
-    on 443 alone. The operator stores it with ``policy add --helpers``, which is the approval
+    site's ``[skills] source_hosts`` and ``[mcp_direct] auth_hosts``: denying by default,
+    git upload-pack to the first and HTTPS ``GET`` and ``POST`` to the second, on 443
+    alone. The operator stores it with ``policy add --helpers``, which is the approval
     (MC-13); a later revision is the operator's file. Checked as ``policy add`` checks it."""
     hosts = site.skills.source_hosts
+    auth = bundle.mcp_direct.auth_hosts if bundle.mcp_direct is not None else ()
     lines = [
         "# SPDX-License-Identifier: MIT",
-        "# The helper policy: the hosts fetch sandboxes may reach for skill sources",
-        "# (docs/specs/managed-connectors-and-skills.md, MC-35), from the site's",
-        "# [skills] source_hosts. Store it with policy add --helpers (README, step 3).",
+        "# The helper policy: the hosts fetch sandboxes may reach for skill sources, and",
+        "# auth sandboxes for the managed oauth servers' connections",
+        "# (docs/specs/managed-connectors-and-skills.md, MC-35), from the site's [skills]",
+        "# source_hosts and [mcp_direct] auth_hosts. Store it with policy add --helpers",
+        "# (README, step 3).",
         "apiVersion: sandbox-science/v0alpha1",
         "kind: ProjectPolicy",
         "metadata:",
@@ -786,10 +790,10 @@ def helper_policy(site: Site) -> bytes:
         "defaults:",
         "  action: deny",
     ]
+    if hosts or auth:
+        lines += ["network:", "  rules:"]
     if hosts:
         lines += [
-            "network:",
-            "  rules:",
             "    - name: skill-sources",
             "      operation: git",
             "      action: allow",
@@ -798,12 +802,24 @@ def helper_policy(site: Site) -> bytes:
             "        git_service: upload-pack",
             "        ports: [443]",
         ]
+    if auth:
+        lines += [
+            "    - name: auth-endpoints",
+            "      operation: http",
+            "      action: allow",
+            "      match:",
+            f"        hosts: [{', '.join(auth)}]",
+            "        methods: [GET, POST]",
+            "        ports: [443]",
+        ]
     text = "\n".join(lines) + "\n"
     try:
         found = helper_hosts(parse_policy(text.encode(), source="bootstrap/helpers.yaml"))
     except PolicyLoadError as exc:
-        raise BundleError(f"[skills] source_hosts make no helper policy: {exc}") from None
-    if found.sources != frozenset(hosts) or found.auth:
+        raise BundleError(
+            f"[skills] source_hosts and [mcp_direct] auth_hosts make no helper policy: {exc}"
+        ) from None
+    if found.sources != frozenset(hosts) or found.auth != frozenset(auth):
         raise BundleError("bootstrap/helpers.yaml is not the helper policy its hosts make")
     return text.encode()
 
@@ -1000,7 +1016,7 @@ def plan(site: Site, bundle: BundleConfig) -> dict[str, bytes]:
             check["control"][MANAGED_FILE] = site_document(site, bundle).encode()
         except LauncherError as exc:  # a server the records could not take: never rendered
             raise BundleError(error_text(exc)) from None
-    helpers = helper_policy(site) if bundle.fetches is not None else None
+    helpers = helper_policy(site, bundle) if bundle.fetches is not None else None
     models = control_models(site.model, site.skills, site.runtime.revision)
     # The registrar's key pair (MC-19): its private half for the manager's Secret alone,
     # its public half in control's settings.

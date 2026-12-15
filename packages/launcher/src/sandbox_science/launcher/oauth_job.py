@@ -1,0 +1,866 @@
+# SPDX-License-Identifier: MIT
+"""The registrar's process for one auth job of a managed ``oauth`` server
+(docs/specs/managed-connectors-and-skills.md, MC-52 to MC-56): a discovery and
+registration, or an attempt's exchange, which ends with the server's provider holding the
+access token and the gateway its refresh.
+
+    python -I -m sandbox_science.launcher.oauth_job --key KEY_FILE \\
+        --openshell /absolute/path/to/openshell [--sandbox NAME --python PYTHON] \\
+        [--host HOST ...] < job.json
+
+Its standard input is one JSON line, ``{"discover": DiscoveryJob}`` or ``{"exchange":
+ExchangeJob}``; its standard output one line of what it came to: the ``Discovered`` or
+``Exchanged`` report for control, with an exchange's ``updated`` (an existing provider
+updated, whose new refresh epoch has the owner attach each connector again, MC-58).
+Hardened as ``sealed_provider`` is: no core file, not traceable, no ``FAKE_*`` or ``LD_*``
+variable, a checked OpenShell CLI, a key file of its user's that no one else may read.
+
+- **Where the requests go.** On a host, from this process, to ``https://`` URLs on port 443
+  of the hosts ``--host`` names (``[mcp_direct] auth_hosts``); in Kubernetes from the auth
+  sandbox ``--sandbox``, which runs ``oauth_http`` and reaches only the helper policy's
+  auth hosts, through ``openshell sandbox exec``, whose standard input and output carry
+  them: the runtime manager's own process never holds a code, a verifier or a token. A URL
+  on another host stops a discovery as ``awaiting_auth_hosts``, naming it. No redirect is
+  followed; every answer is untrusted JSON, bounded and checked.
+- **Discovery** (MC-53, MCP authorization 2025-11-25): the server asked without a token,
+  its ``WWW-Authenticate`` read (RFC 6750, RFC 9728's ``resource_metadata``); its protected
+  resource metadata, whose ``resource`` must be the server's own origin and a prefix of its
+  path; the first authorization server it names whose metadata answers (RFC 8414, or
+  OpenID discovery), whose ``issuer`` must be the one it was asked as; S256 (RFC 7636),
+  a registration endpoint (RFC 7591) and the ``authorization_code`` grant required; then a
+  client registered for the redirect URI with ``token_endpoint_auth_method: none`` where
+  the server allows it. A client secret it issues is sealed here to the registrar's key;
+  a registration access token is dropped.
+- **Exchange** (MC-54, MC-56): before anything is sent, the gateway's listing is read and
+  the provider checked to be the registrar's for this token endpoint, so that no code is
+  spent while the gateway does not answer; then the verifier and the code (and a client
+  secret) open, each only for the server, attempt, issuer, token endpoint, client, redirect
+  URI and resource it was sealed for; the token request is made (``authorization_code``,
+  ``code_verifier``, ``redirect_uri``, ``resource``); and the provider ``ss-mcp-<server>``
+  is created from a profile generated for its token endpoint (one ``OAUTH_ACCESS_TOKEN``
+  credential, ``auth_style: bearer``, its refresh ``oauth2_refresh_token`` with
+  ``refresh_before`` 120 s, no endpoint, D57), or updated, and the gateway's refresh
+  configured with the client ID, the refresh token (and client secret), ``resource`` and
+  ``token_endpoint_auth_method``, each value in its command's environment alone. Nothing of
+  ours keeps a token after: the gateway refreshes (option A). When tokens were issued and
+  cannot be handed to the gateway, they are revoked (RFC 7009) where the metadata names a
+  revocation endpoint this process may reach, so that no grant is left live and unused.
+
+Its exit is 0 with the report, or ``WAIT`` with why on its standard error for trouble met
+before a code was sent (the gateway, the key file, the sandbox), which leaves the job to
+the next poll. No value is in an argument, an error, or anything it prints.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Final, Literal, cast
+from urllib.parse import quote, urlencode, urlsplit, urlunsplit
+
+import yaml
+from pydantic import ValidationError
+
+from sandbox_science.contracts.oauth import (
+    ACCESS_KEY,
+    MAX_VALUE,
+    AuthMethod,
+    Discovered,
+    DiscoveryJob,
+    Exchanged,
+    ExchangeJob,
+    OAuthBound,
+    Registration,
+    challenge,
+    checked_value,
+    https_url,
+    open_value,
+    scopes_of,
+    seal_value,
+)
+from sandbox_science.contracts.sealing import (
+    Envelope,
+    RegistrarKey,
+    SealingError,
+    public,
+    sealed_now,
+)
+
+from . import oauth_http
+from .access_provider import (
+    OpenShell,
+    RegistrationError,
+    check_cli,
+    check_environment,
+    harden,
+    has_profile,
+    provider_names,
+)
+from .sealed_provider import matched, read_key, type_of
+
+WAIT: Final = 3
+"""The exit of trouble met before any code was sent: the job stays for the next poll."""
+REFRESH_ENV: Final = "SS_OAUTH_REFRESH_TOKEN"
+SECRET_ENV: Final = "SS_OAUTH_CLIENT_SECRET"  # noqa: S105 - a variable's name, no value
+"""The variables the refresh configuration reads its secret material from: in that one
+command's environment alone (``--secret-material-env``)."""
+REFRESH_BEFORE: Final = "120s"
+"""The gateway's own refresh lead (MC-57): its sweep, every 60 s, mints 120 to 60 s before
+expiry (lab F21), after the registrar's quiet window has ended."""
+CLIENT_NAME: Final = "Sandbox Science"
+_METADATA_BYTES: Final = 64 * 1024
+_STDIN_BYTES: Final = 256 * 1024
+_EXEC_SECONDS: Final = 120.0
+MCP_REVISION: Final = "2025-11-25"
+_JSON: Final = {"Accept": "application/json"}
+
+
+class JobError(Exception):
+    """Why a job cannot go on: a ``failed`` outcome. Its message holds no value."""
+
+
+class UnavailableError(Exception):
+    """Trouble that is not the job's (the gateway, the sandbox, the key): it waits."""
+
+
+@dataclass(frozen=True)
+class Answer:
+    status: int
+    kind: str
+    challenge: str
+    body: str
+
+    def json(self) -> dict[str, Any]:
+        """The body as a JSON object, or a ``JobError``."""
+        try:
+            found = json.loads(self.body)
+        except (ValueError, RecursionError):
+            raise JobError("an answer is not JSON") from None
+        if not isinstance(found, dict):
+            raise JobError("an answer is not a JSON object")
+        return cast(dict[str, Any], found)
+
+
+class Requests:
+    """The job's HTTPS requests: from this process on a host, or through an auth sandbox's
+    ``oauth_http`` in Kubernetes; either reaches only ``hosts``."""
+
+    def __init__(
+        self,
+        hosts: frozenset[str],
+        *,
+        cli: str | None = None,
+        sandbox: str | None = None,
+        python: str | None = None,
+    ) -> None:
+        self.hosts = hosts
+        self._process: subprocess.Popen[str] | None = None
+        if sandbox is not None:
+            if cli is None or python is None:
+                raise UnavailableError("an auth sandbox's requests need the CLI and its Python")
+            argv = [
+                cli, "sandbox", "exec", "-n", sandbox, "--no-tty", "--no-login-shell", "--",
+                python, "-I", "-c", Path(oauth_http.__file__).read_text(encoding="utf-8"),
+                *sorted(hosts),
+            ]  # fmt: skip
+            try:
+                self._process = subprocess.Popen(  # noqa: S603 - the checked CLI
+                    argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
+                )  # fmt: skip
+            except OSError as exc:
+                raise UnavailableError(
+                    f"the auth sandbox's exec did not start: {exc.strerror}"
+                ) from None
+
+    def allowed(self, url: str) -> bool:
+        return oauth_http.allowed(url, self.hosts)
+
+    def call(
+        self,
+        method: Literal["GET", "POST"],
+        url: str,
+        headers: Mapping[str, str],
+        body: str | None = None,
+    ) -> Answer:
+        """One request's answer; a ``JobError`` when there is none."""
+        asked = {
+            "method": method,
+            "url": url,
+            "headers": dict(headers),
+            "body": body,
+            "limit": _METADATA_BYTES,
+        }
+        if self._process is None:
+            found = oauth_http.fetch(asked, self.hosts)
+        else:
+            found = self._relayed(asked)
+        if "error" in found:
+            raise JobError(f"{urlsplit(url).hostname}: {str(found['error'])[:200]}")
+        try:
+            return Answer(
+                int(cast(int, found["status"])),
+                str(found.get("type", "")),
+                str(found.get("challenge", "")),
+                str(found["body"]),
+            )
+        except (KeyError, TypeError, ValueError):
+            raise JobError("the auth sandbox answered something that is no answer") from None
+
+    def _relayed(self, asked: Mapping[str, object]) -> dict[str, object]:
+        process = self._process
+        assert process is not None  # noqa: S101 - relayed only with a sandbox
+        assert process.stdin is not None  # noqa: S101 - piped
+        assert process.stdout is not None  # noqa: S101 - piped
+        try:
+            process.stdin.write(json.dumps(asked) + "\n")
+            process.stdin.flush()
+            line = process.stdout.readline(oauth_http.LIMIT * 2 + 65536)
+        except OSError:
+            raise JobError("the auth sandbox's exec ended") from None
+        if not line:
+            raise JobError("the auth sandbox's exec ended")
+        try:
+            found = json.loads(line)
+        except ValueError:
+            raise JobError("the auth sandbox answered something that is no answer") from None
+        return cast(dict[str, object], found) if isinstance(found, dict) else {"error": "none"}
+
+    def close(self) -> None:
+        if self._process is not None:
+            if self._process.stdin is not None:
+                self._process.stdin.close()
+            try:
+                self._process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self._process.kill()
+                self._process.wait()
+
+
+# Discovery and registration (MC-53).
+
+
+def discover(job: DiscoveryJob, requests: Requests, key: RegistrarKey) -> Discovered:
+    """The server's authorization server found and a client registered, or why not."""
+
+    def waiting(url: str) -> Discovered:
+        host = (urlsplit(url).hostname or "").lower()
+        return Discovered(
+            write=job.write,
+            outcome="awaiting_auth_hosts",
+            host=host,
+            reason=f"{host} is not among the auth hosts this deployment's helper policy lists",
+        )
+
+    try:
+        if not requests.allowed(job.url):
+            return waiting(job.url)
+        probe = requests.call(
+            "POST",
+            job.url,
+            {
+                "Accept": "application/json, text/event-stream",
+                "Content-Type": "application/json",
+                "MCP-Protocol-Version": MCP_REVISION,
+            },
+            json.dumps(_INITIALIZE),
+        )
+        said = challenge(probe.challenge) if probe.status == 401 else {}
+        named = said.get("resource_metadata")
+        candidates = [_https(named, "resource_metadata")] if named else _resource_metadata(job.url)
+        metadata: dict[str, Any] | None = None
+        for url in candidates:
+            if not requests.allowed(url):
+                return waiting(url)
+            answer = requests.call("GET", url, _JSON)
+            if answer.status == 200:
+                metadata = answer.json()
+                break
+        if metadata is None:
+            raise JobError("the server publishes no protected resource metadata (RFC 9728)")
+        resource = _resource(metadata.get("resource"), job.url)
+        issuers = _list(metadata.get("authorization_servers"), "authorization_servers", 16)
+        asked = job.scopes or scopes_of(said.get("scope", "")) or _scopes(metadata)
+        found, issuer = None, ""
+        for issuer in [_https(item, "an authorization server") for item in issuers[:4]]:
+            for url in _issuer_metadata(issuer):
+                if not requests.allowed(url):
+                    return waiting(url)
+                answer = requests.call("GET", url, _JSON)
+                if answer.status != 200:
+                    continue
+                found = answer.json()
+                if found.get("issuer") != issuer:
+                    raise JobError(f"the metadata of {issuer} names another issuer (RFC 8414, 3.3)")
+                break
+            if found is not None:
+                break
+        if found is None:
+            raise JobError("no authorization server the server names publishes its metadata")
+        method = _method(found)
+        endpoints = {
+            name: _https(found.get(name), name)
+            for name in ("authorization_endpoint", "token_endpoint", "registration_endpoint")
+            if found.get(name) is not None
+        }
+        if "registration_endpoint" not in endpoints:
+            raise JobError(
+                f"{issuer} offers no dynamic client registration (RFC 7591), the only kind "
+                "this deployment makes"
+            )
+        if "authorization_endpoint" not in endpoints or "token_endpoint" not in endpoints:
+            raise JobError(f"{issuer}'s metadata names no authorization or token endpoint")
+        for name in ("token_endpoint", "registration_endpoint"):
+            if not requests.allowed(endpoints[name]):
+                return waiting(endpoints[name])
+        revocation = found.get("revocation_endpoint")
+        revocation = _https(revocation, "revocation_endpoint") if revocation else None
+        client: dict[str, object] = {
+            "redirect_uris": [job.redirect_uri],
+            "token_endpoint_auth_method": method,
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+            "client_name": CLIENT_NAME,
+            **({"scope": " ".join(asked)} if asked else {}),
+        }
+        answer = requests.call(
+            "POST",
+            endpoints["registration_endpoint"],
+            {**_JSON, "Content-Type": "application/json"},
+            json.dumps(client),
+        )
+        if answer.status not in (200, 201):
+            raise JobError(f"the registration was refused: {_refusal(answer)}")
+        registered = answer.json()
+        given = registered.get("token_endpoint_auth_method", method)
+        if given not in ("none", "client_secret_basic", "client_secret_post"):
+            raise JobError("the registration gave a client authentication this cannot make")
+        uris = registered.get("redirect_uris", [job.redirect_uri])
+        if not isinstance(uris, list) or job.redirect_uri not in uris:
+            raise JobError("the registration is not for the workspace's redirect URI")
+        secret = registered.get("client_secret")
+        if (given != "none") != isinstance(secret, str):
+            raise JobError("the registration's client secret does not fit its authentication")
+        try:
+            registration = Registration(
+                issuer=issuer,
+                authorization_endpoint=endpoints["authorization_endpoint"],
+                token_endpoint=endpoints["token_endpoint"],
+                revocation_endpoint=revocation,
+                resource=resource,
+                scopes=asked,
+                iss_required=found.get("authorization_response_iss_parameter_supported") is True,
+                auth_method=given,
+                client_id=str(registered.get("client_id", "")),
+                redirect_uri=job.redirect_uri,
+                secret=job.write if isinstance(secret, str) else None,
+            )
+        except ValidationError:
+            raise JobError("the registration's client ID or endpoints are not ones taken") from None
+        sealed = None
+        if isinstance(secret, str):
+            bound = registration.bound(
+                key.deployment, job.server, job.write, "client_secret", sealed_now()
+            )
+            try:
+                sealed = seal_value(public(key), bound, checked_value(secret, "client secret"))
+            except SealingError as exc:
+                raise JobError(str(exc)) from None
+        return Discovered(
+            write=job.write, outcome="registered", registration=registration, secret=sealed
+        )
+    except JobError as exc:
+        return Discovered(write=job.write, outcome="failed", reason=str(exc)[:2000])
+
+
+_INITIALIZE: Final = {
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "initialize",
+    "params": {
+        "protocolVersion": MCP_REVISION,
+        "capabilities": {},
+        "clientInfo": {"name": "sandbox-science-registrar", "version": "0.1"},
+    },
+}
+
+
+def _https(value: object, what: str) -> str:
+    try:
+        return https_url(str(value)) if isinstance(value, str) else https_url("")
+    except ValueError:
+        raise JobError(f"its {what} is not an https URL that may be reached") from None
+
+
+def _list(value: object, what: str, most: int) -> list[object]:
+    if not isinstance(value, list) or not 0 < len(cast(list[object], value)) <= most:
+        raise JobError(f"its {what} is not a list of 1 to {most} items")
+    return cast(list[object], value)
+
+
+def _scopes(metadata: Mapping[str, Any]) -> tuple[str, ...]:
+    found = metadata.get("scopes_supported")
+    if not isinstance(found, list):
+        return ()
+    return scopes_of(" ".join(str(item) for item in cast(list[object], found)[:64]))
+
+
+def _resource_metadata(server: str) -> list[str]:
+    """RFC 9728's well-known URLs of ``server``'s protected resource metadata: with its
+    path inserted, then at its root."""
+    parts = urlsplit(server)
+    path = parts.path.rstrip("/")
+    root = urlunsplit(("https", parts.netloc, "/.well-known/oauth-protected-resource", "", ""))
+    return [f"{root}{path}", root] if path else [root]
+
+
+def _issuer_metadata(issuer: str) -> list[str]:
+    """The metadata URLs of ``issuer`` in MCP's order: RFC 8414's with its path inserted,
+    then OpenID discovery's inserted and appended; or at the root for one with no path."""
+    parts = urlsplit(issuer)
+    path = parts.path.rstrip("/")
+    base = urlunsplit(("https", parts.netloc, "", "", ""))
+    if not path:
+        return [
+            f"{base}/.well-known/oauth-authorization-server",
+            f"{base}/.well-known/openid-configuration",
+        ]
+    return [
+        f"{base}/.well-known/oauth-authorization-server{path}",
+        f"{base}/.well-known/openid-configuration{path}",
+        f"{base}{path}/.well-known/openid-configuration",
+    ]
+
+
+def _resource(value: object, server: str) -> str:
+    """The protected resource metadata's ``resource``: the server's own origin, and its
+    path a prefix of the server's on a segment's boundary (RFC 9728, 3.3)."""
+    found = _https(value, "resource")
+    given, own = urlsplit(found), urlsplit(server)
+    same = (given.hostname, given.port or 443) == (own.hostname, own.port or 443)
+    path, mine = given.path.rstrip("/"), own.path.rstrip("/")
+    if not same or given.query or not (mine == path or mine.startswith(f"{path}/")):
+        raise JobError("its protected resource metadata is not for the server's URL")
+    return found
+
+
+def _method(metadata: Mapping[str, Any]) -> AuthMethod:
+    """The client authentication to register: ``none`` where the authorization server
+    takes it, else a client secret, in the header first (RFC 8414's default)."""
+    if "S256" not in _strings(metadata.get("code_challenge_methods_supported")):
+        raise JobError("the authorization server does not offer PKCE with S256 (RFC 7636)")
+    grants = metadata.get("grant_types_supported")
+    if grants is not None and "authorization_code" not in _strings(grants):
+        raise JobError("the authorization server does not offer the authorization_code grant")
+    if grants is not None and "refresh_token" not in _strings(grants):
+        raise JobError("the authorization server issues no refresh token, which the gateway needs")
+    types = metadata.get("response_types_supported")
+    if types is not None and "code" not in _strings(types):
+        raise JobError("the authorization server does not answer with a code")
+    offered = metadata.get("token_endpoint_auth_methods_supported", ["client_secret_basic"])
+    for method in ("none", "client_secret_basic", "client_secret_post"):
+        if method in _strings(offered):
+            return method
+    raise JobError("the authorization server takes no client authentication this can make")
+
+
+def _strings(value: object) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    return [item for item in cast(list[object], value) if isinstance(item, str)]
+
+
+def _refusal(answer: Answer) -> str:
+    """An authorization server's refusal as OAuth names it (RFC 6749, 5.2), never its
+    description, which could repeat what was sent."""
+    try:
+        code = answer.json().get("error")
+    except JobError:
+        code = None
+    if isinstance(code, str) and code.isascii() and code.replace("_", "").isalnum():
+        return f"{code} (HTTP {answer.status})"
+    return f"HTTP {answer.status}"
+
+
+# The exchange (MC-54, MC-56).
+
+
+@dataclass(frozen=True)
+class Tokens:
+    access: str
+    refresh: str
+    expires_at: int | None
+    scopes: tuple[str, ...]
+
+
+def profile(job: ExchangeJob) -> dict[str, object]:
+    """The provider profile generated for an ``oauth`` server: its access token placed as a
+    bearer token, with no endpoint, the connectors' compiled policy binding it to the
+    server's host (D57), and the gateway's refresh of it with the token endpoint, which
+    OpenShell keeps profile-owned: another token endpoint, or a client that becomes
+    confidential, is another profile. No scope is in it: a refresh that names none keeps
+    the scopes granted (RFC 6749, 6)."""
+    registration = job.registration
+    confidential = registration.auth_method != "none"
+    shape = {"server": job.server, "token_url": registration.token_endpoint, "secret": confidential}
+    digest = hashlib.sha256(json.dumps(shape, sort_keys=True).encode()).hexdigest()[:24]
+    material: list[dict[str, object]] = [
+        {"name": "client_id", "description": "OAuth client ID", "required": True, "secret": False},
+        {
+            "name": "refresh_token",
+            "description": "OAuth refresh token",
+            "required": True,
+            "secret": True,
+        },
+    ]
+    if confidential:
+        material.append(
+            {
+                "name": "client_secret",
+                "description": "OAuth client secret",
+                "required": True,
+                "secret": True,
+            }
+        )
+    return {
+        "id": f"ss-mcp-{digest}",
+        "display_name": f"{job.server} (managed MCP server, OAuth)",
+        "description": "A managed MCP server's OAuth access token, which the gateway "
+        "refreshes; bound to its host by the connectors' compiled policy",
+        "category": "other",
+        "credentials": [
+            {
+                "name": "access_token",
+                "description": f"OAuth access token of the managed MCP server {job.server}",
+                "env_vars": [ACCESS_KEY],
+                "required": True,
+                "auth_style": "bearer",
+                "header_name": "authorization",
+                "refresh": {
+                    "strategy": "oauth2_refresh_token",
+                    "token_url": registration.token_endpoint,
+                    "refresh_before": REFRESH_BEFORE,
+                    "material": material,
+                },
+            }
+        ],
+    }
+
+
+def exchange(
+    job: ExchangeJob, requests: Requests, key: RegistrarKey, openshell: OpenShell
+) -> tuple[Exchanged, bool]:
+    """The attempt's code exchanged and its tokens handed to the gateway: the report, and
+    whether an existing provider was updated. Trouble before the code is sent raises
+    ``UnavailableError``, which leaves the job for the next poll."""
+    registration = job.registration
+    wanted = profile(job)
+    provider = f"ss-mcp-{job.server}"
+    if job.provider != provider:
+        return _failed(job, "the provider is not the registrar's own for the server"), False
+    try:
+        listing = openshell.json("provider", "list")
+    except RegistrationError as exc:
+        raise UnavailableError(str(exc)) from None
+    exists = provider in provider_names(listing)
+    if exists and type_of(listing, provider) != wanted["id"]:
+        return _failed(
+            job,
+            f"the provider {provider} exists for another token endpoint or client, or one the "
+            "registrar did not make: disconnect, wait for its deletion, then connect again",
+        ), False  # fmt: skip
+    if not requests.allowed(registration.token_endpoint):
+        return _failed(job, "the token endpoint is not among the auth hosts now"), False
+    try:
+        verifier = open_value(key, job.verifier, _bound(job, key, "verifier", job.verifier))
+        code = open_value(key, job.code, _bound(job, key, "code", job.code))
+        secret = None
+        if job.secret is not None and registration.secret is not None:
+            bound = registration.bound(
+                key.deployment, job.server, registration.secret, "client_secret",
+                job.secret.sealed_at,
+            )  # fmt: skip
+            secret = open_value(key, job.secret, bound)
+    except SealingError as exc:
+        return _failed(job, f"what was sealed for the attempt does not open: {exc}"), False
+    form = {
+        "grant_type": "authorization_code",
+        "code": code,
+        "redirect_uri": registration.redirect_uri,
+        "code_verifier": verifier,
+        "resource": registration.resource,
+    }
+    try:
+        answer = requests.call(
+            "POST", registration.token_endpoint, *_authenticated(registration, secret, form)
+        )
+    except JobError as exc:
+        return _failed(job, f"the token request failed: {exc}"), False
+    if answer.status != 200:
+        said = _refusal(answer)
+        refused = said.split(" ")[0] in ("invalid_client", "unauthorized_client")
+        return _failed(job, f"the token endpoint refused the code: {said}", refused), False
+    try:
+        tokens = _tokens(answer, job.scopes)
+    except JobError as exc:
+        found = _maybe_tokens(answer)
+        revoked = _revoke(registration, requests, secret, found) if found else None
+        return _failed(job, str(exc), revoked=revoked), False
+    try:
+        _handed(job, openshell, tokens, secret, exists, wanted)
+    except (RegistrationError, OSError) as exc:
+        revoked = _revoke(registration, requests, secret, [tokens.refresh, tokens.access])
+        why = f"the gateway did not take the tokens: {exc}"
+        return _failed(job, why, revoked=revoked), False
+    report = Exchanged(
+        attempt=job.attempt,
+        outcome="connected",
+        scopes=tokens.scopes,
+        expires_at=tokens.expires_at,
+    )
+    return report, exists
+
+
+def _bound(
+    job: ExchangeJob, key: RegistrarKey, kind: Literal["verifier", "code"], sealed: Envelope
+) -> OAuthBound:
+    """What the attempt's verifier or code was sealed for: its registration, as the job
+    names it, which opens nothing if control changed it."""
+    return job.registration.bound(key.deployment, job.server, job.attempt, kind, sealed.sealed_at)
+
+
+def _authenticated(
+    registration: Registration, secret: str | None, form: Mapping[str, str]
+) -> tuple[dict[str, str], str]:
+    """A token endpoint request's headers and form body with the client's authentication
+    (RFC 6749, 2.3.1): its ID in the form for ``none``, with its secret for
+    ``client_secret_post``, or both in a Basic header, form-encoded first."""
+    headers = {**_JSON, "Content-Type": "application/x-www-form-urlencoded"}
+    fields = dict(form)
+    if registration.auth_method == "client_secret_basic" and secret is not None:
+        pair = f"{quote(registration.client_id, safe='')}:{quote(secret, safe='')}"
+        headers["Authorization"] = "Basic " + base64.b64encode(pair.encode("ascii")).decode()
+    else:
+        fields["client_id"] = registration.client_id
+        if registration.auth_method == "client_secret_post" and secret is not None:
+            fields["client_secret"] = secret
+    return headers, urlencode(fields)
+
+
+def _tokens(answer: Answer, asked: tuple[str, ...]) -> Tokens:
+    """The token response's tokens (RFC 6749, 5.1): a bearer access token, a refresh token,
+    which the gateway needs, its lifetime and the scopes granted (those asked when it
+    names none)."""
+    found = answer.json()
+    if str(found.get("token_type", "")).lower() != "bearer":
+        raise JobError("the token response is not a bearer token")
+    try:
+        access = checked_value(found.get("access_token"), "access token")
+        refresh = checked_value(found.get("refresh_token"), "refresh token")
+    except SealingError as exc:
+        raise JobError(f"the token response's {exc}") from None
+    lifetime = found.get("expires_in")
+    expires_at = None
+    if lifetime is not None:
+        if isinstance(lifetime, bool) or not isinstance(lifetime, int) or not 0 < lifetime <= 10**8:
+            raise JobError("the token response's lifetime is not a number of seconds")
+        expires_at = int(datetime.now(UTC).timestamp() * 1000) + lifetime * 1000
+    scope = found.get("scope")
+    scopes = scopes_of(scope) if isinstance(scope, str) else asked
+    return Tokens(access, refresh, expires_at, scopes)
+
+
+def _maybe_tokens(answer: Answer) -> list[str]:
+    """The tokens a response that was refused holds, to revoke: what is a string of a value's
+    shape, never kept."""
+    try:
+        found = answer.json()
+    except JobError:
+        return []
+    kept: list[str] = []
+    for name in ("refresh_token", "access_token"):
+        value = found.get(name)
+        if isinstance(value, str) and 0 < len(value) <= MAX_VALUE:
+            kept.append(value)
+    return kept
+
+
+def _handed(
+    job: ExchangeJob,
+    openshell: OpenShell,
+    tokens: Tokens,
+    secret: str | None,
+    exists: bool,
+    wanted: Mapping[str, object],
+) -> None:
+    """The access token into the provider, and the gateway's refresh configured: each value
+    in its command's environment alone."""
+    provider = job.provider
+    if not exists:
+        if not has_profile(openshell.json("provider", "profile", "list"), str(wanted["id"])):
+            with tempfile.TemporaryDirectory(prefix="ss-profile-") as folder:
+                path = Path(folder) / f"{wanted['id']}.yaml"
+                path.write_text(yaml.safe_dump(dict(wanted), sort_keys=False), encoding="utf-8")
+                openshell.checked("provider", "profile", "lint", "-f", str(path))
+                openshell.checked("provider", "profile", "import", "-f", str(path))
+        openshell.registered(
+            ["provider", "create", "--name", provider, "--type", str(wanted["id"]),
+             "--credential", ACCESS_KEY],
+            {ACCESS_KEY: tokens.access},
+        )  # fmt: skip
+    else:
+        # A reconnect: the old grant's refresh first, which owns the access token while it
+        # is configured, then the new token (OpenShell 0.1.12).
+        openshell.checked("provider", "refresh", "delete", provider, "--credential-key", ACCESS_KEY)
+        openshell.registered(
+            ["provider", "update", provider, "--credential", ACCESS_KEY, "--wait"],
+            {ACCESS_KEY: tokens.access},
+        )
+    registration = job.registration
+    configure = [
+        "provider", "refresh", "configure", provider, "--credential-key", ACCESS_KEY,
+        "--strategy", "oauth2-refresh-token",
+        "--material", f"client_id={registration.client_id}",
+        "--secret-material-env", f"refresh_token={REFRESH_ENV}",
+        "--material", f"token_endpoint_auth_method={registration.auth_method}",
+        "--material", f"resource={registration.resource}",
+    ]  # fmt: skip
+    values = {REFRESH_ENV: tokens.refresh}
+    if secret is not None:
+        configure += ["--secret-material-env", f"client_secret={SECRET_ENV}"]
+        values[SECRET_ENV] = secret
+    if tokens.expires_at is not None:
+        configure += ["--credential-expires-at", str(tokens.expires_at)]
+    openshell.registered(configure, values)
+
+
+def _revoke(
+    registration: Registration, requests: Requests, secret: str | None, tokens: Sequence[str]
+) -> Literal["revoked", "failed", "not_named"]:
+    """Revoke tokens that were issued and are not kept (RFC 7009), the refresh token first:
+    ``not_named`` when the metadata names no revocation endpoint this may reach."""
+    endpoint = registration.revocation_endpoint
+    if endpoint is None or not requests.allowed(endpoint):
+        return "not_named"
+    outcome: Literal["revoked", "failed"] = "revoked"
+    for token in tokens:
+        form = {"token": token}
+        try:
+            answer = requests.call("POST", endpoint, *_authenticated(registration, secret, form))
+        except JobError:
+            outcome = "failed"
+            continue
+        if answer.status != 200:
+            outcome = "failed"
+    return outcome
+
+
+def _failed(
+    job: ExchangeJob,
+    reason: str,
+    refused: bool = False,
+    revoked: Literal["revoked", "failed", "not_named"] | None = None,
+) -> Exchanged:
+    return Exchanged(
+        attempt=job.attempt,
+        outcome="failed",
+        reason=reason[:2000],
+        refused_client=refused,
+        revoked=revoked,
+    )
+
+
+def run(
+    raw: bytes,
+    *,
+    key_file: Path,
+    cli: str,
+    hosts: frozenset[str],
+    sandbox: str | None,
+    python: str | None,
+) -> dict[str, object]:
+    """One job, as its standard input gives it: what it came to."""
+    environment = dict(os.environ)
+    check_environment(environment)
+    for name in (REFRESH_ENV, SECRET_ENV):
+        if name in environment:
+            raise UnavailableError(f"refusing to run with {name} set: the refresh reads its value")
+    try:
+        asked = cast(dict[str, object], json.loads(raw))
+        discovering, exchanging = asked.get("discover"), asked.get("exchange")
+        if (discovering is None) == (exchanging is None):
+            raise ValueError("one job")
+        job = (
+            DiscoveryJob.model_validate(discovering)
+            if discovering is not None
+            else ExchangeJob.model_validate(exchanging)
+        )
+    except (ValueError, AttributeError):
+        return {"refused": "the job is not one control gives"}
+    try:
+        key = read_key(key_file)
+        matched(key_file, key)
+    except RegistrationError as exc:
+        raise UnavailableError(str(exc)) from None
+    openshell = OpenShell(check_cli(cli)) if sandbox is not None or exchanging else None
+    requests = Requests(
+        hosts, cli=openshell.cli if openshell else None, sandbox=sandbox, python=python
+    )
+    try:
+        if isinstance(job, DiscoveryJob):
+            return discover(job, requests, key).model_dump(mode="json")
+        assert openshell is not None  # noqa: S101 - made for an exchange
+        report, updated = exchange(job, requests, key, openshell)
+        return {**report.model_dump(mode="json"), "updated": updated}
+    finally:
+        requests.close()
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="python -I -m sandbox_science.launcher.oauth_job",
+        description="One auth job of a managed oauth server: a discovery or an exchange.",
+    )
+    parser.add_argument("--key", type=Path, required=True, help="the registrar's key file")
+    parser.add_argument("--openshell", required=True, help="the OpenShell CLI's absolute path")
+    parser.add_argument("--sandbox", help="the auth sandbox the requests go through")
+    parser.add_argument("--python", help="the auth sandbox's Python")
+    parser.add_argument("--host", action="append", default=[], help="an auth host it may reach")
+    args = parser.parse_args(argv)
+    try:
+        harden()
+        raw = sys.stdin.buffer.readline(_STDIN_BYTES + 1)
+        if len(raw) > _STDIN_BYTES:
+            raise UnavailableError("the job is over its byte bound")
+        done = run(
+            raw,
+            key_file=args.key,
+            cli=args.openshell,
+            hosts=frozenset(host.lower() for host in args.host),
+            sandbox=args.sandbox,
+            python=args.python,
+        )
+    except (UnavailableError, RegistrationError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return WAIT
+    except KeyboardInterrupt:
+        return 130
+    except Exception as exc:
+        print(f"error: {type(exc).__name__} in the auth job", file=sys.stderr)
+        return WAIT
+    print(json.dumps(done))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

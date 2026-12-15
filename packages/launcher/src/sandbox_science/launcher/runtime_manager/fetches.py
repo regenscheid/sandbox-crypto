@@ -95,6 +95,7 @@ class FetchSandboxes:
         say: Callable[[str], None] = print,
         result_bytes: int = RESULT_BYTES,
         fetch_seconds: float = FETCH_SECONDS,
+        lock: asyncio.Lock | None = None,
     ) -> None:
         if settings.fetches is None:
             raise LauncherError("the runtime manager has no fetch sandboxes to own")
@@ -104,15 +105,19 @@ class FetchSandboxes:
         self.clock, self.poll, self.say = clock, poll, say
         self.timeout, self.result_bytes = settings.start_timeout, result_bytes
         self.fetch_seconds = fetch_seconds
+        self.lock = lock or asyncio.Lock()
+        """Held while a fetch's sandbox lives: the helper sandboxes share one claim, which
+        attaches to one node, so an auth sandbox waits for it (``auth``)."""
 
     async def keep(self, stopping: asyncio.Event) -> None:
         """Make the open fetches at each poll until ``stopping``; a fetch's trouble is said
         and tried again at the next."""
         while True:
             try:
-                if await self.sweep():
-                    for pending in await asyncio.to_thread(self.control.fetches):
-                        await self.fetch(pending)
+                async with self.lock:
+                    if await self.sweep():
+                        for pending in await asyncio.to_thread(self.control.fetches):
+                            await self.fetch(pending)
             except (LauncherError, OSError, ValueError) as exc:
                 self.say(f"fetches: {error_text(exc)}")
             if await wait_or_sleep(self.clock, stopping, self.poll):

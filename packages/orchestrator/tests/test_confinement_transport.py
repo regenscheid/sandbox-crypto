@@ -249,17 +249,17 @@ async def test_near_response_cap_assistant_append_sends_native_once() -> None:
         await right.close()
 
 
-def test_handshake_request_and_reply_accept_thirteen_and_reject_older() -> None:
+def test_handshake_request_and_reply_accept_fourteen_and_reject_older() -> None:
     hello = {"image_revision": "a" * 40}
     ready = {"generation": "runtime-test", "projects": ["p"], "control_schema": 1}
-    assert Hello.model_validate({**hello, "protocol": 13}).protocol == 13
-    assert Ready.model_validate({**ready, "protocol": 13}).protocol == 13
+    assert Hello.model_validate({**hello, "protocol": 14}).protocol == 14
+    assert Ready.model_validate({**ready, "protocol": 14}).protocol == 14
     # A connector's handshake (docs/specs/connector-sandboxes.md, CS-11) is of the same.
     connector = {"image_revision": "a" * 40, "project": "p", "servers": ["s"]}
-    assert ConnectorHello.model_validate({**connector, "protocol": 13}).protocol == 13
-    assert ConnectorReady.model_validate({"project": "p", "servers": ["s"]}).protocol == 13
+    assert ConnectorHello.model_validate({**connector, "protocol": 14}).protocol == 14
+    assert ConnectorReady.model_validate({"project": "p", "servers": ["s"]}).protocol == 14
     with pytest.raises(ValidationError, match="literal_error"):
-        ConnectorHello.model_validate({**connector, "protocol": 12})
+        ConnectorHello.model_validate({**connector, "protocol": 13})
     with pytest.raises(ValidationError, match="too_short"):
         ConnectorHello.model_validate({**connector, "servers": []})
     with pytest.raises(ValidationError, match="literal_error"):

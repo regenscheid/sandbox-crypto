@@ -46,6 +46,20 @@ when create ran. Each create is listed in the state's ``created`` with its drive
 is deleted. ``sandbox upload`` copies each file to ``uploads/<sandbox>/`` beside the state
 file.
 
+Gateway-managed refresh (OpenShell 0.1.12, as lab F21 found it): ``provider refresh
+configure`` keeps a provider credential's refresh in the state's ``refresh`` (its client
+ID and other plain material, the SHA-256 of each secret material it read from the
+environment, never a value, the expiry it was given, its status and an epoch that each
+configure moves); ``provider refresh status`` prints 0.1.12's table, its header in bold;
+``provider refresh rotate`` mints, moving the expiry by the state's ``refresh_lifetime``
+(3600 s by default), the provider's revision and its ``mints``, and prints "Rotation
+requested", or with ``refresh-parks`` in the behaviour parks it as ``reauthorize``
+(``oauth_invalid_grant``) and prints "Rotation request recorded", both exit 0;
+``provider refresh delete`` drops it; and ``provider update`` of a credential whose refresh
+is configured fails, as the gateway refuses it. ``provider list`` gives each configured
+credential's expiry in ``credential_expires_at_ms``. An auth sandbox's exec (``ss-auth-``)
+runs the program it is given here, with this process's environment.
+
 A fetch sandbox's exec (``ss-fetch-``) runs the fetch program here, the state's
 ``fetch_repos`` mapping each URL to a local repository it reaches over ``file``, or writes
 the file the state's ``fetch_output`` names, as a sandbox that answers what it likes; with
@@ -239,6 +253,105 @@ def fetch(name: str, command: list[str]) -> None:
     _, isolated, flag, program, origin, ref, path, _ = command
     local = state.get("fetch_repos", {}).get(origin, origin)
     os.execv(sys.executable, [sys.executable, isolated, flag, program, local, ref, path, "file"])  # noqa: S606
+
+
+def auth(name: str, command: list[str]) -> None:
+    """An auth sandbox's exec: its program, run here with this environment's proxy and CA."""
+    note(f"exec {name} auth")
+    if name not in load()["sandboxes"]:
+        print("error: sandbox not found", file=sys.stderr)
+        sys.exit(1)
+    _, isolated, flag, program, *hosts = command
+    os.execv(sys.executable, [sys.executable, isolated, flag, program, *hosts])  # noqa: S606
+
+
+REFRESH_HEADER = (
+    "PROVIDER", "CREDENTIAL_KEY", "STRATEGY", "STATUS", "RECOVERY", "EXPIRES_AT",
+    "NEXT_REFRESH", "LAST_REFRESH", "FAILURE_CODE", "MATERIAL_SECRETS", "LAST_ERROR",
+)  # fmt: skip
+WIDTHS = (24, 28, 28, 24, 18, 20, 20, 20, 44, 32)
+
+
+def refresh(rest: list[str]) -> None:
+    """``provider refresh configure|status|rotate|delete``, as 0.1.12 has them."""
+    step, name, *options = rest
+    pairs = dict(zip(options[::2], options[1::2], strict=False))
+    key = pairs.get("--credential-key")
+    state = load()
+    configs = state.setdefault("refresh", {})
+    if name not in state["providers"]:
+        print(f"error: provider '{name}' not found", file=sys.stderr)
+        sys.exit(1)
+    if step == "configure":
+        material, secrets_ = {}, {}
+        for flag, value in zip(options[::2], options[1::2], strict=False):
+            if flag == "--material":
+                field, _, given = value.partition("=")
+                material[field] = given
+            elif flag == "--secret-material-env":
+                field, _, variable = value.partition("=")
+                given = os.environ.get(variable or field, "")
+                if not given:
+                    print(f"error: {variable or field} is not set", file=sys.stderr)
+                    sys.exit(1)
+                secrets_[field] = hashlib.sha256(given.encode()).hexdigest()
+        if "refresh-configure-fails" in behaviours():
+            print("error: the gateway refused the refresh configuration", file=sys.stderr)
+            sys.exit(1)
+        expires = pairs.get("--credential-expires-at")
+        epoch = int(configs.get(name, {}).get("epoch", 0)) + 1
+        configs[name] = {
+            "key": key, "strategy": pairs.get("--strategy"), "material": material,
+            "secrets": secrets_, "expires_at_ms": int(expires) if expires else None,
+            "status": "configured", "recovery": None, "failure": None, "epoch": epoch,
+            "mints": 0,
+        }  # fmt: skip
+        save(state)
+        note(f"provider refresh configure {name} {key}")
+        print(f"\u2713 Configured refresh for {name} {key}")
+        return
+    found = configs.get(name)
+    if step == "status":
+        if found is None:
+            print(f"No refresh configurations found for provider '{name}'.")
+            return
+        expires = found.get("expires_at_ms")
+        shown = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(expires / 1000)) if expires else "-"
+        cells = (
+            name, found["key"], "oauth2_refresh_token", found["status"],
+            found.get("recovery") or "-", shown, "-", "-", found.get("failure") or "-", "-",
+        )  # fmt: skip
+        head = "  ".join(f"{h:<{w}}" for h, w in zip(REFRESH_HEADER, WIDTHS, strict=False))
+        print(f"\x1b[1m{head}  {REFRESH_HEADER[-1]}\x1b[0m")
+        print("  ".join(f"{c:<{w}}" for c, w in zip(cells, WIDTHS, strict=True)) + "  ")
+        return
+    if found is None or found["key"] != key:
+        print(f"No refresh config found for provider '{name}' credential '{key}'.")
+        if step == "delete":
+            return
+        sys.exit(1)
+    if step == "delete":
+        del configs[name]
+        save(state)
+        note(f"provider refresh delete {name} {key}")
+        print(f"\u2713 Deleted refresh config for {name} {key}")
+        return
+    if "refresh-parks" in behaviours():
+        found.update(status="reauthorization_required", recovery="reauthorize",
+                     failure="oauth_invalid_grant")  # fmt: skip
+        save(state)
+        note(f"provider refresh rotate {name} parked")
+        print(f"Rotation request recorded for {name} {key} (parked): grant no longer usable")
+        return
+    lifetime = float(state.get("refresh_lifetime", 3600))
+    expires_at = int((time.time() + lifetime) * 1000)
+    found.update(status="refreshed", recovery=None, failure=None, expires_at_ms=expires_at,
+                 mints=found["mints"] + 1)  # fmt: skip
+    revisions = state.setdefault("provider_revisions", {})
+    revisions[name] = revisions.get(name, 0) + 1
+    save(state)
+    note(f"provider refresh rotate {name} {key}")
+    print(f"\u2713 Rotation requested for {name} {key} (refreshed)")
 
 
 def uploads(name: str) -> Path:
@@ -606,24 +719,35 @@ match args:
     ) is not None:
         if name not in load()["providers"]:
             sys.exit(1)
+        if load().get("refresh", {}).get(name, {}).get("key") in keys:
+            print("error: the credential's refresh is gateway-managed", file=sys.stderr)
+            sys.exit(1)
         register(name, keys, "update")
+    case ["provider", "refresh", "configure" | "status" | "rotate" | "delete", _, *_]:
+        refresh(args[2:])
     case ["provider", "delete", *names] if names:
         state = load()
         for name in names:
             if name in state["providers"]:
                 state["providers"].remove(name)
-            for key in ("provider_types", "provider_values"):
+            for key in ("provider_types", "provider_values", "refresh"):
                 state.get(key, {}).pop(name, None)
             note(f"provider delete {name}")
         save(state)
     case ["provider", "list", "-o", "json"]:
         state = load()
         types, revisions = state.get("provider_types", {}), state.get("provider_revisions", {})
+        refreshed = state.get("refresh", {})
         providers = [
             {
                 "name": name,
                 "type": types.get(name, "cloudflare-access"),
                 **({"revision": str(revisions[name])} if name in revisions else {}),
+                **(
+                    {"credential_expires_at_ms": {refreshed[name]["key"]: expires}}
+                    if (expires := refreshed.get(name, {}).get("expires_at_ms"))
+                    else {}
+                ),
             }
             for name in state["providers"]
         ]
@@ -775,6 +899,10 @@ match args:
         name.startswith("ss-fetch-")
     ):
         fetch(name, command)
+    case ["sandbox", "exec", "-n", name, "--no-tty", "--no-login-shell", "--", *command] if (
+        name.startswith("ss-auth-")
+    ):
+        auth(name, command)
     case ["sandbox", "exec", "-n", name, "--no-tty", "--no-login-shell", "--", *command]:
         note(f"exec {name} {' '.join(command)}")
         if RUNTIME in command:

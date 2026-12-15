@@ -9,16 +9,20 @@ is left out, and said. A server assigned to it is served there only while it is 
 a disabled server is unassigned from every project (MC-45), and one the records alone
 hold back, a ``headers`` or ``bearer`` server with no credential applied or the
 operator's, or an ``oauth`` server not connected, is not given to the owners at all and
-keeps its reason (MC-15, MC-17). The rest the owners compile under the project's policy
-revision in force, the floor and the pool ceiling, which no record changes.
+keeps its reason (MC-15, MC-17). A connected ``oauth`` server's token is its provider's
+``OAUTH_ACCESS_TOKEN``, sent as a bearer token (MC-56), and control relays no call of one
+whose connection needs reconnecting past its token's expiry (``View.closed``, MC-58). The
+rest the owners compile under the project's policy revision in force, the floor and the
+pool ceiling, which no record changes.
 """
 
 from __future__ import annotations
 
 import logging
 import sqlite3
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Final
 
 from pydantic import JsonValue
@@ -28,10 +32,12 @@ from sandbox_science.contracts.managed_connectors import (
     ManagedConnectors,
     Reason,
 )
+from sandbox_science.contracts.oauth import ACCESS_KEY
 from sandbox_science.orchestrator.control import ControlError, ControlStore
 from sandbox_science.orchestrator.documents import DocumentStore
 from sandbox_science.policy.effects import ACCEPTED
 
+from . import connections
 from .approvals import listed
 from .records import Server
 from .store import UNREADABLE, ManagedRecords
@@ -64,6 +70,9 @@ class View:
     """Each project's servers control last saw its connector hold for listings only, awaiting
     their classification (MC-31; ``approvals``): offered to no run while the project's
     registration is missing."""
+    closed: dict[str, str] = field(default_factory=dict[str, str])
+    """The servers whose calls control relays none of, with why: an ``oauth`` server whose
+    connection needs reconnecting past its access token's expiry (MC-58)."""
 
     def reason(self, project: str, server: str) -> Reason | None:
         """Why the records hold ``server`` back from ``project``, or None."""
@@ -105,6 +114,7 @@ def view(control: ControlStore, deployment: Collection[str]) -> View:
                 held[record.name] = "awaiting_credential"
             elif record.state == "awaiting_connection":
                 held[record.name] = "awaiting_connection"
+    closed = _closed(control, servers)
     connectors = sorted(r.name for r in live if r.kind == "project" and r.state != UNREADABLE)
     outside = tuple(project for project in connectors if project not in deployment)
     assigned: dict[str, tuple[str, ...]] = {
@@ -135,16 +145,7 @@ def view(control: ControlStore, deployment: Collection[str]) -> View:
     given = {name for names in projects.values() for name in names}
     served = ManagedConnectors(
         revision=int(revision),
-        servers={
-            name: ConnectorServer(
-                url=server.url,
-                headers=server.headers,
-                provider=server.provider,
-                scheme=server.scheme,
-            )
-            for name, server in servers.items()
-            if name in given
-        },
+        servers={name: _given(server) for name, server in servers.items() if name in given},
         projects=projects,
     )
     about: dict[str, str] = {}
@@ -159,7 +160,39 @@ def view(control: ControlStore, deployment: Collection[str]) -> View:
             keys[f"{name}/{behind}"] = said.index
     shown = None if all(keys.values()) else tuple(sorted(k for k, v in keys.items() if v))
     known = {project: seen[project] for project in assigned if project in seen}
-    return View(served, assigned, held, servers, about, shown, outside, invalid, held_in, known)
+    return View(
+        served, assigned, held, servers, about, shown, outside, invalid, held_in, known, closed
+    )
+
+
+def _given(server: Server) -> ConnectorServer:
+    """A server as the owners compile it: an ``oauth`` server's access token is its
+    provider's ``ACCESS_KEY``, sent as ``Authorization: Bearer <placeholder>`` (MC-56)."""
+    if server.auth == "oauth":
+        return ConnectorServer(
+            url=server.url, headers={"Authorization": ACCESS_KEY}, scheme="Bearer"
+        )
+    return ConnectorServer(
+        url=server.url, headers=server.headers, provider=server.provider, scheme=server.scheme
+    )
+
+
+def _closed(control: ControlStore, servers: Mapping[str, Server]) -> dict[str, str]:
+    """The ``oauth`` servers whose connection needs reconnecting and whose access token has
+    expired, with why: control relays none of their calls, which would fail closed at the
+    gateway anyway (MC-58), so that a run's index names each unavailable for its reason."""
+    moment = int(datetime.now(UTC).timestamp() * 1000)
+    with control.read() as tx:
+        found = connections.live(tx.sql)
+    return {
+        name: "reconnect_needed: its connection's access token expired, and an admin must "
+        "connect it again (Reconnect)"
+        for name, held in found.items()
+        if name in servers
+        and held.state == "reconnect_needed"
+        and held.expires_at is not None
+        and held.expires_at <= moment
+    }
 
 
 def entry(name: str, server: Server) -> dict[str, JsonValue]:

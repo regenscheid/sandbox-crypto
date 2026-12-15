@@ -65,6 +65,13 @@ from sandbox_science.contracts import SYSTEM_CLOCK, Clock
 from sandbox_science.contracts.clock import wait_or_sleep
 from sandbox_science.contracts.managed_connectors import ProviderName, ServerName
 from sandbox_science.contracts.model import Contract
+from sandbox_science.contracts.oauth import (
+    CallsAnswer,
+    CallsAsked,
+    ConnectionReport,
+    ManagedConnections,
+    Reported,
+)
 from sandbox_science.contracts.sealing import (
     CredentialReport,
     ManagedCredentials,
@@ -152,6 +159,27 @@ class HostControl:
 
     def report(self, server: str, outcome: CredentialReport) -> None:
         self._call("POST", f"/managed/credentials/{server}", outcome.model_dump_json().encode())
+
+    def connections(self) -> ManagedConnections:
+        """What the registrar has to do of the ``oauth`` connections (MC-52)."""
+        try:
+            return ManagedConnections.model_validate_json(self._call("GET", "/managed/connections"))
+        except ValueError:
+            raise LauncherError("control's connections are not ones the registrar reads") from None
+
+    def connection_report(self, server: str, report: ConnectionReport) -> None:
+        body = Reported(report=report).model_dump_json().encode()
+        self._call("POST", f"/managed/connections/{server}", body)
+
+    def calls(self, server: str, asked: CallsAsked) -> CallsAnswer:
+        """Pause or resume the server's new calls (MC-57): its requests in flight."""
+        found = self._call(
+            "POST", f"/managed/connections/{server}/calls", asked.model_dump_json().encode()
+        )
+        try:
+            return CallsAnswer.model_validate_json(found)
+        except ValueError:
+            raise LauncherError("control's answer to a pause is not one taken") from None
 
 
 public_file = sealed_provider.public_file

@@ -634,6 +634,14 @@ class McpDirectConfig(_Strict):
     provider_profile: ConfigPath | None = None
     """The provider's OpenShell profile, ``examples/openshell/profiles/cloudflare-access
     .yaml``, imported when the gateway has none yet; needed with ``provider_env_file``."""
+    auth_hosts: tuple[
+        Annotated[str, StringConstraints(pattern=r"^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$")],
+        ...,
+    ] = Field(default=(), max_length=64)
+    """The hosts a managed ``oauth`` server's discovery, registration, token and revocation
+    requests may reach, over HTTPS on port 443, from the launcher's own process: the host's
+    helper policy for them (docs/specs/managed-connectors-and-skills.md, MC-35, MC-52);
+    ``up`` is its approval. None by default: every connection waits for its hosts."""
 
     @model_validator(mode="after")
     def _registered(self) -> Self:

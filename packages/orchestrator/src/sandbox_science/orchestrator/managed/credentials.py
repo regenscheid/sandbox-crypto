@@ -340,7 +340,8 @@ def pending(records: ManagedRecords) -> ManagedCredentials:
 
 def uses(db: sqlite3.Connection, server: str) -> bool:
     """Whether ``ss-mcp-<server>`` holds, or is about to hold, the value ``server`` takes
-    now: an active or disabled ``headers`` or ``bearer`` server that adopts no provider,
+    now: an ``oauth`` server's while its connection does (``connections.holds``); an
+    active or disabled ``headers`` or ``bearer`` server that adopts no provider,
     with a credential not withdrawn that is pending, or whose last value the registrar
     applied there. One that holds an earlier value, which a later one replaced in an adopted
     provider before the server came back to its own, is used by none and deleted. A record
@@ -352,6 +353,11 @@ def uses(db: sqlite3.Connection, server: str) -> bool:
         return False
     if UNREADABLE in (target.state, held.state if held is not None else None):
         return True
+    if isinstance(target.body, Server) and target.body.auth == "oauth":
+        from . import connections  # which imports this module
+
+        # Its connection's token, or its refresh configuration still to delete (MC-59).
+        return target.body.provider is None and connections.holds(db, server)
     if not isinstance(target.body, Server) or target.body.auth not in STATIC:
         return False
     if target.body.provider is not None or held is None or held.status != "active":
@@ -374,7 +380,7 @@ def report(records: ManagedRecords, server: str, said: CredentialReport) -> Reco
         found = tx.sql.execute(
             "SELECT actor FROM managed_events WHERE name=? AND outcome='done' "
             "AND ((kind='credential' AND operation=?) OR (? AND kind='server' "
-            "AND operation IN ('change','remove'))) ORDER BY event_id DESC LIMIT 1",
+            "AND operation IN ('change','remove','disconnect'))) ORDER BY event_id DESC LIMIT 1",
             (server, "remove" if said.state == "deleted" else "set", said.state == "deleted"),
         ).fetchone()
     try:
@@ -386,13 +392,6 @@ def report(records: ManagedRecords, server: str, said: CredentialReport) -> Reco
     def reported(db: sqlite3.Connection) -> Record:
         with tolerant():
             current = row(db, "credential", server)
-        if (
-            current is None
-            or current.state == UNREADABLE
-            or not isinstance(current.body, Credential)
-        ):
-            raise ControlError(NOT_FOUND, f"there is no credential {server} that reads")
-        body = current.body
         note: dict[str, object] = {"by": "registrar", "provider": said.provider}
         if said.state == "deleted":
             held = db.execute(
@@ -403,9 +402,20 @@ def report(records: ManagedRecords, server: str, said: CredentialReport) -> Reco
                     CONFLICT, f"{said.provider} is no provider of the registrar's to delete"
                 )
             db.execute("DELETE FROM managed_providers WHERE server=?", (server,))
-            event(db, actor, "deleted", "credential", server, current.revision, current.revision,
-                  note)  # fmt: skip
-            return current
+            # An oauth server's provider has no credential record: its server keeps the event.
+            with tolerant():
+                kept = current or row(db, "server", server)
+            if kept is None:
+                raise ControlError(NOT_FOUND, f"there is no server {server}")
+            event(db, actor, "deleted", kept.kind, server, kept.revision, kept.revision, note)
+            return kept
+        if (
+            current is None
+            or current.state == UNREADABLE
+            or not isinstance(current.body, Credential)
+        ):
+            raise ControlError(NOT_FOUND, f"there is no credential {server} that reads")
+        body = current.body
         if current.status == "removed" or body.state != "pending" or body.write != said.write:
             raise ControlError(
                 CONFLICT, f"write {said.write} is not {server}'s credential pending now"

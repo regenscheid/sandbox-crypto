@@ -49,7 +49,7 @@ from sandbox_science.orchestrator.harness import (
     Stores,
 )
 from sandbox_science.orchestrator.jobstate import JobState
-from sandbox_science.orchestrator.managed import ManagedRecords, listener
+from sandbox_science.orchestrator.managed import ManagedRecords, connections, listener
 from sandbox_science.orchestrator.managed.approvals import Observations
 from sandbox_science.orchestrator.managed.connectors import View, entry
 from sandbox_science.orchestrator.managed.credentials import record_key
@@ -552,8 +552,10 @@ def _manager_app(
     if records is not None:
         listener.add_routes(app, records, body_of, budget)
         if connectors is not None:
-            # The registrar's (MC-20): the manager is it on connector sandboxes.
+            # The registrar's (MC-20): the manager is it on connector sandboxes, and its
+            # oauth connections' too (MC-52), whose calls the hub pauses (MC-57).
             listener.add_credential_routes(app, records, body_of)
+            listener.add_connection_routes(app, records, body_of, hub)
     return app
 
 
@@ -1080,6 +1082,7 @@ def create_app(settings: ControlSettings) -> web.Application:
             return body
 
         listener.add_credential_routes(app, registrar, fenced_body)
+        listener.add_connection_routes(app, registrar, fenced_body, hub)
 
         async def close_registrar(app: web.Application) -> None:
             registrar.control.close()
@@ -1160,10 +1163,22 @@ def _connector_hub(
     # Each registration change control reads is recorded, the operator's approvals it shows
     # among them (MC-43), on a thread of its own.
     observations = Observations(control)
+
+    def closed(server: str) -> str | None:
+        found = managed()
+        return found.closed.get(server) if found is not None else None
+
+    def trouble(project: str, server: str, kind: str, scopes: tuple[str, ...]) -> None:
+        # A refusal of a live oauth connection's token (MC-58), on a thread of its own.
+        if kind in ("insufficient_scope", "unauthorized"):
+            connections.trouble(control, project, server, kind, scopes)
+
     hub = ConnectorHub(
         {project: connectors.directory / project / REGISTRATION for project in settings.projects},
         image_revision=settings.image_revision,
         observed=observations,
+        closed=closed,
+        trouble=trouble,
     )
     listener = web.Application(client_max_size=MAX_FRAME_BYTES)
     listener.router.add_get("/connector", hub.accept)

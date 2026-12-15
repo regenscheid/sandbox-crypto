@@ -48,9 +48,10 @@ class Tls:
     client: ssl.SSLContext
 
 
-def make_tls(directory: Path) -> Tls:
-    """A throwaway CA and a certificate for the fake server's name, written to
-    ``directory``, made at test time."""
+def make_tls(directory: Path, names: tuple[str, ...] = (SERVER_HOST,)) -> Tls:
+    """A throwaway CA and a certificate for ``names`` (the fake server's by default),
+    written to ``directory`` (``ca.pem``, ``server.pem``, ``server-key.pem``), made at test
+    time."""
     now = datetime.datetime.now(datetime.UTC)
     ca_key = ec.generate_private_key(ec.SECP256R1())
     ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "MCP test CA")])
@@ -83,13 +84,15 @@ def make_tls(directory: Path) -> Tls:
     key = ec.generate_private_key(ec.SECP256R1())
     cert = (
         x509.CertificateBuilder()
-        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, SERVER_HOST)]))
+        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, names[0])]))
         .issuer_name(ca_name)
         .public_key(key.public_key())
         .serial_number(x509.random_serial_number())
         .not_valid_before(now - datetime.timedelta(minutes=5))
         .not_valid_after(now + datetime.timedelta(days=1))
-        .add_extension(x509.SubjectAlternativeName([x509.DNSName(SERVER_HOST)]), critical=False)
+        .add_extension(
+            x509.SubjectAlternativeName([x509.DNSName(name) for name in names]), critical=False
+        )
         .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
         .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
         .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), False)

@@ -1,0 +1,391 @@
+# SPDX-License-Identifier: MIT
+"""A managed ``oauth`` server's connection end to end (docs/specs/managed-connectors-and-
+skills.md, MC-51 to MC-60; fixtures F16, F17's store side, F19 and F20), with the registrar
+on a host, its auth jobs' requests made from processes of its own to a fake authorization
+server through a test proxy, and the fake OpenShell CLI for the gateway:
+
+- F16: an admin connects; the registrar's discovery finds the server's authorization
+  server and registers a client; the attempt's URL asks S256, ``resource`` and the scopes;
+  the registrar, not the browser, exchanges the code; the provider holds the access token
+  and the gateway's refresh is configured with the refresh token; nothing of ours keeps a
+  token, the code, the verifier or the state, in the store, a log, an event or an answer;
+- a confidential client's secret is sealed, and reaches only the token request and the
+  gateway's refresh;
+- an exchange the gateway does not take has its tokens revoked, where the metadata names
+  an endpoint;
+- discovery stops at a host the auth hosts do not list, naming it, with no process made;
+- F19: a refresh the gateway parks is ``reconnect_needed``, and past the token's expiry
+  control relays none of its calls; F20: a disconnect deletes the refresh configuration,
+  then, once no connector attaches it, the provider.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import logging
+import sqlite3
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from sandbox_science.contracts.oauth import ACCESS_KEY, CallsAnswer, CallsAsked
+from sandbox_science.contracts.sealing import CredentialReport
+from sandbox_science.launcher.mcp import OpenShell
+from sandbox_science.launcher.oauth_registrar import OAuthRegistrar
+from sandbox_science.launcher.registrar import Registrar, make_key
+from sandbox_science.launcher.state import private_dir
+from sandbox_science.orchestrator.control import ControlError, ControlStore
+from sandbox_science.orchestrator.control.store import store_path
+from sandbox_science.orchestrator.managed import Actor, ManagedRecords, Server
+from sandbox_science.orchestrator.managed import connections as managed
+from sandbox_science.orchestrator.managed.connectors import view
+from sandbox_science.orchestrator.managed.credentials import pending, record_key, report
+from sandbox_science.testing.oauth import (
+    AUTH_HOST,
+    ISSUER,
+    SERVER_HOST,
+    SERVER_URL,
+    FakeAuthority,
+    World,
+    world,
+)
+
+from .conftest import openshell_stand_in
+
+pytestmark = pytest.mark.slow
+
+ADMIN = Actor(way="app", name="carol", sub="sub-carol", admin=True)
+OPERATOR = Actor(way="cli", name="andy")
+CALLBACK = "http://127.0.0.1:18200/oauth/callback"
+HOSTS = frozenset({AUTH_HOST, SERVER_HOST})
+
+
+class Deployment:
+    """A control store with an ``oauth`` server, the registrar's key and the fake gateway."""
+
+    def __init__(self, tmp_path: Path) -> None:
+        self.tmp_path = tmp_path
+        self.state = tmp_path / "state"
+        self.control = ControlStore(store_path(self.state))
+        self.records = ManagedRecords(self.control)
+        self.key_file = private_dir(tmp_path / "sealing") / "registrar.json"
+        record_key(self.state, make_key(self.key_file, "host-0123456789abcdef"))
+        self.fake = tmp_path / "openshell.json"
+        self.fake.write_text(json.dumps({"providers": [], "sandboxes": {}}))
+        self.journal = tmp_path / "journal"
+        self.cli = openshell_stand_in(
+            tmp_path / "bin" / "openshell", FAKE_OPENSHELL=self.fake, FAKE_JOURNAL=self.journal
+        )
+        self.paused: list[tuple[str, CallsAsked]] = []
+        self.in_flight: list[int] = []
+        self.reattached: list[str] = []
+        self.said: list[str] = []
+        self.records.add(
+            OPERATOR, "server", "notes", Server(url=SERVER_URL, auth="oauth", about="Notes")
+        )
+
+    # The registrar's control, in this process (``ConnectionsControl``).
+
+    def connections(self) -> Any:
+        return managed.jobs(self.records)
+
+    def connection_report(self, server: str, said: Any) -> None:
+        managed.report(self.records, server, said)
+
+    def calls(self, server: str, asked: CallsAsked) -> CallsAnswer:
+        self.paused.append((server, asked))
+        flight = self.in_flight.pop(0) if self.in_flight else 0
+        return CallsAnswer(in_flight=flight, paused=asked.pause is not None)
+
+    def registrar(
+        self, place: World, hosts: frozenset[str] = HOSTS, **kwargs: Any
+    ) -> OAuthRegistrar:
+        async def reattach(provider: str) -> None:
+            self.reattached.append(provider)
+
+        return OAuthRegistrar(
+            key_file=self.key_file,
+            cli=OpenShell.at(str(self.cli), place.env),
+            control=self,
+            reattach=reattach,
+            memory=self.key_file.with_name("oauth-exchanged.json"),
+            hosts=hosts,
+            say=self.said.append,
+            **kwargs,
+        )
+
+    def gateway(self) -> dict[str, Any]:
+        return json.loads(self.fake.read_text())
+
+    def connection(self) -> managed.Shown:
+        return managed.connection(self.records, "notes")
+
+    def stored(self) -> str:
+        """Every row of every table of the control store, as text."""
+        with sqlite3.connect(store_path(self.state)) as db:
+            tables = [n for (n,) in db.execute("SELECT name FROM sqlite_master WHERE type='table'")]
+            return "\n".join(
+                repr(row) for table in tables for row in db.execute(f"SELECT * FROM {table}")
+            )
+
+    async def connected(self, place: World, registrar: OAuthRegistrar) -> dict[str, str]:
+        """An admin's Connect, the discovery, the sign-in and the exchange: what the
+        browser carried to the callback."""
+        first = managed.connect(self.records, ADMIN, "notes", expected=0, callback=CALLBACK)
+        assert first.url is None
+        assert first.shown.connection.step == "discovering"
+        await registrar.once()
+        found = self.connection()
+        assert found.connection.step == "ready", found.connection.reason
+        made = managed.connect(
+            self.records, ADMIN, "notes", expected=found.revision, callback=CALLBACK
+        )
+        assert made.url is not None
+        answered = await place.sign_in(made.url)
+        managed.callback(
+            self.records, ADMIN, answered["state"], code=answered["code"], iss=answered.get("iss")
+        )
+        await registrar.once()
+        return {**answered, "url": made.url}
+
+
+@pytest.fixture
+def site(tmp_path: Path) -> Deployment:
+    return Deployment(tmp_path)
+
+
+async def test_an_admins_connect_is_discovered_registered_signed_in_and_exchanged_f16(
+    site: Deployment, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    async with world(tmp_path / "oauth") as place:
+        registrar = site.registrar(place)
+        answered = await site.connected(place, registrar)
+        authority = place.authority
+    found = site.connection().connection
+    assert (found.state, found.scopes) == ("connected", ("notes:read",))
+    assert found.connected_by is not None
+    assert found.connected_by.name == "carol"
+    registration = found.registration
+    assert registration is not None
+    assert (registration.issuer, registration.auth_method) == (ISSUER, "none")
+    assert registration.resource == SERVER_URL
+    # The registration: our redirect URI, the two grants, no secret for a public client.
+    ((client, kept),) = authority.clients.items()
+    assert registration.client_id == client
+    assert kept["asked"]["redirect_uris"] == [CALLBACK]
+    assert kept["asked"]["grant_types"] == ["authorization_code", "refresh_token"]
+    # The attempt asked S256, the resource and the scopes the server named.
+    (asked,) = authority.paths("/authorize")
+    query = asked["query"]
+    assert query["code_challenge_method"] == "S256"
+    assert query["resource"] == SERVER_URL
+    assert query["scope"] == "notes:read"
+    assert query["redirect_uri"] == CALLBACK
+    assert query["client_id"] == client
+    # The registrar, not the browser, exchanged the code, with the verifier and resource.
+    (exchange,) = authority.paths("/token")
+    form = exchange["form"]
+    assert form["grant_type"] == "authorization_code"
+    assert form["code"] == answered["code"]
+    assert form["resource"] == SERVER_URL
+    assert form["redirect_uri"] == CALLBACK
+    challenge = hashlib.sha256(form["code_verifier"].encode()).digest()
+    assert base64.urlsafe_b64encode(challenge).rstrip(b"=").decode() == query["code_challenge"]
+    # The provider holds the access token; the gateway refreshes with the refresh token.
+    (access,) = authority.access
+    (refresh,) = authority.refresh
+    gateway = site.gateway()
+    digest = gateway["provider_values"]["ss-mcp-notes"][ACCESS_KEY]
+    assert digest == hashlib.sha256(access.encode()).hexdigest()
+    configured = gateway["refresh"]["ss-mcp-notes"]
+    assert configured["secrets"]["refresh_token"] == hashlib.sha256(refresh.encode()).hexdigest()
+    assert configured["material"] == {
+        "client_id": client,
+        "token_endpoint_auth_method": "none",
+        "resource": SERVER_URL,
+    }
+    assert configured["expires_at_ms"] == found.expires_at
+    assert gateway["provider_types"]["ss-mcp-notes"].startswith("ss-mcp-")
+    profile = gateway["profile_files"][gateway["provider_types"]["ss-mcp-notes"]]
+    assert "oauth2_refresh_token" in profile
+    assert f"token_url: {ISSUER}/token" in profile
+    assert "endpoints" not in profile
+    # Served to the owners as a bearer token in Authorization.
+    served = view(site.control, ["crypto"]).served
+    assert served.servers == {} or served.servers["notes"].headers == {"Authorization": ACCESS_KEY}
+    # Nothing of ours keeps a value: the store, the events, the answers and the logs.
+    secrets_ = [access, refresh, answered["code"], answered["state"], form["code_verifier"]]
+    stored = site.stored()
+    shown = json.dumps(
+        [site.connection().model_dump(mode="json")]
+        + [e.model_dump(mode="json") for e in site.records.events()]
+    )
+    logged = "\n".join(record.getMessage() for record in caplog.records) + "\n".join(site.said)
+    journal = site.journal.read_text()
+    for value in secrets_:
+        assert value not in stored
+        assert value not in shown
+        assert value not in logged
+        assert value not in journal
+    # The events of MC-60: begun, discovered, called back, exchanged, by whom.
+    operations = [(e.operation, e.actor.name) for e in reversed(site.records.events(name="notes"))]
+    assert operations[-5:] == [
+        ("connect", "carol"),
+        ("discovered", "carol"),
+        ("connect", "carol"),
+        ("callback", "carol"),
+        ("exchanged", "carol"),
+    ]
+
+
+async def test_a_confidential_clients_secret_is_sealed_and_reaches_only_its_uses(
+    site: Deployment, tmp_path: Path
+) -> None:
+    authority = FakeAuthority(methods=("client_secret_basic",))
+    async with world(tmp_path / "oauth", authority) as place:
+        await site.connected(place, site.registrar(place))
+    ((_client, kept),) = authority.clients.items()
+    secret = kept["client_secret"]
+    assert site.connection().connection.state == "connected"
+    (exchange,) = authority.paths("/token")
+    assert exchange["headers"]["Authorization"].startswith("Basic ")
+    configured = site.gateway()["refresh"]["ss-mcp-notes"]
+    assert configured["secrets"]["client_secret"] == hashlib.sha256(secret.encode()).hexdigest()
+    assert configured["material"]["token_endpoint_auth_method"] == "client_secret_basic"
+    assert secret not in site.stored()
+    # The registration access token is dropped.
+    assert kept["registration_access_token"] not in site.stored()
+
+
+async def test_tokens_the_gateway_does_not_take_are_revoked(
+    site: Deployment, tmp_path: Path
+) -> None:
+    state = site.gateway()
+    site.fake.write_text(json.dumps({**state, "behaviour": "refresh-configure-fails"}))
+    async with world(tmp_path / "oauth") as place:
+        await site.connected(place, site.registrar(place))
+        authority = place.authority
+    found = site.connection().connection
+    assert found.state == "awaiting_connection"
+    assert "the gateway did not take the tokens" in (found.reason or "")
+    (access,) = authority.access
+    (refresh,) = authority.refresh
+    assert authority.revoked == [refresh, access]
+    assert authority.refresh[refresh].revoked
+    (event,) = [e for e in site.records.events(name="notes") if e.operation == "exchanged"]
+    assert event.detail["revoked"] == "revoked"
+
+
+async def test_discovery_stops_at_a_host_the_auth_hosts_do_not_list(
+    site: Deployment, tmp_path: Path
+) -> None:
+    async with world(tmp_path / "oauth") as place:
+        registrar = site.registrar(place, hosts=frozenset({SERVER_HOST}))
+        managed.connect(site.records, ADMIN, "notes", expected=0, callback=CALLBACK)
+        await registrar.once()
+        found = site.connection().connection
+        assert (found.state, found.step, found.host) == (
+            "connecting",
+            "awaiting_auth_hosts",
+            AUTH_HOST,
+        )
+        assert place.authority.paths("/register") == []
+        assert all(not reached.startswith(AUTH_HOST) for reached in place.reached)
+        # The server's own host unlisted: no process at all.
+        empty = site.registrar(place, hosts=frozenset())
+        await empty.once()
+        found = site.connection().connection
+        assert found.host == SERVER_HOST
+        # Listed at last, the discovery goes on at the next poll.
+        await site.registrar(place).once()
+        assert site.connection().connection.step == "ready"
+
+
+async def test_a_parked_refresh_is_reconnect_needed_and_past_expiry_no_call_is_relayed_f19(
+    site: Deployment, tmp_path: Path
+) -> None:
+    async with world(tmp_path / "oauth") as place:
+        registrar = site.registrar(place)
+        await site.connected(place, registrar)
+        state = site.gateway()
+        state["refresh"]["ss-mcp-notes"].update(
+            status="reauthorization_required", recovery="reauthorize", failure="oauth_invalid_grant"
+        )
+        site.fake.write_text(json.dumps(state))
+        await registrar.once()
+    found = site.connection().connection
+    assert found.state == "reconnect_needed"
+    assert "reauthorize" in (found.reason or "")
+    (event,) = [e for e in site.records.events(name="notes") if e.operation == "refresh_failed"]
+    assert (event.detail["recovery"], event.detail["failure"]) == (
+        "reauthorize",
+        "oauth_invalid_grant",
+    )
+    # Still within the token's life: served, and its calls relayed.
+    assert "notes" not in view(site.control, ["crypto"]).closed
+    # Past it: control relays none, its index naming it unavailable for its reason.
+    with site.control.write() as tx:
+        body = json.loads(
+            tx.sql.execute("SELECT body FROM managed_connections WHERE server='notes'").fetchone()[
+                0
+            ]
+        )
+        body["expires_at"] = 1
+        tx.sql.execute(
+            "UPDATE managed_connections SET revision=revision+1, body=? WHERE server='notes'",
+            (json.dumps(body),),
+        )
+    assert "reconnect_needed" in view(site.control, ["crypto"]).closed["notes"]
+
+
+async def test_a_disconnect_deletes_the_refresh_then_the_provider_after_the_drain_f20(
+    site: Deployment, tmp_path: Path
+) -> None:
+    async with world(tmp_path / "oauth") as place:
+        registrar = site.registrar(place)
+        await site.connected(place, registrar)
+        before = site.connection()
+        made = managed.disconnect(site.records, ADMIN, "notes", expected=before.revision)
+        assert made.connection.state == "awaiting_connection"
+        assert made.revocation == f"{ISSUER}/revoke"
+        # Held back from every project at once: no owner is given it.
+        assert "notes" not in view(site.control, ["crypto"]).served.servers
+        # The provider is kept until the refresh configuration is deleted...
+        assert pending(site.records).removed == ()
+        await registrar.once()
+        assert "ss-mcp-notes" not in site.gateway().get("refresh", {})
+        assert site.connection().connection.step is None
+        # ... and then deleted by the credentials' registrar once nothing attaches it.
+        attached = {"ss-mcp-notes"}
+
+        async def reattach(provider: str) -> None:
+            return None
+
+        def told(server: str, said: CredentialReport) -> None:
+            report(site.records, server, said)
+
+        credentials = Registrar(
+            key_file=site.key_file,
+            cli=OpenShell.at(str(site.cli), {}),
+            attachable=(),
+            read=lambda: pending(site.records),
+            report=told,
+            attaching=lambda provider: provider in attached,
+            reattach=reattach,
+            memory=site.key_file.with_name("written.json"),
+            say=site.said.append,
+        )
+        await credentials.once()
+        assert "ss-mcp-notes" in site.gateway()["providers"]  # still attached: the drain
+        attached.clear()
+        await credentials.once()
+        assert "ss-mcp-notes" not in site.gateway()["providers"]
+    operations = [e.operation for e in site.records.events(name="notes")]
+    assert "disconnect" in operations
+    assert "disconnected" in operations
+    with pytest.raises(ControlError, match="not connected"):
+        managed.disconnect(site.records, ADMIN, "notes", expected=site.connection().revision)

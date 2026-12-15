@@ -27,6 +27,13 @@ from pydantic import Field, TypeAdapter, ValidationError
 
 from sandbox_science.contracts.managed_connectors import ManagedConnectors
 from sandbox_science.contracts.model import Contract
+from sandbox_science.contracts.oauth import (
+    CallsAnswer,
+    CallsAsked,
+    ConnectionReport,
+    ManagedConnections,
+    Reported,
+)
 from sandbox_science.contracts.sealing import CredentialReport, ManagedCredentials
 from sandbox_science.launcher.config import LauncherError
 
@@ -285,6 +292,42 @@ class ControlClient:
                 f"control answered {server}'s credential outcome with HTTP {status}"
                 + _message(value)
             )
+
+    def connections(self) -> ManagedConnections:
+        """What the registrar has to do of the ``oauth`` connections (MC-52): an exchange's
+        verifier and code sealed to the registrar's key, never a value."""
+        status, value = self._call(
+            "GET", "/managed/connections", answer=_CREDENTIALS_BYTES, token=True
+        )
+        if status != 200:
+            raise ControlError(
+                f"control answered the connections with HTTP {status}" + _message(value)
+            )
+        try:
+            return ManagedConnections.model_validate(value)
+        except ValidationError:
+            raise ControlError("control's connections are not ones the manager reads") from None
+
+    def connection_report(self, server: str, report: ConnectionReport) -> None:
+        """Tell control what an auth job or the refresh's watch came to for ``server``."""
+        body = Reported(report=report).model_dump_json().encode()
+        status, value = self._call("POST", f"/managed/connections/{server}", body)
+        if status != 200:
+            raise ControlError(
+                f"control answered {server}'s connection report with HTTP {status}"
+                + _message(value)
+            )
+
+    def calls(self, server: str, asked: CallsAsked) -> CallsAnswer:
+        """Pause or resume ``server``'s new calls (MC-57): its requests in flight."""
+        body = asked.model_dump_json().encode()
+        status, value = self._call("POST", f"/managed/connections/{server}/calls", body)
+        if status != 200:
+            raise ControlError(f"control answered {server}'s pause with HTTP {status}")
+        try:
+            return CallsAnswer.model_validate(value)
+        except ValidationError:
+            raise ControlError("control's answer to a pause is not one taken") from None
 
     def fetches(self) -> list[PendingFetch]:
         """The open fetches of the managed skill sources, oldest first (MC-36)."""

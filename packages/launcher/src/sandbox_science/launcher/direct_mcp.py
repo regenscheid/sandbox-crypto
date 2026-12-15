@@ -55,6 +55,7 @@ from typing import Any, Final
 
 from sandbox_science.contracts.classifications import RuntimeClassifications
 from sandbox_science.contracts.managed_connectors import LISTED, Reason
+from sandbox_science.contracts.oauth import ACCESS_KEY
 from sandbox_science.policy import LoadedPolicy, PoolCeiling, load_ceiling, load_policy
 from sandbox_science.policy.classification import (
     ServerClassification,
@@ -63,7 +64,7 @@ from sandbox_science.policy.classification import (
 )
 from sandbox_science.policy.errors import PolicyLoadError
 from sandbox_science.policy.evaluate import DEFAULT_FLOOR
-from sandbox_science.policy.model import BearerAuth, HeadersAuth, McpAuth, McpServer
+from sandbox_science.policy.model import BearerAuth, HeadersAuth, McpAuth, McpServer, OAuthAuth
 from sandbox_science.policy.openshell import (
     AgentMcpTarget,
     Compiled,
@@ -396,10 +397,15 @@ def _headers_agree(server: McpDirectServer, auth: McpAuth) -> bool:
     names, with the same provider key (MC-13: the policy's ``auth`` names them): a record
     never puts a placeholder in a header, or a key in one, the operator did not approve. A
     ``bearer`` policy names its one header and key (``BearerAuth.header``, ``key``), which
-    the record must send exactly; one that names no key approves no record's."""
+    the record must send exactly; one that names no key approves no record's. An ``oauth``
+    one approves the access token in ``Authorization`` alone."""
     sent = list(server.credentials.items())
     if not sent:
         return True
+    if isinstance(auth, OAuthAuth):
+        # A connected oauth server's access token, which its provider holds as one key
+        # and its connector sends as a bearer token (MC-56).
+        return [(header.lower(), key) for header, key in sent] == [("authorization", ACCESS_KEY)]
     if isinstance(auth, BearerAuth):
         if auth.key is None or len(sent) != 1:
             return False

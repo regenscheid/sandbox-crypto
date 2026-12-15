@@ -1,0 +1,437 @@
+# SPDX-License-Identifier: MIT
+"""A managed ``oauth`` server's connection (docs/specs/managed-connectors-and-skills.md,
+MC-51 to MC-60): what is sealed for it, what control gives the registrar to do, and what
+the registrar reports back.
+
+- **Sealed.** A connection attempt's PKCE verifier and, once its callback arrives, its
+  authorization code, and a client secret registration issued, are each sealed to the
+  registrar's key (``seal_value``) with the construction of ``sealing``, under a label of
+  their own (``LABEL``), so that no such envelope opens as a credential's or the other way
+  round. The associated data (``OAuthBound.associated_data``) binds the deployment, the
+  server, the attempt's or the registration's ID, what it is (``kind``), when it was sealed,
+  and the authorization server's issuer, token endpoint, the client ID, the redirect URI
+  and the resource the value is for: a control that hands the registrar another token
+  endpoint, client or redirect URI than the one the value was sealed for gets nothing
+  opened. The plaintext is the value as UTF-8, a printable ASCII string.
+- **Asked** (``GET /managed/connections``, ``ManagedConnections``): discoveries and
+  registrations (``DiscoveryJob``), exchanges of an attempt whose callback arrived
+  (``ExchangeJob``), the deletion of a disconnected server's refresh configuration
+  (``Unrefresh``), and the connected servers the registrar watches (``Watched``).
+- **Reported** (``POST /managed/connections/{server}``, ``ConnectionReport``): what
+  discovery found (``Discovered``), the exchange's outcome (``Exchanged``), what the
+  gateway's refresh status says (``Refreshed``), and a refresh configuration deleted
+  (``Unrefreshed``). No report holds a token, a code, a verifier or a client secret but
+  sealed; a reason names none.
+- **Calls** (``POST /managed/connections/{server}/calls``): the registrar's pause of new
+  calls to a server's connectors for a quiet-moment rotation (MC-57), and its end.
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import json
+import re
+from typing import Annotated, Final, Literal, Self
+from urllib.parse import urlsplit
+
+from pydantic import AfterValidator, Field, StringConstraints, model_validator
+
+from .managed_connectors import ProviderName, ServerName
+from .model import Contract
+from .sealing import (
+    VERSION,
+    Envelope,
+    RegistrarKey,
+    SealedAt,
+    SealingError,
+    SealingKey,
+    WriteId,
+    open_bytes,
+    seal_bytes,
+)
+
+LABEL: Final = b"sandbox-science managed oauth v1"
+"""HKDF's ``info`` for what a connection seals: never a credential's ``sealing.LABEL``."""
+ACCESS_KEY: Final = "OAUTH_ACCESS_TOKEN"
+"""The provider key of an ``oauth`` server's access token: its connectors send it as
+``Authorization: Bearer <placeholder>`` (MC-56)."""
+CALLBACK_PATH: Final = "/oauth/callback"
+"""The redirect URI's path on the workspace's origin (MC-52)."""
+ATTEMPT_SECONDS: Final = 600
+"""How long an attempt waits for its callback, and then its exchange (MC-1: 10 minutes)."""
+PAUSE_MOST: Final = 90.0
+"""The longest one pause of a server's calls, in seconds: a registrar that stops in the
+middle of a rotation holds no call longer, and every call waits within ``CONNECTOR_WAIT``
+(120 s, CS-34)."""
+MAX_VALUE: Final = 8192
+"""A token, code, verifier or client secret, in characters at most."""
+MAX_JOBS: Final = 64
+_REASON: Final = 2000
+
+Millis = Annotated[int, Field(strict=True, ge=0, lt=2**53)]
+"""A time in milliseconds since the Unix epoch."""
+
+
+def https_url(value: str) -> str:
+    """An ``https://`` URL with a host name, no user, no fragment and no space, printable
+    ASCII of at most 2,048 characters: what every endpoint of a connection must be (MC-53).
+    A host that is an IP address is refused: every host the auth jobs reach is a name the
+    operator lists (MC-35)."""
+    if not 0 < len(value) <= 2048 or not value.isascii() or not value.isprintable():
+        raise ValueError("not a printable ASCII URL of at most 2048 characters")
+    parts = urlsplit(value)
+    if parts.scheme != "https" or not parts.hostname or " " in value or "#" in value:
+        raise ValueError("not an https:// URL with a host and no fragment")
+    if "@" in parts.netloc:
+        raise ValueError("an https URL with a user name or password is refused")
+    try:
+        parts.port  # noqa: B018 - raises for a port that is no number
+    except ValueError:
+        raise ValueError("not an https:// URL with a valid port") from None
+    if _address(parts.hostname):
+        raise ValueError("an https URL whose host is an IP address is refused")
+    return value
+
+
+def _address(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return True
+
+
+LOOPBACK: Final = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def redirect_uri(value: str) -> str:
+    """The workspace's callback: ``https://HOST[:PORT]/oauth/callback``, or on a host its
+    loopback address over plain HTTP with its port, which MCP allows without TLS."""
+    if not 0 < len(value) <= 2048 or not value.isascii() or not value.isprintable():
+        raise ValueError("not a printable ASCII URL")
+    parts = urlsplit(value)
+    if parts.path != CALLBACK_PATH or parts.query or "#" in value or "@" in parts.netloc:
+        raise ValueError(f"a redirect URI is the workspace's {CALLBACK_PATH}, and nothing more")
+    try:
+        port = parts.port
+    except ValueError:
+        raise ValueError("not a redirect URI with a valid port") from None
+    if parts.scheme == "https" and parts.hostname and not _address(parts.hostname):
+        return value
+    if parts.scheme == "http" and parts.hostname in LOOPBACK and port is not None:
+        return value
+    raise ValueError("a redirect URI is https://, or http:// on a loopback address and port")
+
+
+HttpsUrl = Annotated[str, AfterValidator(https_url)]
+RedirectUri = Annotated[str, AfterValidator(redirect_uri)]
+Scope = Annotated[str, StringConstraints(pattern=r"^[\x21\x23-\x5B\x5D-\x7E]{1,128}$")]
+"""An OAuth scope token (RFC 6749, 3.3)."""
+Scopes = Annotated[tuple[Scope, ...], Field(max_length=32)]
+ClientId = Annotated[str, StringConstraints(pattern=r"^[\x21-\x7e]{1,256}$")]
+AuthMethod = Literal["none", "client_secret_basic", "client_secret_post"]
+"""How the client authenticates at the token endpoint (RFC 7591, ``none`` preferred)."""
+Host = Annotated[str, StringConstraints(pattern=r"^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$")]
+Reason = Annotated[str, StringConstraints(max_length=_REASON)]
+Token = Annotated[str, StringConstraints(pattern=r"^[a-z0-9_-]{1,64}$")]
+"""A word of the gateway's refresh status (``refreshed``, ``oauth_invalid_grant``)."""
+Recovery = Literal["retry", "reauthorize", "fix_configuration", "investigate"]
+"""The gateway's recovery action for a failed refresh (OpenShell 0.1.12)."""
+Kind = Literal["verifier", "code", "client_secret"]
+
+
+class OAuthBound(Contract):
+    """What a connection's sealed value is for, its associated data: the deployment, the
+    server, the attempt's (or the registration's) ID, what the value is, when it was
+    sealed, and the authorization server, client and redirect URI it may be used with."""
+
+    deployment: Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9.:/-]{0,126}$")]
+    server: ServerName
+    write: WriteId
+    kind: Kind
+    sealed_at: SealedAt
+    issuer: HttpsUrl
+    token_endpoint: HttpsUrl
+    client_id: ClientId
+    redirect_uri: RedirectUri
+    resource: HttpsUrl
+
+    def associated_data(self, key: str) -> bytes:
+        """The AEAD's associated data for the sealing key ``key`` (its ID): JSON with its
+        keys sorted, no spaces, ASCII only."""
+        document = {**self.model_dump(mode="json"), "key": key, "version": VERSION}
+        return json.dumps(document, sort_keys=True, separators=(",", ":")).encode("ascii")
+
+
+def checked_value(value: object, kind: str) -> str:
+    """A sealed value as it may be: 1 to ``MAX_VALUE`` printable ASCII characters, no
+    space; a ``SealingError`` naming ``kind``, never the value, otherwise."""
+    if (
+        not isinstance(value, str)
+        or not 0 < len(value) <= MAX_VALUE
+        or not value.isascii()
+        or not value.isprintable()
+        or " " in value
+    ):
+        raise SealingError(f"the {kind} is not 1 to {MAX_VALUE} printable ASCII characters")
+    return value
+
+
+def seal_value(key: SealingKey, bound: OAuthBound, value: str) -> Envelope:
+    """``value`` sealed to ``key`` for ``bound``."""
+    if key.deployment != bound.deployment:
+        raise SealingError(f"the key is {key.deployment}'s, not {bound.deployment}'s")
+    data = checked_value(value, bound.kind).encode("ascii")
+    return seal_bytes(
+        key,
+        data,
+        bound.associated_data(key.id),
+        label=LABEL,
+        write=bound.write,
+        sealed_at=bound.sealed_at,
+    )
+
+
+def open_value(key: RegistrarKey, envelope: Envelope, bound: OAuthBound) -> str:
+    """The value ``envelope`` holds, once it opens with ``key`` for ``bound``."""
+    if (
+        envelope.write != bound.write
+        or envelope.sealed_at != bound.sealed_at
+        or key.deployment != bound.deployment
+    ):
+        raise SealingError(f"the {bound.kind} was not sealed for this attempt")
+    opened = open_bytes(
+        key,
+        envelope,
+        bound.associated_data,
+        label=LABEL,
+        refused=f"the {bound.kind} does not open for this server, authorization server and client",
+        other_key=f"the {bound.kind} was sealed to another key",
+    )
+    try:
+        text = opened.decode("ascii")
+    except UnicodeDecodeError:
+        raise SealingError(f"the {bound.kind} is not ASCII") from None
+    return checked_value(text, bound.kind)
+
+
+class Registration(Contract):
+    """What discovery found of a server and the client it registered (MC-53): never a
+    secret. ``secret`` names the registration whose sealed client secret control keeps,
+    for a confidential client."""
+
+    issuer: HttpsUrl
+    authorization_endpoint: HttpsUrl
+    token_endpoint: HttpsUrl
+    revocation_endpoint: HttpsUrl | None = None
+    resource: HttpsUrl
+    scopes: Scopes = ()
+    """The scopes the server asks: ``WWW-Authenticate``'s ``scope``, else its metadata's
+    ``scopes_supported``; none, and no ``scope`` is sent."""
+    iss_required: bool = False
+    """The authorization server says it sends ``iss`` with its answer (RFC 9207)."""
+    auth_method: AuthMethod
+    client_id: ClientId
+    redirect_uri: RedirectUri
+    secret: WriteId | None = None
+
+    def bound(
+        self, deployment: str, server: str, write: str, kind: Kind, sealed_at: int
+    ) -> OAuthBound:
+        """What a value sealed for this registration is bound to."""
+        return OAuthBound(
+            deployment=deployment,
+            server=server,
+            write=write,
+            kind=kind,
+            sealed_at=sealed_at,
+            issuer=self.issuer,
+            token_endpoint=self.token_endpoint,
+            client_id=self.client_id,
+            redirect_uri=self.redirect_uri,
+            resource=self.resource,
+        )
+
+
+class DiscoveryJob(Contract):
+    """A discovery and registration to make (MC-53): the server's URL, the redirect URI
+    to register, and the scopes the record lists, if any."""
+
+    server: ServerName
+    write: WriteId
+    """This discovery's ID, which a client secret it gets is sealed under."""
+    url: HttpsUrl
+    redirect_uri: RedirectUri
+    scopes: Scopes = ()
+
+
+class ExchangeJob(Contract):
+    """An attempt's exchange (MC-54): its sealed verifier and code, and, for a
+    confidential client, the client secret sealed at its registration; the registration
+    each was sealed for, which opens nothing if it is not the one they name."""
+
+    server: ServerName
+    provider: ProviderName
+    attempt: WriteId
+    registration: Registration
+    scopes: Scopes = ()
+    """The scopes the attempt asked."""
+    verifier: Envelope
+    code: Envelope
+    secret: Envelope | None = None
+
+    @model_validator(mode="after")
+    def _secret(self) -> Self:
+        if (self.secret is None) != (self.registration.secret is None):
+            raise ValueError("a confidential client's exchange has its sealed client secret")
+        return self
+
+
+class Unrefresh(Contract):
+    """A disconnected server's refresh configuration to delete (MC-59)."""
+
+    server: ServerName
+    provider: ProviderName
+
+
+class Watched(Contract):
+    """A connected server whose refresh the registrar watches (MC-57, MC-58), with
+    ``rotate`` when a call was answered 401 since its last rotation."""
+
+    server: ServerName
+    provider: ProviderName
+    rotate: bool = False
+
+
+class ManagedConnections(Contract):
+    """``GET /managed/connections``: what the registrar has to do."""
+
+    discover: tuple[DiscoveryJob, ...] = Field(default=(), max_length=MAX_JOBS)
+    exchange: tuple[ExchangeJob, ...] = Field(default=(), max_length=MAX_JOBS)
+    unrefresh: tuple[Unrefresh, ...] = Field(default=(), max_length=MAX_JOBS)
+    watch: tuple[Watched, ...] = Field(default=(), max_length=MAX_JOBS)
+
+
+class Discovered(Contract):
+    """A discovery's outcome: the registration made, with its client secret sealed when
+    one was issued; the host the helper policy lacks; or why it failed."""
+
+    kind: Literal["discovered"] = "discovered"
+    write: WriteId
+    outcome: Literal["registered", "awaiting_auth_hosts", "failed"]
+    registration: Registration | None = None
+    secret: Envelope | None = None
+    host: Host | None = None
+    reason: Reason = ""
+
+    @model_validator(mode="after")
+    def _shape(self) -> Self:
+        registered = self.outcome == "registered"
+        if registered != (self.registration is not None):
+            raise ValueError("a registered discovery, and only one, names its registration")
+        if (self.outcome == "awaiting_auth_hosts") != (self.host is not None):
+            raise ValueError("a discovery awaiting the auth hosts, and only one, names its host")
+        named = self.registration is not None and self.registration.secret is not None
+        if named != (self.secret is not None):
+            raise ValueError("a confidential client's registration has its sealed secret")
+        return self
+
+
+class Exchanged(Contract):
+    """An exchange's outcome: connected, with the scopes granted and the access token's
+    expiry; or failed, with why, whether the client was refused (``invalid_client``: the
+    next connect registers anew) and, when tokens were issued and could not be handed to
+    the gateway, whether they were revoked."""
+
+    kind: Literal["exchanged"] = "exchanged"
+    attempt: WriteId
+    outcome: Literal["connected", "failed"]
+    scopes: Scopes = ()
+    expires_at: Millis | None = None
+    reason: Reason = ""
+    refused_client: bool = False
+    revoked: Literal["revoked", "failed", "not_named"] | None = None
+
+
+class Refreshed(Contract):
+    """The gateway's refresh status of a connected server's access token as the registrar
+    read it (``provider refresh status``, ``provider list``), after a rotation if it made
+    one: never a token."""
+
+    kind: Literal["refresh"] = "refresh"
+    status: Token | None = None
+    recovery: Recovery | None = None
+    failure: Token | None = None
+    expires_at: Millis | None = None
+    rotated: bool = False
+    reason: Reason = ""
+
+
+class Unrefreshed(Contract):
+    """A disconnected server's refresh configuration deleted (MC-59)."""
+
+    kind: Literal["unrefreshed"] = "unrefreshed"
+
+
+type ConnectionReport = Annotated[
+    Discovered | Exchanged | Refreshed | Unrefreshed, Field(discriminator="kind")
+]
+
+
+class Reported(Contract):
+    """``POST /managed/connections/{server}``'s body."""
+
+    report: ConnectionReport
+
+
+class CallsAsked(Contract):
+    """``POST /managed/connections/{server}/calls``: pause new calls to the server's
+    connectors for at most ``pause`` seconds, or end the pause."""
+
+    pause: Annotated[float, Field(gt=0, le=PAUSE_MOST)] | None = None
+    resume: bool = False
+
+    @model_validator(mode="after")
+    def _one(self) -> Self:
+        if (self.pause is None) == (not self.resume):
+            raise ValueError("ask a pause or its end")
+        return self
+
+
+class CallsAnswer(Contract):
+    """The server's requests in flight at its connectors, and whether its calls are
+    paused."""
+
+    in_flight: Annotated[int, Field(ge=0)]
+    paused: bool
+
+
+_PARAMETER: Final = re.compile(r'([A-Za-z0-9_-]+)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^\s,"]+))')
+_SCOPE_TOKEN: Final = re.compile(r"[\x21\x23-\x5B\x5D-\x7E]{1,128}")
+MAX_CHALLENGE: Final = 8192
+
+
+def challenge(header: str) -> dict[str, str]:
+    """The parameters of a ``WWW-Authenticate`` header's ``Bearer`` challenge (RFC 6750 3,
+    RFC 9728 5.1): ``error``, ``scope``, ``resource_metadata`` and the others, each once,
+    the first kept; none for a header past ``MAX_CHALLENGE`` characters or without a
+    ``Bearer`` challenge. What a server says there is its word alone."""
+    if len(header) > MAX_CHALLENGE:
+        return {}
+    found = re.search(r"(?i)(?:^|,)\s*Bearer(?:\s+|$)", header)
+    if found is None:
+        return {}
+    rest = header[found.end() :]
+    following = re.search(r",\s*[A-Za-z][A-Za-z0-9!#$%&'*+.^_`|~-]*\s+[A-Za-z0-9_-]+\s*=", rest)
+    params: dict[str, str] = {}
+    for name, quoted, bare in _PARAMETER.findall(rest[: following.start()] if following else rest):
+        value = re.sub(r"\\(.)", r"\1", quoted) if quoted else bare
+        params.setdefault(name.lower(), value)
+    return params
+
+
+def scopes_of(text: str) -> tuple[str, ...]:
+    """The scope tokens of a space-separated ``scope`` value, each once, at most 32; any
+    that is not a scope token is left out."""
+    tokens = [token for token in text.split(" ") if _SCOPE_TOKEN.fullmatch(token)]
+    return tuple(dict.fromkeys(tokens))[:32]

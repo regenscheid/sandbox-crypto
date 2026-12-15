@@ -83,6 +83,9 @@ _CLEARED: ContextVar[list[str] | None] = ContextVar("managed_cleared", default=N
 write-ahead log is truncated (``truncated``)."""
 _TOLERANT: ContextVar[bool] = ContextVar("managed_tolerant", default=False)
 """Whether reads take a stored record that no longer parses (``tolerant``)."""
+LIVE: Final = ("connected", "scope_needed", "reconnect_needed")
+"""The states of an ``oauth`` server's connection whose provider holds a token its
+connectors use (``connections``)."""
 UNREADABLE: Final = "unreadable"
 """The state of a stored record that no longer parses as its kind, or whose name its kind
 no longer takes: shown, held back from the owners, and removable or disabled, never
@@ -515,13 +518,26 @@ def clear_envelopes(db: sqlite3.Connection, server: str) -> None:
     SQLite overwrites what it clears with zeros (``secure_delete``), so that its ciphertext
     stays in no free page of the file; once the change commits, the write-ahead log, which
     still holds the pages that held it, is checkpointed and truncated (``truncated``)."""
+    securely(
+        db,
+        server,
+        "UPDATE managed_envelopes SET envelope=NULL WHERE server=? AND envelope IS NOT NULL",
+        (server,),
+    )
+
+
+def securely(
+    db: sqlite3.Connection, server: str, statement: str, parameters: tuple[object, ...]
+) -> int:
+    """Run ``statement``, which clears or replaces something sealed of ``server``'s, with
+    SQLite's ``secure_delete`` on, so that what it held is overwritten in the file; and, if
+    it changed a row, owe the truncation of the write-ahead log that still holds it, made
+    once the change commits (``truncated``) or at control's next poll (``settle``). The rows
+    it changed."""
     (was,) = db.execute("PRAGMA secure_delete").fetchone()
     db.execute("PRAGMA secure_delete=ON")
     try:
-        done = db.execute(
-            "UPDATE managed_envelopes SET envelope=NULL WHERE server=? AND envelope IS NOT NULL",
-            (server,),
-        )
+        done = db.execute(statement, parameters)
     finally:
         db.execute(f"PRAGMA secure_delete={_SECURE_DELETE.get(int(was), 'OFF')}")
     if done.rowcount:
@@ -531,6 +547,7 @@ def clear_envelopes(db: sqlite3.Connection, server: str) -> None:
         )
         if (cleared := _CLEARED.get()) is not None:
             cleared.append(server)
+    return done.rowcount
 
 
 def row(db: sqlite3.Connection, kind: str, name: str) -> Record | None:
@@ -792,8 +809,9 @@ def _record(db: sqlite3.Connection, found: tuple[object, ...]) -> Record:
 def state(db: sqlite3.Connection, kind: str, name: str, status: str, body: Body) -> str:
     """A record's state as far as the records tell it (MC-15): a server or an assignment
     ``awaiting_credential`` (a ``headers`` or ``bearer`` server whose credential is not
-    applied or the operator's), ``awaiting_connection`` (an ``oauth`` server: connections
-    are lane M7's), ``disabled`` or ``removed``; a credential its own state; anything else
+    applied or the operator's), an ``oauth`` server's connection while it is live
+    (``connected``, ``scope_needed``, ``reconnect_needed``) and ``awaiting_connection``
+    otherwise, ``disabled`` or ``removed``; a credential its own state; anything else
     ``unknown``: the owners' reasons (``awaiting_policy``, ``served``…) are control's
     status's, per project (lane M2)."""
     if status != "active":
@@ -808,7 +826,13 @@ def state(db: sqlite3.Connection, kind: str, name: str, status: str, body: Body)
         return "invalid_record" if server.state == UNREADABLE else server.state
     if isinstance(body, Server):
         if body.auth == "oauth":
-            return "awaiting_connection"
+            # Its connection's (``connections``): served while it is live (MC-51, MC-58).
+            (seen,) = db.execute(
+                "SELECT (SELECT json_extract(body, '$.state') FROM managed_connections "
+                "WHERE server=?)",
+                (name,),
+            ).fetchone()
+            return str(seen) if seen in LIVE else "awaiting_connection"
         if body.auth in ("headers", "bearer"):
             found = db.execute(
                 "SELECT body FROM managed_records WHERE kind='credential' AND name=? "

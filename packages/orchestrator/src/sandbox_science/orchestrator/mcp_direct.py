@@ -67,6 +67,7 @@ from typing import Any, Final, Protocol, cast
 import aiohttp
 from pydantic import ValidationError
 
+from sandbox_science.contracts.oauth import challenge, scopes_of
 from sandbox_science.contracts.permission_requests import PermissionConfirmation
 from sandbox_science.policy import mcp_wire
 from sandbox_science.policy.mcp_listings import listing_digest
@@ -258,13 +259,13 @@ class DirectClient:
                 if self._sessions.get(server) is task:
                     del self._sessions[server]
                 raise
-            status, kind, body = await self._post(server, message, session, mcp_session, run)
+            status, kind, body, asked = await self._post(server, message, session, mcp_session, run)
             if status == 404 and mcp_session is not None and attempt == 1:
                 if self._sessions.get(server) is task:
                     del self._sessions[server]  # the server forgot it: start again, once
                 continue
             try:
-                result = _result(status, kind, body, request_id)
+                result = _result(status, kind, body, request_id, asked)
             except ConnectorError as error:
                 if error.kind in _HELD_KINDS:
                     await self._confirm(error, server, method, params)
@@ -358,8 +359,9 @@ class DirectClient:
             ) as response:
                 found = response.headers.get("Mcp-Session-Id")
                 status, kind, body = response.status, _media(response), await _read(response)
+                asked = response.headers.get("WWW-Authenticate", "")
             try:
-                _result(status, kind, body, self._ids)
+                _result(status, kind, body, self._ids, asked)
             except ConnectorError as error:
                 if error.kind in _HELD_KINDS:  # no request of initialize is ever confirmed
                     raise _unconfirmed(error.kind, cast(int, error.data["request"])) from None
@@ -388,7 +390,8 @@ class DirectClient:
         session: str,
         mcp_session: str | None,
         run: str | None,
-    ) -> tuple[int, str, bytes]:
+    ) -> tuple[int, str, bytes, str]:
+        """The answer's status, media type and body, and its ``WWW-Authenticate``."""
         try:
             response = await self._client().post(
                 self._servers[server].url,
@@ -403,7 +406,8 @@ class DirectClient:
             ) from None
         async with response:
             try:
-                return response.status, _media(response), await _read(response)
+                asked = response.headers.get("WWW-Authenticate", "")
+                return response.status, _media(response), await _read(response), asked
             except (aiohttp.ClientError, TimeoutError) as exc:
                 raise ConnectorError(
                     "no_usable_answer",
@@ -529,8 +533,30 @@ def _messages(kind: str, body: bytes) -> list[object]:
     return found
 
 
-def _result(status: int, kind: str, body: bytes, request_id: int) -> dict[str, Any]:
-    """An answer's result, or why there is none as a ``ConnectorError``."""
+def _result(
+    status: int, kind: str, body: bytes, request_id: int, asked: str = ""
+) -> dict[str, Any]:
+    """An answer's result, or why there is none as a ``ConnectorError``. A 401, or a 403
+    whose ``WWW-Authenticate`` says ``insufficient_scope`` (RFC 6750), is the server's
+    refusal of the connection's access token, which it made no call with: ``unauthorized``,
+    or ``insufficient_scope`` with the scopes it asks (docs/specs/managed-connectors-and-
+    skills.md, MC-58). Neither is retried, and each is the server's word."""
+    found = challenge(asked)
+    if status == 401:
+        raise ConnectorError(
+            "unauthorized",
+            "the MCP server refused the connection's access token (401, untrusted); the "
+            "platform rotates it once, and an admin reconnects it if that does not help",
+        )
+    if status == 403 and found.get("error") == "insufficient_scope":
+        scopes = scopes_of(found.get("scope", ""))
+        named = f": it asks {' '.join(scopes)}" if scopes else ""
+        raise ConnectorError(
+            "insufficient_scope",
+            "the MCP server answered that the connection lacks a scope the call needs (403, "
+            f"untrusted){named}; an admin may reconnect it with them",
+            {"scopes": list(scopes)},
+        )
     if status == 403:
         _refusal(body)
     for value in _messages(kind, body):

@@ -4679,6 +4679,78 @@ END""",
         schema.execute(statement)
 
 
+def _managed_connections(schema: Schema) -> None:
+    """Version 103: the connections of the managed ``oauth`` servers
+    (docs/specs/managed-connectors-and-skills.md, MC-51 to MC-60). One row a server, its
+    revision moving one at a time and never deleted, with its connection's state and what
+    discovery found (``body``, never a token), and the client secret registration issued,
+    sealed to the registrar's key, while that registration stands (``secret``); and the
+    connection attempts, one row each, kept: the SHA-256 of its ``state``, never the value,
+    taken once; its PKCE verifier and, once its callback came, its authorization code,
+    each sealed to the registrar's key and only ever cleared, once the exchange is over or
+    the attempt is not; who began it and who completed it. An attempt moves only forward
+    (open, called back, done or failed), and a server has one open at most."""
+    hex32 = "length({0}) = 32 AND {0} NOT GLOB '*[^0-9a-f]*'"
+    server = "length(server) BETWEEN 1 AND 56 AND server NOT GLOB '*[^a-z0-9-]*'"
+    sealed = "{0} IS NULL OR (json_valid({0}) AND length(CAST({0} AS BLOB)) <= 16384)"
+    for statement in (
+        f"""CREATE TABLE managed_connections (
+    server TEXT PRIMARY KEY CHECK ({server}),
+    revision INTEGER NOT NULL CHECK (revision BETWEEN 1 AND 999999999),
+    body TEXT NOT NULL CHECK (json_valid(body) AND length(CAST(body AS BLOB)) <= 65536),
+    secret TEXT CHECK ({sealed.format("secret")}),
+    changed TEXT NOT NULL CHECK (length(changed) BETWEEN 1 AND 64)
+) STRICT""",
+        """CREATE TRIGGER managed_connections_forward BEFORE UPDATE ON managed_connections
+WHEN NEW.server != OLD.server OR NEW.revision != OLD.revision + 1
+BEGIN SELECT RAISE(ABORT, 'a managed connection moves one revision at a time'); END""",
+        """CREATE TRIGGER managed_connections_kept BEFORE DELETE ON managed_connections
+BEGIN SELECT RAISE(ABORT, 'a managed connection is kept'); END""",
+        """CREATE TRIGGER managed_connections_replaced BEFORE INSERT ON managed_connections
+WHEN EXISTS (SELECT 1 FROM managed_connections WHERE server = NEW.server)
+BEGIN SELECT RAISE(ABORT, 'a managed connection moves one revision at a time'); END""",
+        f"""CREATE TABLE managed_attempts (
+    attempt TEXT PRIMARY KEY CHECK ({hex32.format("attempt")}),
+    server TEXT NOT NULL CHECK ({server}),
+    state_sha256 TEXT NOT NULL UNIQUE CHECK (length(state_sha256) = 64
+        AND state_sha256 NOT GLOB '*[^0-9a-f]*'),
+    outcome TEXT NOT NULL CHECK (outcome IN ('open', 'called_back', 'done', 'failed')),
+    verifier TEXT CHECK ({sealed.format("verifier")}),
+    code TEXT CHECK ({sealed.format("code")}),
+    actor TEXT NOT NULL CHECK (json_valid(actor) AND length(CAST(actor AS BLOB)) <= 4096),
+    completed_by TEXT CHECK (completed_by IS NULL OR (json_valid(completed_by)
+        AND length(CAST(completed_by AS BLOB)) <= 4096)),
+    created TEXT NOT NULL CHECK (length(created) BETWEEN 1 AND 64),
+    expires TEXT NOT NULL CHECK (length(expires) BETWEEN 1 AND 64),
+    detail TEXT NOT NULL CHECK (json_valid(detail) AND length(CAST(detail AS BLOB)) <= 65536),
+    CHECK (outcome != 'open' OR (verifier IS NOT NULL AND code IS NULL)),
+    CHECK (outcome != 'called_back' OR code IS NOT NULL)
+) STRICT""",
+        "CREATE UNIQUE INDEX managed_attempts_open ON managed_attempts(server) "
+        "WHERE outcome IN ('open', 'called_back')",
+        """CREATE TRIGGER managed_attempts_forward BEFORE UPDATE ON managed_attempts
+WHEN NEW.attempt != OLD.attempt OR NEW.server != OLD.server
+    OR NEW.state_sha256 != OLD.state_sha256 OR NEW.actor != OLD.actor
+    OR NEW.created != OLD.created OR NEW.expires != OLD.expires
+    OR OLD.outcome IN ('done', 'failed')
+    OR (OLD.outcome = 'called_back' AND NEW.outcome NOT IN ('called_back', 'done', 'failed'))
+    OR (NEW.verifier IS NOT NULL AND NEW.verifier IS NOT OLD.verifier)
+    OR (NEW.code IS NOT NULL AND NEW.code IS NOT OLD.code
+        AND NOT (OLD.code IS NULL AND OLD.outcome = 'open' AND NEW.outcome = 'called_back'))
+    OR (OLD.completed_by IS NOT NULL AND NEW.completed_by IS NOT OLD.completed_by)
+BEGIN SELECT RAISE(ABORT, 'a managed attempt moves only forward'); END""",
+        """CREATE TRIGGER managed_attempts_kept BEFORE DELETE ON managed_attempts
+BEGIN SELECT RAISE(ABORT, 'a managed attempt is kept, so that no state is taken twice'); END""",
+        """CREATE TRIGGER managed_attempts_once BEFORE INSERT ON managed_attempts
+WHEN EXISTS (SELECT 1 FROM managed_attempts WHERE attempt = NEW.attempt
+    OR state_sha256 = NEW.state_sha256)
+    OR (NEW.outcome IN ('open', 'called_back') AND EXISTS (SELECT 1 FROM managed_attempts
+        WHERE server = NEW.server AND outcome IN ('open', 'called_back')))
+BEGIN SELECT RAISE(ABORT, 'a managed attempt and its state are taken once'); END""",
+    ):
+        schema.execute(statement)
+
+
 MIGRATIONS: Final[tuple[Migration, ...]] = (
     _baseline,
     _projects,
@@ -4781,6 +4853,7 @@ MIGRATIONS: Final[tuple[Migration, ...]] = (
     _managed_records,
     _managed_fetches,
     _managed_envelopes,  # version 102, lane M3's
+    _managed_connections,  # version 103, lane M7's
 )
 """``MIGRATIONS[0]`` creates the baseline in an empty database, and ``MIGRATIONS[i]``
 takes a database in version ``BASELINE + i - 1`` to ``BASELINE + i``."""

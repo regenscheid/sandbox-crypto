@@ -18,6 +18,7 @@ import getpass
 import json
 import os
 import sys
+import time
 from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
@@ -28,7 +29,7 @@ from pydantic import BaseModel, ValidationError
 from sandbox_science.contracts.sealing import Envelope, SealingKey
 
 from .control import ControlError, ControlStore
-from .control.errors import INVALID_REQUEST
+from .control.errors import INVALID_REQUEST, UNAVAILABLE
 from .control.store import store_path
 from .managed import (
     INTERACTIVE,
@@ -38,6 +39,7 @@ from .managed import (
     Project,
     Server,
     Source,
+    connections,
     credentials,
     declared,
     fetches,
@@ -192,6 +194,14 @@ def _action(records: ManagedRecords, args: argparse.Namespace, actor: Actor) -> 
             return _shown(records.detach(actor, args.kind, args.name, expected=expected))
         case "undo", _:
             return _shown(records.undo(actor, args.event))
+        case "connect" | "reconnect", _:
+            return _connected(records, actor, args)
+        case "disconnect", _:
+            made = connections.disconnect(records, actor, args.server, expected=expected)
+            print(_disconnected(made), file=sys.stderr)
+            return _shown(made)
+        case "connection", _:
+            return _shown(connections.connection(records, args.server))
         case "fetch", _:
             if args.cancel:
                 return _shown(fetches.cancel(records, actor, args.source))
@@ -219,6 +229,75 @@ def _action(records: ManagedRecords, args: argparse.Namespace, actor: Actor) -> 
                 rotate=rotate, sealer=sealer,
             )  # fmt: skip
             return _shown(made)
+
+
+def _connected(records: ManagedRecords, actor: Actor, args: argparse.Namespace) -> object:
+    """``connect``: an attempt, once the registrar's discovery and registration stand for
+    the workspace's callback, which it waits for (MC-55); the authorization URL printed,
+    which whoever opens it signs in with, in a browser signed in to the workspace as an
+    admin; with ``--wait``, until the connection is made or the attempt ends."""
+    callback = connections.recorded_callback(credentials.state_dir(records))
+    deadline = time.monotonic() + args.timeout
+    expected = args.expected
+    while True:
+        made = connections.connect(
+            records, actor, args.server, expected=expected, callback=callback,
+            scopes=args.scope or (),
+        )  # fmt: skip
+        if made.url is not None:
+            break
+        # Its discovery is the registrar's: waited for, then the attempt is made.
+        found = _until(records, args.server, deadline, lambda c: c.step != "discovering")
+        if found.connection.step != "ready":
+            return _shown(found)
+        expected = found.revision
+    print(
+        f"Open this URL in a browser signed in to the workspace as an admin, by "
+        f"{made.expires}:\n    {made.url}",
+        file=sys.stderr,
+        flush=True,
+    )
+    if not args.wait:
+        return {**_shown_dict(made.shown), "authorization_url": made.url, "expires": made.expires}
+    attempt = made.shown.connection.attempt
+    return _shown(
+        _until(
+            records, args.server, deadline + connections.EXCHANGE_SECONDS,
+            lambda c: c.attempt != attempt,
+        )
+    )  # fmt: skip
+
+
+def _until(
+    records: ManagedRecords,
+    server: str,
+    deadline: float,
+    done: Callable[[connections.Connection], bool],
+) -> connections.Shown:
+    """The server's connection once ``done`` holds of it, read every second until
+    ``deadline``; refused past it."""
+    while True:
+        found = connections.connection(records, server)
+        if done(found.connection):
+            return found
+        if time.monotonic() > deadline:
+            raise ControlError(
+                UNAVAILABLE, f"server {server}'s connection is still {found.connection.step}"
+            )
+        time.sleep(1.0)
+
+
+def _disconnected(found: connections.Shown) -> str:
+    where = found.revocation or "the authorization server"
+    return (
+        "note: disconnecting is no revocation: the gateway held the refresh token and nothing "
+        "of ours does, so the grant stays valid at the authorization server until its owner "
+        f"revokes it there ({where})"
+    )
+
+
+def _shown_dict(found: BaseModel) -> dict[str, Any]:
+    return found.model_dump(mode="json", warnings=False)
 
 
 def _sealer(records: ManagedRecords) -> declared.Sealer:
@@ -390,6 +469,30 @@ def add_parser(commands: Any) -> None:
     detach.add_argument("name")
     undo = actions.add_parser("undo", parents=[common], help="the inverse of a latest change")
     undo.add_argument("event", type=int)
+    for verb in ("connect", "reconnect"):
+        connecting = actions.add_parser(
+            verb,
+            parents=[changed],
+            help="sign an oauth server in: prints the authorization URL"
+            if verb == "connect"
+            else "connect a connected server again, asking the scopes it lacks",
+        )
+        connecting.add_argument("server")
+        connecting.add_argument("--scope", action="append", help="a scope to ask besides")
+        connecting.add_argument(
+            "--wait", action="store_true", help="wait until it is connected or the attempt ends"
+        )
+        connecting.add_argument(
+            "--timeout", type=float, default=600.0, help="seconds to wait, at most"
+        )
+    disconnecting = actions.add_parser(
+        "disconnect", parents=[changed], help="disconnect an oauth server (no revocation)"
+    )
+    disconnecting.add_argument("server")
+    connection = actions.add_parser(
+        "connection", parents=[common], help="an oauth server's connection, never a token"
+    )
+    connection.add_argument("server")
     fetch = actions.add_parser("fetch", parents=[common], help="ask a fetch of a git source")
     fetch.add_argument("source")
     asked = fetch.add_mutually_exclusive_group()
