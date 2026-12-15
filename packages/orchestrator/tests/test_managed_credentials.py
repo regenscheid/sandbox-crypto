@@ -164,6 +164,25 @@ def test_only_an_admin_or_the_operator_sets_one_sealed_to_the_recorded_key_once(
         seal(records, "notes", {"NOTES_TOKEN": VALUE})
 
 
+def test_a_credential_sealed_for_a_server_changed_since_is_refused_at_once(
+    records: ManagedRecords,
+) -> None:
+    """Review of M6: an envelope names the server's headers, scheme and provider it was
+    sealed for. Given the server's revision it was sealed for, a server changed since is a
+    conflict that sets nothing, naming the revision it is at, rather than a pending
+    setting the registrar fails to open."""
+    envelope = seal(records, "notes", {"NOTES_TOKEN": VALUE})
+    moved = NOTES.model_copy(update={"scheme": "Token"})
+    records.change(OPERATOR, "server", "notes", moved, expected=1)
+    with pytest.raises(ControlError, match="revision 2, not 1") as refused:
+        set_sealed(records, ADMIN, "notes", envelope, expected=0, server_revision=1)
+    assert (refused.value.kind, refused.value.details) == ("conflict", {"revision": 2})
+    assert pending(records).pending == ()
+    again = seal(records, "notes", {"NOTES_TOKEN": VALUE})
+    made = set_sealed(records, ADMIN, "notes", again, expected=0, server_revision=2)
+    assert made.revision == 1
+
+
 def test_the_registrars_outcome_clears_the_envelope_and_a_stale_one_changes_nothing(
     tmp_path: Path, records: ManagedRecords, key: sealing.RegistrarKey
 ) -> None:

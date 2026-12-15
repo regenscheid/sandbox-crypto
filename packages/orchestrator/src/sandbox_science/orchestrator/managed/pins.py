@@ -19,7 +19,7 @@ import sqlite3
 from typing import Any, cast
 
 from sandbox_science.orchestrator.control import ControlError
-from sandbox_science.orchestrator.control.errors import CONFLICT
+from sandbox_science.orchestrator.control.errors import CONFLICT, NOT_FOUND
 from sandbox_science.orchestrator.documents import USER
 from sandbox_science.orchestrator.skills import Pin, SkillStore
 from sandbox_science.orchestrator.skills.builtin import builtin_pack
@@ -66,7 +66,19 @@ def pinned(
     adopt: bool = False,
 ) -> Pin:
     """The pin, in the open change ``db``; ``adopt`` takes another owner's pin (a file's
-    apply with ``--adopt PROJECT/SOURCE``)."""
+    apply with ``--adopt PROJECT/SOURCE``). The app pins a revision of a managed source
+    alone, one the records hold, have not removed and can read (MC-41), so that every pin
+    it makes is one the deployment's Settings page shows; a pack imported with the CLI and
+    no source record is pinned with the CLI (``skills pin``), as before."""
+    if actor.way == "app":
+        with store.tolerant():
+            found = store.row(db, "source", source)
+        if found is None or found.status == "removed" or found.state == store.UNREADABLE:
+            raise ControlError(
+                NOT_FOUND,
+                f"there is no managed source {source}: the app pins a managed source's "
+                "fetched revision, and the CLI any other (skills pin)",
+            )
     _owned(db, actor, project, source, adopt)
     made = pin_in(db, project, source, USER, revision)
     _said(db, actor, "pin", made)
@@ -78,6 +90,18 @@ def unpinned(db: sqlite3.Connection, actor: Actor, project: str, source: str) ->
     made = unpin_in(db, project, source)
     _said(db, actor, "unpin", made)
     return made
+
+
+def owners(records: store.ManagedRecords, project: str) -> dict[str, str]:
+    """Who owns each of ``project``'s pins, by source: a file's pin is read-only to the app
+    and the CLI (MC-8), as the workspace's pages show it."""
+    if records.control.missing:
+        return {}
+    with records.control.read() as tx:
+        held = tx.sql.execute(
+            "SELECT source FROM project_skill_pins WHERE project=? ORDER BY source", (project,)
+        ).fetchall()
+        return {source: owner(tx.sql, project, source) for (source,) in held}
 
 
 def owner(db: sqlite3.Connection, project: str, source: str) -> str:

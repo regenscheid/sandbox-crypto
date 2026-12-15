@@ -202,12 +202,13 @@ class SkillStore:
         with self.control.write() as tx:
             _keep(tx.sql, snapshot)
 
-    def imports(self, source: str | None = None) -> list[Imported]:
-        """Every import, or ``source``'s, the latest first."""
+    def imports(self, source: str | None = None, *, limit: int | None = None) -> list[Imported]:
+        """Every import, or ``source``'s, the latest first; the latest ``limit`` alone,
+        read so, when given."""
         if self.control.missing:
             return []
         with self.control.read() as tx:
-            return _imports(tx.sql, source)
+            return _imports(tx.sql, source, limit=limit)
 
     def pin(self, project: str, source: str, author: Author, revision: str | None = None) -> Pin:
         """Pin ``source``'s latest import in ``project``, or its import whose commit,
@@ -1005,12 +1006,17 @@ def _names(db: sqlite3.Connection, snapshot: str) -> list[str]:
 
 
 def _imports(
-    db: sqlite3.Connection, source: str | None = None, *, import_id: int | None = None
+    db: sqlite3.Connection,
+    source: str | None = None,
+    *,
+    import_id: int | None = None,
+    limit: int | None = None,
 ) -> list[Imported]:
+    # LIMIT -1 is SQLite's "no limit": the rows past ``limit`` are never read.
     rows = db.execute(
         f"{_IMPORT} WHERE (? IS NULL OR source=?) AND (? IS NULL OR import_id=?) "
-        "ORDER BY import_id DESC",
-        (source, source, import_id, import_id),
+        "ORDER BY import_id DESC LIMIT ?",
+        (source, source, import_id, import_id, -1 if limit is None else max(0, limit)),
     ).fetchall()
     return [
         Imported(r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], json.loads(r[9]), r[10])

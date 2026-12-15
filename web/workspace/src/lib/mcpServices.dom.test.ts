@@ -87,13 +87,13 @@ it('keeps configured, observed, and unknown service states distinct without live
   flushSync();
   expect(target.querySelector('.mcp-detail h2')?.textContent).toBe('archive');
   expect(target.querySelector('.mcp-row')?.getAttribute('aria-pressed')).toBe('true');
-  // Viewing reads the inventory once, the user's settings and the classifications; it calls
-  // no service.
+  // Viewing reads the inventory once, the user's settings, the classifications and the
+  // managed records; it calls no service.
   const urls = fetcher.mock.calls.map((call) => String((call as unknown[])[0]));
   expect(urls.filter((url) => url.endsWith('/mcp-services'))).toHaveLength(1);
   expect(
     urls.filter(
-      (url) => !/\/(mcp-services|mcp-services\/settings|grants|classifications)$/.test(url),
+      (url) => !/\/(mcp-services|mcp-services\/settings|grants|classifications|managed)$/.test(url),
     ),
   ).toEqual([]);
 });
@@ -135,9 +135,10 @@ it('checks availability only after an explicit action and never calls a tool', a
   document.body.append(target);
   mounted.push(mount(McpServices, { target, props: { projectId: 'check-p' } }));
   await settle();
-  expect(requests.filter((item) => !/\/(settings|grants|classifications)$/.test(item))).toEqual([
-    'GET /api/v0/projects/check-p/mcp-services',
-  ]);
+  // Besides its settings, grants, classifications and the managed records, which read.
+  expect(
+    requests.filter((item) => !/\/(settings|grants|classifications|managed)$/.test(item)),
+  ).toEqual(['GET /api/v0/projects/check-p/mcp-services']);
   [...target.querySelectorAll<HTMLButtonElement>('button')]
     .find((button) => button.textContent === 'Check availability')!
     .click();

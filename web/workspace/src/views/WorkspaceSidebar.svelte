@@ -10,6 +10,7 @@
     skillsHref,
     documentsHref,
     artifactsHref,
+    managedHref,
     settingsHref,
     type Route,
   } from '../lib/router';
@@ -233,6 +234,12 @@
         aria-current={route.view === 'settings' ? 'page' : undefined}
         ><Icon name="settings" />Settings</a
       >{/if}
+    <a
+      href={managedHref()}
+      onclick={close}
+      aria-current={route.view === 'managed' ? 'page' : undefined}
+      ><Icon name="connector" />Connectors &amp; skills</a
+    >
     <a href="#/" onclick={close} aria-current={route.view === 'projects' ? 'page' : undefined}
       ><Icon name="projects" />All projects</a
     >

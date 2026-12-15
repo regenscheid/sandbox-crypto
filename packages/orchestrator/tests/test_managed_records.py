@@ -218,6 +218,59 @@ def test_undo_makes_the_inverse_of_a_records_latest_change(records):
     assert member.value.kind == "policy_denied"
 
 
+def test_a_removal_that_went_with_anothers_has_no_undo(records):
+    """MC-44, review of M6 (P3): a server's removal has no undo, and neither has the removal
+    of an assignment or a credential that went with it, for anyone: once a server of that
+    name is made again, that undo would put the old assignment on another server."""
+    _assigned(records, OPERATOR)
+    records.remove(OPERATOR, "server", "papers", expected=1)
+    (went,) = [e for e in records.events(kind="assignment") if e.operation == "remove"]
+    assert went.detail["with"] == "server/papers"
+    other = Server(url="https://other.example/mcp", about="Another")
+    records.add(OPERATOR, "server", "papers", other, expected=2)
+    for actor in (OPERATOR, ADMIN):
+        with pytest.raises(ControlError, match="went with the removal of server/papers") as no:
+            records.undo(actor, went.event)
+        assert no.value.kind == "invalid_request"
+    assert records.record("assignment", "crypto/papers").status == "removed"
+
+
+def test_the_apps_undo_makes_nothing_its_routes_refuse_it(tmp_path, records):
+    """Review of M6 (P7): the app sets no server's adopted provider and no server behind a
+    portal (MC-50), and writes no archive source (MC-34); so its undo of a change of these
+    is refused, and the operator's CLI undoes it."""
+    portal = Server(url="https://portal.example/mcp", behind={"alpha": Behind(about="first")})
+    records.add(OPERATOR, "server", "portal", portal)
+    corrected = portal.model_copy(update={"behind": {"alpha": Behind(about="second")}})
+    records.change(OPERATOR, "server", "portal", corrected, expected=1)
+    behind = records.events(limit=1)[0]
+    with pytest.raises(ControlError, match="servers behind it") as refused:
+        records.undo(ADMIN, behind.event)
+    assert refused.value.kind == "policy_denied"
+    found = records.record("server", "portal").body
+    assert isinstance(found, Server)
+    assert found.behind["alpha"].about == "second"
+    records.change(
+        OPERATOR, "server", "portal", corrected.model_copy(update={"provider": "portal-own"}),
+        expected=2,
+    )  # fmt: skip
+    with pytest.raises(ControlError, match="adopted provider"):
+        records.undo(ADMIN, records.events(limit=1)[0].event)
+    pack = str(_pack(tmp_path))
+    records.add(OPERATOR, "source", "pack", Source(kind="archive", origin=pack))
+    records.change(
+        OPERATOR, "source", "pack", Source(kind="archive", origin=pack, model_pass=True),
+        expected=1,
+    )  # fmt: skip
+    archive = records.events(limit=1)[0]
+    with pytest.raises(ControlError, match="archive source"):
+        records.undo(ADMIN, archive.event)
+    undone = records.undo(OPERATOR, archive.event).body
+    assert isinstance(undone, Source)
+    assert not undone.model_pass
+    assert records.undo(OPERATOR, records.events(kind="server", limit=1)[0].event).revision == 4
+
+
 def test_disable_keeps_the_assignments_and_restore_gives_them_back(records):
     """MC-45: a disabled server is unassigned from every project as each assignment's
     state; its records stay, and restore assigns it again."""

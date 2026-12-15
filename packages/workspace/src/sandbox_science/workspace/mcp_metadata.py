@@ -18,8 +18,10 @@ listings (the worker counts a check's listing against the canaries' report budge
 runs'). Each project's checks run one at a time, as control runs them.
 
 ``GET /mcp-status`` names, for each connector project, the servers the deployment names
-for it, each ``served``, ``not_in_policy`` or ``connector_unavailable``, and the project's
-connection. The views share one read of it for ``STATUS_INTERVAL`` seconds, each shown
+for it, each ``served``, ``not_in_policy`` or ``connector_unavailable``, one left out with
+its reason and what approves it (docs/specs/managed-connectors-and-skills.md, MC-15,
+MC-16), and the project's connection; and the operator's bound on connector projects. The
+views share one read of it for ``STATUS_INTERVAL`` seconds, each shown
 with the time it was read; a read that fails says why, and nothing older stands in for it.
 Each project's entry is read apart, so that one the workspace cannot read leaves the
 others' readable, and of a project's superseded connections at most ``MAX_DRAINING`` are
@@ -84,6 +86,8 @@ MAX_SERVERS: Final = 64
 """Servers a status may name for one project: control's bound on a connector's."""
 MAX_DRAINING: Final = 64
 """Superseded connections of one project a status lists; any more are counted."""
+MAX_COMMAND: Final = 4096
+"""An approval's command as control's status gives it, in characters at most."""
 _TOKEN: Final = re.compile(r"[\x21-\x7e]{32,256}")
 
 
@@ -156,16 +160,31 @@ class ConnectorConnection(_Answer):
         }
 
 
+class Approval(_Answer):
+    """What approves a server an owner left out, as control's status says it
+    (docs/specs/managed-connectors-and-skills.md, MC-16): the policy entry it needs, the
+    policy revision in force it was compared with and the operator's command; or, for the
+    pool ceiling, the anchor slots and a provider, the change to make. The operator copies
+    it; nothing here runs it."""
+
+    entry: dict[str, JsonValue] | None = None
+    compared: str | None = Field(default=None, max_length=256)
+    command: str | None = Field(default=None, max_length=MAX_COMMAND)
+
+
 class ServerState(_Answer):
     """A server the deployment names for a project, as control finds it: ``served`` by its
     connector, ``not_in_policy`` when the project's revision in force, the floor or the
-    ceiling leaves it out, or ``connector_unavailable`` since ``since``. ``listed``: left
-    out awaiting its classification, which its connector holds for listings only, so that
-    it is checked and has canaries, while no run is offered it (MC-31)."""
+    ceiling leaves it out, or ``connector_unavailable`` since ``since``. One left out says
+    why (``reason``, MC-15) and, where the operator approves it, how (``approval``).
+    ``listed``: left out awaiting its classification, which its connector holds for
+    listings only, so that it is checked and has canaries, while no run is offered it
+    (MC-31)."""
 
     state: Literal["served", "not_in_policy", "connector_unavailable"]
     since: AwareDatetime | None = None
     reason: str | None = Field(default=None, max_length=64)
+    approval: Approval | None = None
 
     @property
     def listed(self) -> bool:
@@ -180,18 +199,22 @@ class ProjectStatus(_Answer):
 
 
 class _Projects(_Answer):
-    """``GET /mcp-status`` as first read: each project's entry, read apart afterwards."""
+    """``GET /mcp-status`` as first read: each project's entry, read apart afterwards, and
+    the operator's bound on connector projects."""
 
     projects: dict[Identifier, JsonValue] = Field(max_length=MAX_PROJECTS)
+    max: int | None = Field(default=None, ge=0, le=MAX_PROJECTS)
 
 
 @dataclass(frozen=True)
 class ConnectorsStatus:
-    """``GET /mcp-status``: each connector project's connector and servers, and the
-    projects whose entries the workspace could not read."""
+    """``GET /mcp-status``: each connector project's connector and servers, the projects
+    whose entries the workspace could not read, and the operator's bound on connector
+    projects (``max``, the anchor slots, MC-28), which the page shows as "3 of 8"."""
 
     projects: Mapping[str, ProjectStatus]
     unreadable: frozenset[str] = frozenset()
+    max: int | None = None
 
 
 @dataclass(frozen=True)
@@ -344,4 +367,4 @@ class AvailabilityClient:
                 projects[project] = ProjectStatus.model_validate(entry)
             except ValidationError:
                 unreadable.add(project)
-        return StatusRead(at, ConnectorsStatus(projects, frozenset(unreadable)))
+        return StatusRead(at, ConnectorsStatus(projects, frozenset(unreadable), listed.max))

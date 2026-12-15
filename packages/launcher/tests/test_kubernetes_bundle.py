@@ -2953,6 +2953,19 @@ def test_without_connectors_the_bundle_renders_the_direct_path_alone():
         assert [port["port"] for port in control["spec"]["ports"]] == [8443, 8444]
         app = _policy("research-app", configured(data))
         assert not any(port["port"] == 8445 for rule in app["ingress"] for port in rule["ports"])
+        workspace = next(c for c in pod(items, "app")["containers"] if c["name"] == "workspace")
+        assert "--source-schemes" not in workspace["command"]
+
+
+def test_with_connectors_the_workspace_names_hosts_by_https_alone():
+    """Review of M6: beside [connectors], [fetches] runs the managed skill sources' fetch
+    sandboxes, which reach https origins alone (MC-35): the workspace is told so, and names
+    a source's host, and asks the operator to list it, only for those."""
+    items = objects(configured(with_connectors()))
+    workspace = next(c for c in pod(items, "app")["containers"] if c["name"] == "workspace")
+    schemes = workspace["command"].index("--source-schemes")
+    assert workspace["command"][schemes + 1] == "https"
+    assert "ssh" not in workspace["command"]
 
 
 def test_connectors_need_the_anchor_claim_and_name_their_projects(tmp_path: Path):

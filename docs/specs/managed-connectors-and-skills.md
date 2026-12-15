@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: MIT -->
 # Managed connectors and skills: servers, sources, projects and pins from the app, a CLI or a file
 
-Status: Decided by the owner on 2026-12-15 ("accept the defaults and build it"), with the open questions below as proposed; being built, lanes M1 to M8. Lane M1 is built ([as built](#m1-as-built)): the records, their operations, events and states, the harness CLI with `apply`, and the migration from the configurations. Lane M2 is built ([as built](#m2-as-built)): control and the owners of connector sandboxes follow the records, within the deployment's projects, with the reasons in control's status and anchor slots. Lane M3 is built ([as built](#m3-as-built)), with its three reviews' fixes: the sealing key, envelopes, the registrar on both owners, generated profiles, rotation and removal; the registrar has not run on real OpenShell (M8). Lane M4 is built ([as built](#m4-as-built)): `classification: accepted`, servers awaiting their classification held for listings only, drafts from a listing's hints and their acceptance per project, and the operator's approvals control observes as events; a draft by a model from the app is not built. Lane M5 is built ([as built](#m5-as-built)): the helper policy, fetches and fetch sandboxes, rendered by a site's `[fetches]`, the check of a fetch's result, the pass's budget, the license line, pin and unpin; the fetch sandboxes have not run on a cluster (M8). It answers the owner's request of
+Status: Decided by the owner on 2026-12-15 ("accept the defaults and build it"), with the open questions below as proposed; being built, lanes M1 to M8. Lane M1 is built ([as built](#m1-as-built)): the records, their operations, events and states, the harness CLI with `apply`, and the migration from the configurations. Lane M2 is built ([as built](#m2-as-built)): control and the owners of connector sandboxes follow the records, within the deployment's projects, with the reasons in control's status and anchor slots. Lane M3 is built ([as built](#m3-as-built)), with its three reviews' fixes: the sealing key, envelopes, the registrar on both owners, generated profiles, rotation and removal; the registrar has not run on real OpenShell (M8). Lane M4 is built ([as built](#m4-as-built)): `classification: accepted`, servers awaiting their classification held for listings only, drafts from a listing's hints and their acceptance per project, and the operator's approvals control observes as events; a draft by a model from the app is not built. Lane M5 is built ([as built](#m5-as-built)): the helper policy, fetches and fetch sandboxes, rendered by a site's `[fetches]`, the check of a fetch's result, the pass's budget, the license line, pin and unpin; the fetch sandboxes have not run on a cluster (M8). Lane M6 is built ([as built](#m6-as-built)): the workspace's admin routes, the browser's WebCrypto sealing (vectors Python makes and opens, which the browser's code makes byte for byte), Settings → Connectors & skills and the projects' Connectors and Skills pages; OAuth's Connect is lane M7's. It answers the owner's request of
 2026-12-14 and 2026-12-15 for "a coherent interface for adding connectors and skills,
 globally and per-project", where "the servers and sources [are] addable from the app, too".
 It carries four owner decisions of 2026-12-15, marked where they apply: the app adds and
@@ -1700,6 +1700,219 @@ the limits.
   source cannot be unpinned.
 - **The CLI**: `managed fetch SOURCE [--ref REF | --cancel]`, `fetches [--source S]`, `pin
   PROJECT SOURCE [REVISION]`, `unpin PROJECT SOURCE`, and the host's `fetch-owner`.
+
+### M6 as built
+
+Built on 2026-12-15: MC-42, MC-46 to MC-48, the browser's half of MC-19 and fixture F1 in
+the browser, under these limits.
+
+- **The routes** (`workspace/managed.py`, [workspace](../WORKSPACE.md#api-v0)): `GET
+  /api/v0/managed` answers the records as the pages show them, for every user (MC-42: the
+  member reads them, credential metadata included): each server with its credential's
+  key names, state, who set it and when and when it was applied, and each project it is
+  assigned to in its state there; the deployment's projects, whether each is a
+  connector project, its open sessions and its connector; each source with its latest
+  five fetches, its latest twenty fetched revisions (read so, by the store) with their
+  license lines and the origin and ref each was fetched from, flagged when that is not
+  the source's origin now, its host when this deployment's fetch owner fetches from it
+  (an origin of the kinds serve's `--source-schemes` names, the overview's
+  `source_schemes`: https and SSH on a host, https alone in Kubernetes, whose bundle
+  says so beside `[connectors]`, a render without them staying as it was, MC-35), and
+  the projects that pin it, each pin with its owner; each
+  record's revision and owner, with the digest of its file's last apply; the removed
+  records' last revisions; and the import passes' tokens and cost, summed by the store
+  over the newest 1,000 fetches (MC-39). `GET …/events` pages the events by kind, name,
+  way and actor as shown (`ManagedRecords.events` gained those filters and a `before`),
+  each with whether the app's undo reverses it now: a record's latest change that has an
+  inverse (`store.has_undo`), on a record the app may change, that the store's undo would
+  not refuse the app (`store.undo_refusal`, which takes the way, `app`, and no actor of
+  the reader's), and that makes no connector project or assignment again in a project
+  the deployment has not.
+  `GET …/sources/{source}/revisions/{revision}` is one fetched revision's import report.
+  The writes are one route each, with the CLI's verbs: a server's add, change, disable,
+  restore and remove, a credential's withdrawal,
+  a connector project's add and remove, an assignment and its removal, a pin and an
+  unpin, a source's add, change and remove, a fetch and its cancel, a detach and an undo.
+  Every one calls `require_managed_admin` first, so that a member's write is a 403 that
+  reads and writes nothing, not even an event (the store's own refusal of an `app` actor
+  who is not an admin stays behind it); without an admin group it refuses every session
+  but the operator's login link (`Identity.login`, set where the session opens: one
+  Authentik's token opened is never the login link's), since every user Authentik admits
+  would be an admin then (D104 as amended). Forward auth opens no session for a username
+  the records could not name as an author (`contracts.model.UserName`: printable, so no
+  separator but the space, such as a no-break space or a line separator, at most 128
+  bytes as `authentik:<username>`), saying so at sign-in, so that every session's change
+  is one the records can attribute; the withdrawal calls
+  `require_credential_admin`, refused to everyone without an admin group, the login link
+  included, as M3 left the setting. Each builds `Actor(way="app",
+  name, sub, admin)` from the session the guard found, never from the body, and goes
+  through the operations the CLI uses (`ManagedRecords`, `fetches`, `pins`), in the
+  workspace's writer; the guard takes a write only with a session (its cookie, SameSite
+  Strict, or the Authentik token its outpost adds) and the server's own `Origin`, which is
+  the barrier against another site's page. A body is read within 16 KiB, strictly
+  (`extra="forbid"`), and refused naming its fields and what is wrong with them, never
+  what they held, nor a dictionary's key or a field the body made up (a value pasted as a
+  header's name would be said again), a record's own field name excepted; a path's name,
+  and a detach's, that no record could have is refused before anything is read, with no
+  event. The app sets a server's fields but its adopted provider and the servers behind
+  it, which a change keeps from the record as it reads it (MC-50; a conflict, MC-3, if it
+  moved since the admin read it), and adds git sources only. An undo is the store's
+  (`ManagedRecords.undo`), which refuses for everyone a removal that went with another
+  record's (`with`: a server's assignments and credential, whose undo would put them on a
+  server made again under the name), and refuses the app a change of a server's adopted
+  provider or of the servers behind it, and one that would leave an archive source; the
+  route refuses an undo that makes a connector project or an assignment again in a
+  project the deployment has not, as the routes that make them do. The app pins a
+  revision of a managed source alone (`pins.pinned`): one the records hold, have not
+  removed and can read, so that every pin it makes is one the Settings page shows; a
+  pack the CLI imported under a name no record holds is the CLI's to pin, and an unpin
+  takes any. The credential route (M3's) takes the server's revision the envelope was
+  sealed for (`server_revision`, which the page always sends): a server changed since,
+  its headers, scheme or provider perhaps, is a 409 naming the revision it is at, and
+  nothing is pending for the registrar, which would otherwise refuse it later.
+- **Revisions** (MC-3): every write of a record names the revision it read; the
+  overview's `removed` gives a tombstone's last revision, which a record made again
+  under its name names, as the store requires. A form names the revision it opened with,
+  and so does each confirmation (`ConfirmAction`), never the page's latest, which the
+  page reads again every 30 seconds and after each change: a change another admin, the
+  CLI or a file made meanwhile is a 409 that changes nothing, its `details.revision` the
+  revision the record is at, and the page reads the records again, says that nothing was
+  saved, and offers the form with the record as it is now (or asks the confirmation
+  again). A credential's form is sealed for the server as it opened with it, and refuses
+  to seal once the page shows the server changed. Pins and fetches are not records and
+  name none: a fetch is one open at a time (MC-4), an undo is refused for a change that
+  is no longer its record's latest, and two admins' pins of one source in one project end
+  with the later one's.
+- **Control's status** (MC-15, MC-16): the workspace now reads each left-out server's
+  `reason` and `approval` (the entry, the revision compared, the command) and the slots'
+  `max`; the project's service list names the reason (`McpServiceView.reason`). Without
+  control's status (no `--mcp-check`, or the direct path) the pages show the records' own
+  states and say why; a server whose record holds it back for no reason is `Active`, its
+  state per project shown beside the project.
+- **The sealing** (`web/workspace/src/lib/sealing.ts`): WebCrypto as `contracts/sealing.py`
+  seals: ECDH P-256 with a key made for the envelope (its private half not extractable),
+  HKDF-SHA-256 salted with the two points, AES-256-GCM with a random nonce and the
+  associated data as Python makes it, keys in sorted order, `"scheme": null`, headers by
+  code unit, `sealed_at` as `max(Date.now(), last + 1)`. The key's ID is computed from its
+  point, and a key whose served `id` disagrees or whose point is not on P-256 is refused.
+  The page knows no deployment of its own to check the key's against, so it seals for
+  the deployment the key names, and trusting the key is trusting the workspace that
+  serves it (the threat model's residual); the registrar opens only an envelope bound to
+  its own. A bound the registrar would refuse is refused
+  before sealing, and so is a value that is not 1 to 8,192 characters (code points, as
+  Python counts them), not printable by `/^(?:[^\p{C}\p{Z}]| )+$/u`, or past 32 KiB of
+  JSON together, each refusal naming the key, never the value. **Interoperability** is
+  shown three ways: `sealing.fixtures.json` holds vectors that `test_sealing_browser.py`
+  checks are what `sealing.seal` makes with each vector's key and nonce (derived from
+  `test-secret-…` seeds) and opens with the registrar's key; `sealing.test.ts` makes each
+  of them byte for byte with WebCrypto, the pinned associated data among them; and the F1
+  check below sealed a credential in Brave's WebCrypto, whose envelope Python's `unseal`
+  opened for its server and refused for another.
+- **Where a value is in the browser**: in its field (`SecretField.svelte`) and the form's
+  state while it is typed. The field is a text field masked as it is typed
+  (`-webkit-text-security`), no password field, in no form, with `autocomplete="off"`
+  and the marks the common password managers read (`data-1p-ignore`, `data-lpignore`,
+  `data-bwignore`, `data-form-type="other"`), since browsers and password managers offer
+  to keep what is typed into a password field whatever `autocomplete` says; it has no
+  `maxlength`, so a pasted value is taken whole and one past 8,192 characters is refused
+  naming its key, never cut and sealed. When a credential's form is sent, or once Add
+  server's server is stored, the values are copied into one object and the fields are
+  emptied, they are sealed, the plaintext's bytes are overwritten once encrypted and the
+  object emptied, whatever the outcome; an addition refused (a name another admin took
+  meanwhile, say) leaves the whole form, values included, for another name. Escape or
+  Cancel removes the form with its state. No draft store, `sessionStorage` or log holds
+  it, and only the envelope is sent (a DOM test and the browser check look for the value
+  in every request, field and stored item). JavaScript's strings cannot be wiped, so the
+  typed copies wait for the garbage collector; a browser or password manager that
+  honours none of the marks may still offer to keep the value, and a browser that masks
+  no text shows it as it is typed.
+- **Settings → Connectors & skills** (`ManagedPage.svelte`, `#/settings/connectors`, in the
+  sidebar's footer for every user, laid out as the project's Settings is, with its section
+  links beside it): the summary line; server cards with every MC-46 fact and action, and
+  for each project awaiting the operator its entry as YAML (`mcp.servers.<name>` nested,
+  any string YAML could read as another type quoted) and its command, each to copy; the
+  projects table, each change asking first and naming the project; source cards, with
+  Pin in a project and Unpin beside each pin, each naming its project; the
+  pending approvals, a source waiting for its host among them with the helper policy's
+  command in words (its host through `visible()`; a source whose origin is of no kind
+  the deployment's fetch owner fetches is fetched by none, which its card says, naming
+  the kinds, and waits for no approval of the operator's), and,
+  while control's status is not read, that what the servers wait for is not known, never
+  that nothing waits; and the activity with Undo. Forms and confirmations open beside
+  their button (`Popover`, `ConfirmAction`), never in a side panel. A header's name or a
+  provider key that looks like a pasted value (`looksSecret`: 24 or more letters and
+  digits, both, with no dash) is said before the server is saved, and saved only when
+  asked again. A member sees every control disabled with the reason (`managedBlock`);
+  without an admin group the page says that only the operator's login link changes these
+  here, a user signed in through Authentik seeing them read-only with the reason, and
+  that credentials are the operator's to set. Each fetched revision shows the origin and
+  ref it was fetched from, flagged when another, on its card and in both pin pickers. A
+  commit's word that it is signed is shown as recorded, never verified, and no reason to
+  trust a pack (M5).
+- **The projects' pages** (MC-47, MC-48): the Connectors page opens with **Servers for
+  this project** (`ProjectServers.svelte`), assigned servers in their states with what
+  the operator must approve, Assign and Unassign, or the action that makes the project a
+  connector project, and the link to Settings; `#/projects/<project>/mcp/<server>` opens
+  a server's Classification tab, as the Settings page's Classify links. The Classification
+  tab of a server with no classification in force (one the records added, MC-31) said
+  only that none is in force, and showed no drafts, so M4's hints draft had no way in
+  from the page: the tab now says the server awaits one, shows its drafts, and offers an
+  admin **Draft from the listing's hints**; `ClassificationDraft` labels a hints draft as
+  M4 left it. The Skills page's Pinned sources offer **Pin a source** (a source, a
+  fetched revision with its license line, the skills it adds and removes against the
+  current pin, then the pin's own added, removed and changed) and **Unpin**, disabled for
+  a member with the reason, for a file's pin and for the built-in skills.
+- **Fixtures**: F1's API part (`test_routes_managed.py`: the admin's server stored with its
+  event, the member's 403 with nothing written), and every write refused to a member
+  whatever its body, a write from another origin or without a session refused, a stale
+  revision a conflict that changes nothing, a file's record read-only until detached, the
+  withdrawal's admin group, no value or envelope in any answer or log line, control's
+  reasons and approvals, the events' filters, pages and undo, a source fetched,
+  cancelled, pinned and unpinned, names refused before any event, a body refused without
+  repeating it, a project of another deployment, an adopted provider kept, and the
+  passes' usage; after the review, every write refused to an Authentik user without an
+  admin group while the login link makes it, undo refused what the routes refuse, the
+  app's pin of a source no record holds or one removed, a value pasted as a header's
+  name never said again, a detach's bad name, and each revision's origin and a source's
+  host. The store's tests: a cascaded removal's undo, the app's undo of the operator's
+  fields and of an archive, the app's pins, the passes' usage summed by the store and the
+  latest imports read alone. Vitest: the sealing's vectors and refusals, the states and
+  their words, the summary, the approvals and the YAML, and the pages in a DOM (a
+  member's view, no admin group for the login link and for an Authentik user, an admin's
+  add and seal whose envelope the test opens, a file's record until detached, the
+  projects table, the project's servers, a hints draft, pin and unpin; and after the
+  review, an Edit form, a source's form, a confirmation and a credential's form each
+  naming the revision it opened with and offering the record as it is now, a pasted
+  value taken whole and refused past the bound, a header name that looks like a value,
+  approvals not known, and a revision from another origin; after the re-check, a
+  credential naming the server revision it was sealed for, a name taken meanwhile that
+  keeps the form, and a source's host only for the origins the deployment fetches; and
+  in the routes and at sign-in, the events read for a session named as no record could
+  name it, a username with a no-break space or a line separator refused at sign-in, a
+  credential sealed for a server changed since refused at once, and the hosts by the
+  deployment's origins). **F1 in the browser**: a
+  throwaway workspace (a temporary state directory with two projects, a test sealing key
+  and a file's server) behind a local TLS proxy, with
+  login through forward auth from HS256 tokens minted with a synthetic secret, an admin
+  group set; in headless Brave the admin added a server and sealed its credential (no
+  request or field held the value, and Python opened the envelope), found the file's
+  server read-only until Detach, made a connector project and assigned the server; the
+  member saw it all read-only with the reason, and each of the member's writes from the
+  page's own origin was a 403.
+- **Not built**: Connect, Reconnect and Disconnect of an OAuth server (M7): its state and a
+  disabled Connect show where M7 puts them. "Accept for every project the server is
+  assigned to" (M4) is not built: a hints draft is a project's, made from its own
+  connector's listing, so each project's is accepted on its Connectors page. A draft by
+  the model from the app stays unbuilt (M4). An archive source uploaded in the app
+  (MC-34) is not built: archives stay the CLI's and a file's, and the app adds git
+  sources. Editing the servers behind a portal is the CLI's and a file's. Undo of a pin
+  (M5). A removal's confirmation lists each affected project's open sessions, not the
+  runs in flight, which the workspace does not know. The passes' usage counts the fetches
+  kept (the store's newest 1,000) and not a cancelled fetch's pass, which only its event
+  keeps. The F1 check ran without control, so the owners' reasons were shown in the route
+  tests and the DOM tests with a fake control, not in the browser. The lane's product code
+  came to about 4,700 lines with its docstrings, comments, styles and markup (the
+  workspace's module about 1,100 of them), well past the L estimate, most of it the pages.
 
 ## Open questions
 

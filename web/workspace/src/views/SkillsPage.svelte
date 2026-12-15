@@ -9,15 +9,18 @@
   import { untrack } from 'svelte';
   import { browserState } from '../lib/browserState';
   import { api } from '../lib/api';
-  import type { ProjectSkills } from '../lib/api-types';
+  import type { ManagedOverview, ProjectSkills } from '../lib/api-types';
   import { projectHref } from '../lib/router';
   import { idLines, overridesView } from '../lib/skills';
+  import { readOverview } from '../lib/managed';
   import { formatTime } from '../lib/format';
   import { idle, submit } from '../lib/submit';
   import { visible } from '../lib/text';
   import ErrorMessage from './ErrorMessage.svelte';
   import PaneResizer from './PaneResizer.svelte';
   import SkillPinCard from './SkillPinCard.svelte';
+  import SourcePin from './SourcePin.svelte';
+  import SourceUnpin from './SourceUnpin.svelte';
 
   let { projectId }: { projectId: string } = $props();
   let shown = $state<ProjectSkills | null>(null);
@@ -168,6 +171,20 @@
     }
   }
   void load(restoredDraft);
+
+  /** The managed sources, their fetched revisions and who owns each pin (MC-48). */
+  let managed = $state<ManagedOverview | null>(null);
+  async function loadManaged() {
+    try {
+      managed = readOverview(await api.managed());
+    } catch {
+      managed = null; // the pins stand; pinning from here waits for the records
+    }
+  }
+  void loadManaged();
+  async function pinsChanged() {
+    await Promise.all([load(true), loadManaged()]);
+  }
 
   async function save() {
     if (shown === null || !dirty) return;
@@ -359,6 +376,15 @@
       {/each}
     </section>
   {:else if view === 'sources'}
+    {#if managed}
+      <div class="pin-bar">
+        <SourcePin {projectId} overview={managed} skills={shown} changed={pinsChanged} />
+        <span class="muted"
+          >Pins a managed source's fetched revision for runs started from now; the deployment's
+          sources are in Settings → Connectors &amp; skills.</span
+        >
+      </div>
+    {/if}
     <div class="browser-columns" style:--detail-width={`${detailWidth}px`}>
       <section class="browser-list" aria-label="Pinned sources">
         {#each shown.pins as item (item.source)}
@@ -383,6 +409,14 @@
       <aside class="browser-detail" aria-label="Source details">
         {#if pin}
           <SkillPinCard {pin} {projectId} />
+          {#if pin.source !== 'builtin'}<div class="unpin">
+              <SourceUnpin
+                {projectId}
+                source={pin.source}
+                overview={managed}
+                changed={pinsChanged}
+              />
+            </div>{/if}
           <h3>Helper bindings</h3>
           {@const bindings = shown.bindings.find((item) => item.source === pin.source)}
           {#if bindings && (Object.keys(bindings.set).length || bindings.held.length)}
@@ -498,6 +532,16 @@
 {/if}
 
 <style>
+  .pin-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 10px;
+  }
+  .unpin {
+    margin: 8px 0;
+  }
   .browser-tabs,
   .filterbar,
   .bulk-actions {

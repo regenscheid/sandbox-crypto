@@ -33,6 +33,7 @@ from sandbox_science.orchestrator.control.errors import (
     NOT_FOUND,
     POLICY_DENIED,
 )
+from sandbox_science.orchestrator.documents import DocumentStore
 
 from .records import (
     BODIES,
@@ -71,6 +72,61 @@ _INVERSE: Final = {
 }
 """The changes undo reverses besides a change of fields (MC-44); a removal of a server, a
 source or a credential, and a credential's setting, have none."""
+
+
+def has_undo(operation: str, kind: str | None) -> bool:
+    """Whether undo reverses a change of this operation and kind (MC-44), as ``undo`` does
+    for a record's latest change: a change of a record's fields, but a credential's, and
+    the changes ``_INVERSE`` names. A removal of a server, a source or a credential, a
+    credential's setting and the registrar's outcomes, a detach, a fetch, a pin and an
+    unpin have none."""
+    if kind is None:
+        return False
+    return (operation == "change" and kind != "credential") or (operation, kind) in _INVERSE
+
+
+_OPERATORS: Final = frozenset({"provider", "behind"})
+"""A server's fields that are the operator's alone (MC-50): the app sets neither."""
+
+
+def undo_refusal(
+    way: str, operation: str, kind: str | None, detail: Mapping[str, Any], current: Record
+) -> tuple[str, str] | None:
+    """Why an undo made the way ``way`` (an actor's: ``app``, ``cli``…) does not reverse a
+    change of ``operation`` and ``kind`` whose event holds ``detail``, of the record now
+    ``current`` (its error kind and reason), or None: what a page asks to offer Undo, with
+    no actor of its own to name. A removal that went with another record's (``with``) has
+    none for anyone: the removal it went with may have none (a server's, MC-44), and
+    another record may hold that name by now, which the undo would take it into. And the
+    app's undo makes nothing its routes refuse it: no change of a server's adopted
+    provider or of the servers behind a portal, which are the operator's (MC-50), and no
+    archive source, since the app adds and changes git sources alone (MC-34)."""
+    if "with" in detail:
+        return (
+            INVALID_REQUEST,
+            f"it went with the removal of {detail['with']}: make it again, if it should be, "
+            "as a new change",
+        )
+    if way != "app" or operation != "change":
+        return None
+    changes = detail.get("changes")
+    before = cast(dict[str, list[Any]], changes) if isinstance(changes, dict) else {}
+    if kind == "server" and _OPERATORS & before.keys():
+        return (
+            POLICY_DENIED,
+            "it changed a server's adopted provider or the servers behind it, which are the "
+            "operator's (MC-50): the CLI undoes it",
+        )
+    body = current.body
+    if kind == "source" and before.get("kind", [getattr(body, "kind", None)])[0] == "archive":
+        return (
+            POLICY_DENIED,
+            "it would leave an archive source, which the app does not write (MC-34): the CLI "
+            "undoes it",
+        )
+    return None
+
+
 _ROW: Final = (
     "SELECT kind,name,revision,owner,status,body,detached_from,changed FROM managed_records"
 )
@@ -94,6 +150,12 @@ class ManagedRecords:
 
     def __init__(self, control: ControlStore) -> None:
         self.control = control
+
+    @classmethod
+    def of(cls, documents: DocumentStore) -> ManagedRecords:
+        """The records kept in the documents' control store, as the workspace reads and
+        changes them: through its read-only store for a view, its writer for a change."""
+        return cls(documents.control)
 
     def records(
         self, kind: str | None = None, *, removed: bool = False, strict: bool = False
@@ -131,18 +193,31 @@ class ManagedRecords:
         return None if found is None else str(found[0])
 
     def events(
-        self, *, kind: str | None = None, name: str | None = None, limit: int = 100
+        self,
+        *,
+        kind: str | None = None,
+        name: str | None = None,
+        way: str | None = None,
+        actor: str | None = None,
+        before: int | None = None,
+        limit: int = 100,
     ) -> list[Event]:
-        """The events, newest first, of one record or all."""
+        """The events, newest first, of one record or all: of one way (``app``, ``cli``,
+        ``file``…) or one actor's (by the name it is shown by, such as ``cli:andy``),
+        before the event ``before``, for a page after another."""
         if self.control.missing:
             return []
         with self.control.read() as tx:
             rows = tx.sql.execute(
                 "SELECT event_id,at,actor,operation,kind,name,before,after,outcome,detail "
                 "FROM managed_events WHERE (? IS NULL OR kind=?) AND (? IS NULL OR name=?) "
+                "AND (? IS NULL OR way=?) AND (? IS NULL OR event_id<?) "
+                "AND (? IS NULL OR CASE way WHEN 'cli' THEN 'cli:' WHEN 'file' THEN 'file:' "
+                "ELSE '' END || json_extract(actor, '$.name')=?) "
                 "ORDER BY event_id DESC LIMIT ?",
-                (kind, kind, name, name, max(1, min(limit, 1000))),
-            ).fetchall()
+                (kind, kind, name, name, way, way, before, before, actor, actor,
+                 max(1, min(limit, 1000))),
+            ).fetchall()  # fmt: skip
         return [
             Event(
                 event=r[0],
@@ -158,6 +233,11 @@ class ManagedRecords:
             )
             for r in rows
         ]
+
+    def event(self, event_id: int) -> Event | None:
+        """The event ``event_id``; None for one there is not."""
+        found = self.events(before=event_id + 1, limit=1)
+        return found[0] if found and found[0].event == event_id else None
 
     def add(self, actor: Actor, kind: Kind, name: str, body: Body, *, expected: int = 0) -> Record:
         return self.write(
@@ -226,9 +306,13 @@ class ManagedRecords:
                 raise ControlError(
                     CONFLICT, f"event {event_id} is not {kind} {name}'s latest change"
                 )
+            said = json.loads(detail)
+            refused = undo_refusal(actor.way, operation, kind, said, current)
+            if refused is not None:
+                raise ControlError(refused[0], f"event {event_id} has no undo: {refused[1]}")
             note = {"undoes": event_id}
             if operation == "change" and kind != "credential":
-                fields = {key: value[0] for key, value in json.loads(detail)["changes"].items()}
+                fields = {key: value[0] for key, value in said["changes"].items()}
                 body = BODIES[kind].model_validate({**current.body.model_dump(), **fields})
                 return put(
                     db, actor, kind, name, body, expected=after, operation="change", note=note
@@ -658,8 +742,11 @@ def _current(
         found = row(db, kind, name)
     revision = 0 if found is None else found.revision
     if revision != expected:
+        # The revision it is at: a page tells a record changed since it was read so.
         raise ControlError(
-            CONFLICT, f"{kind} {name} is at revision {revision}, not {expected}: read it again"
+            CONFLICT,
+            f"{kind} {name} is at revision {revision}, not {expected}: read it again",
+            {"revision": revision},
         )
     if owned and found is not None and found.status != "removed" and found.owner != actor.owner:
         label = found.owner.removeprefix("file:")

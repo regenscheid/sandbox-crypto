@@ -270,7 +270,9 @@ owners and control follow them, in place of `[mcp_direct]`, which is the first f
   that server, write, provider and headers, and with the time it was sealed: the CLI seals
   in the operator's own process (`managed credential set SERVER --from-file F` or
   `--from-env KEY=VARIABLE`, never an argument; on a host a file's `credential_file` at
-  `apply`), the web app in the browser (lane M6, with `GET /api/v0/managed/key` and `POST
+  `apply`), the web app in the browser with WebCrypto, which makes the same envelopes byte for
+  byte ([M6 as built](specs/managed-connectors-and-skills.md#m6-as-built); Settings →
+  Connectors & skills, with `GET /api/v0/managed/key` and `POST
   /api/v0/managed/servers/{server}/credential`, an admin's, refused to everyone while the
   workspace has no admin group). An adopted provider is the operator's: only the CLI and a
   file give a server one, change it or drop it, or set the credential of a server that

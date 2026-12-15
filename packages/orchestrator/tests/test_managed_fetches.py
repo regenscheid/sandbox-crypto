@@ -20,6 +20,7 @@ from aiohttp import web
 from sandbox_science.orchestrator import cli
 from sandbox_science.orchestrator.control import ControlError, ControlStore
 from sandbox_science.orchestrator.control.store import store_path
+from sandbox_science.orchestrator.documents import USER
 from sandbox_science.orchestrator.managed import Actor, ManagedRecords, Source, fetches, owner
 from sandbox_science.orchestrator.managed.listener import add_routes
 from sandbox_science.orchestrator.skills import (
@@ -295,6 +296,47 @@ def test_removing_a_source_fails_its_open_fetch(tmp_path, records):
     # Its ending is an event of the source, as every fetch's is (MC-43).
     (said,) = [e for e in records.events(kind="source") if e.operation == "fetched"]
     assert (said.actor, said.detail["fetch"], said.detail["state"]) == (ADMIN, fetch, "failed")
+
+
+def test_the_passes_usage_is_summed_by_the_store_over_the_latest_fetches(records):
+    """MC-39, review of M6 (P6): what the import passes took, which the workspace's
+    overview shows at each read, is summed by the store over the latest fetches, no
+    fetch's detail parsed whole for it: a pass skipped or refused took nothing, a JSON
+    true is no number, and a fetch past the bound counts no more."""
+    said = [
+        {"pass": {"estimated": 100, "derived": {"cost": 0.25}}},
+        {"pass": {"estimated": 50}},
+        {"pass": {"skipped": "no budget", "estimated": 7}},
+        {"pass": {"refused": "past its budget", "estimated": 9, "derived": {"cost": 1}}},
+        {"pass": "not an object"},
+        {"pass": {"estimated": True, "derived": {"cost": True}}},
+        {"reason": "no pass at all"},
+    ]
+    when = "2026-12-15T00:00:00+00:00"
+    with records.control.write() as tx:
+        for detail in said:
+            tx.sql.execute(
+                "INSERT INTO managed_fetches(source,origin,ref,path,state,actor,asked,changed,"
+                "detail) VALUES('pack','https://example.org/p.git',NULL,NULL,'failed',?,?,?,?)",
+                (OPERATOR.model_dump_json(), when, when, json.dumps(detail)),
+            )
+    assert fetches.pass_usage(records) == (150, 0.25)
+    assert fetches.pass_usage(records, limit=6) == (50, None)
+    assert fetches.pass_usage(records, limit=5) == (0, None)
+
+
+def test_a_sources_latest_imports_are_read_alone(tmp_path, records):
+    """Review of M6: the overview shows a source's latest fetched revisions, and the store
+    reads those alone, not every import the source ever had."""
+    skills = SkillStore(records.control)
+    made = []
+    for at in range(4):
+        repo = _repo(tmp_path, {**PACK, "skills/alpha/SKILL.md": SKILL.format(f"alpha{at}")},
+                     name=f"repo{at}")  # fmt: skip
+        made.append(skills.add("crypto", snapshot(from_git(str(repo))), USER)[0].import_id)
+    latest = [found.import_id for found in skills.imports("crypto", limit=2)]
+    assert latest == made[:-3:-1]
+    assert [found.import_id for found in skills.imports("crypto")] == made[::-1]
 
 
 def _listener(records: ManagedRecords) -> web.Application:

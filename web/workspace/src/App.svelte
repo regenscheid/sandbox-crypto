@@ -33,6 +33,7 @@
   import DocumentsPage from './views/DocumentsPage.svelte';
   import ArtifactsPage from './views/ArtifactsPage.svelte';
   import SettingsPage from './views/SettingsPage.svelte';
+  import ManagedPage from './views/ManagedPage.svelte';
 
   let hash = $state(window.location.hash);
   const route = $derived(parseRoute(hash));
@@ -238,9 +239,11 @@
             <SkillsPage projectId={routeProject} />
           {/key}
         {:else if route.view === 'mcp'}
-          {#key route.project}
-            <McpServices projectId={routeProject} />
+          {#key `${route.project}/${route.server ?? ''}`}
+            <McpServices projectId={routeProject} server={route.server ?? null} />
           {/key}
+        {:else if route.view === 'managed'}
+          <ManagedPage />
         {:else if route.view === 'monitor'}
           {#key route.project}
             <MonitorPage projectId={routeProject} />
