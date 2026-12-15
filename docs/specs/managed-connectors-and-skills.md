@@ -1310,8 +1310,10 @@ event, then mended after its adversarial review, under these limits.
   - while its project's registration is missing (its connector down or being replaced,
     or control restarted, CS-34), the offer leaves out what the last registration held
     for listings only, as the hub read it or, after a restart, as control's observations
-    of it recorded it (`View.listed`, below); a server never registered is offered as
-    before;
+    of it recorded it (`View.listed`, below); a server never registered nor observed is
+    offered as before, since CS-34 offers a down connector's servers to wait for it, and
+    the next two places refuse its requests once its registration holds it so, so that
+    neither its tools nor its text reach a run;
   - the hub relays no run's request for a server not in the registration's served set,
     refusing one held for listings only as `awaiting_classification`, nothing sent;
   - the client, the connector's and on the direct path the runtime's, makes no run's
