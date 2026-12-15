@@ -237,9 +237,16 @@ it("lists the session's artifacts in the panel, and reads a kept choice back", a
     const list = place(ArtifactPanel, { projectId: 'p1', sessionId: 's1', choice: null, choose });
     await settle();
     expect(String(fetch.mock.calls[0]![0])).toContain('/projects/p1/artifacts?session=s1');
-    const open = list.querySelector<HTMLButtonElement>('.artifact-latest button')!;
-    expect(open.textContent).toBe('figure.png');
-    open.click();
+    // The list is the Artifacts page's, narrower: the session's files, a click opening one.
+    const urls = fetch.mock.calls.map((call) => String(call[0]));
+    expect(urls.some((url) => url.includes('group=results') && url.includes('session=s1'))).toBe(
+      true,
+    );
+    const row = list.querySelector<HTMLElement>('[role="table"] [role="row"]:not(.grid-head)')!;
+    expect(row.querySelector('.file-name')?.textContent).toBe('figure.png');
+    expect(list.querySelectorAll('[role="columnheader"]')).toHaveLength(2);
+    expect(list.querySelector('h1')).toBeNull();
+    row.click();
     expect(choose).toHaveBeenCalledWith(listed);
     const kept = vi.fn();
     place(ArtifactPanel, {

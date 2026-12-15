@@ -249,7 +249,7 @@ describe("a child's outcome block", () => {
     ]);
     expect(links).toEqual([
       ['Its files', '#/projects/p1/files/s1/id-child'],
-      ['Its transcript', '#/projects/p1/sessions/s1/runs/child'],
+      ['Transcript', '#/projects/p1/sessions/s1/runs/child'],
     ]);
     target.querySelector<HTMLButtonElement>('.outcome-links button')!.click();
     expect(opened).toEqual(['dlg-a']);
@@ -470,7 +470,7 @@ describe("a returned task's review (PD-46)", () => {
     // Its transcript is its latest run's.
     expect(
       [...target.querySelectorAll('a')]
-        .find((a) => a.textContent === 'Its transcript')!
+        .find((a) => a.textContent === 'Transcript')!
         .getAttribute('href'),
     ).toBe('#/projects/p1/sessions/s1/runs/second-run');
   });

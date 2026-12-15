@@ -10,6 +10,7 @@
   import { get } from '../lib/http';
   import {
     activeSubagents,
+    canStop,
     sessionStatus,
     subagentText,
     type ChatSignals,
@@ -25,7 +26,9 @@
   import SessionContext from './SessionContext.svelte';
   import PaneResizer from './PaneResizer.svelte';
   import { initialPoll, Poller, type PollState } from '../lib/poller';
-  import { projectHref } from '../lib/router';
+  import { parseRoute, projectHref, type Route } from '../lib/router';
+  import FindingView from './FindingView.svelte';
+  import RunEventsView from './RunEventsView.svelte';
   import { kernelPanelScope } from '../lib/kernels';
   import { rememberSession } from '../lib/lastSession';
   import ChatPanel from './ChatPanel.svelte';
@@ -103,6 +106,42 @@
       ? { artifact: entry.artifact_id, revision: entry.revision, entry }
       : null;
   }
+  /** A view a link opened in the pane: a run's transcript or a finding's card, the same
+   * views their pages show, narrower (the owner's decision of 2026-12-15). Back returns to
+   * the one before, then to the tab. */
+  type PaneView = { route: Extract<Route, { view: 'run' } | { view: 'finding' }>; href: string };
+  let paneView = $state<PaneView | null>(null);
+  let paneBack = $state<PaneView[]>([]);
+  const paneOpen = $derived(panel !== null || paneView !== null);
+  function openInPane(next: PaneView) {
+    if (paneView && paneView.href !== next.href) paneBack = [...paneBack, paneView];
+    paneView = next;
+  }
+  function backInPane() {
+    paneView = paneBack.at(-1) ?? null;
+    paneBack = paneBack.slice(0, -1);
+  }
+  /** A link to this session's transcripts or findings opens in the pane; with a key held,
+   * or any other link, the browser follows it as before. */
+  function intercept(event: MouseEvent) {
+    if (event.defaultPrevented || event.button !== 0) return;
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    const link = event.target instanceof Element ? event.target.closest('a[href^="#/"]') : null;
+    const href = link?.getAttribute('href');
+    if (!href) return;
+    const route = parseRoute(href);
+    if (route.view !== 'run' && route.view !== 'finding') return;
+    if (route.project !== projectId || route.session !== sessionId) return;
+    event.preventDefault();
+    openInPane({ route, href });
+  }
+  let columns = $state<HTMLElement | null>(null);
+  $effect(() => {
+    const element = columns;
+    if (!element) return;
+    element.addEventListener('click', intercept);
+    return () => element.removeEventListener('click', intercept);
+  });
   let width = $state(460);
   let viewportWidth = $state(window.innerWidth);
   const narrow = $derived(viewportWidth <= 1120);
@@ -110,6 +149,8 @@
   function closePane() {
     const id = panel;
     panel = null;
+    paneView = null;
+    paneBack = [];
     queueMicrotask(() =>
       document
         .querySelector<HTMLButtonElement>(`.research-actions button[data-panel="${id}"]`)
@@ -167,6 +208,13 @@
       subagents,
     }),
   );
+  const stoppable = $derived(
+    canStop({
+      closed: status.tone === 'closed',
+      running: (signals?.lease ?? null) !== null,
+      recovery,
+    }),
+  );
   const tabs = $derived<{ id: Panel; label: string; badge: number }[]>([
     { id: 'plan', label: 'Plan', badge: 0 },
     {
@@ -184,16 +232,20 @@
   ]);
   function choose(id: Panel) {
     if (!visited.includes(id)) visited = [...visited, id];
-    panel = panel === id ? null : id;
+    panel = panel === id && paneView === null ? null : id;
+    paneView = null;
+    paneBack = [];
   }
   function show(id: Panel) {
     if (!visited.includes(id)) visited = [...visited, id];
     panel = id;
+    paneView = null;
+    paneBack = [];
   }
+  /** Stop the session's research: the run that holds it, a queued Resume, and any
+   * automatic retry it waits for (D100). */
   async function stop() {
-    const run = signals?.lease;
-    if (run)
-      await submit(acting, () => chatApi.cancel(projectId, sessionId, run).then(() => undefined));
+    await submit(acting, () => chatApi.stop(projectId, sessionId).then(() => undefined));
   }
   async function resume() {
     await submit(acting, () => chatApi.resume(projectId, sessionId).then(() => undefined));
@@ -207,7 +259,7 @@
   }}
 />
 <div class="session-workspace" style:--inspector-width={`${width}px`}>
-  <header class="session-header" inert={narrow && panel !== null}>
+  <header class="session-header" inert={narrow && paneOpen}>
     <div class="session-title">
       <span class="eyebrow">Session</span>
       <h1>{sessionId}</h1>
@@ -220,10 +272,10 @@
       ><span class="status-dot" aria-hidden="true"></span><strong>{status.label}</strong
       >{#if status.detail}<span>· {status.detail}</span>{/if}</button
     >
-    {#if signals?.lease && status.tone !== 'closed'}<button
+    {#if stoppable}<button
         type="button"
         disabled={acting.busy}
-        title="Stop the run that holds the session; its background jobs keep running"
+        title="Stop the research and any automatic retry; its background jobs keep running"
         onclick={stop}>Stop</button
       >{:else if status.tone === 'stopped'}<button
         type="button"
@@ -234,8 +286,8 @@
     <div class="research-actions" aria-label="Research views">
       {#each tabs as tab (tab.id)}<button
           data-panel={tab.id}
-          class:active={panel === tab.id}
-          aria-pressed={panel === tab.id}
+          class:active={panel === tab.id && paneView === null}
+          aria-pressed={panel === tab.id && paneView === null}
           aria-controls="research-pane"
           onclick={() => choose(tab.id)}
           >{tab.label}{#if tab.badge}<span class="tab-badge">{tab.badge}</span>{/if}</button
@@ -243,8 +295,8 @@
     </div>
     {#if acting.error}<ErrorMessage error={acting.error} />{/if}
   </header>
-  <div class="session-columns">
-    <div class="conversation-column" inert={narrow && panel !== null}>
+  <div class="session-columns" bind:this={columns}>
+    <div class="conversation-column" inert={narrow && paneOpen}>
       <PollStatus phase={view.phase} hasData={view.data !== null} what="Session views" />
       {#if view.data}
         <ChatPanel
@@ -266,19 +318,29 @@
         />
       {/if}
     </div>
-    {#if panel}<PaneResizer bind:width {maxWidth} />{/if}
+    {#if paneOpen}<PaneResizer bind:width {maxWidth} />{/if}
     <aside
       id="research-pane"
       class="research-pane"
-      hidden={!panel}
+      hidden={!paneOpen}
       aria-label="Research pane"
-      use:focusPanel={{ active: narrow && panel !== null, close: closePane }}
+      use:focusPanel={{ active: narrow && paneOpen, close: closePane }}
       role={narrow ? 'dialog' : undefined}
-      aria-modal={narrow && panel !== null ? true : undefined}
+      aria-modal={narrow && paneOpen ? true : undefined}
       tabindex="-1"
     >
       <div class="pane-heading">
-        <span class="eyebrow">{tabs.find((tab) => tab.id === panel)?.label}</span>
+        {#if paneView}<button
+            type="button"
+            class="icon-button"
+            aria-label="Back"
+            title={paneBack.length ? 'Back' : 'Back to the tab'}
+            onclick={backInPane}>←</button
+          ><span class="eyebrow"
+            >{paneView.route.view === 'run' ? 'Transcript' : 'Review finding'}</span
+          ><a class="pane-page-link" href={paneView.href}>Open as page ↗</a>{:else}<span
+            class="eyebrow">{tabs.find((tab) => tab.id === panel)?.label}</span
+          >{/if}
         {#if !narrow}<button
             class="pane-expand"
             title="Expand to half the window"
@@ -289,89 +351,101 @@
         >
       </div>
       <div class="pane-content">
-        {#if visited.includes('documents')}<div hidden={panel !== 'documents'}>
-            <SessionDocuments {projectId} {sessionId} />
-          </div>{/if}
-        {#if visited.includes('artifacts')}<div hidden={panel !== 'artifacts'}>
-            <ArtifactPanel
-              {projectId}
-              {sessionId}
-              choice={artifactChoice}
-              choose={chooseArtifact}
-            />
-          </div>{/if}
-        {#if visited.includes('agents')}<div hidden={panel !== 'agents'}>
-            <SessionAgents {projectId} {sessionId} {tree} focus={focusAgent} />
-          </div>{/if}
-        {#if visited.includes('context')}<div hidden={panel !== 'context'}>
-            <SessionContext {projectId} {sessionId} {tree} />
-          </div>{/if}
-        {#if visited.includes('reviews')}<div hidden={panel !== 'reviews'}>
-            <SessionReviews {projectId} {sessionId} {reviewId} {tree} />
-          </div>{/if}
-        {#if visited.includes('usage')}<div hidden={panel !== 'usage'}>
-            <SessionUsage {projectId} {sessionId} active={panel === 'usage'} />
-          </div>{/if}
-        {#if view.data}
-          {@const detail = view.data}
-          {@const kernelScope = kernelPanelScope(projectId, sessionId, detail)}
-          {#if visited.includes('compute')}<div hidden={panel !== 'compute'}>
-              <SessionCompute {projectId} {sessionId} {tree} {kernelScope} />
+        {#if paneView}
+          {#key paneView.href}
+            {#if paneView.route.view === 'run'}
+              <RunEventsView {projectId} {sessionId} run={paneView.route.run} />
+            {:else}
+              <FindingView {projectId} {sessionId} findingId={paneView.route.finding} />
+            {/if}
+          {/key}
+        {/if}
+        <div class="pane-tabs" hidden={paneView !== null}>
+          {#if visited.includes('documents')}<div hidden={panel !== 'documents'}>
+              <SessionDocuments {projectId} {sessionId} />
             </div>{/if}
-          {#if visited.includes('plan')}<div hidden={panel !== 'plan'}>
-              <PlanPanel {projectId} {sessionId} closed={detail.session.closed_at !== null} />
+          {#if visited.includes('artifacts')}<div hidden={panel !== 'artifacts'}>
+              <ArtifactPanel
+                {projectId}
+                {sessionId}
+                choice={artifactChoice}
+                choose={chooseArtifact}
+              />
             </div>{/if}
-          {#if visited.includes('activity')}
-            <div hidden={panel !== 'activity'}>
-              <h2>Activity log</h2>
-              <p class="muted">Every event of every run, for when you need the detail.</p>
-              <label
-                >Activity source <select bind:value={activityCategory}
-                  ><option value="all">All sources</option><option value="runs">Run events</option
-                  ><option value="folds">Fold proposals</option></select
-                ></label
-              >
-              <label
-                >Selected run <select bind:value={activityRun}
-                  ><option value="">Choose a run</option
-                  >{#each detail.runs as run (run.name)}<option value={run.name}>{run.name}</option
-                    >{/each}</select
-                ></label
-              >
-              {#if activityRun}<div hidden={!['all', 'runs'].includes(activityCategory)}>
-                  {#key activityRun}<AgentActivity
+          {#if visited.includes('agents')}<div hidden={panel !== 'agents'}>
+              <SessionAgents {projectId} {sessionId} {tree} focus={focusAgent} />
+            </div>{/if}
+          {#if visited.includes('context')}<div hidden={panel !== 'context'}>
+              <SessionContext {projectId} {sessionId} {tree} />
+            </div>{/if}
+          {#if visited.includes('reviews')}<div hidden={panel !== 'reviews'}>
+              <SessionReviews {projectId} {sessionId} {reviewId} {tree} />
+            </div>{/if}
+          {#if visited.includes('usage')}<div hidden={panel !== 'usage'}>
+              <SessionUsage {projectId} {sessionId} active={panel === 'usage'} />
+            </div>{/if}
+          {#if view.data}
+            {@const detail = view.data}
+            {@const kernelScope = kernelPanelScope(projectId, sessionId, detail)}
+            {#if visited.includes('compute')}<div hidden={panel !== 'compute'}>
+                <SessionCompute {projectId} {sessionId} {tree} {kernelScope} />
+              </div>{/if}
+            {#if visited.includes('plan')}<div hidden={panel !== 'plan'}>
+                <PlanPanel {projectId} {sessionId} closed={detail.session.closed_at !== null} />
+              </div>{/if}
+            {#if visited.includes('activity')}
+              <div hidden={panel !== 'activity'}>
+                <h2>Activity log</h2>
+                <p class="muted">Every event of every run, for when you need the detail.</p>
+                <label
+                  >Activity source <select bind:value={activityCategory}
+                    ><option value="all">All sources</option><option value="runs">Run events</option
+                    ><option value="folds">Fold proposals</option></select
+                  ></label
+                >
+                <label
+                  >Selected run <select bind:value={activityRun}
+                    ><option value="">Choose a run</option
+                    >{#each detail.runs as run (run.name)}<option value={run.name}
+                        >{run.name}</option
+                      >{/each}</select
+                  ></label
+                >
+                {#if activityRun}<div hidden={!['all', 'runs'].includes(activityCategory)}>
+                    {#key activityRun}<AgentActivity
+                        {projectId}
+                        {sessionId}
+                        run={activityRun}
+                      />{/key}
+                  </div>{/if}
+                <details>
+                  <summary>Session details</summary>
+                  <dl class="facts">
+                    <dt>Environment</dt>
+                    <dd>{detail.session.environment_id}</dd>
+                    <dt>Opened</dt>
+                    <dd>{formatTime(detail.session.opened_at)}</dd>
+                    <dt>State</dt>
+                    <dd>{detail.session.closed_at ? 'Closed' : 'Open'}</dd>
+                  </dl>
+                  <a href={projectHref(projectId)}>Project settings</a>
+                </details>
+                <div hidden={!['all', 'folds'].includes(activityCategory)}>
+                  <FoldProposals {projectId} {sessionId} />
+                </div>
+                <div hidden={!['all', 'runs'].includes(activityCategory)}>
+                  <h2>Run history</h2>
+                  {#each detail.runs as run (run.name)}<RunSection
                       {projectId}
                       {sessionId}
-                      run={activityRun}
-                    />{/key}
-                </div>{/if}
-              <details>
-                <summary>Session details</summary>
-                <dl class="facts">
-                  <dt>Environment</dt>
-                  <dd>{detail.session.environment_id}</dd>
-                  <dt>Opened</dt>
-                  <dd>{formatTime(detail.session.opened_at)}</dd>
-                  <dt>State</dt>
-                  <dd>{detail.session.closed_at ? 'Closed' : 'Open'}</dd>
-                </dl>
-                <a href={projectHref(projectId)}>Project settings</a>
-              </details>
-              <div hidden={!['all', 'folds'].includes(activityCategory)}>
-                <FoldProposals {projectId} {sessionId} />
+                      {run}
+                      initiallyOpen={false}
+                    />{:else}<p class="muted">No completed runs yet.</p>{/each}
+                </div>
               </div>
-              <div hidden={!['all', 'runs'].includes(activityCategory)}>
-                <h2>Run history</h2>
-                {#each detail.runs as run (run.name)}<RunSection
-                    {projectId}
-                    {sessionId}
-                    {run}
-                    initiallyOpen={false}
-                  />{:else}<p class="muted">No completed runs yet.</p>{/each}
-              </div>
-            </div>
+            {/if}
           {/if}
-        {/if}
+        </div>
       </div>
     </aside>
   </div>

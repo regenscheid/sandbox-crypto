@@ -154,3 +154,48 @@ it('addresses an "Ask the agent" comment to its session after the request is con
   expect(commentDrafts.load(scope).draft?.session).toBe('s1');
   expect(root.textContent).toContain('Post and send request');
 });
+
+it('draws the form beside the selected text where the page says, and in the column else', async () => {
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (url: string) =>
+      url.includes('/comments')
+        ? new Response(JSON.stringify({ threads: [], next_after: null }))
+        : new Response(JSON.stringify({ project: { sessions: [] } })),
+    ),
+  );
+  const root = document.createElement('div');
+  const host = document.createElement('div'); // the editor's frame
+  document.body.append(root, host);
+  component = mount(DocumentComments, {
+    target: root,
+    props: {
+      projectId: 'p1',
+      found: old,
+      requestedAnchor: anchor,
+      requestedPlace: { host, top: 120, left: 40 },
+      consumeAnchor: () => {},
+    },
+  });
+  await settle();
+  const beside = host.querySelector<HTMLElement>('.comment-popover')!;
+  expect(beside).not.toBeNull();
+  expect([beside.style.top, beside.style.left]).toEqual(['120px', '40px']);
+  expect(beside.querySelector('[aria-label="Comment Markdown"]')).not.toBeNull();
+  expect(beside.querySelector('.anchor-quote')?.textContent?.trim()).toBe('Alpha');
+  // The column keeps the threads, and says where the form is.
+  expect(root.querySelector('[aria-label="Comment Markdown"]')).toBeNull();
+  expect(root.textContent).toContain('A comment is being written beside the selected text.');
+  // Discarding takes the form away; a comment on a block is written in the column.
+  [...beside.querySelectorAll('button')]
+    .find((item) => item.textContent === 'Discard draft')!
+    .click();
+  await settle();
+  expect(host.querySelector('.comment-popover')).toBeNull();
+  [...root.querySelectorAll('button')]
+    .find((item) => item.textContent === 'Comment on a block')!
+    .click();
+  await settle();
+  expect(root.querySelector('[aria-label="Comment Markdown"]')).not.toBeNull();
+  expect(host.childElementCount).toBe(0);
+});

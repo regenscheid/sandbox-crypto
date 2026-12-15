@@ -19,6 +19,8 @@ export interface Review {
   coverage_complete: boolean | number;
   start_seq: number;
   end_seq: number;
+  /** The run whose work the review checked, by its ID (`run-…`). */
+  author_run?: string;
   config_revision: string;
   classifier: Json;
   /** The limits the review ran under (lab 38). */

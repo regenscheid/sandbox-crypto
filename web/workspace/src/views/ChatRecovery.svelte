@@ -1,8 +1,17 @@
 <!-- SPDX-License-Identifier: MIT -->
+<!--
+  Unfinished research below the conversation, from the session's recovery status: an
+  automatic retry it waits for, with Stop, which ends it (D100); a model service that could
+  not be reached, which nothing retries, with what failed and Resume (the owner's decision
+  of 2026-12-15); or research that stopped, with Resume. Text from the server is shown as
+  text.
+-->
 <script lang="ts">
   import type { StatusPage } from '../lib/api-types';
+  import { retryText } from '../lib/chat';
   import { get } from '../lib/http';
   import { initialPoll, Poller, type PollState } from '../lib/poller';
+  import { visible } from '../lib/text';
   import PollStatus from './PollStatus.svelte';
   import ChatResources from './ChatResources.svelte';
 
@@ -13,6 +22,7 @@
     busy,
     closed,
     resume,
+    stop = null,
   }: {
     projectId: string;
     sessionId: string;
@@ -20,6 +30,8 @@
     busy: boolean;
     closed: boolean;
     resume: () => Promise<void>;
+    /** Stop the research and any automatic retry it waits for. */
+    stop?: (() => Promise<void>) | null;
   } = $props();
   let state = $state<PollState<StatusPage>>(initialPoll());
   const recovery = $derived(state.data);
@@ -31,6 +43,12 @@
       .sort((a, b) => b.created - a.created)[0];
     return latest?.status === 'blocked' && latest.reason ? latest.reason : null;
   });
+  /** The automatic retry the research waits for, between attempts. */
+  const retry = $derived(recovery?.retry ?? null);
+  /** What failed, when the model service could not be reached. */
+  const unavailable = $derived(recovery?.unavailable ?? null);
+  // Read again with each poll, so the wait counts down.
+  const now = $derived(state.data ? Date.now() / 1000 : 0);
 
   $effect(() => {
     const path = `/projects/${encodeURIComponent(projectId)}/sessions/${encodeURIComponent(sessionId)}/recovery`;
@@ -49,20 +67,47 @@
 {#key `${projectId}/${sessionId}`}<ChatResources {projectId} {sessionId} />{/key}
 <!-- While research is active the header says so and there is nothing to resume, so the
      conversation shows nothing here (owner, 2026-10-21). -->
-{#if !closed && !recovery?.active && (held || (recovery && recovery.unfinished > 0))}
-  <section class="stopped-card" aria-label="Research stopped">
-    <strong>Research stopped before it finished</strong>
-    <p role="status">
-      {#if recovery && recovery.unfinished > 0}
-        {recovery.unfinished === 1
-          ? 'One line of research'
-          : `${recovery.unfinished} lines of research`} stopped before finishing. The plan, files and
-        finished checks are kept; resuming picks up from the last saved step.
-      {:else}
-        Your messages are held until you resume.
-      {/if}
+{#if !closed && retry && !recovery?.active}
+  <section class="stopped-card" aria-label="Research retrying">
+    <strong>Retrying automatically</strong>
+    <p role="status">{retryText(retry, now)}</p>
+    <p class="muted">
+      Your message is kept and shown once. Stop ends the retries; the plan, files and finished
+      checks are kept.
     </p>
-    {#if refused}<p class="muted">The last resume did not start: {refused}</p>{/if}
+    <div class="actions">
+      {#if stop}<button class="primary-button" disabled={busy} onclick={stop}>Stop retrying</button
+        >{/if}
+      <button disabled={busy} onclick={resume}>Retry now</button>
+    </div>
+  </section>
+{:else if !closed && !recovery?.active && (held || (recovery && recovery.unfinished > 0))}
+  <section
+    class="stopped-card"
+    aria-label={unavailable !== null ? 'Model service unavailable' : 'Research stopped'}
+  >
+    {#if unavailable !== null}
+      <strong>The model service is unavailable</strong>
+      <p role="status">
+        The research stopped because the model service could not be reached. Nothing retries it
+        automatically. Your message is held and shown once; Resume sends it once more when the
+        service is back.
+      </p>
+      <p class="muted">What failed: {visible(unavailable)}</p>
+    {:else}
+      <strong>Research stopped before it finished</strong>
+      <p role="status">
+        {#if recovery && recovery.unfinished > 0}
+          {recovery.unfinished === 1
+            ? 'One line of research'
+            : `${recovery.unfinished} lines of research`} stopped before finishing. The plan, files and
+          finished checks are kept; resuming picks up from the last saved step.
+        {:else}
+          Your messages are held until you resume.
+        {/if}
+      </p>
+      {#if refused}<p class="muted">The last resume did not start: {refused}</p>{/if}
+    {/if}
     {#each blocked as work (work.work)}
       <p class="muted">Blocked: {work.reason ?? 'Review this work before resuming.'}</p>
     {/each}

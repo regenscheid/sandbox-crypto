@@ -1,14 +1,16 @@
 <!-- SPDX-License-Identifier: MIT -->
 <!--
   Editing a document, the whole source or one block: as a document to write on (the Rich
-  view, editor/richEditor.ts), as its Markdown (Source), as both side by side (Split), or
-  as it will read (Preview), with the reason and Save in a bar above. The draft is the
+  view, editor/richEditor.ts), as its Markdown (Source), or as both side by side (Split),
+  with the reason and Save in a bar above. The draft is the
   Markdown in every view: the Rich view writes each edit into it, and shows it again when
   it changes elsewhere. It also asks the user to confirm a move into the project or a
   restore, with the exact text either adopts. It stays mounted while hidden, so a draft
   outlives switching back to reading.
 -->
 <script lang="ts" module>
+  /** The equation form's width beside a formula, in CSS pixels. */
+  const EQUATION_WIDTH = 560;
   /** What the page asks the editor for: an edit, a move into the project, or a restore. */
   export type EditRequest =
     | { kind: 'source' }
@@ -36,6 +38,7 @@
     startDraft,
   } from '../lib/documentEdit';
   import type { ReaderAnchor } from '../lib/documentSelection';
+  import type { CommentPlace } from '../lib/portal';
   import { documentDrafts } from '../lib/drafts';
   import { chartOf, chartPaths, imagePin } from '../lib/figureRefs';
   import { macroSet } from '../lib/macros';
@@ -88,8 +91,9 @@
     adopted?: (fresh: DocumentRevision) => void;
     /** Whether the draft differs from the revision it was made from. */
     dirty?: boolean;
-    /** Make a comment on an anchor; `ask` addresses it to the document's agent. */
-    comment?: ((anchor: ReaderAnchor, ask: boolean) => void) | null;
+    /** Make a comment on an anchor; `ask` addresses it to the document's agent, and
+     * `place` is where its form is drawn, beside the selected text. */
+    comment?: ((anchor: ReaderAnchor, ask: boolean, place: CommentPlace | null) => void) | null;
     /** The comment threads on the revision shown, to mark their text in the Rich view. */
     threads?: readonly CommentThread[];
     /** The thread being read, marked more strongly. */
@@ -124,6 +128,9 @@
   $effect(() => {
     dirty = open && !pristine;
   });
+  /** On a page that lands in the editor, a draft nobody touched has nothing to save or
+   * discard: Discard there only throws away unsaved changes, the editor staying open. */
+  const untouched = $derived(auto && pristine);
   /** The revision the draft is the text of, with its block map: comments anchor in it. */
   const anchored = $derived.by(() => {
     if (!pristine) return null;
@@ -151,6 +158,10 @@
   let side = $state<'rich' | 'source'>('rich');
   /** The equation form, open on a formula or a new one. */
   let equation = $state<{ tex: string; display: boolean; fresh: boolean } | null>(null);
+  /** Where the form opens beside the formula chosen in the Rich view, in the view's own
+   * coordinates; null for a new equation, whose form opens above the editor. */
+  let equationAt = $state<{ top: number; left: number } | null>(null);
+  let equationField = $state<HTMLTextAreaElement | null>(null);
   const refusal = $derived(open ? richRefusal(text) : null);
   /** The view shown: Source stands in where the Rich view cannot take the draft. */
   const view = $derived<EditorMode>(
@@ -179,13 +190,6 @@
     macroSet(found.macros ?? {}, `${projectId}:${found.macro_context?.key ?? 'legacy-document'}`),
   );
   const editedBlock = $derived(found.blocks.find((item) => item.id === block) ?? null);
-  // The preview follows the draft after a pause in typing, not on every key.
-  let preview = $state(untrack(() => text));
-  $effect(() => {
-    const next = text;
-    const timer = setTimeout(() => (preview = next), 250);
-    return () => clearTimeout(timer);
-  });
   $effect(() => {
     const asked = request;
     if (!asked) return;
@@ -378,6 +382,9 @@
   async function commentOn(ask: boolean) {
     const editor = rich;
     if (!editor || !comment) return;
+    // The form is drawn where the selection's tools were: just under the selected text.
+    const at = selectionAt;
+    const host = richHost;
     selectionAt = null;
     if (!pristine) {
       await save();
@@ -390,7 +397,9 @@
       richNotice = 'Select text within one block to comment on it.';
       return;
     }
-    comment(anchor, ask);
+    // The form is wider than the tools: it is kept within the view's width.
+    const left = at && host ? Math.max(4, Math.min(at.left, host.clientWidth - 420)) : 0;
+    comment(anchor, ask, at && host ? { host, top: at.top, left } : null);
   }
   // A draft that ends takes its Rich view with it; the next one opens its own.
   $effect(() => {
@@ -412,8 +421,6 @@
     mode = next;
     keepMode(next);
     equation = null;
-    // As it will read, now: not as it read before the last pause in typing.
-    if (next === 'preview') preview = text;
     if (next === 'source') queueMicrotask(() => field?.focus());
     else if (next === 'rich') queueMicrotask(() => rich?.focus());
   }
@@ -434,27 +441,56 @@
     if (target === 'rich') rich?.format(name);
     else if (target === 'source') write(formatSource(edited(), name));
   }
-  function editEquation() {
-    const found = target === 'rich' ? (rich?.equation() ?? null) : null;
+  /** The formula the open form edits, by its place in the Rich view; null for the
+   * selection's, or a new one. */
+  let equationPlace: number | null = null;
+  function editEquation(at?: number) {
+    const found = target === 'rich' ? (rich?.equation(at) ?? null) : null;
+    equationPlace = found && at !== undefined ? at : null;
     const selected =
       target === 'source' && field ? text.slice(field.selectionStart, field.selectionEnd) : '';
     equation = found
       ? { tex: found.value, display: found.display, fresh: false }
       : { tex: selected, display: false, fresh: true };
+    // A formula chosen in the text is edited beside it, not at the top of the page.
+    const box = found ? (rich?.equationBox(at) ?? null) : null;
+    const pane = richHost;
+    if (box && pane) {
+      const frame = pane.getBoundingClientRect();
+      equationAt = {
+        top: box.bottom - frame.top + pane.scrollTop + 6,
+        left: Math.max(4, Math.min(box.left - frame.left, frame.width - EQUATION_WIDTH - 4)),
+      };
+    } else equationAt = null;
+    queueMicrotask(() => equationField?.focus());
+  }
+  function escapeEquation(event: KeyboardEvent) {
+    if (event.key !== 'Escape') return;
+    event.preventDefault();
+    closeEquation();
+  }
+  function closeEquation() {
+    const beside = equationAt !== null;
+    equation = null;
+    equationAt = null;
+    equationPlace = null;
+    if (beside) rich?.focus();
   }
   const equationProblem = $derived(equation ? equationRefusal(equation.tex) : null);
   function applyEquation() {
     if (!equation || equationProblem !== null) return;
     const { tex, display } = equation;
     equation = null;
-    if (target === 'rich') rich?.insertEquation(tex, display);
+    equationAt = null;
+    const place = equationPlace ?? undefined;
+    equationPlace = null;
+    if (target === 'rich') rich?.insertEquation(tex, display, place);
     else if (target === 'source') write(equationSource(edited(), tex, display));
   }
   function begin(selectedBlock: string | null, focus = true) {
     // The whole new draft: an earlier resolution's retained text does not carry over.
     ({ base, text, reason, block, retained } = startDraft(found, selectedBlock, ''));
     baseText = found.text;
-    preview = text;
     current = null;
     result = null;
     error = null;
@@ -586,9 +622,18 @@
           placeholder="What changed? (optional)"
         /></label
       >
-      <button type="button" disabled={busy} onclick={discard}>Discard</button>
-      <button type="button" class="primary-button" disabled={busy} onclick={save}
-        >{busy ? 'Saving…' : 'Save'}</button
+      <button
+        type="button"
+        disabled={busy || untouched}
+        title={untouched ? 'Nothing to discard: no unsaved changes' : 'Throw away unsaved changes'}
+        onclick={discard}>Discard</button
+      >
+      <button
+        type="button"
+        class="primary-button"
+        disabled={busy || untouched}
+        title={untouched ? 'Nothing to save: no unsaved changes' : undefined}
+        onclick={save}>{busy ? 'Saving…' : 'Save'}</button
       >
     </div>
     {#if !persisted}<p role="alert">
@@ -605,7 +650,7 @@
           >
         {/each}
       </div>
-      <div class="formats" role="toolbar" aria-label="Formatting" hidden={view === 'preview'}>
+      <div class="formats" role="toolbar" aria-label="Formatting">
         {#each [['bold', 'B', 'Bold'], ['italic', 'I', 'Italic'], ['code', '</>', 'Code'], ['heading', 'H', 'Heading'], ['paragraph', '¶', 'Plain paragraph'], ['bullets', '• List', 'Bulleted list'], ['numbers', '1. List', 'Numbered list'], ['quote', '❝', 'Quote']] as const as [name, label, title] (name)}
           <button
             type="button"
@@ -623,56 +668,14 @@
           aria-expanded={equation !== null}
           disabled={busy || (target === 'rich' && rich === null)}
           onmousedown={(event) => event.preventDefault()}
-          onclick={() => (equation ? (equation = null) : editEquation())}>∑ Equation</button
+          onclick={() => (equation ? closeEquation() : editEquation())}>∑ Equation</button
         >
       </div>
       {#if view === 'split'}<span class="muted format-target"
           >Formats the {side === 'rich' ? 'document' : 'Markdown'} side</span
         >{/if}
     </div>
-    {#if equation}
-      <form
-        class="equation-form"
-        aria-label={equation.fresh ? 'Insert an equation' : 'Edit the equation'}
-        onsubmit={(event) => {
-          event.preventDefault();
-          applyEquation();
-        }}
-      >
-        <label class="equation-tex"
-          ><span class="pane-label">LaTeX</span><textarea
-            aria-label="LaTeX"
-            rows="3"
-            spellcheck="false"
-            bind:value={equation.tex}></textarea></label
-        >
-        <div class="equation-side">
-          <label
-            ><span class="pane-label">Layout</span><select
-              aria-label="Equation layout"
-              bind:value={equation.display}
-            >
-              <option value={false}>Inline</option>
-              <option value={true}>Display</option>
-            </select></label
-          >
-          <div class="equation-actions">
-            <button type="button" onclick={() => (equation = null)}>Cancel</button>
-            <button type="submit" class="primary-button" disabled={equationProblem !== null}
-              >{equation.fresh ? 'Insert' : 'Apply'}</button
-            >
-          </div>
-        </div>
-        <div class="equation-preview document" aria-label="Equation preview">
-          {#if equationProblem === null}<Markdown
-              source={equation.display
-                ? `$$\n${equation.tex.trim()}\n$$`
-                : `$${equation.tex.trim()}$`}
-              {macros}
-            />{:else}<span class="muted">{equationProblem}</span>{/if}
-        </div>
-      </form>
-    {/if}
+    {#if equation && !equationAt}{@render equationForm(equation)}{/if}
     {#if refusal !== null && (mode === 'rich' || mode === 'split')}<p role="status" class="muted">
         {refusal} It is edited as Markdown.
       </p>{/if}
@@ -683,15 +686,67 @@
     {#if differing > 0 && showsRich}<p role="status" class="rich-notice">
         The Rich view shows {differing}
         {differing === 1 ? 'formula' : 'formulas'} of this draft differently from the document: where
-        one is laid out in a way only the document's own parser reads. Check {differing === 1
+        one is laid out in a way only the document's own parser reads. Edit {differing === 1
           ? 'it'
-          : 'them'} in Preview, and edit {differing === 1 ? 'it' : 'them'} in Source.
+          : 'them'} in Source; the reading view shows the saved document as it reads.
       </p>{/if}
+    {#snippet equationForm(shown: { tex: string; display: boolean; fresh: boolean })}
+      <form
+        class="equation-form"
+        aria-label={shown.fresh ? 'Insert an equation' : 'Edit the equation'}
+        onsubmit={(event) => {
+          event.preventDefault();
+          applyEquation();
+        }}
+      >
+        <label class="equation-tex"
+          ><span class="pane-label">LaTeX</span><textarea
+            aria-label="LaTeX"
+            rows="3"
+            spellcheck="false"
+            bind:this={equationField}
+            onkeydown={escapeEquation}
+            bind:value={shown.tex}></textarea></label
+        >
+        <div class="equation-side">
+          <label
+            ><span class="pane-label">Layout</span><select
+              aria-label="Equation layout"
+              bind:value={shown.display}
+              onkeydown={escapeEquation}
+            >
+              <option value={false}>Inline</option>
+              <option value={true}>Display</option>
+            </select></label
+          >
+          <div class="equation-actions">
+            <button type="button" onclick={closeEquation}>Cancel</button>
+            <button type="submit" class="primary-button" disabled={equationProblem !== null}
+              >{shown.fresh ? 'Insert' : 'Apply'}</button
+            >
+          </div>
+        </div>
+        <div class="equation-preview document" aria-label="Equation preview">
+          {#if equationProblem === null}<Markdown
+              source={shown.display ? `$$\n${shown.tex.trim()}\n$$` : `$${shown.tex.trim()}$`}
+              {macros}
+            />{:else}<span class="muted">{equationProblem}</span>{/if}
+        </div>
+      </form>
+    {/snippet}
     <div class="edit-panes view-{view}">
       <div class="rich-pane" hidden={!showsRich}>
         {#if view === 'split'}<span class="pane-label">Document</span>{/if}
         <div class="rich-editor" bind:this={richHost}>
           {#if rich === null}<p class="muted rich-loading">Opening the Rich view…</p>{/if}
+          {#if equation && equationAt}<div
+              class="equation-popover"
+              style:top={`${equationAt.top}px`}
+              style:left={`${equationAt.left}px`}
+              style:width={`min(${EQUATION_WIDTH}px, calc(100% - 8px))`}
+            >
+              {@render equationForm(equation)}
+            </div>{/if}
           {#if selectionAt && comment}
             <div
               class="selection-tools"
@@ -727,16 +782,6 @@
           spellcheck="false"
           onfocus={() => (side = 'source')}></textarea></label
       >
-      {#if view === 'preview'}
-        <div class="preview-pane">
-          <span class="pane-label">As the document will read</span>
-          <div class="preview-body document">
-            {#if preview.trim()}<Markdown source={preview} {macros} />{:else}<p class="muted">
-                Nothing to show yet.
-              </p>{/if}
-          </div>
-        </div>
-      {/if}
     </div>
     <HiddenBanner {text} />
     {#if result}
@@ -885,6 +930,15 @@
     border-radius: 10px;
     background: var(--accent-soft);
   }
+  .equation-popover {
+    position: absolute;
+    z-index: 7;
+    border-radius: 10px;
+    box-shadow: 0 6px 18px rgb(23 52 72 / 22%);
+  }
+  .equation-popover .equation-form {
+    margin: 0;
+  }
   .equation-form textarea {
     min-height: 0;
     resize: vertical;
@@ -979,8 +1033,7 @@
     color: var(--muted);
     margin-bottom: 6px;
   }
-  .write-pane,
-  .preview-pane {
+  .write-pane {
     display: flex;
     flex-direction: column;
     min-width: 0;
@@ -998,16 +1051,6 @@
     font-size: 13px;
     line-height: 1.6;
     resize: vertical;
-  }
-  .preview-body {
-    flex: 1 1 auto;
-    min-height: 24rem;
-    max-height: 70vh;
-    overflow: auto;
-    padding: 12px 16px;
-    border: 1px solid var(--border);
-    border-radius: 10px;
-    background: var(--panel);
   }
   .reason {
     flex: 1 1 220px;

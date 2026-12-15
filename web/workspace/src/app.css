@@ -228,7 +228,7 @@ th {
 
 .ledger-split {
   display: grid;
-  grid-template-columns: minmax(18rem, 1fr) 5px minmax(0, var(--ledger-detail-width));
+  grid-template-columns: minmax(18rem, var(--ledger-list-width)) 5px minmax(0, 1fr);
   min-height: 34rem;
   border: 1px solid var(--border);
   border-top: 0;
@@ -1042,7 +1042,6 @@ h2 {
   color: var(--body-text);
   min-width: 0;
 }
-.sidebar-section a:hover,
 .sidebar-footer .signed-in {
   margin: 4px 10px;
   font-size: 13px;
@@ -1053,6 +1052,7 @@ h2 {
   font-size: 13px;
   color: var(--muted);
 }
+.sidebar-section a:hover,
 .sidebar-footer a:hover,
 .sidebar-footer button:hover:not(:disabled) {
   background: var(--subtle);
@@ -1309,6 +1309,15 @@ h2 {
   flex: 1;
   font-size: 13px;
   font-weight: 600;
+}
+/* A transcript or finding opened in the pane: back to the tab, and its own page. */
+.pane-heading > .icon-button:first-child {
+  margin-right: 6px;
+}
+.pane-page-link {
+  margin-right: 10px;
+  font-size: 13px;
+  white-space: nowrap;
 }
 .pane-expand {
   border: 0;
@@ -2211,6 +2220,12 @@ button.primary-button:hover:not(:disabled) {
   min-height: 0;
   font-size: 12px;
 }
+/* A run a review's link brought into view in the conversation, marked for a moment. */
+.transcript.run-pointed {
+  outline: 2px solid var(--accent);
+  outline-offset: 6px;
+  border-radius: 8px;
+}
 .agent-activity {
   padding-top: 16px;
   border-top: 1px solid var(--border);
@@ -2399,6 +2414,11 @@ button.primary-button:hover:not(:disabled) {
 .page-head input[type='search'] {
   width: 260px;
   max-width: 100%;
+}
+/* A page drawn narrower in a session's pane: no title, its search taking what is left. */
+.page-head.compact input[type='search'] {
+  flex: 1 1 140px;
+  width: auto;
 }
 .segmented {
   display: flex;

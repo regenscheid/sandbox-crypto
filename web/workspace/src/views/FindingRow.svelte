@@ -36,9 +36,9 @@
   {#if row}
     <header>
       <span class={`finding-chip ${row.chipClass}`}>{row.chip}</span>
-      <strong>{row.severity}</strong>
+      <strong title={row.severityMeaning}>{row.severityLabel}</strong>
       <span class="muted">· {row.category}</span>
-      <a class="finding-card-link" href={row.card}>Full card</a>
+      <a class="finding-card-link" href={row.card}>Details</a>
     </header>
     <p class="finding-statement" title="The reviewer's words, shown as text">
       <span class="finding-says">reviewer says</span>
@@ -62,7 +62,7 @@
       <span class="finding-chip status-unknown">Finding</span>
       <code>{visible(notice.finding)}</code>
       <a class="finding-card-link" href={findingHref(projectId, sessionId, notice.finding)}
-        >Full card</a
+        >Details</a
       >
     </header>
     <p class="muted" role={failed ? 'alert' : 'status'}>

@@ -134,7 +134,7 @@ it('retries a failed later page without discarding loaded entries', async () => 
   expect(target.querySelectorAll('.ledger-list-row')).toHaveLength(2);
 });
 
-it('resizes ledger details by keyboard up to half of the viewport', async () => {
+it('sizes the ledger list, not the entry, up to half of the viewport', async () => {
   vi.stubGlobal('innerWidth', 1400);
   vi.stubGlobal(
     'fetch',
@@ -144,8 +144,16 @@ it('resizes ledger details by keyboard up to half of the viewport', async () => 
   document.body.append(target);
   mounted.push(mount(LedgerBoard, { target, props: { projectId: 'p1' } }));
   await settle();
-  const splitter = target.querySelector<HTMLElement>('[aria-label="Resize ledger detail"]')!;
+  const split = target.querySelector<HTMLElement>('.ledger-split')!;
+  // The list keeps a reading width; the chosen entry takes the rest of the page.
+  expect(split.style.getPropertyValue('--ledger-list-width')).toBe('400px');
+  const splitter = target.querySelector<HTMLElement>('[aria-label="Resize ledger list"]')!;
+  // The list is on the splitter's left: the right arrow widens it.
+  splitter.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+  flushSync();
+  expect(splitter.getAttribute('aria-valuenow')).toBe('424');
   splitter.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true }));
   flushSync();
   expect(splitter.getAttribute('aria-valuenow')).toBe('700');
+  expect(split.style.getPropertyValue('--ledger-list-width')).toBe('700px');
 });

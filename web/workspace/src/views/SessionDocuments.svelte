@@ -2,12 +2,10 @@
 <script lang="ts">
   import { tick } from 'svelte';
   import { api, type DocumentInfo } from '../lib/api';
-  import { formatTime } from '../lib/format';
   import { initialPoll, Poller, type PollState } from '../lib/poller';
   import SessionUploads from './SessionUploads.svelte';
-  import ArtifactList from './ArtifactList.svelte';
+  import DocumentsPage from './DocumentsPage.svelte';
   import DocumentView from './DocumentView.svelte';
-  import PollStatus from './PollStatus.svelte';
   let { projectId, sessionId }: { projectId: string; sessionId: string } = $props();
   let view = $state<PollState<DocumentInfo[]>>(initialPoll());
   let selected = $state<string | null>(null);
@@ -17,7 +15,6 @@
   let titles = $state<Record<string, string>>({});
   let query = $state('');
   let kind = $state('documents');
-  let scope = $state('all');
   let sort = $state('newest');
   $effect(() => {
     const project = projectId;
@@ -32,23 +29,6 @@
   });
   const documents = $derived(
     (view.data ?? []).filter((doc) => doc.scope === 'project' || doc.session_id === sessionId),
-  );
-  const shown = $derived(
-    documents
-      .filter(
-        (doc) =>
-          (scope === 'all' || doc.scope === scope) &&
-          query
-            .toLowerCase()
-            .trim()
-            .split(/\s+/)
-            .every((word) => `${doc.title} ${doc.name}`.toLowerCase().includes(word)),
-      )
-      .sort((a, b) =>
-        sort === 'name'
-          ? (a.title || a.name).localeCompare(b.title || b.name)
-          : b.created_at.localeCompare(a.created_at) || a.name.localeCompare(b.name),
-      ),
   );
   const label = (id: string) => {
     const doc = documents.find((doc) => doc.document_id === id);
@@ -131,81 +111,34 @@
     tabindex="0"
     hidden={selected !== null}
   >
-    <div class="document-filters">
-      <label class="document-search"
-        >Search
-        <input
-          type="search"
-          bind:value={query}
-          placeholder={kind === 'artifacts'
-            ? 'Search artifact paths…'
-            : 'Search titles and filenames…'}
-        />
-      </label>
-      <div class="document-filter-row">
+    <div class="document-filter-row">
+      <label
+        >Show <select bind:value={kind}
+          ><option value="documents">Documents</option><option value="uploads"
+            >Uploaded files</option
+          ></select
+        ></label
+      >
+    </div>
+    {#if kind === 'documents'}
+      <!-- The Documents page, narrower: the session's and the shared documents, or the
+           whole project's; one view of them (the owner's decision of 2026-12-15). -->
+      <DocumentsPage {projectId} {sessionId} compact {open} />
+    {:else}
+      <div class="document-filters">
+        <label class="document-search"
+          >Search
+          <input type="search" bind:value={query} placeholder="Search file names…" />
+        </label>
         <label
-          >Show <select bind:value={kind}
-            ><option value="documents">Documents</option><option value="uploads"
-              >Uploaded files</option
-            ><option value="artifacts">Research artifacts</option></select
+          >Sort <select bind:value={sort}
+            ><option value="newest">Newest created</option><option value="name">Name A–Z</option
+            ></select
           ></label
         >
-        {#if kind === 'documents'}
-          <label
-            >Scope <select bind:value={scope}
-              ><option value="all">Session & project</option><option value="session"
-                >This session</option
-              ><option value="project">Shared project</option></select
-            ></label
-          >
-        {/if}
-        {#if kind !== 'artifacts'}<label
-            >Sort <select bind:value={sort}
-              ><option value="newest">Newest created</option><option value="name">Name A–Z</option
-              ></select
-            ></label
-          >{/if}
       </div>
-    </div>
-    <div hidden={kind !== 'documents'}>
-      <PollStatus phase={view.phase} hasData={view.data !== null} what="Documents" />
-      {#if view.data}<p class="document-count" role="status">
-          {shown.length} of {documents.length} documents
-        </p>{/if}
-      <ul class="document-list" aria-label="Documents">
-        {#each shown as doc (doc.document_id)}
-          <li>
-            <button class="document-card" onclick={() => open(doc.document_id)}>
-              <span class="document-glyph" aria-hidden="true">≡</span>
-              <span
-                ><strong>{doc.title || doc.name}</strong><small
-                  >{doc.scope === 'project' ? 'Shared project' : 'This session'} · Revision {doc.head}{doc.deleted
-                    ? ' · Deleted'
-                    : ''}</small
-                ></span
-              >
-              <time datetime={doc.created_at} title={formatTime(doc.created_at)}
-                >{new Date(doc.created_at).toLocaleDateString(undefined, {
-                  month: 'short',
-                  day: 'numeric',
-                })}</time
-              >
-            </button>
-          </li>
-        {:else}{#if view.data}<li class="empty-note">
-              {documents.length
-                ? 'No documents match these filters.'
-                : 'Documents created during your research will appear here.'}
-            </li>{/if}{/each}
-      </ul>
-    </div>
-    <div hidden={kind !== 'uploads'}>
       <SessionUploads {projectId} {sessionId} {open} {query} {sort} />
-    </div>
-    {#if kind === 'artifacts'}<ArtifactList
-        {projectId}
-        externalFilter={{ session: sessionId, run: '', contains: query }}
-      />{/if}
+    {/if}
   </div>
   {#each visited as id (id)}
     <div

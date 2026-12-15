@@ -8,6 +8,7 @@
  * reason it is broken. A text draws at most 20 figures; the rest wait for a click.
  */
 import { FRAMED_TYPES, IMAGE_TYPES } from './figures';
+import { PDF } from './pdfAnchors';
 
 /** A pin as the server's reference map keeps it (FG-10). */
 export type Pin = Record<string, unknown>;
@@ -52,7 +53,9 @@ export function pinView(pin: Pin): PinView {
   if (unresolved || !base.artifact || !base.revision || !/^[0-9a-f]{64}$/.test(base.sha256))
     return { ...base, shown: 'broken', reason: REASONS[unresolved] ?? 'it is not pinned' };
   const media = text(pin.media_type);
-  const shown = IMAGE_TYPES.has(media) ? 'image' : FRAMED_TYPES.has(media) ? 'frame' : 'link';
+  // A PDF is a link in a document, opening in the viewer (owner, 2026-12-15; FG-12).
+  const framed = FRAMED_TYPES.has(media) && media !== PDF;
+  const shown = IMAGE_TYPES.has(media) ? 'image' : framed ? 'frame' : 'link';
   return { ...base, shown, reason: null };
 }
 

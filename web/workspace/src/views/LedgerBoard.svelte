@@ -37,9 +37,10 @@
   let mode = $state<'list' | 'board'>('list');
   let hidden = $state<Record<string, boolean>>({});
   let filter = $state('');
-  let detailWidth = $state(560);
+  // The list keeps a reading width and the chosen entry takes the rest of the page.
+  let listWidth = $state(400);
   let viewportWidth = $state(window.innerWidth);
-  const maxDetailWidth = $derived(Math.max(320, Math.floor(viewportWidth / 2)));
+  const maxListWidth = $derived(Math.max(320, Math.floor(viewportWidth / 2)));
   const recentSession = $derived(lastSession(projectId));
   const columns = $derived(STATUSES[type].filter((item) => !hidden[`${type}/${item}`]));
 
@@ -58,7 +59,7 @@
 <svelte:window
   onresize={() => {
     viewportWidth = window.innerWidth;
-    detailWidth = Math.min(detailWidth, maxDetailWidth);
+    listWidth = Math.min(listWidth, maxListWidth);
   }}
 />
 
@@ -135,16 +136,18 @@
     {/each}
   </div>
 {:else}
-  <div
-    class="ledger-split"
-    style:--ledger-detail-width={`${Math.min(detailWidth, maxDetailWidth)}px`}
-  >
+  <div class="ledger-split" style:--ledger-list-width={`${Math.min(listWidth, maxListWidth)}px`}>
     <section class="ledger-list-pane" aria-label="Ledger entries">
       {#key `${projectId}/${type}/${status}`}
         <LedgerList {projectId} {type} {status} search={filter} selected={entryName} />
       {/key}
     </section>
-    <PaneResizer bind:width={detailWidth} maxWidth={maxDetailWidth} label="Resize ledger detail" />
+    <PaneResizer
+      bind:width={listWidth}
+      maxWidth={maxListWidth}
+      side="left"
+      label="Resize ledger list"
+    />
     <section class="ledger-detail-pane" aria-label="Ledger entry detail">
       {#if entryName}
         {#key `${entryName}/${revision}`}

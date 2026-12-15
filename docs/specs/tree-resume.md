@@ -3,7 +3,8 @@
 Implementation contract for RC-1 through RC-13 and RC-F16, amended by D100. A bounded
 control-service scheduler queues the same durable Resume request after a transient
 failure; a process restart alone still waits for the user's one Resume (or opt-in
-infrastructure recovery). This document describes the implementation target, not
+infrastructure recovery), and so does a model service that cannot be reached (the owner's
+decision of 2026-12-15). This document describes the implementation target, not
 completed runtime acceptance.
 
 ## Identity and ownership
@@ -51,7 +52,8 @@ A durable response reports counts and paged branch states/reasons, including blo
 branches; it never calls an incomplete tree successfully resumed.
 
 The control service also checks the current tree's paused root for transient
-failures (D100, `continuity/transient.py`): network errors, gateway 5xx and 524, model
+failures (D100, `continuity/transient.py`): network errors, gateway rate limits (429,
+529), other gateway 5xx, gateway timeouts (504, 524), model
 timeouts, streams without a final answer, worker loss mid-operation, bridge loss,
 persistence errors, and a worker still busy observing an environment's kernels
 (`worker_busy`). The worker observes one environment's kernels at a time and answers
@@ -83,6 +85,52 @@ invalidated request becomes blocked without dispatch. Cancellation on any prior
 attempt in the tree also prevents queuing it again. Each control-service pass reads
 at most 100 candidate roots and rotates its cursor for later passes. Unknown model
 charges remain visible but never prevent continuation.
+
+**A model service that cannot be reached** (amended 2026-12-15 by the owner, after the
+test cluster's model adapter was down and its one message was resumed automatically
+again and again) is not transient: `model_unavailable` (`continuity/outage.py`). The
+classifier reads only fixed statuses and texts, never model or tool output: the
+gateway's 502 or 503; a gateway 5xx other than a timeout whose text says a connection to
+its upstream could not be made (aiohttp's "Cannot connect to host", asyncio's "Connect
+call failed", the system's "Connection refused", httpx's "All connection attempts
+failed", which LiteLLM's error quotes); and the client's own "cannot reach the model
+gateway" when it says the same of the gateway itself. A 502, a 503 and the client's
+connect failure surface only through the model client's own retries of a few minutes,
+and LiteLLM's 500 through its router's retries ("LiteLLM Retried: 2 times"); the client
+does not retry a 500 itself, so that error stops the run within seconds. The
+gateway itself down counts too: from the research's side the model service is
+unreachable either way, and a later attempt fails the same way until it is back. A
+connection dropped mid-call, a reset or a timeout stays transient (`network`,
+`gateway_timeout`): the service was reached. The loop keeps what failed in the record
+(`summaries.failure.model_unavailable`, the client's or gateway's message cut to 300
+characters); the work is paused with reason `model_unavailable: <what failed>`, which
+the scheduler neither scans nor retries; the run's `stopped` event carries `reason`
+`model_unavailable` and that `detail`; and the input it was offered is held with reason
+`model_unavailable`, once, by the run service at the run's end and by reconciliation
+for a Resume branch's run (a held input's reason follows its work's latest failure). The
+service's own failure backoff does not restart it either. The user's Resume, or a new
+message, sends the held input again once the service is back; a Resume while it is still
+down fails the same way and holds it again. A Resume branch that ends on such an error is
+blocked with the same reason.
+
+**Stop always ends retries** (amended 2026-12-15 by the owner). The session's Stop
+(`WorkRecords.stop_session`, the workspace's `POST …/sessions/{session}/stop`), in one
+transaction: cancels the run that holds the session, as a run's own Stop does; blocks
+every queued Resume, the user's or automatic recovery's, with reason `user_stop`, whose
+claim is then refused; stops the session's current tree and the tree of a Resume queued
+or running, where unfinished, so that automatic recovery neither starts it nor waits to;
+and holds input a run was offered that waits to be tried again, and the platform's own
+queued input. A fresh message the user wrote meanwhile stays queued. The recovery status
+(`RecoveryStatus.page`) carries `retry`, the automatic retry the root waits for between
+attempts (its cause, the attempts made, at most ten, and when the next may be queued),
+from the scheduler's own eligibility check (`AutoRecovery.pending`), and `unavailable`,
+what failed when the tree stopped on an unreachable model service; the page offers Stop
+whenever a run holds the session, a Resume is queued or runs, or a retry waits.
+
+**Each message once.** A continuation restates its work's original task; its `user`
+event names the messages that task restates (`message_ids`, from the work's first run,
+`RunRequest.restates`), beside the held input it is offered again under its own ID, so
+that the chat shows each message once, however many runs it was given to.
 
 An `answered` root whose children are all completed can be a checkpoint rather
 than the end of an active scientific plan. The control service checks such idle

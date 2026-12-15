@@ -395,6 +395,9 @@ class RunRequest:
     work: str | None = None
     """A continuation's durable work identity; set only by explicit recovery."""
     predecessor: str | None = None
+    restates: tuple[str, ...] = ()
+    """For a continuation, the chat messages its ``task`` restates: those its work's first
+    run was started for. Its chat names them, so that the conversation shows each once."""
     resume_source: Literal["operator", "automatic"] | None = None
     """Trusted provenance for a continuation created by Recovery. It distinguishes an
     operator-requested Resume from bounded automatic recovery; ordinary runs leave it unset."""
@@ -2328,6 +2331,7 @@ class Harness:
             run_id=admitted.run_id,
             task=None if request.queued else request.opening or request.task,
             message_ids=request.message_ids,
+            restates=request.restates,
             prefix=1 + len(request.history) + (0 if request.queued else 1),
             parent=request.parent,
             delegation=request.delegation,

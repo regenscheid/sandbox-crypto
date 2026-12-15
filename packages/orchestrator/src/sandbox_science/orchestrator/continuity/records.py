@@ -8,7 +8,7 @@ import sqlite3
 from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import Annotated, Literal
+from typing import Annotated, Final, Literal
 
 from pydantic import Field
 
@@ -17,9 +17,11 @@ from sandbox_science.orchestrator.control import ControlError, ControlStore
 from sandbox_science.orchestrator.control.errors import BUSY, CONFLICT, NOT_FOUND
 from sandbox_science.orchestrator.control.guard import guarded
 from sandbox_science.orchestrator.documents import DocumentStore
+from sandbox_science.orchestrator.notices import PLATFORM_AUTHORS
 from sandbox_science.orchestrator.projects import RunName, RunRecord, run_id_of, run_name
 
 from .effort import EffortAudit, ResumeEffort, read_override
+from .outage import unavailable_of, unavailable_reason
 
 State = Literal["running", "waiting", "paused", "blocked", "completed", "stopped"]
 ChildProgress = Literal["active", "blocked", "settled"]
@@ -170,6 +172,21 @@ def authority(owner: Ownership) -> Generator[None, None, None]:
             yield
     finally:
         CURRENT.reset(token)
+
+
+NOT_QUEUED: Final = "Resume is no longer queued"
+"""A claim's refusal of a request a Stop blocked, or another service took, first."""
+
+
+class SessionStop(Contract):
+    """What the user's Stop of a session's research did: the run it cancelled, if one held
+    the session, and how many queued Resumes it blocked, unfinished works it stopped and
+    queued inputs it held."""
+
+    cancelled: str | None
+    resumes: int
+    stopped: int
+    held: int
 
 
 class WorkRecords:
@@ -396,11 +413,16 @@ class WorkRecords:
                 and not children
                 else "paused"
             )
+            said = unavailable_of(record.summaries)
             reason = (
                 "persistence_error"
                 if not persisted
                 else "unfinished_children"
                 if children and record.stopped == "answered"
+                # A model service that cannot be reached is no transient failure: the
+                # reason says what failed, and automatic recovery passes it by (D100).
+                else unavailable_reason(said)
+                if said is not None and state == "paused"
                 else record.stopped
             )
             db.execute(
@@ -617,7 +639,7 @@ class WorkRecords:
                 (project, session, request),
             ).fetchone()
             if row is None:
-                raise ControlError(CONFLICT, "Resume is no longer queued")
+                raise ControlError(CONFLICT, NOT_QUEUED)
             root = str(row[0])
             refusal = _auto_claim_refusal(db, project, session, root, request)
             if refusal is None:
@@ -717,6 +739,76 @@ class WorkRecords:
                 "WHERE project=? AND session=? AND work IN tree AND state!='completed'",
                 (project, session, work, project, session, project, session),
             )
+
+    def stop_session(self, project: str, session: str) -> SessionStop:
+        """The user's Stop of a session's research, which always ends its retries (D100,
+        the owner's decision of 2026-12-15), in one transaction: the run that holds the
+        session is cancelled, as its own Stop cancels it; every queued Resume, the user's
+        or automatic recovery's, is blocked; and the session's current tree, with the
+        tree of a Resume that is queued or running, is stopped where unfinished, so that
+        automatic recovery neither starts it nor waits to. Input that a run was offered
+        and that waits to be tried again, and the platform's own queued input, is held
+        for the user. A stopped tree stays stopped; the user's Resume, or a new message,
+        sends the held input again."""
+        now = self.clock.now()
+        with self.control.write() as tx:
+            db = tx.sql
+            if (
+                db.execute(
+                    "SELECT 1 FROM sessions WHERE project_id=? AND session_id=?",
+                    (project, session),
+                ).fetchone()
+                is None
+            ):
+                raise ControlError(NOT_FOUND, f"project {project!r} has no session {session!r}")
+            lease = db.execute(
+                "SELECT run FROM run_leases WHERE project_id=? AND session_id=?",
+                (project, session),
+            ).fetchone()
+            if lease is not None:
+                db.execute(
+                    "INSERT OR IGNORE INTO run_cancels VALUES (?,?,?,?)",
+                    (project, session, lease[0], now.isoformat()),
+                )
+            roots = {
+                str(row[0])
+                for row in db.execute(
+                    "SELECT root FROM research_resumes WHERE project=? AND session=? "
+                    "AND status IN ('queued','running') UNION SELECT root "
+                    "FROM research_sessions WHERE project=? AND session=?",
+                    (project, session, project, session),
+                )
+            }
+            resumes = db.execute(
+                "UPDATE research_resumes SET status='blocked',reason='user_stop' "
+                "WHERE project=? AND session=? AND status='queued'",
+                (project, session),
+            ).rowcount
+            stopped = 0
+            for root in sorted(roots):
+                db.execute(
+                    "WITH RECURSIVE tree(work) AS (SELECT work FROM research_work "
+                    "WHERE project=? AND session=? AND work=? UNION ALL SELECT w.work "
+                    "FROM research_work w JOIN tree p ON w.parent=p.work WHERE w.project=? "
+                    "AND w.session=?) UPDATE research_work SET state='stopped',"
+                    "reason='user_stop' WHERE project=? AND session=? AND work IN tree "
+                    "AND state NOT IN ('completed','stopped')",
+                    (project, session, root, project, session, project, session),
+                )
+                # A statement that begins with WITH has no row count in sqlite3.
+                stopped += int(db.execute("SELECT changes()").fetchone()[0])
+            held = db.execute(
+                "UPDATE session_messages SET state='held',reason=NULL,updated_at=? "
+                "WHERE project_id=? AND session_id=? AND state='queued' "
+                "AND (offered IS NOT NULL OR author IN (SELECT value FROM json_each(?)))",
+                (now.isoformat(), project, session, json.dumps(sorted(PLATFORM_AUTHORS))),
+            ).rowcount
+        return SessionStop(
+            cancelled=str(lease[0]) if lease is not None else None,
+            resumes=resumes,
+            stopped=stopped,
+            held=held,
+        )
 
     def never_started(self, project: str, session: str, run: str, reason: str) -> None:
         """End a delegated run's reserved work that never started, such as one whose own

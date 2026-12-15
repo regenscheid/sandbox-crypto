@@ -181,6 +181,11 @@ export class ReviewBrowser {
     return this.evidence.reload();
   }
 
+  /** Put the chosen review away: its details close under it. */
+  deselect(): void {
+    this.panel.selected = null;
+  }
+
   /** Choose a review: its manifest and evidence, with its audit records ready to read. */
   select(review: Review): Promise<void> {
     this.#review = review.review_id;
