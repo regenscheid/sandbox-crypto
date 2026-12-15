@@ -155,6 +155,10 @@ export function anchorView(project: string, anchor: Anchor): AnchorView {
   const locator = anchor.locator ?? {};
   const block = text(anchor['block'] as Json) || text(locator['block']);
   const math = anchor.math ? `, formula ${anchor.math}` : '';
+  // A figure finding names the figure in its block or statement, and a file's path.
+  const shown = text(anchor['figure'] as Json);
+  const path = text(anchor['path'] as Json);
+  const figure = shown ? `, figure ${shown}${path ? ` (${path})` : ''}` : '';
   const lines =
     typeof anchor['first_line'] === 'number'
       ? `, ${text(anchor['stream'] as Json)} lines ${text(anchor['first_line'] as Json)}–${text(anchor['last_line'] as Json)}`
@@ -177,7 +181,7 @@ export function anchorView(project: string, anchor: Anchor): AnchorView {
     );
   else if (archived(locator)) href = messageHref(project, archived(locator)!);
   return {
-    text: `${where}${math}${lines}`,
+    text: `${where}${math}${figure}${lines}`,
     href,
     evidence:
       anchor.review && anchor.evidence
@@ -195,6 +199,7 @@ export function actorText(actor: string): string {
   if (kind === 'session') return `the main agent of session ${id}`;
   if (kind === 'user') return 'the user';
   if (actor === 'platform:math') return 'the math check';
+  if (actor === 'platform:figure') return 'the figure check';
   if (kind === 'platform') return `the platform (${id})`;
   if (kind === 'harness') return 'the harness';
   return actor;

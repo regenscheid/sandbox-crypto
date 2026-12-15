@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
 /**
  * The reviewer's findings as rows of the conversation (B10, item 4; consistency-review.md,
- * CR-41, CR-46): a `reviews` (or `math`) notice names the open findings the author was
- * offered, as `<finding>-r<revision>`, and each becomes a compact card. The card reads the
- * finding as it is now (`…/findings/{f}`), so a status changed after the notice, by a
- * re-check, the author or the user, shows on the row already there. The statement is the
- * reviewer's text, shown as text with every hidden character as its code point.
+ * CR-41, CR-46): a `reviews` (or `math`, or `figure`) notice names the open findings the
+ * author was offered, as `<finding>-r<revision>`, and each becomes a compact card. The card
+ * reads the finding as it is now (`…/findings/{f}`), so a status changed after the notice,
+ * by a re-check, the author or the user, shows on the row already there. The statement is
+ * the reviewer's text, shown as text with every hidden character as its code point.
  */
 import type { Json } from './api';
 import { anchorView, statusClass, statusLabel } from './findingView';
@@ -20,7 +20,7 @@ export interface FindingNotice {
 }
 
 /** The notice sources whose IDs name findings (`<finding>-r<revision>`). */
-export const FINDING_SOURCES: ReadonlySet<string> = new Set(['reviews', 'math']);
+export const FINDING_SOURCES: ReadonlySet<string> = new Set(['reviews', 'math', 'figure']);
 
 const NOTICE_ID = /^(.+)-r([1-9][0-9]{0,8})$/;
 

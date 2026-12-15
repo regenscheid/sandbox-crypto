@@ -264,6 +264,29 @@ describe('the finding card', () => {
     });
   });
 
+  it("names a figure finding's figure in its block, and a file's path (FG-22)", () => {
+    const chart = {
+      block: 'b2',
+      figure: 'chart:0',
+      complete: true,
+      locator: { document: 'doc-1', revision: 3, sha256: 'a'.repeat(64) },
+    } as unknown as Anchor;
+    expect(anchorView('p1', chart)).toEqual({
+      text: 'document doc-1 revision 3, block b2, figure chart:0',
+      href: '#/projects/p1/documents/doc-1/revisions/3/blocks/b2',
+      evidence: null,
+      check: null,
+    });
+    const file = {
+      figure: 'file:1',
+      path: 'plots/missing.svg',
+      locator: { entry: 'entry-1', handle: 'C-1', field: 'statement', revision: 2 },
+    } as unknown as Anchor;
+    expect(anchorView('p1', file).text).toBe(
+      'the statement of ledger entry C-1, figure file:1 (plots/missing.svg)',
+    );
+  });
+
   it('names transcript, log and math-check anchors, with no link where there is no page', () => {
     const transcript = {
       evidence: 'ev-2',
@@ -334,6 +357,7 @@ describe('the finding card, after review', () => {
     expect(actorText('session:s1')).toBe('the main agent of session s1');
     expect(actorText('user:user')).toBe('the user');
     expect(actorText('platform:math')).toBe('the math check');
+    expect(actorText('platform:figure')).toBe('the figure check');
     expect(severityText('warn')).toBe('a claim that needs correction or qualification');
     const finding = { review_id: 'rv-1' } as Finding;
     expect(raisedText(finding, undefined)).toBe('Raised by review rv-1.');

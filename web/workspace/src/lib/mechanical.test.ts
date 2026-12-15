@@ -56,6 +56,33 @@ it('renders mechanical authority, exact evidence and retained stale USER respons
   findingDrafts.clear('p:s:finding-mechanical');
 });
 
+it("renders a figure finding as the figure check's, with no review that raised it", () => {
+  const figure: Finding = {
+    finding_id: 'finding-figure',
+    review_id: null,
+    origin: 'figure',
+    source: { kind: 'figure', place: 'b2', figure: 'chart:0' },
+    severity: 'warn',
+    category: 'figure',
+    statement: 'The figure check rejected chart:0 in block b2: line 1: no msec',
+    remedy: null,
+    status: 'open',
+    revision: 1,
+    reflags: 0,
+    anchors: [{ block: 'b2', figure: 'chart:0', locator: { document: 'doc-x', revision: 2 } }],
+  };
+  const html = render(FindingCard, {
+    props: { projectId: 'p', sessionId: 's', finding: figure, changed: async () => {} },
+  }).body.replace(/\s+/g, ' ');
+  expect(html).toContain('Mechanical figure check');
+  expect(html).toContain('No reviewer model was used.');
+  expect(html).toContain("The figure check's statement");
+  expect(html).toContain('figure chart:0');
+  expect(html).toContain('an unavailable check does not resolve a finding');
+  expect(html).not.toContain('Raised by');
+  expect(html).not.toContain('Read mechanical evidence');
+});
+
 it('isolates mechanical preview selection and invalidation across a refreshed head/scope', async () => {
   const preview = new Preview();
   let older!: (value: string) => void, newer!: (value: string) => void;

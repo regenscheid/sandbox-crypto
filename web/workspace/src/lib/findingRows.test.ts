@@ -74,6 +74,12 @@ describe('the transcript', () => {
       ],
     });
   });
+  it("makes the figure check's notice a findings row too (FG-22)", () => {
+    const events = [event(1, 'notice', { source: 'figure', ids: ['finding-3-r1'] })];
+    expect(foldTranscript(chatEntries(events), events)).toMatchObject([
+      { kind: 'findings', seq: 1, findings: [{ finding: 'finding-3', revision: 1 }] },
+    ]);
+  });
   it('leaves a notice of another source as it was', () => {
     const events = [event(1, 'notice', { source: 'requests', ids: ['finding-1-r2'] })];
     expect(foldTranscript(chatEntries(events), events)).toEqual([]);
