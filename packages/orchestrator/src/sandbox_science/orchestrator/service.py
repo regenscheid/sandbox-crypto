@@ -58,7 +58,7 @@ from .looks import LOOK_FAILING_MAX, LOOK_RETRY, LOOK_RETRY_MAX, Looks
 from .model import GATEWAY_BUDGET
 from .projects import ProjectError, run_name
 from .questions import INTERRUPTED, Questions
-from .runstate import RunState, head_and_tail
+from .runstate import RESEARCH_STATE, RunState, head_and_tail
 from .tools import ToolOutcome
 
 _log = logging.getLogger(__name__)
@@ -73,8 +73,6 @@ MAX_WAIT: Final = 900.0
 """The longest wait between a session's failing runs."""
 MAX_FAILURES: Final = 5
 """Failed runs in a row after which a session's messages are held."""
-RESEARCH_STATE: Final = "research_state"
-"""Why a session's messages are held when its decisions do not fit its view (CM-45)."""
 
 
 class LogSink:
@@ -171,7 +169,7 @@ class RunService:
         self.marks: dict[tuple[str, str], tuple[tuple[int, int], tuple[Decided, ...]]] = {}
         """When each session's messages were held for its research state: the ledger's
         mark, and the session's current decisions, whose change queues again those that
-        no unfinished work waits for."""
+        no research work was offered (``RunState.lift``)."""
 
     async def serve(self) -> None:
         """Run until cancelled. The runs in progress then end ``interrupted``.
@@ -367,7 +365,10 @@ class RunService:
                 _log.info("session %s queued plan continuation %s", session, message)
 
     async def waiting_work(self) -> tuple[tuple[str, str], ...]:
-        """Enumerate eligible work without admitting or starting an agent loop."""
+        """Enumerate eligible work without admitting or starting an agent loop. A session
+        whose research waits for the model service starts no fresh run: what the user
+        writes meanwhile waits for the Resume that continues that research, whose
+        continuation answers it with the rest, oldest first (D100)."""
         waiting = set(await threaded(self.runs.waiting))
         for project, session, request in await threaded(self.annotations.waiting):
             if request not in self.held.get((project, session), ()):
@@ -383,9 +384,13 @@ class RunService:
         )
         now = self.clock.monotonic()
         return tuple(
-            key
-            for key in sorted(waiting & eligible)
-            if key not in self.active and self.waiting_until.get(key, now) <= now
+            [
+                key
+                for key in sorted(waiting & eligible)
+                if key not in self.active
+                and self.waiting_until.get(key, now) <= now
+                and not await threaded(self.runs.waits_for_model, *key)
+            ]
         )
 
     async def waiting_resumes(self) -> tuple[tuple[str, str, str], ...]:
@@ -660,11 +665,10 @@ class RunService:
             return
         self.marks.pop(key, None)
         self.held.pop(key, None)
-        # The changed prerequisite no longer calls for consolidation. Original durable
-        # work still needs explicit Resume: what it was offered stays held, for it alone.
-        count = await threaded(
-            self.runs.resume, project, session, reason=RESEARCH_STATE, clear_reason=True
-        )
+        # The changed prerequisite no longer calls for consolidation: what no research work
+        # was offered is queued again. What durable work was offered, unfinished or
+        # stopped, still waits for the user, held for that work alone.
+        count = await threaded(self.runs.lift, project, session, RESEARCH_STATE)
         _log.info("session %s: %d messages queued again for its research state", session, count)
 
     def _decided(self, project: str, session: str) -> tuple[Decided, ...]:

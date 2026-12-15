@@ -307,6 +307,7 @@ export interface ChatMessage {
   reason: string | null;
   offered: string | null;
   pins: Record<string, JsonValue>[];
+  release: "tree_resume" | "send_again" | null;
 }
 
 /** How many check-ins a scope recorded and how they went. */

@@ -6,11 +6,12 @@ The run service's records (docs/specs/run-service.md):
 - **Messages** (RS-4). The user writes a message to a session; it waits ``queued`` until
   a run delivers it, and is marked ``delivered`` with that run only after the run's
   record is saved (RS-9). A message ID makes a retried write safe. A run marks the
-  messages it offers, so what it saw is known without its events. A new message queues
-  the session's held messages again, except what a run of unfinished research work was
-  offered, which waits for the Resume of its tree (RS-12). While the run that holds the
-  session waits for the user's answer to a question, the user's own message is that
-  answer instead (``say``; PD-23).
+  messages it offers, so what it saw is known without its events. What a run of research
+  work was offered and did not answer, held, waits for the user's Resume, whether the
+  work is unfinished or stopped (RS-11, RS-12); a new message queues again only held
+  messages that no research work was offered. While the run that holds the session waits
+  for the user's answer to a question, the user's own message is that answer instead
+  (``say``; PD-23).
 - **The run lease** (RS-5). One run of a session at a time, from the command line or the
   service. A lease whose holder stops renewing it for ``lease_seconds`` has expired.
 - **Run events** (RS-13, RS-14). What a run did, appended as it happens, numbered from 1
@@ -198,6 +199,17 @@ PAGE: Final = 200
 """The most messages or events one read returns."""
 
 MessageState = Literal["queued", "delivered", "refused", "held"]
+Release = Literal["tree_resume", "send_again"]
+"""What sends a held message again (``ChatMessage.release``)."""
+SENT_AGAIN: Final = "sent_again"
+"""The reason of a held message the user sent again (``RunState.send_again``): a run
+receives it as the user's own message, never as one an earlier run left to finish."""
+DISCARDED: Final = "discarded"
+"""The reason of a held message the user discarded (``RunState.discard``)."""
+USER_STOP: Final = "user_stop"
+"""The reason of input the user's Stop held (``WorkRecords.stop_session``)."""
+RESEARCH_STATE: Final = "research_state"
+"""Why a session's messages are held when its decisions do not fit its view (CM-45)."""
 EventKind = Literal[
     "started",
     "user",
@@ -234,6 +246,12 @@ class ChatMessage(Contract):
     cancelled or interrupted run left held, the GUI shows from it."""
     pins: list[dict[str, JsonValue]] = Field(default_factory=list[dict[str, JsonValue]])
     """Its references to recorded files, pinned when it was written (figures, FG-7)."""
+    release: Release | None = None
+    """For a held message, what sends it again (RS-11, RS-12): ``tree_resume``, the
+    session's Resume, which continues the unfinished research it was offered to and
+    answers it there; ``send_again``, the user's Send again of this one message, or its
+    Discard: a Stop's hold, a hold no research work was offered, or one whose research the
+    session's Resume would not continue now. ``None`` for a message that is not held."""
 
     @property
     def platform(self) -> bool:
@@ -269,23 +287,63 @@ class DeadLease(Contract):
     holder: str
 
 
-_MESSAGE_COLUMNS: Final = (
-    "message_id, number, text, author, created_at, state, run, reason, offered, "
-    "(SELECT pins FROM chat_pins c WHERE c.project_id = session_messages.project_id AND "
-    "c.session_id = session_messages.session_id AND c.source = 'message' "
-    "AND c.key = session_messages.message_id)"
-)
 _OFFERED_WORK: Final = (
     "SELECT 1 FROM research_attempts a JOIN research_work w USING(project,session,work) "
     "WHERE a.project=m.project_id AND a.session=m.session_id AND a.run=m.offered"
 )
-"""The research work the message ``m`` was last offered to, by that run's attempt."""
+"""The research work the message ``m`` was last offered to, by that run's attempt. Held,
+such a message waits for the user, whether its work is unfinished or stopped (RS-11,
+RS-12): queued by anything else, a run already working could take it at its next model
+call, a paid replay of the work's input that no Resume asked for."""
 _UNFINISHED: Final = f"{_OFFERED_WORK} AND w.state NOT IN ('completed','stopped')"
-"""Whether the message ``m`` was offered to research work that has not finished: it stays
-with that work, held, until an explicit Resume of its tree claims it, and only that
-claim queues it again (``WorkRecords.claim``; RS-9, RS-12). Queued by anything else, a
-run already working could take it at its next model call, before a look held it again:
-a paid replay of the work's input that no Resume asked for."""
+"""Whether the message ``m`` was offered to research work that has not finished: only the
+claim of its tree's Resume queues it again (``WorkRecords.claim``)."""
+_CONSUMED: Final = (
+    "SELECT 1 FROM response_receipts r WHERE r.project=m.project_id "
+    "AND r.session=m.session_id AND r.source='messages' AND r.notice=m.message_id"
+)
+"""Whether a model response consumed the message ``m``: reconciliation delivers it, and
+nothing queues it again (the claim of a tree's Resume leaves it too)."""
+_NEXT_ROOT: Final = (
+    "coalesce((SELECT q.root FROM research_resumes q WHERE q.project=m.project_id "
+    "AND q.session=m.session_id AND q.status IN ('queued','running') LIMIT 1),"
+    "(SELECT n.work FROM research_work n WHERE n.project=m.project_id "
+    "AND n.session=m.session_id AND n.parent IS NULL "
+    "AND n.state IN ('paused','blocked','waiting') ORDER BY n.work DESC LIMIT 1))"
+)
+"""The root the session's Resume continues now: a queued or running Resume's, or else the
+newest unfinished root's, as ``WorkRecords.request`` picks it."""
+_RESUMED: Final = (
+    f"{_UNFINISHED} AND w.root={_NEXT_ROOT} AND (coalesce((SELECT q.status "  # noqa: S608 - fixed fragments
+    "FROM research_resumes q WHERE q.project=w.project AND q.session=w.session "
+    "AND q.root=w.root ORDER BY q.created DESC,q.request DESC LIMIT 1),'')!='blocked' "
+    "OR EXISTS (SELECT 1 FROM research_work r WHERE r.project=w.project "
+    "AND r.session=w.session AND r.root=w.root AND r.state IN ('paused','blocked') "
+    f"AND r.reason GLOB '{UNAVAILABLE}:*'))"
+)
+"""Whether the session's Resume would send the held message ``m`` now: its research is
+unfinished, the Resume continues that tree next, and the tree's latest Resume did not end
+blocked (its blueprint lost, its model alias changed, an effect no adapter reconciles),
+unless the tree waits for the model service, which the next Resume tries again."""
+_RELEASE: Final = (
+    "CASE WHEN m.state!='held' THEN NULL "
+    f"WHEN EXISTS ({_RESUMED}) THEN 'tree_resume' ELSE 'send_again' END"
+)
+"""What sends the held message ``m`` again (``ChatMessage.release``)."""
+_MESSAGE_COLUMNS: Final = (
+    "m.message_id, m.number, m.text, m.author, m.created_at, m.state, m.run, m.reason, "  # noqa: S608 - fixed fragments
+    "m.offered, (SELECT pins FROM chat_pins c WHERE c.project_id = m.project_id AND "
+    "c.session_id = m.session_id AND c.source = 'message' AND c.key = m.message_id), "
+    f"{_RELEASE}"
+)
+_FRESH: Final = (
+    f"NOT EXISTS ({_OFFERED_WORK}) AND NOT EXISTS ({_CONSUMED}) "
+    f"AND coalesce(m.reason,'') NOT IN ('{RESEARCH_STATE}','{USER_STOP}')"
+)
+"""Whether the held message ``m`` goes with the user's next message: no research work was
+offered it, no response consumed it, and neither a research-state hold, which waits for the
+session's decisions to change (CM-45), nor a Stop's holds it (RS-11). What is left is a
+hold from before durable work, or input no run saw, such as a failing session's."""
 
 
 class RunState:
@@ -427,15 +485,15 @@ class RunState:
         """The session's messages after the ``number`` ``after``, oldest first."""
         limit = max(1, min(limit, PAGE))
         query = (
-            f"SELECT {_MESSAGE_COLUMNS} FROM session_messages "  # noqa: S608
-            "WHERE project_id = ? AND session_id = ? AND number > ?"
+            f"SELECT {_MESSAGE_COLUMNS} FROM session_messages AS m "  # noqa: S608
+            "WHERE m.project_id = ? AND m.session_id = ? AND m.number > ?"
         )
         parameters: tuple[object, ...] = (project, session, after)
         if state is not None:
-            query += " AND state = ?"
+            query += " AND m.state = ?"
             parameters += (state,)
         with self.control.read() as tx:
-            rows = tx.sql.execute(query + " ORDER BY number LIMIT ?", (*parameters, limit))
+            rows = tx.sql.execute(query + " ORDER BY m.number LIMIT ?", (*parameters, limit))
             return [_message(row) for row in rows.fetchall()]
 
     def offer(self, project: str, session: str, ids: list[str], run: str) -> None:
@@ -481,45 +539,117 @@ class RunState:
         self._set_state(project, session, ids, "refused", reason)
 
     def hold(self, project: str, session: str, ids: list[str], reason: str | None = None) -> None:
-        """Hold queued messages until the user resumes (RS-12), such as those an
-        interrupted run saw, or a failing session's. One that no unfinished research work
+        """Hold queued messages until the user resumes (RS-11, RS-12), such as those an
+        interrupted or stopped run saw, or a failing session's. One that no research work
         was offered also goes with the user's next message."""
         self._set_state(project, session, ids, "held", reason)
 
-    def resume(
-        self,
-        project: str,
-        session: str,
-        *,
-        reason: str | None = None,
-        clear_reason: bool = False,
-    ) -> int:
-        """Queue the session's held messages again, or only those held for ``reason``;
-        how many. Clear the old reason only when its prerequisite has changed.
-
-        This does not authorize continuing durable work: what a run of unfinished research
-        work was offered stays held, for the explicit Resume of its tree, whose claim
-        queues it (RS-12). With ``clear_reason``, such a message is held for its work
-        alone from then on, with the reason reconciliation would give it.
-        """
+    def resume(self, project: str, session: str) -> int:
+        """The user's Resume where no research tree waits for one (the workspace's
+        fallback, RS-12): queue the session's held messages again; how many. What a run of
+        unfinished research work was offered stays held: only the claim of its tree's
+        Resume queues it. Besides a message's own Send again, this is the way back for a
+        stopped tree's held input, which no tree's Resume claims and a new message leaves
+        held (RS-11); a research-state hold queued so starts no consolidation run."""
         now = self._now().isoformat()
         with self.control.write() as tx:
             _session(tx.sql, project, session)
-            if clear_reason:
-                tx.sql.execute(
-                    "UPDATE session_messages AS m SET updated_at=?,reason=CASE WHEN EXISTS "  # noqa: S608 - fixed fragments
-                    f"({_OFFERED_WORK} AND w.reason GLOB ?) THEN ? ELSE 'interrupted' END "
-                    "WHERE m.project_id=? AND m.session_id=? AND m.state='held' "
-                    f"AND (? IS NULL OR m.reason=?) AND EXISTS ({_UNFINISHED})",
-                    (now, f"{UNAVAILABLE}:*", UNAVAILABLE, project, session, reason, reason),
-                )
             return tx.sql.execute(
-                "UPDATE session_messages AS m SET state='queued',updated_at=?,"  # noqa: S608 - fixed fragments
-                "reason=CASE WHEN ? THEN NULL ELSE m.reason END "
+                "UPDATE session_messages AS m SET state='queued',updated_at=? "  # noqa: S608 - fixed fragments
                 "WHERE m.project_id=? AND m.session_id=? AND m.state='held' "
-                f"AND (? IS NULL OR m.reason=?) AND NOT EXISTS ({_UNFINISHED})",
-                (now, clear_reason, project, session, reason, reason),
+                f"AND NOT EXISTS ({_UNFINISHED}) AND NOT EXISTS ({_CONSUMED})",
+                (now, project, session),
             ).rowcount
+
+    def lift(self, project: str, session: str, reason: str) -> int:
+        """The prerequisite of the session's messages held for ``reason`` has changed, as
+        the research state's does when the session's decisions change (CM-45); how many are
+        queued again. As a new message does, this queues again only those no research work
+        was offered. The others still wait for the user's Resume, held for their work alone
+        from now on, with the reason reconciliation gives unfinished work's input, or none
+        for a stopped tree's, as a Stop holds it."""
+        now = self._now().isoformat()
+        with self.control.write() as tx:
+            _session(tx.sql, project, session)
+            tx.sql.execute(
+                "UPDATE session_messages AS m SET updated_at=?,reason=CASE WHEN EXISTS "  # noqa: S608 - fixed fragments
+                f"({_OFFERED_WORK} AND w.reason GLOB ?) THEN ? WHEN EXISTS ({_UNFINISHED}) "
+                "THEN 'interrupted' END WHERE m.project_id=? AND m.session_id=? "
+                f"AND m.state='held' AND m.reason=? AND EXISTS ({_OFFERED_WORK})",
+                (now, f"{UNAVAILABLE}:*", UNAVAILABLE, project, session, reason),
+            )
+            return tx.sql.execute(
+                "UPDATE session_messages AS m SET state='queued',reason=NULL,updated_at=? "  # noqa: S608 - fixed fragments
+                "WHERE m.project_id=? AND m.session_id=? AND m.state='held' AND m.reason=? "
+                f"AND NOT EXISTS ({_OFFERED_WORK})",
+                (now, project, session, reason),
+            ).rowcount
+
+    def send_again(self, project: str, session: str, message_id: str) -> ChatMessage:
+        """The user's Send again of a held message that the session's Resume would not
+        send now (``release`` ``send_again``): queued once more, as fresh input no longer
+        attached to the work it was offered to, which a run receives as the user's own
+        message rather than as one an earlier run left to finish (``SENT_AGAIN``). One that
+        the Resume sends (``tree_resume``) is refused: Resume continues its research and
+        answers it there. Asked again, the message is returned as it is."""
+        return self._settle(project, session, message_id, "queued", SENT_AGAIN)
+
+    def discard(self, project: str, session: str, message_id: str) -> ChatMessage:
+        """The user's Discard of a held message that the session's Resume would not send
+        now: refused, ``discarded``, so that nothing sends it again. One the Resume sends
+        is refused, as for ``send_again``. Asked again, the message is returned as it is."""
+        return self._settle(project, session, message_id, "refused", DISCARDED)
+
+    def _settle(
+        self,
+        project: str,
+        session: str,
+        message_id: str,
+        state: Literal["queued", "refused"],
+        reason: str,
+    ) -> ChatMessage:
+        now = self._now().isoformat()
+        with self.control.write() as tx:
+            db = tx.sql
+            _session(db, project, session)
+            row = _row(db, message_id)
+            if row is None or tuple(row[-2:]) != (project, session):
+                raise ControlError(NOT_FOUND, f"session {session!r} has no message {message_id!r}")
+            found = _message(row)
+            if found.state != "held":
+                if found.reason == reason:
+                    return found  # done already: a retried request
+                raise ControlError(CONFLICT, f"message {message_id!r} is not held")
+            if found.release == "tree_resume":
+                raise ControlError(
+                    CONFLICT,
+                    "Resume sends this message: it continues the research it was offered to",
+                    {"reason": "tree_resume"},
+                )
+            db.execute(
+                "UPDATE session_messages SET state=?,reason=?,updated_at=?,offered=CASE "
+                "WHEN ?='queued' THEN NULL ELSE offered END WHERE message_id=? AND state='held'",
+                (state, reason, now, state, message_id),
+            )
+            settled = _row(db, message_id)
+            assert settled is not None  # noqa: S101 - written in this transaction
+            return _message(settled)
+
+    def waits_for_model(self, project: str, session: str) -> bool:
+        """Whether the research the session's Resume continues next stopped because the
+        model service could not be reached (D100). Fresh input then waits for that Resume,
+        whose continuation answers it with the rest, oldest first, rather than start a run
+        that would fail the same way and hold it for a tree of its own."""
+        with self.control.read() as tx:
+            found = tx.sql.execute(
+                "SELECT 1 FROM research_work w WHERE w.project=? AND w.session=? "
+                "AND w.state IN ('paused','blocked') AND w.reason GLOB ? AND w.root=("
+                "SELECT n.work FROM research_work n WHERE n.project=w.project "
+                "AND n.session=w.session AND n.parent IS NULL "
+                "AND n.state IN ('paused','blocked','waiting') ORDER BY n.work DESC LIMIT 1)",
+                (project, session, f"{UNAVAILABLE}:*"),
+            ).fetchone()
+        return found is not None
 
     def held_for(self, reason: str) -> list[tuple[str, str]]:
         """Every session with messages held for ``reason``, as (project, session)."""
@@ -1251,16 +1381,21 @@ def _found(
 ) -> ChatMessage | None:
     """The message written under ``message_id`` already; with other text, or for
     another session, a conflict."""
-    found = db.execute(
-        f"SELECT {_MESSAGE_COLUMNS}, project_id, session_id FROM session_messages "  # noqa: S608
-        "WHERE message_id = ?",
-        (message_id,),
-    ).fetchone()
+    found = _row(db, message_id)
     if found is None:
         return None
     if tuple(found[-2:]) != (project, session) or found[2] != text:
         raise ControlError(CONFLICT, f"message {message_id!r} was written with other content")
     return _message(found)
+
+
+def _row(db: sqlite3.Connection, message_id: str) -> tuple[object, ...] | None:
+    """The message ``message_id`` as ``_message`` reads it, then its project and session."""
+    return db.execute(
+        f"SELECT {_MESSAGE_COLUMNS}, m.project_id, m.session_id FROM session_messages AS m "  # noqa: S608
+        "WHERE m.message_id = ?",
+        (message_id,),
+    ).fetchone()
 
 
 def _queue(
@@ -1281,15 +1416,14 @@ def _queue(
     except sqlite3.IntegrityError as error:
         raise ControlError(INVALID_REQUEST, f"the message is refused: {error}") from None
     pinned = _pin_chat(db, project, session, "message", message_id, text)
-    # Fresh input is eligible on its own (RS-12). Held input goes with it only where no
-    # unfinished work waits for it: a hold from before durable work, or a stopped tree's,
-    # which nothing else would send. What unfinished work was offered stays held for the
-    # Resume of its tree, in this same write: queued, even until the service's next look,
-    # a run already working would take it at its next model call.
+    # Fresh input is eligible on its own (RS-12). Held input goes with it only where it is
+    # fresh too (``_FRESH``). What a run was offered stays held for the user, whether its
+    # work is unfinished or stopped (RS-11), and so do a Stop's and a research-state hold,
+    # in this same write: queued, even until the service's next look, a run already
+    # working would take it at its next model call.
     db.execute(
         "UPDATE session_messages AS m SET state='queued',updated_at=? "  # noqa: S608 - fixed fragments
-        "WHERE m.project_id=? AND m.session_id=? AND m.state='held' "
-        f"AND NOT EXISTS ({_UNFINISHED})",
+        f"WHERE m.project_id=? AND m.session_id=? AND m.state='held' AND {_FRESH}",
         (now, project, session),
     )
     return ChatMessage(
@@ -1349,6 +1483,7 @@ def _message(row: tuple[object, ...]) -> ChatMessage:
             "reason": reason,
             "offered": offered,
             "pins": json.loads(cast(str, pins)) if pins else [],
+            "release": row[10],
         }
     )
 

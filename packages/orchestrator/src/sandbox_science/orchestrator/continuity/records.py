@@ -19,6 +19,7 @@ from sandbox_science.orchestrator.control.guard import guarded
 from sandbox_science.orchestrator.documents import DocumentStore
 from sandbox_science.orchestrator.notices import PLATFORM_AUTHORS
 from sandbox_science.orchestrator.projects import RunName, RunRecord, run_id_of, run_name
+from sandbox_science.orchestrator.runstate import USER_STOP
 
 from .effort import EffortAudit, ResumeEffort, read_override
 from .outage import unavailable_of, unavailable_reason
@@ -748,8 +749,10 @@ class WorkRecords:
         tree of a Resume that is queued or running, is stopped where unfinished, so that
         automatic recovery neither starts it nor waits to. Input that a run was offered
         and that waits to be tried again, and the platform's own queued input, is held
-        for the user. A stopped tree stays stopped; the user's Resume, or a new message,
-        sends the held input again."""
+        for the user (``user_stop``). A stopped tree stays stopped, and so does its held
+        input (the owner's decision of 2026-12-15): a new message is answered on its own,
+        and only the user sends that input again, by the session's Resume once no
+        unfinished research waits for one, or by the message's own Send again."""
         now = self.clock.now()
         with self.control.write() as tx:
             db = tx.sql
@@ -798,10 +801,16 @@ class WorkRecords:
                 # A statement that begins with WITH has no row count in sqlite3.
                 stopped += int(db.execute("SELECT changes()").fetchone()[0])
             held = db.execute(
-                "UPDATE session_messages SET state='held',reason=NULL,updated_at=? "
+                "UPDATE session_messages SET state='held',reason=?,updated_at=? "
                 "WHERE project_id=? AND session_id=? AND state='queued' "
                 "AND (offered IS NOT NULL OR author IN (SELECT value FROM json_each(?)))",
-                (now.isoformat(), project, session, json.dumps(sorted(PLATFORM_AUTHORS))),
+                (
+                    USER_STOP,
+                    now.isoformat(),
+                    project,
+                    session,
+                    json.dumps(sorted(PLATFORM_AUTHORS)),
+                ),
             ).rowcount
         return SessionStop(
             cancelled=str(lease[0]) if lease is not None else None,

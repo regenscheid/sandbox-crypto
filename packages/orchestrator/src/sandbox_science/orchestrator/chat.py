@@ -56,6 +56,7 @@ from .run_timing import TIMING_KEYS
 from .runstate import (
     MAX_EVENT_BYTES,
     PAGE,
+    SENT_AGAIN,
     ChatMessage,
     EventKind,
     RunState,
@@ -363,12 +364,13 @@ def _notice(message: ChatMessage, shown: Mapping[str, str]) -> Notice:
     """A queued message as a run receives it: the user's own words, or the platform's
     notice when the platform wrote it, never the user's (CM-49). A message of the user's
     the view already holds, as one an interrupted run received, is named, not repeated
-    (CM-29a, RS-12); its delivery is acknowledged all the same."""
+    (CM-29a, RS-12); its delivery is acknowledged all the same. One the user sent again
+    (``SENT_AGAIN``) is their message once more, in their own words, not one to finish."""
     ids = (message.message_id,)
     if message.platform:
         payload = {"message_id": message.message_id, "author": message.author}
         return Notice(SOURCE, ids, PLATFORM_INPUT.text, {**payload, "text": message.text})
-    if message.message_id in shown:
+    if message.message_id in shown and message.reason != SENT_AGAIN:
         return Notice(SOURCE, ids, REDELIVERED.text, shown[message.message_id])
     return Notice(SOURCE, ids, message.text, None, user=True)
 

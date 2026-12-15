@@ -20,8 +20,17 @@ The workspace writes and reads the run service's records in the control store
   the session and the service is running, the listing also says what the worker's record
   of the session's environment is, since the first run of a project waits for its sandbox
   to be made (``creating``), which takes a minute or more.
-- ``POST …/sessions/{session}/resume`` with ``{}`` resumes unfinished research work,
-  or queues legacy held messages again (RS-12). Optional ``root`` selects its tree;
+- ``POST …/sessions/{session}/messages/{message}/resend`` with ``{}`` sends a held message
+  again, once, as fresh input: the user's message once more, not one to finish.
+  ``…/discard`` with ``{}`` drops it instead, so that nothing sends it. Each is for a held
+  message that the session's Resume would not send now (``release`` ``send_again``: a
+  Stop's hold, a hold no research work was offered, or one whose research the Resume would
+  not continue now); one the Resume sends (``tree_resume``) is refused, a conflict with the
+  reason ``tree_resume``. Asking again answers the message as it is (RS-11, RS-12).
+- ``POST …/sessions/{session}/resume`` with ``{}`` resumes unfinished research work, or,
+  when none waits, queues the held messages again, a stopped tree's among them, but never
+  what unfinished work was offered, which only its tree's Resume sends (RS-12). Optional
+  ``root`` selects its tree;
   ``reasoning_effort`` plus an explicit operator ``reason`` audits effort changes, with the
   request's user as their operator, for new attempts only, preserving aliases, API kinds
   and original blueprints.
@@ -31,8 +40,9 @@ The workspace writes and reads the run service's records in the control store
   ends its retries (D100, the owner's decision of 2026-12-15): it cancels the run that
   holds the session, blocks a queued Resume, the user's or automatic recovery's, and stops
   the current unfinished tree, so that no automatic retry starts it again, whether one is
-  queued or waits for its backoff. Input waiting to be retried is held for the user. The
-  answer says what it did (``SessionStop``).
+  queued or waits for its backoff. Input waiting to be retried is held for the user, and
+  only the user sends it again: a new message is answered on its own (RS-11). The answer
+  says what it did (``SessionStop``).
 - ``GET …/sessions/{session}/runs/{run}/events?after=N&limit=M`` reads a run's events by
   cursor, with the run's state: ``active`` while it holds the session, ``ended`` once its
   ``stopped`` event is written, and ``interrupted`` otherwise (RS-12).
@@ -133,6 +143,8 @@ def add_routes(app: web.Application) -> None:
     recovery_controls.add_routes(app)
     app.router.add_get(PATH + "/messages", listed)
     app.router.add_post(PATH + "/messages", post)
+    app.router.add_post(PATH + "/messages/{message}/resend", resend)
+    app.router.add_post(PATH + "/messages/{message}/discard", discard)
     app.router.add_get(PATH + "/runs/{run}/events", events)
     app.router.add_post(PATH + "/resume", resume)
     app.router.add_post(PATH + "/runs/{run}/cancel", cancel)
@@ -218,6 +230,33 @@ async def post(request: web.Request) -> web.Response:
             question=found if isinstance(found, Question) else None,
             run=state.lease(project, session),
         )
+        return dumps(written.model_dump(mode="json"))
+
+    return json_answer(await asyncio.to_thread(write))
+
+
+async def resend(request: web.Request) -> web.Response:
+    """The user's Send again of a held message (RS-11, RS-12)."""
+    return await _settle(request, "resend")
+
+
+async def discard(request: web.Request) -> web.Response:
+    """The user's Discard of a held message (RS-11, RS-12)."""
+    return await _settle(request, "discard")
+
+
+async def _settle(request: web.Request, action: Literal["resend", "discard"]) -> web.Response:
+    project, session = _scope(request)
+    message_id = identifier(request, "message")
+    await _empty(request, action)
+    context = request.app[CONTEXT]
+
+    def write() -> str:
+        session_record(context.projects, project, session)
+        state = RunState(context.writer)
+        settle = state.send_again if action == "resend" else state.discard
+        found = settle(project, session, message_id)
+        written = MessageAnswer(message=found, run=state.lease(project, session))
         return dumps(written.model_dump(mode="json"))
 
     return json_answer(await asyncio.to_thread(write))
