@@ -614,7 +614,7 @@ def create_app(
         app[ADMIN_GROUP] = forward_auth.settings.admin_group
     if skills_metadata is not None:
         app[skills.METADATA] = skills_metadata
-    app[managed.SOURCE_SCHEMES] = tuple(source_schemes)
+    app[managed.SOURCE_SCHEMES] = cast(tuple[managed.Scheme, ...], tuple(source_schemes))
     listings = mcp_listings
     if listings is None and callable(getattr(job_worker, "mcp_listings", None)):
         listings = cast(mcp_services.ListingSource, job_worker)

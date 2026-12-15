@@ -104,7 +104,7 @@ _RECORD_FIELDS: Final = frozenset(Server.model_fields) | frozenset(Source.model_
 Scheme = Literal["https", "ssh"]
 SCHEMES: Final[tuple[Scheme, ...]] = ("https", "ssh")
 """The origins a host's fetch owner fetches (``managed.owner``): https and SSH."""
-SOURCE_SCHEMES: Final = web.AppKey("managed_source_schemes", tuple)
+SOURCE_SCHEMES: Final[web.AppKey[tuple[Scheme, ...]]] = web.AppKey("managed_source_schemes")
 """The origins this deployment's fetch owner fetches (serve's ``--source-schemes``): a
 host's, https and SSH; the runtime manager's fetch sandboxes in Kubernetes, https alone."""
 
@@ -454,7 +454,7 @@ async def overview(request: web.Request) -> web.Response:
         read = await config.checks.status()
     context = request.app[CONTEXT]
     group = request.app.get(ADMIN_GROUP)
-    schemes = cast(tuple[Scheme, ...], request.app.get(SOURCE_SCHEMES, SCHEMES))
+    schemes = request.app.get(SOURCE_SCHEMES, SCHEMES)
     return await json_response(
         request, lambda: _overview(context.documents, context.projects, read, group, schemes)
     )
