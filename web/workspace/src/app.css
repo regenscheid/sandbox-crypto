@@ -2694,3 +2694,9 @@ a.button-link:hover {
   min-height: 26px;
   font-size: 12px;
 }
+/* A credential value's field (SecretField.svelte): masked as it is typed, no password
+   field, which a password manager would offer to keep. */
+.secret-field {
+  -webkit-text-security: disc;
+  letter-spacing: 0.05em;
+}

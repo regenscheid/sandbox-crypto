@@ -215,9 +215,12 @@ export interface Chosen {
 }
 
 /**
- * `values` sealed to `key` for `bound` (MC-19). The key's point must be a P-256 point, its
- * ID the one its point gives, and its deployment the bound's; refused otherwise, as a
- * served key that disagrees with itself is not to be trusted.
+ * `values` sealed to `key` for `bound` (MC-19). The key's point must be a P-256 point and
+ * its ID the one its point gives; refused otherwise, as a served key that disagrees with
+ * itself is not to be trusted. The deployment sealed for is the bound's, which the page
+ * takes from the key: it knows no deployment of its own to check the key against, so
+ * trusting the key is trusting the workspace that serves it and the page (MC-19,
+ * docs/THREAT-MODEL.md). The registrar opens only an envelope bound to its own.
  */
 export async function seal(
   key: SealingKey,
@@ -232,8 +235,6 @@ export async function seal(
   const id = await keyId(key);
   if (key.id !== undefined && key.id !== id)
     throw new SealingError("the sealing key's ID is not the one its point gives");
-  if (key.deployment !== bound.deployment)
-    throw new SealingError(`the key is ${key.deployment}'s, not ${bound.deployment}'s`);
   checkedBound(bound);
   checkedValues(values, keysOf(bound));
   let recipient: CryptoKey;

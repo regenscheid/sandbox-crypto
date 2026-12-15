@@ -25,6 +25,16 @@ export function adminBlock(): string | null {
     : 'Only the workspace’s admins can do this.';
 }
 
+/** Why the managed connectors and skills are not this user's to change (MC-42); null when
+ * they are: an admin's, and without an admin group the operator's login link's alone,
+ * since every user Authentik admits would be an admin then (D104 as amended). */
+export function managedBlock(): string | null {
+  const found = viewer.current;
+  if (found !== null && found.login !== 'token' && !found.admin_group)
+    return 'Changing these needs an admin group, which this workspace has not: without one every user signed in through Authentik would be an admin. The operator names one, or makes the change with the CLI or the login link.';
+  return adminBlock();
+}
+
 /** The name the page shows for the session. */
 export function viewerName(found: Viewer): string {
   return found.login === 'token' ? 'operator (login link)' : found.user;

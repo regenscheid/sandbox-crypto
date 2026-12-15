@@ -4,8 +4,10 @@
 // otherwise, who moves each on, the summary's counts, every approval with its change, the
 // entry as YAML a policy takes, and the revision a change names.
 import { describe, expect, it } from 'vitest';
+import { ApiError } from './http';
 import {
   approvals,
+  approvalsUnknown,
   assignmentState,
   countText,
   credentialLine,
@@ -15,10 +17,13 @@ import {
   fetchLine,
   fileBlock,
   licenseLine,
+  looksSecret,
   passLine,
   readOverview,
+  revisionLine,
   serverState,
   slots,
+  stale,
   stateWords,
   summary,
 } from './managed';
@@ -221,5 +226,62 @@ describe('fetches, licenses, slots and events', () => {
         detail: { project: 'p1', revision: 'c'.repeat(40) },
       }),
     ).toBe(`project p1 · revision ${'c'.repeat(12)}`);
+  });
+});
+
+describe('the review of M6', () => {
+  it('tells a revision the record moved past from any other refusal', () => {
+    // MC-3: the store names the revision a record is at when it refuses a stale one.
+    expect(
+      stale(new ApiError(409, 'conflict', 'server notes is at revision 3, not 2', { revision: 3 })),
+    ).toBe(true);
+    expect(stale(new ApiError(409, 'conflict', 'source pack is pinned in p1'))).toBe(false);
+    expect(stale(new ApiError(404, 'not_found', 'there is no server notes', { revision: 3 }))).toBe(
+      false,
+    );
+    expect(stale(new Error('conflict'))).toBe(false);
+  });
+
+  it('says what waits for the operator is not known while control’s status is not read', () => {
+    const read = managedOverview();
+    expect(approvalsUnknown(read)).toBeNull();
+    const unread = { ...read, status_unavailable: 'control did not answer' };
+    expect(approvalsUnknown(unread)).toBe(
+      'What the servers wait for the operator to approve is not known here: control did not answer.',
+    );
+  });
+
+  it('names a waiting source’s host through visible(), and only an https or SSH one', () => {
+    const found = managedOverview();
+    const site = found.sources[1]!;
+    const hidden = { ...site, host: 'git.example.org\u202e' };
+    const [, waiting] = approvals({ ...found, sources: [found.sources[0]!, hidden] });
+    expect(waiting!.words.detail).toContain('git.example.org⟦U+202E⟧');
+    expect(waiting!.words.detail).toContain('Only https and SSH origins are fetched');
+    // An origin with no host a fetch owner fetches from waits for no approval of the operator.
+    const plain = { ...site, origin: 'http://git.example.org/site/pack.git', host: null };
+    const read = { ...found, sources: [found.sources[0]!, plain] };
+    expect(approvals(read).map((item) => item.words.key)).toEqual(['awaiting_policy']);
+    expect(fetchLine(plain.fetches[0]!, null)).toBe(
+      'Not fetched: its origin is not an https or SSH URL, the only ones fetched. An admin changes its origin.',
+    );
+    expect(summary(read).map(countText)).toContain('1 origin not fetched');
+  });
+
+  it('says where a fetched revision came from, first when it is another origin', () => {
+    const [revision] = managedOverview().sources[0]!.revisions;
+    expect(revisionLine(revision!)).toMatch(
+      /^c{12} · .+ · 2 skills · from https:\/\/github\.com\/owner\/pack at main$/,
+    );
+    const elsewhere = { ...revision!, other_origin: true, origin: 'old.zip', ref: null };
+    expect(revisionLine(elsewhere)).toMatch(/ · from another origin, old\.zip$/);
+  });
+
+  it('tells a header name or a key that looks like a pasted value', () => {
+    for (const name of ['Authorization', 'CF-Access-Client-Id', 'NOTES_TOKEN', 'X-Api-Key'])
+      expect(looksSecret(name)).toBe(false);
+    for (const name of ['0123456789abcdef0123456789abcdef', 'ghp1aB2cD3eF4gH5iJ6kL7mN8oP9'])
+      expect(looksSecret(name)).toBe(true);
+    expect(looksSecret('abcdefghijklmnopqrstuvwxyz')).toBe(false); // letters alone: a name
   });
 });

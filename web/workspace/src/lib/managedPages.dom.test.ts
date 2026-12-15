@@ -12,7 +12,7 @@ import ManagedPage from '../views/ManagedPage.svelte';
 import ProjectServers from '../views/ProjectServers.svelte';
 import SkillsPage from '../views/SkillsPage.svelte';
 import type { ManagedOverview, Viewer } from './api-types';
-import { managedOverview } from './managedTesting';
+import { managedOverview, meta } from './managedTesting';
 import fixture from './sealing.fixtures.json';
 import { associatedData, type Bound, decoded, type Envelope } from './sealing';
 import { setViewer } from './viewer.svelte';
@@ -120,6 +120,44 @@ function serve(overview: ManagedOverview, more: Record<string, unknown> = {}): S
   return sent;
 }
 
+type Answer = (body: Record<string, unknown>) => unknown;
+
+/** The workspace whose records change once read: the page's first read answers `first`,
+ * each later one `later`. A write's answer is its route's, from the body sent; null is the
+ * store's conflict of a revision the record moved past (MC-3). */
+function serveMoving(
+  first: ManagedOverview,
+  later: ManagedOverview,
+  answers: Record<string, Answer>,
+): Sent[] {
+  const sent: Sent[] = [];
+  let reads = 0;
+  vi.stubGlobal('innerWidth', 1400);
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (url: string, options?: RequestInit) => {
+      const method = options?.method ?? 'GET';
+      const body = String(options?.body ?? '');
+      sent.push({ method, url, body });
+      const path = url.replace(/^\/api\/v0/, '').replace(/\?.*$/, '');
+      if (path === '/managed') return new Response(JSON.stringify(reads++ ? later : first));
+      if (path === '/managed/events')
+        return new Response(JSON.stringify({ events: [], next_before: null }));
+      const answer = answers[path];
+      if (answer) {
+        const made = answer(body ? (JSON.parse(body) as Record<string, unknown>) : {});
+        if (made !== null) return new Response(JSON.stringify(made));
+        const conflict = { kind: 'conflict', message: 'it is at revision 2: read it again' };
+        return new Response(JSON.stringify({ error: { ...conflict, details: { revision: 2 } } }), {
+          status: 409,
+        });
+      }
+      return new Response(JSON.stringify({ kind: 'server', name: 'x', meta: meta(9), note: null }));
+    }),
+  );
+  return sent;
+}
+
 function type(input: HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement, value: string) {
   if (input instanceof HTMLSelectElement) {
     // A bound select reads its selected option.
@@ -170,12 +208,39 @@ describe('Settings → Connectors & skills', () => {
     serve({ ...managedOverview(), admin_group: null, app_credentials: false });
     const target = place(ManagedPage);
     await settle();
-    expect(target.textContent).toContain('This workspace has no admin group');
+    const notice = target.querySelector('.notice')!.textContent!.replace(/\s+/g, ' ');
+    expect(notice).toContain('This workspace has no admin group');
+    expect(notice).toContain("only the operator's own login (the login link)");
+    expect(notice).not.toContain('read-only');
     const rotate = button(card(target, 'Server notes'), 'Rotate credential');
     expect(rotate.disabled).toBe(true);
     expect(rotate.title).toContain('needs an admin group');
-    // Everything else is every user's then (D104).
+    // The operator's login link changes the rest (D104 as amended for MC-42).
     expect(button(target, 'Add server').disabled).toBe(false);
+  });
+
+  it('refuses every change to a user Authentik admits while no admin group is set', async () => {
+    // Without an admin group every such user is an admin (D104): the page says why each
+    // control is disabled, as the routes refuse them (review of M6).
+    setViewer({ user: 'bob', login: 'forward', admin: true, admin_group: null });
+    serve({ ...managedOverview(), admin_group: null, app_credentials: false });
+    const target = place(ManagedPage);
+    await settle();
+    const notice = target.querySelector('.notice')!.textContent!.replace(/\s+/g, ' ');
+    expect(notice).toContain("only the operator's own login (the login link)");
+    expect(notice).toContain('you see them read-only');
+    for (const label of ['Add server', 'Add source']) {
+      expect(button(target, label).disabled).toBe(true);
+      expect(button(target, label).title).toContain('needs an admin group');
+    }
+    const notes = card(target, 'Server notes');
+    for (const label of ['Edit', 'Disable', 'Remove']) {
+      expect(button(notes, label).disabled).toBe(true);
+      expect(button(notes, label).title).toContain('needs an admin group');
+    }
+    const projects = target.querySelector<HTMLElement>('#managed-projects')!;
+    expect(button(projects, 'Make connector project').disabled).toBe(true);
+    expect(button(card(target, 'Source pack'), 'Fetch').disabled).toBe(true);
   });
 
   it('lets an admin add a server and seal its credential, the value never sent', async () => {
@@ -185,7 +250,8 @@ describe('Settings → Connectors & skills', () => {
     await settle();
     button(target, 'Add server').click();
     flushSync();
-    const form = target.querySelector<HTMLFormElement>('.server-form')!;
+    const panel = target.querySelector<HTMLElement>('.server-form')!;
+    const form = panel.querySelector('form')!;
     const fields = form.querySelectorAll<HTMLInputElement>('input');
     type(fields[0]!, 'lab');
     type(fields[1]!, 'https://lab.example.test/mcp');
@@ -193,8 +259,15 @@ describe('Settings → Connectors & skills', () => {
     type(form.querySelector<HTMLInputElement>('input[aria-label="Header"]')!, 'X-Lab-Key');
     type(form.querySelector<HTMLInputElement>('input[aria-label="Provider key"]')!, 'LAB_TOKEN');
     await settle();
-    const secret = form.querySelector<HTMLInputElement>('input[type="password"]')!;
+    // No password field, and in no form: no password manager offers to keep the value.
+    expect(panel.querySelector('input[type="password"]')).toBeNull();
+    const secret = panel.querySelector<HTMLInputElement>('input.secret-field')!;
+    expect(secret.type).toBe('text');
+    expect(secret.closest('form')).toBeNull();
     expect(secret.autocomplete).toBe('off');
+    for (const name of ['data-1p-ignore', 'data-lpignore', 'data-bwignore'])
+      expect(secret.hasAttribute(name)).toBe(true);
+    expect(secret.hasAttribute('maxlength')).toBe(false);
     type(secret, VALUE);
     form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
     await settle();
@@ -254,6 +327,207 @@ describe('Settings → Connectors & skills', () => {
     expect(JSON.parse(detach.body)).toEqual({ kind: 'server', name: 'portal', expected: 3 });
   });
 
+  it('saves an Edit at the revision it opened with, and offers the server as it is now', async () => {
+    // MC-3, review of M6: the page reads the records again while the form is open (its
+    // Refresh, or the 30 s timer); the form's fields are what it opened with, and so is
+    // the revision its change names, so another admin's change meanwhile is a conflict.
+    setViewer(ADMIN);
+    const first = managedOverview();
+    const later = managedOverview();
+    later.servers[0]!.meta = meta(2);
+    later.servers[0]!.about = "dave's purpose";
+    const sent = serveMoving(first, later, {
+      '/managed/servers/notes/change': (body) =>
+        body.expected === 2 ? { kind: 'server', name: 'notes', meta: meta(3), note: null } : null,
+    });
+    const target = place(ManagedPage);
+    await settle();
+    const notes = card(target, 'Server notes');
+    button(notes, 'Edit').click();
+    flushSync();
+    const form = notes.querySelector<HTMLFormElement>('.server-form form')!;
+    type(form.querySelector('textarea')!, "carol's purpose");
+    button(target, 'Refresh').click();
+    await settle();
+    expect(form.querySelector('textarea')!.value).toBe("carol's purpose");
+    form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    await settle();
+    const changes = () => sent.filter((item) => item.url.endsWith('/servers/notes/change'));
+    expect(JSON.parse(changes()[0]!.body).expected).toBe(1);
+    expect(notes.textContent).toContain('changed since this form read it, and nothing was saved');
+    button(notes, 'Reload the form with its current values').click();
+    flushSync();
+    expect(form.querySelector('textarea')!.value).toBe("dave's purpose");
+    type(form.querySelector('textarea')!, "carol's purpose, on dave's");
+    form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    await settle();
+    expect(changes().map((item) => JSON.parse(item.body).expected)).toEqual([1, 2]);
+    expect(JSON.parse(changes()[1]!.body).server.about).toBe("carol's purpose, on dave's");
+  });
+
+  it('saves a source’s Edit at the revision it opened with, too', async () => {
+    setViewer(ADMIN);
+    const first = managedOverview();
+    const later = managedOverview();
+    later.sources[0]!.meta = meta(2);
+    later.sources[0]!.ref = 'stable';
+    const sent = serveMoving(first, later, {
+      '/managed/sources/pack/change': (body) =>
+        body.expected === 2 ? { kind: 'source', name: 'pack', meta: meta(3), note: null } : null,
+    });
+    const target = place(ManagedPage);
+    await settle();
+    const pack = card(target, 'Source pack');
+    button(pack, 'Edit').click();
+    flushSync();
+    const form = pack.querySelector<HTMLFormElement>('.source-form')!;
+    const [, refField] = form.querySelectorAll<HTMLInputElement>('input');
+    type(refField!, 'v2');
+    button(target, 'Refresh').click();
+    await settle();
+    form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    await settle();
+    const changes = () => sent.filter((item) => item.url.endsWith('/sources/pack/change'));
+    expect(JSON.parse(changes()[0]!.body).expected).toBe(1);
+    expect(pack.textContent).toContain('changed since this form read it, and nothing was saved');
+    button(pack, 'Reload the form with its current values').click();
+    flushSync();
+    expect(form.querySelectorAll<HTMLInputElement>('input')[1]!.value).toBe('stable');
+    form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    await settle();
+    expect(changes().map((item) => JSON.parse(item.body).expected)).toEqual([1, 2]);
+  });
+
+  it('names the revision a dialog opened with, and asks again once the record moved', async () => {
+    setViewer(ADMIN);
+    const first = managedOverview();
+    const later = managedOverview();
+    later.servers[0]!.meta = meta(2);
+    const sent = serveMoving(first, later, {
+      '/managed/servers/notes/disable': (body) =>
+        body.expected === 2 ? { kind: 'server', name: 'notes', meta: meta(3), note: null } : null,
+    });
+    const target = place(ManagedPage);
+    await settle();
+    const notes = card(target, 'Server notes');
+    button(notes, 'Disable').click();
+    flushSync();
+    button(target, 'Refresh').click();
+    await settle();
+    button(notes, 'Disable it').click();
+    await settle();
+    const asked = () => sent.filter((item) => item.url.endsWith('/servers/notes/disable'));
+    expect(JSON.parse(asked()[0]!.body)).toEqual({ expected: 1 });
+    expect(notes.textContent).toContain('It changed since this opened, and nothing was done');
+    button(notes, 'Disable it').click();
+    await settle();
+    expect(asked().map((item) => JSON.parse(item.body).expected)).toEqual([1, 2]);
+    expect(notes.querySelector('[role="dialog"]')).toBeNull();
+  });
+
+  it('seals a credential for the server the form opened with, never one changed since', async () => {
+    setViewer(ADMIN);
+    const first = managedOverview();
+    const later = managedOverview();
+    later.servers[0]!.meta = meta(2);
+    later.servers[0]!.scheme = 'Token';
+    const sent = serveMoving(first, later, { '/managed/key': () => fixture.registrar.key });
+    const target = place(ManagedPage);
+    await settle();
+    const notes = card(target, 'Server notes');
+    button(notes, 'Rotate credential').click();
+    flushSync();
+    button(target, 'Refresh').click();
+    await settle();
+    type(notes.querySelector<HTMLInputElement>('input.secret-field')!, VALUE);
+    button(notes, 'Seal and set').click();
+    await settle();
+    const set = () => sent.filter((item) => item.url.endsWith('/servers/notes/credential'));
+    expect(set()).toEqual([]);
+    expect(notes.textContent).toContain('changed since this form opened, and nothing was set');
+    expect(notes.querySelector<HTMLInputElement>('input.secret-field')!.value).toBe('');
+    button(notes, 'Open it again as it is now').click();
+    flushSync();
+    expect(notes.textContent).toContain('after Token');
+    type(notes.querySelector<HTMLInputElement>('input.secret-field')!, VALUE);
+    button(notes, 'Seal and set').click();
+    await settle();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    await settle();
+    const credential = JSON.parse(set()[0]!.body);
+    expect(credential.expected).toBe(2);
+    const bound: Bound = {
+      deployment: fixture.registrar.key.deployment,
+      server: 'notes',
+      write: credential.envelope.write,
+      sealed_at: credential.envelope.sealed_at,
+      provider: 'ss-mcp-notes',
+      headers: { Authorization: 'NOTES_TOKEN' },
+      scheme: 'Token',
+    };
+    expect(await opened(credential.envelope, bound)).toEqual({ NOTES_TOKEN: VALUE });
+  });
+
+  it('takes a pasted value whole, and refuses one past the bound, naming its key', async () => {
+    setViewer(ADMIN);
+    const sent = serve(managedOverview(), { '/managed/key': fixture.registrar.key });
+    const target = place(ManagedPage);
+    await settle();
+    const notes = card(target, 'Server notes');
+    button(notes, 'Rotate credential').click();
+    flushSync();
+    const secret = notes.querySelector<HTMLInputElement>('input.secret-field')!;
+    expect(secret.hasAttribute('maxlength')).toBe(false);
+    expect(secret.closest('form')).toBeNull();
+    type(secret, 'A'.repeat(9000));
+    expect(secret.value).toHaveLength(9000);
+    button(notes, 'Seal and set').click();
+    await settle();
+    expect(notes.textContent).toContain("NOTES_TOKEN's value is not 1 to 8192 characters");
+    expect(sent.some((item) => item.url.endsWith('/credential'))).toBe(false);
+  });
+
+  it('asks again before saving a header name that looks like a pasted value', async () => {
+    setViewer(ADMIN);
+    const sent = serve(managedOverview());
+    const target = place(ManagedPage);
+    await settle();
+    button(target, 'Add server').click();
+    flushSync();
+    const panel = target.querySelector<HTMLElement>('.server-form')!;
+    const form = panel.querySelector('form')!;
+    type(form.querySelectorAll<HTMLInputElement>('input')[0]!, 'lab');
+    const pasted = '0123456789abcdef0123456789abcdef';
+    type(form.querySelector<HTMLInputElement>('input[aria-label="Header"]')!, pasted);
+    type(form.querySelector<HTMLInputElement>('input[aria-label="Provider key"]')!, 'LAB_TOKEN');
+    form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    await settle();
+    expect(sent.filter((item) => item.method === 'POST')).toEqual([]);
+    expect(panel.textContent).toContain('looks like a value');
+    expect(panel.textContent).not.toContain(pasted.slice(0, 12) + 'x'); // the warning repeats no name
+    form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    await settle();
+    const added = sent.find((item) => item.url.endsWith('/servers/lab/add'))!;
+    expect(JSON.parse(added.body).server.headers).toEqual({ [pasted]: 'LAB_TOKEN' });
+  });
+
+  it('says what waits for the operator is not known while control’s status is not read', async () => {
+    setViewer(MEMBER);
+    const unread = managedOverview();
+    for (const server of unread.servers)
+      for (const assigned of server.assignments) assigned.control = null;
+    unread.sources = unread.sources.slice(0, 1);
+    unread.status_unavailable = 'control did not answer';
+    unread.status_at = null;
+    serve(unread);
+    const target = place(ManagedPage);
+    await settle();
+    const approvals = target.querySelector('#managed-approvals')!.textContent!;
+    expect(approvals).not.toContain('Nothing waits for the operator');
+    expect(approvals).toContain('is not known here: control did not answer');
+    expect(target.querySelector('.managed-summary')!.textContent).not.toContain('Nothing waits');
+  });
+
   it('asks before an assignment, naming the project, and names the removed revision', async () => {
     setViewer(ADMIN);
     const sent = serve(managedOverview());
@@ -277,6 +551,30 @@ describe('Settings → Connectors & skills', () => {
 });
 
 describe('a source’s pins on the Settings page', () => {
+  it('says where each fetched revision came from, and flags another origin', async () => {
+    setViewer(ADMIN);
+    const found = managedOverview();
+    const [latest] = found.sources[0]!.revisions;
+    found.sources[0]!.revisions = [
+      { ...latest!, other_origin: true, origin: 'https://github.com/old/pack', ref: null },
+    ];
+    serve(found);
+    const target = place(ManagedPage);
+    await settle();
+    const pack = card(target, 'Source pack');
+    expect(pack.textContent).toContain('another origin');
+    expect(pack.textContent).toContain('https://github.com/old/pack');
+    button(pack, 'Pin in a project').click();
+    flushSync();
+    const option = pack.querySelector<HTMLOptionElement>(
+      '.action-popover select option[value="9"]',
+    )!;
+    expect(option.textContent).toContain('from another origin, https://github.com/old/pack');
+    expect(pack.querySelector('.action-popover')!.textContent).toContain(
+      "fetched from another origin than the source's now",
+    );
+  });
+
   it('lets an admin pin a fetched revision in a project, and unpin one', async () => {
     setViewer(ADMIN);
     const sent = serve(managedOverview());

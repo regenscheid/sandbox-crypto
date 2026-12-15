@@ -137,13 +137,17 @@ describe('sealing in the browser', () => {
     await expect(open(one, { ...TWO, write: newWrite() })).rejects.toThrow();
   });
 
-  it('computes the key’s ID from its point and refuses a key that disagrees', async () => {
+  it('computes the key’s ID from its point and refuses a key that disagrees with itself', async () => {
     expect(await keyId(key)).toBe(key.id);
     const values = { CLIENT_ID: 'test-secret-id', SECRET };
     await expect(seal({ ...key, id: 'f'.repeat(64) }, TWO, values)).rejects.toThrow(SealingError);
-    await expect(seal({ ...key, deployment: 'research/other' }, TWO, values)).rejects.toThrow(
-      /research\/other/,
-    );
+    // The deployment sealed for is the bound's: the page knows none of its own to check the
+    // key's against, and takes the key's (review of M6). The registrar of another deployment
+    // opens none of it.
+    const other = { ...TWO, deployment: 'research/other' };
+    const elsewhere = await seal(key, other, values);
+    await expect(open(elsewhere, TWO)).rejects.toThrow();
+    expect(await open(elsewhere, other)).toEqual(values);
     const flipped = decoded(key.key);
     flipped[64] = flipped[64]! ^ 1; // no longer on the curve
     const off = btoa(String.fromCharCode(...flipped))

@@ -8,7 +8,7 @@
   import { api } from '../lib/api';
   import type { ManagedOverview, ManagedPinChange } from '../lib/api-types';
   import { visible } from '../lib/text';
-  import { adminBlock } from '../lib/viewer.svelte';
+  import { managedBlock } from '../lib/viewer.svelte';
   import ConfirmAction from './ConfirmAction.svelte';
 
   let {
@@ -30,7 +30,7 @@
   const reason = $derived(
     source === 'builtin'
       ? 'The built-in skills are not unpinned: exclude one in the loading rules instead.'
-      : (adminBlock() ??
+      : (managedBlock() ??
           (owner?.startsWith('file:')
             ? `Pinned here by the file ${visible(owner.slice(5))}: change it there.`
             : null)),

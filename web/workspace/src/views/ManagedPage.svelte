@@ -6,16 +6,19 @@
      projects a table of servers; the sources cards with their fetches and pins; then every
      pending approval, and the activity with its undo. The records are read again every 30
      seconds while the page is shown, every 5 while a fetch is open, and after each change.
-     A member sees every control disabled with the reason; without an admin group the page
-     says that every user is an admin, and that credentials are the operator's to set. -->
+     A member sees every control disabled with the reason. Without an admin group the page
+     says that only the operator's login link changes the records here, and that
+     credentials are the operator's to set; while control's status is not read, it says
+     that what the servers wait for the operator to approve is not known, never that
+     nothing waits. -->
 <script lang="ts">
   import { onMount } from 'svelte';
   import { api } from '../lib/api';
   import type { ManagedOverview } from '../lib/api-types';
   import { formatCost, formatTime } from '../lib/format';
-  import { approvals, countText, readOverview, summary } from '../lib/managed';
+  import { approvals, approvalsUnknown, countText, readOverview, summary } from '../lib/managed';
   import { visible } from '../lib/text';
-  import { adminBlock } from '../lib/viewer.svelte';
+  import { managedBlock, viewer } from '../lib/viewer.svelte';
   import ApprovalEntry from './ApprovalEntry.svelte';
   import ErrorMessage from './ErrorMessage.svelte';
   import ManagedEvents from './ManagedEvents.svelte';
@@ -34,9 +37,12 @@
   let version = $state(0);
   let adding = $state(false);
   let addingSource = $state(false);
-  const blocked = $derived(adminBlock());
+  const blocked = $derived(managedBlock());
   const counts = $derived(overview ? summary(overview) : []);
   const pending = $derived(overview ? approvals(overview) : []);
+  const unknown = $derived(overview ? approvalsUnknown(overview) : null);
+  /** Without an admin group: is this the operator's login link, which alone changes them? */
+  const loginLink = $derived(viewer.current?.login === 'token');
   const fetching = $derived(
     overview?.sources.some((source) =>
       ['asked', 'running'].includes(source.fetches[0]?.state ?? ''),
@@ -103,8 +109,12 @@
     {:else}
       {#if overview.admin_group === null}
         <p class="notice" role="note">
-          This workspace has no admin group: every user is an admin here (D104). Credentials are
-          therefore not set through the app; the operator sets them with
+          This workspace has no admin group, so only the operator's own login (the login link)
+          changes these here{loginLink ? '' : ', and you see them read-only'}: without one every
+          user signed in through Authentik would be an admin. The operator names one (<code
+            >[ingress.forward_auth] admin_group</code
+          >), or makes a change with the CLI. Credentials are not set through the app without one;
+          the operator sets them with
           <code>managed credential set</code>.
         </p>
       {:else if blocked}
@@ -131,9 +141,12 @@
             onclick={(event) => jump(event, item.anchor)}>{countText(item)}</a
           >{at < counts.length - 1 ? ' · ' : ''}{:else}<span class="muted"
             >{overview.servers.length || overview.sources.length
-              ? 'Nothing waits.'
+              ? unknown
+                ? ''
+                : 'Nothing waits.'
               : 'No servers or sources yet.'}</span
           >{/each}
+        {#if unknown}<span class="muted"> · What servers wait for is not known here.</span>{/if}
       </p>
 
       <section id="managed-servers" aria-labelledby="managed-servers-h">
@@ -225,8 +238,9 @@
             <ApprovalEntry entry={item.entry} compared={item.compared} command={item.command} />
           </article>
         {:else}
-          <p class="muted">Nothing waits for the operator.</p>
+          {#if !unknown}<p class="muted">Nothing waits for the operator.</p>{/if}
         {/each}
+        {#if unknown}<p class="muted" role="status">{unknown}</p>{/if}
       </section>
 
       <section id="managed-activity" aria-labelledby="managed-activity-h">

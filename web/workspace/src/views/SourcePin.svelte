@@ -12,10 +12,9 @@
     ProjectSkills,
     SkillImportView,
   } from '../lib/api-types';
-  import { formatTime } from '../lib/format';
-  import { licenseLine, pinnable } from '../lib/managed';
+  import { licenseLine, pinnable, revisionLine } from '../lib/managed';
   import { visible } from '../lib/text';
-  import { adminBlock } from '../lib/viewer.svelte';
+  import { managedBlock } from '../lib/viewer.svelte';
   import ErrorMessage from './ErrorMessage.svelte';
   import Popover from './Popover.svelte';
 
@@ -30,7 +29,7 @@
     skills: ProjectSkills;
     changed: () => Promise<void>;
   } = $props();
-  const blocked = $derived(adminBlock());
+  const blocked = $derived(managedBlock());
   const sources = $derived(pinnable(overview));
   let open = $state(false);
   let chosen = $state('');
@@ -118,12 +117,16 @@
         value={picked?.import_id ?? ''}
         onchange={(event) => (revision = Number(event.currentTarget.value))}
         >{#each source.revisions as item (item.import_id)}<option value={item.import_id}
-            >{(item.commit ?? item.archive_sha256 ?? '').slice(0, 12)} · {formatTime(item.created)} ·
-            {item.skills} skills</option
+            >{revisionLine(item)}</option
           >{/each}</select
       ></label
     >
-    {#if picked}<p class="muted">{licenseLine(picked.license)}</p>{/if}
+    {#if picked}<p class="muted">{licenseLine(picked.license)}</p>
+      {#if picked.other_origin}<p class="problem">
+          This revision was fetched from another origin than the source's now, {visible(
+            picked.origin,
+          )}.
+        </p>{/if}{/if}
     {#if current}<p class="muted">
         Pinned now at <code
           >{(current.pinned.commit ?? current.pinned.archive_sha256 ?? '').slice(0, 12)}</code

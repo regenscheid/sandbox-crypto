@@ -18,7 +18,7 @@
   } from '../lib/managed';
   import { mcpHref } from '../lib/router';
   import { visible } from '../lib/text';
-  import { adminBlock } from '../lib/viewer.svelte';
+  import { managedBlock } from '../lib/viewer.svelte';
   import ApprovalEntry from './ApprovalEntry.svelte';
   import ConfirmAction from './ConfirmAction.svelte';
   import CredentialForm from './CredentialForm.svelte';
@@ -30,7 +30,7 @@
     overview,
     changed,
   }: { server: ManagedServer; overview: ManagedOverview; changed: () => Promise<void> } = $props();
-  const blocked = $derived(adminBlock());
+  const blocked = $derived(managedBlock());
   const owned = $derived(fileBlock(server.meta));
   const label = $derived(fileLabel(server.meta));
   const standing = $derived(serverState(server));
@@ -142,7 +142,9 @@
         confirm="Detach it"
         disabled={blocked !== null}
         title={blocked}
-        action={() => write(api.detach('server', server.name, server.meta.revision))}
+        revision={server.meta.revision}
+        refresh={changed}
+        action={(read) => write(api.detach('server', server.name, read))}
       >
         <p>
           Detach <code>{visible(server.name)}</code> from the file {visible(label)}? It becomes the
@@ -161,6 +163,7 @@
       <ServerForm
         {overview}
         {server}
+        refresh={changed}
         done={() => {
           editing = false;
           void changed();
@@ -179,6 +182,7 @@
         <CredentialForm
           {server}
           {overview}
+          refresh={changed}
           done={() => {
             setting = false;
             void changed();
@@ -192,7 +196,9 @@
           confirm="Withdraw it"
           disabled={credentialBlock !== null}
           title={credentialBlock}
-          action={() => write(api.withdrawCredential(server.name, credential.meta.revision))}
+          revision={credential.meta.revision}
+          refresh={changed}
+          action={(read) => write(api.withdrawCredential(server.name, read))}
         >
           <p>
             Withdraw the credential of <code>{visible(server.name)}</code>? Its provider is deleted
@@ -223,7 +229,9 @@
         confirm="Restore it"
         disabled={blocked !== null || owned !== null}
         title={blocked ?? owned}
-        action={() => write(api.serverStatus(server.name, 'restore', server.meta.revision))}
+        revision={server.meta.revision}
+        refresh={changed}
+        action={(read) => write(api.serverStatus(server.name, 'restore', read))}
       >
         <p>
           Restore <code>{visible(server.name)}</code>? Each project it is assigned to gets it again,
@@ -236,7 +244,9 @@
         confirm="Disable it"
         disabled={blocked !== null || owned !== null}
         title={blocked ?? owned}
-        action={() => write(api.serverStatus(server.name, 'disable', server.meta.revision))}
+        revision={server.meta.revision}
+        refresh={changed}
+        action={(read) => write(api.serverStatus(server.name, 'disable', read))}
       >
         <p>
           Disable <code>{visible(server.name)}</code>? It is unassigned from every project, each
@@ -251,7 +261,9 @@
       align="right"
       disabled={blocked !== null || owned !== null}
       title={blocked ?? owned}
-      action={() => write(api.serverStatus(server.name, 'remove', server.meta.revision))}
+      revision={server.meta.revision}
+      refresh={changed}
+      action={(read) => write(api.serverStatus(server.name, 'remove', read))}
     >
       <p>Remove <code>{visible(server.name)}</code> with its assignments and credential?</p>
       {#if projects.length}

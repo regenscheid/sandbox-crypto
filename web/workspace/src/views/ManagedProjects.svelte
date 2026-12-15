@@ -9,11 +9,11 @@
   import { assignmentState, expectedOf, fileBlock, slots } from '../lib/managed';
   import { mcpHref } from '../lib/router';
   import { visible } from '../lib/text';
-  import { adminBlock } from '../lib/viewer.svelte';
+  import { managedBlock } from '../lib/viewer.svelte';
   import ConfirmAction from './ConfirmAction.svelte';
 
   let { overview, changed }: { overview: ManagedOverview; changed: () => Promise<void> } = $props();
-  const blocked = $derived(adminBlock());
+  const blocked = $derived(managedBlock());
   const servers = $derived(overview.servers);
 
   function connector(project: ManagedProject): boolean {
@@ -63,14 +63,10 @@
                 confirm="Stop its connectors"
                 disabled={projectBlock !== null}
                 title={projectBlock}
-                action={() =>
-                  api
-                    .connectorProject(
-                      project.project,
-                      'remove',
-                      project.connector_project!.revision,
-                    )
-                    .then(changed)}
+                revision={project.connector_project!.revision}
+                refresh={changed}
+                action={(read) =>
+                  api.connectorProject(project.project, 'remove', read).then(changed)}
               >
                 <p>
                   Stop <strong>{visible(project.project)}</strong>'s connectors? Its connector
@@ -83,14 +79,14 @@
                 confirm="Make it one"
                 disabled={projectBlock !== null}
                 title={projectBlock}
-                action={() =>
-                  api
-                    .connectorProject(
-                      project.project,
-                      'add',
-                      expectedOf(overview, 'project', project.project, project.connector_project),
-                    )
-                    .then(changed)}
+                revision={expectedOf(
+                  overview,
+                  'project',
+                  project.project,
+                  project.connector_project,
+                )}
+                refresh={changed}
+                action={(read) => api.connectorProject(project.project, 'add', read).then(changed)}
               >
                 <p>
                   Make <strong>{visible(project.project)}</strong> a connector project? It takes a
@@ -114,10 +110,10 @@
                   align="right"
                   disabled={cellBlock !== null}
                   title={cellBlock}
-                  action={() =>
-                    api
-                      .assignServer(project.project, server.name, 'unassign', found.meta.revision)
-                      .then(changed)}
+                  revision={found.meta.revision}
+                  refresh={changed}
+                  action={(read) =>
+                    api.assignServer(project.project, server.name, 'unassign', read).then(changed)}
                 >
                   <p>
                     Unassign <code>{visible(server.name)}</code> from
@@ -132,20 +128,15 @@
                   align="right"
                   disabled={blocked !== null}
                   title={blocked}
-                  action={() =>
-                    api
-                      .assignServer(
-                        project.project,
-                        server.name,
-                        'assign',
-                        expectedOf(
-                          overview,
-                          'assignment',
-                          `${project.project}/${server.name}`,
-                          found?.meta,
-                        ),
-                      )
-                      .then(changed)}
+                  revision={expectedOf(
+                    overview,
+                    'assignment',
+                    `${project.project}/${server.name}`,
+                    found?.meta,
+                  )}
+                  refresh={changed}
+                  action={(read) =>
+                    api.assignServer(project.project, server.name, 'assign', read).then(changed)}
                 >
                   <p>
                     Assign <code>{visible(server.name)}</code> to

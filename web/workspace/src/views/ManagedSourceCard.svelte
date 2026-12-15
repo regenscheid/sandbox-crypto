@@ -9,12 +9,19 @@
 <script lang="ts">
   import { api } from '../lib/api';
   import type { ManagedOverview, ManagedSource, SkillImportView } from '../lib/api-types';
-  import { fetchLine, fileBlock, fileLabel, licenseLine, passLine } from '../lib/managed';
+  import {
+    fetchLine,
+    fileBlock,
+    fileLabel,
+    licenseLine,
+    passLine,
+    revisionLine,
+  } from '../lib/managed';
   import { skillsHref } from '../lib/router';
   import { reportView } from '../lib/skills';
   import { visible } from '../lib/text';
   import { formatTime } from '../lib/format';
-  import { adminBlock } from '../lib/viewer.svelte';
+  import { managedBlock } from '../lib/viewer.svelte';
   import ConfirmAction from './ConfirmAction.svelte';
   import ErrorMessage from './ErrorMessage.svelte';
   import Popover from './Popover.svelte';
@@ -25,7 +32,7 @@
     overview,
     changed,
   }: { source: ManagedSource; overview: ManagedOverview; changed: () => Promise<void> } = $props();
-  const blocked = $derived(adminBlock());
+  const blocked = $derived(managedBlock());
   const owned = $derived(fileBlock(source.meta));
   const label = $derived(fileLabel(source.meta));
   const latest = $derived(source.fetches[0] ?? null);
@@ -149,6 +156,15 @@
       {#if revision}
         <code>{(revision.commit ?? revision.archive_sha256 ?? '').slice(0, 12)}</code>, {revision.skills}
         skills, {formatTime(revision.created)} · {licenseLine(revision.license)}
+        <span class="muted"
+          >· from <code>{visible(revision.origin)}</code>{#if revision.ref}
+            at <code>{visible(revision.ref)}</code>{/if}</span
+        >
+        {#if revision.other_origin}<span
+            class="pill warn"
+            title="Fetched from another origin than the source's now: before its origin changed, or imported under its name from elsewhere"
+            >another origin</span
+          >{/if}
       {:else}None yet: a project can pin it once it is fetched.{/if}
     </dd>
     <dt>Pinned in</dt>
@@ -255,13 +271,16 @@
             value={chosen?.import_id ?? ''}
             onchange={(event) => (pinRevision = Number(event.currentTarget.value))}
             >{#each source.revisions as item (item.import_id)}<option value={item.import_id}
-                >{(item.commit ?? item.archive_sha256 ?? '').slice(0, 12)} · {formatTime(
-                  item.created,
-                )} · {item.skills} skills</option
+                >{revisionLine(item)}</option
               >{/each}</select
           ></label
         >
-        {#if chosen}<p class="muted">{licenseLine(chosen.license)}</p>{/if}
+        {#if chosen}<p class="muted">{licenseLine(chosen.license)}</p>
+          {#if chosen.other_origin}<p class="problem">
+              This revision was fetched from another origin than the source's now, {visible(
+                chosen.origin,
+              )}.
+            </p>{/if}{/if}
         <p class="muted">
           Runs of that project started from now get it; running runs keep theirs. Its Skills page
           shows what the revision adds and removes against its current pin.
@@ -284,7 +303,9 @@
         confirm="Detach it"
         disabled={blocked !== null}
         title={blocked}
-        action={() => api.detach('source', source.name, source.meta.revision).then(changed)}
+        revision={source.meta.revision}
+        refresh={changed}
+        action={(read) => api.detach('source', source.name, read).then(changed)}
       >
         <p>
           Detach <code>{visible(source.name)}</code> from the file {visible(label)}? It becomes the
@@ -303,6 +324,7 @@
         <SourceForm
           {overview}
           {source}
+          refresh={changed}
           done={() => {
             editing = false;
             void changed();
@@ -317,7 +339,9 @@
       align="right"
       disabled={blocked !== null || owned !== null}
       title={blocked ?? owned}
-      action={() => api.removeSource(source.name, source.meta.revision).then(changed)}
+      revision={source.meta.revision}
+      refresh={changed}
+      action={(read) => api.removeSource(source.name, read).then(changed)}
     >
       <p>Remove the source <code>{visible(source.name)}</code>?</p>
       {#if source.pins.length}<p class="problem">

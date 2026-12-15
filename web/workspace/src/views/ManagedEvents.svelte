@@ -10,12 +10,12 @@
   import { formatTime } from '../lib/format';
   import { eventDetail } from '../lib/managed';
   import { visible } from '../lib/text';
-  import { adminBlock } from '../lib/viewer.svelte';
+  import { managedBlock } from '../lib/viewer.svelte';
   import ConfirmAction from './ConfirmAction.svelte';
   import ErrorMessage from './ErrorMessage.svelte';
 
   let { changed, version }: { changed: () => Promise<void>; version: number } = $props();
-  const blocked = $derived(adminBlock());
+  const blocked = $derived(managedBlock());
   let kind = $state('');
   let name = $state('');
   let way = $state('');

@@ -15,11 +15,23 @@ import type {
   ManagedFetch,
   ManagedMeta,
   ManagedOverview,
+  ManagedRevision,
   ManagedServer,
   ManagedSource,
 } from './api-types';
 import { formatCost, formatTime } from './format';
+import { ApiError } from './http';
 import { visible } from './text';
+
+/** Whether `caught` is the store's refusal of a revision that is no longer the record's
+ * (MC-3): the record changed since the page read it, and nothing was done. */
+export function stale(caught: unknown): boolean {
+  return (
+    caught instanceof ApiError &&
+    caught.status === 409 &&
+    typeof caught.details.revision === 'number'
+  );
+}
 
 /** Who moves a state on: the operator, with a command or a file; an admin, in the app;
  * or no one, as for a host on the floor. */
@@ -232,7 +244,9 @@ export function expectedOf(
   return overview.removed[kind]?.[name] ?? 0;
 }
 
-/** A fetch in words (MC-38): asked, running, waiting for its host, or how it ended. */
+/** A fetch in words (MC-38): asked, running, waiting for its host, or how it ended. A
+ * source's host is one a fetch owner fetches from, https's or SSH's (MC-35); an origin of
+ * any other kind is fetched by none, whatever the operator lists. */
 export function fetchLine(found: ManagedFetch, host: string | null): string {
   const reason = typeof found.detail.reason === 'string' ? visible(found.detail.reason) : '';
   switch (found.state) {
@@ -241,7 +255,9 @@ export function fetchLine(found: ManagedFetch, host: string | null): string {
     case 'running':
       return `Fetching since ${formatTime(found.changed)}.`;
     case 'awaiting_source_host':
-      return `Waiting for the helper policy to list ${host ? visible(host) : 'its host'}${reason ? `: ${reason}` : ''}.`;
+      return host
+        ? `Waiting for the helper policy to list ${visible(host)}${reason ? `: ${reason}` : ''}.`
+        : 'Not fetched: its origin is not an https or SSH URL, the only ones fetched. An admin changes its origin.';
     case 'done':
       return `Fetched ${found.commit ? found.commit.slice(0, 12) : ''} ${formatTime(found.changed)}${found.detail.unchanged === true ? ', unchanged' : ''}.`;
     default:
@@ -290,16 +306,19 @@ export function approvals(overview: ManagedOverview): Approval[] {
   }
   for (const source of overview.sources) {
     const latest = source.fetches[0];
-    if (latest?.state !== 'awaiting_source_host') continue;
+    // An origin with no host a fetch owner fetches from waits for an admin, not the operator.
+    if (latest?.state !== 'awaiting_source_host' || source.host === null) continue;
+    const host = visible(source.host);
     found.push({
       anchor: `source:${source.name}`,
-      title: `${source.name} from ${source.host ?? source.origin}`,
+      // The page shows a title through visible(), as each server's.
+      title: `${source.name} from ${source.host}`,
       words: {
         key: 'awaiting_source_host',
         label: 'Awaiting the source’s host',
         tone: 'warn',
         mover: 'operator',
-        detail: `The helper policy does not list ${source.host ?? 'its host'}: the operator adds it with \`sandbox-science-worker policy add --helpers\` (on a host, [skills] source_hosts and up).`,
+        detail: `The helper policy does not list ${host}: the operator adds it with \`sandbox-science-worker policy add --helpers\` (on a host, [skills] source_hosts and up). Only https and SSH origins are fetched.`,
       },
       project: null,
       entry: null,
@@ -308,6 +327,35 @@ export function approvals(overview: ManagedOverview): Approval[] {
     });
   }
   return found;
+}
+
+/** Why what the owners would have the operator approve is not known here (MC-16): control's
+ * status is not read, so no server's approval can be shown; null when it is. A source's
+ * host waiting for the helper policy is known all the same, from its fetch. */
+export function approvalsUnknown(overview: ManagedOverview): string | null {
+  return overview.status_unavailable
+    ? `What the servers wait for the operator to approve is not known here: ${visible(overview.status_unavailable)}.`
+    : null;
+}
+
+/** A fetched revision in a line (MC-40): its hash, when, its skills, and where it was
+ * fetched from, said first when that is not the source's origin now. */
+export function revisionLine(found: ManagedRevision): string {
+  const hash = (found.commit ?? found.archive_sha256 ?? '').slice(0, 12);
+  const from = `${visible(found.origin)}${found.ref ? ` at ${visible(found.ref)}` : ''}`;
+  const where = found.other_origin ? `from another origin, ${from}` : `from ${from}`;
+  return `${hash} · ${formatTime(found.created)} · ${found.skills} skills · ${where}`;
+}
+
+const SECRETLIKE = /^[A-Za-z0-9+/=]{24,}$/;
+
+/** Whether a header's name or a provider key looks like a value pasted in its place: a
+ * run of 24 or more letters and digits, both, with no dash or underscore, which a name
+ * seldom is. A value belongs in its sealed field: a name is shown to every member and
+ * kept in the events. */
+export function looksSecret(name: string): boolean {
+  const trimmed = name.trim();
+  return SECRETLIKE.test(trimmed) && /[0-9]/.test(trimmed) && /[A-Za-z]/.test(trimmed);
 }
 
 export interface Count {
@@ -337,6 +385,8 @@ export function summary(overview: ManagedOverview): Count[] {
     const latest = source.fetches[0];
     const anchor = `source:${source.name}`;
     if (latest?.state === 'failed') add({ key: 'fetch_failed', label: 'Fetch failed' }, anchor);
+    else if (latest?.state === 'awaiting_source_host' && source.host === null)
+      add({ key: 'origin_not_fetched', label: 'Origin not fetched' }, anchor);
     else if (latest?.state === 'awaiting_source_host')
       add({ key: 'awaiting_source_host', label: 'Awaiting the source’s host' }, anchor);
     else if (latest && latest.state !== 'done')

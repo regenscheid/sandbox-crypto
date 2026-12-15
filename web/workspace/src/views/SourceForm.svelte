@@ -2,12 +2,14 @@
 <!-- Add a skill-pack source, or change one (docs/specs/managed-connectors-and-skills.md,
      MC-34, MC-46): its name, git URL, ref and the pack's directory, and whether its imports
      run the model pass. A new source is pinned in no project (MC-30); it is fetched only
-     when asked, and only from a host the helper policy lists (MC-35). -->
+     when asked, and only from a host the helper policy lists (MC-35). A change names the
+     revision the form opened with (MC-3): one made meanwhile is a conflict, never
+     overwritten, and the form offers the source as it is now. -->
 <script lang="ts">
   import { untrack } from 'svelte';
   import { api } from '../lib/api';
   import type { ManagedOverview, ManagedSource } from '../lib/api-types';
-  import { expectedOf } from '../lib/managed';
+  import { expectedOf, stale } from '../lib/managed';
   import ErrorMessage from './ErrorMessage.svelte';
 
   let {
@@ -15,32 +17,56 @@
     source = null,
     done,
     cancel,
+    refresh = null,
   }: {
     overview: ManagedOverview;
     source?: ManagedSource | null;
     done: () => void;
     cancel: () => void;
+    /** Reads the page's records again, after a conflict. */
+    refresh?: (() => Promise<void>) | null;
   } = $props();
-  const initial = untrack(() => source);
   const adding = $derived(source === null);
-  let name = $state(initial?.name ?? '');
-  let git = $state(initial?.origin ?? '');
-  let ref = $state(initial?.ref ?? '');
-  let path = $state(initial?.path ?? '');
-  let modelPass = $state(initial?.model_pass ?? false);
+  let name = $state('');
+  let git = $state('');
+  let ref = $state('');
+  let path = $state('');
+  let modelPass = $state(false);
+  /** The revision of the source these fields were read from: the one a change names. */
+  let read = $state(0);
   let busy = $state(false);
   let failure = $state<unknown>(null);
+  /** The source changed since the form read it; nothing was saved. */
+  let moved = $state(false);
+
+  /** The fields as `from` holds them: the source as the form opens, or as it is now. */
+  function fill(from: ManagedSource | null) {
+    name = from?.name ?? '';
+    git = from?.origin ?? '';
+    ref = from?.ref ?? '';
+    path = from?.path ?? '';
+    modelPass = from?.model_pass ?? false;
+    read = from?.meta.revision ?? 0;
+  }
+  fill(untrack(() => source));
+
+  function reload() {
+    fill(untrack(() => source));
+    moved = false;
+    failure = null;
+  }
 
   async function submit(event: SubmitEvent) {
     event.preventDefault();
     if (busy) return;
     busy = true;
     failure = null;
+    moved = false;
     const named = name.trim();
     try {
-      const expected = adding
-        ? expectedOf(overview, 'source', named, null)
-        : (source?.meta.revision ?? 0);
+      // An addition names the removed source's last revision, if any; a change, the
+      // revision the form read, never the page's latest.
+      const expected = adding ? expectedOf(overview, 'source', named, null) : read;
       await api.writeSource(named, adding ? 'add' : 'change', expected, {
         git: git.trim(),
         ref: ref.trim() || null,
@@ -49,7 +75,10 @@
       });
       done();
     } catch (caught) {
-      failure = caught;
+      if (stale(caught)) {
+        await refresh?.().catch(() => undefined);
+        moved = true;
+      } else failure = caught;
     } finally {
       busy = false;
     }
@@ -86,11 +115,18 @@
   >
   <p class="muted">
     {adding ? 'A new source is pinned in no project. ' : ''}Nothing fetches it until an admin asks,
-    and only from a host the operator's helper policy lists.
+    and only from an https or SSH host the operator's helper policy lists.
   </p>
+  {#if moved}<p class="problem" role="alert">
+      {source?.name ?? 'The source'} changed since this form read it, and nothing was saved: another admin,
+      the CLI or a file changed it.
+      <button type="button" class="link-button" onclick={reload}
+        >Reload the form with its current values</button
+      >
+    </p>{/if}
   {#if failure}<ErrorMessage error={failure} />{/if}
   <div class="buttons">
-    <button type="submit" class="primary-button" disabled={busy}
+    <button type="submit" class="primary-button" disabled={busy || moved}
       >{busy ? 'Saving…' : adding ? 'Add source' : 'Save'}</button
     >
     <button type="button" disabled={busy} onclick={cancel}>Cancel</button>

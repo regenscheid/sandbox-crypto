@@ -18,7 +18,7 @@
   } from '../lib/managed';
   import { managedHref } from '../lib/router';
   import { visible } from '../lib/text';
-  import { adminBlock } from '../lib/viewer.svelte';
+  import { managedBlock } from '../lib/viewer.svelte';
   import ApprovalEntry from './ApprovalEntry.svelte';
   import ConfirmAction from './ConfirmAction.svelte';
   import ErrorMessage from './ErrorMessage.svelte';
@@ -28,7 +28,7 @@
     projectId,
     onclassify = () => {},
   }: { projectId: string; onclassify?: (server: string) => void } = $props();
-  const blocked = $derived(adminBlock());
+  const blocked = $derived(managedBlock());
   let overview = $state<ManagedOverview | null>(null);
   let failure = $state<unknown>(null);
   let picking = $state(false);
@@ -111,14 +111,9 @@
           confirm="Make it one"
           disabled={blocked !== null}
           title={blocked}
-          action={() =>
-            api
-              .connectorProject(
-                projectId,
-                'add',
-                expectedOf(overview!, 'project', projectId, project?.connector_project),
-              )
-              .then(load)}
+          revision={expectedOf(overview, 'project', projectId, project?.connector_project)}
+          refresh={load}
+          action={(read) => api.connectorProject(projectId, 'add', read).then(load)}
         >
           <p>
             Make <strong>{visible(projectId)}</strong> a connector project? It takes a connector
@@ -148,10 +143,10 @@
                   align="right"
                   disabled={block !== null}
                   title={block}
-                  action={() =>
-                    api
-                      .assignServer(projectId, server.name, 'unassign', found.meta.revision)
-                      .then(load)}
+                  revision={found.meta.revision}
+                  refresh={load}
+                  action={(read) =>
+                    api.assignServer(projectId, server.name, 'unassign', read).then(load)}
                 >
                   <p>
                     Unassign <code>{visible(server.name)}</code> from
