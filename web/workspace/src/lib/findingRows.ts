@@ -8,7 +8,7 @@
  * reviewer's text, shown as text with every hidden character as its code point.
  */
 import type { Json } from './api';
-import { anchorView, statusClass, statusLabel } from './findingView';
+import { anchorView, statusClass, statusLabel, severityText } from './findingView';
 import type { Finding } from './reviews';
 import { findingHref, ledgerEntryHref } from './router';
 import { visible } from './text';
@@ -51,12 +51,24 @@ export interface RowAnchor {
   href: string | null;
 }
 
+/** A severity in words (CR-18): what a row's title says. */
+const SEVERITY_LABELS: Readonly<Record<string, string>> = {
+  fail: 'Serious problem',
+  warn: 'Needs correction',
+  note: 'Note',
+};
+
 /** What a finding's row shows, from the finding as it is now. */
 export interface FindingRowView {
   id: string;
   chip: string;
   chipClass: string;
   severity: string;
+  /** The severity in words for the row's title: "Serious problem", "Needs correction" or
+   * "Note" (the owner's comment of 2026-12-14: "fail · method" read oddly). */
+  severityLabel: string;
+  /** What the severity means (CR-18), for the title's tooltip. */
+  severityMeaning: string;
   category: string;
   /** The reviewer's statement, its hidden characters as code points, cut to a length. */
   statement: string;
@@ -118,6 +130,8 @@ export function findingRow(
     chip: statusLabel(finding),
     chipClass: statusClass(finding.status),
     severity: visible(finding.severity),
+    severityLabel: SEVERITY_LABELS[finding.severity] ?? visible(finding.severity),
+    severityMeaning: severityText(finding.severity),
     category: visible(finding.category.replaceAll('_', ' ')),
     statement: visible(cut ? `${statement.slice(0, STATEMENT_CHARS - 1)}…` : statement),
     cut,

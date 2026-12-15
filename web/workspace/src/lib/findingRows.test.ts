@@ -94,6 +94,14 @@ describe('findingRow', () => {
     expect(new Set(rows.map((row) => row.chipClass)).size).toBe(5);
     expect(rows[4]!.chipClass).toBe('status-stale');
   });
+  it('titles a row with its severity in words, and what the severity means', () => {
+    const titled = (severity: string) => findingRow('p1', 's1', finding({ severity }), 2);
+    expect(titled('fail').severityLabel).toBe('Serious problem');
+    expect(titled('fail').severityMeaning).toMatch(/^a materially false or unsupported/);
+    expect(titled('warn').severityLabel).toBe('Needs correction');
+    expect(titled('note').severityLabel).toBe('Note');
+    expect(titled('odd').severityLabel).toBe('odd');
+  });
   it('says an open finding whose last re-check could not decide is so', () => {
     const row = findingRow(
       'p1',
