@@ -10,6 +10,13 @@ taken back with ``--adopt``), ``diverged`` (detached from this file, left alone)
 (detached, then removed: not made again) or ``refused``. An apply is one transaction,
 which refuses a plan with a refusal, and a plan other than the dry run's whose digest it
 is given; applying the same file again changes nothing.
+
+A server's ``credential_file`` is read and sealed by the operator's apply, in its own
+process, to the registrar's public key (MC-9, MC-19), at the dry run too, and only the
+envelope is stored: a new write when the file's credential has none, holds other keys,
+failed or was sealed to another key, or when the apply is told to ``rotate`` it; it is
+``unchanged`` otherwise, since its values cannot be compared with what was sealed. Control's
+own apply at its start seals nothing: a file that names a credential file is refused there.
 """
 
 from __future__ import annotations
@@ -19,6 +26,8 @@ import json
 import logging
 import sqlite3
 import tomllib
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Final, Literal, Self
 
@@ -26,11 +35,12 @@ from pydantic import Field, StringConstraints, ValidationError, model_validator
 
 from sandbox_science.contracts import Contract
 from sandbox_science.contracts.model import Sha256
+from sandbox_science.contracts.sealing import Envelope
 from sandbox_science.orchestrator.control import ControlError, ControlStore
 from sandbox_science.orchestrator.control.errors import CONFLICT, INVALID_REQUEST
 from sandbox_science.orchestrator.control.store import store_path
 
-from . import pins, store
+from . import credentials, pins, store
 from .records import (
     INTERACTIVE,
     MAX_PROJECTS,
@@ -46,6 +56,7 @@ from .records import (
     Origin,
     Project,
     ProjectName,
+    Record,
     Server,
     ServerName,
     Source,
@@ -64,18 +75,37 @@ UNAPPLIED: Final = (
     "and the records do not loses its connector at the owners' next poll"
 )
 """What a refused apply of the site's or the launcher's file means (MC-25, MC-50)."""
-NO_SEALING: Final = (
-    "credential_file is sealed to the registrar's public key (MC-9, MC-19), which this "
-    "version does not have yet: until it does, the operator registers the provider "
-    '(credential = "external")'
+NO_SEALER: Final = (
+    "credential_file is read and sealed by the operator's managed apply, in their own "
+    "process (MC-9); this apply seals nothing"
 )
+
+type Sealer = Callable[[str, Server, Path], Envelope]
+"""Reads a server's credential file and seals its values for a new write (MC-9)."""
+
+
+@dataclass(frozen=True)
+class FileCredential:
+    """A server's credential as a file gives it: the file its values are read from."""
+
+    path: Path
+    keys: tuple[str, ...]
 
 
 class FileServer(Server):
     credential: Literal["external"] | None = None
     """``external``: the operator registers the server's provider (MC-50)."""
     credential_file: Text | None = None
-    """A file of ``KEY=VALUE`` lines, sealed on the operator's machine (MC-9)."""
+    """A file of ``KEY=VALUE`` lines, the operator's own and mode 600, against the managed
+    file's directory, sealed on the operator's machine at each apply that sets it (MC-9)."""
+
+    @model_validator(mode="after")
+    def _credential(self) -> Self:
+        if self.credential is not None and self.credential_file is not None:
+            raise ValueError("a server's credential is external or read from a file, not both")
+        if self.credential_file is not None and self.auth not in credentials.STATIC:
+            raise ValueError("only a headers or bearer server takes a credential file")
+        return self
 
 
 class FileProject(Contract):
@@ -180,18 +210,30 @@ def load(path: Path) -> tuple[ManagedFile, str]:
         else source
         for name, source in found.sources.items()
     }
-    return found.model_copy(update={"sources": sources}), hashlib.sha256(raw).hexdigest()
+    servers = {
+        name: server.model_copy(
+            update={"credential_file": str(path.parent.absolute() / server.credential_file)}
+        )
+        if server.credential_file is not None
+        else server
+        for name, server in found.servers.items()
+    }
+    found = found.model_copy(update={"sources": sources, "servers": servers})
+    return found, hashlib.sha256(raw).hexdigest()
 
 
-def wanted(found: ManagedFile) -> dict[tuple[Kind, str], Body | str]:
-    """The records the file lists, each a body, or why it cannot be made (a string)."""
-    records: dict[tuple[Kind, str], Body | str] = {}
+def wanted(found: ManagedFile) -> dict[tuple[Kind, str], Body | FileCredential | str]:
+    """The records the file lists, each a body, a credential read from a file, or why it
+    cannot be made (a string)."""
+    records: dict[tuple[Kind, str], Body | FileCredential | str] = {}
     for name, server in found.servers.items():
         records["server", name] = Server.model_validate(
             server.model_dump(exclude={"credential", "credential_file"})
         )
         if server.credential_file is not None:
-            records["credential", name] = NO_SEALING
+            records["credential", name] = FileCredential(
+                Path(server.credential_file), server.keys()
+            )
         elif server.credential == "external" and server.keys():
             records["credential", name] = Credential(keys=server.keys(), state="external")
     for project, listed in found.projects.items():
@@ -213,14 +255,18 @@ def plan(
     found: ManagedFile,
     digest: str,
     adopt: frozenset[str] = frozenset(),
+    *,
+    rotate: frozenset[str] = frozenset(),
+    sealer: Sealer | None = None,
 ) -> Plan:
     """What applying the file would do (``--dry-run``): its steps made in a transaction
     that is then rolled back, so that a step the apply's checks would refuse is
     ``refused`` here too, and the dry run's digest is the apply's while nothing changes."""
+    tried = _Tried(credentials.state_dir(records), adopt, rotate, sealer)
     try:
         # Nothing it makes stands, so its events are not logged either.
         with store.held(), records.control.write() as tx:
-            raise _DryRunEndError(_tried(tx.sql, found, digest, adopt))
+            raise _DryRunEndError(_tried(tx.sql, found, digest, tried))
     except _DryRunEndError as dry:
         return dry.made
 
@@ -233,16 +279,20 @@ def apply(
     by: str,
     expected: str | None = None,
     adopt: frozenset[str] = frozenset(),
+    rotate: frozenset[str] = frozenset(),
+    sealer: Sealer | None = None,
 ) -> Plan:
     """Make the plan's changes in one transaction, attributed to ``file:<label>`` with the
     file's digest, and ``by`` (who ran it) in the apply's event. ``expected`` is a dry
     run's plan digest, which must still be the plan; a plan with a refused step changes
-    nothing."""
+    nothing. ``sealer`` reads and seals a server's credential file, the operator's apply's
+    alone; ``rotate`` names the servers whose credential file is sealed again anyway."""
     actor = _actor(found, digest)
+    tried = _Tried(credentials.state_dir(records), adopt, rotate, sealer)
     try:
         with store.held() as lines:
             with records.control.write() as tx:
-                made = _tried(tx.sql, found, digest, adopt)
+                made = _tried(tx.sql, found, digest, tried)
                 if expected is not None and expected != made.digest:
                     raise ControlError(
                         CONFLICT, "the records changed since the dry run: run it again"
@@ -307,19 +357,32 @@ def _actor(found: ManagedFile, digest: str) -> Actor:
     return Actor(way="file", name=found.label, digest=digest)
 
 
-def _tried(db: sqlite3.Connection, found: ManagedFile, digest: str, adopt: frozenset[str]) -> Plan:
+@dataclass(frozen=True)
+class _Tried:
+    """What a plan is made with besides the file: the control store's directory, where the
+    sealing key is, the records to adopt, the credentials to seal again, and the sealer."""
+
+    folder: Path
+    adopt: frozenset[str]
+    rotate: frozenset[str]
+    sealer: Sealer | None
+
+
+def _tried(db: sqlite3.Connection, found: ManagedFile, digest: str, tried: _Tried) -> Plan:
     """The plan, its steps made in ``db`` through the operations, each in a savepoint: a
     step a check refuses is rolled back and becomes ``refused``, with the check's reason,
     and the later steps go on, so that the plan names every refusal."""
     with store.tolerant():  # a record that no longer parses is changed to the file's
-        return _tried_steps(db, found, digest, adopt)
+        return _tried_steps(db, found, digest, tried)
 
 
-def _tried_steps(
-    db: sqlite3.Connection, found: ManagedFile, digest: str, adopt: frozenset[str]
-) -> Plan:
+def _tried_steps(db: sqlite3.Connection, found: ManagedFile, digest: str, tried: _Tried) -> Plan:
     actor = _actor(found, digest)
-    steps = _steps(db, found, adopt)
+    try:
+        key: str | None = credentials.sealing_key(tried.folder).id
+    except ControlError:
+        key = None
+    steps = _steps(db, found, tried.adopt, tried.rotate, key)
     bodies = wanted(found)
     order = sorted(
         range(len(steps)), key=lambda i: (steps[i].action == "remove", _removal(steps[i]))
@@ -341,7 +404,17 @@ def _tried_steps(
                     )
             elif step.action == "remove":
                 store.remove(db, actor, step.kind, step.name, expected=step.revision)
-            elif not isinstance(body := bodies.get((step.kind, step.name)), str | None):
+            elif isinstance(body := bodies.get((step.kind, step.name)), FileCredential):
+                if tried.sealer is None:
+                    raise ControlError(INVALID_REQUEST, NO_SEALER)
+                server = bodies["server", step.name]
+                assert isinstance(server, Server)  # noqa: S101 - each credential's server
+                envelope = tried.sealer(step.name, server, body.path)
+                credentials.set_in(
+                    db, tried.folder, actor, step.name, envelope,
+                    expected=step.revision, adopt=step.action == "adopt",
+                )  # fmt: skip
+            elif not isinstance(body, str | None):
                 store.put(
                     db, actor, step.kind, step.name, body, expected=step.revision,
                     operation=step.action, adopt=step.action == "adopt",
@@ -359,13 +432,34 @@ def _tried_steps(
     return Plan(label=found.label, file=digest, steps=tuple(steps), digest=plan_digest)
 
 
+def _sealed(current: Record, body: FileCredential, key: str | None) -> bool:
+    """Whether a file's credential stands as its credential file last set it: sealed to the
+    registrar's key now, for its keys, and not failed. Its values cannot be compared."""
+    held = current.body
+    return (
+        current.status == "active"
+        and current.state != store.UNREADABLE
+        and isinstance(held, Credential)
+        and held.state in ("pending", "applied")
+        and held.sealed_to == key
+        and held.keys == body.keys
+    )
+
+
 def _removal(step: Step) -> int:
     # Dependents go first: an assignment before its project and server.
     return -_ORDER.index(step.kind) if step.action == "remove" else _ORDER.index(step.kind)
 
 
-def _steps(db: sqlite3.Connection, found: ManagedFile, adopt: frozenset[str]) -> list[Step]:
-    """What each record the file lists, or its label owns, comes to, by owner alone."""
+def _steps(
+    db: sqlite3.Connection,
+    found: ManagedFile,
+    adopt: frozenset[str],
+    rotate: frozenset[str] = frozenset(),
+    key: str | None = None,
+) -> list[Step]:
+    """What each record the file lists, or its label owns, comes to, by owner alone; a
+    credential read from a file by what was last sealed of it (``_sealed``)."""
     own = f"file:{found.label}"
     steps: list[Step] = []
     listed = wanted(found)
@@ -375,10 +469,15 @@ def _steps(db: sqlite3.Connection, found: ManagedFile, adopt: frozenset[str]) ->
         reason = None
         if isinstance(body, str):
             action, reason = "refused", body
+        elif isinstance(body, FileCredential) and key is None:
+            action = "refused"
+            reason = "credential_file is sealed to the registrar's key, which is not recorded"
         elif current is None or (
             current.status == "removed" and current.detached_from != found.label
         ):
             action = "add"
+        elif current.owner == own and isinstance(body, FileCredential):
+            action = "unchanged" if _sealed(current, body, key) and name not in rotate else "change"
         elif current.owner == own:
             sound = current.state != store.UNREADABLE
             action = "unchanged" if current.body == body and sound else "change"

@@ -287,14 +287,17 @@ def put(
     operation: str = "add",
     note: Mapping[str, object] | None = None,
     adopt: bool = False,
+    sealed: bool = False,
 ) -> Record:
     """Make or change a record, in the open change ``db``: ``add`` makes one that is not
-    there or is a tombstone, ``change`` one that is, and ``adopt`` (a file's apply with
-    ``--adopt``) takes an interactive record into the file."""
+    there or is a tombstone, ``change`` one that is, ``set`` either, and ``adopt`` (a file's
+    apply with ``--adopt``) takes an interactive record into the file. Only ``sealed``, the
+    setting of a credential with its envelope (``credentials.set_sealed``), writes a
+    credential that is not ``external``."""
     with tolerant():  # a change writes a sound body over one that no longer parses
         found = _current(db, actor, kind, name, expected, owned=not adopt)
     live = found is not None and found.status != "removed"
-    if not adopt and (operation == "change") != live:
+    if not adopt and operation != "set" and (operation == "change") != live:
         raise ControlError(
             NOT_FOUND if operation == "change" else CONFLICT,
             f"there is {'no' if operation == 'change' else 'already a'} {kind} {name}",
@@ -311,7 +314,10 @@ def put(
             raise ControlError(
                 CONFLICT, f"a deployment has at most {_COUNTED[kind]} of kind {kind}"
             )
-    _check(db, kind, name, body)
+    _check(db, kind, name, body, sealed=sealed)
+    if isinstance(body, Credential) and body.state == "external":
+        # The operator's provider now: an envelope pending is no one's to open.
+        clear_envelopes(db, name)
     if found is None:
         found = Record(
             kind=kind, name=name, revision=0, owner=actor.owner, status="removed",
@@ -374,6 +380,9 @@ def _removed(
     found = _current(db, actor, kind, name, expected, repair=True)
     if found is None or found.status == "removed":
         raise ControlError(NOT_FOUND, f"there is no {kind} {name}")
+    if kind == "credential":
+        # Its envelope pending, if any, is no one's to open now (MC-45).
+        clear_envelopes(db, name)
     if kind == "source":
         pinned = [
             p
@@ -411,6 +420,29 @@ def _removed(
             )
     return _store(
         db, actor, "remove", found, found.owner, "removed", found.body, found.detached_from, note
+    )
+
+
+def kept_as(
+    db: sqlite3.Connection,
+    actor: Actor,
+    operation: str,
+    found: Record,
+    body: Body,
+    note: Mapping[str, object] | None = None,
+) -> Record:
+    """A change of ``found``'s body alone, its owner, status and detachment kept: the
+    registrar's outcome of a credential (``credentials.report``), whoever owns it."""
+    return _store(
+        db, actor, operation, found, found.owner, found.status, body, found.detached_from, note
+    )
+
+
+def clear_envelopes(db: sqlite3.Connection, server: str) -> None:
+    """Clear ``server``'s envelope pending, if any: its row, and so its write ID, is kept."""
+    db.execute(
+        "UPDATE managed_envelopes SET envelope=NULL WHERE server=? AND envelope IS NOT NULL",
+        (server,),
     )
 
 
@@ -538,7 +570,7 @@ def authorized(actor: Actor) -> None:
         )
 
 
-def _check(db: sqlite3.Connection, kind: str, name: str, body: Body) -> None:
+def _check(db: sqlite3.Connection, kind: str, name: str, body: Body, *, sealed: bool) -> None:
     """What a record's body must agree with in the other records."""
     if isinstance(body, Credential):
         server = row(db, "server", name)
@@ -548,9 +580,10 @@ def _check(db: sqlite3.Connection, kind: str, name: str, body: Body) -> None:
             raise ControlError(
                 INVALID_REQUEST, f"server {name}'s credential holds {server.body.keys()}"
             )
-        if body.state != "external":
+        if body.state != "external" and not sealed:
             raise ControlError(
-                INVALID_REQUEST, "a sealed credential needs the registrar's key, not built yet"
+                INVALID_REQUEST,
+                "a credential is set with its sealed envelope (credential set), or is external",
             )
     if isinstance(body, Assignment):
         project, server = name.split("/")
@@ -660,11 +693,7 @@ def state(db: sqlite3.Connection, kind: str, name: str, status: str, body: Body)
                 held = None if found is None else Credential.model_validate_json(found[0])
             except ValidationError:
                 held = None  # one that no longer parses applies nothing
-            if (
-                held is None
-                or held.keys != body.keys()
-                or held.state not in ("applied", "external")
-            ):
+            if held is None or held.keys != body.keys() or not held.holds_value:
                 return "awaiting_credential"
     return "unknown"
 

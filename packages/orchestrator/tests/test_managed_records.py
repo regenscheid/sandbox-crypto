@@ -275,15 +275,19 @@ def test_states_say_what_the_records_alone_tell(records):
 
 
 def test_a_credential_names_its_servers_keys_and_never_a_value(records):
-    """MC-1, MC-22: only key names and a state, and only ``external`` until the sealing
-    of lane M3."""
+    """MC-1, MC-22: key names, a state and what its write was sealed for; the operations
+    that write records take only ``external``, a sealed one coming with its envelope
+    (``credentials.set_sealed``, lane M3)."""
     records.add(OPERATOR, "server", "papers", ACCESS)
     with pytest.raises(ControlError, match="holds"):
         records.add(OPERATOR, "credential", "papers", Credential(keys=("OTHER",), state="external"))
-    with pytest.raises(ControlError, match="registrar"):
-        records.add(
-            OPERATOR, "credential", "papers", Credential(keys=ACCESS.keys(), state="pending")
-        )
+    sealed = Credential(
+        keys=ACCESS.keys(), state="pending", write="0" * 32, sealed_to="0" * 64, digest="0" * 64
+    )
+    with pytest.raises(ControlError, match="sealed envelope"):
+        records.add(OPERATOR, "credential", "papers", sealed)
+    with pytest.raises(ValueError, match="sealed credential names"):
+        Credential(keys=ACCESS.keys(), state="pending")
     with pytest.raises(ValueError, match="extra"):
         Credential.model_validate({"keys": ["A"], "state": "external", "value": "test-secret-1"})
 
@@ -316,7 +320,8 @@ def test_the_stored_rows_hold_exactly_their_columns_and_a_credential_its_key_nam
     tmp_path, records
 ):
     """MC-1, MC-22: no column but the record's own and the event's, and a credential's body
-    is its key names and state, the sealed envelope being lane M3's."""
+    is its key names, its state and its sealed write's metadata, the envelope kept apart
+    (``managed_envelopes``, version 102)."""
     records.add(OPERATOR, "server", "papers", ACCESS)
     records.add(OPERATOR, "credential", "papers", Credential(keys=ACCESS.keys(), state="external"))
     with records.control.read() as tx:
@@ -339,7 +344,11 @@ def test_the_stored_rows_hold_exactly_their_columns_and_a_credential_its_key_nam
     assert json.loads(body) == {
         "keys": ["CF_ACCESS_CLIENT_ID", "CF_ACCESS_CLIENT_SECRET"],
         "state": "external",
-    }
+        **dict.fromkeys(
+            ("write", "sealed_to", "digest", "set_by", "set_at", "applied_at", "provider",
+             "revision", "reason"),
+        ),
+    }  # fmt: skip
 
 
 def test_a_url_carrying_a_credential_is_refused_without_saying_it_again(records):

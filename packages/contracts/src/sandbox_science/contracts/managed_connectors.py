@@ -62,6 +62,9 @@ ServerName = Annotated[str, StringConstraints(pattern=rf"^{SERVER_NAME}$")]
 ProviderName = Annotated[str, StringConstraints(pattern=rf"^{PROVIDER_NAME}$")]
 HeaderName = Annotated[str, StringConstraints(pattern=rf"^{HEADER_NAME}$")]
 ProviderKey = Annotated[str, StringConstraints(pattern=rf"^{PROVIDER_KEY}$")]
+Scheme = Annotated[str, StringConstraints(pattern=r"^[A-Za-z][A-Za-z0-9-]{0,31}$")]
+"""A bearer server's scheme, such as ``Bearer``, which its client sends before the
+placeholder (MC-24)."""
 
 
 def distinct_headers[T: Mapping[str, str]](headers: T) -> T:
@@ -83,6 +86,8 @@ class ConnectorServer(Contract):
         dict[HeaderName, ProviderKey], AfterValidator(distinct_headers), Field(max_length=16)
     ] = Field(default_factory=dict[str, str])
     provider: ProviderName | None = None
+    scheme: Scheme | None = None
+    """A bearer server's scheme, sent as ``<scheme> <placeholder>`` (MC-24)."""
 
     def providers(self, name: str, configured: tuple[str, ...]) -> frozenset[str]:
         """The providers a project's policy may bind this server's headers to (MC-13): its

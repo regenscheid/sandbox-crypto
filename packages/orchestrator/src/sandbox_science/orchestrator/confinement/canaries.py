@@ -58,6 +58,8 @@ class DirectServerSettings(Contract):
     tools: ToolAdmission = Field(default_factory=ToolAdmission)
     """The tool names the server's compiled endpoint admits (``tool_admission``): the only
     tools a listing shows. None by default: a server whose rules are not given shows none."""
+    scheme: str | None = Field(default=None, pattern=r"^[A-Za-z][A-Za-z0-9-]{0,31}$")
+    """A bearer server's scheme, sent before its placeholder (MC-24)."""
 
     @field_validator("credentials")
     @classmethod
@@ -68,7 +70,7 @@ class DirectServerSettings(Contract):
         return value
 
     def server(self) -> DirectServer:
-        return DirectServer(self.url, dict(self.credentials), self.tools)
+        return DirectServer(self.url, dict(self.credentials), self.tools, self.scheme)
 
 
 class DirectSettings(Contract):

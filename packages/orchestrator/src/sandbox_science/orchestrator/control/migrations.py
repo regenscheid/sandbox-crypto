@@ -4620,6 +4620,41 @@ BEGIN SELECT RAISE(ABORT, 'a managed fetch is kept as it ended'); END""",
         schema.execute(statement)
 
 
+def _managed_envelopes(schema: Schema) -> None:
+    """Version 102: the sealed credentials of the managed servers
+    (docs/specs/managed-connectors-and-skills.md, MC-18 to MC-22): one row for each write of a
+    credential, its write ID taken once, with its server, the sealing key's ID, the
+    envelope's SHA-256 and the envelope itself while it is pending, which the registrar
+    alone can open; once the registrar reports on it, or the credential is set again,
+    withdrawn or removed, the envelope is cleared and the row kept, so that its write ID is
+    never taken again. A server has at most one envelope pending. No row holds a value."""
+    for statement in (
+        """CREATE TABLE managed_envelopes (
+    write_id TEXT PRIMARY KEY CHECK (length(write_id) = 32 AND write_id NOT GLOB '*[^0-9a-f]*'),
+    server TEXT NOT NULL CHECK (length(server) BETWEEN 1 AND 56
+        AND server NOT GLOB '*[^a-z0-9-]*'),
+    key_id TEXT NOT NULL CHECK (length(key_id) = 64 AND key_id NOT GLOB '*[^0-9a-f]*'),
+    digest TEXT NOT NULL CHECK (length(digest) = 64 AND digest NOT GLOB '*[^0-9a-f]*'),
+    envelope TEXT CHECK (envelope IS NULL OR (json_valid(envelope)
+        AND length(CAST(envelope AS BLOB)) <= 65536)),
+    created TEXT NOT NULL CHECK (length(created) BETWEEN 1 AND 64)
+) STRICT""",
+        "CREATE UNIQUE INDEX managed_envelopes_pending ON managed_envelopes(server) "
+        "WHERE envelope IS NOT NULL",
+        """CREATE TRIGGER managed_envelopes_cleared BEFORE UPDATE ON managed_envelopes
+WHEN NEW.write_id != OLD.write_id OR NEW.server != OLD.server OR NEW.key_id != OLD.key_id
+    OR NEW.digest != OLD.digest OR NEW.created != OLD.created OR NEW.envelope IS NOT NULL
+BEGIN SELECT RAISE(ABORT, 'a managed envelope is only ever cleared'); END""",
+        """CREATE TRIGGER managed_envelopes_kept BEFORE DELETE ON managed_envelopes
+BEGIN SELECT RAISE(ABORT, 'a managed write ID is kept, so that none is taken twice'); END""",
+        # An INSERT OR REPLACE deletes the row it replaces without the delete trigger.
+        """CREATE TRIGGER managed_envelopes_once BEFORE INSERT ON managed_envelopes
+WHEN EXISTS (SELECT 1 FROM managed_envelopes WHERE write_id = NEW.write_id)
+BEGIN SELECT RAISE(ABORT, 'a managed write ID is taken once'); END""",
+    ):
+        schema.execute(statement)
+
+
 MIGRATIONS: Final[tuple[Migration, ...]] = (
     _baseline,
     _projects,
@@ -4721,6 +4756,7 @@ MIGRATIONS: Final[tuple[Migration, ...]] = (
     _figure_findings,
     _managed_records,
     _managed_fetches,
+    _managed_envelopes,  # version 102, lane M3's
 )
 """``MIGRATIONS[0]`` creates the baseline in an empty database, and ``MIGRATIONS[i]``
 takes a database in version ``BASELINE + i - 1`` to ``BASELINE + i``."""

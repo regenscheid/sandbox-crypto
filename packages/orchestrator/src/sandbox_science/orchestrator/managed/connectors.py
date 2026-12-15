@@ -127,7 +127,12 @@ def view(control: ControlStore, deployment: Collection[str]) -> View:
     served = ManagedConnectors(
         revision=int(revision),
         servers={
-            name: ConnectorServer(url=server.url, headers=server.headers, provider=server.provider)
+            name: ConnectorServer(
+                url=server.url,
+                headers=server.headers,
+                provider=server.provider,
+                scheme=server.scheme,
+            )
             for name, server in servers.items()
             if name in given
         },

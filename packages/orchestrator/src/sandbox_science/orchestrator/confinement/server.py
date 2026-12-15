@@ -32,6 +32,7 @@ from sandbox_science.contracts.clock import wait_or_sleep
 from sandbox_science.contracts.logs import configure_logging
 from sandbox_science.contracts.managed_connectors import Reason
 from sandbox_science.contracts.model import Contract, Identifier
+from sandbox_science.contracts.sealing import SealingKey
 from sandbox_science.orchestrator import deployment_scope
 from sandbox_science.orchestrator.consistency.models import REVIEWER_MAX_RESPONSE_BYTES
 from sandbox_science.orchestrator.control import ControlStore
@@ -50,6 +51,7 @@ from sandbox_science.orchestrator.harness import (
 from sandbox_science.orchestrator.jobstate import JobState
 from sandbox_science.orchestrator.managed import ManagedRecords, listener
 from sandbox_science.orchestrator.managed.connectors import View, entry
+from sandbox_science.orchestrator.managed.credentials import record_key
 from sandbox_science.orchestrator.managed.declared import apply_at_start
 from sandbox_science.orchestrator.managed.fetches import PASS_TOKENS
 from sandbox_science.orchestrator.mathcheck import MathChecker
@@ -330,6 +332,10 @@ class ControlSettings(Contract):
     a connector project whose registration it removed or replaced reaches control at once,
     as the runtime manager's unregister does on Kubernetes (CS-10, CS-29). Only with
     ``connectors`` whose owner registers them itself; without it, the route answers 404."""
+    sealing: SealingKey | None = None
+    """The registrar's public key, which the managed servers' credentials are sealed to
+    (docs/specs/managed-connectors-and-skills.md, MC-19), recorded in the state directory
+    at each start for the CLI and the workspace; without it nothing can be sealed."""
 
     @field_validator("listen", "manager_listen")
     @classmethod
@@ -544,6 +550,9 @@ def _manager_app(
         app.router.add_get("/managed/connectors", managed_connectors)
     if records is not None:
         listener.add_routes(app, records, body_of, budget)
+        if connectors is not None:
+            # The registrar's (MC-20): the manager is it on connector sandboxes.
+            listener.add_credential_routes(app, records, body_of)
     return app
 
 
@@ -1050,6 +1059,25 @@ def create_app(settings: ControlSettings) -> web.Application:
     app.router.add_get("/mcp-status", mcp_status)
     app.router.add_post("/connectors/fence", fence_connector)
     app.router.add_get("/managed/connectors", managed_connectors)
+    fence_digest = settings.fence_token_sha256_file
+    if fence_digest is not None and settings.connectors is not None:
+        # On a host the launcher is the registrar (MC-20): its routes, with its fence token.
+        registrar = ManagedRecords(ControlStore(control_path(settings.state_dir)))
+
+        async def fenced_body(request: web.Request, bound: int) -> bytes | web.Response:
+            bearer(request, fence_digest)
+            body = await request.read()
+            if len(body) > bound:
+                refusal = {"error": "invalid_request", "message": "it exceeds its byte bound"}
+                return web.json_response(refusal, status=413)
+            return body
+
+        listener.add_credential_routes(app, registrar, fenced_body)
+
+        async def close_registrar(app: web.Application) -> None:
+            registrar.control.close()
+
+        app.on_cleanup.append(close_registrar)
     if settings.canaries is not None:
         _canaries(app, settings, settings.canaries, lifecycle, runtime_seen)
     _slot_reports(app, settings)
@@ -1058,6 +1086,8 @@ def create_app(settings: ControlSettings) -> web.Application:
     async def record_scope(app: web.Application) -> None:
         # For `project create`, which reads only the state directory (deployment_scope).
         await asyncio.to_thread(deployment_scope.record, settings.state_dir, settings.projects)
+        # For the CLI and the workspace, which seal to it (MC-19).
+        await asyncio.to_thread(record_key, settings.state_dir, settings.sealing)
 
     app.on_startup.append(record_scope)
     if canaries_read is not None:

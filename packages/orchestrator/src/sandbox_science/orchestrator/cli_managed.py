@@ -4,7 +4,9 @@
 credentials, connector projects, assignments and skill sources in the control store of
 ``--state-dir``, changed through the same operations as the web app's, and ``apply`` of a
 declarative file, with its dry run. Each prints JSON, and each change is attributed to
-the login name the command runs under, as ``cli:<name>``.
+the login name the command runs under, as ``cli:<name>``. A credential is read from a
+private file or named environment variables, sealed in this process to the registrar's
+public key (``key`` prints it), and stored only as its envelope, which no command prints.
 """
 
 from __future__ import annotations
@@ -16,11 +18,14 @@ import getpass
 import json
 import os
 import sys
+from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, cast
 
 from pydantic import BaseModel, ValidationError
+
+from sandbox_science.contracts.sealing import Envelope, SealingKey
 
 from .control import ControlError, ControlStore
 from .control.errors import INVALID_REQUEST
@@ -33,31 +38,86 @@ from .managed import (
     Project,
     Server,
     Source,
+    credentials,
     declared,
     fetches,
     owner,
     pins,
 )
-from .managed.credentials import from_environment, from_file, seal
+from .managed.credentials import from_environment, from_file
 from .managed.records import KINDS
 
 
 def managed(args: argparse.Namespace) -> int:
+    if args.action == "seal":
+        return _printed(lambda: _sealed(args))
     with contextlib.closing(ControlStore(store_path(args.state_dir))) as control:
         records = ManagedRecords(control)
-        try:
-            shown = _action(records, args, Actor(way="cli", name=_login()))
-        except ControlError as error:
-            print(f"error: {error.kind}: {error.message}", file=sys.stderr)
-            return 1
-        except ValidationError as error:
-            problems = "; ".join(
-                f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in error.errors()
-            )
-            print(f"error: {INVALID_REQUEST}: {problems}", file=sys.stderr)
-            return 1
+        return _printed(lambda: _action(records, args, Actor(way="cli", name=_login())))
+
+
+def _printed(made: Callable[[], object]) -> int:
+    """``made``'s answer as JSON, or its refusal as an error line."""
+    try:
+        shown = made()
+    except ControlError as error:
+        print(f"error: {error.kind}: {error.message}", file=sys.stderr)
+        return 1
+    except ValidationError as error:
+        problems = "; ".join(f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in error.errors())
+        print(f"error: {INVALID_REQUEST}: {problems}", file=sys.stderr)
+        return 1
     print(json.dumps(shown, indent=2))
     return 0
+
+
+NOT_REVOKED = (
+    "note: this is not a revocation (MC-23): a connector sandbox already running may keep the "
+    "old value for the connections it opens; revoke it upstream if it must stop working"
+)
+
+
+def _sealed(args: argparse.Namespace) -> object:
+    """``seal``: a server's credential sealed on the operator's machine, with no control
+    store, to the key ``managed key`` printed, for the server ``managed show server``
+    printed; only the envelope it prints goes to the deployment (``credential set
+    --envelope -``), so that no value enters control's container (MC-9, MC-21)."""
+    shown, record = _object(args.key), _object(args.server).get("record", {})
+    key = SealingKey.model_validate({k: shown.get(k) for k in ("deployment", "key")})
+    if shown.get("id") not in (None, key.id):
+        raise ControlError(INVALID_REQUEST, f"{args.key} names another key's ID")
+    if not isinstance(record, dict):
+        raise ControlError(INVALID_REQUEST, f"{args.server} is not server {args.name} shown")
+    record = cast(dict[str, Any], record)
+    if record.get("kind") != "server" or record.get("name") != args.name:
+        raise ControlError(INVALID_REQUEST, f"{args.server} is not server {args.name} shown")
+    server = Server.model_validate(record.get("body"))
+    names = dict(_pairs(args.from_env or []))
+    values = from_file(args.from_file, server.keys()) if args.from_file else None
+    values = values or from_environment(names, server.keys())
+    return credentials.seal_for(key, args.name, server, values).model_dump(mode="json")
+
+
+def _object(path: Path) -> dict[str, Any]:
+    """A small JSON object from a file, or standard input for ``-``."""
+    try:
+        found = json.loads(_bounded(path))
+    except ValueError:
+        raise ControlError(INVALID_REQUEST, f"{path} is not JSON") from None
+    if not isinstance(found, dict):
+        raise ControlError(INVALID_REQUEST, f"{path} is not a JSON object")
+    return cast(dict[str, Any], found)
+
+
+def _bounded(path: Path) -> bytes:
+    """A small JSON file's bytes, or standard input's for ``-``."""
+    try:
+        raw = sys.stdin.buffer.read(65537) if str(path) == "-" else path.read_bytes()[:65537]
+    except OSError as error:
+        raise ControlError(INVALID_REQUEST, f"cannot read {path}: {error.strerror}") from None
+    if len(raw) > 65536:
+        raise ControlError(INVALID_REQUEST, f"{path} is over 64 KiB")
+    return raw
 
 
 def _action(records: ManagedRecords, args: argparse.Namespace, actor: Actor) -> object:
@@ -84,12 +144,28 @@ def _action(records: ManagedRecords, args: argparse.Namespace, actor: Actor) -> 
         case "server", "restore":
             return _shown(records.restore(actor, args.name, expected=expected))
         case "credential", "set":
-            server = cast(Server, records.record("server", args.name).body)
-            names = dict(_pairs(args.from_env or []))
-            values = from_file(args.from_file, server.keys()) if args.from_file else None
-            return seal(args.name, values or from_environment(names, server.keys()))
+            if args.envelope is not None:
+                try:
+                    envelope = Envelope.model_validate_json(_bounded(args.envelope))
+                except ValidationError:  # never its text, which would repeat the envelope
+                    raise ControlError(INVALID_REQUEST, "that is not a sealed envelope") from None
+            else:
+                server = cast(Server, records.record("server", args.name).body)
+                names = dict(_pairs(args.from_env or []))
+                values = from_file(args.from_file, server.keys()) if args.from_file else None
+                values = values or from_environment(names, server.keys())
+                envelope = credentials.seal(records, args.name, values)
+            made = credentials.set_sealed(records, actor, args.name, envelope, expected=expected)
+            if expected:
+                print(NOT_REVOKED, file=sys.stderr)  # a rotation
+            return _shown(made)
+        case "key", _:
+            key = credentials.sealing_key(credentials.state_dir(records))
+            return {**key.model_dump(mode="json"), "id": key.id}
         case "credential", "withdraw":
-            return _shown(records.remove(actor, "credential", args.name, expected=expected))
+            made = records.remove(actor, "credential", args.name, expected=expected)
+            print(NOT_REVOKED, file=sys.stderr)
+            return _shown(made)
         case "project", "add":
             return _shown(records.add(actor, "project", args.name, Project(), expected=expected))
         case "assign", _:
@@ -105,7 +181,13 @@ def _action(records: ManagedRecords, args: argparse.Namespace, actor: Actor) -> 
             body = _source(args, cast(Source, records.record("source", args.name).body))
             return _shown(records.change(actor, "source", args.name, body, expected=expected))
         case ("server" | "project" | "source") as kind, "remove":
-            return _shown(records.remove(actor, kind, args.name, expected=expected))
+            made = records.remove(actor, kind, args.name, expected=expected)
+            if kind == "server":
+                print(
+                    f"{NOT_REVOKED}; its policy entries are the operator's to remove",
+                    file=sys.stderr,
+                )
+            return _shown(made)
         case "detach", _:
             return _shown(records.detach(actor, args.kind, args.name, expected=expected))
         case "undo", _:
@@ -127,13 +209,27 @@ def _action(records: ManagedRecords, args: argparse.Namespace, actor: Actor) -> 
             return _shown(asyncio.run(made))
         case _:
             found, digest = declared.load(args.file)
-            adopt = frozenset(args.adopt)
+            adopt, rotate = frozenset(args.adopt), frozenset(args.rotate)
+            sealer = _sealer(records)
             if args.dry_run:
-                return _shown(declared.plan(records, found, digest, adopt))
+                made = declared.plan(records, found, digest, adopt, rotate=rotate, sealer=sealer)
+                return _shown(made)
             made = declared.apply(
-                records, found, digest, by=actor.shown, expected=args.plan, adopt=adopt
-            )
+                records, found, digest, by=actor.shown, expected=args.plan, adopt=adopt,
+                rotate=rotate, sealer=sealer,
+            )  # fmt: skip
             return _shown(made)
+
+
+def _sealer(records: ManagedRecords) -> declared.Sealer:
+    """Reads a server's credential file, the operator's own and private, and seals it in
+    this process (MC-9): no value leaves it."""
+
+    def sealed(name: str, server: Server, path: Path) -> Envelope:
+        key = credentials.sealing_key(credentials.state_dir(records))
+        return credentials.seal_for(key, name, server, from_file(path, server.keys()))
+
+    return sealed
 
 
 def _shown(found: BaseModel | list[Any]) -> object:
@@ -242,12 +338,31 @@ def add_parser(commands: Any) -> None:
         verbs.add_parser(verb, parents=[changed]).add_argument("name")
     credential = actions.add_parser("credential", help="a server's credential, never echoed")
     verbs = credential.add_subparsers(dest="verb", required=True)
-    setting = verbs.add_parser("set", parents=[common], help="from a private file or variables")
+    setting = verbs.add_parser(
+        "set", parents=[changed], help="sealed from a private file or variables; a rotation"
+    )
     setting.add_argument("name", metavar="SERVER")
     given = setting.add_mutually_exclusive_group(required=True)
     given.add_argument("--from-file", type=Path, help="KEY=VALUE lines, yours and mode 600")
     given.add_argument("--from-env", action="append", metavar="KEY=VARIABLE")
+    given.add_argument(
+        "--envelope", type=Path, metavar="FILE", help="sealed elsewhere (managed seal); - for stdin"
+    )
     verbs.add_parser("withdraw", parents=[changed]).add_argument("name", metavar="SERVER")
+    sealing = actions.add_parser(
+        "seal", help="seal a credential on this machine, for credential set --envelope"
+    )
+    sealing.add_argument("name", metavar="SERVER")
+    sealing.add_argument("--key", type=Path, required=True, help="what managed key printed")
+    sealing.add_argument(
+        "--server", type=Path, required=True, help="what managed show server SERVER printed"
+    )
+    values = sealing.add_mutually_exclusive_group(required=True)
+    values.add_argument("--from-file", type=Path, help="KEY=VALUE lines, yours and mode 600")
+    values.add_argument("--from-env", action="append", metavar="KEY=VARIABLE")
+    actions.add_parser(
+        "key", parents=[common], help="the registrar's public key, which credentials are sealed to"
+    )
     project = actions.add_parser("project", help="a project that gets a connector sandbox")
     verbs = project.add_subparsers(dest="verb", required=True)
     for verb in ("add", "remove"):
@@ -309,3 +424,10 @@ def add_parser(commands: Any) -> None:
     applying.add_argument("--dry-run", action="store_true", help="print the plan only")
     applying.add_argument("--plan", help="the dry run's plan digest, which must still hold")
     applying.add_argument("--adopt", action="append", default=[], metavar="NAME")
+    applying.add_argument(
+        "--rotate",
+        action="append",
+        default=[],
+        metavar="SERVER",
+        help="seal the server's credential_file again, though it stands",
+    )

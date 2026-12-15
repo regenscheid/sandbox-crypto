@@ -186,14 +186,18 @@ def test_a_detached_record_is_diverged_then_gone_and_adopt_takes_it_back(tmp_pat
 
 def test_a_file_holds_no_credential_value(tmp_path, records):
     """MC-9: a key the form lacks, as a value would be, is refused; a credential file is
-    sealed on the operator's machine, which waits for the registrar's key (lane M3)."""
+    sealed to the registrar's key on the operator's machine, so without a key recorded its
+    step is refused, and nothing is applied (test_managed_credentials seals one)."""
     with pytest.raises(ControlError, match="Extra inputs"):
         load(_file(tmp_path, PAPERS, 'value = "test-secret-1"\n'))
+    with pytest.raises(ControlError, match="external or read from a file"):
+        load(_file(tmp_path, PAPERS, 'credential = "external"\ncredential_file = "a.env"\n'))
     path = _file(tmp_path, PAPERS, 'credential_file = "secure/papers.env"\n')
     found, digest = load(path)
     (refused,) = [step for step in plan(records, found, digest).steps if step.action == "refused"]
     assert (refused.kind, refused.name) == ("credential", "papers")
-    with pytest.raises(ControlError, match="registrar's public key"):
+    assert "not recorded" in (refused.reason or "")
+    with pytest.raises(ControlError, match="not recorded"):
         apply(records, found, digest, by="cli:andy")
     assert records.records() == []
 
