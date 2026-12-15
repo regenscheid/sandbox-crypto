@@ -47,6 +47,7 @@ from sandbox_science.orchestrator.context.history.captured import (
     ContextParts,
     ContextText,
 )
+from sandbox_science.orchestrator.continuity.records import SessionStop
 from sandbox_science.orchestrator.continuity.resources import ResourceRequestPage
 from sandbox_science.orchestrator.continuity.status import StatusPage
 from sandbox_science.orchestrator.documents.annotations import CHANGE as COMMENT_CHANGE
@@ -175,6 +176,7 @@ MODELS: tuple[type[BaseModel], ...] = (
     QuestionListing,
     QuestionAnswer,
     Requested,
+    SessionStop,
     GrantListing,
     AnswerResult,
     PendingListing,

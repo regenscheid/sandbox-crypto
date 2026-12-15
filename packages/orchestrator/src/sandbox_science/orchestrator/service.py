@@ -34,13 +34,14 @@ from pydantic import JsonValue
 from sandbox_science.contracts import SYSTEM_CLOCK, Clock
 
 from .aio import owned, threaded
-from .chat import SOURCE, salvage_of, session_lease
+from .chat import SOURCE, outage_of, salvage_of, session_lease
 from .context.folding import FoldLifecycle
 from .context.history import Archive, Folder
 from .context.history.markers import Decided, current_decisions
 from .context.history.receipts import Receipts
 from .continuity.auto_continuation import AutoContinuation
 from .continuity.auto_recovery import AutoRecovery, interruption, mark_transient
+from .continuity.outage import UNAVAILABLE, unavailable_of
 from .continuity.records import WorkRecords
 from .continuity.recovery import Recovery
 from .continuity.transient import Transient
@@ -523,6 +524,7 @@ class RunService:
                 "failure": record.failure,
                 "final_text": head_and_tail(record.final_text),
                 "record": run,
+                **outage_of(record),
                 **salvage_of(record),
             }
         else:
@@ -741,6 +743,19 @@ class RunService:
                 projects=stores.projects,
                 error=sink.error,
             )
+            if (said := unavailable_of(finished.transcript.summaries)) is not None:
+                # The model service cannot be reached: nothing retries it, neither this
+                # service's backoff nor automatic recovery, and what the run was offered
+                # waits, once, for the user's Resume (D100, the owner's decision of
+                # 2026-12-15).
+                _log.warning(
+                    "the model service is unavailable; session %s waits for Resume: %s",
+                    session,
+                    said,
+                )
+                offered = await threaded(runs.offered_to, project, session, name)
+                await threaded(runs.hold, project, session, offered, UNAVAILABLE)
+                self._hold(project, session, active.request_ids)
             if finished.transcript.stopped == GATEWAY_BUDGET:
                 # Every call fails the same way until the gateway's budget is raised or
                 # resets: what waits for the session waits that long (RS-6d).

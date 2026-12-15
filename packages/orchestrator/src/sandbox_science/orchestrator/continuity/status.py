@@ -7,11 +7,13 @@ import hashlib
 
 from pydantic import Field
 
-from sandbox_science.contracts import Contract
+from sandbox_science.contracts import SYSTEM_CLOCK, Clock, Contract
 from sandbox_science.orchestrator.control import ControlError, ControlStore
 from sandbox_science.orchestrator.control.errors import NOT_FOUND
 from sandbox_science.orchestrator.documents import DocumentStore
 
+from .auto_recovery import AutoRecovery
+from .outage import UNAVAILABLE
 from .records import Work
 from .reservations import ModelReservation, reservation
 
@@ -24,10 +26,28 @@ class ResumeStatus(Contract):
     created: float
 
 
+class RetryStatus(Contract):
+    """An automatic retry the root waits for (D100): the tree's transient ``cause``, the
+    automatic ``attempts`` made in this episode, at most ``max_attempts``, and the earliest
+    time the next may be queued (``at``, seconds since the epoch)."""
+
+    cause: str
+    attempts: int
+    max_attempts: int
+    at: float
+
+
 class StatusPage(Contract):
     root: str | None
     unfinished: int
     active: bool
+    """A Resume is queued or running, or work of the current tree runs."""
+    retry: RetryStatus | None = None
+    """The automatic retry the root waits for, between attempts, while none is ``active``;
+    the user's Stop ends it (``WorkRecords.stop_session``). ``None`` when none follows."""
+    unavailable: str | None = None
+    """What failed, when the tree's work stopped because the model service could not be
+    reached: nothing retries it automatically (D100, the owner's decision of 2026-12-15)."""
     works: tuple[Work, ...] = Field(max_length=100)
     resumes: tuple[ResumeStatus, ...] = Field(max_length=100)
     next_work: str | None
@@ -65,8 +85,11 @@ class PendingPage(Contract):
 
 
 class RecoveryStatus:
-    def __init__(self, control: ControlStore | DocumentStore) -> None:
+    def __init__(
+        self, control: ControlStore | DocumentStore, *, clock: Clock = SYSTEM_CLOCK
+    ) -> None:
         self.control = control.control if isinstance(control, DocumentStore) else control
+        self.clock = clock
 
     def page(
         self,
@@ -130,10 +153,31 @@ class RecoveryStatus:
                 ResumeStatus.model_validate(dict(zip(ResumeStatus.model_fields, row, strict=True)))
                 for row in rows
             )
+            active = bool((current and current[1]) or pending)
+            retry = None
+            if root is not None and not active:
+                recovery = AutoRecovery(self.control, clock=self.clock)
+                waits = recovery.pending(tx.sql, project, session, str(root))
+                if waits is not None:
+                    retry = RetryStatus(
+                        cause=waits.cause,
+                        attempts=waits.attempts,
+                        max_attempts=recovery.policy.max_attempts,
+                        at=waits.at,
+                    )
+            outage = tx.sql.execute(
+                "SELECT reason FROM research_work WHERE project=? AND session=? AND root=? "
+                "AND state IN ('paused','blocked') AND reason GLOB ? ORDER BY work LIMIT 1",
+                (project, session, root, f"{UNAVAILABLE}:*"),
+            ).fetchone()
         return StatusPage(
             root=root,
             unfinished=int(unfinished),
-            active=bool((current and current[1]) or pending),
+            active=active,
+            retry=retry,
+            unavailable=(
+                str(outage[0]).removeprefix(f"{UNAVAILABLE}:").strip() if outage else None
+            ),
             works=works,
             resumes=resumes,
             next_work=works[-1].work if len(works) == limit else None,

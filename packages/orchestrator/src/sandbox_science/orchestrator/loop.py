@@ -32,7 +32,8 @@ from .context.folding import Folds
 from .context.history.collections import Collection, Members
 from .context.history.limits import WorkingMemoryLimitError
 from .context.history.memory import RunMemory
-from .continuity.transient import classify
+from .continuity.outage import UNAVAILABLE
+from .continuity.transient import classify, unavailable
 from .delegation.outcome import SUBMIT
 from .hooks import (
     GAPS,
@@ -1599,9 +1600,13 @@ async def run_task(
                     transcript.fail(transcript.phase)
                     if first:
                         # A label, not the exception: automatic recovery reads it (D100).
+                        # A model service that cannot be reached keeps what failed, the
+                        # client's or the gateway's words, for the user (2026-12-15).
+                        said = unavailable(error)
                         transcript.summaries["failure"] = {
                             "phase": transcript.phase,
                             "transient": classify(error),
+                            **({UNAVAILABLE: said} if said is not None else {}),
                         }
                 except asyncio.CancelledError as error:
                     if not user_cancelled(error, stop):

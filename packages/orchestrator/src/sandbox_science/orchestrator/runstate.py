@@ -34,6 +34,7 @@ from pydantic import Field, JsonValue
 from sandbox_science.contracts import SYSTEM_CLOCK, Clock, Identifier
 from sandbox_science.contracts.model import Contract, UserName
 
+from .continuity.outage import UNAVAILABLE
 from .control import ControlError, ControlStore
 from .control.errors import BUSY, CONFLICT, INVALID_REQUEST, NOT_FOUND
 from .documents import DocumentStore
@@ -520,9 +521,16 @@ class RunState:
                 "AND r.source='messages' AND r.notice=m.message_id)",
                 (self._now().isoformat(), project, session),
             )
+            # Held for the user's Resume, with why: the model service could not be
+            # reached by the work the message was offered to (D100, 2026-12-15), or else
+            # its reason, or else its interruption; never a stale unavailability.
             tx.sql.execute(
-                "UPDATE session_messages AS m SET state='held', "
-                "reason=coalesce(m.reason,'interrupted'),updated_at=? "
+                "UPDATE session_messages AS m SET state='held',reason=CASE WHEN EXISTS "
+                "(SELECT 1 FROM research_attempts a JOIN research_work w "
+                "USING(project,session,work) WHERE a.project=m.project_id "
+                "AND a.session=m.session_id AND a.run=m.offered AND w.reason GLOB ?) "
+                "THEN ? WHEN m.reason=? THEN 'interrupted' "
+                "ELSE coalesce(m.reason,'interrupted') END,updated_at=? "
                 "WHERE m.project_id=? AND m.session_id=? AND m.state='queued' AND EXISTS "
                 "(SELECT 1 FROM research_attempts a JOIN research_work w "
                 "USING(project,session,work) WHERE a.project=m.project_id "
@@ -534,6 +542,9 @@ class RunState:
                 "(SELECT 1 FROM run_leases l WHERE l.project_id=m.project_id "
                 "AND l.session_id=m.session_id AND l.run=m.offered AND l.renewed_at>?)",
                 (
+                    f"{UNAVAILABLE}:*",
+                    UNAVAILABLE,
+                    UNAVAILABLE,
                     self._now().isoformat(),
                     project,
                     session,
