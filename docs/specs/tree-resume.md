@@ -35,16 +35,40 @@ in the selected tree. This survives interruption immediately after the operator'
 durable request, before a coordinator exists. Other trees, terminal branches and
 canonical consumed receipts are excluded. The workspace does not globally unhold
 chat for a tree Resume; legacy sessions without durable work retain that fallback.
-Nothing else queues that input, and a new message queues no tree's held input,
-unfinished or stopped, so a run already working is never offered it (RS-11, RS-12).
-Each held message says what sends it again (`release`): `tree_resume` where the
-session's Resume continues its tree next and that tree's latest Resume did not end
-blocked (or the tree waits for the model service, which the next Resume tries again);
-`send_again` otherwise, as for a stopped tree, which is never resumed, an older tree
-the session's Resume does not reach now, or a tree whose Resume did not start. The user
-sends such a message again, once, as fresh input the run reads as the user's own words
-(not the redelivery notice, which is for resumed work), or discards it; the session's
-Resume also queues a stopped tree's held input once no unfinished tree waits for one.
+Nothing else queues that input, and a new message queues no held input at all, so a
+run already working is never offered it (RS-11, RS-12; the owner, 2026-12-15). The same
+holds for a work request a run of the tree was offered (RS-6b): its tree's Resume offers
+it to the continuation, and nothing else does. Each held message, and each held work
+request, says what sends it again (`release`, `continuity/holds.py`; the coordinator's
+design, which the owner can reverse):
+
+- `tree_resume`: its work is unfinished, the session's Resume continues its tree next,
+  and no Resume of that tree was refused for good. That Resume sends it, and the user's
+  Send again and Discard refuse it, so that it is not answered twice.
+- `stops_research`: its work is unfinished, but the session's Resume would not continue it
+  now: that Resume continues a newer unfinished tree first, or a Resume of the tree was
+  refused for good. A Resume is refused for good, and the work it was refused for marked
+  so (its reason begins `unresumable:`), exactly when the next would be refused the same
+  way: the tree's recovery blueprint is lost; the saved attempt names no model alias, or
+  another than the session's now, or its legacy adapter history is ambiguous; or an
+  effect of it that no adapter reconciles (a call of a tool that needs explicit
+  reconciliation, an operation the worker does not know or lost, or a question,
+  delegation or resource decision with no durable record). A
+  Resume that a process loss interrupted, that the model service's outage stopped, or
+  that only automatic recovery may not start (a changed policy) is not refused for
+  good: the tree keeps its Resume. The user's Send again or Discard of such an item
+  stops that research first, in the same write, as the user's Stop stops a tree, so that
+  no later Resume asks the item again.
+- `send_again`: its work stopped, as a Stop leaves it, or no research work was offered
+  it. The user's Send again or Discard; the session's Resume also sends these once no
+  unfinished tree waits for one.
+
+Send again queues the message once more, as fresh input the run reads as the user's own
+words (not the redelivery notice, which is for resumed work); Discard refuses it
+(`discarded`). A work request sent again waits for a run, and starts one, as a new request
+does; a discarded one is offered to no run again, though it stays open in its thread. A
+message a response consumed is delivered by reconciliation, never sent again: Send
+again and Discard refuse it.
 
 Work states are running, waiting, paused, blocked, completed and stopped. A failed or
 limited attempt pauses work; a missing result blocks it. A completed parent has no
@@ -56,7 +80,7 @@ are reported to their parent; Resume never restarts them implicitly.
 
 The existing session Resume action queues an idempotent durable request for the
 latest unfinished root. A selected work API may narrow this to a subtree. No held
-chat message is required. A new message requeues no tree's held input (above).
+chat message is required. A new message requeues no held input (above).
 The service gives Resume requests priority over ordinary admission in that session.
 A durable response reports counts and paged branch states/reasons, including blocked
 branches; it never calls an incomplete tree successfully resumed.
@@ -119,26 +143,33 @@ the scheduler neither scans nor retries; the run's `stopped` event carries `reas
 `model_unavailable`, once, by the run service at the run's end and by reconciliation
 for a Resume branch's run (a held input's reason follows its work's latest failure). The
 service's own failure backoff does not restart it either. The user's Resume sends the
-held input again once the service is back. While the tree the session's Resume continues
-waits for it (`RunState.waits_for_model`), the service starts no run for fresh input,
-which would fail the same way and be held for a tree of its own: the input waits, shown
-as waiting for the model service, and that one Resume's continuation answers it with the
-held input, oldest first, each once. Stop ends the wait, and the page offers it then. A
-Resume while the service is still down fails the same way and holds it again, the input
-written meanwhile with it. A Resume branch that ends on such an error is blocked with
-the same reason.
+held input again once the service is back. *The coordinator's design, which the owner
+can reverse:* while the tree the session's Resume continues waits for it, and no Resume of
+that tree was refused for good (`RunState.waits_for_model`), the service starts no run
+for fresh input, messages and work requests alike, which would fail the same way and be
+held for a tree of its own: the input waits, shown as waiting for the model service, and
+that one Resume's continuation answers it with the held input, oldest first, each once.
+The user may discard such a message meanwhile (`…/discard`). Stop ends the wait, and the
+page offers it then. A Resume while the service is still down fails the same way and
+holds it again, the input written meanwhile with it. A Resume branch that ends on such an
+error is blocked with the same reason; a Resume refused for good ends the wait, and what
+waited is then the user's to send again (`stops_research`, above).
 
 **Stop always ends retries** (amended 2026-12-15 by the owner). The session's Stop
 (`WorkRecords.stop_session`, the workspace's `POST …/sessions/{session}/stop`), in one
 transaction: cancels the run that holds the session, as a run's own Stop does; blocks
 every queued Resume, the user's or automatic recovery's, with reason `user_stop`, whose
-claim is then refused; stops the session's current tree and the tree of a Resume queued
-or running, where unfinished, so that automatic recovery neither starts it nor waits to;
-and holds input a run was offered that waits to be tried again, and the platform's own
-queued input (`user_stop`). A fresh message the user wrote meanwhile stays queued. Stop
-must really stop (the owner, 2026-12-15): the held input waits for the user, and a new
-message is answered on its own; only that message's Send again, or the session's Resume
-once no unfinished tree waits for one, sends it. The recovery status
+claim is then refused; stops the session's current tree, the tree of a Resume queued or
+running, and every tree that waits for the model service, where unfinished, so that
+automatic recovery neither starts it nor waits to and no wait for the model service is
+left; and holds input a run was offered that waits to be tried again, and the platform's
+own queued input (`user_stop`). Stop must really stop (the owner, 2026-12-15): the held
+input waits for the user, a work request a stopped run was offered among it, and a new
+message is answered on its own; only the item's Send again, or the session's Resume once
+no unfinished tree waits for one, sends it. Stop releases nothing either: what the user
+wrote while the research waited for the model service, which waited for that research and
+which no run was offered, is held with it (`user_stop`), messages and work requests alike;
+a fresh message written otherwise stays queued. The recovery status
 (`RecoveryStatus.page`) carries `retry`, the automatic retry the root waits for between
 attempts (its cause, the attempts made, at most ten, and when the next may be queued),
 from the scheduler's own eligibility check (`AutoRecovery.pending`), and `unavailable`,
