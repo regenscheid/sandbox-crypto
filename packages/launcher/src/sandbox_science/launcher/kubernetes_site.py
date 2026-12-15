@@ -727,16 +727,19 @@ def manager_fetches(site: Site, bundle: BundleConfig) -> ManagerFetches:
         checked = type(placement).model_validate(placement.model_dump())
     except ValueError as exc:
         raise BundleError(f"the fetch sandboxes' placement is invalid: {exc}") from None
-    return ManagerFetches(
-        image=profile.image,
-        placement=checked,
-        claim=fetch_claim(bundle),
-        ceiling_file=Path(PRIVATE, "agent-mcp-ceiling.yaml"),
-        targets_file=Path(PRIVATE, "agent-mcp-targets.yaml"),
-        # The floor the worker compiles under, so the manager's compile refuses as it does.
-        admin_hosts=tuple(_admin_hosts(site, bundle)),
-        owner_addresses=tuple(bundle.network.owner_addresses),
-    )
+    try:
+        return ManagerFetches(
+            image=profile.image,
+            placement=checked,
+            claim=fetch_claim(bundle),
+            ceiling_file=Path(PRIVATE, "agent-mcp-ceiling.yaml"),
+            targets_file=Path(PRIVATE, "agent-mcp-targets.yaml"),
+            # The floor the worker compiles under, so the manager's compile refuses as it does.
+            admin_hosts=tuple(_admin_hosts(site, bundle)),
+            owner_addresses=tuple(bundle.network.owner_addresses),
+        )
+    except ValueError as exc:
+        raise BundleError(f"[fetches] cannot make the manager's fetch sandboxes: {exc}") from None
 
 
 def helper_policy(site: Site) -> bytes:
@@ -774,7 +777,8 @@ def helper_policy(site: Site) -> bytes:
         found = helper_hosts(parse_policy(text.encode(), source="bootstrap/helpers.yaml"))
     except PolicyLoadError as exc:
         raise BundleError(f"[skills] source_hosts make no helper policy: {exc}") from None
-    assert found.sources == frozenset(hosts)  # noqa: S101 - as written above
+    if found.sources != frozenset(hosts) or found.auth:
+        raise BundleError("bootstrap/helpers.yaml is not the helper policy its hosts make")
     return text.encode()
 
 

@@ -1192,7 +1192,7 @@ async def test_policy_add_stores_revisions_for_environments(
     assert "  warning: resources.workspace_disk: not applied" in output
 
 
-def test_policy_add_helpers_takes_only_a_helper_policy_for_the_helpers_project(
+async def test_policy_add_helpers_takes_only_a_helper_policy_for_the_helpers_project(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """MC-35: ``--helpers`` stores a helper policy and grants it to the helper sandboxes'

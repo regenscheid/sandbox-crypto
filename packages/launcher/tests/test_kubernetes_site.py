@@ -22,7 +22,7 @@ from cryptography.hazmat.primitives.asymmetric import ec, ed25519
 from cryptography.x509.oid import NameOID
 
 from sandbox_science.contracts.openshell_version import OPENSHELL_VERSION
-from sandbox_science.launcher import toml
+from sandbox_science.launcher import kubernetes_site, toml
 from sandbox_science.launcher.kubernetes_bundle import render
 from sandbox_science.launcher.kubernetes_cli import main
 from sandbox_science.launcher.kubernetes_config import (
@@ -40,7 +40,7 @@ from sandbox_science.orchestrator.confinement.server import ControlSettings
 from sandbox_science.package_cache.settings import Settings as CacheSettings
 from sandbox_science.package_cache.settings import load_settings as load_cache
 from sandbox_science.policy import parse_policy
-from sandbox_science.policy.helpers import helper_hosts
+from sandbox_science.policy.helpers import HelperHosts, helper_hosts
 from sandbox_science.policy.openshell import compile_orchestrator
 from sandbox_science.policy_middleware.settings import load_settings as load_middleware
 from sandbox_science.worker.settings import load_settings as load_worker
@@ -1673,10 +1673,15 @@ def test_connectors_for_a_project_the_site_lacks_are_refused(tmp_path):
 # Fetch sandboxes (opt-in, docs/specs/managed-connectors-and-skills.md, MC-35, MC-36)
 
 
-def _fetching(tmp_path: Path, hosts: tuple[str, ...] = ("github.com",), **fetches: Any) -> Path:
+def _fetching(
+    tmp_path: Path, hosts: tuple[str, ...] = ("github.com",), image: str | None = None,
+    **fetches: Any,
+) -> Path:  # fmt: skip
     """A site with connectors, ``[fetches]`` in its bundle, and ``hosts`` as its
-    ``[skills] source_hosts``."""
+    ``[skills] source_hosts``; ``image``, the fetches' profile's image."""
     values = site_values(tmp_path, connectors=CONNECTORS)
+    if image is not None:
+        values["profiles"]["crypto-base"]["image"] = image
     bundle = {
         **bundle_values(connectors=CONNECTORS),
         "fetches": {"profile": "crypto-base", **fetches},
@@ -1776,3 +1781,23 @@ def test_fetches_need_connectors_and_one_of_the_sites_profiles(tmp_path):
     assert not (output / "bootstrap/helpers.yaml").exists()
     manager = json.loads((output / "secrets/runtime-manager/runtime-manager.json").read_text())
     assert "fetches" not in manager
+
+
+def test_fetch_settings_the_manager_refuses_are_the_sites_refusal(tmp_path):
+    """Re-review notes: a profile the site takes that the manager's fetch settings refuse,
+    such as an image name past their bound, is a BundleError naming [fetches], never a
+    model's error."""
+    image = "ghcr.io/" + "a" * 420 + "@sha256:" + "1" * 64
+    with pytest.raises(BundleError, match=r"\[fetches\] cannot make the manager's fetch"):
+        plan(*load(_fetching(tmp_path, image=image)))
+
+
+def test_the_helper_policy_is_checked_without_an_assert(tmp_path, monkeypatch):
+    """Re-review notes: the site checks the helper policy it writes with an explicit check,
+    which ``python -O`` keeps, not an assert."""
+    site, bundle = load(_fetching(tmp_path))
+    monkeypatch.setattr(
+        kubernetes_site, "helper_hosts", lambda _: HelperHosts(frozenset(), frozenset())
+    )
+    with pytest.raises(BundleError, match="not the helper policy its hosts make"):
+        plan(site, bundle)

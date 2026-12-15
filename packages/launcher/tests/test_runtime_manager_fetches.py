@@ -18,6 +18,7 @@ from typing import Any
 
 import pytest
 import yaml
+from pydantic import ValidationError
 
 from sandbox_science.contracts.classifications import RuntimeClassifications, RuntimePolicy
 from sandbox_science.launcher.mcp import OpenShell
@@ -25,7 +26,10 @@ from sandbox_science.launcher.runtime_manager import fetch_program
 from sandbox_science.launcher.runtime_manager.control import ControlClient, PendingFetch
 from sandbox_science.launcher.runtime_manager.control import ControlError as ControlClientError
 from sandbox_science.launcher.runtime_manager.fetches import FetchSandboxes, https_host
-from sandbox_science.launcher.runtime_manager.settings import RuntimeManagerSettings
+from sandbox_science.launcher.runtime_manager.settings import (
+    ManagerFetches,
+    RuntimeManagerSettings,
+)
 from sandbox_science.orchestrator.control import ControlError
 from sandbox_science.orchestrator.skills.objects import verified
 
@@ -413,3 +417,19 @@ def test_a_large_repository_with_a_small_pack_is_fetched(tmp_path: Path) -> None
     result = fetch_program.fetch(str(repo), "", "", "file")
     fetched, _ = verified(result, origin=str(repo), ref=None, root=None)
     assert [f.path for f in fetched.files] == ["alpha/SKILL.md"]
+
+
+def test_the_fetch_floor_is_read_with_the_settings() -> None:
+    """Re-review L-e: the deployment's floor is read when the settings are, as the worker
+    reads its own, not first at a fetch's compile."""
+    document = {
+        "image": "registry.example.test/minimal@sha256:" + "1" * 64,
+        "placement": KATA,
+        "claim": "sandbox-science-fetch-anchor",
+        "ceiling_file": "/private/ceiling.yaml",
+        "targets_file": "/private/targets.yaml",
+        "owner_addresses": ["not an address"],
+    }
+    with pytest.raises(ValidationError):
+        ManagerFetches.model_validate(document)
+    ManagerFetches.model_validate({**document, "owner_addresses": ["203.0.113.0/24"]})

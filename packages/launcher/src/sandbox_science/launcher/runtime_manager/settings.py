@@ -39,6 +39,7 @@ from pydantic import (
 from sandbox_science.contracts.model import Contract
 from sandbox_science.launcher.config import LauncherError, McpDirectServer, ThinkingReplayConfig
 from sandbox_science.launcher.runtime_owner import agent_settings
+from sandbox_science.policy import HardFloor
 from sandbox_science.policy.kubernetes import KubernetesProfile
 from sandbox_science.policy.model import Resources
 from sandbox_science.policy.openshell import OrchestratorTarget
@@ -327,6 +328,16 @@ class ManagerFetches(Contract):
         if profile.runtime_class_name is None or not _KATA.fullmatch(profile.runtime_class_name):
             raise ValueError("fetch sandboxes run only under a Kata RuntimeClass (tier 3)")
         return profile
+
+    @model_validator(mode="after")
+    def _floor(self) -> Self:
+        # Read now, as the worker reads its own, not at the first fetch's compile.
+        self.floor()
+        return self
+
+    def floor(self) -> HardFloor:
+        """The deployment's floor, beside the built-in one, as ``policy add`` used it."""
+        return HardFloor(frozenset(self.admin_hosts), frozenset(self.owner_addresses))
 
     def driver_config(self) -> str:
         """Every fetch sandbox's driver config: the Kata placement, and the claim mounted

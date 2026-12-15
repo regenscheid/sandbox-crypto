@@ -43,13 +43,7 @@ from sandbox_science.launcher.runtime_owner import (
     delete_recorded,
 )
 from sandbox_science.launcher.state import private_dir, write_private
-from sandbox_science.policy import (
-    HardFloor,
-    LoadedPolicy,
-    PolicyLoadError,
-    load_ceiling,
-    parse_policy,
-)
+from sandbox_science.policy import LoadedPolicy, PolicyLoadError, load_ceiling, parse_policy
 from sandbox_science.policy.helpers import HELPERS, helper_hosts
 from sandbox_science.policy.openshell import (
     CompileError,
@@ -207,7 +201,7 @@ class FetchSandboxes:
             load_targets(fetches.targets_file).sandbox,
             ceiling=load_ceiling(fetches.ceiling_file),
             # The deployment's floor, as the worker compiles under it (policy add).
-            floor=HardFloor(frozenset(fetches.admin_hosts), frozenset(fetches.owner_addresses)),
+            floor=fetches.floor(),
             kubernetes_placement=True,
         ).policy
         egress = compiled.network_policies.get(_EGRESS)
