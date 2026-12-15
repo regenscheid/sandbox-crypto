@@ -228,7 +228,7 @@ th {
 
 .ledger-split {
   display: grid;
-  grid-template-columns: minmax(18rem, 1fr) 5px minmax(0, var(--ledger-detail-width));
+  grid-template-columns: minmax(18rem, var(--ledger-list-width)) 5px minmax(0, 1fr);
   min-height: 34rem;
   border: 1px solid var(--border);
   border-top: 0;
