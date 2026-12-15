@@ -51,10 +51,9 @@ _log = logging.getLogger(__name__)
 Json = dict[str, Any]
 
 SAVES: Final = ("document.revision_created", "ledger.entry_created", "ledger.entry_revised")
-DRAWN: Final = frozenset(
-    {"image/png", "image/jpeg", "image/svg+xml", "application/pdf", "text/html"}
-)
-"""The types the GUI draws (FG-12); any other shows as a link."""
+DRAWN: Final = frozenset({"image/png", "image/jpeg", "image/svg+xml", "text/html"})
+"""The types the GUI draws in a document (FG-12); any other shows as a link, a PDF among
+them since the owner's decision of 2026-12-15."""
 MAX_IMAGE: Final = 8 * 1024 * 1024
 TEXTS_PER_DRAIN: Final = 4
 CHARTS_PER_TEXT: Final = 32

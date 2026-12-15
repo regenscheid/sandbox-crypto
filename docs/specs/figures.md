@@ -71,7 +71,7 @@ Terms:
   | --- | --- |
   | PNG, JPEG | An `<img>` in the page, its bytes from the preview origin |
   | SVG | An image inside a figure frame, so that it runs no script and loads nothing |
-  | PDF | The PDF viewer (PV-2 to PV-5) in a figure frame, one page fitted to the width |
+  | PDF | A link to the artifact, which opens in the PDF viewer (PV-2 to PV-5) *(owner, 2026-12-15: a document draws no PDF in its text)*; the artifact's own page shows it in the viewer's figure frame, one page fitted to the width |
   | HTML | A figure frame with scripts off |
   | Chart, diagram | A figure frame running the platform's figure renderer |
   | Any other type | A link to the artifact |

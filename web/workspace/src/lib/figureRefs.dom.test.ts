@@ -53,6 +53,8 @@ describe('a pin in the page’s words', () => {
     expect(pinView(pin('a.svg', { media_type: 'image/svg+xml' })).shown).toBe('frame');
     expect(pinView(pin('a.html', { media_type: 'text/html' })).shown).toBe('frame');
     expect(pinView(pin('a.csv', { media_type: 'text/csv' })).shown).toBe('link');
+    // A PDF is a link in a document, never a page drawn in the text (owner, 2026-12-15).
+    expect(pinView(pin('paper.pdf', { media_type: 'application/pdf' })).shown).toBe('link');
     expect(revisionText(pinView(pin('a.png')))).toBe('r3');
     expect(revisionText(pinView(pin('a.png', { latest: 5 })))).toBe('r3, newer: r5');
     const broken = pinView({ block: 'b1', kind: 'image', path: 'gone.png', unresolved: 'deleted' });

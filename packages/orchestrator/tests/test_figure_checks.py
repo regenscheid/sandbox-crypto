@@ -27,7 +27,7 @@ from sandbox_science.orchestrator.service import RunService
 from sandbox_science.orchestrator.worker_client import WorkerClient
 
 from .ledger_support import AnchoredLedger as Ledger
-from .test_artifact_inventory import SOURCE, record
+from .test_artifact_inventory import SOURCE, record, snapshot
 
 AGENT = Author(kind="agent", session_id="s", run_id="r1", role="main", model="scripted")
 IN_S = SOURCE.model_copy(
@@ -101,7 +101,16 @@ async def test_a_saved_documents_figures_are_checked_at_its_current_revision(
     inventory = ArtifactInventory(documents)
     record(inventory, "op1", CSV, source=IN_S, path="data/t.csv")
     record(inventory, "op2", b"%PDF-1", source=IN_S, path="plots/t.bin")
-    text = f"# T\n\n{chart()}\n\n![T](plots/t.bin) ![M](plots/missing.svg)\n\nWords.\n"
+    paper = snapshot(b"%PDF-1.7\n", path="papers/t.pdf", id="worker-op3").model_copy(
+        update={"media_type": "application/pdf", "project_id": IN_S.context.project_id}
+    )
+    inventory.begin(IN_S, "op3", "papers/t.pdf", None)
+    inventory.pin(IN_S, "op3", "papers/t.pdf", None, paper)
+    inventory.finish(IN_S, "op3", "papers/t.pdf", None, paper, b"%PDF-1.7\n")
+    text = (
+        f"# T\n\n{chart()}\n\n![T](plots/t.bin) ![M](plots/missing.svg)"
+        " ![P](papers/t.pdf)\n\nWords.\n"
+    )
     made = documents.create("p", name="n", title="T", text=text, author=AGENT, session_id="s")
     assert pending(documents) == 1
     checker = Checker()
@@ -119,6 +128,10 @@ async def test_a_saved_documents_figures_are_checked_at_its_current_revision(
     status, missing = found[(images, "file:1")]
     assert status == "rejected"
     assert missing["errors"][0]["message"].startswith("plots/missing.svg is not pinned")
+    # A PDF is a link in a document, not drawn in its text (owner, 2026-12-15).
+    status, paper = found[(images, "file:2")]
+    assert status == "accepted"
+    assert [note["kind"] for note in paper["notes"]] == ["link"]
 
     # Another block's change keeps the chart's result without checking it again; a
     # changed fence is checked, and its errors kept with their line and column.
