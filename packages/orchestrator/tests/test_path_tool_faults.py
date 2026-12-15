@@ -1560,19 +1560,25 @@ class NotToldReplaced(Violation):
     """The next result after a replacement does not say the workspace and packages went."""
 
 
-def replace_environment(harness: Harness) -> None:
+async def replace_environment(harness: Harness) -> None:
     """Replace the session's sandbox as a recreation does: its executor, kernels and
-    disk go; the next call meets a new one. The executor is this test's own child."""
+    disk go; the next call meets a new one. The executor is this test's own child.
+
+    It returns once the worker has seen its executor go (its channel closed), as it
+    would before a recreated sandbox answers: otherwise the next call can reach the dead
+    executor first and end "the executor went away", which no replacement says."""
     site = cast(FaultyWorker, harness.worker)
     environment = harness.context().environment_id
     connection = site.manager._connections.records[environment]
-    assert connection.channel is not None
-    process = connection.channel._process
+    channel = connection.channel
+    assert channel is not None
+    process = channel._process
     assert process is not None
     process.kill()
     for disk in harness.tmp.glob(f"worker/**/{environment}"):
         if disk.is_dir():
             shutil.rmtree(disk)
+    await eventually(lambda: channel.closed, describe="the worker saw its executor go")
 
 
 @pytest.mark.xfail(
@@ -1584,7 +1590,7 @@ async def test_a_replaced_environment_is_told_as_more_than_a_kernel_restart(
     harness: Harness,
 ) -> None:
     async def replaced() -> None:
-        replace_environment(harness)
+        await replace_environment(harness)
 
     record = await harness.run(
         "run-replaced",

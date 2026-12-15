@@ -563,7 +563,11 @@ async def test_cp_f1_a_capability_installs_in_its_turn_records_and_probes(
         pari.sha256,
         "GPL-2.0-or-later",
     )
-    assert str(world.cache.port) not in lockfile.model_dump_json()
+    # The lockfile names no cache address. Not the port's bare digits, which a file's hash
+    # can hold by chance: the cache's host, and the port as a URL has it.
+    recorded = lockfile.model_dump_json()
+    assert "127.0.0.1" not in recorded
+    assert f":{world.cache.port}/" not in recorded
     assert {(change.name, change.before, change.after) for change in done.changes} == {
         ("pari", None, "2.15.4"),
         ("gmp", None, "6.3.0"),
