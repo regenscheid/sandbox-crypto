@@ -14,13 +14,18 @@ bytes of a body are read, the whole request within ``timeout`` seconds (at most
 ``TIMEOUT``). Nothing is printed but the answers, and an error says no more than the kind
 of trouble: what a request or answer holds, a code, a verifier or a token, is never in it.
 
-On a host, where the registrar's job makes its requests itself with no proxy between it
-and the internet, each host's addresses are resolved and checked first (``checked``): one
-that resolves to an address that is not public (loopback, private, link-local, reserved)
-is refused, unless the operator listed it as one that may (``private``), and the request
-goes to the address checked, so that no answer of a resolver between the check and the
-connection sends it elsewhere. Through a proxy, as in an auth sandbox, the proxy resolves
-the host, and its policy decides.
+On a host, where the registrar's job makes its requests itself, each host's addresses are
+resolved and checked first (``checked``): one that resolves to an address that is not
+public (loopback, private, link-local, reserved, or an IPv6 form that carries such an IPv4
+address: mapped, compatible, NAT64's or 6to4's) is refused, unless the operator listed it
+as one that may (``private``), and the request goes to the address checked, so that no
+answer of a resolver between the check and the connection sends it elsewhere. Such a
+request goes straight there whatever proxy the environment names (``https_proxy``): a
+proxy would resolve the host and connect itself, out of the check's reach. Only a host
+the operator listed in ``private``, whose addresses are not checked, goes through such a
+proxy; so a host whose network reaches the internet through a proxy alone reaches an
+authorization server only once the operator lists it there. In an auth sandbox the
+sandbox's own proxy, OpenShell's, resolves the host, and its policy decides.
 """
 
 from __future__ import annotations
@@ -109,7 +114,7 @@ def fetch(
     deadline = time.monotonic() + float(timeout)
     data = body.encode("utf-8") if body is not None else None
     fields = {str(k): str(v) for k, v in named.items()}
-    if checked and not _proxied(str(url)):
+    if checked and (_host(str(url)) not in private or not _proxied(str(url))):
         return _direct(str(method), str(url), fields, data, limit, deadline, private)
     request = urllib.request.Request(  # noqa: S310 - an https URL, checked above
         str(url), data=data, method=str(method), headers=fields
@@ -127,22 +132,45 @@ def fetch(
         return {"error": f"the request failed ({type(error).__name__})"}
 
 
+def _host(url: str) -> str:
+    return urllib.parse.urlsplit(url).hostname or ""
+
+
 def _proxied(url: str) -> bool:
-    """Whether a proxy of this process's environment takes ``url``'s request."""
-    host = urllib.parse.urlsplit(url).hostname or ""
-    return "https" in urllib.request.getproxies() and not urllib.request.proxy_bypass(host)
+    """Whether a proxy of this process's environment would take ``url``'s request."""
+    return "https" in urllib.request.getproxies() and not urllib.request.proxy_bypass(_host(url))
+
+
+_NAT64 = ipaddress.ip_network("64:ff9b::/96")
+"""NAT64's well-known prefix (RFC 6052), whose addresses carry an IPv4 one in their last
+32 bits; its local-use prefix, ``64:ff9b:1::/48``, is not global to begin with."""
+_COMPATIBLE = ipaddress.ip_network("::/96")
+"""IPv4-compatible addresses (RFC 4291, 2.5.5.1, deprecated), ``::a.b.c.d``."""
 
 
 def public(address: str) -> bool:
     """Whether ``address`` is one on the public internet: not loopback, private,
-    link-local, reserved, multicast or unspecified, in any of its forms."""
+    link-local, reserved, multicast or unspecified, in any of its forms, an IPv6 address
+    that carries an IPv4 one judged by the IPv4 one it carries."""
     try:
         found = ipaddress.ip_address(address.split("%", 1)[0])
     except ValueError:
         return False
-    if isinstance(found, ipaddress.IPv6Address) and found.ipv4_mapped is not None:
-        found = found.ipv4_mapped
+    if isinstance(found, ipaddress.IPv6Address):
+        found = _carried(found) or found
     return found.is_global and not found.is_multicast
+
+
+def _carried(address: ipaddress.IPv6Address) -> ipaddress.IPv4Address | None:
+    """The IPv4 address an IPv6 one carries: IPv4-mapped, 6to4, NAT64's well-known prefix or
+    IPv4-compatible; none otherwise."""
+    if address.ipv4_mapped is not None:
+        return address.ipv4_mapped
+    if address.sixtofour is not None:
+        return address.sixtofour
+    if address in _NAT64 or address in _COMPATIBLE:
+        return ipaddress.IPv4Address(address.packed[12:])
+    return None
 
 
 class _Pinned(http.client.HTTPSConnection):

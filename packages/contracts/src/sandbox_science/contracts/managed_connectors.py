@@ -184,9 +184,11 @@ class ConnectorServer(Contract):
     provider: OperatorProviderName | None = None
     scheme: Scheme | None = None
     """A bearer server's scheme, sent as ``<scheme> <placeholder>`` (MC-24)."""
-    scopes: tuple[ScopeToken, ...] = Field(default=(), max_length=32)
+    scopes: Annotated[tuple[ScopeToken, ...], Field(max_length=32)] | None = None
     """An ``oauth`` server's: the scopes its connection holds, which a project's policy that
-    names the server's scopes must approve, each, for the project to be given it (MC-58)."""
+    names the server's scopes must approve, each, for the project to be given it (MC-58);
+    none named (the authorization server said none, and none was asked) is not known, and
+    such a policy approves no connection then. None: not an ``oauth`` server's."""
 
     def providers(self, name: str, configured: tuple[str, ...]) -> frozenset[str]:
         """The providers a project's policy may bind this server's headers to (MC-13): its

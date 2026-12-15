@@ -15,6 +15,7 @@ from typing import Any
 import pytest
 
 from sandbox_science.contracts import sealing
+from sandbox_science.contracts.oauth import origin_of, server_of
 from sandbox_science.orchestrator import cli, cli_managed
 from sandbox_science.orchestrator.control import ControlStore
 from sandbox_science.orchestrator.control.store import store_path
@@ -437,7 +438,8 @@ def test_connect_prints_the_authorization_url_and_waits_for_the_connection(
     status, _, err = _run(capsys, tmp_path, "connect", "notes", "--timeout", "0.5")
     assert (status, "still discovering" in err) == (1, True)
     (job,) = connections.jobs(records).discover
-    assert job.redirect_uri == "http://127.0.0.1:8200/oauth/callback/notes"
+    assert server_of(job.redirect_uri) == "notes"
+    assert origin_of(job.redirect_uri) == "http://127.0.0.1:8200"
     registration = Registration(
         issuer="https://auth.example.test",
         authorization_endpoint="https://auth.example.test/authorize",
@@ -565,9 +567,9 @@ def test_connect_wait_takes_the_address_the_browser_was_sent_back_to(tmp_path, c
         state = parse_qs(urlsplit(started[-1]).query)["state"][0]
         answer = f"?code=test-secret-code-pasted&state={state}"
         address = (
-            f"http://127.0.0.1:8200/oauth/callback/other{answer}\n"
+            f"http://127.0.0.1:8200/oauth/callback/other/{'s' * 22}{answer}\n"
             if not pasted
-            else f"http://127.0.0.1:8200/oauth/callback/notes{answer}\n"
+            else f"{job.redirect_uri}{answer}\n"
         )
         pasted.append(address)
         return address

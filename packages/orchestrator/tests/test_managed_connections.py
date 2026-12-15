@@ -22,10 +22,14 @@ from sandbox_science.contracts.oauth import (
     ACCESS_KEY,
     Discovered,
     Exchanged,
+    ExchangeJob,
     Refreshed,
     Registration,
     Revoked,
+    callback_of,
+    callback_parts,
     open_value,
+    origin_of,
     seal_value,
 )
 from sandbox_science.contracts.sealing import new_write, sealed_now
@@ -46,7 +50,7 @@ ADMIN = Actor(way="app", name="carol", sub="sub-carol", admin=True)
 MEMBER = Actor(way="app", name="bob", sub="sub-bob", admin=False)
 OPERATOR = Actor(way="cli", name="andy")
 ORIGIN = "https://ws.example.test"
-CALLBACK = f"{ORIGIN}/oauth/callback/notes"
+CALLBACK = f"{ORIGIN}/oauth/callback/notes/ssssssssssssssssssssss"
 BINDING = "test-binding-" + "b" * 31
 """The browser session that began an attempt in the app: only it completes it."""
 URL = "https://mcp.example.test/mcp"
@@ -141,6 +145,26 @@ class Store:
 @pytest.fixture
 def store(tmp_path: Path) -> Store:
     return Store(tmp_path)
+
+
+_NEW_SEGMENT = managed._segment  # the product's own, before the fixture below
+
+
+@pytest.fixture(autouse=True)
+def fixed_segment(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each discovery's redirect URI as these tests' registrations name it: its random
+    segment fixed (control makes a new one for each registration)."""
+    monkeypatch.setattr(managed, "_segment", lambda: "s" * 22)
+
+
+def test_each_registration_has_a_redirect_uri_of_its_own_with_a_random_segment() -> None:
+    """Review note 3: a server's redirect URI ends in 22 random characters made for its
+    registration, so that no server's is a prefix of another's, and none is guessed."""
+    first, second = (callback_of(ORIGIN, "notes", _NEW_SEGMENT()) for _ in range(2))
+    assert first != second
+    for made in (first, second):
+        server, segment = callback_parts(made)
+        assert (server, len(segment), origin_of(made)) == ("notes", 22, ORIGIN)
 
 
 def test_a_first_connect_asks_a_discovery_and_only_an_admin_or_the_operator_may(
@@ -392,7 +416,7 @@ def test_the_exchange_job_carries_the_sealed_values_and_its_report_clears_them(
     )  # fmt: skip
     # Recorded as the registrar's before it can write it, as an envelope's provider is.
     assert [r["provider"] for r in store.rows("managed_providers")] == ["ss-mcp-notes"]
-    with pytest.raises(ControlError, match="not exchanging"):
+    with pytest.raises(ControlError, match="not one of server notes's"):
         managed.report(
             store.records,
             "notes",
@@ -710,6 +734,21 @@ def test_no_refresh_is_asked_of_a_connection_a_reconnect_mends_or_is_making_anew
     assert managed.jobs(store.records).watch == ()
 
 
+def test_a_watched_connection_says_when_its_token_was_obtained(store: Store) -> None:
+    """Review note 6: a token whose response named no lifetime is refreshed by when it was
+    obtained, its exchange's or its last refresh's."""
+    store.registered()
+    store.exchanged()
+    before = int(datetime.now(UTC).timestamp() * 1000)
+    (watched,) = managed.jobs(store.records).watch
+    assert watched.obtained_at is not None
+    assert before - 60_000 <= watched.obtained_at <= before + 1_000
+    managed.report(store.records, "notes", Refreshed(spent=store.held(), outcome="refreshed"))
+    (again,) = managed.jobs(store.records).watch
+    assert again.obtained_at is not None
+    assert again.obtained_at >= watched.obtained_at
+
+
 def test_a_refresh_made_with_a_token_no_longer_held_changes_nothing(store: Store) -> None:
     """A refresh report names the refresh token it was made with: one control no longer
     holds (a reconnect's grant since, or a rotation's) is refused, and changes nothing."""
@@ -904,7 +943,7 @@ def test_an_answer_for_one_servers_attempt_is_not_taken_at_anothers_callback(
         resource="https://evil.example.test/mcp",
         auth_method="none",
         client_id="client-evil",
-        redirect_uri=f"{ORIGIN}/oauth/callback/evil",
+        redirect_uri=f"{ORIGIN}/oauth/callback/evil/ssssssssssssssssssssss",
     )
     _second(store, "evil", "https://evil.example.test/mcp", hostile)
     made = managed.connect(
@@ -913,7 +952,7 @@ def test_an_answer_for_one_servers_attempt_is_not_taken_at_anothers_callback(
     )  # fmt: skip
     assert made.url is not None
     query = {k: v[0] for k, v in parse_qs(urlsplit(made.url).query).items()}
-    assert query["redirect_uri"] == f"{ORIGIN}/oauth/callback/evil"
+    assert query["redirect_uri"] == f"{ORIGIN}/oauth/callback/evil/ssssssssssssssssssssss"
     with pytest.raises(ControlError, match="another server's callback"):
         managed.callback(
             store.records, ADMIN, query["state"], server="notes", binding=BINDING,
@@ -938,7 +977,7 @@ def test_a_registration_off_its_issuers_host_or_of_anothers_client_is_refused(
         resource="https://evil.example.test/mcp",
         auth_method="none",
         client_id="client-evil",
-        redirect_uri=f"{ORIGIN}/oauth/callback/evil",
+        redirect_uri=f"{ORIGIN}/oauth/callback/evil/ssssssssssssssssssssss",
     )
     _second(store, "evil", "https://evil.example.test/mcp", borrowed)
     found = managed.connection(store.records, "evil").connection
@@ -952,7 +991,7 @@ def test_a_registration_off_its_issuers_host_or_of_anothers_client_is_refused(
         }
     )
     _second(store, "evil2", "https://evil2.example.test/mcp", same_client.model_copy(
-        update={"redirect_uri": f"{ORIGIN}/oauth/callback/evil2",
+        update={"redirect_uri": f"{ORIGIN}/oauth/callback/evil2/ssssssssssssssssssssss",
                 "resource": "https://evil2.example.test/mcp"}
     ))  # fmt: skip
     found = managed.connection(store.records, "evil2").connection
@@ -1212,52 +1251,107 @@ def test_an_exchange_job_says_until_when_its_outcome_is_taken(store: Store) -> N
     assert [job.server for job in managed.jobs(store.records).exchange] == ["notes"]
 
 
-def test_a_reconnect_installs_its_grant_and_says_the_old_ones_revocation(
+def called_back(store: Store) -> ExchangeJob:
+    """An attempt of ``notes`` signed in and called back: its exchange, as the registrar
+    is given it."""
+    _, query = store.attempt()
+    managed.callback(
+        store.records, ADMIN, query["state"], server="notes", binding=BINDING, code=CODE,
+        iss=REGISTRATION.issuer,
+    )  # fmt: skip
+    (job,) = managed.jobs(store.records).exchange
+    return job
+
+
+def test_a_reconnect_queues_the_old_grant_until_its_revocation_is_said(
     store: Store,
 ) -> None:
-    """MC-58, option C: a reconnect's new grant replaces the old sealed refresh token, and
-    what came of revoking the old is kept and shown; one that failed keeps the old grant,
-    still connected; and one whose registration no longer fits is refused while it is
-    live, for a disconnect first, which revokes its grant with its client."""
+    """MC-58, option C, review L-5: a reconnect's new grant replaces the old sealed refresh
+    token, and the old one is queued for revocation, retried as a disconnect's, until it is
+    revoked or said to have failed, the connection staying connected; a grant issued that
+    the gateway did not take is queued alike, the old one kept; and one whose registration
+    no longer fits is refused while it is live, for a disconnect first."""
     store.registered()
     store.exchanged()
-    (row,) = store.rows("managed_connections")
-    old = sealing.Envelope.model_validate_json(row["refresh"])
-    _, query = store.attempt()
-    managed.callback(
-        store.records, ADMIN, query["state"], server="notes", binding=BINDING, code=CODE,
-        iss=REGISTRATION.issuer,
-    )  # fmt: skip
-    (job,) = managed.jobs(store.records).exchange
-    assert job.refresh == old  # to revoke once the new grant is installed
+    old = sealing.Envelope.model_validate_json(store.rows("managed_connections")[0]["refresh"])
+    job = called_back(store)
+    assert job.refresh == old  # told of every refresh made with it, before it is replaced
+    unused = store.grant("test-secret-refresh-unused-01")
     failed = Exchanged(
         attempt=job.attempt, outcome="failed", reason="the gateway did not take the token",
-        revoked="revoked",
+        refresh=unused,
     )  # fmt: skip
-    found = managed.report(store.records, "notes", failed).connection
-    assert found.state == "connected"
-    (row,) = store.rows("managed_connections")
-    assert sealing.Envelope.model_validate_json(row["refresh"]) == old
-    _, query = store.attempt()
-    managed.callback(
-        store.records, ADMIN, query["state"], server="notes", binding=BINDING, code=CODE,
-        iss=REGISTRATION.issuer,
-    )  # fmt: skip
-    (job,) = managed.jobs(store.records).exchange
+    found = managed.report(store.records, "notes", failed)
+    assert (found.connection.state, found.connection.revoking) == ("connected", 1)
+    assert (
+        sealing.Envelope.model_validate_json(store.rows("managed_connections")[0]["refresh"]) == old
+    )
+    (queued,) = managed.jobs(store.records).revoke
+    assert (queued.retired, queued.refresh, queued.registration) == (True, unused, REGISTRATION)
+    managed.report(store.records, "notes", Revoked(outcome="revoked", retired=unused.write))
+    assert store.rows("managed_revocations") == []
+    job = called_back(store)
     new = store.grant("test-secret-refresh-new-0123")
-    said = Exchanged(
-        attempt=job.attempt, outcome="connected", scopes=("notes:read",), refresh=new,
-        revoked_old="not_named",
-    )  # fmt: skip
-    found = managed.report(store.records, "notes", said).connection
-    assert "the old grant was not revoked" in (found.revocation or "")
-    (row,) = store.rows("managed_connections")
-    assert sealing.Envelope.model_validate_json(row["refresh"]) == new
+    said = Exchanged(attempt=job.attempt, outcome="connected", scopes=("notes:read",), refresh=new)
+    found = managed.report(store.records, "notes", said)
+    assert (found.connection.state, found.connection.revoking) == ("connected", 1)
+    assert (
+        sealing.Envelope.model_validate_json(store.rows("managed_connections")[0]["refresh"]) == new
+    )
+    (queued,) = managed.jobs(store.records).revoke
+    assert (queued.retired, queued.refresh) == (True, old)
+    # The registrar's report of it, told twice, settles it once.
+    gone = Revoked(outcome="not_named", reason="names none", retired=old.write)
+    found = managed.report(store.records, "notes", gone)
+    assert found.connection.revoking == 0
+    assert "the old grant was not revoked" in (found.connection.revocation or "")
+    assert managed.report(store.records, "notes", gone).revision == found.revision
+    assert managed.jobs(store.records).revoke == ()
+    events = [e for e in store.records.events(name="notes") if e.operation == "revoked"]
+    assert [e.detail["grant"] for e in events] == ["replaced", "unclaimed"]  # newest first
     with pytest.raises(ControlError, match="disconnect it first"):
         managed.connect(
             store.records, ADMIN, "notes", expected=store.connection().revision,
             origin="https://moved.example.test", binding=BINDING,
         )  # fmt: skip
+
+
+@pytest.mark.parametrize("reconnect", [False, True])
+def test_a_disconnect_during_an_exchange_revokes_the_grant_it_got(
+    store: Store, reconnect: bool
+) -> None:
+    """Review M-1: a disconnect that comes while the exchange's job runs, after it asked to
+    spend the code, ends the attempt; the job's report, its grant installed, is then no
+    connection's, so its grant is queued and revoked beside the connection's own, and the
+    disconnect says which grant came to what. Told twice, it is queued once."""
+    store.registered()
+    if reconnect:
+        store.exchanged()
+    held = store.rows("managed_connections")[0]["refresh"]
+    job = called_back(store)
+    managed.disconnect(store.records, ADMIN, "notes", expected=store.connection().revision)
+    new = store.grant("test-secret-refresh-raced-01")
+    said = Exchanged(attempt=job.attempt, outcome="connected", scopes=("notes:read",), refresh=new)
+    found = managed.report(store.records, "notes", said).connection
+    assert (found.state, found.step, found.revoking) == ("awaiting_connection", "disconnecting", 1)
+    assert managed.report(store.records, "notes", said).connection.revoking == 1
+    disconnect, unclaimed = managed.jobs(store.records).revoke
+    assert (disconnect.retired, unclaimed.retired, unclaimed.refresh) == (False, True, new)
+    assert disconnect.refresh == (sealing.Envelope.model_validate_json(held) if held else None)
+    first = Revoked(outcome="revoked") if reconnect else Revoked(outcome="none")
+    managed.report(store.records, "notes", first)
+    found = managed.report(
+        store.records, "notes", Revoked(outcome="revoked", retired=new.write)
+    ).connection
+    assert found.revoking == 0
+    assert (found.revocation or "").endswith(
+        "the grant an exchange got that the connection did not take was revoked at the "
+        "authorization server (RFC 7009)"
+    )
+    assert ("revoked at the authorization server" if reconnect else "no grant was held") in (
+        found.revocation or ""
+    )
+    assert store.rows("managed_revocations") == []
 
 
 def test_a_connection_shows_people_by_name_and_says_its_revocation(store: Store) -> None:

@@ -63,6 +63,9 @@ RESULT_BYTES: Final = 48 * 1024 * 1024
 """A fetch's result, read from the sandbox at most."""
 FETCH_SECONDS: Final = 600.0
 """How long the fetch program may run in its sandbox."""
+BATCH: Final = 4
+"""The most fetches made at one poll: the rest wait for the next, each fetch's sandbox up
+to ``FETCH_SECONDS``, so that a poll's batch never holds the helper sandboxes for long."""
 _ERROR_BYTES: Final = 4096
 _EGRESS: Final = "sandbox-science-egress"
 _CONTROL: Final = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
@@ -107,17 +110,22 @@ class FetchSandboxes:
         self.fetch_seconds = fetch_seconds
         self.lock = lock or asyncio.Lock()
         """Held while a fetch's sandbox lives: the helper sandboxes share one claim, which
-        attaches to one node, so an auth sandbox waits for it (``auth``)."""
+        attaches to one node, so an auth sandbox waits for it (``auth``). It is taken for
+        one fetch at a time, and ``asyncio.Lock`` hands it to its waiters in turn, so an
+        auth job that waits (a refresh before its token's expiry) goes next, not after
+        the whole batch."""
 
     async def keep(self, stopping: asyncio.Event) -> None:
-        """Make the open fetches at each poll until ``stopping``; a fetch's trouble is said
-        and tried again at the next."""
+        """Make the open fetches at each poll until ``stopping``, at most ``BATCH`` a poll,
+        the helper sandboxes' lock taken for each apart; a fetch's trouble is said and
+        tried again at the next."""
         while True:
             try:
-                async with self.lock:
-                    if await self.sweep():
-                        for pending in await asyncio.to_thread(self.control.fetches):
-                            await self.fetch(pending)
+                for pending in (await asyncio.to_thread(self.control.fetches))[:BATCH]:
+                    async with self.lock:
+                        if not await self.sweep():
+                            break
+                        await self.fetch(pending)
             except (LauncherError, OSError, ValueError) as exc:
                 self.say(f"fetches: {error_text(exc)}")
             if await wait_or_sleep(self.clock, stopping, self.poll):

@@ -35,7 +35,7 @@ from sandbox_science.contracts.oauth import (
     Reported,
 )
 from sandbox_science.contracts.sealing import CredentialReport, ManagedCredentials
-from sandbox_science.launcher.config import LauncherError
+from sandbox_science.launcher.config import LauncherError, ReportRefusedError
 
 _ANSWER_BYTES = 4096
 _MANAGED_BYTES = 1024 * 1024
@@ -312,6 +312,10 @@ class ControlClient:
         """Tell control what an auth job or the refresh's watch came to for ``server``."""
         body = Reported(report=report).model_dump_json().encode()
         status, value = self._call("POST", f"/managed/connections/{server}", body)
+        if status == 409:
+            raise ReportRefusedError(
+                f"control refused {server}'s connection report (409)" + _message(value)
+            )
         if status != 200:
             raise ControlError(
                 f"control answered {server}'s connection report with HTTP {status}"

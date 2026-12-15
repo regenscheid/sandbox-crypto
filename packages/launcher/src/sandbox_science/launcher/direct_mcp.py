@@ -334,15 +334,11 @@ def _egress(
                 left.append(_left_out(project, name, why))
                 reasons[name] = "awaiting_policy"
                 continue
-            held = (granted or {}).get(name, ())
-            if (beyond := _beyond(held, declared[name].auth)) and accepted is not None:
+            held = (granted or {}).get(name)
+            if (why := _beyond(held, declared[name].auth)) is not None and accepted is not None:
                 # One connection serves every project given the server (MC-51): a project
-                # whose policy names the scopes it may have is not given one that holds more.
-                why = (
-                    "its connection holds scopes its policy does not approve: "
-                    + ", ".join(beyond[:8])
-                    + (" …" if len(beyond) > 8 else "")
-                )
+                # whose policy names the scopes it may have is not given one that holds more,
+                # or one whose scopes are not known.
                 left.append(_left_out(project, name, why))
                 reasons[name] = "awaiting_policy"
                 continue
@@ -439,13 +435,27 @@ def _headers_agree(server: McpDirectServer, auth: McpAuth) -> bool:
     return len({header.lower() for header, _ in sent}) == len(sent)
 
 
-def _beyond(held: Collection[str], auth: McpAuth) -> list[str]:
-    """The scopes a managed ``oauth`` server's connection holds (``held``) that its policy,
-    naming the scopes the project may have (``OAuthAuth.scopes``), does not approve; none
-    when the policy names none (MC-58)."""
-    if not isinstance(auth, OAuthAuth) or not auth.scopes:
-        return []
-    return [scope for scope in held if scope not in auth.scopes]
+def _beyond(held: Collection[str] | None, auth: McpAuth) -> str | None:
+    """Why a managed ``oauth`` server's connection, holding the scopes ``held`` (None: not
+    one), is beyond what its policy approves, naming the scopes the project may have
+    (``OAuthAuth.scopes``): a scope it does not name, or scopes not known (the authorization
+    server named none, and none was asked), which may be any; none when the policy names
+    none (MC-58)."""
+    if held is None or not isinstance(auth, OAuthAuth) or not auth.scopes:
+        return None
+    if not held:
+        return (
+            "its connection's scopes are not known (its authorization server named none), "
+            "and its policy names the scopes the project may have"
+        )
+    beyond = [scope for scope in held if scope not in auth.scopes]
+    if not beyond:
+        return None
+    return (
+        "its connection holds scopes its policy does not approve: "
+        + ", ".join(beyond[:8])
+        + (" …" if len(beyond) > 8 else "")
+    )
 
 
 def _bound(name: str, host: str, pool: PoolCeiling) -> Reason:

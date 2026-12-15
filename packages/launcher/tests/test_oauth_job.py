@@ -14,6 +14,7 @@ import asyncio
 import base64
 import json
 import socket
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -27,7 +28,9 @@ from sandbox_science.contracts import sealing
 from sandbox_science.contracts.oauth import (
     ACCESS_KEY,
     DiscoveryJob,
+    Exchanged,
     ExchangeJob,
+    Refreshed,
     Registration,
     Revoke,
     Watched,
@@ -40,7 +43,7 @@ from sandbox_science.launcher.oauth_job import Answer, JobError, Requests, Unava
 
 SERVER = "https://mcp.example.test/mcp"
 ISSUER = "https://auth.example.test"
-CALLBACK = "https://ws.example.test/oauth/callback/notes"
+CALLBACK = "https://ws.example.test/oauth/callback/notes/ssssssssssssssssssssss"
 WRITE = "a" * 32
 HOSTS = frozenset({"mcp.example.test", "auth.example.test"})
 PRM = "https://mcp.example.test/.well-known/oauth-protected-resource/mcp"
@@ -364,7 +367,6 @@ def test_an_exchange_sends_the_code_with_its_verifier_and_hands_each_value_apart
     )
     assert open_value(key, report.refresh, bound) == "test-secret-refresh-1"
     assert "test-secret-refresh-1" not in report.model_dump_json()
-    assert report.revoked_old is None  # a first connection: no old grant
     for args, values in gateway.commands:
         assert not any("test-secret" in arg for arg in args)  # never in an argument
         assert "test-secret-refresh-1" not in values.values()
@@ -406,21 +408,24 @@ def test_values_sealed_for_another_token_endpoint_do_not_open_and_nothing_is_sen
     assert stub.asked == []
 
 
-def test_a_refused_client_is_said_so_and_tokens_the_gateway_refuses_are_revoked(
+def test_a_refused_client_is_said_so_and_a_grant_the_gateway_refuses_is_handed_over(
     key: Any,
 ) -> None:
+    """A grant issued that the gateway does not take is reported sealed, for control to
+    queue for revocation, retried as a disconnect's (review L-5), not revoked once here."""
     refused = Stub(answers={f"{ISSUER}/token": ok({"error": "invalid_client"}, 401)})
     report, _ = oauth_job.exchange(exchange_job(key), refused, key, cast(OpenShell, Gateway()))
     assert (report.outcome, report.refused_client) == ("failed", True)
     stub = Stub(answers={f"{ISSUER}/token": ok(TOKENS), f"{ISSUER}/revoke": ok({})})
     gateway = Gateway(failing="create")
     report, _ = oauth_job.exchange(exchange_job(key), stub, key, cast(OpenShell, gateway))
-    assert (report.outcome, report.revoked) == ("failed", "revoked")
-    revoked = [body for _, url, _, body in stub.asked if url.endswith("/revoke")]
-    assert [dict(p.split("=", 1) for p in (b or "").split("&"))["token"] for b in revoked] == [
-        "test-secret-refresh-1",
-        "test-secret-access-1",
-    ]
+    assert (report.outcome, report.revoked) == ("failed", None)
+    assert report.refresh is not None
+    bound = REGISTRATION.bound(
+        key.deployment, "notes", report.refresh.write, "refresh_token", report.refresh.sealed_at
+    )
+    assert open_value(key, report.refresh, bound) == "test-secret-refresh-1"
+    assert not any(url.endswith("/revoke") for _, url, _, _ in stub.asked)
 
 
 @pytest.mark.parametrize(
@@ -429,18 +434,50 @@ def test_a_refused_client_is_said_so_and_tokens_the_gateway_refuses_are_revoked(
         ({**TOKENS, "token_type": "mac"}, "bearer"),
         ({k: v for k, v in TOKENS.items() if k != "refresh_token"}, "refresh token"),
         ({**TOKENS, "access_token": "has space"}, "access token"),
-        ({**TOKENS, "expires_in": "3600"}, "lifetime"),
+        ({**TOKENS, "expires_in": "soon"}, "lifetime"),
+        ({**TOKENS, "expires_in": -1}, "lifetime"),
+        ({**TOKENS, "refresh_token": "x" * 8193}, "refresh token"),
     ],
 )
 def test_a_token_response_that_is_not_as_it_must_be_fails_and_is_revoked(
     key: Any, tokens: dict[str, Any], match: str
 ) -> None:
+    """One whose refresh token can be kept hands it over sealed, for control to queue for
+    revocation; one whose cannot has what it issued revoked at once."""
     stub = Stub(answers={f"{ISSUER}/token": ok(tokens), f"{ISSUER}/revoke": ok({})})
     gateway = Gateway()
     report, _ = oauth_job.exchange(exchange_job(key), stub, key, cast(OpenShell, gateway))
     assert report.outcome == "failed"
     assert match in report.reason
     assert not any(c[0][:2] == ["provider", "create"] for c in gateway.commands)
+    revoked = [body for _, url, _, body in stub.asked if url.endswith("/revoke")]
+    if report.refresh is None:
+        assert revoked  # nothing kept: what was issued is revoked here
+    else:
+        assert revoked == []  # handed over: control queues it
+
+
+@pytest.mark.parametrize(
+    ("lifetime", "seconds"),
+    [(3600, 3600), (3600.9, 3600), ("3600", 3600), (None, None)],
+)
+def test_a_lifetime_is_taken_as_servers_send_it(
+    key: Any, lifetime: object, seconds: int | None
+) -> None:
+    """``expires_in`` as a number of seconds, an integer, a finite number or digits, and a
+    response that names no type taken as a bearer token's."""
+    answered = {k: v for k, v in TOKENS.items() if k not in ("expires_in", "token_type")}
+    if lifetime is not None:
+        answered["expires_in"] = lifetime
+    stub = Stub(answers={f"{ISSUER}/token": ok(answered)})
+    before = int(time.time() * 1000)
+    report, _ = oauth_job.exchange(exchange_job(key), stub, key, cast(OpenShell, Gateway()))
+    assert report.outcome == "connected"
+    if seconds is None:
+        assert report.expires_at is None
+    else:
+        assert report.expires_at is not None
+        assert before + seconds * 1000 <= report.expires_at <= before + seconds * 1000 + 5_000
 
 
 def test_a_client_secret_goes_in_a_basic_header_for_client_secret_basic(key: Any) -> None:
@@ -509,10 +546,10 @@ def test_a_request_goes_only_to_a_listed_host_name_over_https_on_443(url: str, t
         assert "error" in oauth_http.fetch({"method": "GET", "url": url}, hosts)
 
 
-def test_a_reconnect_updates_the_provider_and_revokes_the_old_grant(key: Any) -> None:
+def test_a_reconnect_updates_the_provider_and_leaves_the_old_grant_to_control(key: Any) -> None:
     """MC-58, option C: a provider that exists has its access token updated onto its
-    stable placeholder; then the old grant's refresh token, which the job is given sealed,
-    is revoked with its hint; no command gets a refresh token."""
+    stable placeholder; the old grant is control's to queue for revocation (review L-5), so
+    the job opens and revokes none of it; no command gets a refresh token."""
     stub = Stub(answers={f"{ISSUER}/token": ok(TOKENS), f"{ISSUER}/revoke": ok({})})
     made = oauth_job.profile(exchange_job(key))
     gateway = Gateway(providers=[{"name": "ss-mcp-notes", "type": made["id"]}])
@@ -523,7 +560,7 @@ def test_a_reconnect_updates_the_provider_and_revokes_the_old_grant(key: Any) ->
     )
     job = exchange_job(key).model_copy(update={"refresh": old})
     report, updated = oauth_job.exchange(job, stub, key, cast(OpenShell, gateway))
-    assert (report.outcome, updated, report.revoked_old) == ("connected", True, "revoked")
+    assert (report.outcome, updated) == ("connected", True)
     ((args, values),) = gateway.commands
     assert report.expires_at is not None
     assert args == [
@@ -531,21 +568,104 @@ def test_a_reconnect_updates_the_provider_and_revokes_the_old_grant(key: Any) ->
         "--credential-expires-at", f"{ACCESS_KEY}={instant(report.expires_at)}", "--wait",
     ]  # fmt: skip
     assert values == {ACCESS_KEY: "test-secret-access-1"}
-    (revoked,) = [body for _, url, _, body in stub.asked if url.endswith("/revoke")]
-    form = dict(pair.split("=", 1) for pair in (revoked or "").split("&"))
-    assert (form["token"], form["token_type_hint"]) == ("test-secret-refresh-old", "refresh_token")
-    # The gateway refusing the new token keeps the old grant, revokes the new one's tokens,
-    # and revokes nothing of the old.
+    assert not any(url.endswith("/revoke") for _, url, _, _ in stub.asked)
+    # The gateway refusing the new token keeps the old grant, and hands the new one over to
+    # be queued for revocation.
     refused = Gateway(providers=gateway.providers, failing="update")
     stub = Stub(answers={f"{ISSUER}/token": ok(TOKENS), f"{ISSUER}/revoke": ok({})})
     report, updated = oauth_job.exchange(job, stub, key, cast(OpenShell, refused))
-    assert (report.outcome, report.revoked, updated) == ("failed", "revoked", False)
-    revoked_tokens = [
-        dict(pair.split("=", 1) for pair in (body or "").split("&"))["token"]
-        for _, url, _, body in stub.asked
-        if url.endswith("/revoke")
-    ]
-    assert revoked_tokens == ["test-secret-refresh-1", "test-secret-access-1"]
+    assert (report.outcome, report.revoked, updated) == ("failed", None, False)
+    assert report.refresh is not None
+    assert not any(url.endswith("/revoke") for _, url, _, _ in stub.asked)
+
+
+def test_a_new_grant_is_handed_over_to_keep_before_anything_else(key: Any) -> None:
+    """Review L-2: once the token response holds a refresh token, it is sealed and handed
+    to the registrar to keep, in the report control is to be told should the job go no
+    further, before the gateway is touched; a registrar that does not keep it has what was
+    issued revoked, so that no grant is left that control does not know of."""
+    stub = Stub(answers={f"{ISSUER}/token": ok(TOKENS), f"{ISSUER}/revoke": ok({})})
+    gateway = Gateway()
+    handed: list[tuple[Exchanged, int]] = []
+
+    def keep(report: Exchanged) -> bool:
+        handed.append((report, len(gateway.commands)))
+        return True
+
+    job = exchange_job(key)
+    report, _ = oauth_job.exchange(job, stub, key, cast(OpenShell, gateway), keep=keep)
+    ((kept, commands),) = handed
+    assert commands == 0  # before the provider is made
+    assert (kept.outcome, kept.refresh) == ("failed", report.refresh)
+    assert report.outcome == "connected"
+    stub = Stub(answers={f"{ISSUER}/token": ok(TOKENS), f"{ISSUER}/revoke": ok({})})
+    gateway = Gateway()
+    report, _ = oauth_job.exchange(job, stub, key, cast(OpenShell, gateway), keep=lambda _: False)
+    assert (report.outcome, report.revoked, report.refresh) == ("failed", "revoked", None)
+    assert not any(c[0][:2] == ["provider", "create"] for c in gateway.commands)
+    revoked = [body for _, url, _, body in stub.asked if url.endswith("/revoke")]
+    tokens = [dict(p.split("=", 1) for p in (b or "").split("&"))["token"] for b in revoked]
+    assert tokens == ["test-secret-refresh-1", "test-secret-access-1"]
+    # A refresh alike: handed over before the provider is updated; not kept, revoked.
+    held = watched(key)
+    refreshed: list[tuple[Refreshed, int]] = []
+    gateway = Gateway()
+
+    def keeps(report: Refreshed) -> bool:
+        refreshed.append((report, len(gateway.commands)))
+        return True
+
+    stub = Stub(answers={f"{ISSUER}/token": ok(TOKENS)})
+    said, _ = oauth_job.refresh(held, stub, key, cast(OpenShell, gateway), keep=keeps)
+    ((kept_refresh, commands),) = refreshed
+    assert commands == 0
+    assert (kept_refresh.spent, kept_refresh.refresh) == (held.refresh.write, said.refresh)
+    stub = Stub(answers={f"{ISSUER}/token": ok(TOKENS), f"{ISSUER}/revoke": ok({})})
+    said, updated = oauth_job.refresh(
+        held, stub, key, cast(OpenShell, Gateway()), keep=lambda _: False
+    )
+    assert (said.outcome, said.failure, updated) == ("failed", "invalid_grant", False)
+    assert any(url.endswith("/revoke") for _, url, _, _ in stub.asked)
+
+
+@pytest.mark.parametrize(
+    "answered",
+    [
+        {**TOKENS, "expires_in": "soon"},
+        {k: v for k, v in TOKENS.items() if k != "access_token"},
+        {**TOKENS, "token_type": "mac"},
+        {**TOKENS, "access_token": "a" * 8193},
+    ],
+)
+def test_a_refresh_token_issued_is_kept_whatever_else_of_the_answer_is_wrong(
+    key: Any, answered: dict[str, Any]
+) -> None:
+    """Review L-1: the server may have spent the old refresh token, so the one it issued
+    in its place is sealed and reported, a failure that passes, whatever else is wrong."""
+    held = watched(key)
+    stub = Stub(answers={f"{ISSUER}/token": ok(answered)})
+    gateway = Gateway()
+    said, updated = oauth_job.refresh(held, stub, key, cast(OpenShell, gateway))
+    assert (said.outcome, said.failure, updated) == ("failed", "transient", False)
+    assert said.refresh is not None
+    assert gateway.commands == []
+    bound = REGISTRATION.bound(
+        key.deployment, "notes", said.refresh.write, "refresh_token", said.refresh.sealed_at
+    )
+    assert open_value(key, said.refresh, bound) == "test-secret-refresh-1"
+
+
+def test_a_refresh_token_too_long_to_keep_is_revoked_and_the_grant_is_for_a_reconnect(
+    key: Any,
+) -> None:
+    long = "r" * 9000
+    stub = Stub(answers={f"{ISSUER}/token": ok({**TOKENS, "refresh_token": long}),
+                         f"{ISSUER}/revoke": ok({})})  # fmt: skip
+    said, _ = oauth_job.refresh(watched(key), stub, key, cast(OpenShell, Gateway()))
+    assert (said.outcome, said.failure, said.refresh) == ("failed", "invalid_grant", None)
+    revoked = [body for _, url, _, body in stub.asked if url.endswith("/revoke")]
+    assert any(long in (body or "") for body in revoked)
+    assert long not in said.model_dump_json()
 
 
 def instant(milliseconds: int) -> str:
@@ -830,8 +950,10 @@ async def test_on_a_host_a_name_that_resolves_off_the_internet_is_refused(
         resolved.append(address)
         return [(2, 1, 6, "", (address, port))]
 
-    for name in ("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"):
-        monkeypatch.delenv(name, raising=False)
+    # A proxy the environment names is not used: it would resolve and connect itself, out
+    # of the check's reach (review note 4).
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("https_proxy", "http://127.0.0.1:9")
     monkeypatch.setenv("SSL_CERT_FILE", str(tmp_path / "ca.pem"))
     monkeypatch.setattr(oauth_http, "PORT", port)
     monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
@@ -840,6 +962,10 @@ async def test_on_a_host_a_name_that_resolves_off_the_internet_is_refused(
     try:
         refused = await asyncio.to_thread(oauth_http.fetch, asked, hosts, checked=True)
         assert refused == {"error": "the host resolves to an address that is not public"}
+        # A host the operator lists as private, whose addresses are not checked, may go
+        # through the environment's proxy; with none, it goes straight to its address.
+        for name in ("HTTPS_PROXY", "https_proxy"):
+            monkeypatch.delenv(name)
         resolved.clear()
         taken = await asyncio.to_thread(oauth_http.fetch, asked, hosts, checked=True, private=hosts)
         assert taken["status"] == 200
@@ -853,10 +979,19 @@ async def test_on_a_host_a_name_that_resolves_off_the_internet_is_refused(
         "10.0.0.1",
         "169.254.169.254",
         "::1",
+        "::",
         "fd00::1",
         "::ffff:10.0.0.1",
+        "64:ff9b::7f00:1",  # NAT64 of 127.0.0.1
+        "64:ff9b::a9fe:a9fe",  # NAT64 of 169.254.169.254
+        "64:ff9b:1::a00:1",  # NAT64's local-use prefix
+        "::7f00:1",  # IPv4-compatible 127.0.0.1
+        "::a00:1",  # IPv4-compatible 10.0.0.1
+        "2002:a00:1::1",  # 6to4 of 10.0.0.1
     ):
-        assert not oauth_http.public(address)
+        assert not oauth_http.public(address), address
+    assert oauth_http.public("64:ff9b::5db8:d70e")  # NAT64 of a public address
+    assert oauth_http.public("2606:4700::1111")
 
 
 def test_a_refresh_is_due_at_a_quiet_moment_and_before_expiry_whatever_the_gap() -> None:
@@ -894,6 +1029,31 @@ def test_a_refresh_is_due_at_a_quiet_moment_and_before_expiry_whatever_the_gap()
     assert registrar.due(asked, now + 30 * 60_000, now + GAP) == "quiet"
 
 
+def test_a_token_with_no_lifetime_is_refreshed_by_when_it_was_obtained() -> None:
+    """Review note 6: a token response that names no lifetime leaves no expiry to refresh
+    by; such a token is refreshed at a quiet moment from 50 minutes after it was obtained,
+    and whatever is in flight from 61, as one of 65 minutes would be."""
+    from sandbox_science.launcher.oauth_registrar import UNTIMED, OAuthRegistrar
+
+    registrar = OAuthRegistrar(
+        key_file=Path("/nonexistent"),
+        cli=cast(Any, None),
+        control=cast(Any, None),
+        memory=Path("/nonexistent"),
+    )
+    now = 10**12
+    minute = 60_000
+    held = cast(Any, Watched).model_construct(
+        server="s", provider="ss-mcp-s", rotate=False, obtained_at=now - 30 * minute
+    )
+    assert 65 * minute == UNTIMED
+    assert registrar.due(held, None, now) is None
+    assert registrar.due(held, None, now + 20 * minute) == "quiet"
+    assert registrar.due(held, None, now + 31 * minute) == "forced"
+    unknown = held.model_copy(update={"obtained_at": None})
+    assert registrar.due(unknown, None, now + 10**9) is None
+
+
 def test_any_answer_a_discovery_cannot_take_fails_it_rather_than_waiting(
     key: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -909,3 +1069,24 @@ def test_any_answer_a_discovery_cannot_take_fails_it_rather_than_waiting(
         "failed",
         "an answer is not one a discovery takes (ValueError)",
     )
+
+
+def test_the_registrars_memory_is_rewritten_over_what_it_held(tmp_path: Path) -> None:
+    """Review L-6: the memory file is replaced in one step, and the old file's bytes are
+    then overwritten in place, so that a sealed token no longer named does not stay in them
+    (as far as the file system writes in place)."""
+    import os
+
+    from sandbox_science.launcher.oauth_registrar import _scrubbed
+
+    path = tmp_path / "oauth-exchanged.json"
+    path.write_text('{"sealed": "test-secret-sealed-token"}\n')
+    old = os.open(path, os.O_RDONLY)
+    try:
+        _scrubbed(path, "{}\n")
+        size = os.fstat(old).st_size
+        assert os.pread(old, size, 0) == bytes(size)
+    finally:
+        os.close(old)
+    assert path.read_text() == "{}\n"
+    assert oct(path.stat().st_mode & 0o777) == "0o600"

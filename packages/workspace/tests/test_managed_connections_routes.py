@@ -37,7 +37,8 @@ from .test_reviews import TOKEN
 
 pytestmark = pytest.mark.asyncio
 ClientFactory = Callable[..., Awaitable[TestClient[Any, Any]]]
-CALLBACK = "https://ws.example.test/oauth/callback/notes"
+SEGMENT = "ssssssssssssssssssssss"
+CALLBACK = f"https://ws.example.test/oauth/callback/notes/{SEGMENT}"
 CODE = "test-secret-code-from-the-browser-0123"
 REGISTRATION = Registration(
     issuer="https://auth.example.test",
@@ -49,6 +50,13 @@ REGISTRATION = Registration(
     client_id="client-1",
     redirect_uri=CALLBACK,
 )
+
+
+@pytest.fixture(autouse=True)
+def fixed_segment(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each discovery's redirect URI as these tests name it: its random segment fixed
+    (control makes a new one for each registration)."""
+    monkeypatch.setattr(managed, "_segment", lambda: "s" * 22)
 
 
 class Deployment:
@@ -103,29 +111,36 @@ async def test_an_admins_connect_answers_the_url_and_only_its_session_completes_
     assert (await client.post(url, json={"expected": 0}, headers=member)).status == 403
     first = await client.post(url, json={"expected": 0}, headers=admin)
     assert first.status == 200
+    (earlier,) = (c for n, c in first.cookies.items() if n.startswith(managed_routes.BINDING))
     made = await first.json()
     assert (made["connection"]["step"], made["authorization_url"]) == ("discovering", None)
     deployment.discovered()
     shown = await (await client.get("/api/v0/managed/connections", headers=member)).json()
     ((found),) = shown["connections"]
     assert found["connection"]["step"] == "ready"
+    # A binding the browser sends is never adopted: each Connect makes its own (note 1).
     second = await client.post(url, json={"expected": found["revision"]}, headers=admin)
     (binding,) = (c for n, c in second.cookies.items() if n.startswith(managed_routes.BINDING))
-    assert (binding["httponly"], binding["samesite"], binding["path"]) == (
-        True, "Strict", "/api/v0/managed",
-    )  # fmt: skip
+    assert binding.value != earlier.value  # the browser sent the first: not adopted
+    # Plain HTTP here, as on a host's loopback: no __Host- prefix, which needs Secure.
+    assert (binding["httponly"], binding["samesite"], binding["path"]) == (True, "Lax", "/")
     attempt = await second.json()
     query = {k: v[0] for k, v in parse_qs(urlsplit(attempt["authorization_url"]).query).items()}
     assert (query["redirect_uri"], query["code_challenge_method"]) == (CALLBACK, "S256")
     state = query["state"]
     # What the callback page posts, in a member's session first.
-    answer = {"server": "notes", "state": state, "code": CODE, "iss": REGISTRATION.issuer}
+    answer = {"server": "notes", "segment": SEGMENT, "state": state, "code": CODE,
+              "iss": REGISTRATION.issuer}  # fmt: skip
     callback = "/api/v0/managed/oauth/callback"
     refused = await client.post(callback, json=answer, headers=member)
     assert refused.status == 403
     elsewhere_answer = await elsewhere.post(callback, json=answer, headers=dave)
     assert elsewhere_answer.status == 403
     assert "another browser session" in (await elsewhere_answer.json())["error"]["message"]
+    # Another segment than the registration's: it came back to another callback (note 3).
+    astray = await client.post(callback, json={**answer, "segment": "t" * 22}, headers=admin)
+    assert astray.status == 409
+    assert "another callback" in (await astray.json())["error"]["message"]
     taken = await client.post(callback, json=answer, headers=admin)
     assert taken.status == 200
     assert await taken.json() == {"server": "notes", "state": "connecting"}
@@ -150,7 +165,9 @@ async def test_an_admins_connect_answers_the_url_and_only_its_session_completes_
     refusals = [
         e.actor.name for e in events if e.operation == "callback" and e.outcome == "refused"
     ]
-    assert refusals == ["authentik:carol", "authentik:dave", "authentik:bob"]  # newest first
+    assert refusals == [  # newest first: the state reused, the segment astray, then
+        "authentik:carol", "authentik:carol", "authentik:dave", "authentik:bob",
+    ]  # fmt: skip
     logged = "\n".join(record.getMessage() for record in caplog.records)
     assert CODE not in logged
     assert state not in logged
@@ -198,7 +215,8 @@ async def test_the_callback_of_an_attempt_the_cli_began_is_an_admins_once(
     url = next(line.strip() for line in err.splitlines() if line.strip().startswith("https://"))
     assert "share it with no one" in err
     state = parse_qs(urlsplit(url).query)["state"][0]
-    answer = {"server": "notes", "state": state, "code": CODE, "iss": REGISTRATION.issuer}
+    answer = {"server": "notes", "segment": SEGMENT, "state": state, "code": CODE,
+              "iss": REGISTRATION.issuer}  # fmt: skip
     callback = "/api/v0/managed/oauth/callback"
     assert (await client.post(callback, json=answer, headers=member)).status == 403
     asked = await client.post(callback, json=answer, headers=admin)
@@ -239,7 +257,9 @@ async def test_each_servers_callback_page_needs_no_session_and_echoes_nothing(
     client = await aiohttp_client(
         create_app(ProjectStore(state_dir, readonly=True), static_dir, login_token=TOKEN)
     )
-    page = await client.get("/oauth/callback/notes", params={"code": CODE, "state": "test-state"})
+    page = await client.get(
+        f"/oauth/callback/notes/{SEGMENT}", params={"code": CODE, "state": "test-state"}
+    )
     assert page.status == 200
     text = await page.text()
     assert CODE not in text
@@ -247,19 +267,22 @@ async def test_each_servers_callback_page_needs_no_session_and_echoes_nothing(
     assert page.headers["Cache-Control"] == "no-store"
     assert "script-src 'self'" in page.headers["Content-Security-Policy"]
     assert page.headers["Referrer-Policy"] == "no-referrer"
-    # The one callback of every server is gone: what answers there is not this page.
-    old = await client.get("/oauth/callback", params={"state": "x"})
-    assert "Completing a connection" not in await old.text()
+    # The one callback of every server is gone, and a server's without its segment: what
+    # answers there is not this page.
+    for gone in ("/oauth/callback", "/oauth/callback/notes"):
+        old = await client.get(gone, params={"state": "x"})
+        assert "Completing a connection" not in await old.text()
     script = await client.get("/oauth/callback.js")
     assert script.status == 200
     said = await script.text()
     assert "replaceState" in said
-    assert "pathname.split" in said  # the server is the path's
+    assert "pathname.split" in said  # the server and its segment are the path's
+    assert "segment" in said
     assert "innerHTML" not in said
     # Its answer is an API route: no session, no callback.
     posted = await client.post(
         "/api/v0/managed/oauth/callback",
-        json={"server": "notes", "state": "test-state", "code": CODE},
+        json={"server": "notes", "segment": SEGMENT, "state": "test-state", "code": CODE},
         headers={"Origin": str(client.make_url("/")).rstrip("/")},
     )
     assert posted.status == 401
@@ -300,7 +323,8 @@ async def test_without_an_admin_group_the_app_connects_disconnects_and_completes
     )
     assert made.url is not None
     state = parse_qs(urlsplit(made.url).query)["state"][0]
-    answer = {"server": "notes", "state": state, "code": CODE, "iss": REGISTRATION.issuer}
+    answer = {"server": "notes", "segment": SEGMENT, "state": state, "code": CODE,
+              "iss": REGISTRATION.issuer}  # fmt: skip
     for claim in (False, True):
         refused = await client.post(
             "/api/v0/managed/oauth/callback", json={**answer, "claim": claim}, headers=origin
@@ -328,7 +352,7 @@ async def test_a_body_that_does_not_read_is_refused_without_repeating_it(
     origin = {"Origin": str(client.make_url("/")).rstrip("/")}
     admin = {**as_user(authentik.token("carol", (USERS, ADMINS))), **origin}
     for wrong in (
-        {"server": "notes", "state": "s", "code": CODE, "extra": CODE},
+        {"server": "notes", "segment": SEGMENT, "state": "s", "code": CODE, "extra": CODE},
         {"state": "s", "code": CODE},
         {"server": "Not/A/Server", "state": "s", "code": CODE},
     ):
@@ -336,7 +360,35 @@ async def test_a_body_that_does_not_read_is_refused_without_repeating_it(
         assert refused.status == 400
         assert CODE not in await refused.text()
         assert json.loads(await refused.text())["error"]["kind"] == "invalid_request"
-    long = {"server": "notes", "state": "s", "code": "x" * 9000}
+    long = {"server": "notes", "segment": SEGMENT, "state": "s", "code": "x" * 9000}
     assert (
         await client.post("/api/v0/managed/oauth/callback", json=long, headers=admin)
     ).status == 400
+
+
+def test_over_https_the_binding_is_a_host_cookie() -> None:
+    """Review note 1: over HTTPS the binding cookie is ``__Host-``, which a browser keeps
+    for this origin alone, with ``Secure`` and ``Path=/``; over plain HTTP (a host's
+    loopback) the prefix, which needs ``Secure``, is left off."""
+    from types import SimpleNamespace
+
+    from sandbox_science.workspace.proxy import EXPOSURE
+
+    class Reached:
+        def __init__(self, secure: bool) -> None:
+            self.is_secure = secure
+
+        def seen(self, request: object) -> object:
+            return request
+
+        def secure(self, seen: object) -> bool:
+            return self.is_secure
+
+    def request(secure: bool) -> Any:
+        transport = SimpleNamespace(get_extra_info=lambda _: ("127.0.0.1", 8443))
+        return SimpleNamespace(app={EXPOSURE: Reached(secure)}, transport=transport)
+
+    assert managed_routes._binding(request(True)) == "__Host-sandbox_science_oauth-8443"
+    assert managed_routes._secure(request(True))
+    assert managed_routes._binding(request(False)) == "sandbox_science_oauth-8443"
+    assert not managed_routes._secure(request(False))

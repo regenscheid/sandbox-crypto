@@ -76,8 +76,11 @@ from sandbox_science.contracts.oauth import (
     Scopes,
     Watched,
     callback_of,
+    callback_parts,
     https_url,
+    origin_of,
     seal_value,
+    server_of,
 )
 from sandbox_science.contracts.sealing import Envelope, SealingError, WriteId, new_write, sealed_now
 from sandbox_science.orchestrator.control import ControlError, ControlStore
@@ -205,10 +208,14 @@ class ConnectionShown(Contract):
     refreshed_at: str | None = None
     refresh_failure: str | None = None
     revocation: str | None = None
+    revoking: int = 0
+    """Grants the connection no longer holds that are still being revoked (a reconnect's
+    old one, or one an exchange got that it could not take), each until it is revoked or
+    its revocation is said to have failed."""
     made_for: str | None = None
 
 
-def _public(body: Connection) -> ConnectionShown:
+def _public(body: Connection, revoking: int = 0) -> ConnectionShown:
     return ConnectionShown(
         state=body.state, step=body.step, reason=body.reason, host=body.host,
         discovery=body.discovery, redirect_uri=body.redirect_uri,
@@ -217,7 +224,7 @@ def _public(body: Connection) -> ConnectionShown:
         scopes=body.scopes, wanted=body.wanted, expires_at=body.expires_at,
         connected_by=body.connected_by.shown if body.connected_by else None,
         connected_at=body.connected_at, refreshed_at=body.refreshed_at,
-        refresh_failure=body.refresh_failure, revocation=body.revocation,
+        refresh_failure=body.refresh_failure, revocation=body.revocation, revoking=revoking,
         made_for=body.made_for,
     )  # fmt: skip
 
@@ -250,12 +257,12 @@ class Started:
 def record_callback(state: Path, origin: str) -> None:
     """The workspace's origin, recorded in control's state directory at the workspace's
     start for the CLI's attempts, each server's redirect URI ``<origin>/oauth/callback/
-    <server>``; an origin that is not one a redirect URI may be on (an http:// one off
-    loopback) removes it."""
+    <server>/<segment>``; an origin that is not one a redirect URI may be on (an http://
+    one off loopback) removes it."""
     path = state / CALLBACK_FILE
     origin = origin.rstrip("/")
     try:
-        callback_of(origin, "server")
+        callback_of(origin, "server", _ANY_SEGMENT)
     except ValueError:
         path.unlink(missing_ok=True)
         return
@@ -269,7 +276,7 @@ def recorded_callback(state: Path) -> str:
     try:
         found = json.loads((state / CALLBACK_FILE).read_bytes()[:4096])
         origin = str(found["origin"])
-        callback_of(origin, "server")
+        callback_of(origin, "server", _ANY_SEGMENT)
     except (OSError, ValueError, KeyError, TypeError):
         raise ControlError(
             UNAVAILABLE,
@@ -308,9 +315,13 @@ def shown(db: sqlite3.Connection, server: str) -> Shown:
             by = Actor.model_validate_json(found[1])
             attempt = {"by": by.shown, "way": by.way, "expires": found[2], "outcome": found[0]}
     revocation = body.registration.revocation_endpoint if body.registration else None
+    (revoking,) = db.execute(
+        "SELECT count(*) FROM managed_revocations WHERE server=?", (server,)
+    ).fetchone()
     return Shown(
-        server=server, revision=revision, changed=changed, connection=_public(body),
-        attempt=attempt, revocation_endpoint=revocation,
+        server=server, revision=revision, changed=changed,
+        connection=_public(body, int(revoking)), attempt=attempt,
+        revocation_endpoint=revocation,
     )  # fmt: skip
 
 
@@ -380,7 +391,7 @@ def connect(
     those an admin ticks (``scopes``). An attempt begun in the app is bound to the browser
     session that began it (``binding``, kept as its SHA-256): only that session completes it.
     One the CLI begins is completed by an admin's explicit claim, or by the CLI itself."""
-    uri = _uri(origin, server)
+    _uri(origin, server)  # an origin no redirect URI may be on is refused at once
     folder = state_dir(records)
     made: list[Started] = []
 
@@ -400,7 +411,7 @@ def connect(
         registration = body.registration
         if (
             registration is None
-            or registration.redirect_uri != uri
+            or not _fits(registration.redirect_uri, origin, server)
             or body.refused_client
             or body.made_for != record.url
         ):
@@ -415,16 +426,18 @@ def connect(
             _ended(db, body, "a new discovery began")
             if (
                 body.step not in ("discovering", "awaiting_auth_hosts")
-                or body.redirect_uri != uri
+                or not _fits(body.redirect_uri, origin, server)
                 or body.made_for != record.url
             ):
+                # A registration's own redirect URI, its random segment new.
                 body = body.model_copy(
-                    update={"discovery": new_write(), "redirect_uri": uri, "host": None,
-                            "step": "discovering", "made_for": record.url},
+                    update={"discovery": new_write(), "redirect_uri": _uri(origin, server),
+                            "host": None, "step": "discovering", "made_for": record.url},
                 )  # fmt: skip
             body = body.model_copy(update={"by": actor, "reason": None, "attempt": None})
             body = _flowing(body)
-            note = {"step": "discovering", "redirect_uri": uri, "scopes": list(asked)}
+            note = {"step": "discovering", "redirect_uri": body.redirect_uri,
+                    "scopes": list(asked)}  # fmt: skip
             done = _put(db, actor, operation, server, revision, body, note)
             made.append(Started(done))
             return done
@@ -437,6 +450,7 @@ def connect(
             raise ControlError(UNAVAILABLE, f"the verifier cannot be sealed: {exc}") from None
         _ended(db, body, "a new attempt began")
         expires = _at(datetime.now(UTC) + timedelta(seconds=ATTEMPT_SECONDS))
+        uri = registration.redirect_uri
         detail = {
             "scopes": list(asked),
             "issuer": registration.issuer,
@@ -476,9 +490,12 @@ def callback(
     error: str | None = None,
     binding: str | None = None,
     claim: bool = False,
+    segment: str | None = None,
 ) -> Shown:
     """The authorization server's answer, as the admin's browser carried it back to
-    ``server``'s redirect URI (MC-54): taken only in an admin's session
+    ``server``'s redirect URI (MC-54), whose random ``segment``, when the page or the
+    address pasted gives it, must be the attempt's registration's: taken only in an admin's
+    session
     (``ManagedRecords.write`` refuses anyone else), once, for ``server``'s open attempt
     within its ten minutes (an answer for another server's attempt is refused: RFC 9700,
     4.4.2), whose issuer matches; one begun in the app only in the browser session that
@@ -525,6 +542,12 @@ def callback(
         made = json.loads(detail)
         if registration is None or registration.issuer != made.get("issuer"):
             raise ControlError(CONFLICT, "the server's registration changed since this attempt")
+        if segment is not None and callback_parts(registration.redirect_uri) != (server, segment):
+            raise ControlError(
+                CONFLICT,
+                "this answer came back to another callback than the attempt's registration "
+                "names: an authorization server sent it elsewhere than it was asked",
+            )
         bound = made.get("binding")
         if bound is not None:
             if binding is None or not secrets.compare_digest(_digest(binding), str(bound)):
@@ -635,7 +658,8 @@ def disconnect(records: ManagedRecords, actor: Actor, server: str, *, expected: 
         body = body.model_copy(
             update={"state": "awaiting_connection", "step": "disconnecting" if held else None,
                     "attempt": None, "by": actor, "reason": None, "rotate": False,
-                    "wanted": (), "expires_at": None, "refresh_failure": None},
+                    "wanted": (), "expires_at": None, "refresh_failure": None,
+                    "revocation": None},
         )  # fmt: skip
         revocation = body.registration.revocation_endpoint if body.registration else None
         note = {"upstream": upstream(revocation), "revocation_endpoint": revocation}
@@ -713,11 +737,12 @@ def callback_by_app(
     error: str | None = None,
     binding: str | None = None,
     claim: bool = False,
+    segment: str | None = None,
 ) -> Shown:
     records = ManagedRecords(documents.control)
     return callback(
         records, actor, state, server=server, code=code, iss=iss, error=error,
-        binding=binding, claim=claim,
+        binding=binding, claim=claim, segment=segment,
     )  # fmt: skip
 
 
@@ -806,6 +831,23 @@ def jobs(records: ManagedRecords) -> ManagedConnections:
                         server=server, provider=provider, rotate=found.rotate,
                         registration=found.registration, refresh=grant, secret=sealed,
                         expires_at=found.expires_at,
+                        obtained_at=_millis(found.refreshed_at or found.connected_at),
+                    )
+                )  # fmt: skip
+        for server, registration, refresh, secret in tx.sql.execute(
+            "SELECT server, registration, refresh, secret FROM managed_revocations "
+            "ORDER BY since, grant_id"
+        ).fetchall():
+            queued = _envelope(refresh)
+            try:
+                issued = Registration.model_validate_json(registration)
+            except ValidationError:
+                continue  # one that does not read revokes nothing
+            if queued is not None:
+                revoke.append(
+                    Revoke(
+                        server=server, provider=f"ss-mcp-{server}", registration=issued,
+                        refresh=queued, secret=_envelope(secret), retired=True,
                     )
                 )  # fmt: skip
     if exchange:
@@ -820,6 +862,16 @@ def jobs(records: ManagedRecords) -> ManagedConnections:
         discover=tuple(discover[:MAX_JOBS]), exchange=tuple(exchange[:MAX_JOBS]),
         revoke=tuple(revoke[:MAX_JOBS]), watch=tuple(watch[:MAX_JOBS]),
     )  # fmt: skip
+
+
+def _millis(at: str | None) -> int | None:
+    """A stored time in milliseconds, or None."""
+    if at is None:
+        return None
+    try:
+        return int(datetime.fromisoformat(at).timestamp() * 1000)
+    except ValueError:
+        return None
 
 
 def _envelope(stored: str | None) -> Envelope | None:
@@ -862,6 +914,8 @@ def report(records: ManagedRecords, server: str, said: ConnectionReport) -> Show
     actor = actor or Actor(way="cli", name="registrar")
     operation = {"discovered": "discovered", "exchanged": "exchanged", "refresh": "refresh",
                  "revoked": "disconnected"}[said.kind]  # fmt: skip
+    if isinstance(said, Revoked) and said.retired is not None:
+        operation = "revoked"
 
     def reported(db: sqlite3.Connection) -> Shown:
         revision, body, _ = stored(db, server)
@@ -1016,8 +1070,18 @@ def _exchanged(
     found = db.execute(
         "SELECT outcome FROM managed_attempts WHERE attempt=? AND server=?", (said.attempt, server)
     ).fetchone()
-    if found is None or found[0] != "called_back" or body.attempt != said.attempt:
-        raise ControlError(CONFLICT, f"attempt {said.attempt} is not exchanging now")
+    if found is None:
+        raise ControlError(CONFLICT, f"attempt {said.attempt} is not one of server {server}'s")
+    if said.refresh is not None and _known(db, server, said.refresh.write):
+        return shown(db, server)  # told before: taken, or queued
+    if found[0] != "called_back" or body.attempt != said.attempt:
+        # Its attempt ended while the job ran (a disconnect, the server's change): a grant
+        # it got is no connection's, so it is revoked, as the disconnect's own is.
+        if said.refresh is None or body.registration is None:
+            return shown(db, server)
+        _queue(db, server, "unclaimed", body.registration, said.refresh)
+        note = {"by": "registrar", "attempt": said.attempt, "outcome": "unclaimed"}
+        return _put(db, actor, "exchanged", server, revision, body, note)
     registration = body.registration
     note: dict[str, object] = {
         "by": "registrar",
@@ -1027,6 +1091,9 @@ def _exchanged(
         "client_id": registration.client_id if registration else None,
     }
     if said.outcome == "failed":
+        if said.refresh is not None and registration is not None:
+            # Issued, not installed: revoked from the queue, tried again as a disconnect's.
+            _queue(db, server, "unclaimed", registration, said.refresh)
         _finish(db, said.attempt, "failed", None, {"reason": said.reason})
         update: dict[str, object] = {
             "step": None,
@@ -1048,36 +1115,102 @@ def _exchanged(
                 "attempt": None, "reason": None, "scopes": said.scopes, "wanted": wanted,
                 "expires_at": said.expires_at, "connected_by": completed,
                 "connected_at": now(), "refreshed_at": None, "refresh_failure": None,
-                "rotate": False, "rotate_asked": None, "rotated_for_401": None,
-                "revocation": _said_old(said.revoked_old) if said.revoked_old else None},
+                "rotate": False, "rotate_asked": None, "rotated_for_401": None},
     )  # fmt: skip
+    (held,) = db.execute(
+        "SELECT refresh FROM managed_connections WHERE server=?", (server,)
+    ).fetchone()
+    old = _envelope(held)
+    if old is not None and registration is not None:
+        # A reconnect's old grant, revoked from the queue once the new one is in, and tried
+        # again as a disconnect's is until it is revoked or said to have failed.
+        _queue(db, server, "replaced", registration, old)
     note |= {
         "scopes": list(said.scopes), "expires_at": said.expires_at,
-        "old_grant": said.revoked_old,
+        "old_grant": "queued" if old is not None else None,
     }  # fmt: skip
     assert said.refresh is not None  # noqa: S101 - a connected exchange holds it
     sealed = (said.refresh.model_dump_json(),)
     return _put(db, actor, "exchanged", server, revision, body, note, refresh=sealed)
 
 
-def _said_old(outcome: str) -> str:
-    """What came of revoking a reconnect's old grant, said."""
+def _known(db: sqlite3.Connection, server: str, write: str) -> bool:
+    """Whether the grant whose sealed refresh token is ``write`` is the connection's, or
+    queued for revocation: a report that names it was taken before."""
+    (held,) = db.execute(
+        "SELECT refresh FROM managed_connections WHERE server=?", (server,)
+    ).fetchone() or (None,)
+    current = _envelope(held)
+    if current is not None and current.write == write:
+        return True
+    queued = db.execute(
+        "SELECT 1 FROM managed_revocations WHERE grant_id=? AND server=?", (write, server)
+    ).fetchone()
+    return queued is not None
+
+
+def _queue(
+    db: sqlite3.Connection,
+    server: str,
+    why: Literal["replaced", "unclaimed"],
+    registration: Registration,
+    grant: Envelope,
+) -> None:
+    """Queue a grant the connection does not hold for revocation, with the registration it
+    was issued under and the client secret that goes with it (``jobs``, ``_revoked``)."""
+    (secret,) = db.execute(
+        "SELECT secret FROM managed_connections WHERE server=?", (server,)
+    ).fetchone() or (None,)
+    db.execute(
+        "INSERT OR IGNORE INTO managed_revocations(grant_id, server, why, registration, "
+        "refresh, secret, since) VALUES(?,?,?,?,?,?,?)",
+        (grant.write, server, why, registration.model_dump_json(), grant.model_dump_json(),
+         secret, now()),
+    )  # fmt: skip
+
+
+def _said_retired(why: str, said: Revoked) -> str:
+    """What came of revoking a grant the connection no longer held, said."""
+    grant = (
+        "the old grant" if why == "replaced"
+        else "the grant an exchange got that the connection did not take"
+    )  # fmt: skip
+    why_not = said.reason or "the authorization server refused it"
     return {
-        "revoked": "the old grant was revoked at the authorization server (RFC 7009)",
-        "not_named": "the old grant was not revoked: the authorization server names no "
-        "revocation endpoint, so it stays valid there until its owner revokes it",
-        "failed": "the old grant was not revoked: the authorization server refused or did not "
-        "answer, so it stays valid there until its owner revokes it",
-    }.get(outcome, outcome)
+        "revoked": f"{grant} was revoked at the authorization server (RFC 7009)",
+        "not_named": f"{grant} was not revoked: the authorization server names no revocation "
+        "endpoint, so it stays valid there until its owner revokes it",
+        "failed": f"{grant} was not revoked ({why_not}), so it stays valid there until its "
+        "owner revokes it",
+        "none": f"{grant} held nothing to revoke",
+    }[said.outcome]
 
 
 def _revoked(
     db: sqlite3.Connection, actor: Actor, server: str, revision: int, body: Connection,
     said: Revoked,
 ) -> Shown:  # fmt: skip
-    """A disconnect's revocation done, or not (MC-59): what came of it kept and shown, the
-    sealed refresh token overwritten either way; and a retired connection's registration
-    dropped with its client secret, as nothing revokes with it any more."""
+    """A revocation done, or not (MC-59): what came of it kept and shown. A queued grant's
+    (``retired``) is said beside the connection's last, its row overwritten and deleted. A
+    disconnect's overwrites the sealed refresh token either way, and drops a retired
+    connection's registration with its client secret, as nothing revokes with it any more.
+    One told twice changes nothing."""
+    if said.retired is not None:
+        found = db.execute(
+            "SELECT why FROM managed_revocations WHERE grant_id=? AND server=?",
+            (said.retired, server),
+        ).fetchone()
+        if found is None:
+            return shown(db, server)  # settled before
+        securely(db, server, "DELETE FROM managed_revocations WHERE grant_id=?", (said.retired,))
+        said_now = _said_retired(found[0], said)
+        kept = body.revocation if not body.live and body.revocation else None
+        changed = body.model_copy(
+            update={"revocation": f"{kept}; {said_now}" if kept else said_now}
+        )
+        note = {"by": "registrar", "grant": found[0], "revocation": said.outcome,
+                "reason": said.reason}  # fmt: skip
+        return _put(db, actor, "revoked", server, revision, changed, note)
     if body.step != "disconnecting":
         raise ControlError(CONFLICT, f"server {server} is not being disconnected")
     text = {
@@ -1087,7 +1220,9 @@ def _revoked(
         "grant stays valid there until its owner revokes it, in the account's own settings",
         "none": "no grant was held, so none was revoked",
     }[said.outcome]
-    update: dict[str, object] = {"step": None, "revocation": text}
+    # A queued grant's revocation settled since the disconnect began is said after it.
+    told = f"{text}; {body.revocation}" if body.revocation else text
+    update: dict[str, object] = {"step": None, "revocation": told}
     retired = body.made_for is None or _stale(db, server, body) is not None
     if retired:
         update |= _UNREGISTERED
@@ -1113,6 +1248,8 @@ def _refreshed(
         "SELECT refresh FROM managed_connections WHERE server=?", (server,)
     ).fetchone()
     held = _envelope(holding)
+    if said.refresh is not None and _known(db, server, said.refresh.write):
+        return shown(db, server)  # told before: the token it issued is held already
     if held is None or held.write != said.spent:
         raise ControlError(
             CONFLICT, f"server {server}'s refresh was made with a token it no longer holds"
@@ -1281,7 +1418,7 @@ def retired(db: sqlite3.Connection, actor: Actor, server: str) -> None:
     held = body.live or body.step in ("exchanging", "disconnecting")
     update: dict[str, object] = {
         "state": "awaiting_connection", "attempt": None, "reason": why, "rotate": False,
-        "wanted": (), "expires_at": None, "refresh_failure": None,
+        "wanted": (), "expires_at": None, "refresh_failure": None, "revocation": None,
         "step": "disconnecting" if held else None,
     }  # fmt: skip
     # A grant the gateway may hold is revoked first, with the client it was issued to: its
@@ -1507,10 +1644,31 @@ def _authorization_url(
 
 
 def _uri(origin: str, server: str) -> str:
+    """A new redirect URI of ``server`` on the workspace at ``origin``: its own random
+    segment, made for one registration."""
     try:
-        return callback_of(origin, server)
+        return callback_of(origin, server, _segment())
     except ValueError as exc:
         raise ControlError(INVALID_REQUEST, f"not the workspace's callback: {exc}") from None
+
+
+def _segment() -> str:
+    """A redirect URI's random segment: 16 random bytes, 22 characters."""
+    return _random(16)
+
+
+def _fits(uri: str | None, origin: str, server: str) -> bool:
+    """Whether ``uri`` is a redirect URI of ``server`` on the workspace at ``origin``."""
+    if uri is None:
+        return False
+    try:
+        return origin_of(uri) == origin.rstrip("/") and server_of(uri) == server
+    except ValueError:
+        return False
+
+
+_ANY_SEGMENT: Final = "A" * 22
+"""A segment, to check an origin a redirect URI may be on."""
 
 
 def _random(size: int) -> str:

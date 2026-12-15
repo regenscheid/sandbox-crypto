@@ -4691,7 +4691,11 @@ def _managed_connections(schema: Schema) -> None:
     taken once; its PKCE verifier and, once its callback came, its authorization code,
     each sealed to the registrar's key and only ever cleared, once the exchange is over or
     the attempt is not; who began it and who completed it. An attempt moves only forward
-    (open, called back, done or failed), and a server has one open at most."""
+    (open, called back, done or failed), and a server has one open at most. And the grants
+    a connection no longer holds, until each is revoked or its revocation reported failed
+    (``managed_revocations``): a reconnect's old grant, or one an exchange got that control
+    could not take as the connection's, its refresh token and the client secret it was
+    issued with sealed, with the registration it was issued under; deleted once settled."""
     hex32 = "length({0}) = 32 AND {0} NOT GLOB '*[^0-9a-f]*'"
     server = "length(server) BETWEEN 1 AND 56 AND server NOT GLOB '*[^a-z0-9-]*'"
     sealed = "{0} IS NULL OR (json_valid({0}) AND length(CAST({0} AS BLOB)) <= 16384)"
@@ -4731,6 +4735,16 @@ BEGIN SELECT RAISE(ABORT, 'a managed connection moves one revision at a time'); 
 ) STRICT""",
         "CREATE UNIQUE INDEX managed_attempts_open ON managed_attempts(server) "
         "WHERE outcome IN ('open', 'called_back')",
+        f"""CREATE TABLE managed_revocations (
+    grant_id TEXT PRIMARY KEY CHECK ({hex32.format("grant_id")}),
+    server TEXT NOT NULL CHECK ({server}),
+    why TEXT NOT NULL CHECK (why IN ('replaced', 'unclaimed')),
+    registration TEXT NOT NULL CHECK (json_valid(registration)
+        AND length(CAST(registration AS BLOB)) <= 65536),
+    refresh TEXT NOT NULL CHECK ({sealed.format("refresh")}),
+    secret TEXT CHECK ({sealed.format("secret")}),
+    since TEXT NOT NULL CHECK (length(since) BETWEEN 1 AND 64)
+) STRICT""",
         """CREATE TRIGGER managed_attempts_forward BEFORE UPDATE ON managed_attempts
 WHEN NEW.attempt != OLD.attempt OR NEW.server != OLD.server
     OR NEW.state_sha256 != OLD.state_sha256 OR NEW.actor != OLD.actor

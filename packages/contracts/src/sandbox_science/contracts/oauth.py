@@ -18,9 +18,10 @@ the registrar reports back.
   a printable ASCII string.
 - **Asked** (``GET /managed/connections``, ``ManagedConnections``): discoveries and
   registrations (``DiscoveryJob``), exchanges of an attempt whose callback arrived
-  (``ExchangeJob``), the revocation of a disconnected server's grant (``Revoke``), and the
-  connected servers the registrar refreshes (``Watched``), each with its sealed refresh
-  token.
+  (``ExchangeJob``), the revocations of grants (``Revoke``): a disconnected server's, and
+  each grant the connection no longer holds (``retired``: a reconnect's old one, or one an
+  exchange got that control could not take as the connection's), and the connected
+  servers the registrar refreshes (``Watched``), each with its sealed refresh token.
 - **Reported** (``POST /managed/connections/{server}``, ``ConnectionReport``): what
   discovery found (``Discovered``), the exchange's outcome (``Exchanged``), a refresh's
   (``Refreshed``), and a revocation's (``Revoked``). No report holds a token, a code, a
@@ -60,9 +61,14 @@ ACCESS_KEY: Final = "OAUTH_ACCESS_TOKEN"
 """The provider key of an ``oauth`` server's access token: its connectors send it as
 ``Authorization: Bearer <placeholder>`` (MC-56)."""
 CALLBACK_PATH: Final = "/oauth/callback"
-"""The redirect URIs' path on the workspace's origin, each server's ``/oauth/callback/<server>``
-(MC-52): one a server, so that an authorization server's answer for one server's client is
-never taken as another's (RFC 9700, 4.4.2)."""
+"""The redirect URIs' path on the workspace's origin, each server's
+``/oauth/callback/<server>/<segment>`` (MC-52): one a server, so that an authorization
+server's answer for one server's client is never taken as another's (RFC 9700, 4.4.2), and
+a segment of 22 random characters made at each registration (``SEGMENT``), so that no
+server's is a prefix of another's, for an authorization server that matches redirect URIs
+by prefix, and none is guessed."""
+SEGMENT: Final = r"[A-Za-z0-9_-]{22}"
+"""A redirect URI's random segment: 16 random bytes as base64url, unpadded."""
 ATTEMPT_SECONDS: Final = 600
 """How long an attempt waits for its callback, and then its exchange (MC-1: 10 minutes)."""
 PAUSE_MOST: Final = 90.0
@@ -79,7 +85,8 @@ Millis = Annotated[int, Field(strict=True, ge=0, lt=2**53)]
 _HOST: Final = re.compile(r"[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?")
 """A host name as the auth hosts list one: what ``Host`` takes, and every host an https URL
 of a connection may name."""
-_CALLBACK: Final = re.compile(rf"{re.escape(CALLBACK_PATH)}/({SERVER_NAME})")
+_CALLBACK: Final = re.compile(rf"{re.escape(CALLBACK_PATH)}/({SERVER_NAME})/({SEGMENT})")
+Segment = Annotated[str, StringConstraints(pattern=rf"^{SEGMENT}$")]
 
 
 def https_url(value: str) -> str:
@@ -117,9 +124,9 @@ LOOPBACK: Final = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
 def redirect_uri(value: str) -> str:
-    """A server's callback on the workspace: ``https://HOST[:PORT]/oauth/callback/<server>``,
-    or on a host its loopback address over plain HTTP with its port, which MCP allows
-    without TLS."""
+    """A server's callback on the workspace:
+    ``https://HOST[:PORT]/oauth/callback/<server>/<segment>``, or on a host its loopback
+    address over plain HTTP with its port, which MCP allows without TLS."""
     if not 0 < len(value) <= 2048 or not value.isascii() or not value.isprintable():
         raise ValueError("not a printable ASCII URL")
     parts = urlsplit(value)
@@ -130,7 +137,8 @@ def redirect_uri(value: str) -> str:
         or "@" in parts.netloc
     ):
         raise ValueError(
-            f"a redirect URI is the workspace's {CALLBACK_PATH}/<server>, and nothing more"
+            f"a redirect URI is the workspace's {CALLBACK_PATH}/<server>/<22 random "
+            "characters>, and nothing more"
         )
     try:
         port = parts.port
@@ -143,17 +151,28 @@ def redirect_uri(value: str) -> str:
     raise ValueError("a redirect URI is https://, or http:// on a loopback address and port")
 
 
-def callback_of(origin: str, server: str) -> str:
-    """``server``'s redirect URI on the workspace at ``origin``; a ValueError when that is
-    not one a redirect URI may be."""
-    return redirect_uri(f"{origin.rstrip('/')}{CALLBACK_PATH}/{server}")
+def callback_of(origin: str, server: str, segment: str) -> str:
+    """``server``'s redirect URI on the workspace at ``origin``, with its random
+    ``segment``; a ValueError when that is not one a redirect URI may be."""
+    return redirect_uri(f"{origin.rstrip('/')}{CALLBACK_PATH}/{server}/{segment}")
+
+
+def callback_parts(uri: str) -> tuple[str, str]:
+    """The server a redirect URI is for, and its random segment."""
+    found = _CALLBACK.fullmatch(urlsplit(redirect_uri(uri)).path)
+    assert found is not None  # noqa: S101 - redirect_uri checked it
+    return found.group(1), found.group(2)
 
 
 def server_of(uri: str) -> str:
     """The server a redirect URI is for."""
-    found = _CALLBACK.fullmatch(urlsplit(redirect_uri(uri)).path)
-    assert found is not None  # noqa: S101 - redirect_uri checked it
-    return found.group(1)
+    return callback_parts(uri)[0]
+
+
+def origin_of(uri: str) -> str:
+    """A redirect URI's origin: its scheme, host and port."""
+    parts = urlsplit(redirect_uri(uri))
+    return f"{parts.scheme}://{parts.netloc}"
 
 
 def same_host(url: str, other: str) -> bool:
@@ -333,8 +352,9 @@ class ExchangeJob(Contract):
     secret: Envelope | None = None
     until: Millis
     refresh: Envelope | None = None
-    """For a reconnect, the live grant's sealed refresh token: revoked once the new grant is
-    installed."""
+    """For a reconnect, the live grant's sealed refresh token, which control queues for
+    revocation once the new grant is installed: the registrar checks it has told control
+    of every refresh made with it first; the job does not open it."""
 
     @model_validator(mode="after")
     def _secret(self) -> Self:
@@ -344,15 +364,25 @@ class ExchangeJob(Contract):
 
 
 class Revoke(Contract):
-    """A disconnected server's grant to revoke (MC-59): its sealed refresh token, with the
-    registration and client secret it was issued under; none when it holds no grant (an
-    exchange that never stored one), which is said so."""
+    """A grant to revoke (MC-59), its sealed refresh token with the registration and client
+    secret it was issued under: a disconnected server's, none when it holds no grant (an
+    exchange that never stored one), which is said so; or, ``retired``, one the connection
+    no longer holds, queued until it is revoked or its revocation reported failed: a
+    reconnect's old grant, or one an exchange got that control could not take as the
+    connection's (a disconnect that came during it)."""
 
     server: ServerName
     provider: ProviderName
     registration: Registration | None = None
     refresh: Envelope | None = None
     secret: Envelope | None = None
+    retired: bool = False
+
+    @model_validator(mode="after")
+    def _queued(self) -> Self:
+        if self.retired and (self.registration is None or self.refresh is None):
+            raise ValueError("a retired grant's revocation has its registration and token")
+        return self
 
 
 class Watched(Contract):
@@ -368,6 +398,9 @@ class Watched(Contract):
     refresh: Envelope
     secret: Envelope | None = None
     expires_at: Millis | None = None
+    obtained_at: Millis | None = None
+    """When the access token was obtained (its exchange or last refresh): a token whose
+    response named no lifetime is refreshed by it (``oauth_registrar.UNTIMED``)."""
 
 
 class ManagedConnections(Contract):
@@ -411,11 +444,12 @@ authorization server names no revocation endpoint this may reach."""
 
 class Exchanged(Contract):
     """An exchange's outcome: connected, with the scopes granted, the access token's
-    expiry, the new grant's refresh token sealed in the job (``refresh``), and, for a
-    reconnect, what came of revoking the old grant's once the new one was installed
-    (``revoked_old``); or failed, with why, whether the client was refused
-    (``invalid_client``: the next connect registers anew), and, when tokens were issued and
-    could not be installed, whether they were revoked."""
+    expiry and the new grant's refresh token sealed in the job (``refresh``); or failed,
+    with why, whether the client was refused (``invalid_client``: the next connect
+    registers anew), the grant's refresh token sealed when one was issued that could not be
+    installed, which control queues for revocation, and, when tokens were issued that could
+    not be sealed, whether they were revoked. A report of an attempt control no longer has
+    exchanging is never the connection's: a grant it holds is queued for revocation."""
 
     kind: Literal["exchanged"] = "exchanged"
     attempt: WriteId
@@ -426,12 +460,11 @@ class Exchanged(Contract):
     refused_client: bool = False
     revoked: Revocation | None = None
     refresh: Envelope | None = None
-    revoked_old: Revocation | None = None
 
     @model_validator(mode="after")
     def _grant(self) -> Self:
-        if (self.outcome == "connected") != (self.refresh is not None):
-            raise ValueError("a connected exchange, and only one, holds its sealed refresh token")
+        if self.outcome == "connected" and self.refresh is None:
+            raise ValueError("a connected exchange holds its sealed refresh token")
         return self
 
 
@@ -466,13 +499,15 @@ class Refreshed(Contract):
 
 
 class Revoked(Contract):
-    """What came of a disconnected server's revocation (MC-59): its grant revoked, the
-    revocation refused or unreached, none made since the authorization server names no
-    revocation endpoint, or none to make (``none``: it held no grant)."""
+    """What came of a revocation (MC-59): its grant revoked, the revocation refused or
+    unreached, none made since the authorization server names no revocation endpoint, or
+    none to make (``none``: it held no grant); ``retired`` names the queued grant it was
+    (``Revoke.retired``), by its sealed refresh token's write."""
 
     kind: Literal["revoked"] = "revoked"
     outcome: Literal["revoked", "failed", "not_named", "none"]
     reason: Reason = ""
+    retired: WriteId | None = None
 
 
 type ConnectionReport = Annotated[

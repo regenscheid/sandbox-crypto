@@ -41,17 +41,29 @@ from typing import Any
 
 import pytest
 
-from sandbox_science.contracts.oauth import ACCESS_KEY, CallsAnswer, CallsAsked, open_value
+from sandbox_science.contracts.oauth import (
+    ACCESS_KEY,
+    CallsAnswer,
+    CallsAsked,
+    Exchanged,
+    open_value,
+)
 from sandbox_science.contracts.sealing import CredentialReport, Envelope
-from sandbox_science.launcher.config import LauncherError
+from sandbox_science.launcher.config import LauncherError, ReportRefusedError
 from sandbox_science.launcher.mcp import OpenShell
-from sandbox_science.launcher.oauth_registrar import OAuthRegistrar
+from sandbox_science.launcher.oauth_registrar import (
+    Exchange,
+    Memory,
+    OAuthRegistrar,
+    memory_file,
+)
 from sandbox_science.launcher.registrar import Registrar, make_key
 from sandbox_science.launcher.runtime_manager.auth import AuthSandboxes
 from sandbox_science.launcher.runtime_manager.settings import RuntimeManagerSettings
 from sandbox_science.launcher.sealed_provider import read_key
 from sandbox_science.launcher.state import private_dir
 from sandbox_science.orchestrator.control import ControlError, ControlStore
+from sandbox_science.orchestrator.control.errors import CONFLICT
 from sandbox_science.orchestrator.control.store import store_path
 from sandbox_science.orchestrator.managed import (
     Actor,
@@ -83,7 +95,7 @@ pytestmark = pytest.mark.slow
 ADMIN = Actor(way="app", name="carol", sub="sub-carol", admin=True)
 OPERATOR = Actor(way="cli", name="andy")
 ORIGIN = "http://127.0.0.1:18200"
-CALLBACK = f"{ORIGIN}/oauth/callback/notes"
+CALLBACK = f"{ORIGIN}/oauth/callback/notes/{'s' * 22}"
 BINDING = "test-binding-" + "b" * 31
 HOSTS = frozenset({AUTH_HOST, SERVER_HOST})
 
@@ -118,7 +130,13 @@ class Deployment:
         return managed.jobs(self.records)
 
     def connection_report(self, server: str, report: Any) -> None:
-        managed.report(self.records, server, report)
+        try:
+            managed.report(self.records, server, report)
+        except ControlError as exc:
+            if exc.kind != CONFLICT:
+                raise
+            # As control's listener answers it (409), and both of its clients raise it.
+            raise ReportRefusedError(exc.message) from None
 
     def calls(self, server: str, asked: CallsAsked) -> CallsAnswer:
         self.paused.append((server, asked))
@@ -135,6 +153,9 @@ class Deployment:
             control=self,
             memory=self.key_file.with_name("oauth-exchanged.json"),
             hosts=hosts,
+            # The fake world's names resolve only through its test proxy, which the job
+            # takes for hosts listed as private alone (review note 4).
+            private=hosts,
             say=self.said.append,
             **kwargs,
         )
@@ -231,6 +252,13 @@ class Deployment:
 @pytest.fixture
 def site(tmp_path: Path) -> Deployment:
     return Deployment(tmp_path)
+
+
+@pytest.fixture(autouse=True)
+def fixed_segment(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each discovery's redirect URI as these tests name it: its random segment fixed
+    (control makes a new one for each registration)."""
+    monkeypatch.setattr(managed, "_segment", lambda: "s" * 22)
 
 
 async def test_an_admins_connect_is_discovered_registered_signed_in_and_exchanged_f16(
@@ -334,22 +362,26 @@ async def test_a_confidential_clients_secret_is_sealed_and_reaches_only_its_uses
 async def test_tokens_the_gateway_does_not_take_are_revoked(
     site: Deployment, tmp_path: Path
 ) -> None:
+    """A grant the gateway did not take is handed to control, which queues it for
+    revocation, made at the next poll and tried again as a disconnect's is (review L-5)."""
     state = site.gateway()
     site.fake.write_text(json.dumps({**state, "behaviour": "provider-fails"}))
     async with world(tmp_path / "oauth") as place:
-        await site.connected(place, site.registrar(place))
+        registrar = site.registrar(place)
+        await site.connected(place, registrar)
+        assert site.connection().connection.revoking == 1
+        await registrar.once()  # the queued grant's revocation
         authority = place.authority
     found = site.connection().connection
-    assert found.state == "awaiting_connection"
+    assert (found.state, found.revoking) == ("awaiting_connection", 0)
     assert "the gateway did not take the token" in (found.reason or "")
-    (access,) = authority.access
     (refresh,) = authority.refresh
-    assert authority.revoked == [refresh, access]
+    assert authority.revoked == [refresh]
     assert authority.refresh[refresh].revoked
-    (event,) = [e for e in site.records.events(name="notes") if e.operation == "exchanged"]
-    assert event.detail["revoked"] == "revoked"
+    assert "did not take was revoked at the authorization server" in (found.revocation or "")
     with site.control.read() as tx:
         (held,) = tx.sql.execute("SELECT refresh FROM managed_connections").fetchone()
+        assert tx.sql.execute("SELECT count(*) FROM managed_revocations").fetchone() == (0,)
     assert held is None
 
 
@@ -406,21 +438,31 @@ async def test_a_refresh_in_trouble_is_said_and_tried_again_in_the_window(
     site: Deployment, tmp_path: Path
 ) -> None:
     """MC-57, option C: trouble that passes (the token endpoint answering 503) is kept and
-    shown, the connection still connected, and the refresh made at the next poll; past
-    the token's expiry, unrefreshed, control relays none of its calls."""
+    shown, the connection still connected, and the refresh made again once its backoff has
+    passed (review L-3: each pauses calls, and may make an auth sandbox), not at each poll,
+    even past the token's expiry, when control relays none of its calls."""
     async with world(tmp_path / "oauth") as place:
         registrar = site.registrar(place)
         await site.connected(place, registrar)
         place.authority.refresh_error = "transient"
         expires_in(site, 10 * 60)
         await registrar.once()
+        assert refreshes(place) == 1
         found = site.connection().connection
         assert (found.state, found.refresh_failure) == ("connected", found.refresh_failure)
         assert "503" in (found.refresh_failure or "")
         expires_in(site, -1)
         assert "could refresh it" in view(site.control, ["crypto"]).closed["notes"]
-        place.authority.refresh_error = None
         await registrar.once()
+        assert refreshes(place) == 1  # within its backoff, past expiry too
+        failures, after = registrar.backoff["notes"]
+        assert failures == 1
+        assert after - registrar._now() > 50_000
+        place.authority.refresh_error = None
+        registrar.backoff["notes"] = (failures, 0)  # the backoff passed
+        await registrar.once()
+        assert refreshes(place) == 2
+        assert "notes" not in registrar.backoff
     found = site.connection().connection
     assert (found.state, found.refresh_failure) == ("connected", None)
     assert found.expires_at is not None
@@ -585,13 +627,15 @@ async def test_a_reconnect_installs_the_new_grant_and_revokes_the_old(
 ) -> None:
     """MC-58, option C: a reconnect is a new flow; its access token updates the provider
     onto its stable placeholder, so that no connector is attached again; its refresh token
-    replaces the old, sealed; and the old grant is revoked once the new one is installed."""
+    replaces the old, sealed; and the old grant is queued, then revoked at the next poll."""
     async with world(tmp_path / "oauth") as place:
         registrar = site.registrar(place)
         await site.connected(place, registrar)
         old = site.sealed_refresh()
         first = site.gateway()["provider_values"]["ss-mcp-notes"][ACCESS_KEY]
         await site.reconnected(place, registrar)
+        assert site.connection().connection.revoking == 1
+        await registrar.once()  # the old grant's revocation
         authority = place.authority
     gateway = site.gateway()
     assert gateway["provider_values"]["ss-mcp-notes"][ACCESS_KEY] != first
@@ -715,16 +759,18 @@ async def test_a_refresh_that_issues_no_new_refresh_token_keeps_the_old(
     assert site.connection().connection.refreshed_at is not None
 
 
+@pytest.mark.parametrize("seconds", [10 * 60, 2 * 60])
 async def test_a_refresh_whose_report_was_lost_is_told_again_not_made_twice(
-    site: Deployment, tmp_path: Path
+    site: Deployment, tmp_path: Path, seconds: float
 ) -> None:
     """The server replaces the refresh token at each use: a refresh whose report control
     did not take is remembered and told again, not made a second time with the spent
-    token."""
+    token, within its gap or (2 minutes before expiry) past it, the server's jobs of the
+    poll it is told at waiting for the next."""
     async with world(tmp_path / "oauth") as place:
         await site.connected(place, site.registrar(place))
         registrar = site.registrar(place)
-        expires_in(site, 10 * 60)
+        expires_in(site, seconds)
         told = site.connection_report
         lost = [True]
 
@@ -791,6 +837,7 @@ async def test_a_reconnect_in_the_quiet_window_is_not_refreshed_with_the_grant_i
         old = site.sealed_refresh()
         expires_in(site, 10 * 60)  # the old token in the quiet window
         await site.reconnected(place, registrar)
+        await registrar.once()  # the old grant's revocation
         assert refreshes(place) == 0
         authority = place.authority
     assert site.connection().connection.state == "connected"
@@ -849,7 +896,8 @@ async def test_a_refresh_lost_before_a_reconnect_has_its_new_token_revoked_after
     site: Deployment, tmp_path: Path
 ) -> None:
     """As at a disconnect: the reconnect's exchange waits a poll for the lost refresh to be
-    told, then revokes the token the server issued in place of the one control held."""
+    told, then queues the token the server issued in place of the one control held, and it
+    is revoked at the next."""
     async with world(tmp_path / "oauth") as place:
         registrar = site.registrar(place)
         await site.connected(place, registrar)
@@ -861,10 +909,183 @@ async def test_a_refresh_lost_before_a_reconnect_has_its_new_token_revoked_after
         await site.reconnected(place, registrar)  # the lost refresh told
         assert site.connection().connection.step == "exchanging"
         await registrar.once()  # the exchange
+        await registrar.once()  # the old grant's revocation
         authority = place.authority
     assert authority.revoked == [issued]
     assert site.connection().connection.state == "connected"
     assert site.sealed_refresh() not in (issued,)
+
+
+@pytest.mark.parametrize("reconnect", [False, True])
+async def test_a_disconnect_during_an_exchange_has_the_grant_it_got_revoked(
+    site: Deployment, tmp_path: Path, reconnect: bool
+) -> None:
+    """Review M-1: an admin disconnects after the job asked to spend the code: the job
+    installs the grant it got and reports it, which control then queues, as no connection
+    takes it; the next poll revokes it beside the connection's own, and the disconnect
+    says which grant came to what."""
+    async with world(tmp_path / "oauth") as place:
+        registrar = site.registrar(place)
+        if reconnect:
+            await site.connected(place, registrar)
+        old = site.sealed_refresh() if reconnect else None
+        answered = site.connections
+        asked = [0]
+
+        def disconnecting() -> Any:
+            found = answered()
+            if found.exchange:
+                asked[0] += 1
+                if asked[0] == 2:  # the job's spend check: yes, then the disconnect
+                    managed.disconnect(
+                        site.records, ADMIN, "notes", expected=site.connection().revision
+                    )
+            return found
+
+        site.connections = disconnecting  # type: ignore[method-assign]
+        if reconnect:
+            await site.reconnected(place, registrar)
+        else:
+            await site.connected(place, registrar)
+        site.connections = answered  # type: ignore[method-assign]
+        found = site.connection().connection
+        assert (found.step, found.revoking) == ("disconnecting", 1)
+        await registrar.once()  # the disconnect's revocation, and the queued grant's
+        authority = place.authority
+    issued = [token for token in authority.refresh if token != old]
+    (new,) = issued
+    assert authority.refresh[new].revoked
+    assert set(authority.revoked) == ({new, old} if old else {new})
+    found = site.connection().connection
+    assert (found.state, found.step, found.revoking) == ("awaiting_connection", None, 0)
+    assert "the grant an exchange got that the connection did not take was revoked" in (
+        found.revocation or ""
+    )
+    with site.control.read() as tx:
+        (held,) = tx.sql.execute("SELECT refresh FROM managed_connections").fetchone()
+    assert held is None
+
+
+async def test_a_refresh_stopped_at_its_push_keeps_the_token_issued(
+    site: Deployment, tmp_path: Path
+) -> None:
+    """Review L-2: the job hands the registrar the new refresh token, sealed, before it
+    updates the provider; a job stopped then (here past its bound, the gateway's update
+    hanging) loses no grant: the registrar kept it, and tells control at the next poll."""
+    async with world(tmp_path / "oauth") as place:
+        await site.connected(place, site.registrar(place))
+        old = site.sealed_refresh()
+        state = site.gateway()
+        site.fake.write_text(json.dumps({**state, "apply_delay": 30}))
+        registrar = site.registrar(place, timeout=8.0)
+        expires_in(site, 10 * 60)
+        await registrar.once()  # its bound passes during the update: it is killed
+        assert refreshes(place) == 1
+        assert site.sealed_refresh() == old  # control was not told yet
+        kept = json.loads(memory_file(site.key_file.parent).read_text())
+        assert "notes" in kept["refreshes"]
+        state = site.gateway()
+        site.fake.write_text(json.dumps({**state, "apply_delay": 0}))
+        await registrar.once()  # told first; nothing else of it this poll
+        authority = place.authority
+    (issued,) = authority.refresh
+    assert issued != old
+    assert site.sealed_refresh() == issued
+    assert not authority.refresh[issued].revoked
+    assert json.loads(memory_file(site.key_file.parent).read_text())["refreshes"] == {}
+    assert refreshes(place) == 1
+
+
+async def test_no_grant_stays_in_the_registrars_memory_once_control_took_it(
+    site: Deployment, tmp_path: Path
+) -> None:
+    """Review L-6: a report is kept only until control takes it; the file is rewritten
+    then, what it held overwritten."""
+    async with world(tmp_path / "oauth") as place:
+        registrar = site.registrar(place)
+        await site.connected(place, registrar)
+        refresh = site.sealed_refresh()
+        managed.disconnect(site.records, ADMIN, "notes", expected=site.connection().revision)
+        await registrar.once()
+    remembered = memory_file(site.key_file.parent).read_text()
+    assert Memory.model_validate_json(remembered) == Memory()
+    with site.control.read() as tx:
+        (held,) = tx.sql.execute("SELECT refresh FROM managed_connections").fetchone()
+    assert held is None
+    assert refresh not in remembered
+
+
+async def test_a_report_control_refuses_has_its_grant_revoked_by_the_registrar(
+    site: Deployment, tmp_path: Path
+) -> None:
+    """A report control will never take (409: an attempt it does not know) holds a grant
+    no connection holds: the registrar revokes it, says so, and forgets the report."""
+    async with world(tmp_path / "oauth") as place:
+        registrar = site.registrar(place)
+        await site.connected(place, registrar)
+        held = site.connection().connection
+        assert held.registration is not None
+        with site.control.read() as tx:
+            (sealed,) = tx.sql.execute("SELECT refresh FROM managed_connections").fetchone()
+        grant = Envelope.model_validate_json(sealed)
+        stray = Exchange(
+            attempt="f" * 32,
+            report=managed_exchanged("f" * 32, grant),
+            registration=held.registration,
+            since=registrar._now(),
+        )
+        registrar._remember(Memory(servers={"notes": stray}))
+        await registrar.once()
+        authority = place.authority
+    (token,) = authority.refresh
+    assert authority.revoked == [token]
+    assert any("control refused a report holding a grant" in said for said in site.said)
+    assert Memory.model_validate_json(memory_file(site.key_file.parent).read_text()) == Memory()
+
+
+def managed_exchanged(attempt: str, grant: Envelope) -> Exchanged:
+    return Exchanged(attempt=attempt, outcome="connected", scopes=("notes:read",), refresh=grant)
+
+
+async def test_no_sandbox_and_no_pause_while_the_token_endpoint_is_no_auth_host(
+    site: Deployment, tmp_path: Path
+) -> None:
+    """Review L-3: a refresh whose token endpoint is not an auth host now fails as trouble
+    that passes before anything is made: no auth sandbox, no pause, no request."""
+    async with world(tmp_path / "oauth") as place:
+        await site.connected(place, site.registrar(place))
+        registrar = site.registrar(place, hosts=frozenset({SERVER_HOST}))
+        expires_in(site, 10 * 60)
+        site.paused.clear()
+        await registrar.once()
+        assert refreshes(place) == 0
+    assert site.paused == []
+    found = site.connection().connection
+    assert (found.state, found.refresh_failure) == (
+        "connected", "the token endpoint is not among the auth hosts now",
+    )  # fmt: skip
+    assert registrar.backoff["notes"][0] == 1
+
+
+async def test_the_pause_is_held_while_the_job_runs(site: Deployment, tmp_path: Path) -> None:
+    """Review L-7: the server's pause is renewed while its refresh's job runs, so no call
+    goes on before the job returns, however long the gateway's update takes."""
+    async with world(tmp_path / "oauth") as place:
+        await site.connected(place, site.registrar(place))
+        state = site.gateway()
+        site.fake.write_text(json.dumps({**state, "apply_delay": 1.5}))
+        registrar = site.registrar(place, renew=0.3)
+        expires_in(site, 10 * 60)
+        site.paused.clear()
+        site.paused_at.clear()
+        await registrar.once()
+        assert refreshes(place) == 1
+    pauses = [call.pause is not None for _, call in site.paused]
+    assert pauses[0]
+    assert not pauses[-1]
+    assert pauses.count(True) >= 3  # renewed while the update waited for its apply
+    applied = site.gateway()["applied_at"]["ss-mcp-notes"]
+    assert site.paused_at[-1] >= applied  # resumed after the update returned
 
 
 async def test_a_quiet_attempt_waits_for_calls_in_flight_and_tries_again_later(

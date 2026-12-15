@@ -1008,3 +1008,9 @@ def test_a_project_whose_policy_names_its_scopes_is_given_no_connection_holding_
     assert (beyond.servers, beyond.left_out) == ({}, {"keys": "awaiting_policy"})
     assert any("keys:admin" in warning for warning in beyond.warnings())
     assert list(compiled(OAUTH, ("keys:read", "keys:admin")).servers) == ["keys"]
+    # Review note 5: a grant whose scopes are not known may hold any, so a policy that
+    # names the scopes approves none of it; one that names none takes it.
+    unknown = compiled(bounded, ())
+    assert (unknown.servers, unknown.left_out) == ({}, {"keys": "awaiting_policy"})
+    assert any("not known" in warning for warning in unknown.warnings())
+    assert list(compiled(OAUTH, ()).servers) == ["keys"]

@@ -28,7 +28,7 @@ from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 from pydantic import BaseModel, ValidationError
 
-from sandbox_science.contracts.oauth import server_of
+from sandbox_science.contracts.oauth import callback_parts
 from sandbox_science.contracts.sealing import Envelope, SealingKey
 
 from .control import ControlError, ControlStore
@@ -280,10 +280,10 @@ def _connected(records: ManagedRecords, actor: Actor, args: argparse.Namespace) 
     attempt = made.shown.connection.attempt
 
     def pasted(line: str) -> None:
-        state, values = _returned(line, args.server)
+        state, segment, values = _returned(line, args.server)
         connections.callback(
             records, actor, state, server=args.server, code=values.get("code"),
-            iss=values.get("iss"), error=values.get("error"),
+            iss=values.get("iss"), error=values.get("error"), segment=segment,
         )  # fmt: skip
 
     return _shown(
@@ -294,21 +294,25 @@ def _connected(records: ManagedRecords, actor: Actor, args: argparse.Namespace) 
     )  # fmt: skip
 
 
-def _returned(line: str, server: str) -> tuple[str, dict[str, str]]:
-    """The state and the answer of the address the browser was sent back to, which must be
-    ``server``'s redirect URI; never repeated in a refusal."""
+def _returned(line: str, server: str) -> tuple[str, str, dict[str, str]]:
+    """The state, the callback's random segment and the answer of the address the browser
+    was sent back to, which must be ``server``'s redirect URI (control checks the segment
+    is its registration's); never repeated in a refusal."""
     parts = urlsplit(line.strip())
     try:
-        path_server = server_of(urlunsplit((parts.scheme, parts.netloc, parts.path, "", "")))
+        path_server, segment = callback_parts(
+            urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+        )
     except ValueError:
-        path_server = None
+        path_server, segment = None, ""
     if path_server != server:
         raise ControlError(INVALID_REQUEST, f"that is not an address of server {server}'s callback")
     found = dict(parse_qsl(parts.query))
     state = found.get("state")
     if not state:
         raise ControlError(INVALID_REQUEST, "that address carries no state")
-    return state, {name: found[name] for name in ("code", "iss", "error") if name in found}
+    answer = {name: found[name] for name in ("code", "iss", "error") if name in found}
+    return state, segment, answer
 
 
 def _until(

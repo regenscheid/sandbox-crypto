@@ -19,6 +19,7 @@ from sandbox_science.contracts.oauth import (
     OAuthBound,
     Registration,
     callback_of,
+    callback_parts,
     challenge,
     https_url,
     open_value,
@@ -38,7 +39,7 @@ REGISTRATION = Registration(
     resource="https://mcp.example.test/mcp",
     auth_method="none",
     client_id="client-1",
-    redirect_uri="https://workspace.example.test/oauth/callback/notes",
+    redirect_uri="https://workspace.example.test/oauth/callback/notes/ssssssssssssssssssssss",
 )
 ATTEMPT = "a" * 32
 
@@ -67,7 +68,9 @@ def test_a_sealed_verifier_opens_only_for_what_it_was_sealed_for(key) -> None:
         {"revocation_endpoint": "https://evil.example.test/revoke"},
         {"revocation_endpoint": None},
         {"client_id": "client-2"},
-        {"redirect_uri": "https://workspace.example.test/oauth/callback/other"},
+        {
+            "redirect_uri": "https://workspace.example.test/oauth/callback/other/ssssssssssssssssssssss"
+        },
         {"resource": "https://mcp.example.test/other"},
         {"issuer": "https://evil.example.test"},
     ):
@@ -130,25 +133,36 @@ def test_an_endpoint_is_an_https_url_with_a_host_name(url: str) -> None:
 def test_each_servers_redirect_uri_is_the_workspaces_callback_for_it_alone() -> None:
     """One redirect URI a server (RFC 9700, 4.4.2): an answer for one server's client never
     comes back where another server's is taken."""
-    assert redirect_uri("https://ws.example.test/oauth/callback/notes")
-    assert redirect_uri("http://127.0.0.1:8200/oauth/callback/notes")
-    assert redirect_uri("http://localhost:8200/oauth/callback/notes")
-    assert redirect_uri("http://[::1]:8200/oauth/callback/a-b")
-    assert callback_of("https://ws.example.test/", "notes") == (
-        "https://ws.example.test/oauth/callback/notes"
+    assert redirect_uri("https://ws.example.test/oauth/callback/notes/ssssssssssssssssssssss")
+    assert redirect_uri("http://127.0.0.1:8200/oauth/callback/notes/ssssssssssssssssssssss")
+    assert redirect_uri("http://localhost:8200/oauth/callback/notes/ssssssssssssssssssssss")
+    assert redirect_uri("http://[::1]:8200/oauth/callback/a-b/ssssssssssssssssssssss")
+    assert callback_of("https://ws.example.test/", "notes", "s" * 22) == (
+        "https://ws.example.test/oauth/callback/notes/ssssssssssssssssssssss"
     )
-    assert server_of("https://ws.example.test/oauth/callback/notes") == "notes"
+    # Review note 3: its random segment ends one server's, so that none is a prefix of
+    # another's for an authorization server that matches redirect URIs by prefix.
+    notes = callback_of("https://ws.example.test", "notes", "a" * 22)
+    evil = callback_of("https://ws.example.test", "notes-evil", "b" * 22)
+    assert not evil.startswith(notes)
+    assert callback_parts(notes) == ("notes", "a" * 22)
+    assert (
+        server_of("https://ws.example.test/oauth/callback/notes/ssssssssssssssssssssss") == "notes"
+    )
     for wrong in (
         "https://ws.example.test/oauth/callback",
         "https://ws.example.test/oauth/callback/",
         "https://ws.example.test/oauth/callback/Notes",
-        "https://ws.example.test/oauth/callback/notes/more",
-        "https://ws.example.test/oauth/callback/notes?x=1",
+        "https://ws.example.test/oauth/callback/notes/ssssssssssssssssssssss/more",
+        "https://ws.example.test/oauth/callback/notes",
+        "https://ws.example.test/oauth/callback/notes/short",
+        "https://ws.example.test/oauth/callback/notes/sssssssssssssssssssss!",
+        "https://ws.example.test/oauth/callback/notes/ssssssssssssssssssssss?x=1",
         "https://ws.example.test/elsewhere",
-        "http://ws.example.test/oauth/callback/notes",
-        "http://127.0.0.1/oauth/callback/notes",
-        "https://10.0.0.1/oauth/callback/notes",
-        "https://user@ws.example.test/oauth/callback/notes",
+        "http://ws.example.test/oauth/callback/notes/ssssssssssssssssssssss",
+        "http://127.0.0.1/oauth/callback/notes/ssssssssssssssssssssss",
+        "https://10.0.0.1/oauth/callback/notes/ssssssssssssssssssssss",
+        "https://user@ws.example.test/oauth/callback/notes/ssssssssssssssssssssss",
     ):
         with pytest.raises(ValueError, match="redirect URI"):
             redirect_uri(wrong)

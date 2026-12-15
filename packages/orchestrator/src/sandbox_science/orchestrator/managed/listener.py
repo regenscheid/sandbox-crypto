@@ -22,10 +22,12 @@ the launcher's fence token:
 
 And the ``oauth`` connections' (MC-51 to MC-60), with the same token:
 
-- ``GET /managed/connections``: the discoveries, exchanges, refresh configurations to
-  delete and connections to watch (``connections.jobs``): an exchange's verifier and code
+- ``GET /managed/connections``: the discoveries, exchanges, revocations of grants and
+  connections to watch (``connections.jobs``): an exchange's verifier and code
   sealed, never a value;
-- ``POST /managed/connections/{server}``: an outcome (``Reported``);
+- ``POST /managed/connections/{server}``: an outcome (``Reported``); 409 only for one
+  control will never take (the registrar then revokes a grant it holds), 503 for the
+  store's passing trouble;
 - ``POST /managed/connections/{server}/calls``: a pause of new calls to the server's
   connectors for a quiet-moment rotation, or its end (``CallsAsked``), answered with its
   requests in flight (MC-57).
@@ -44,7 +46,7 @@ from sandbox_science.contracts.model import Contract
 from sandbox_science.contracts.oauth import CallsAnswer, CallsAsked, Reported
 from sandbox_science.contracts.sealing import CredentialReport
 from sandbox_science.orchestrator.control import ControlError
-from sandbox_science.orchestrator.control.errors import NOT_FOUND
+from sandbox_science.orchestrator.control.errors import CONFLICT, NOT_FOUND, store_trouble
 from sandbox_science.orchestrator.skills.objects import MAX_RESULT, verified
 
 from . import connections, credentials, fetches
@@ -181,7 +183,15 @@ def add_connection_routes(
         try:
             made = await asyncio.to_thread(connections.report, records, server, said)
         except ControlError as error:
-            return _refused(404 if error.kind == NOT_FOUND else 409, error.message)
+            # 409 alone says control will never take the report, on which the registrar
+            # revokes a grant it holds: the store's passing trouble is 503, to tell again.
+            status = (
+                409 if error.kind == CONFLICT
+                else 404 if error.kind == NOT_FOUND
+                else 503 if store_trouble(error)
+                else 400
+            )  # fmt: skip
+            return _refused(status, error.message)
         return web.json_response({"server": server, "state": made.connection.state})
 
     async def paused(request: web.Request) -> web.Response:

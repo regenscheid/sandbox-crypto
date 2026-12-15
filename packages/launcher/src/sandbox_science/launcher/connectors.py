@@ -270,12 +270,14 @@ def managed_servers(
 
 def granted(managed: ManagedConnectors, project: str) -> dict[str, tuple[str, ...]]:
     """The scopes each managed ``oauth`` server given ``project`` holds of its connection,
-    which the project's policy must approve when it names the server's (MC-58)."""
-    return {
-        name: managed.servers[name].scopes
-        for name in managed.projects.get(project, ())
-        if managed.servers[name].scopes
-    }
+    which the project's policy must approve when it names the server's (MC-58): none named
+    is a connection whose scopes are not known."""
+    found: dict[str, tuple[str, ...]] = {}
+    for name in managed.projects.get(project, ()):
+        held = managed.servers[name].scopes
+        if held is not None:
+            found[name] = held
+    return found
 
 
 def attachable(

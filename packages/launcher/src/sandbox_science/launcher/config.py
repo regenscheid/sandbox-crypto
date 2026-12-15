@@ -115,6 +115,10 @@ class LauncherError(Exception):
     """What the launcher refuses, with a message for the user."""
 
 
+class ReportRefusedError(LauncherError):
+    """Control refused a report (409): it will not take it however often it is told."""
+
+
 def error_text(exc: BaseException, limit: int = 512) -> str:
     """``exc``'s message, at most ``limit`` characters and never blank: an exception that
     says nothing (a timeout from ``asyncio.wait_for``, for one) is named by its type."""

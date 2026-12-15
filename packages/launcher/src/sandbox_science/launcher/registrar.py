@@ -86,7 +86,7 @@ from sandbox_science.contracts.sealing import (
 
 from . import access_provider, sealed_provider
 from .access_provider import provider_names
-from .config import LauncherError, error_text
+from .config import LauncherError, ReportRefusedError, error_text
 from .state import write_private
 
 POLL: Final = 30.0
@@ -147,6 +147,8 @@ class HostControl:
             raise LauncherError(f"control did not answer {path}: {exc}") from None
         finally:
             connection.close()
+        if response.status == 409:
+            raise ReportRefusedError(f"control refused {path} (409)")
         if response.status != 200 or len(data) > MAX_ANSWER:
             raise LauncherError(f"control answered {path} with {response.status}")
         return data

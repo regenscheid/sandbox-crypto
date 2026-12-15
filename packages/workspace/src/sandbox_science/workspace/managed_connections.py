@@ -14,20 +14,21 @@ Connect, Reconnect and Disconnect buttons are lane M6's.
   is live, ``scopes`` those the admin ticks (a scope a call was refused for is asked only
   so): the discovery's start, or an attempt, whose authorization URL, with its state, is in
   this answer alone, for the page to open. The attempt is bound to this browser's session
-  by a cookie of its own (``BINDING``), whose SHA-256 the attempt keeps: only this session
-  completes it.
+  by a cookie of its own (``BINDING``), a new random value at each Connect, never one the
+  browser sent, whose SHA-256 the attempt keeps: only this session completes it.
 - ``POST /api/v0/managed/servers/{server}/disconnect``, ``{"expected": …}``: an admin's
-  Disconnect. The answer says that nothing was revoked: the gateway held the refresh token,
-  and nothing of ours does; the grant's owner revokes it in the account's own settings
-  (MC-56, MC-59).
-- ``POST /api/v0/managed/oauth/callback``, ``{"server", "state", "code" | "error", "iss",
-  "claim"}``: the authorization server's answer, which the callback page sends; taken only
-  in an admin's session (D104), once, within the attempt's ten minutes, for the server whose
-  callback it came back to; one the app began only in the session that began it; one the
-  operator's CLI began only once the admin confirms it (``claim``: the first answer without
-  one names the attempt for the page to ask). The code is sealed to the registrar's key at
-  once (``managed.connections.callback``).
-- ``GET /oauth/callback/{server}``, each server's redirect URI, and ``GET
+  Disconnect. The registrar revokes the grant at the authorization server (RFC 7009), and
+  the answer says so, or, with no revocation endpoint named, that the grant's owner revokes
+  it in the account's own settings (MC-56, MC-59).
+- ``POST /api/v0/managed/oauth/callback``, ``{"server", "segment", "state", "code" |
+  "error", "iss", "claim"}``: the authorization server's answer, which the callback page
+  sends; taken only in an admin's session (D104), once, within the attempt's ten minutes,
+  for the server whose callback it came back to, its random segment the registration's;
+  one the app began only in the session that began it; one the operator's CLI began only
+  once the admin confirms it (``claim``: the first answer without one names the attempt for
+  the page to ask). The code is sealed to the registrar's key at once
+  (``managed.connections.callback``).
+- ``GET /oauth/callback/{server}/{segment}``, each server's redirect URI, and ``GET
   /oauth/callback.js``: the page the authorization server sends the browser to. A
   cross-site redirect carries no ``SameSite=Strict`` session cookie, so the page is outside
   ``/api/`` and needs none: it echoes nothing, takes the parameters out of the address bar
@@ -43,7 +44,6 @@ body, and one that does not parse is refused with words of its own.
 
 from __future__ import annotations
 
-import re
 import secrets
 from typing import Annotated, Final
 
@@ -53,6 +53,7 @@ from pydantic import Field, StringConstraints, ValidationError
 from sandbox_science.contracts import ErrorKind
 from sandbox_science.contracts.managed_connectors import ServerName
 from sandbox_science.contracts.model import Contract
+from sandbox_science.contracts.oauth import Segment
 from sandbox_science.orchestrator.managed import Actor
 from sandbox_science.orchestrator.managed import connections as managed
 from sandbox_science.orchestrator.projects import ProjectError
@@ -66,9 +67,12 @@ from .requests import document_store, json_response
 MAX_BODY: Final = 16 * 1024
 BINDING: Final = "sandbox_science_oauth"
 """The cookie that binds an attempt the app began to the browser session that began it: a
-random value of its own, never the session's, on the managed routes' path alone."""
-_BINDING_PATH: Final = "/api/v0/managed"
-_BINDING_VALUE: Final = re.compile(r"[A-Za-z0-9_-]{43}")
+random value of its own, new at each Connect, never the session's nor one the browser
+sent. Over HTTPS it is a ``__Host-`` cookie (``Secure``, ``Path=/``, no domain), as a
+browser keeps it only for this origin; on a host's loopback over plain HTTP, where a
+browser may refuse a ``Secure`` cookie, the same without the prefix and ``Secure``. It is
+``HttpOnly`` and ``SameSite=Lax``, and carries the server's port, as the session's does."""
+HOST_PREFIX: Final = "__Host-"
 PAGE: Final = """<!-- SPDX-License-Identifier: MIT -->
 <!doctype html>
 <html lang="en">
@@ -98,11 +102,11 @@ SCRIPT: Final = """// SPDX-License-Identifier: MIT
 (() => {
   const params = new URLSearchParams(window.location.search);
   const address = window.location.href;
-  const server = window.location.pathname.split("/").pop();
+  const [server, segment] = window.location.pathname.split("/").slice(3);
   // The code and the state leave the address bar and the history at once.
   window.history.replaceState(null, "", window.location.pathname);
   const said = document.getElementById("said");
-  const body = { server: server, claim: false };
+  const body = { server: server, segment: segment, claim: false };
   for (const name of ["state", "code", "iss", "error"]) {
     const value = params.get(name);
     if (value !== null) body[name] = value;
@@ -170,10 +174,11 @@ class Disconnecting(Contract):
 
 class Answered(Contract):
     """What the callback page sends: the server whose redirect URI the answer came back
-    to, the authorization server's answer as it came, and whether the admin confirmed that
-    they complete an attempt the CLI began (``claim``)."""
+    to and its random segment, the authorization server's answer as it came, and whether
+    the admin confirmed that they complete an attempt the CLI began (``claim``)."""
 
     server: ServerName
+    segment: Segment
     state: Annotated[str, StringConstraints(min_length=1, max_length=512)]
     code: Annotated[str, StringConstraints(min_length=1, max_length=8192)] | None = None
     iss: Annotated[str, StringConstraints(min_length=1, max_length=2048)] | None = None
@@ -187,7 +192,7 @@ def add_routes(app: web.Application) -> None:
     app.router.add_post("/api/v0/managed/servers/{server}/connect", connect)
     app.router.add_post("/api/v0/managed/servers/{server}/disconnect", disconnect)
     app.router.add_post("/api/v0/managed/oauth/callback", callback)
-    app.router.add_get("/oauth/callback/{server}", page)
+    app.router.add_get("/oauth/callback/{server}/{segment}", page)
     app.router.add_get("/oauth/callback.js", script)
 
 
@@ -215,8 +220,9 @@ async def connect(request: web.Request) -> web.Response:
     actor = _actor(request)
     documents = document_store(request, access="write")
     server = request.match_info["server"]
-    given = request.cookies.get(_binding(request), "")
-    binding = given if _BINDING_VALUE.fullmatch(given) else secrets.token_urlsafe(32)
+    # A new value at each Connect: one the browser sent, which another page of the origin
+    # could have set, binds nothing (review note 1).
+    binding = secrets.token_urlsafe(32)
 
     def made() -> dict[str, object]:
         found = managed.connect_by_app(
@@ -231,14 +237,13 @@ async def connect(request: web.Request) -> web.Response:
 
     response = await json_response(request, made)
     if response.status == 200:
-        reached = request.app.get(EXPOSURE)
         response.set_cookie(
             _binding(request),
             binding,
-            path=_BINDING_PATH,
+            path="/",
             httponly=True,
-            samesite="Strict",
-            secure=reached.secure(reached.seen(request)) if reached is not None else False,
+            samesite="Lax",
+            secure=_secure(request),
         )
     return response
 
@@ -283,7 +288,7 @@ async def callback(request: web.Request) -> web.Response:
                 return {"claim": claimable.model_dump(mode="json")}
         found = managed.callback_by_app(
             documents, actor, asked.state, server=asked.server, code=asked.code, iss=asked.iss,
-            error=asked.error, binding=binding, claim=asked.claim,
+            error=asked.error, binding=binding, claim=asked.claim, segment=asked.segment,
         )  # fmt: skip
         return {"server": found.server, "state": found.connection.state}
 
@@ -301,9 +306,17 @@ async def script(request: web.Request) -> web.Response:
 
 
 def _binding(request: web.Request) -> str:
-    """The binding cookie's name, which carries the server's port, as the session's does."""
+    """The binding cookie's name: ``__Host-`` over HTTPS, and the server's port, as the
+    session's carries it."""
     address = listener(request)
-    return BINDING if address is None else f"{BINDING}-{address[1]}"
+    name = BINDING if address is None else f"{BINDING}-{address[1]}"
+    return f"{HOST_PREFIX}{name}" if _secure(request) else name
+
+
+def _secure(request: web.Request) -> bool:
+    """Whether the browser reached the workspace over HTTPS, as its exposure says."""
+    reached = request.app.get(EXPOSURE)
+    return reached.secure(reached.seen(request)) if reached is not None else False
 
 
 def _actor(request: web.Request) -> Actor:
