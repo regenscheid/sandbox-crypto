@@ -6,12 +6,15 @@ one per server behind a portal, that the policy names with ``mcp.servers.<server
 classification``. A project may have an accepted revision of its own for a server (a
 classification file in the policy store, ``PolicyStore.classification``), which replaces
 the checked-in files for that project wherever the policy names a classification for the
-server; the functions below take it as ``project``. A call's base class is the policy's
-own ``classify`` entry for the tool, else the classification's, else the server's declared
-hint from its latest listing, else ``unclassified``; then the classification's argument
-rules for the tool may set another class for this call. When several rules apply, the one
-whose class the policy treats most restrictively wins. docs/POLICY.md, "Effect classes",
-has the semantics.
+server; the functions below take it as ``project``. A server the policy classifies as
+``accepted`` (a server added through the managed records, MC-32) has no checked-in files:
+only the project's revision classifies it, and until there is one it serves listings only
+(``awaiting_classification``, MC-31). A call's base class is the policy's own ``classify``
+entry for the tool, else the classification's, else the server's declared hint from its
+latest listing, else ``unclassified``; then the classification's argument rules for the
+tool may set another class for this call. When several rules apply, the one whose class
+the policy treats most restrictively wins. docs/POLICY.md, "Effect classes", has the
+semantics.
 """
 
 from __future__ import annotations
@@ -27,6 +30,7 @@ from typing import Final, Literal, cast
 
 from .decision import Action, Decision, most_restrictive
 from .effects import (
+    ACCEPTED,
     BROWSE_ENABLED,
     CATALOG,
     SHIPPED,
@@ -160,11 +164,22 @@ def server_classification(
     server: McpServer, project: ServerClassification | None = None
 ) -> ServerClassification | None:
     """The classification in force for a server whose policy entry names one: the project's
-    accepted revision (``project``) when it has one, else the catalog entry it names. A
-    server whose entry names none has none, a project revision included."""
+    accepted revision (``project``) when it has one, else the catalog entry it names, and
+    none for ``accepted``, which names no catalog entry. A server whose entry names none has
+    none, a project revision included."""
     if server.classification is None:
         return None
-    return project if project is not None else catalog(server.classification)
+    if project is not None or server.classification == ACCEPTED:
+        return project
+    return catalog(server.classification)
+
+
+def awaiting_classification(server: McpServer, project: ServerClassification | None) -> bool:
+    """Whether the server serves listings only (MC-31): its policy classifies it as
+    ``accepted`` and the project has no accepted revision of it in force (``project``). No
+    call of its tools passes, whatever its tool rules, ``classify`` entries or hints say,
+    until an admin accepts one."""
+    return server.classification == ACCEPTED and project is None
 
 
 def class_action(policy: ProjectPolicy, server: str, effect: EffectClass) -> ClassAction:

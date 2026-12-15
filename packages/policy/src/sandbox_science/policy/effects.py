@@ -32,6 +32,11 @@ from .decision import Action
 
 CATALOG: Final = Path(__file__).parent / "classifications"
 """The checked-in classifications, one directory of ``*.yaml`` files per server."""
+ACCEPTED: Final = "accepted"
+"""What a policy names as the classification of a server added through the managed records
+(docs/specs/managed-connectors-and-skills.md, MC-32): no checked-in file, only the project's
+accepted revision, and until there is one the server serves listings only (MC-31). No
+directory of the catalog takes the name."""
 
 
 class EffectClass(StrEnum):

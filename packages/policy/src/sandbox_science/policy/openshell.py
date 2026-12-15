@@ -60,6 +60,7 @@ from pydantic import (
 from .ceiling import PoolCeiling, effective_resources
 from .classification import (
     ServerClassification,
+    awaiting_classification,
     class_action,
     classified_names,
     possible_classes,
@@ -1799,10 +1800,23 @@ def _mcp_server_policies(
                     f"port {port} is a control-plane port that OpenShell blocks; calls will fail",
                 )
             )
+        revision = (classifications or {}).get(name)
+        if awaiting_classification(server, revision):
+            # Listings only (MC-31): the discovery methods, and no tool name whatever the
+            # policy's tool rules say, until the project's classification is accepted.
+            effective = server.model_copy(update={"tools": ToolRules()})
+            findings.append(
+                Finding(
+                    Severity.INFO,
+                    f"{subject}.classification",
+                    "the server awaits the project's accepted classification: its endpoint "
+                    "admits the listing methods and no tool until an admin accepts one",
+                )
+            )
+        else:
+            effective = _effective_tools(project, name, server, subject, findings, revision)
         rules, deny_rules = _tool_rules(
-            _effective_tools(
-                project, name, server, subject, findings, (classifications or {}).get(name)
-            ),
+            effective,
             class_action(project, name, EffectClass.UNCLASSIFIED).action,
             subject,
             findings,

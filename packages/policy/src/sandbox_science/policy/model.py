@@ -33,7 +33,7 @@ from pydantic import (
 )
 
 from .decision import Action
-from .effects import CATALOG, ClassActions, EffectClass, ToolName
+from .effects import ACCEPTED, CATALOG, ClassActions, EffectClass, ToolName
 from .hosts import HostKind, HostPattern, normalize_host, parse_ip
 from .linear_regex import compile_linear
 from .units import ByteSize, Duration
@@ -517,7 +517,9 @@ class McpServer(StrictModel):
     tool_prefix: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_./-]{1,64}$")] | None = None
     tools: ToolRules = ToolRules()
     classification: Name | None = None
-    """The checked-in classification of the server's tools (``classifications/<name>``)."""
+    """The checked-in classification of the server's tools (``classifications/<name>``),
+    or ``accepted`` (``effects.ACCEPTED``): only the project's accepted revision, and
+    listings only until there is one (MC-31, MC-32)."""
     classify: dict[ToolName, EffectClass] = Field(default_factory=dict[str, EffectClass])
     """The policy's own classes for tools, by exact name after the prefix; they win over
     the classification file and the server's hints."""
@@ -527,7 +529,7 @@ class McpServer(StrictModel):
     @field_validator("classification")
     @classmethod
     def _known_classification(cls, value: str | None) -> str | None:
-        if value is not None and not (CATALOG / value).is_dir():
+        if value is not None and value != ACCEPTED and not (CATALOG / value).is_dir():
             raise ValueError(f"there is no checked-in classification {value!r}")
         return value
 

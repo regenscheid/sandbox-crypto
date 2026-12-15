@@ -15,6 +15,7 @@ from .ceiling import PoolCeiling
 from .classification import (
     CallClass,
     ServerClassification,
+    awaiting_classification,
     class_action,
     named,
     resolve,
@@ -698,6 +699,16 @@ def _evaluate_mcp(
         )
     if operation.method != "tools/call" or operation.tool is None:
         return _deny("policy", f"MCP method {operation.method!r} is not supported", policy)
+    if awaiting_classification(server, classification):
+        # Listings only until an admin accepts a classification (MC-31): neither the
+        # policy's tool rules nor the server's own hints admit a call before then.
+        return _deny(
+            "policy",
+            f"MCP server {operation.server!r} awaits its classification: it serves listings "
+            "only until the project's classification is accepted",
+            policy,
+            rule=f"mcp.servers.{operation.server}.classification",
+        )
 
     tool = operation.tool
     name = tool

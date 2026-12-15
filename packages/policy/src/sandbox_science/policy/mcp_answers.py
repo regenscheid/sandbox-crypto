@@ -27,7 +27,13 @@ from typing import Final, Literal, cast
 
 from .approvals.summary import call_summary
 from .ceiling import PoolCeiling
-from .classification import EFFECT_META, ServerClassification, listed_effect, tool_entry
+from .classification import (
+    EFFECT_META,
+    ServerClassification,
+    awaiting_classification,
+    listed_effect,
+    tool_entry,
+)
 from .decision import Action
 from .effects import EffectClass
 from .evaluate import DEFAULT_FLOOR, evaluate_mcp_message
@@ -79,11 +85,16 @@ def callable_tools(
     how many it dropped. Each tool is judged as a call by name alone, with ``hints`` for
     tools the policy does not classify and the project's accepted ``classification`` of the
     server, if any. Escalated tools stay, marked: they ask a person. A page without a tools
-    list is returned as it is."""
+    list is returned as it is, and so is a page of a server awaiting its classification
+    (MC-31): every call of it is denied, at the fence by name and here, so the page is passed
+    whole for the client to report, which the admin's draft is made from, and the client
+    shows none of it, its fence admitting no tool."""
     tools = result.get("tools")
     if not isinstance(tools, list):
         return result, 0
     entry = loaded.policy.mcp.servers[server]
+    if awaiting_classification(entry, classification):
+        return result, 0
     kept: list[object] = []
     denied = 0
     for tool in cast("list[object]", tools):
