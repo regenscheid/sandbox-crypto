@@ -551,7 +551,7 @@ The harness's client is built ([the harness's client](#the-harnesss-client)). De
 
 ## OAuth flow (MCP 2025-11-25)
 
-*Superseded by MC-51 to MC-60 of [managed connectors](specs/managed-connectors-and-skills.md#oauth-connections), built as [M7 as built](specs/managed-connectors-and-skills.md#m7-as-built) says: dynamic registration only, the gateway refreshes (with `resource`, which 0.1.12 takes), quiet-moment rotation in place of the upstream-worker swap, and `403 insufficient_scope` as a state an admin answers with Reconnect. Kept for its history: written for the MCP proxy before it retired (2026-10-26).*
+*Superseded by MC-51 to MC-60 of [managed connectors](specs/managed-connectors-and-skills.md#oauth-connections), built as [M7 as built](specs/managed-connectors-and-skills.md#m7-as-built) says: dynamic registration only, a redirect URI a server and every endpoint on its issuer's host against a mix-up of authorization servers, the gateway refreshes (with `resource`, which 0.1.12 takes), quiet-moment rotation in place of the upstream-worker swap, and `403 insufficient_scope` as a state an admin answers with Reconnect, ticking the scopes asked, which a project's policy that names its scopes (`auth.scopes`) bounds. Kept for its history: written for the MCP proxy before it retired (2026-10-26).*
 
 The connector auth service performs the client side of MCP authorization when the user clicks **Connect** in the GUI:
 

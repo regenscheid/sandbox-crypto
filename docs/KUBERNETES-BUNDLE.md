@@ -969,8 +969,11 @@ source_hosts = ["github.com"]
   makes its requests there through `openshell sandbox exec`, so that the manager's own
   process holds no code or token; the sandbox is deleted and unbound after. Until the
   helper policy lists a server's hosts its connection waits, `awaiting_auth_hosts`, naming
-  the host. The gateway itself reaches each server's token endpoint to refresh, which is
-  the OpenShell gateway's egress, the operator's outside this bundle (MC-13).
+  the host. An authorization server's endpoints must be on its issuer's own host, and the
+  auth hosts are the deployment's, not a server's: an authorization server on a listed host
+  may serve as any server's. The gateway itself reaches each server's token endpoint to
+  refresh, which is the OpenShell gateway's egress, the operator's outside this bundle
+  (MC-13).
 - **Not run on a cluster yet** (lane M8, fixture F15): whether the gateway admits the fetch
   and auth sandboxes' labels, claim and narrowed policy under Kata, whether the profile's
   image runs the fetch program and the auth program, whether the policy middleware decides

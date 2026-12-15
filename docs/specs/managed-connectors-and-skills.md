@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: MIT -->
 # Managed connectors and skills: servers, sources, projects and pins from the app, a CLI or a file
 
-Status: Decided by the owner on 2026-12-15 ("accept the defaults and build it"), with the open questions below as proposed; being built, lanes M1 to M8. Lane M1 is built ([as built](#m1-as-built)): the records, their operations, events and states, the harness CLI with `apply`, and the migration from the configurations. Lane M2 is built ([as built](#m2-as-built)): control and the owners of connector sandboxes follow the records, within the deployment's projects, with the reasons in control's status and anchor slots. Lane M3 is built ([as built](#m3-as-built)), with its three reviews' fixes: the sealing key, envelopes, the registrar on both owners, generated profiles, rotation and removal; the registrar has not run on real OpenShell (M8). Lane M4 is built ([as built](#m4-as-built)): `classification: accepted`, servers awaiting their classification held for listings only, drafts from a listing's hints and their acceptance per project, and the operator's approvals control observes as events; a draft by a model from the app is not built. Lane M5 is built ([as built](#m5-as-built)): the helper policy, fetches and fetch sandboxes, rendered by a site's `[fetches]`, the check of a fetch's result, the pass's budget, the license line, pin and unpin; the fetch sandboxes have not run on a cluster (M8). Lane M7 is built ([as built](#m7-as-built)): the connector auth service, its discovery and registration, the attempt and its callback, auth sandboxes, the gateway's refresh with quiet-moment rotation, the scope and reconnect states, and disconnect, which revokes nothing upstream (option A leaves us no refresh token); nothing of it has run against a real authorization server or OpenShell (M8). It answers the owner's request of
+Status: Decided by the owner on 2026-12-15 ("accept the defaults and build it"), with the open questions below as proposed; being built, lanes M1 to M8. Lane M1 is built ([as built](#m1-as-built)): the records, their operations, events and states, the harness CLI with `apply`, and the migration from the configurations. Lane M2 is built ([as built](#m2-as-built)): control and the owners of connector sandboxes follow the records, within the deployment's projects, with the reasons in control's status and anchor slots. Lane M3 is built ([as built](#m3-as-built)), with its three reviews' fixes: the sealing key, envelopes, the registrar on both owners, generated profiles, rotation and removal; the registrar has not run on real OpenShell (M8). Lane M4 is built ([as built](#m4-as-built)): `classification: accepted`, servers awaiting their classification held for listings only, drafts from a listing's hints and their acceptance per project, and the operator's approvals control observes as events; a draft by a model from the app is not built. Lane M5 is built ([as built](#m5-as-built)): the helper policy, fetches and fetch sandboxes, rendered by a site's `[fetches]`, the check of a fetch's result, the pass's budget, the license line, pin and unpin; the fetch sandboxes have not run on a cluster (M8). Lane M7 is built ([as built](#m7-as-built)), with its review's fixes: the connector auth service, its discovery and registration, a redirect URI a server, the attempt and its callback, bound to the session that began it, auth sandboxes, the gateway's refresh with quiet-moment rotation, the scope and reconnect states, and disconnect, which revokes nothing upstream (option A leaves us no refresh token); nothing of it has run against a real authorization server or OpenShell (M8). It answers the owner's request of
 2026-12-14 and 2026-12-15 for "a coherent interface for adding connectors and skills,
 globally and per-project", where "the servers and sources [are] addable from the app, too".
 It carries four owner decisions of 2026-12-15, marked where they apply: the app adds and
@@ -1707,107 +1707,146 @@ Built on 2026-12-15: MC-51 to MC-60, and fixtures F16 to F20, with the fake Open
 (modelled on OpenShell 0.1.12's refresh as lab F21 and its CLI source show it), a fake
 authorization server and the MCP server it guards, reached through a test proxy by name
 over TLS; nothing has run against a real authorization server, the owner's portal or real
-OpenShell (M8). The pages' buttons are M6's (below). These are the limits.
+OpenShell (M8). The pages' buttons are M6's (below). Its adversarial review's findings (one
+high, four medium, six low and their notes) are fixed as described here. These are the
+limits.
 
 - **Records** (control store version 103, `orchestrator/managed/connections.py`): a row a
   server in `managed_connections`, its revision moving one at a time and never deleted,
-  with the connection's state and what discovery found (`Connection`, never a token), and
-  the client secret a registration issued, sealed to the registrar's key, while that
-  registration stands; and a row an attempt in `managed_attempts`, kept: the SHA-256 of its
-  `state`, taken once by a unique index and a trigger; its PKCE verifier and, once called
-  back, its code, sealed, only ever cleared (under `secure_delete`, the write-ahead log
-  truncated after, as M3's envelopes); who began it and who completed it; one open a server.
-  The state is `awaiting_connection`, `connecting` (no live connection while something is
-  under way), `connected`, `scope_needed` or `reconnect_needed`; `step` says what is under
-  way: `discovering`, `awaiting_auth_hosts` (naming the host), `ready`, `signing_in`,
-  `exchanging` or `disconnecting`. A live connection keeps its state while a reconnect runs,
-  so the server stays served. A server's state in `managed list` is its connection's while
-  live, else `awaiting_connection`.
+  with the connection's state and what discovery found (`Connection`, never a token), the
+  server URL its registration and grant were made for (`made_for`), and the client secret a
+  registration issued, sealed to the registrar's key, while that registration stands; and a
+  row an attempt in `managed_attempts`, kept: the SHA-256 of its `state`, taken once by a
+  unique index and a trigger; its PKCE verifier and, once called back, its code, sealed,
+  only ever cleared (under `secure_delete`, the write-ahead log truncated after, as M3's
+  envelopes); who began it and who completed it, and for one the app began, the SHA-256 of
+  its browser session's binding; one open a server. The state is `awaiting_connection`,
+  `connecting` (no live connection while something is under way), `connected`,
+  `scope_needed` or `reconnect_needed`; `step` says what is under way: `discovering`,
+  `awaiting_auth_hosts` (naming the host), `ready`, `signing_in`, `exchanging` or
+  `disconnecting`. A live connection keeps its state while a reconnect runs, so the server
+  stays served. A server's state in `managed list` is its connection's while live, else
+  `awaiting_connection`.
+- **A server that changes** (review M1, L2): the change of a server record that names
+  another URL than its connection was made for, or is no `oauth` server now, and its
+  removal, retire its connection in the same transaction (`connections.retired`, called by
+  `store.put` and `store.remove`): its attempt ended, `awaiting_connection` at once, so no
+  project is given it, and its registration dropped, its sealed client secret overwritten,
+  so that a server changed, or removed and added again, discovers anew; a connection the
+  gateway may hold is `disconnecting`, and the provider is deleted only after its refresh
+  configuration (M3's deletion asks `connections.holds` first, whatever became of the
+  record). The registrar's poll catches a connection made stale any other way.
 - **Connect** (MC-54, MC-55): an admin's from the app, the operator's from the CLI, of an
-  active `oauth` server with an `https` URL and its own provider (one adopting a provider
-  is refused: `ss-mcp-<name>` is the registrar's). The redirect URI is the workspace's
-  origin's `/oauth/callback`, which the workspace records in control's state directory at
-  its start (`oauth-callback.json`: its public origin, or on a host its loopback address
-  over plain HTTP; any other `http` origin records none, and Connect is refused): the
-  origin its sessions are on, which both ways use. The first Connect, or one whose
-  registration is for another redirect URI or whose client was refused, asks the
-  registrar's discovery and answers `discovering`; the next makes an attempt: 32 random
-  bytes of state, 64 of verifier (86 characters), its S256 challenge, the scopes (the
-  record's own, else the server's; while live, with those granted and those a call was
-  refused for, MC-58; each an RFC 6749 scope token, at most 32), `resource` and the
-  redirect URI, after the authorization endpoint's own query, none of whose parameters may
-  be one of these. Its URL, with the state, is in that answer alone. A new attempt ends the
-  open one.
+  active `oauth` server whose record has an `https` URL on a host name (no IP address,
+  fragment or user) and OAuth scope tokens, both checked at every write of the record too
+  (review M2), and its own provider (one adopting a provider is refused: `ss-mcp-<name>` is
+  the registrar's). Each server has a redirect URI of its own, the workspace's
+  `/oauth/callback/<server>` (review H1), on the origin the workspace records in control's
+  state directory at its start (`oauth-callback.json`: its public origin, or on a host its
+  loopback address over plain HTTP; any other `http` origin records none, and Connect is
+  refused): the origin its sessions are on, which both ways use. The first Connect, or one
+  whose registration is for another redirect URI or another URL, or whose client was
+  refused, asks the registrar's discovery and answers `discovering`; the next makes an
+  attempt: 32 random bytes of state, 64 of verifier (86 characters), its S256 challenge,
+  the scopes (below), `resource` and the redirect URI, after the authorization endpoint's
+  own query, none of whose parameters may be one of these. Its URL, with the state, is in
+  that answer alone. A new attempt ends the open one. An attempt the app began is bound to
+  the browser session that began it: the route sets a cookie of its own,
+  `sandbox_science_oauth` (with the listener's port, as the session's), 32 random bytes,
+  `HttpOnly`, `SameSite=Strict`, `Secure` over HTTPS, on `/api/v0/managed` alone, and the
+  attempt keeps its SHA-256 (review L4).
 - **Sealing** (`contracts/oauth.py`): M3's construction (`sealing.seal_bytes`,
   `open_bytes`), under a label of its own (`sandbox-science managed oauth v1`), so that no
   connection's envelope opens as a credential's or the other way round; its associated data
   binds the deployment, the server, the attempt's (or the registration's) ID, the kind
-  (`verifier`, `code`, `client_secret`), when it was sealed, and the issuer, token endpoint,
-  client ID, redirect URI and resource: a control that hands the registrar another token
-  endpoint, client or redirect URI than the attempt's gets nothing opened. The workspace and
-  the CLI seal the verifier and the code with `cryptography`, which `pyjwt[crypto]` gives
-  the workspace and the launcher's image already has.
+  (`verifier`, `code`, `client_secret`), when it was sealed, and the issuer, token and
+  revocation endpoints, client ID, redirect URI and resource: a control that hands the
+  registrar another token or revocation endpoint (review N1), client or redirect URI than
+  the attempt's gets nothing opened, so no code, token or client secret goes where its
+  registration did not say. The workspace and the CLI seal the verifier and the code with
+  `cryptography`, which `pyjwt[crypto]` gives the workspace and the launcher's image
+  already has.
 - **The callback** (MC-54), **not as specified**: a cross-site redirect carries no
-  `SameSite=Strict` session cookie, so the redirect URI is a page outside `/api/`, `GET
-  /oauth/callback`, served with no session, which echoes nothing, takes the parameters out
-  of the address bar and history at once, and posts them from the same origin to `POST
-  /api/v0/managed/oauth/callback`, where the session is (behind Authentik the outpost's
-  token opens one either way). That route takes the answer only in an admin's session,
-  any admin's and not only the initiator's, the attempt keeping who began it and who
-  completed it (D104; a member's is refused, as an event), for an open attempt within its
-  ten minutes, once, whose server's registration is
-  still the attempt's; an `iss` that is not the issuer is refused, and so is none when the
+  `SameSite=Strict` session cookie, so each server's redirect URI is a page outside
+  `/api/`, `GET /oauth/callback/<server>`, served with no session, which echoes nothing,
+  takes the parameters out of the address bar and history at once, and posts them, naming
+  the path's server, from the same origin to `POST /api/v0/managed/oauth/callback`, where
+  the session is (behind Authentik the outpost's token opens one either way). As Connect,
+  that route takes nothing while no admin group is configured (`require_credential_admin`:
+  the operator's CLI completes it then, below). It takes the answer only in an admin's
+  session (D104; a member's is refused, as an event), for an open attempt within its ten
+  minutes, once, of the server whose callback it came back to (one for another server's
+  attempt is refused, kept as a refusal of that server: an authorization server answered
+  for a client that is not this server's, RFC 9700 4.4.2, review H1), whose server's
+  registration is still the attempt's; one the app began only in the session that began it
+  (its binding cookie's SHA-256 the attempt's); one the operator's CLI began only once the
+  admin confirms it: the first answer, without `claim`, names the server, who began it and
+  until when, and the page asks the admin to confirm, which posts again with `claim: true`
+  (review L4). An `iss` that is not the issuer is refused, and so is none when the
   metadata says it is sent (RFC 9207); an `error` ends the attempt, named only when it is an
-  OAuth code; the code is sealed at once, and the step is `exchanging`. Connect, Reconnect
-  and Disconnect decide as which account every project's calls go, as a credential does,
-  so the app refuses them while no admin group is configured (M3's
-  `require_credential_admin`), when the CLI makes them; the callback needs D104's admin, so
-  the operator's login-link session completes an attempt the CLI began.
+  OAuth code; the code is sealed at once, and the step is `exchanging`. When the workspace
+  does not take an answer, the page shows the address it was sent back to, for the
+  operator to paste into `managed connect --wait`, which completes an attempt the CLI began
+  from the CLI. The attempt keeps who began it and who completed it.
 - **The registrar** (`launcher/oauth_registrar.py`, at `FENCE_POLL`, beside M3's): it reads
   `GET /managed/connections` (the manager listener in Kubernetes, control's own listener
   with the fence token on a host) and runs each discovery and exchange in a process of its
   own, `python -I -m sandbox_science.launcher.oauth_job`, hardened as `sealed_provider` is,
   which reads the registrar's key and holds every value: the registrar's and the manager's
-  own processes never hold a code, a verifier or a token. Its requests (`oauth_http`,
-  Python's own modules) go to `https` URLs on port 443 of the listed auth hosts only, with
-  no IP address, user name or fragment, no redirect followed and at most 64 KiB read: on a
-  host from that process to `[mcp_direct] auth_hosts`, and in Kubernetes from an **auth
+  own processes never hold a code, a verifier or a token. One server's job that cannot be
+  made ends its own discovery with why, and every other's is made (review M2). Its requests
+  (`oauth_http`, Python's own modules) go to `https` URLs on port 443 of the listed auth
+  hosts only, with no IP address, user name or fragment, no redirect followed, at most
+  64 KiB read, each request bounded as a whole (30 s, a trickling answer too) and all of one
+  job's within 240 s (review L1): on a host from that process to `[mcp_direct] auth_hosts`,
+  each a name the floor admits, resolved and checked first, one that resolves to an address
+  that is not public refused unless `[mcp_direct] auth_private_hosts` lists it, and the
+  request made to the address checked (review N2); and in Kubernetes from an **auth
   sandbox**, `ss-auth-<10 hex>` (`launcher/runtime_manager/auth.py`), made for the job as a
   fetch sandbox is, from the helper policy's `http` rules narrowed to its auth hosts on 443,
-  labelled for `ss-helpers` and the job, bound to the helper policy's revision, mounting the
-  fetches' claim read-only (so it needs `[fetches]`, and one helper sandbox lives at a time,
-  a lock shared with the fetches), with the job's process exchanging its requests with it
-  over `openshell sandbox exec`, and deleted and unbound after. A server on no listed host
-  waits, `awaiting_auth_hosts`, with no process or sandbox made; so does every connection
-  while there is no helper policy. The site renders `[mcp_direct] auth_hosts` as the first
-  helper policy's `auth-endpoints` rule (`GET`, `POST`, 443), a host being one kind's, and
-  refuses auth hosts without `[fetches]`.
+  through the sandbox's proxy, whose policy and the deployment's floor decide what a host
+  resolves to, labelled for `ss-helpers` and the job, bound to the helper policy's revision,
+  mounting the fetches' claim read-only (so it needs `[fetches]`, and one helper sandbox
+  lives at a time, a lock shared with the fetches), with the job's process exchanging its
+  requests with it over `openshell sandbox exec`, and deleted and unbound after. A server on
+  no listed host waits, `awaiting_auth_hosts`, with no process or sandbox made; so does
+  every connection while there is no helper policy. The site renders `[mcp_direct]
+  auth_hosts` as the first helper policy's `auth-endpoints` rule (`GET`, `POST`, 443), a
+  host being one kind's, and refuses auth hosts without `[fetches]`.
 - **Discovery** (MC-53): the server asked without a token, its `WWW-Authenticate` read; its
   protected resource metadata from the challenge's `resource_metadata`, else the well-known
   paths; its `resource` the server's own origin and a prefix of its path on a segment's
   boundary, which is then the `resource` sent; the first of the authorization servers it
   names (at most four tried) whose RFC 8414 or OpenID metadata answers, with `issuer` the
   one it was asked as; S256, the `authorization_code` grant and (when listed)
-  `refresh_token` and `code`; a registration endpoint, the authorization, token and
-  registration endpoints `https` and on listed hosts, the authorization endpoint too,
-  though only the admin's browser opens it, so that no server's word sends the admin to
-  sign in on a host the operator did not approve.
-  The client is registered for the redirect URI, the two grants and `code`, with `none`
-  where the server takes it, else `client_secret_basic`, then `client_secret_post`; an
-  answer for another redirect URI, or whose secret does not fit its method, is refused; a
-  refusal is named by its OAuth error code alone, never its description. A client secret is
-  sealed in the job's process to the registrar's key; a registration access token is
+  `refresh_token` and `code`; a registration endpoint; and the authorization, token,
+  registration and revocation endpoints each on the issuer's own host (review H1), so that
+  no server's metadata names another authorization server's endpoints as its own, and on
+  listed hosts, the authorization endpoint too, though only the admin's browser opens it.
+  The client is registered for the server's redirect URI, the two grants and `code`, with
+  `none` where the server takes it, else `client_secret_basic`, then `client_secret_post`;
+  an answer for another redirect URI, or whose secret does not fit its method, is refused; a
+  refusal is named by its OAuth error code alone, never its description. Control refuses a
+  registration whose endpoints are not on its issuer's host, or whose client ID or an
+  endpoint is another server's under another issuer (review H1). An answer no model takes
+  fails the discovery, said, rather than waiting at every poll (review L1). A client secret
+  is sealed in the job's process to the registrar's key; a registration access token is
   dropped.
 - **The exchange** (MC-54, MC-56): the gateway's listing first, so that no code is spent
   while it does not answer, which waits; a provider of another profile than this token
   endpoint's (or one not the registrar's) fails, with the way out (disconnect, wait for the
-  deletion, connect again); the sealed values opened; the token request
-  (`authorization_code`, `code_verifier`, `redirect_uri`, `resource`, the client's
-  authentication, form-encoded into a Basic header for `client_secret_basic`); a bearer
-  access token and a refresh token required, the lifetime an integer, the scopes granted
-  those asked when the response names none. The provider `ss-mcp-<server>` is created from a
-  profile generated for the server and its token endpoint (`ss-mcp-<24 hex>`, which M3's
-  deletion takes): one `OAUTH_ACCESS_TOKEN` credential, `auth_style: bearer` in
+  deletion, connect again); the sealed values opened; then, just before the token request,
+  the job asks the registrar on its standard output whether it may spend the code, and the
+  registrar asks control at that moment: yes only while control still has the attempt
+  exchanging, until a deadline (`ExchangeJob.until`, `EXCHANGE_SECONDS`, 30 minutes past the
+  callback's) that leaves more than the job's own bound (900 s) to take its outcome, so no
+  attempt expires, nor is disconnected unseen, while its code is spent (review L5); the
+  token request (`authorization_code`, `code_verifier`, `redirect_uri`, `resource`, the
+  client's authentication, form-encoded into a Basic header for `client_secret_basic`); a
+  bearer access token and a refresh token required, the lifetime an integer, the scopes
+  granted those asked when the response names none. The provider `ss-mcp-<server>` is
+  created from a profile generated for the server and its token endpoint (`ss-mcp-<24 hex>`,
+  which M3's deletion takes): one `OAUTH_ACCESS_TOKEN` credential, `auth_style: bearer` in
   `authorization`, its refresh `oauth2_refresh_token` with the token URL, `refresh_before`
   120 s, the client ID and refresh token (and client secret) as material, no scope (a
   refresh that names none keeps the scopes granted, RFC 6749 6), no endpoint. Then the
@@ -1822,71 +1861,92 @@ OpenShell (M8). The pages' buttons are M6's (below). These are the limits.
   update` may not replace it on 0.1.12); the exchange's own access token is then never
   installed, and the new expiry is the watch's to read. A new epoch fails closed the handles
   of running processes, so each connector that attaches the provider is attached again
-  (MC-58). Each value is in its command's environment alone. Tokens the gateway did not
-  take, or that it could not rotate from, are revoked (RFC 7009, the refresh token first)
-  where the metadata names a revocation endpoint on a listed host, and the exchange fails: a
-  reconnect whose rotation failed leaves the gateway a refresh token the issuer refuses,
-  which its next mint parks (`reauthorize`) and the watch shows as `reconnect_needed`,
-  rather than a live grant control does not know of. An outcome is remembered
-  (`oauth-exchanged.json`, beside M3's memory) before control is told, so that a report lost
-  is made again rather than a code spent twice.
+  (MC-58), a failed reconnect's too. Each value is in its command's environment alone.
+  Tokens the gateway did not take, or that it could not rotate from, are revoked (RFC 7009,
+  the refresh token first) where the metadata names a revocation endpoint on a listed host,
+  and the exchange fails; a reconnect whose rotation failed (`replaced`) leaves the gateway a
+  refresh token the issuer refuses, so control makes the connection `reconnect_needed` at
+  once, which no sound refresh status then clears (review L6), rather than showing it
+  `connected` while its connectors fail. An outcome is remembered (`oauth-exchanged.json`,
+  beside M3's memory) before control is told, so that a report lost is made again rather
+  than a code spent twice.
 - **Custody** (MC-56): the `state` is in the attempt's answer and the browser, kept as its
-  SHA-256 alone; the verifier is made and sealed in the workspace's or the CLI's memory; the
-  code passes the browser, the workspace's memory as it arrives, and is sealed at once;
-  both are opened only in the job's process and sent to the token endpoint (in Kubernetes
-  through the auth sandbox's exec), then cleared. The access token passes the token
-  response, the job's process and the one `provider create` command's environment to the
-  gateway (on a reconnect it goes nowhere: the gateway mints the provider's token from the
-  new grant); the refresh token the same, to `provider refresh configure`'s:
-  **nothing of ours keeps a token after the exchange** (option A); the gateway rotates and
-  stores later refresh tokens itself. A client secret is kept sealed with the connection
-  and reaches only the token request and the gateway's refresh. No route, command, page,
-  event or log line holds any of them; the fake CLI's journal and the test store dumps
-  check it (F16).
+  SHA-256 alone; the CLI prints the authorization URL that holds it on standard error alone,
+  saying it completes the attempt and is to be shared with no one, and none of its
+  machine-readable output holds it (review L4); the verifier is made and sealed in the
+  workspace's or the CLI's memory; the code passes the browser, the workspace's memory as it
+  arrives, and is sealed at once; both are opened only in the job's process and sent to the
+  token endpoint (in Kubernetes through the auth sandbox's exec), then cleared. The access
+  token passes the token response, the job's process and the one `provider create`
+  command's environment to the gateway (on a reconnect it goes nowhere: the gateway mints
+  the provider's token from the new grant); the refresh token the same, to `provider refresh
+  configure`'s: **nothing of ours keeps a token after the exchange** (option A); the gateway
+  rotates and stores later refresh tokens itself. A client secret is kept sealed with the
+  connection and reaches only the token request and the gateway's refresh. No route,
+  command, page, event or log line holds any of them; the fake CLI's journal and the test
+  store dumps check it (F16). The binding cookie is the browser's alone; the attempt keeps
+  its SHA-256.
 - **Served** (MC-17, MC-24): a live connection's server is given to the owners as a bearer
   server sending `Authorization: Bearer <placeholder>` of `ss-mcp-<server>`'s
-  `OAUTH_ACCESS_TOKEN` (lab F21 checked this shape resolves); its policy entry, `mode:
-  oauth` with that provider, approves exactly that header and key (`direct_mcp`), and the
-  owners attach the provider as M3's. The provider is kept while the connection is live,
-  exchanging or disconnecting (`connections.holds`), then listed for deletion with M3's.
+  `OAUTH_ACCESS_TOKEN` (lab F21 checked this shape resolves), with the scopes its grant
+  holds (`ConnectorServer.scopes`); its policy entry, `mode: oauth` with that provider,
+  approves exactly that header and key (`direct_mcp`), and a project whose entry names the
+  scopes it may have (`OAuthAuth.scopes`) is not given a connection whose grant holds any
+  other, left out `awaiting_policy` with the scopes named (review M4): one connection serves
+  every project given the server (MC-51), so the operator's policy bounds what each project
+  takes of it. The owners attach the provider as M3's. The provider is kept while the
+  connection is live, exchanging or disconnecting (`connections.holds`), then listed for
+  deletion with M3's.
 - **Refresh and its states** (MC-58): at each poll, each live server's token expiry
   (`provider list`'s `credential_expires_at_ms`) and refresh status (`provider refresh
   status`, a table on 0.1.12, read by its header's names, its ANSI bold stripped; a table
-  that does not read reports no status, never a sound one) are reported when they change. A
-  refresh parked `reauthorize` or `fix_configuration` makes the connection
+  that does not read reports no status, never a sound one) are reported when they change.
+  A refresh parked `reauthorize` or `fix_configuration` makes the connection
   `reconnect_needed`, with an event `refresh_failed` naming the recovery and failure code;
-  one that reads sound again makes it live as before; an expiry that moves, at every mint,
-  changes the connection without an event, and a provider's revision is not read (lab F21,
-  correction 5). A provider gone from the listing under a live connection makes it
-  `reconnect_needed` too. Past the token's expiry while it needs reconnecting, control
-  relays none of the server's calls (`View.closed`): its listing fails `reconnect_needed`,
-  which the run's index names (F19).
+  one that reads sound again makes it live as before; a `reconnect_needed` for any other
+  reason (a failed reconnect or rotation, a 401 after its rotation) holds until a reconnect.
+  An expiry that moves, at every mint, changes the connection without an event, and a
+  provider's revision is not read (lab F21, correction 5). A provider gone from the listing
+  under a live connection makes it `reconnect_needed` too. Past the token's expiry while it
+  needs reconnecting, control relays none of the server's calls (`View.closed`): its
+  listing fails `reconnect_needed`, which the run's index names (F19).
 - **Quiet-moment rotation** (MC-57), with lab F21's corrections: from 15 minutes before the
   token's expiry, at each poll, the registrar has control's hub pause new calls to the
   server's connectors (`POST /managed/connections/{server}/calls`, at most 90 s a pause,
-  which ends at its time whatever happens to the registrar; calls wait within
-  `CONNECTOR_WAIT`, CS-34), waits up to 60 s for those in flight to end (the hub counts each
-  server's, and a request that waited for a slot checks the pause again before it is sent),
-  then runs `provider refresh rotate` (no `--wait` on 0.1.12) and keeps the calls paused 15 s
-  more, past each sandbox's settings poll, about 5 s after the mint (correction 1:
-  `openshell sandbox provider status --wait` was not exercised after a rotate, so the hold
-  is used); if calls stay in flight, it lets them go and tries at its next poll; from
-  4 minutes before expiry it rotates whatever is in flight; within 3 minutes it leaves the
-  refresh to the gateway, whose sweep may fire from 2 minutes (correction 4); a server's
-  token is rotated no more than once in 5 minutes, whatever its lifetime. No connector is
-  attached again for a rotation (corrections 2 and 6). The connectors' client opens a new
-  connection when the proxy closed a pooled one (correction 3): aiohttp drops a connection
-  its peer closed, and the hold passes the closing by 10 s; a call cut in the forced case is
-  CS-34's. A call answered 401 has the registrar rotate once, forced, at its next poll, and
-  a rotation then failed makes it `reconnect_needed`.
+  which ends at its time whatever happens to the registrar; calls, and the canaries' and
+  the user's listings (review L3), wait within their own bound), waits up to 60 s for those
+  in flight to end (the hub counts each server's, and a request or listing that waited for a
+  slot checks the pause again before it is sent), then runs `provider refresh rotate` (no
+  `--wait` on 0.1.12) and keeps the calls paused 15 s more, past each sandbox's settings
+  poll, about 5 s after the mint (correction 1: `openshell sandbox provider status --wait`
+  was not exercised after a rotate, so the hold is used); if calls stay in flight, it lets
+  them go and tries at its next poll; from 4 minutes before expiry it rotates whatever is in
+  flight; within 3 minutes it leaves the refresh to the gateway, whose sweep may fire from
+  2 minutes (correction 4); a server's token is rotated no more than once in 5 minutes,
+  whatever its lifetime. No connector is attached again for a rotation (corrections 2 and
+  6). The connectors' client opens a new connection when the proxy closed a pooled one
+  (correction 3): aiohttp drops a connection its peer closed, and the hold passes the
+  closing by 10 s; a call cut in the forced case is CS-34's. A call answered 401 asks one
+  rotation, which the registrar makes at its next quiet moment as any other, drained, never
+  within 3 minutes of expiry nor 5 minutes of the last; a 401 asks it no more often than
+  once in 5 minutes, whichever project's connector met it, and one within 10 minutes after
+  the rotation it asked was made, or a rotation that failed, makes the connection
+  `reconnect_needed` rather than rotating again (review M3).
 - **Scope** (MC-58): a 403 whose `WWW-Authenticate` says `insufficient_scope`, or a 401, is
   the server's refusal of the token, which made no call: the direct client fails it as
   `insufficient_scope`, with the scopes its challenge names, or `unauthorized`, not retried
   and not an unknown effect; the scopes ride the connector's answer (`McpFailure.scopes`,
   control protocol 14), and the hub has control record them, at most once a minute for one
   server, kind and scopes, as control's (`owner`) events, only when they change the
-  connection, which is `scope_needed` with the scopes not granted (at most 32). Reconnect
-  asks the union. Nothing re-authorizes on its own (D66).
+  connection, which is `scope_needed` with the scopes not granted (`wanted`, at most as many
+  as fit a request of 32 with those granted). **Nothing asks them of itself** (review M4):
+  an attempt asks the scopes an admin ticks (Connect's `scopes`, `--scope`) and the
+  record's own, first; while live, those granted; and, when the record lists none, those
+  the server asks; when the server's protected resource metadata lists its
+  `scopes_supported`, a scope ticked, or one the server asks, is one of them; ticked and
+  listed ones past 32 are refused, the others left out past it. The owners then give a
+  project nothing beyond what its policy's oauth entry names, as above. Nothing
+  re-authorizes on its own (D66).
 - **Disconnect** (MC-59), **not as specified**: no RFC 7009 revocation at a disconnect.
   Under option A nothing of ours holds the refresh token, which only the gateway does, and
   OpenShell 0.1.12 revokes nothing upstream at `provider refresh delete`
@@ -1895,54 +1955,76 @@ OpenShell (M8). The pages' buttons are M6's (below). These are the limits.
   stale after the gateway's first rotation. So a disconnect makes the connection
   `awaiting_connection` at once, which holds the server back from every project, has the
   registrar delete the gateway's refresh configuration, and then has M3's deletion remove
-  the provider once no connector sandbox attaches it (the drain, F20); its answer, its
-  event and the CLI say that the grant stays valid at the authorization server until its
-  owner revokes it there, naming the metadata's revocation endpoint. RFC 7009 is used where
-  tokens are ours to hold for a moment: an exchange whose tokens the gateway did not take,
-  or could not rotate from.
-  A server removed, or no longer `oauth`, is disconnected so at the next poll.
+  the provider once no connector sandbox attaches it (the drain, F20). Its answer, its
+  event and the CLI say that nothing was revoked and that the grant stays valid at the
+  authorization server until its owner revokes it there, in the account's own settings for
+  connected apps; the metadata's revocation endpoint, when it names one, is given only as
+  that, an API for clients, which nothing here calls (review N5). The same holds of a
+  reconnect, whose new epoch drops the old grant unrevoked, of a server removed, or whose
+  URL changed, and of a failed reconnect: each grant stays valid at the issuer, and the
+  refresh tokens the gateway held stay valid in its store and its backups, until their owner
+  revokes them. RFC 7009 is used where tokens are ours to hold for a moment: an exchange
+  whose tokens the gateway did not take, or could not rotate from.
 - **Events** (MC-60): `connect` and `reconnect` (who, which way, the attempt or the
-  discovery, the scopes asked, the issuer and client ID), `discovered`, `callback` (the
-  session's user, refused or done, an OAuth error code), `exchanged` (issuer, client ID,
-  scopes, expiry, a revocation), `expired`, `refresh_failed` and `refresh`,
-  `insufficient_scope` and `unauthorized` (control's, naming the project), `disconnect`
-  and `disconnected`, `deleted` (the provider, on the server's record now, as an `oauth`
-  server has no credential record), all on the server's record with the connection's
-  revision; never a token, code, verifier, state or client secret.
+  discovery, the scopes asked, the issuer and client ID, whether a browser session binds
+  it), `discovered`, `callback` (the session's user, refused or done, whether claimed, an
+  answer for another server's attempt kept as that server's refusal, an OAuth error code),
+  `exchanged` (issuer, client ID, scopes, expiry, a revocation, a replaced refresh),
+  `expired`, `refresh_failed` and `refresh`, `insufficient_scope` and `unauthorized`
+  (control's, naming the project), `disconnect` (an admin's, or control's at a server's
+  change or removal) and `disconnected`, `deleted` (the provider, on the server's record
+  now, as an `oauth` server has no credential record), all on the server's record with the
+  connection's revision; never a token, code, verifier, state, binding or client secret.
 - **The CLI**: `managed connect SERVER [--scope S] [--wait] [--timeout T]`, `reconnect`, the
   same, `disconnect SERVER`, and `connection SERVER`. `connect` waits for the discovery,
-  then prints the URL on its standard error with its expiry, for a browser signed in to the
-  workspace as an admin, and the attempt as JSON; `--wait` waits for the connection.
+  then prints the URL on its standard error with its expiry, for the operator to open, and
+  the attempt as JSON without it; the browser comes back to the workspace's page, where an
+  admin confirms it; with `--wait` it waits for the connection, and takes, on its standard
+  input, the address the page shows when the workspace takes no answer (with no admin
+  group), which completes the attempt from the CLI; an address of another server's
+  callback is refused, said, and waited past.
 - **The workspace's routes**: `GET /api/v0/managed/connections`, `GET
-  /api/v0/managed/servers/{server}/connection` (every user), `POST …/{server}/connect` and
-  `POST …/{server}/disconnect` (an admin with an admin group configured, `{"expected"}`),
-  `POST /api/v0/managed/oauth/callback` (an admin's session), and the page `GET
-  /oauth/callback` with its script.
+  /api/v0/managed/servers/{server}/connection` (every user; each person by name alone,
+  review N4), `POST …/{server}/connect` and `POST …/{server}/disconnect` (an admin with an
+  admin group configured, `{"expected"}`), `POST /api/v0/managed/oauth/callback` (an admin's
+  session, an admin group configured, `{"server", "state", "code" | "error", "iss",
+  "claim"}`), and the page `GET /oauth/callback/{server}` with its script.
 - **What M6's pages must wire**: on the Settings page's row of an `oauth` server, its
   connection from `GET /api/v0/managed/connections` (state; `step` with `reason`, and the
   `host` to list when `awaiting_auth_hosts`; issuer, client ID, scopes granted and
-  `wanted`; the token's `expires_at`; who connected it and when; an open attempt's
-  initiator and expiry; `revocation`); **Connect** and **Reconnect** as `POST
-  …/connect` with the connection's revision, which answers `discovering` (poll the
-  connection until `step` is `ready`, then post again) or `authorization_url`, opened with
-  `window.open` from the click that asked it; **Disconnect** as `POST …/disconnect`, after
-  a confirmation that says it is no revocation, showing the answer's `upstream`; the
-  states `awaiting_connection`, `connecting`, `scope_needed` (with the scopes) and
+  `wanted`, the scopes a call was refused for; the token's `expires_at`; who connected it
+  and when, by name; an open attempt's initiator and expiry; `revocation_endpoint`, labelled
+  as the metadata's endpoint for clients and never as where to revoke); **Connect** and
+  **Reconnect** as `POST …/connect` with the connection's revision and the scopes the admin
+  ticks (offer `wanted` as boxes, unticked), which answers `discovering` (poll the connection
+  until `step` is `ready`, then post again) or `authorization_url`, opened with
+  `window.open` from the click that asked it, from the same browser that will complete it
+  (the answer sets its binding cookie); **Disconnect** as `POST …/disconnect`, after a
+  confirmation that says it revokes nothing, showing the answer's `upstream`; the states
+  `awaiting_connection`, `connecting`, `scope_needed` (with `wanted`) and
   `reconnect_needed` (with the reason), and `awaiting_auth_hosts` with its host in the
   approval panel (MC-46); these buttons disabled, with D104's reason, while no admin group
-  is configured; a 409 read as a stale revision, read again.
+  is configured; a 409 read as a stale revision, read again. The callback page and its
+  confirmation of an attempt the CLI began are this lane's, outside the app.
 - **Not yet**: nothing has run on real OpenShell or a cluster: the refresh commands' flags
   and the status table's columns are 0.1.12's CLI source's, the gateway reaching a token
   endpoint in the cluster, the auth sandboxes under Kata, the exec relaying the requests,
-  and the hold against `sandbox provider status --wait` are M8's. Pre-registered clients,
-  client ID metadata documents, and connections per person or per project are later (MC-51).
-  A client secret with an expiry is not watched. Each re-registration leaves the old client
-  at the authorization server. A server's token endpoint or client authentication that
-  changes needs a disconnect and its drain before a connect. The app's page is M6's, and
-  the app refuses Connect without an admin group. The lane's product code came to about
-  4,200 lines added (some 3,100 of them code, the rest docstrings and comments) and
-  3,200 of tests and test helpers, past the L estimate, most of it the job process, the
-  store's operations and the registrar's loop.
+  and the hold against `sandbox provider status --wait` are M8's; so is a search of the
+  gateway's and the sandboxes' supervisor logs for the `test-secret` values after an
+  exchange in Kubernetes (review N6). Auth hosts are the deployment's, not a server's
+  (review N3): with every endpoint pinned to its issuer's host, a listed host serves as any
+  server's authorization server, and an operator who lists two authorization servers
+  trusts each with any server's sign-in; an authorization server whose endpoints are on
+  other hosts than its issuer (Google's token endpoint, say) cannot be connected, until a
+  server's own endpoint hosts are its record's or its policy's to approve. Pre-registered
+  clients, client ID metadata documents, and connections per person or per project are later
+  (MC-51). A client secret with an expiry is not watched. Each re-registration leaves the
+  old client at the authorization server. A server's token endpoint or client
+  authentication that changes needs a disconnect and its drain before a connect. The app's
+  page is M6's, and the app refuses Connect without an admin group. The lane's product code
+  came to about 5,100 lines added (some 3,800 of them code, the rest docstrings and
+  comments) and 4,400 of tests and test helpers, past the L estimate, most of it the job
+  process, the store's operations and the registrar's loop.
 
 ## Open questions
 
