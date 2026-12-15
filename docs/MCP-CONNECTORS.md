@@ -201,17 +201,31 @@ owners and control follow them, in place of `[mcp_direct]`, which is the first f
 - `up` writes the config's `[mcp_direct]` and `[skills.packs]` as the file `launcher`
   (`<state_dir>/launcher-managed.toml`) and applies it (`sandbox-science-harness managed
   apply`): each server with credential headers names the config's one provider and has an
-  `external` credential, the one `provider_env_file` or the operator registers. A refusal
-  is printed as an error, and `up` goes on with the records as they were: the connectors
-  follow them, so a connector project the config names and the records do not gets no
-  connector. At the first `up` of this version, a refusal leaves the records naming none
-  of the config's connector projects, and every connector goes at the first poll.
+  `external` credential, the one `provider_env_file` or the operator registers; one whose
+  entry in the worker's policy (`[worker] policy`) is a `bearer` one, with one credential
+  header, is a `bearer` record, the others `headers` ones. A refusal is printed as an
+  error, and `up` goes on with the records as they were: the connectors follow them, so a
+  connector project the config names and the records do not gets no connector. At the
+  first `up` of this version, a refusal leaves the records naming none of the config's
+  connector projects, and every connector goes at the first poll. The file is checked as
+  it is made against what the records take (`contracts.managed_connectors`, the one place
+  their patterns are kept, which the config's schema takes too): a server they could not
+  take, such as one with two credential headers that differ only in case, is named with
+  the rule it breaks, and `up` writes and applies no file, says so, and starts; `site`
+  renders nothing.
 - **Which projects and servers.** A connector project is one of the deployment's projects
   (`[[projects]]`, control's `projects`); a record naming another is left out, and control
   logs it (MC-27). Until control has read the records since its start it gives none: the
   owners' route answers 503 and runs are offered no connector (`records_unread`); a read
-  that fails later, a stored record that cannot be read included, keeps the last one, and
-  says so in control's log at error. Its servers are those assigned to it, active and not held back by the
+  that fails later keeps the last one, and says so in control's log at error. A stored
+  record that no longer reads as its kind (a body or a name an earlier version's looser
+  checks let in) is held back alone: `managed list` and `show` give it in the state
+  `unreadable`, control logs it at error with its kind and name, its status says
+  `invalid_record` for the server in each project it is assigned to, and every other
+  server is served. The operator repairs it: `managed show`, `server disable`, `restore`
+  and `remove`, `unassign`, `credential withdraw` and `detach` act on it by its stored
+  name, a `server change` writes a sound body over one whose name still reads, and a
+  file's next apply writes its own record over it. Its servers are those assigned to it, active and not held back by the
   records: a disabled server is unassigned from every project, and a `headers` or `bearer`
   server with no credential applied or the operator's, or an `oauth` one not connected, is
   given to no owner. Control reads the records at each run's start, each status and each
@@ -237,21 +251,27 @@ owners and control follow them, in place of `[mcp_direct]`, which is the first f
   (`[mcp_direct] providers`, the site's `provider`); a policy that binds another leaves the
   server out, `awaiting_policy`, and so does one whose `auth` does not name each credential
   header the record sends with the same provider key (a `bearer` entry its `header` and
-  `key`, one that names no `key` approving none), so that a record never puts a placeholder
-  in a header, or a key in one, the operator did not approve. Either owner attaches only
+  `key`, one that names no `key` approving none), or whose headers it binds to more than
+  one provider, so that a record never puts a placeholder in a header, or a key in one,
+  the operator did not approve. Header names are compared as HTTP does, whatever their
+  case, each of the record's with the one entry of the policy's that names it, never
+  folded together: a record or an answer with two names that differ only in case is
+  refused, and a policy that names one twice approves neither. Either owner attaches only
   providers its operator's configuration names (`[mcp_direct] providers`, the site's
-  `provider`): a server whose policy binds another is left out, `awaiting_credential`, never
-  shown served without its provider.
+  `provider`): a server whose policy binds another is left out, `provider_not_attached`,
+  never shown served without its provider, and the status's `approval` names that
+  setting.
 - **Reasons.** The owner registers, beside the servers its connector serves, why it left
   out each other server the records assign (`left_out`) and the policy revision it compiled
   against: `awaiting_policy` (not declared, at another URL, bound to another provider),
   `awaiting_ceiling` (the pool ceiling's `mcp_servers` or hosts), `refused_floor`,
-  `awaiting_slot`, or `not_in_policy` (its rules admit no tool). Control's status (`GET
+  `provider_not_attached`, `awaiting_slot`, or `not_in_policy` (its rules admit no tool);
+  control adds `invalid_record` for a server whose stored record no longer reads. Control's status (`GET
   /mcp-status`) keeps `state` as it was, `not_in_policy` for each of these and the records'
   own `awaiting_credential` and `awaiting_connection`, and adds `reason` and, for
   `awaiting_policy`, `approval`: the entry `mcp.servers.<name>` the policy needs, the
   revision compared and the operator's command from `control.json`'s `approval_commands`;
-  for the ceiling and the slots, what to change. It adds `max`, the operator's bound. When
+  for the ceiling, the slots and an unattached provider, what to change. It adds `max`, the operator's bound. When
   a registration serves a server it left out awaiting its policy or the ceiling, control
   logs `managed approval observed: …` with the revision.
 - `sandbox-science-harness managed … --state-dir <state_dir>/control` lists, shows and
@@ -261,6 +281,19 @@ owners and control follow them, in place of `[mcp_direct]`, which is the first f
   change and its plan digest, which `apply --plan` then requires. `managed credential set`
   reads a credential from a private file or named variables, never an argument, and
   stores nothing until the sealing key exists (lane M3).
+- **Upgrading a `bearer` server.** A server the policy sends a bearer token to is served
+  through the records only once its entry names the provider's `key` that holds the token
+  (and its `header`, when not `Authorization`): add `key: <the config's variable for it>`
+  to `mcp.servers.<name>.auth` in each project's policy, and grant it. The file makes such
+  a server a `bearer` record from the deployment's own policy, so the status's `approval`
+  is that entry with `key` added; a project policy whose entry differs from the
+  deployment's is matched as it stands. Until then the server is left out,
+  `awaiting_policy`.
+- **What the config takes.** `[mcp_direct]`'s server names (a-z, 0-9 and `-`, at most
+  56), credential headers (A-Z, a-z, 0-9 and `-`), their variables (A-Z, 0-9 and `_`, led
+  by a capital) and `providers` (a-z, 0-9 and `-`) are now refused at load outside what
+  the records take, on a host and in the site's bundle alike; a config with one Cloudflare
+  Access server, as atlas-test's, is unchanged.
 
 ## Classification files
 

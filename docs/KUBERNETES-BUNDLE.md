@@ -635,7 +635,11 @@ the managed file `site` (`managed.toml` in control's Secret, `control.json`'s
 `managed_file`), which control applies as records at each start: the same projects,
 servers and provider, owned by the file, each credential `external`, read-only to the
 `sandbox-science-harness managed` commands (run in the control container with
-`--state-dir /var/lib/sandbox-science/control`) until detached. Control serves runs by the
+`--state-dir /var/lib/sandbox-science/control`) until detached. A server whose entry in
+the site's policy is a `bearer` one, with one credential header, is a `bearer` record.
+`site` checks the file as it makes it against what the records take: a server they could
+not take, such as one with two credential headers that differ only in case, is named with
+the rule it breaks, and nothing is rendered. Control serves runs by the
 records, and the runtime manager reads them from control at each poll (`GET
 /managed/connectors` on the manager listener, with its token), so a change takes effect
 within a poll and a connector's replacement; a file control cannot apply is logged, and
@@ -679,7 +683,17 @@ freed once none is left. **Upgrading to the managed records:** the earlier `cont
 and `runtime-manager.json` are refused, so run `site` again and deploy; and if control
 cannot apply the site's `managed.toml` at that first start (logged at error), the records
 name none of `mcp_direct.projects`, and the manager retires every connector at its first
-poll: read control's log for the apply's line. The first start with anchor slots replaces each connector, which holds no state; the
+poll: read control's log for the apply's line. `[mcp_direct]`'s server names, credential
+headers and their variables now take only what the records do (a-z, 0-9 and `-`, at most
+56; A-Z, a-z, 0-9 and `-`; A-Z, 0-9 and `_`, led by a capital), and a bundle outside them
+is refused at load. A `bearer` server is served again only once each project's policy
+entry for it names `key`, the provider's key that holds its token (and `header`, when not
+`Authorization`): until then it is left out, `awaiting_policy`, the status's `approval`
+the entry with `key` added. A stored record that no longer reads is held back alone,
+`invalid_record` in the status, for the operator to remove or disable with the `managed`
+commands ([MCP connectors](MCP-CONNECTORS.md#managed-records-lanes-m1-and-m2)). An anchor
+slot record (`slot.json`) the manager cannot read holds every slot until it is mended or
+removed, said once in its log. The first start with anchor slots replaces each connector, which holds no state; the
 earlier per-project claims are left to delete by hand with the same command, naming
 `sandbox-science.io/connector-project` without a value.
 

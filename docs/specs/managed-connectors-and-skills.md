@@ -949,9 +949,17 @@ F8, with the fake OpenShell CLI, under these limits.
   checked; a read that fails changes nothing, the last read standing, and so does an answer
   at an earlier revision than the one the owner follows (after a restore of control's
   store to an earlier state, the owners are restarted). Control answers 503, never an
-  empty set, until its first good read of the records since its start; one stored record
-  that cannot be read fails the whole read, said at error, rather than dropping what it
-  gives. A project's servers
+  empty set, until its first good read of the records since its start; a read that fails
+  as a whole keeps the last, said at error. One stored record that no longer reads as its
+  kind, its body or its name outside what the records now take (an earlier version's
+  looser checks could have let one in), is held back alone rather than failing the read:
+  reads take it in the state `unreadable` (`managed.store.tolerant`), control logs it at
+  error with its kind and name, its status says `invalid_record` for the server where it
+  is assigned, with no approval, and every other server is served. The operator repairs
+  it: `managed show`, `server disable`, `restore` and `remove`, `unassign`, `credential
+  withdraw` and `detach` take it by its stored name, a `server change` writes a sound body
+  over one whose name still reads, and a file's next apply writes its own record over it.
+  No store migration. A project's servers
   and their settings are part of what its connector is made from, so an assignment, an
   unassignment or a change of a server fences and replaces the connector as a new revision
   does (CS-28, CS-29). A project the records no longer make a connector project is fenced at
@@ -999,9 +1007,9 @@ F8, with the fake OpenShell CLI, under these limits.
   by default `Authorization`, and `key`, which a record must send exactly, and one that
   names no `key` approves no record's, so an operator adds `key` to a bearer server's
   entry before a managed record serves it), `awaiting_ceiling` (the pool ceiling's
-  `mcp_servers` or hosts), `refused_floor` (the compile's hard floor), `awaiting_credential`
+  `mcp_servers` or hosts), `refused_floor` (the compile's hard floor), `provider_not_attached`
   for one whose provider the owner's configuration does not list (`[mcp_direct] providers`,
-  the site's `provider`; both owners attach no other), and `not_in_policy`
+  the site's `provider`; both owners attach no other), its approval that setting, and `not_in_policy`
   for one whose rules admit no tool, which M4 will tell as `awaiting_classification`. The
   owner registers them with the policy revision it compared (`left_out`, `policy`), on a host
   in its registration file and in Kubernetes in its token request. Control's status keeps
@@ -1012,8 +1020,10 @@ F8, with the fake OpenShell CLI, under these limits.
   `auth` naming the server's provider; no classification or tool rule, which stay the
   operator's until M4; a server whose record names no URL shows a placeholder for it), the
   revision compared and the command from `control.json`'s `approval_commands`, which the
-  site generator and the launcher write; for the ceiling and the slots, what to change.
-  The status adds `max`.
+  site generator and the launcher write; for the ceiling, the slots and an unattached
+  provider (`provider`), what to change. A headers policy that binds a server's headers to
+  more than one provider binds none of them, so the server is left out, `awaiting_policy`,
+  rather than shown served while its calls fail. The status adds `max`.
 - **The observed approval** (MC-43) is a log line of its own kind, `managed approval
   observed: PROJECT/SERVER served under the policy revision …`, at control's first read of
   the owner's registration that serves a server it left out awaiting its policy or the
@@ -1023,15 +1033,35 @@ F8, with the fake OpenShell CLI, under these limits.
   seam. A control restart between the two registrations says nothing.
 - **The records take only what the policy does** (MC-16): a server's name of at most 56
   characters, so that `ss-mcp-<name>` is a provider's; credential headers of letters,
-  digits and `-`; provider keys of capitals, digits and `_`, led by a capital. A record
-  outside them is refused when written, rather than waiting for an approval the policy
-  could not take.
+  digits and `-`, never two that differ only in case (one name to HTTP, which a connector
+  would send twice or in each other's place); provider keys of capitals, digits and `_`,
+  led by a capital. A record, and control's answer to the owners, outside them is refused
+  when written, rather than waiting for an approval the policy could not take. The
+  patterns are kept in one place (`contracts.managed_connectors`), which the host
+  config's and the bundle's `[mcp_direct]` take too, its server names, credential headers
+  and variables and providers; and the managed file is checked against them where it is
+  made: `site` renders nothing, and `up` writes and applies no file and says so, naming
+  the server and the rule. The compile matches each of a record's headers with the one
+  entry of the policy's that names it whatever its case, never folding two together, so a
+  policy that names a header twice approves neither.
+- **Bearer servers** (MC-16): the file makes a server whose entry in the deployment's
+  policy (the site's, or `[worker] policy`) is a `bearer` one, with one credential header,
+  a `bearer` record, so that its approval is that entry with `key` added rather than a
+  change of mode; a project's own policy is matched as it stands.
+- **An anchor slot record that cannot be read** (MC-28) may hold any slot, so the manager
+  gives no slot while one is there, says so once, and keeps it, with its project's slot,
+  until the operator mends or removes it.
 - **Upgrading.** Control's and the manager's settings of M1 are refused: render the site,
   or run `up`, again. The first M2 start then follows the records alone: if the site's or
   the launcher's file is refused then (logged at error by control, printed by `up`), the
   records name none of the connector projects the configuration does, and every existing
   connector is retired at the owners' first poll. Look at the apply's line before relying
-  on the connectors.
+  on the connectors. The config's `[mcp_direct]` names now take the records' patterns, so
+  one outside them (a header with a character such as `.` or `_`, a lower-case variable, a
+  server name with capitals, dots or underscores, or of more than 56 characters in the
+  bundle) is refused at load: rename it in the config and the policy. A `bearer` server is
+  served again only once each project's policy entry names `key` (and `header`, when not
+  `Authorization`).
 - **Fixtures**: F6 with the fake CLI, the owner's side on both owners
   (`test_runtime_manager_managed.py`, `test_connector_owner.py`) and control's status with
   the entry and the command and its observation (`test_connector_sandbox_runs.py`,
