@@ -4505,7 +4505,9 @@ def _managed_records(schema: Schema) -> None:
     to MC-3, MC-43): one row per server, credential, connector project, assignment and
     skill source, each with its revision, which moves one at a time, its owner
     (``interactive`` or ``file:<label>``) and its status, a removed one kept as a tombstone;
-    and their events, written once. No row holds a secret value. Each source the control
+    and their events, written once: an update, a deletion, and an insert that would
+    replace a row, of either table are refused but as the operations make them. No row
+    holds a secret value. Each source the control
     store has imports of, but the built-in skills, becomes an interactive source record
     from its latest import (MC-50, "CLI-pinned packs"), with its event."""
     for statement in (
@@ -4528,6 +4530,12 @@ WHEN NEW.kind != OLD.kind OR NEW.name != OLD.name OR NEW.revision != OLD.revisio
 BEGIN SELECT RAISE(ABORT, 'a managed record moves one revision at a time'); END""",
         """CREATE TRIGGER managed_records_kept BEFORE DELETE ON managed_records
 BEGIN SELECT RAISE(ABORT, 'a removed managed record is kept as a tombstone'); END""",
+        # An INSERT OR REPLACE deletes the row it replaces without the delete trigger
+        # (recursive triggers are off): the insert's own trigger holds the same rule.
+        """CREATE TRIGGER managed_records_replaced BEFORE INSERT ON managed_records
+WHEN EXISTS (SELECT 1 FROM managed_records WHERE kind = NEW.kind AND name = NEW.name
+    AND NEW.revision != revision + 1)
+BEGIN SELECT RAISE(ABORT, 'a managed record moves one revision at a time'); END""",
         f"""CREATE TABLE managed_events (
     event_id INTEGER PRIMARY KEY,
     at TEXT NOT NULL CHECK (length(at) BETWEEN 1 AND 64),
@@ -4544,10 +4552,14 @@ BEGIN SELECT RAISE(ABORT, 'a removed managed record is kept as a tombstone'); EN
         "CREATE INDEX managed_events_record ON managed_events(kind, name, event_id)",
     ):
         schema.execute(statement)
-    for action in ("UPDATE", "DELETE"):
+    for action, when in (
+        ("UPDATE", ""),
+        ("DELETE", ""),
+        ("INSERT", "WHEN EXISTS (SELECT 1 FROM managed_events WHERE event_id = NEW.event_id) "),
+    ):
         schema.execute(
             f"CREATE TRIGGER managed_events_no_{action.lower()} BEFORE {action} ON managed_events "
-            "BEGIN SELECT RAISE(ABORT, 'a managed event is kept as written'); END"
+            f"{when}BEGIN SELECT RAISE(ABORT, 'a managed event is kept as written'); END"
         )
     now = datetime.now(UTC).isoformat(timespec="seconds")
     schema.execute(

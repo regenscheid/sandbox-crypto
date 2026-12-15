@@ -69,7 +69,8 @@ def _action(records: ManagedRecords, args: argparse.Namespace, actor: Actor) -> 
         case "events", _:
             return _shown(records.events(kind=args.kind, name=args.name, limit=args.limit))
         case "server", "add":
-            return _shown(records.add(actor, "server", args.name, _server(args, None)))
+            body = _server(args, None)
+            return _shown(records.add(actor, "server", args.name, body, expected=expected))
         case "server", "change":
             body = _server(args, cast(Server, records.record("server", args.name).body))
             return _shown(records.change(actor, "server", args.name, body, expected=expected))
@@ -93,7 +94,8 @@ def _action(records: ManagedRecords, args: argparse.Namespace, actor: Actor) -> 
             name = f"{args.project}/{args.server}"
             return _shown(records.remove(actor, "assignment", name, expected=expected))
         case "source", "add":
-            return _shown(records.add(actor, "source", args.name, _source(args, None)))
+            body = _source(args, None)
+            return _shown(records.add(actor, "source", args.name, body, expected=expected))
         case "source", "change":
             body = _source(args, cast(Source, records.record("source", args.name).body))
             return _shown(records.change(actor, "source", args.name, body, expected=expected))

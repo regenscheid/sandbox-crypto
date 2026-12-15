@@ -8,12 +8,15 @@ from __future__ import annotations
 
 import io
 import json
+import logging
 import sqlite3
 import zipfile
 from collections.abc import Iterator
 from pathlib import Path
+from typing import cast
 
 import pytest
+from pydantic import ValidationError
 
 from sandbox_science.orchestrator.control import ControlError, ControlStore, migrations
 from sandbox_science.orchestrator.control.store import store_path
@@ -21,6 +24,7 @@ from sandbox_science.orchestrator.documents import USER
 from sandbox_science.orchestrator.managed import (
     Actor,
     Assignment,
+    Behind,
     Credential,
     ManagedRecords,
     Project,
@@ -308,21 +312,119 @@ def test_a_store_from_version_99_gains_the_records_with_its_imported_sources(tmp
         control.close()
 
 
-def test_the_records_hold_no_secret_column(tmp_path):
-    control = ControlStore(store_path(tmp_path))
-    control.initialize()
-    control.close()
-    db = sqlite3.connect(store_path(tmp_path))
-    try:
+def test_the_stored_rows_hold_exactly_their_columns_and_a_credential_its_key_names(
+    tmp_path, records
+):
+    """MC-1, MC-22: no column but the record's own and the event's, and a credential's body
+    is its key names and state, the sealed envelope being lane M3's."""
+    records.add(OPERATOR, "server", "papers", ACCESS)
+    records.add(OPERATOR, "credential", "papers", Credential(keys=ACCESS.keys(), state="external"))
+    with records.control.read() as tx:
         columns = {
-            row[1]
+            table: [row[1] for row in tx.sql.execute(f"PRAGMA table_info({table})")]
             for table in ("managed_records", "managed_events")
-            for row in db.execute(f"PRAGMA table_info({table})")
         }
-    finally:
-        db.close()
-    assert not columns & {"value", "values", "envelope", "secret", "token"}
-    assert json.dumps(sorted(columns))
+        (body,) = tx.sql.execute(
+            "SELECT body FROM managed_records WHERE kind='credential'"
+        ).fetchone()
+    assert columns == {
+        "managed_records": [
+            "kind", "name", "revision", "owner", "status", "body", "detached_from", "changed",
+        ],
+        "managed_events": [
+            "event_id", "at", "actor", "way", "operation", "kind", "name", "before", "after",
+            "outcome", "detail",
+        ],
+    }  # fmt: skip
+    assert json.loads(body) == {
+        "keys": ["CF_ACCESS_CLIENT_ID", "CF_ACCESS_CLIENT_SECRET"],
+        "state": "external",
+    }
+
+
+def test_a_url_carrying_a_credential_is_refused_without_saying_it_again(records):
+    """MC-1: no record holds a secret value, so a git origin or a server URL with a user
+    name or password is refused, as a skill import leaves them out; an SSH login stays."""
+    secret = "ghp_test-secret-0123456789"
+    for origin in (
+        f"https://x-access-token:{secret}@github.com/o/r.git",
+        f"https://{secret}@github.com/o/r.git",
+        f"ssh://git:{secret}@github.com/o/r.git",
+    ):
+        with pytest.raises(ValidationError, match="user name or password") as refused:
+            Source(kind="git", origin=origin)
+        assert secret not in refused.value.errors()[0]["msg"]
+    with pytest.raises(ValueError, match="user name or password"):
+        Server(url=f"https://user:{secret}@mcp.example/mcp")
+    assert Source(kind="git", origin="ssh://git@github.com/o/r.git").origin.startswith("ssh://git@")
+    assert Source(kind="git", origin="git@github.com:o/r.git").origin == "git@github.com:o/r.git"
+
+
+def test_a_body_too_large_for_the_store_is_refused_as_an_invalid_request(records):
+    """A body the store's check would refuse is refused by the operation, with its event,
+    not by SQLite (``\U0001f600`` is 12 bytes of JSON)."""
+    huge = Server(
+        about="\U0001f600" * 200,
+        behind={f"b{n}": Behind(about="\U0001f600" * 200) for n in range(32)},
+    )
+    with pytest.raises(ControlError) as refused:
+        records.add(OPERATOR, "server", "papers", huge)
+    assert (refused.value.kind, "at most 65536 bytes" in refused.value.message) == (
+        "invalid_request", True,
+    )  # fmt: skip
+    assert records.events(limit=1)[0].outcome == "refused"
+    assert records.records() == []
+
+
+def test_a_refusal_bounds_the_name_and_kind_it_was_given_and_logs_them_quoted(records, caplog):
+    """A refused change's event keeps its name bounded and an unknown kind as none, and
+    its log line quotes the name, so a newline in it forges no other line."""
+    caplog.set_level(logging.INFO, logger="sandbox_science.orchestrator.managed")
+    forged = "x\nmanaged change: done add server evil 0->1 by alice (app)"
+    with pytest.raises(ControlError):
+        records.add(MEMBER, "server", forged, Server())
+    with pytest.raises(ControlError):
+        records.add(OPERATOR, "server", "", Server())
+    with pytest.raises(ControlError):
+        records.add(OPERATOR, cast(Kind, "bogus"), "x" * 300, Server())
+    events = records.events(limit=3)
+    assert [(e.kind, e.name, e.outcome) for e in events] == [
+        (None, "x" * 200, "refused"),
+        ("server", "-", "refused"),
+        ("server", forged, "refused"),
+    ]
+    lines = [record.getMessage() for record in caplog.records]
+    assert not any(line.startswith("managed change: done") for line in lines)
+    assert any(repr(forged) in line for line in lines)
+
+
+def test_a_replacing_insert_cannot_rewrite_an_event_or_a_records_revision(records):
+    """MC-3, MC-43: ``INSERT OR REPLACE`` deletes the row it replaces without the delete
+    trigger, so the inserts' own triggers refuse it."""
+    records.add(OPERATOR, "server", "papers", ACCESS)
+    records.change(OPERATOR, "server", "papers", Server(), expected=1)
+    (first,) = [e.event for e in records.events()][-1:]
+    with records.control.write() as tx:
+        with pytest.raises(sqlite3.IntegrityError, match="kept as written"):
+            tx.sql.execute(
+                "INSERT OR REPLACE INTO managed_events(event_id,at,actor,way,operation,kind,"
+                "name,before,after,outcome,detail) VALUES(?,'x','{}','cli','add','server',"
+                "'forged',0,1,'done','{}')",
+                (first,),
+            )
+        with pytest.raises(sqlite3.IntegrityError, match="one revision at a time"):
+            tx.sql.execute(
+                "INSERT OR REPLACE INTO managed_records VALUES('server','papers',1,"
+                "'interactive','active','{}',NULL,'x')"
+            )
+    assert records.record("server", "papers").revision == 2
+    assert [e.name for e in records.events()] == ["papers", "papers"]
+
+
+def test_a_status_change_is_in_its_events_detail(records):
+    records.add(OPERATOR, "server", "papers", ACCESS)
+    records.disable(OPERATOR, "papers", expected=1)
+    assert records.events(limit=1)[0].detail["status"] == ["active", "disabled"]
 
 
 def _pack(tmp_path: Path) -> Path:

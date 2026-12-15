@@ -14,6 +14,7 @@ deployment starts as before.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from urllib.parse import urlsplit, urlunsplit
 
 from . import parts, toml
 from .config import LauncherConfig, SkillPackConfig
@@ -73,7 +74,7 @@ def document(
     }
     found["sources"] = {
         name: {
-            "git": pack.git,
+            "git": _shown_origin(pack.git) if pack.git is not None else None,
             "archive": str(pack.archive) if pack.archive is not None else None,
             "ref": pack.ref,
             "path": pack.path,
@@ -81,6 +82,18 @@ def document(
         for name, pack in packs.items()
     }
     return toml.dumps(found)
+
+
+def _shown_origin(origin: str) -> str:
+    """``origin`` as a skill import records it (``orchestrator.skills.sources``), for no
+    record holds a credential: a URL without its password, and without its user name
+    unless it is an SSH login. Git still finds the user's credentials as it does now."""
+    parts = urlsplit(origin)
+    if not parts.scheme or "@" not in parts.netloc:
+        return origin
+    host = parts.netloc.rpartition("@")[2]
+    user = parts.username if parts.scheme == "ssh" and parts.password is None else None
+    return urlunsplit(parts._replace(netloc=f"{user}@{host}" if user else host))
 
 
 def host_document(config: LauncherConfig) -> str:

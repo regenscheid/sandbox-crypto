@@ -26,7 +26,9 @@ def from_file(path: Path, keys: Collection[str]) -> dict[str, str]:
     """``keys``' values from the file, once it is shown to be a regular file of this
     user's that no one else may read, as the launcher reads the owner's provider file."""
     try:
-        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NOCTTY)
+        # Without waiting: a FIFO's open would block until a writer came.
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NOCTTY | os.O_NONBLOCK
+        descriptor = os.open(path, flags)
     except OSError as error:
         raise ControlError(INVALID_REQUEST, f"cannot open {path}: {error.strerror}") from None
     try:

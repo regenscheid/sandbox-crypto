@@ -8,8 +8,10 @@ through the orchestrator's operations, as control and the CLI read them."""
 from __future__ import annotations
 
 import asyncio
+import io
 import stat
 import tomllib
+import zipfile
 from pathlib import Path
 from typing import Any, cast
 
@@ -20,10 +22,12 @@ from sandbox_science.launcher.kubernetes_config import load as load_bundle
 from sandbox_science.launcher.managed_file import host_document
 from sandbox_science.launcher.state import Layout
 from sandbox_science.orchestrator.confinement.server import ControlSettings
-from sandbox_science.orchestrator.control import ControlStore
+from sandbox_science.orchestrator.control import ControlStore, migrations
 from sandbox_science.orchestrator.control.store import store_path
+from sandbox_science.orchestrator.documents import USER
 from sandbox_science.orchestrator.managed import ManagedRecords, Server, apply, load
 from sandbox_science.orchestrator.managed.declared import apply_at_start
+from sandbox_science.orchestrator.skills import SkillStore, from_archive, snapshot
 
 from .test_kubernetes_site import CONNECTORS, generate, site_file, site_values
 
@@ -215,3 +219,73 @@ def test_up_says_when_the_file_is_refused_and_goes_on(make_config):
     assert stat.S_IMODE(written.stat().st_mode) == 0o600
     assert tomllib.loads(written.read_text())["label"] == "launcher"
     assert asyncio.run(managed_file.apply(config, layout, cast(Any, _Harness(0)), {})) == []
+
+
+def test_the_host_files_pack_names_no_credential_of_its_git_url(make_config):
+    """MC-1: the pack's origin as a skill import records it, as no record holds a secret."""
+    secret = "ghp_test-secret-0123456789"
+    config = load_config(
+        make_config(
+            {
+                "skills": {
+                    "packs": {
+                        "ss": {"git": f"https://x-access-token:{secret}@github.com/o/r.git"},
+                        "keys": {"git": "ssh://git@github.com/o/keys.git"},
+                    }
+                }
+            }
+        )
+    )
+    written = tomllib.loads(host_document(config))
+    assert written["sources"]["ss"]["git"] == "https://github.com/o/r.git"
+    assert written["sources"]["keys"]["git"] == "ssh://git@github.com/o/keys.git"
+
+
+def test_up_upgrading_a_store_with_its_packs_takes_the_migrations_sources(
+    make_config, tmp_path, monkeypatch
+):
+    """MC-50: a host whose ``up`` imported its pack at version 99 upgrades; the store's
+    migration makes the pack a source record, and the file ``launcher`` takes it with the
+    rest of the config instead of being refused."""
+    state = tmp_path / "state"
+    with monkeypatch.context() as older:
+        older.setattr(
+            migrations, "MIGRATIONS", migrations.MIGRATIONS[: 99 - migrations.BASELINE + 1]
+        )
+        older.setattr(migrations, "VERSION", 99)
+        control = ControlStore(store_path(state))
+        SkillStore(control).add("ss", snapshot(from_archive(_pack(tmp_path))), USER)
+        control.close()
+    from .test_direct_mcp import direct_files
+
+    direct_files(tmp_path)
+    config = load_config(
+        make_config(
+            {
+                "mcp_direct": {
+                    "servers": {"papers": {"credentials": {"X-Key": "PAPERS_KEY"}}},
+                    "providers": ["papers"],
+                },
+                "skills": {"packs": {"ss": {"git": "https://git.example/ss.git"}}},
+            }
+        )
+    )
+    path = tmp_path / "launcher.toml"
+    path.write_text(host_document(config))
+    made = apply_at_start(state, path)
+    assert made is not None
+    assert {f"{s.kind}/{s.name}": s.action for s in made.steps}["source/ss"] == "adopt"
+    records = _records(state)
+    assert {r.owner for r in records.values()} == {"file:launcher"}
+    assert ("assignment", "crypto/papers") in records
+
+
+def _pack(tmp_path: Path) -> Path:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr(
+            "skills/reading/SKILL.md", "---\nname: reading\ndescription: Read a paper.\n---\nBody\n"
+        )
+    path = tmp_path / "pack.zip"
+    path.write_bytes(buffer.getvalue())
+    return path

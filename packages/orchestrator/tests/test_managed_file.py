@@ -5,18 +5,24 @@ fixtures F2 and F3)."""
 
 from __future__ import annotations
 
+import io
 import json
+import zipfile
 from collections.abc import Iterator
 from pathlib import Path
 from typing import cast
 
 import pytest
+from aiohttp import web
 
 from sandbox_science.orchestrator import cli
+from sandbox_science.orchestrator.confinement import server
 from sandbox_science.orchestrator.control import ControlError, ControlStore
 from sandbox_science.orchestrator.control.store import store_path
+from sandbox_science.orchestrator.documents import USER
 from sandbox_science.orchestrator.managed import (
     Actor,
+    Assignment,
     ManagedRecords,
     Plan,
     Project,
@@ -27,6 +33,9 @@ from sandbox_science.orchestrator.managed import (
     plan,
 )
 from sandbox_science.orchestrator.managed.declared import apply_at_start
+from sandbox_science.orchestrator.skills import SkillStore, from_archive, snapshot
+
+from .control_versions import at_version
 
 OPERATOR = Actor(way="cli", name="andy")
 ADMIN = Actor(way="app", name="alice", admin=True)
@@ -266,3 +275,138 @@ def test_control_applies_its_file_at_start_and_a_refusal_lets_it_start(tmp_path,
     assert apply_at_start(state, other) is None
     assert "was not applied" in caplog.text
     assert json.dumps([r.message for r in caplog.records])
+
+
+def test_a_file_takes_the_sources_the_store_migration_made_of_its_imports(tmp_path):
+    """MC-50: a store at version 99 whose imports ``up`` made upgrades, and ``up`` then
+    applies the file ``launcher`` naming the same pack; the migration's record is the
+    file's to take, but not once something else changed it."""
+    path = store_path(tmp_path / "state")
+    with at_version(99):
+        older = ControlStore(path)
+        for name in ("ss", "other"):
+            SkillStore(older).add(name, snapshot(from_archive(_pack(tmp_path))), USER)
+        older.close()
+    control = ControlStore(path)
+    records = ManagedRecords(control)
+    try:
+        records.change(
+            OPERATOR, "source", "other", Source(kind="git", origin="https://git.example/o"),
+            expected=1,
+        )  # fmt: skip
+        launcher = _file(
+            tmp_path, ACCESS, '[sources.ss]\ngit = "https://git.example/ss.git"\n',
+            label="launcher",
+        )  # fmt: skip
+        made = _apply(records, launcher)
+        step = {f"{s.kind}/{s.name}": s for s in made.steps}["source/ss"]
+        assert (step.action, step.reason) == ("adopt", "made by the control store's migration")
+        taken = records.record("source", "ss")
+        assert (taken.owner, cast(Source, taken.body).origin) == (
+            "file:launcher", "https://git.example/ss.git",
+        )  # fmt: skip
+        assert records.record("server", "crypto-research-mcp").owner == "file:launcher"
+        assert set(_actions(_apply(records, launcher)).values()) == {"unchanged"}
+        other = _file(tmp_path, '[sources.other]\ngit = "https://git.example/o"\n', label="x")
+        with pytest.raises(ControlError, match="--adopt other"):
+            _apply(records, other)
+    finally:
+        control.close()
+
+
+def test_the_dry_run_refuses_what_the_apply_would_and_changes_nothing(tmp_path, records):
+    """The dry run makes the steps in a transaction it rolls back, so the operations'
+    checks refuse there as in the apply: a credential whose keys no longer match its
+    detached server, and a dropped server whose assignment another owner holds."""
+    first = '[servers.papers]\nauth = "headers"\ncredential = "external"\nheaders.X-A = "A"\n'
+    _apply(records, _file(tmp_path, first, PAPERS.replace("papers", "notes")))
+    records.detach(OPERATOR, "server", "papers", expected=1)
+    records.add(OPERATOR, "project", "crypto", Project())
+    records.add(OPERATOR, "assignment", "crypto/notes", Assignment())
+    before = records.events()
+    found, digest = load(_file(tmp_path, first.replace('"A"', '"B"').replace("X-A", "X-B")))
+    dry = plan(records, found, digest)
+    refused = {f"{s.kind}/{s.name}": s.reason for s in dry.steps if s.action == "refused"}
+    assert set(refused) == {"credential/papers", "server/notes"}
+    assert "credential holds ('A',)" in (refused["credential/papers"] or "")
+    assert "assignment crypto/notes is not the file's" in (refused["server/notes"] or "")
+    assert records.events() == before
+    with pytest.raises(ControlError, match="cannot be applied"):
+        apply(records, found, digest, by="cli:andy", expected=dry.digest)
+    assert records.record("server", "notes").status == "active"
+
+
+def test_adopting_a_disabled_server_keeps_it_disabled_and_says_so(tmp_path, records):
+    records.add(OPERATOR, "server", "papers", Server())
+    records.disable(OPERATOR, "papers", expected=1)
+    path = _file(tmp_path, "[servers.papers]\n")
+    found, digest = load(path)
+    (step,) = plan(records, found, digest, frozenset({"papers"})).steps
+    assert (step.action, "stays disabled" in (step.reason or "")) == ("adopt", True)
+    _apply(records, path, adopt=frozenset({"papers"}))
+    adopted = records.record("server", "papers")
+    assert (adopted.owner, adopted.status) == ("file:atlas-test", "disabled")
+
+
+def test_a_file_naming_a_credential_in_a_url_is_refused_without_saying_it_again(tmp_path):
+    secret = "ghp_test-secret-0123456789"
+    path = _file(
+        tmp_path, f'[sources.ss]\ngit = "https://x-access-token:{secret}@github.com/o/r"\n'
+    )
+    with pytest.raises(ControlError, match="user name or password") as refused:
+        load(path)
+    assert secret not in refused.value.message
+
+
+def test_control_logs_a_file_the_store_would_refuse_and_starts(tmp_path, caplog):
+    """A body over the store's bound is refused as a request, never an exception of
+    SQLite's that would stop control at its start."""
+    behind = "".join(
+        f'[servers.papers.behind.b{n}]\nabout = "{chr(0x1F600) * 200}"\n' for n in range(32)
+    )
+    path = _file(tmp_path, f'[servers.papers]\nabout = "{chr(0x1F600) * 200}"\n', behind)
+    assert apply_at_start(tmp_path / "state", path) is None
+    assert "at most 65536 bytes" in caplog.text
+
+
+def test_control_main_applies_its_managed_file_before_it_serves(tmp_path, monkeypatch):
+    """MC-50: ``sandbox-science-control --settings`` applies ``managed_file`` at its start."""
+    served: list[object] = []
+    monkeypatch.setattr(web, "run_app", lambda app, **_: served.append(app))
+    monkeypatch.setattr(server, "configure_logging", lambda *_: None)
+    for name in ("worker.token", "runtime.token"):
+        (tmp_path / name).write_text("test-secret-token\n")
+        (tmp_path / name).chmod(0o600)
+    settings = {
+        "state_dir": str(tmp_path / "state"),
+        "worker": "http://127.0.0.1:9",
+        "worker_token_file": str(tmp_path / "worker.token"),
+        "runtime_token_file": str(tmp_path / "runtime.token"),
+        "generation": "runtime-test",
+        "projects": ["crypto"],
+        "main": "main",
+        "image_revision": "a" * 40,
+        "managed_file": str(_file(tmp_path, PAPERS, label="site")),
+    }
+    (tmp_path / "control.json").write_text(json.dumps(settings))
+    monkeypatch.setattr(
+        "sys.argv", ["sandbox-science-control", "--settings", str(tmp_path / "control.json")]
+    )
+    server.main()
+    assert len(served) == 1
+    control = ControlStore(store_path(tmp_path / "state"))
+    try:
+        assert ManagedRecords(control).record("server", "papers").owner == "file:site"
+    finally:
+        control.close()
+
+
+def _pack(tmp_path: Path) -> Path:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr(
+            "skills/reading/SKILL.md", "---\nname: reading\ndescription: Read a paper.\n---\nBody\n"
+        )
+    path = tmp_path / "pack.zip"
+    path.write_bytes(buffer.getvalue())
+    return path

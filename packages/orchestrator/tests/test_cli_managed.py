@@ -204,3 +204,40 @@ def test_a_read_credential_waits_for_sealing_and_nothing_is_stored(tmp_path, cap
         capsys, tmp_path, "credential", "set", "papers", "--from-env", "TOKEN=PAPERS_TOKEN"
     )
     assert "the environment gives no TOKEN" in err
+
+
+def test_a_removed_server_or_source_is_added_again_at_its_tombstones_revision(tmp_path, capsys):
+    """MC-3: ``add --expected`` names the tombstone's revision."""
+    run = lambda *argv: _run(capsys, tmp_path, *argv)  # noqa: E731
+    origin = ("--git", "https://git.example/pack")
+    for kind, extra in (("server", ()), ("source", origin)):
+        assert run(kind, "add", "named", *extra)[0] == 0
+        assert run(kind, "remove", "named", "--expected", "1")[0] == 0
+        status, again, _ = run(kind, "add", "named", *extra, "--expected", "2")
+        assert (status, again["revision"], again["status"]) == (0, 3, "active")
+
+
+def test_an_empty_name_is_refused_as_a_request_with_its_event(tmp_path, capsys):
+    status, _, err = _run(capsys, tmp_path, "server", "add", "")
+    assert (status, err.startswith("error: invalid_request:")) == (1, True)
+    events = _run(capsys, tmp_path, "events")[1]
+    assert (events[0]["outcome"], events[0]["name"]) == ("refused", "-")
+
+
+def test_a_fifo_given_as_a_credential_file_is_refused_at_once(tmp_path, capsys):
+    """MC-9: the file is opened without waiting for a writer, then refused."""
+    _run(
+        capsys,
+        tmp_path,
+        "server",
+        "add",
+        "papers",
+        "--auth",
+        "bearer",
+        "--header",
+        "Authorization=TOKEN",
+    )
+    fifo = tmp_path / "papers.env"
+    os.mkfifo(fifo, 0o600)
+    status, _, err = _run(capsys, tmp_path, "credential", "set", "papers", "--from-file", str(fifo))
+    assert (status, "not a regular file" in err) == (1, True)

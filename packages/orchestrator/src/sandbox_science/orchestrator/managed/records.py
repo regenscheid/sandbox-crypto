@@ -11,8 +11,9 @@ credential is its key names and state, and its sealed envelope is lane M3's.
 from __future__ import annotations
 
 from typing import Annotated, Final, Literal, Self
+from urllib.parse import urlsplit
 
-from pydantic import Field, StringConstraints, model_validator
+from pydantic import AfterValidator, Field, StringConstraints, model_validator
 
 from sandbox_science.contracts import Contract
 from sandbox_science.contracts.model import Sha256, UserName
@@ -30,6 +31,8 @@ MAX_PROJECTS: Final = 32
 """Connector projects, at most: the operator's ``max_connectors`` (8 by default) is the
 owners' to apply, as ``awaiting_slot`` (MC-28)."""
 MAX_SOURCES: Final = 64
+MAX_BODY: Final = 65536
+"""A record's body as the store keeps it, in bytes of JSON (version 100)."""
 INTERACTIVE: Final = "interactive"
 """The owner of what the app and the CLI make, and of what is detached from a file."""
 
@@ -54,10 +57,34 @@ Label = Annotated[str, StringConstraints(pattern=rf"^{NAME}$")]
 HeaderName = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,128}$")]
 ProviderKey = Annotated[str, StringConstraints(pattern=r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")]
 About = Annotated[str, StringConstraints(max_length=200)]
-Url = Annotated[str, StringConstraints(pattern=r"^https?://[\x21-\x7e]{1,2040}$")]
+
+
+def _no_credential(value: str) -> str:
+    """Refuse a URL that carries a credential, without saying it again (MC-1, MC-22): a
+    password, or any user name but an SSH login's, as a skill import leaves them out."""
+    try:
+        parts = urlsplit(value)
+        password = parts.password
+    except ValueError:
+        raise ValueError("not a URL that can be read") from None
+    if parts.scheme and "@" in parts.netloc and (parts.scheme != "ssh" or password is not None):
+        raise ValueError(
+            "a URL with a user name or password is refused: no record holds a credential, "
+            "so give git or the server its credential another way"
+        )
+    return value
+
+
+Url = Annotated[
+    str,
+    StringConstraints(pattern=r"^https?://[\x21-\x7e]{1,2040}$"),
+    AfterValidator(_no_credential),
+]
 Text = Annotated[
     str, StringConstraints(min_length=1, max_length=4096, pattern=r"^[^\x00-\x1f\x7f]+$")
 ]
+Origin = Annotated[Text, AfterValidator(_no_credential)]
+"""A git URL or repository path, or an archive's path, with no credential in it."""
 
 
 class Behind(Contract):
@@ -134,7 +161,7 @@ class Source(Contract):
     """A skill-pack source (MC-1, MC-34): a git repository at a ref, or an archive."""
 
     kind: Literal["git", "archive"]
-    origin: Text
+    origin: Origin
     """The git URL or repository path, or the archive's path."""
     ref: Annotated[str, StringConstraints(min_length=1, max_length=200)] | None = None
     path: Annotated[str, StringConstraints(max_length=1024)] | None = None

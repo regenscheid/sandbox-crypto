@@ -17,7 +17,9 @@ import json
 import logging
 import re
 import sqlite3
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Generator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from typing import Final
 
@@ -35,6 +37,8 @@ from sandbox_science.orchestrator.control.errors import (
 from .records import (
     BODIES,
     INTERACTIVE,
+    KINDS,
+    MAX_BODY,
     MAX_PROJECTS,
     MAX_SERVERS,
     MAX_SOURCES,
@@ -70,6 +74,8 @@ _ROW: Final = (
 )
 
 type _Action = Callable[[sqlite3.Connection], Record]
+_HELD: ContextVar[list[tuple[object, ...]] | None] = ContextVar("managed_log", default=None)
+"""The log lines of the change being made, which are logged once it commits."""
 
 
 class ManagedRecords:
@@ -223,8 +229,14 @@ class ManagedRecords:
     ) -> Record:
         try:
             _authorized(actor)
-            with self.control.write() as tx:
-                return action(tx.sql)
+            with held() as lines:
+                try:
+                    with self.control.write() as tx:
+                        made = action(tx.sql)
+                except sqlite3.IntegrityError as error:
+                    raise ControlError(INVALID_REQUEST, refused(error)) from None
+                emit(lines)
+            return made
         except ControlError as error:
             if error.kind in _REFUSALS:
                 reason: dict[str, object] = {"reason": error.message}
@@ -257,6 +269,8 @@ def put(
         )
     if not isinstance(body, BODIES[kind]):
         raise ControlError(INVALID_REQUEST, f"not a {kind}'s body")
+    if len(_json(body).encode()) > MAX_BODY:
+        raise ControlError(INVALID_REQUEST, f"a {kind} is at most {MAX_BODY} bytes as JSON")
     if not live and kind in _COUNTED:
         (count,) = db.execute(
             "SELECT count(*) FROM managed_records WHERE kind=? AND status!='removed'", (kind,)
@@ -272,7 +286,7 @@ def put(
             body=body, changed="", state="removed",
         )  # fmt: skip
     detached = None if adopt else found.detached_from
-    keep = found.status if live and not adopt else "active"
+    keep = found.status if live else "active"
     return _store(db, actor, operation, found, actor.owner, keep, body, detached, note)
 
 
@@ -354,17 +368,44 @@ def event(
     detail: dict[str, object],
     outcome: str = "done",
 ) -> None:
-    """Keep one event, which no route or command updates or deletes (MC-43), and log it."""
+    """Keep one event, which no route or command updates or deletes (MC-43), and log it
+    once its change commits. A refused change's kind and name are as they were given, so
+    they are bounded here and logged quoted."""
+    kind = kind if kind in KINDS else None
+    named = name[:200] or "-"
     db.execute(
         "INSERT INTO managed_events(at,actor,way,operation,kind,name,before,after,outcome,detail) "
         "VALUES(?,?,?,?,?,?,?,?,?,?)",
-        (_now(), actor.model_dump_json(), actor.way, operation, kind, name[:200], before, after,
+        (_now(), actor.model_dump_json(), actor.way, operation, kind, named, before, after,
          outcome, json.dumps(detail, sort_keys=True)),
     )  # fmt: skip
-    _log.info(
-        "managed change: %s %s %s %s %d->%d by %s (%s)",
-        outcome, operation, kind or "-", name, before, after, actor.shown, actor.way,
-    )  # fmt: skip
+    line = (outcome, operation, kind or "-", named, before, after, actor.shown, actor.way)
+    if (lines := _HELD.get()) is not None:
+        lines.append(line)
+    else:
+        emit([line])
+
+
+@contextmanager
+def held() -> Generator[list[tuple[object, ...]]]:
+    """Hold back the log lines of the events written within, for ``emit`` to log once their
+    change has committed: a change rolled back, such as a dry run, logs none."""
+    lines: list[tuple[object, ...]] = []
+    token = _HELD.set(lines)
+    try:
+        yield lines
+    finally:
+        _HELD.reset(token)
+
+
+def emit(lines: list[tuple[object, ...]]) -> None:
+    for line in lines:
+        _log.info("managed change: %s %s %s %r %d->%d by %s (%s)", *line)
+
+
+def refused(error: sqlite3.Error) -> str:
+    """What a refusal by the store's own checks says: the check, never a value."""
+    return f"the control store refused it: {error}"
 
 
 def _current(
@@ -439,7 +480,7 @@ def _store(
     note: Mapping[str, object] | None = None,
 ) -> Record:
     old = found.body.model_dump(mode="json") if found.revision else {}
-    new = body.model_dump(mode="json")
+    new = json.loads(_json(body))
     changes = {
         key: [old.get(key), new.get(key)]
         for key in new.keys() | old.keys()
@@ -450,12 +491,13 @@ def _store(
         "INSERT INTO managed_records VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(kind,name) DO UPDATE SET "
         "revision=excluded.revision,owner=excluded.owner,status=excluded.status,body=excluded.body,"
         "detached_from=excluded.detached_from,changed=excluded.changed",
-        (found.kind, found.name, revision, owner, wanted, json.dumps(new, sort_keys=True),
-         detached, _now()),
+        (found.kind, found.name, revision, owner, wanted, _json(body), detached, _now()),
     )  # fmt: skip
     detail: dict[str, object] = {"changes": changes, **(note or {})}
     if owner != found.owner and found.revision:
         detail["owner"] = [found.owner, owner]
+    if wanted != found.status and found.revision:
+        detail["status"] = [found.status, wanted]
     event(db, actor, operation, found.kind, found.name, found.revision, revision, detail)
     stored = row(db, found.kind, found.name)
     assert stored is not None  # noqa: S101 - written just now
@@ -513,6 +555,10 @@ def state(db: sqlite3.Connection, kind: str, name: str, status: str, body: Body)
             ):
                 return "awaiting_credential"
     return "unknown"
+
+
+def _json(body: Body) -> str:
+    return json.dumps(body.model_dump(mode="json"), sort_keys=True)
 
 
 def _now() -> str:

@@ -43,6 +43,7 @@ from .records import (
     Credential,
     Kind,
     Label,
+    Origin,
     Project,
     ProjectName,
     Server,
@@ -86,8 +87,8 @@ class FileProject(Contract):
 
 
 class FileSource(Contract):
-    git: Text | None = None
-    archive: Text | None = None
+    git: Origin | None = None
+    archive: Origin | None = None
     ref: Annotated[str, StringConstraints(min_length=1, max_length=200)] | None = None
     path: Annotated[str, StringConstraints(max_length=1024)] | None = None
     model_pass: bool = False
@@ -200,11 +201,15 @@ def plan(
     digest: str,
     adopt: frozenset[str] = frozenset(),
 ) -> Plan:
-    """What applying the file would do, changing nothing (``--dry-run``)."""
-    if records.control.missing:
-        return _plan(None, found, digest, adopt)
-    with records.control.read() as tx:
-        return _plan(tx.sql, found, digest, adopt)
+    """What applying the file would do (``--dry-run``): its steps made in a transaction
+    that is then rolled back, so that a step the apply's checks would refuse is
+    ``refused`` here too, and the dry run's digest is the apply's while nothing changes."""
+    try:
+        # Nothing it makes stands, so its events are not logged either.
+        with store.held(), records.control.write() as tx:
+            raise _DryRunEndError(_tried(tx.sql, found, digest, adopt))
+    except _DryRunEndError as dry:
+        return dry.made
 
 
 def apply(
@@ -218,43 +223,35 @@ def apply(
 ) -> Plan:
     """Make the plan's changes in one transaction, attributed to ``file:<label>`` with the
     file's digest, and ``by`` (who ran it) in the apply's event. ``expected`` is a dry
-    run's plan digest, which must still be the plan."""
-    actor = Actor(way="file", name=found.label, digest=digest)
+    run's plan digest, which must still be the plan; a plan with a refused step changes
+    nothing."""
+    actor = _actor(found, digest)
     try:
-        with records.control.write() as tx:
-            db = tx.sql
-            made = _plan(db, found, digest, adopt)
-            if expected is not None and expected != made.digest:
-                raise ControlError(CONFLICT, "the records changed since the dry run: run it again")
-            refused = [
-                f"{step.kind} {step.name}: {step.reason}"
-                for step in made.steps
-                if step.action == "refused"
-            ]
-            if refused:
-                raise ControlError(CONFLICT, "the file cannot be applied: " + "; ".join(refused))
-            bodies = wanted(found)
-            for step in sorted(made.steps, key=lambda s: (s.action == "remove", _removal(s))):
-                body = bodies.get((step.kind, step.name))
-                if step.action == "remove":
-                    store.remove(db, actor, step.kind, step.name, expected=step.revision)
-                elif step.action in ("add", "change", "adopt") and not isinstance(body, str | None):
-                    store.put(
-                        db, actor, step.kind, step.name, body, expected=step.revision,
-                        operation=step.action, adopt=step.action == "adopt",
-                    )  # fmt: skip
-            counts = {
-                action: sum(s.action == action for s in made.steps)
-                for action in {s.action for s in made.steps}
-            }
-            detail: dict[str, object] = {
-                "file": digest,
-                "plan": made.digest,
-                "by": by,
-                "counts": counts,
-            }
-            store.event(db, actor, "apply", None, found.label, 0, 0, detail)
-            return made.model_copy(update={"applied": True})
+        with store.held() as lines:
+            with records.control.write() as tx:
+                made = _tried(tx.sql, found, digest, adopt)
+                if expected is not None and expected != made.digest:
+                    raise ControlError(
+                        CONFLICT, "the records changed since the dry run: run it again"
+                    )
+                refused = [
+                    f"{s.kind} {s.name}: {s.reason}" for s in made.steps if s.action == "refused"
+                ]
+                if refused:
+                    raise ControlError(
+                        CONFLICT, "the file cannot be applied: " + "; ".join(refused)
+                    )
+                actions = [step.action for step in made.steps]
+                counts = {action: actions.count(action) for action in sorted(set(actions))}
+                detail: dict[str, object] = {
+                    "file": digest,
+                    "plan": made.digest,
+                    "by": by,
+                    "counts": counts,
+                }
+                store.event(tx.sql, actor, "apply", None, found.label, 0, 0, detail)
+            store.emit(lines)
+        return made.model_copy(update={"applied": True})
     except ControlError as error:
         said: dict[str, object] = {"file": digest, "by": by, "reason": error.message}
         with records.control.write() as tx:
@@ -264,13 +261,17 @@ def apply(
 
 def apply_at_start(state_dir: Path, path: Path) -> Plan | None:
     """Control's apply of the site's file at each start (MC-50). Nothing reads the records
-    to serve a run yet (lane M2), so a refusal is logged and control starts as before."""
+    to serve a run yet (lane M2), so a refusal, or any trouble of the store's, is logged
+    and control starts as before."""
     control = ControlStore(store_path(state_dir))
     try:
         found, digest = load(path)
         made = apply(store.ManagedRecords(control), found, digest, by="control at its start")
     except ControlError as error:
         _log.warning("managed records: %s was not applied: %s", path, error.message)
+        return None
+    except sqlite3.Error as error:
+        _log.warning("managed records: %s was not applied: the control store: %s", path, error)
         return None
     finally:
         control.close()
@@ -279,19 +280,67 @@ def apply_at_start(state_dir: Path, path: Path) -> Plan | None:
     return made
 
 
+class _DryRunEndError(Exception):
+    """Ends a dry run's transaction, rolling back what its steps made."""
+
+    def __init__(self, made: Plan) -> None:
+        super().__init__("dry run")
+        self.made = made
+
+
+def _actor(found: ManagedFile, digest: str) -> Actor:
+    return Actor(way="file", name=found.label, digest=digest)
+
+
+def _tried(db: sqlite3.Connection, found: ManagedFile, digest: str, adopt: frozenset[str]) -> Plan:
+    """The plan, its steps made in ``db`` through the operations, each in a savepoint: a
+    step a check refuses is rolled back and becomes ``refused``, with the check's reason,
+    and the later steps go on, so that the plan names every refusal."""
+    actor = _actor(found, digest)
+    steps = _steps(db, found, adopt)
+    bodies = wanted(found)
+    order = sorted(
+        range(len(steps)), key=lambda i: (steps[i].action == "remove", _removal(steps[i]))
+    )
+    for index in order:
+        step = steps[index]
+        body = bodies.get((step.kind, step.name))
+        if step.action not in ("add", "change", "adopt", "remove"):
+            continue
+        db.execute("SAVEPOINT managed_step")
+        try:
+            if step.action == "remove":
+                store.remove(db, actor, step.kind, step.name, expected=step.revision)
+            elif not isinstance(body, str | None):
+                store.put(
+                    db, actor, step.kind, step.name, body, expected=step.revision,
+                    operation=step.action, adopt=step.action == "adopt",
+                )  # fmt: skip
+        except (ControlError, sqlite3.IntegrityError) as error:
+            db.execute("ROLLBACK TO managed_step")
+            reason = error.message if isinstance(error, ControlError) else store.refused(error)
+            steps[index] = step.model_copy(update={"action": "refused", "reason": reason})
+        finally:
+            db.execute("RELEASE managed_step")
+    shown = [step.model_dump(mode="json") for step in steps]
+    plan_digest = hashlib.sha256(
+        json.dumps({"file": digest, "steps": shown}, sort_keys=True).encode()
+    ).hexdigest()
+    return Plan(label=found.label, file=digest, steps=tuple(steps), digest=plan_digest)
+
+
 def _removal(step: Step) -> int:
     # Dependents go first: an assignment before its project and server.
     return -_ORDER.index(step.kind) if step.action == "remove" else _ORDER.index(step.kind)
 
 
-def _plan(
-    db: sqlite3.Connection | None, found: ManagedFile, digest: str, adopt: frozenset[str]
-) -> Plan:
+def _steps(db: sqlite3.Connection, found: ManagedFile, adopt: frozenset[str]) -> list[Step]:
+    """What each record the file lists, or its label owns, comes to, by owner alone."""
     own = f"file:{found.label}"
     steps: list[Step] = []
     listed = wanted(found)
     for (kind, name), body in listed.items():
-        current = None if db is None else store.row(db, kind, name)
+        current = store.row(db, kind, name)
         revision = 0 if current is None else current.revision
         reason = None
         if isinstance(body, str):
@@ -309,8 +358,13 @@ def _plan(
         ):
             action = "gone" if current.status == "removed" else "diverged"
             reason = "detached from the file: --adopt it to take it back"
-        elif current.owner == INTERACTIVE and name in adopt:
+        elif current.owner == INTERACTIVE and (name in adopt or _migrated(db, kind, name)):
+            # A record the store's migration made from the imports the configuration made
+            # is the file's to take, as long as nothing has changed it since (MC-50).
             action = "adopt"
+            reason = "made by the control store's migration" if name not in adopt else None
+            if current.status == "disabled":
+                reason = "it stays disabled: restore it before it is adopted to serve it"
         else:
             action = "refused"
             reason = (
@@ -319,16 +373,21 @@ def _plan(
                 else f"an interactive record has this name: --adopt {name} to take it"
             )
         steps.append(Step(action=action, kind=kind, name=name, revision=revision, reason=reason))
-    if db is not None:
-        for kind, name, revision in db.execute(
-            "SELECT kind,name,revision FROM managed_records WHERE owner=? "
-            "AND status!='removed' ORDER BY kind,name",
-            (own,),
-        ).fetchall():
-            if (kind, name) not in listed:
-                steps.append(Step(action="remove", kind=kind, name=name, revision=revision))
-    shown = [step.model_dump(mode="json") for step in steps]
-    plan_digest = hashlib.sha256(
-        json.dumps({"file": digest, "steps": shown}, sort_keys=True).encode()
-    ).hexdigest()
-    return Plan(label=found.label, file=digest, steps=tuple(steps), digest=plan_digest)
+    for kind, name, revision in db.execute(
+        "SELECT kind,name,revision FROM managed_records WHERE owner=? "
+        "AND status!='removed' ORDER BY kind,name",
+        (own,),
+    ).fetchall():
+        if (kind, name) not in listed:
+            steps.append(Step(action="remove", kind=kind, name=name, revision=revision))
+    return steps
+
+
+def _migrated(db: sqlite3.Connection, kind: str, name: str) -> bool:
+    """Whether the control store's migration made the record and nothing changed it since."""
+    made, since = db.execute(
+        "SELECT count(*) FILTER (WHERE way='migration'), count(*) FILTER (WHERE way!='migration') "
+        "FROM managed_events WHERE kind=? AND name=? AND outcome='done'",
+        (kind, name),
+    ).fetchone()
+    return bool(made) and not since
