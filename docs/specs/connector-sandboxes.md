@@ -129,7 +129,12 @@ no placeholder             record; mcp_request(relay)          revision) ─► 
   service token per project, the [later phases](../MCP-CONNECTORS.md#later-phases)' token
   separation) the upstream can tell the projects apart and revoke one alone. Per-project
   providers holding one upstream value would add nothing the binding does not show, and
-  each provider update disconnects every sandbox it is attached to (CS-31).
+  each provider update disconnects every sandbox it is attached to (CS-31). *Note (lab F21,
+  OpenShell 0.1.12 with the VM driver, 2026-12-15): within one sandbox a static provider's
+  placeholder differed in every process launched (six processes, six strings), while a
+  gateway-refreshed OAuth credential's was one string throughout; "the same placeholder
+  string" above was seen on 0.1.10 across sandboxes and was not checked again. Nothing here
+  compares placeholders, so nothing depends on which holds.*
 - CS-7. **Its settings**, `connector.json`, uploaded with its token under `/sandbox/connector`
   (in Kubernetes `/tmp/connector`, mode 700, CS-39; `launcher/runtime_owner.py:317-331`):
   control's connector URL (and CA in Kubernetes), the token's file, the project, and each
@@ -597,7 +602,31 @@ no placeholder             record; mcp_request(relay)          revision) ─► 
   provider when the gateway lacks it and updates it only after the operator's `request
   refresh-provider` and a restart of the manager's Pod, since that init container alone holds
   the provider's values, `docs/KUBERNETES-PREP.md`), then attaches every connector again; no sandbox is replaced for it, nor the
-  runtime once it holds no provider. Rotation is not revocation inside OpenShell: a
+  runtime once it holds no provider. *Amended (lab F21, OpenShell 0.1.12 with the VM
+  driver, 2026-12-15): on 0.1.12 an update closes only the established connections that
+  carried the updated credential, or a superseded value of any credential, when each
+  sandbox applies it at its settings poll, about 5 s later, its reason a stale policy
+  generation; connections that carried no credential stay open, so a connector's control
+  connection should survive one (inferred, no real connector ran). A running process keeps
+  the old static value for the connections it opens, so the owner's attach again after an
+  update stays right. A gateway refresh or `provider refresh rotate` of an OAuth credential
+  closes the connections that carried it the same way, idle keep-alive ones too, while the
+  running process's placeholder resolves the new token on its next connection, with no
+  restart: lane M7's quiet-moment refresh follows from it
+  ([managed connectors](managed-connectors-and-skills.md#m7-as-built), MC-57). Since the
+  owner's decision of 2026-12-15, lane M7's registrar refreshes an `oauth` server's token
+  itself and pushes it with `provider update` onto a credential with `stable_placeholder:
+  true`, which OpenShell documents as keeping one placeholder across value-only updates for
+  an external updater. Lab F22 (0.1.12, VM driver, 2026-12-15) found that it does: one
+  placeholder in every process across updates, a running process's next connections
+  carrying the new value from the sandbox's apply, with no restart and no attach again;
+  the connections that carried the old value close at the apply, as here, and `provider
+  update --wait` returns just after it; an update of one key leaves a provider's other keys
+  and their connections alone. An ordinary credential's running process keeps its old
+  value, and its connections that carry a superseded value close at every later change of
+  any provider in the sandbox, so the owner's attach again after an update of a static
+  credential stays right.* Rotation
+  is not revocation inside OpenShell: a
   credential that must stop working is revoked upstream, or every sandbox it is attached to
   is replaced. `down` on a host and
   `request stop --delete` in Kubernetes delete every connector sandbox by identity and unbind
@@ -719,7 +748,10 @@ no placeholder             record; mcp_request(relay)          revision) ─► 
 - CS-36. **OpenShell behaviours the design relies on, proven by the local lab of 2026-11-28 on OpenShell 0.1.10 with the VM driver** before C4, with
   made-up credentials: one provider attached to several sandboxes at once delivers its value
   in each, under one placeholder (CS-6); an update closes every attached sandbox's
-  connections, a new process takes the new revision and a running one keeps the old (CS-31);
+  connections, a new process takes the new revision and a running one keeps the old (CS-31;
+  *amended: on 0.1.12, lab F21 of 2026-12-15, only the connections that carried the updated
+  credential, or a superseded value, close, and a static placeholder differs in each
+  process*);
   a sandbox connects out to a host's listener only as its policy names it (CS-9); labels
   hold (CS-5). Kubernetes is not tested: lane C8 checks the same there.
 - CS-37. **A superseded permission request.** When a held call's retry is refused naming

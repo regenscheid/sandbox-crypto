@@ -59,7 +59,7 @@ import json
 import os
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Annotated, Final, Literal, cast
 
 from pydantic import AfterValidator, Field, StringConstraints
@@ -287,25 +287,49 @@ def public(key: RegistrarKey) -> SealingKey:
 
 def seal(key: SealingKey, bound: Bound, values: Mapping[str, str]) -> Envelope:
     """``values`` sealed to ``key`` for ``bound`` (MC-19)."""
+    if key.deployment != bound.deployment:
+        raise SealingError(f"the key is {key.deployment}'s, not {bound.deployment}'s")
+    sealed_values = plaintext(checked_values(values, bound.keys()))
+    return seal_bytes(
+        key,
+        sealed_values,
+        bound.associated_data(key.id),
+        label=LABEL,
+        write=bound.write,
+        sealed_at=bound.sealed_at,
+    )
+
+
+def seal_bytes(
+    key: SealingKey,
+    data: bytes,
+    associated: bytes,
+    *,
+    label: bytes,
+    write: str,
+    sealed_at: int,
+) -> Envelope:
+    """``data`` sealed to ``key`` under ``associated`` and the HKDF ``label``, as the
+    envelope of ``write`` sealed at ``sealed_at``: the one construction of everything sealed
+    to the registrar, each kind under a label of its own, so that an envelope of one kind
+    never opens as another (``oauth`` seals a connection's verifier, code and client secret
+    so)."""
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric import ec
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-    if key.deployment != bound.deployment:
-        raise SealingError(f"the key is {key.deployment}'s, not {bound.deployment}'s")
-    sealed_values = plaintext(checked_values(values, bound.keys()))
     recipient = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), decoded(key.key))
     own = ec.generate_private_key(ec.SECP256R1())
     point = own.public_key().public_bytes(
         serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint
     )
-    aes = _key(own.exchange(ec.ECDH(), recipient), point, decoded(key.key))
+    aes = _key(own.exchange(ec.ECDH(), recipient), point, decoded(key.key), label)
     nonce = os.urandom(12)
-    sealed = AESGCM(aes).encrypt(nonce, sealed_values, bound.associated_data(key.id))
+    sealed = AESGCM(aes).encrypt(nonce, data, associated)
     return Envelope(
         key=key.id,
-        write=bound.write,
-        sealed_at=bound.sealed_at,
+        write=write,
+        sealed_at=sealed_at,
         ephemeral=encoded(point),
         nonce=encoded(nonce),
         sealed=encoded(sealed),
@@ -315,35 +339,23 @@ def seal(key: SealingKey, bound: Bound, values: Mapping[str, str]) -> Envelope:
 def unseal(key: RegistrarKey, envelope: Envelope, bound: Bound) -> dict[str, str]:
     """The values ``envelope`` holds, once it opens with ``key`` for ``bound``: sealed to
     this key, for this write, server, provider and headers, unaltered (MC-19)."""
-    from cryptography.exceptions import InvalidTag
-    from cryptography.hazmat.primitives.asymmetric import ec
-    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-
-    mine = public(key)
-    if envelope.key != mine.id:
-        raise SealingError("it was sealed to another key: enter the credential again")
+    other = "it was sealed to another key: enter the credential again"
+    if envelope.key != public(key).id:
+        raise SealingError(other)
     if (
         envelope.write != bound.write
         or envelope.sealed_at != bound.sealed_at
         or key.deployment != bound.deployment
     ):
         raise SealingError("it was not sealed for this write")
-    try:
-        sender = ec.EllipticCurvePublicKey.from_encoded_point(
-            ec.SECP256R1(), decoded(envelope.ephemeral)
-        )
-    except ValueError:
-        raise SealingError("its key is not a point of P-256") from None
-    shared = _private(key).exchange(ec.ECDH(), sender)
-    aes = _key(shared, decoded(envelope.ephemeral), decoded(mine.key))
-    try:
-        opened = AESGCM(aes).decrypt(
-            decoded(envelope.nonce), decoded(envelope.sealed), bound.associated_data(mine.id)
-        )
-    except InvalidTag:
-        raise SealingError(
-            "it does not open for this deployment, server, write, provider and headers"
-        ) from None
+    opened = open_bytes(
+        key,
+        envelope,
+        bound.associated_data,
+        label=LABEL,
+        refused="it does not open for this deployment, server, write, provider and headers",
+        other_key=other,
+    )
     try:
         found = json.loads(opened)
     except ValueError:
@@ -353,11 +365,47 @@ def unseal(key: RegistrarKey, envelope: Envelope, bound: Bound) -> dict[str, str
     return checked_values(cast(dict[str, object], found), bound.keys())
 
 
-def _key(shared: bytes, sender: bytes, recipient: bytes) -> bytes:
+def open_bytes(
+    key: RegistrarKey,
+    envelope: Envelope,
+    associated: Callable[[str], bytes],
+    *,
+    label: bytes,
+    refused: str,
+    other_key: str,
+) -> bytes:
+    """What ``envelope`` holds, once it opens with ``key`` under the associated data
+    ``associated`` makes of the key's ID, and the HKDF ``label``: a ``SealingError`` saying
+    ``other_key`` when it was sealed to another key, and ``refused`` when it does not open;
+    neither names what it holds."""
+    from cryptography.exceptions import InvalidTag
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    mine = public(key)
+    if envelope.key != mine.id:
+        raise SealingError(other_key)
+    try:
+        sender = ec.EllipticCurvePublicKey.from_encoded_point(
+            ec.SECP256R1(), decoded(envelope.ephemeral)
+        )
+    except ValueError:
+        raise SealingError("its key is not a point of P-256") from None
+    shared = _private(key).exchange(ec.ECDH(), sender)
+    aes = _key(shared, decoded(envelope.ephemeral), decoded(mine.key), label)
+    try:
+        return AESGCM(aes).decrypt(
+            decoded(envelope.nonce), decoded(envelope.sealed), associated(mine.id)
+        )
+    except InvalidTag:
+        raise SealingError(refused) from None
+
+
+def _key(shared: bytes, sender: bytes, recipient: bytes, label: bytes) -> bytes:
     from cryptography.hazmat.primitives import hashes
     from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
-    return HKDF(hashes.SHA256(), 32, salt=sender + recipient, info=LABEL).derive(shared)
+    return HKDF(hashes.SHA256(), 32, salt=sender + recipient, info=label).derive(shared)
 
 
 def _private(key: RegistrarKey) -> EllipticCurvePrivateKey:

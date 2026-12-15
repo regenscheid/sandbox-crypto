@@ -433,3 +433,47 @@ def test_the_fetch_floor_is_read_with_the_settings() -> None:
     with pytest.raises(ValidationError):
         ManagerFetches.model_validate(document)
     ManagerFetches.model_validate({**document, "owner_addresses": ["203.0.113.0/24"]})
+
+
+async def test_an_auth_job_waiting_for_the_helper_sandboxes_goes_before_the_next_fetch(
+    tmp_path: Path, fake_openshell: Path
+) -> None:
+    """Review L-4: the fetches take the helper sandboxes' lock one fetch at a time, at
+    most ``BATCH`` a poll, so an auth job that waits for it (a refresh before its token's
+    expiry) goes after the fetch under way, not after the whole batch."""
+    control = Control(*(_pending(number) for number in range(1, 7)))
+    lock = asyncio.Lock()
+    owner = _owner(tmp_path, fake_openshell, control, Worker(), None, lock=lock, poll=3600.0)
+    made: list[str] = []
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def fetched(pending: PendingFetch) -> None:
+        made.append(f"fetch {pending.fetch}")
+        if pending.fetch == 1:
+            started.set()
+            await release.wait()
+
+    async def swept() -> bool:
+        return True
+
+    owner.fetch = fetched  # type: ignore[method-assign]
+    owner.sweep = swept  # type: ignore[method-assign]
+    stopping = asyncio.Event()
+    kept = asyncio.create_task(owner.keep(stopping))
+    await started.wait()
+
+    async def auth() -> None:
+        async with lock:
+            made.append("auth")
+
+    waiting = asyncio.create_task(auth())
+    await asyncio.sleep(0.05)  # the auth job waits for the lock
+    release.set()
+    await asyncio.wait_for(waiting, 5)
+    for _ in range(100):
+        if len(made) >= 5:
+            break
+        await asyncio.sleep(0.01)
+    stopping.set()
+    await asyncio.wait_for(kept, 5)
+    assert made == ["fetch 1", "auth", "fetch 2", "fetch 3", "fetch 4"]  # at most a batch

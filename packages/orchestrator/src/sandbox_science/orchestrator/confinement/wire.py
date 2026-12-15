@@ -25,6 +25,7 @@ from pydantic import (
 
 from sandbox_science.contracts.classifications import MAX_REPORTED_TOOLS, ReportedTool
 from sandbox_science.contracts.model import Contract, Counter, Identifier, Revision, Sha256
+from sandbox_science.contracts.oauth import Scopes
 from sandbox_science.contracts.worker import MediaType
 from sandbox_science.orchestrator.connectors import MAX_ANSWER_BYTES
 from sandbox_science.orchestrator.context.history.capture import (
@@ -70,7 +71,7 @@ _MAX_BINARY_B64 = 4 * -(-MAX_BINARY_BYTES // 3)
 
 
 class Hello(Contract):
-    protocol: Literal[13] = CONTROL_PROTOCOL
+    protocol: Literal[14] = CONTROL_PROTOCOL
     image_revision: str = Field(min_length=1, max_length=128)
     apis: dict[ModelAlias, ApiKind] | None = Field(default=None, max_length=256)
     """The adapter the runtime chose for each of its aliases from the gateway's model
@@ -82,7 +83,7 @@ class Hello(Contract):
 
 
 class Ready(Contract):
-    protocol: Literal[13] = CONTROL_PROTOCOL
+    protocol: Literal[14] = CONTROL_PROTOCOL
     generation: Identifier
     projects: tuple[Identifier, ...] = Field(min_length=1, max_length=128)
     control_schema: Counter
@@ -92,14 +93,14 @@ class ConnectorHello(Contract):
     """A project's connector's handshake: its image's revision, its project and the servers
     its settings name, which control takes only as its owner registered them (CS-11)."""
 
-    protocol: Literal[13] = CONTROL_PROTOCOL
+    protocol: Literal[14] = CONTROL_PROTOCOL
     image_revision: str = Field(min_length=1, max_length=128)
     project: Identifier
     servers: tuple[Identifier, ...] = Field(min_length=1, max_length=64)
 
 
 class ConnectorReady(Contract):
-    protocol: Literal[13] = CONTROL_PROTOCOL
+    protocol: Literal[14] = CONTROL_PROTOCOL
     project: Identifier
     servers: tuple[Identifier, ...] = Field(min_length=1, max_length=64)
 
@@ -456,6 +457,9 @@ class McpFailure(Contract):
     message: str = Field(max_length=4096)
     request: int | None = Field(default=None, strict=True, ge=1, le=10**18)
     unconfirmed_request: int | None = Field(default=None, strict=True, ge=1, le=10**18)
+    scopes: Scopes = ()
+    """For ``insufficient_scope``, the scopes the server's challenge asked (MC-58): its
+    word, which makes the connection ``scope_needed`` and grants nothing."""
 
 
 class McpAnswer(Contract):

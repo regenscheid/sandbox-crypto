@@ -931,3 +931,86 @@ def test_an_owner_attaches_the_registrars_provider_of_each_server_and_no_other(
     assert unattached.left_out == {"keys": "provider_not_attached"}
     another = compiled("ss-mcp-adopted", ("ss-mcp-adopted", *attachable(managed, "lattice", ())))
     assert another.left_out == {"keys": "awaiting_policy"}
+
+
+OAUTH = """apiVersion: sandbox-science/v0alpha1
+kind: ProjectPolicy
+metadata: {name: lattice}
+mcp:
+  servers:
+    keys:
+      url: https://keys.example.invalid/mcp
+      revision: "2025-11-25"
+      auth: {mode: oauth, registration: dcr, refresh: gateway, provider: ss-mcp-keys}
+      tools: {allow: ["*"]}
+"""
+
+
+def test_an_oauth_entry_approves_the_access_token_in_authorization_alone(tmp_path: Path) -> None:
+    """MC-16, MC-56: a connected oauth server's record sends its provider's access token as
+    a bearer token in ``Authorization``; its policy entry, ``mode: oauth`` with the server's
+    own provider, approves that and nothing else."""
+    from sandbox_science.policy import parse_policy
+
+    site = direct_files(tmp_path)
+
+    def compiled(credentials: dict[str, str]) -> direct_mcp.DirectEgress:
+        return direct_mcp.compile_connector_egress(
+            policy=parse_policy(OAUTH),
+            ceiling=site / "pool-ceiling.yaml",
+            targets=site / "targets.yaml",
+            project="lattice",
+            servers={"keys": McpDirectServer(credentials=credentials, scheme="Bearer")},
+            python="/opt/sandbox-science/bin/python",
+            providers={"keys": {"ss-mcp-keys"}},
+            attachable=("ss-mcp-keys",),
+        )
+
+    served = compiled({"Authorization": "OAUTH_ACCESS_TOKEN"})
+    assert (list(served.servers), served.left_out, served.providers) == (
+        ["keys"], {}, ("ss-mcp-keys",),
+    )  # fmt: skip
+    assert served.servers["keys"]["scheme"] == "Bearer"
+    for credentials in ({"Authorization": "OTHER_KEY"}, {"X-Token": "OAUTH_ACCESS_TOKEN"}):
+        moved = compiled(credentials)
+        assert (moved.servers, moved.left_out) == ({}, {"keys": "awaiting_policy"}), credentials
+
+
+def test_a_project_whose_policy_names_its_scopes_is_given_no_connection_holding_more(
+    tmp_path: Path,
+) -> None:
+    """MC-58, review M4: one connection serves every project given the server (MC-51); a
+    project whose policy's oauth entry names the scopes it may have is not given one whose
+    grant holds a scope beyond them, and is told which; one that names none is given it."""
+    from sandbox_science.policy import parse_policy
+
+    site = direct_files(tmp_path)
+    bounded = OAUTH.replace("provider: ss-mcp-keys}", "provider: ss-mcp-keys, scopes: [keys:read]}")
+
+    def compiled(policy: str, scopes: tuple[str, ...]) -> direct_mcp.DirectEgress:
+        server = McpDirectServer(
+            credentials={"Authorization": "OAUTH_ACCESS_TOKEN"}, scheme="Bearer"
+        )
+        return direct_mcp.compile_connector_egress(
+            policy=parse_policy(policy),
+            ceiling=site / "pool-ceiling.yaml",
+            targets=site / "targets.yaml",
+            project="lattice",
+            servers={"keys": server},
+            python="/opt/sandbox-science/bin/python",
+            providers={"keys": {"ss-mcp-keys"}},
+            attachable=("ss-mcp-keys",),
+            granted={"keys": scopes},
+        )
+
+    assert list(compiled(bounded, ("keys:read",)).servers) == ["keys"]
+    beyond = compiled(bounded, ("keys:read", "keys:admin"))
+    assert (beyond.servers, beyond.left_out) == ({}, {"keys": "awaiting_policy"})
+    assert any("keys:admin" in warning for warning in beyond.warnings())
+    assert list(compiled(OAUTH, ("keys:read", "keys:admin")).servers) == ["keys"]
+    # Review note 5: a grant whose scopes are not known may hold any, so a policy that
+    # names the scopes approves none of it; one that names none takes it.
+    unknown = compiled(bounded, ())
+    assert (unknown.servers, unknown.left_out) == ({}, {"keys": "awaiting_policy"})
+    assert any("not known" in warning for warning in unknown.warnings())
+    assert list(compiled(OAUTH, ()).servers) == ["keys"]

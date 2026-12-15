@@ -949,7 +949,10 @@ source_hosts = ["github.com"]
 
   A later list is a new file stored the same way, never a render: the manager reads the
   revision in force at each fetch. Until one is stored, every fetch waits as
-  `awaiting_source_host`.
+  `awaiting_source_host`. With `[mcp_direct] auth_hosts`, the same file has an
+  `auth-endpoints` rule, HTTPS `GET` and `POST` to those hosts on 443, for the auth
+  sandboxes below; a host is a skill source's or an auth host, never both, and auth hosts
+  need `[fetches]`.
 - **A fetch** is a sandbox `ss-fetch-<10 hex>`, labelled `sandbox-science.io/project=ss-helpers`
   and `sandbox-science.io/fetch=<id>`, with no provider, its policy the helper policy compiled
   under the floor and the pool ceiling and narrowed to the source's host on 443, bound to that
@@ -957,10 +960,31 @@ source_hosts = ["github.com"]
   48 MiB, deletes and unbinds the sandbox, and hands the result to control, which checks it
   against its commit before keeping anything. Public repositories only: no git credential
   reaches a fetch sandbox.
+- **An auth job** of a managed `oauth` server's connection (a discovery and registration, an
+  attempt's exchange, a refresh of its access token or a revocation of its grant, [managed
+  connectors](specs/managed-connectors-and-skills.md#m7-as-built))
+  is a sandbox `ss-auth-<10 hex>`, labelled `sandbox-science.io/project=ss-helpers` and
+  `sandbox-science.io/auth=<job>`, made as a fetch's is, from the helper policy's auth rules
+  narrowed to its auth hosts on 443, mounting the same claim, one helper sandbox at a time:
+  the fetches take the helpers' lock one fetch at a time, at most 4 a poll, so that an auth
+  job (a refresh before its token's expiry) waits for one fetch at most.
+  The registrar's job process (`oauth_job`, a process of its own beside the manager's)
+  makes its requests there through `openshell sandbox exec`, so that the manager's own
+  process holds no code or token; the sandbox is deleted and unbound after. Until the
+  helper policy lists a server's hosts its connection waits, `awaiting_auth_hosts`, naming
+  the host. An authorization server's endpoints must be on its issuer's own host, and the
+  auth hosts are the deployment's, not a server's: an authorization server on a listed host
+  may serve as any server's. The registrar refreshes each connection's token itself, from
+  an auth sandbox made before the quiet moment's pause, and pushes it with `provider update`
+  onto its stable placeholder; the gateway's own egress needs no token endpoint (MC-57's
+  option C, the owner's decision of 2026-12-15).
 - **Not run on a cluster yet** (lane M8, fixture F15): whether the gateway admits the fetch
-  sandbox's labels, claim and narrowed policy under Kata, whether the profile's image runs the
-  fetch program, and whether the policy middleware decides its upload-pack by the
-  `ss-helpers` binding.
+  and auth sandboxes' labels, claim and narrowed policy under Kata, whether the profile's
+  image runs the fetch program and the auth program, whether the policy middleware decides
+  their requests by the `ss-helpers` binding, and whether a running connector takes the
+  registrar's `provider update` of its stable placeholder on the Kubernetes driver as lab
+  F22 found it does on the VM driver, with several connector sandboxes attached to one
+  provider.
 
 ## Job sandboxes and node drains
 

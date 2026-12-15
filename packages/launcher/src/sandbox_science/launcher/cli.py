@@ -55,6 +55,7 @@ from . import (
     managed_file,
     mcp,
     migrate_mcp,
+    oauth_registrar,
     openshell_version,
     orchestrator,
     parts,
@@ -351,10 +352,15 @@ async def _watch(
         if owner is not None
         else None
     )
+    connecting = (
+        asyncio.ensure_future(_connections(config, layout, owner).keep(supervisor.stop_requested))
+        if owner is not None
+        else None
+    )
     try:
         return await _supervised(config, layout, supervisor, replacing)
     finally:
-        for task in (keeping, fetching, registering):
+        for task in (keeping, fetching, registering, connecting):
             if task is not None:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
@@ -378,6 +384,29 @@ def _registrar(
         attaching=owner.attaching,
         reattach=owner.reattach,
         memory=registrar.memory_file(orchestrator.sealing_key_file(layout)),
+        say=owner.say,
+    )
+
+
+def _connections(
+    config: LauncherConfig, layout: Layout, owner: connectors.ConnectorOwner
+) -> oauth_registrar.OAuthRegistrar:
+    """The host's registrar of the managed oauth servers' connections (MC-52): its auth
+    jobs' requests made from a process of its own, to ``[mcp_direct] auth_hosts``."""
+    control = registrar.HostControl(
+        f"http://{orchestrator.configured(config).control_listen}",
+        layout.token(parts.FENCE_CALLER),
+    )
+    key = orchestrator.sealing_key_file(layout)
+    return oauth_registrar.OAuthRegistrar(
+        key_file=key,
+        cli=mcp.OpenShell(config),
+        control=control,
+        memory=oauth_registrar.memory_file(key.parent),
+        hosts=frozenset(config.mcp_direct.auth_hosts if config.mcp_direct is not None else ()),
+        private=frozenset(
+            config.mcp_direct.auth_private_hosts if config.mcp_direct is not None else ()
+        ),
         say=owner.say,
     )
 

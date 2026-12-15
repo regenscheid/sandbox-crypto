@@ -27,6 +27,16 @@ gateway with no further Kubernetes right; the app Pod admits TCP 8445 from
 record blocks automatic action for its project alone (KRB-17). Without `[connectors]` the
 items below describe the behavior unchanged.
 
+**Helper sandboxes and the registrar (managed connectors, built):** with `[connectors]`
+the manager is also the registrar of the managed servers' credentials and `oauth`
+connections, holding the sealing key in its Secret, and with `[fetches]` it owns their
+helper sandboxes, recorded before each is made as its other sandboxes are, one at a time:
+fetch sandboxes, `ss-fetch-[0-9a-f]{10}`, and auth sandboxes, `ss-auth-[0-9a-f]{10}`, from
+which an `oauth` connection's discovery, registration and exchange are made by a process of
+the registrar's own, so that the manager's process holds no token
+([managed connectors](managed-connectors-and-skills.md#m7-as-built), MC-20, MC-36, MC-52).
+It gains no Kubernetes right for them.
+
 ## Context
 
 Every agent and model loop runs in one OpenShell sandbox from the `orchestrator`

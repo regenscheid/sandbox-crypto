@@ -19,30 +19,45 @@ the launcher's fence token:
   (``credentials.pending``): never a value, and an envelope only the registrar opens;
 - ``POST /managed/credentials/{server}``: its outcome (``CredentialReport``), which clears
   the envelope; a report of a write no longer pending is refused (409).
+
+And the ``oauth`` connections' (MC-51 to MC-60), with the same token:
+
+- ``GET /managed/connections``: the discoveries, exchanges, revocations of grants and
+  connections to watch (``connections.jobs``): an exchange's verifier and code
+  sealed, never a value;
+- ``POST /managed/connections/{server}``: an outcome (``Reported``); 409 only for one
+  control will never take (the registrar then revokes a grant it holds), 503 for the
+  store's passing trouble;
+- ``POST /managed/connections/{server}/calls``: a pause of new calls to the server's
+  connectors for a quiet-moment rotation, or its end (``CallsAsked``), answered with its
+  requests in flight (MC-57).
 """
 
 from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Protocol
 
 from aiohttp import web
 from pydantic import StringConstraints, ValidationError
 
 from sandbox_science.contracts.model import Contract
+from sandbox_science.contracts.oauth import CallsAnswer, CallsAsked, Reported
 from sandbox_science.contracts.sealing import CredentialReport
 from sandbox_science.orchestrator.control import ControlError
-from sandbox_science.orchestrator.control.errors import NOT_FOUND
+from sandbox_science.orchestrator.control.errors import CONFLICT, NOT_FOUND, store_trouble
 from sandbox_science.orchestrator.skills.objects import MAX_RESULT, verified
 
-from . import credentials, fetches
+from . import connections, credentials, fetches
 from .store import ManagedRecords
 
 type BodyOf = Callable[[web.Request, int], Awaitable[bytes | web.Response]]
 """The listener's own read of a request: its token checked, its body within a bound."""
 _STATE_BYTES = 4096
 _REPORT_BYTES = 4096
+_CONNECTION_BYTES = 64 * 1024
+"""A connection report: a registration and a sealed client secret fit well within."""
 
 
 class _State(Contract):
@@ -133,6 +148,71 @@ def add_credential_routes(app: web.Application, records: ManagedRecords, body_of
 
     app.router.add_get("/managed/credentials", credentials_pending)
     app.router.add_post("/managed/credentials/{server:[a-z0-9-]{1,56}}", outcome)
+
+
+class Calls(Protocol):
+    """Control's connector hub, which pauses a server's new calls (MC-57)."""
+
+    def pause(self, server: str, seconds: float) -> int: ...
+
+    def resume(self, server: str) -> int: ...
+
+    def paused(self, server: str) -> bool: ...
+
+
+def add_connection_routes(
+    app: web.Application, records: ManagedRecords, body_of: BodyOf, calls: Calls | None
+) -> None:
+    """The registrar's routes for the ``oauth`` connections on ``app``, behind
+    ``body_of``'s token; ``calls`` is control's hub, None where no connector runs."""
+
+    async def jobs(request: web.Request) -> web.Response:
+        if isinstance(body := await body_of(request, 0), web.Response):
+            return body
+        found = await asyncio.to_thread(connections.jobs, records)
+        return web.json_response(found.model_dump(mode="json"))
+
+    async def outcome(request: web.Request) -> web.Response:
+        if isinstance(body := await body_of(request, _CONNECTION_BYTES), web.Response):
+            return body
+        try:
+            said = Reported.model_validate_json(body).report
+        except ValidationError:
+            return _refused(400, "expected a connection report")
+        server = request.match_info["server"]
+        try:
+            made = await asyncio.to_thread(connections.report, records, server, said)
+        except ControlError as error:
+            # 409 alone says control will never take the report, on which the registrar
+            # revokes a grant it holds: the store's passing trouble is 503, to tell again.
+            status = (
+                409 if error.kind == CONFLICT
+                else 404 if error.kind == NOT_FOUND
+                else 503 if store_trouble(error)
+                else 400
+            )  # fmt: skip
+            return _refused(status, error.message)
+        return web.json_response({"server": server, "state": made.connection.state})
+
+    async def paused(request: web.Request) -> web.Response:
+        if isinstance(body := await body_of(request, _STATE_BYTES), web.Response):
+            return body
+        try:
+            asked = CallsAsked.model_validate_json(body)
+        except ValidationError:
+            return _refused(400, 'expected {"pause": <seconds>} or {"resume": true}')
+        server = request.match_info["server"]
+        if calls is None:
+            answer = CallsAnswer(in_flight=0, paused=False)
+        elif asked.pause is not None:
+            answer = CallsAnswer(in_flight=calls.pause(server, asked.pause), paused=True)
+        else:
+            answer = CallsAnswer(in_flight=calls.resume(server), paused=calls.paused(server))
+        return web.json_response(answer.model_dump(mode="json"))
+
+    app.router.add_get("/managed/connections", jobs)
+    app.router.add_post("/managed/connections/{server:[a-z0-9-]{1,56}}", outcome)
+    app.router.add_post("/managed/connections/{server:[a-z0-9-]{1,56}}/calls", paused)
 
 
 def _fetch(request: web.Request) -> int:

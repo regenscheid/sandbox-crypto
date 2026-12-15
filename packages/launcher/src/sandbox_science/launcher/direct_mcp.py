@@ -55,6 +55,7 @@ from typing import Any, Final
 
 from sandbox_science.contracts.classifications import RuntimeClassifications
 from sandbox_science.contracts.managed_connectors import LISTED, Reason
+from sandbox_science.contracts.oauth import ACCESS_KEY
 from sandbox_science.policy import LoadedPolicy, PoolCeiling, load_ceiling, load_policy
 from sandbox_science.policy.classification import (
     ServerClassification,
@@ -63,7 +64,7 @@ from sandbox_science.policy.classification import (
 )
 from sandbox_science.policy.errors import PolicyLoadError
 from sandbox_science.policy.evaluate import DEFAULT_FLOOR
-from sandbox_science.policy.model import BearerAuth, HeadersAuth, McpAuth, McpServer
+from sandbox_science.policy.model import BearerAuth, HeadersAuth, McpAuth, McpServer, OAuthAuth
 from sandbox_science.policy.openshell import (
     AgentMcpTarget,
     Compiled,
@@ -184,6 +185,7 @@ def compile_connector_egress(
     classifications: FenceClassifications | None = None,
     providers: Mapping[str, Collection[str]] | None = None,
     attachable: Collection[str] | None = None,
+    granted: Mapping[str, Collection[str]] | None = None,
 ) -> DirectEgress:
     """Compile a project's connector sandbox's MCP egress (docs/specs/connector-sandboxes.md,
     CS-4, CS-22): as the runtime's, from ``policy``, the project's revision in force, but a
@@ -192,7 +194,9 @@ def compile_connector_egress(
     whose compiled native rules admit no tool name is left out for this project alone, with
     a warning and its reason (``DirectEgress.left_out``), rather than refusing; so is one
     whose provider is not of ``attachable``, the operator's, which its owner would not
-    attach (``awaiting_credential``). A server its policy classifies ``accepted`` with no
+    attach (``awaiting_credential``); and so is a managed ``oauth`` server whose connection
+    holds scopes (``granted``) the project's policy, naming the scopes it may have, does not
+    approve (``awaiting_policy``, MC-58). A server its policy classifies ``accepted`` with no
     revision in force is kept for listings only, its endpoint admitting no tool, and given
     the reason ``awaiting_classification`` beside (MC-31). The egress
     may then serve no server at all, and its project gets no connector sandbox. A policy
@@ -214,7 +218,7 @@ def compile_connector_egress(
             kept[name] = server
     egress = _egress(
         policy, pool, middleware, project, kept, python, classifications,
-        leave_out=True, providers=providers, attachable=attachable,
+        leave_out=True, providers=providers, attachable=attachable, granted=granted,
     )  # fmt: skip
     return replace(
         egress,
@@ -251,6 +255,7 @@ def _egress(
     leave_out: bool = False,
     providers: Mapping[str, Collection[str]] | None = None,
     attachable: Collection[str] | None = None,
+    granted: Mapping[str, Collection[str]] | None = None,
 ) -> DirectEgress:
     """The egress to ``servers`` for ``project`` under ``loaded``; with ``leave_out`` a server
     that does not compile, whose rules admit no tool, or whose endpoint binds a provider
@@ -329,6 +334,14 @@ def _egress(
                 left.append(_left_out(project, name, why))
                 reasons[name] = "awaiting_policy"
                 continue
+            held = (granted or {}).get(name)
+            if (why := _beyond(held, declared[name].auth)) is not None and accepted is not None:
+                # One connection serves every project given the server (MC-51): a project
+                # whose policy names the scopes it may have is not given one that holds more,
+                # or one whose scopes are not known.
+                left.append(_left_out(project, name, why))
+                reasons[name] = "awaiting_policy"
+                continue
             network[f"mcp-{name}"] = entry
             runtime[name] = {
                 "url": declared[name].url,
@@ -396,10 +409,15 @@ def _headers_agree(server: McpDirectServer, auth: McpAuth) -> bool:
     names, with the same provider key (MC-13: the policy's ``auth`` names them): a record
     never puts a placeholder in a header, or a key in one, the operator did not approve. A
     ``bearer`` policy names its one header and key (``BearerAuth.header``, ``key``), which
-    the record must send exactly; one that names no key approves no record's."""
+    the record must send exactly; one that names no key approves no record's. An ``oauth``
+    one approves the access token in ``Authorization`` alone."""
     sent = list(server.credentials.items())
     if not sent:
         return True
+    if isinstance(auth, OAuthAuth):
+        # A connected oauth server's access token, which its provider holds as one key
+        # and its connector sends as a bearer token (MC-56).
+        return [(header.lower(), key) for header, key in sent] == [("authorization", ACCESS_KEY)]
     if isinstance(auth, BearerAuth):
         if auth.key is None or len(sent) != 1:
             return False
@@ -415,6 +433,29 @@ def _headers_agree(server: McpDirectServer, auth: McpAuth) -> bool:
         if found is None or found.group(1) != key:
             return False
     return len({header.lower() for header, _ in sent}) == len(sent)
+
+
+def _beyond(held: Collection[str] | None, auth: McpAuth) -> str | None:
+    """Why a managed ``oauth`` server's connection, holding the scopes ``held`` (None: not
+    one), is beyond what its policy approves, naming the scopes the project may have
+    (``OAuthAuth.scopes``): a scope it does not name, or scopes not known (the authorization
+    server named none, and none was asked), which may be any; none when the policy names
+    none (MC-58)."""
+    if held is None or not isinstance(auth, OAuthAuth) or not auth.scopes:
+        return None
+    if not held:
+        return (
+            "its connection's scopes are not known (its authorization server named none), "
+            "and its policy names the scopes the project may have"
+        )
+    beyond = [scope for scope in held if scope not in auth.scopes]
+    if not beyond:
+        return None
+    return (
+        "its connection holds scopes its policy does not approve: "
+        + ", ".join(beyond[:8])
+        + (" …" if len(beyond) > 8 else "")
+    )
 
 
 def _bound(name: str, host: str, pool: PoolCeiling) -> Reason:

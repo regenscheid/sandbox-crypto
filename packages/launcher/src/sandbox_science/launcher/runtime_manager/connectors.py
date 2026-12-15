@@ -113,6 +113,7 @@ from sandbox_science.launcher.connectors import (
     Compiled,
     Fence,
     attachable,
+    granted,
     inputs,
     managed_servers,
     older,
@@ -425,6 +426,7 @@ def compile_fence(
         classifications=direct_mcp.worker_classifications(answer),
         providers=providers,
         attachable=attachable(managed, project, connectors.providers),
+        granted=granted(managed, project),
     )
     platform = compile_connector(
         ConnectorTarget(

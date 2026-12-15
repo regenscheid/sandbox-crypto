@@ -178,3 +178,7 @@ class Exposure:
             return self.answers(self.seen(request))
         except ForwardedHeaderError:
             return False
+
+
+EXPOSURE: Final = web.AppKey("workspace_exposure", Exposure)
+"""How the workspace is reached, for a route that sets a cookie of its own."""

@@ -1906,3 +1906,30 @@ def test_a_sites_sealing_key_is_made_once_and_kept_across_renders(tmp_path):
     plain = site_values(tmp_path / "plain")
     with pytest.raises(BundleError, match=r"for a bundle with \[connectors\] only"):
         plan(*load(site_file(tmp_path / "plain", {**plain, "sealing_key": str(key)})))
+
+
+def test_auth_hosts_are_the_helper_policys_auth_rules_and_need_fetches(tmp_path):
+    """MC-35, MC-52: ``[mcp_direct] auth_hosts`` writes the first helper policy's HTTPS
+    ``GET`` and ``POST`` rules for the auth sandboxes beside the skill sources' git rules;
+    a host is one kind's; and auth hosts need ``[fetches]``, whose helper sandboxes the auth
+    jobs run in."""
+    path = _fetching(tmp_path, ("github.com",))
+    bundle = tomllib.loads((tmp_path / "inputs" / "bundle.toml").read_text())
+    bundle["mcp_direct"] = {**bundle["mcp_direct"], "auth_hosts": ["auth.example.org"]}
+    (tmp_path / "inputs" / "bundle.toml").write_text(toml.dumps(bundle))
+    output = tmp_path / "out"
+    write(output, plan(*load(path)))
+    found = helper_hosts(parse_policy((output / "bootstrap/helpers.yaml").read_bytes()))
+    assert (found.sources, found.auth) == (
+        frozenset({"github.com"}), frozenset({"auth.example.org"}),
+    )  # fmt: skip
+    both = {**bundle["mcp_direct"], "auth_hosts": ["github.com"]}
+    (tmp_path / "inputs" / "bundle.toml").write_text(toml.dumps({**bundle, "mcp_direct": both}))
+    with pytest.raises(BundleError, match="skill source and an auth host"):
+        plan(*load(path))
+    alone = {**bundle_values(connectors=CONNECTORS)}
+    alone["mcp_direct"] = {**alone["mcp_direct"], "auth_hosts": ["auth.example.org"]}
+    single = tmp_path / "alone.toml"
+    single.write_text(toml.dumps(alone))
+    with pytest.raises(BundleError, match=r"auth_hosts needs \[fetches\]"):
+        load_bundle(single)

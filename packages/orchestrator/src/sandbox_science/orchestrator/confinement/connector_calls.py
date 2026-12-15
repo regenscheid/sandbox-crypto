@@ -46,6 +46,7 @@ from typing import TYPE_CHECKING, Any, Final, cast
 from pydantic import JsonValue
 
 from sandbox_science.contracts.managed_connectors import LISTED
+from sandbox_science.contracts.oauth import scopes_of
 from sandbox_science.orchestrator.connectors import CALL_SECONDS, ConnectorError
 from sandbox_science.orchestrator.mcp_binaries import withheld
 from sandbox_science.orchestrator.mcp_direct import DirectClient
@@ -221,6 +222,7 @@ class RuntimeConnectorCalls:
 def _said(error: ConnectorError) -> McpFailure:
     request = error.data.get("request")
     unconfirmed = error.data.get("unconfirmed_request")
+    scopes = error.data.get("scopes")
     return McpFailure(
         kind=error.kind,
         message=error.message[:4096],
@@ -228,6 +230,9 @@ def _said(error: ConnectorError) -> McpFailure:
         unconfirmed_request=unconfirmed
         if isinstance(unconfirmed, int) and unconfirmed >= 1
         else None,
+        scopes=scopes_of(" ".join(str(s) for s in cast(list[object], scopes)))
+        if isinstance(scopes, list)
+        else (),
     )
 
 

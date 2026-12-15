@@ -576,3 +576,39 @@ def test_canaries_that_cannot_work_are_refused(
     with pytest.raises(LauncherError) as error:
         load_config(make_config(changes))
     assert message in str(error.value)
+
+
+@pytest.mark.parametrize(
+    ("hosts", "private", "match"),
+    [
+        (("localhost",), (), "floor denies"),
+        (("metadata.google.internal",), (), "floor denies"),
+        (("kubernetes.default.svc",), (), "floor denies"),
+        (("169.254.169.254",), (), "not an IP address"),
+        (("10.0.0.1",), (), "not an IP address"),
+        (("auth.example.test",), ("other.example.test",), "auth_hosts does not"),
+    ],
+)
+def test_auth_hosts_are_names_the_floor_admits(
+    hosts: tuple[str, ...], private: tuple[str, ...], match: str
+) -> None:
+    """Review N2: on a host, where the registrar's job makes its requests itself, an auth
+    host is a name, none the floor denies; one that may resolve to an address that is not
+    public is listed apart, and is one of them."""
+    from pydantic import ValidationError
+
+    from sandbox_science.launcher.config import McpDirectConfig
+
+    server = {"keys": {"url": "https://keys.example.test/mcp"}}
+    with pytest.raises(ValidationError, match=match):
+        McpDirectConfig.model_validate(
+            {"servers": server, "auth_hosts": hosts, "auth_private_hosts": private}
+        )
+    found = McpDirectConfig.model_validate(
+        {
+            "servers": server,
+            "auth_hosts": ("auth.example.test", "sso.example.test"),
+            "auth_private_hosts": ("sso.example.test",),
+        }
+    )
+    assert found.auth_private_hosts == ("sso.example.test",)

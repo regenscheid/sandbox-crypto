@@ -920,6 +920,14 @@ class McpDirect(Model):
     provider_secret: Name
     """The Secret with the provider's ``CF_ACCESS_CLIENT_ID`` and ``CF_ACCESS_CLIENT_SECRET``,
     which only the manager Pod's registering init container reads, as its environment."""
+    auth_hosts: tuple[
+        Annotated[str, StringConstraints(pattern=r"^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$")],
+        ...,
+    ] = Field(default=(), max_length=64)
+    """The hosts the auth sandboxes of the managed ``oauth`` servers may reach, over HTTPS
+    with ``GET`` and ``POST`` on port 443 (docs/specs/managed-connectors-and-skills.md,
+    MC-35, MC-52): the first helper policy's ``auth`` rules, which ``policy add --helpers``
+    approves; a host is a skill source's or an auth host, never both."""
 
     @model_validator(mode="after")
     def indexed(self) -> Self:
@@ -1190,6 +1198,11 @@ class BundleConfig(Model):
             raise _rule(
                 "[fetches] needs [connectors]: without them the manager's worker client binds "
                 "the runtime's sandbox, and the fetches' claim is the anchors' kind"
+            )
+        if self.mcp_direct is not None and self.mcp_direct.auth_hosts and self.fetches is None:
+            raise _rule(
+                "[mcp_direct] auth_hosts needs [fetches]: the oauth servers' auth jobs run in "
+                "helper sandboxes of the fetches' image and claim (MC-52)"
             )
         return self
 
