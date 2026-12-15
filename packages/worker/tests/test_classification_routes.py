@@ -769,6 +769,31 @@ def test_kept_listings_are_one_per_server_and_bounded(tmp_path: Path) -> None:
         worker.close()
 
 
+def test_a_kept_listing_keeps_the_policy_revision_it_was_taken_under(tmp_path: Path) -> None:
+    """Review L-2: a kept listing says which policy revision of the project it was taken
+    under, so that a hints draft is made only from one under the revision in force; a row
+    an earlier worker kept, the report alone, still reads, its revision unknown."""
+    from sandbox_science.contracts.classifications import ListingReport
+    from sandbox_science.worker.listing_reports import ListingReports
+
+    worker = Store(tmp_path / "worker.sqlite3")
+    try:
+        kept = ListingReports(worker.listing_reports.db)
+        report = ListingReport.model_validate(reported())
+        at = datetime(2026, 10, 25, 12, 0, tzinfo=UTC)
+        revision = "sha256:" + "7" * 64
+        kept.put(report, False, at, revision)
+        (found,) = kept.of("p1")
+        assert (found.report, found.policy) == (report, revision)
+        worker.listing_reports.db.execute(
+            "UPDATE mcp_listing_reports SET report=?", (report.model_dump_json(),)
+        )
+        (older,) = kept.of("p1")
+        assert (older.report, older.policy) == (report, None)
+    finally:
+        worker.close()
+
+
 # Classes on direct listings the host trusts (DA-7).
 
 

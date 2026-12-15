@@ -18,14 +18,15 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Final
 
-from pydantic import ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from sandbox_science.contracts.classifications import ListingReport
 
 MAX_KEPT: Final = 4096
 """Projects' servers whose latest listing is kept, the least recently reported forgotten."""
 MAX_REPORT_BYTES: Final = 2 * 1024 * 1024
-"""A kept report's JSON: 2,048 tools of a 256-character name, a digest and a hint fit."""
+"""A kept report's JSON: 2,048 tools of a 256-character name, a digest and a hint fit,
+with the policy revision it was taken under."""
 
 
 def create_schema(db: sqlite3.Connection) -> None:
@@ -46,12 +47,23 @@ def create_schema(db: sqlite3.Connection) -> None:
 
 @dataclass(frozen=True, slots=True)
 class KeptListing:
-    """A kept report: what the runtime reported, when the worker took it, and whether it
-    drifted from the project's pin then."""
+    """A kept report: what the runtime reported, when the worker took it, whether it
+    drifted from the project's pin then, and the project's policy revision then, which a
+    report kept before the worker kept it (an older row) does not say."""
 
     report: ListingReport
     reported_at: datetime
     drifted: bool
+    policy: str | None = None
+
+
+class _Kept(BaseModel):
+    """A kept row's ``report``: the report and the policy revision it was taken under. A
+    row of an earlier worker holds the report alone."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    report: ListingReport
+    policy: str | None = Field(default=None, pattern=r"^sha256:[0-9a-f]{64}$")
 
 
 class ListingReports:
@@ -63,9 +75,12 @@ class ListingReports:
         self.db, self.keep = db, keep
         self._lock = threading.Lock()
 
-    def put(self, report: ListingReport, drifted: bool, at: datetime) -> None:
-        """Keep ``report``, taken ``at`` (an aware time), as its project's server's latest,
-        and forget the least recently reported past ``keep``. Blocking."""
+    def put(
+        self, report: ListingReport, drifted: bool, at: datetime, policy: str | None = None
+    ) -> None:
+        """Keep ``report``, taken ``at`` (an aware time) under the project's policy revision
+        ``policy``, as its project's server's latest, and forget the least recently reported
+        past ``keep``. Blocking."""
         if at.tzinfo is None:
             raise ValueError("a report's time is an aware time")
         now = at.astimezone(UTC).isoformat()
@@ -77,7 +92,13 @@ class ListingReports:
                 " ON CONFLICT(project_id, server) DO UPDATE SET"
                 " reported_at=excluded.reported_at, drifted=excluded.drifted,"
                 " report=excluded.report",
-                (report.project_id, report.server, now, int(drifted), report.model_dump_json()),
+                (
+                    report.project_id,
+                    report.server,
+                    now,
+                    int(drifted),
+                    _Kept(report=report, policy=policy).model_dump_json(),
+                ),
             )
             self.db.execute(
                 "DELETE FROM mcp_listing_reports WHERE rowid IN (SELECT rowid FROM"
@@ -97,10 +118,19 @@ class ListingReports:
             ).fetchall()
         for reported_at, drifted, text in rows:
             try:
-                report = ListingReport.model_validate_json(str(text))
+                kept = _read(str(text))
                 at = datetime.fromisoformat(str(reported_at))
             except (ValidationError, ValueError):
                 continue
-            if at.tzinfo is None or report.project_id != project:
+            if at.tzinfo is None or kept.report.project_id != project:
                 continue
-            yield KeptListing(report, at, bool(drifted))
+            yield KeptListing(kept.report, at, bool(drifted), kept.policy)
+
+
+def _read(text: str) -> _Kept:
+    """A kept row's report, of this worker's form or an earlier one's (the report alone).
+    Raises ValidationError."""
+    try:
+        return _Kept.model_validate_json(text)
+    except ValidationError:
+        return _Kept(report=ListingReport.model_validate_json(text))

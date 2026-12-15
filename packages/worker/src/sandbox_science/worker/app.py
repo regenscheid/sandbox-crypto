@@ -1463,7 +1463,7 @@ async def make_classification_draft(request: web.Request) -> web.Response:
     body = DraftRequest.model_validate_json(await _body(request))
     desk = _classifications(request, body.project)
     server = _server_name(request)
-    drafted = await _reviewed(lambda: desk.draft_from_hints(body.project, server))
+    drafted = await _reviewed(lambda: desk.draft_from_hints(body.project, server, body.by))
     return _json(drafted, status=201)
 
 
@@ -1478,7 +1478,7 @@ async def accept_classification_draft(request: web.Request) -> web.Response:
         raise WorkerError(ErrorKind.INVALID_REQUEST, "invalid draft")
     accepted = await _reviewed(
         lambda: desk.accept_draft(
-            body.project, server, draft, body.yaml, body.reason, body.operation_id
+            body.project, server, draft, body.yaml, body.reason, body.operation_id, body.by
         )
     )
     return _json(accepted, status=201)
@@ -1492,7 +1492,7 @@ async def accept_classification_drift(request: web.Request) -> web.Response:
     server = _server_name(request)
     accepted = await _reviewed(
         lambda: desk.accept_drift(
-            body.project, server, body.reason, body.operation_id, body.listings
+            body.project, server, body.reason, body.operation_id, body.listings, body.by
         )
     )
     return _json(accepted, status=201)

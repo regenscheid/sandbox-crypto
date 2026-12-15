@@ -56,11 +56,12 @@ from sandbox_science.contracts.classifications import (
     DriftAcceptance,
 )
 from sandbox_science.contracts.model import Sha256
+from sandbox_science.contracts.permission_requests import AnsweredBy
 from sandbox_science.orchestrator.projects import ProjectError
 from sandbox_science.orchestrator.worker_client import ClassificationExport, WorkerClient
 
 from .context import CONTEXT, identifier, json_answer, json_body, no_query
-from .identity import require_admin
+from .identity import answered_by, require_admin
 from .mcp_services import UNKNOWN, project_services
 from .requests import dumps
 
@@ -113,7 +114,9 @@ class ClassificationSource(Protocol):
 
     async def classification_drafts(self, project_id: str, server: str) -> object: ...
 
-    async def make_classification_draft(self, project_id: str, server: str) -> object: ...
+    async def make_classification_draft(
+        self, project_id: str, server: str, by: AnsweredBy | None = None
+    ) -> object: ...
 
     async def accept_classification_draft(
         self, server: str, draft: str, acceptance: ClassificationAcceptance
@@ -284,7 +287,7 @@ async def make_draft(request: web.Request) -> web.Response:
         raise ProjectError(
             ErrorKind.INVALID_REQUEST, 'a draft is {"source": "hints"}: from the listing\'s hints'
         ) from None
-    answer = await _source(request).make_classification_draft(project, server)
+    answer = await _source(request).make_classification_draft(project, server, answered_by(request))
     found = _record(answer, "draft")
     if found.get("server") != server:
         raise ProjectError(ErrorKind.UNAVAILABLE, "the worker answered badly (draft)")
@@ -311,7 +314,11 @@ async def accept_draft(request: web.Request) -> web.Response:
     if len(body.yaml.encode()) > MAX_YAML_BYTES:
         raise ProjectError(ErrorKind.INVALID_REQUEST, "the classification YAML is too large")
     acceptance = ClassificationAcceptance(
-        project=project, operation_id=body.operation_id, yaml=body.yaml, reason=body.reason
+        project=project,
+        operation_id=body.operation_id,
+        yaml=body.yaml,
+        reason=body.reason,
+        by=answered_by(request),
     )
     answer = await _source(request).accept_classification_draft(server, draft, acceptance)
     return json_answer(dumps(_record(answer, "acceptance")))
@@ -339,6 +346,7 @@ async def accept_drift(request: web.Request) -> web.Response:
         operation_id=body.operation_id,
         reason=body.reason,
         listings=body.listings,
+        by=answered_by(request),
     )
     answer = await _source(request).accept_classification_drift(server, acceptance)
     return json_answer(dumps(_record(answer, "re-acceptance")))

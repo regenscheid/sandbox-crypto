@@ -20,6 +20,7 @@ from pydantic import AwareDatetime, ConfigDict, Field, RootModel, StringConstrai
 
 from .environments import PolicyRevision
 from .model import Contract, Identifier, Sha256
+from .permission_requests import AnsweredBy
 
 MAX_TOOLS: Final = 1024
 """Tools one classification or draft lists."""
@@ -163,8 +164,21 @@ class DraftTool(ClassifiedTool):
     (``projects/<project>.json``), else the revision granted to it last."""
 
 
+class DraftListing(Contract):
+    """The listing a hints draft was made from (protocol 29): its digest, when the worker
+    took it, whose it was (``check``: the user's check or a canary, never a run's), and the
+    project's policy revision then, which is the one in force when the draft was made."""
+
+    listing: Sha256
+    reported_at: AwareDatetime
+    scope: Literal["check"] = "check"
+    policy: PolicyRevision
+
+
 class ClassificationDraft(Contract):
-    """A draft a model wrote for a project's server: the model's text, never in force."""
+    """A draft of a project's server's classification, never in force: a model's text
+    (``source`` ``model``), or one the worker made from a listing's hints (``hints``,
+    protocol 29), with that listing and the user who asked for it."""
 
     draft: Sha256
     server: ServerName
@@ -173,6 +187,9 @@ class ClassificationDraft(Contract):
     """The model alias that drafted it."""
     yaml: Annotated[str, StringConstraints(max_length=MAX_YAML_CHARS)]
     tools: list[DraftTool] = Field(max_length=MAX_TOOLS)
+    source: Literal["model", "hints"] = "model"
+    listing: DraftListing | None = None
+    requested_by: AnsweredBy | None = None
 
 
 class ClassificationDrafts(RootModel[list[ClassificationDraft]]):
@@ -183,14 +200,16 @@ class ClassificationDrafts(RootModel[list[ClassificationDraft]]):
 
 
 class DraftRequest(Contract):
-    """``POST /v1/classifications/{server}/drafts``: a draft of the project's server's
-    classification for an admin to review, made by the worker from the latest listing its
-    project's client reported (docs/specs/managed-connectors-and-skills.md, MC-32):
-    ``hints``, each tool ``read`` where its hint is and ``unclassified`` otherwise, with no
-    model call. A draft decides nothing until it is accepted."""
+    """``POST /v1/classifications/{server}/drafts`` (protocol 29): a draft of the project's
+    server's classification for an admin to review, made by the worker from the latest
+    listing a check or a canary of the project reported under its policy revision in force
+    (docs/specs/managed-connectors-and-skills.md, MC-32): ``hints``, each tool ``read`` where
+    its hint is and ``unclassified`` otherwise, with no model call; ``by``, the admin who
+    asked, as the workspace names them. A draft decides nothing until it is accepted."""
 
     project: Identifier
     source: Literal["hints"]
+    by: AnsweredBy | None = None
 
 
 class ClassificationAcceptance(Contract):
@@ -202,6 +221,9 @@ class ClassificationAcceptance(Contract):
     operation_id: OperationId
     yaml: Annotated[str, StringConstraints(min_length=1, max_length=MAX_YAML_CHARS)]
     reason: Annotated[str, StringConstraints(min_length=1, max_length=MAX_REASON_CHARS)]
+    by: AnsweredBy | None = None
+    """The user who accepts, as the workspace names them (protocol 29), which the worker
+    records with the revision and its event (MC-43); none names the workspace's one user."""
 
 
 class ClassificationAccepted(Contract):
@@ -229,6 +251,8 @@ class DriftAcceptance(Contract):
     operation_id: OperationId
     reason: Annotated[str, StringConstraints(min_length=1, max_length=MAX_REASON_CHARS)]
     listings: list[Sha256] = Field(max_length=MAX_DRIFT_LISTINGS)
+    by: AnsweredBy | None = None
+    """The user who re-accepts (protocol 29), as a draft's acceptance names them."""
 
 
 class DriftAccepted(Contract):

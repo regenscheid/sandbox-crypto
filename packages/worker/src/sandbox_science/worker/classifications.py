@@ -46,6 +46,8 @@ from collections.abc import Callable, Mapping, Sequence
 from datetime import date, datetime, timedelta
 from typing import Final, cast
 
+from pydantic import BaseModel, ValidationError
+
 from sandbox_science.contracts import SYSTEM_CLOCK, Clock
 from sandbox_science.contracts.classifications import (
     MAX_DRIFT_LISTINGS,
@@ -56,6 +58,7 @@ from sandbox_science.contracts.classifications import (
     ClassificationInForce,
     ClassificationSource,
     ClassifiedTool,
+    DraftListing,
     DraftTool,
     DriftAccepted,
     DriftListing,
@@ -76,6 +79,7 @@ from sandbox_science.contracts.classifications import (
     ToolClassQuery,
     ToolRule,
 )
+from sandbox_science.contracts.permission_requests import AnsweredBy
 from sandbox_science.policy import (
     Action,
     HardFloor,
@@ -205,11 +209,15 @@ class ClassificationDesk:
             raise PermissionStoreError(str(exc)) from exc
         return [self._draft(loaded, server, entry, current, draft, hints) for draft in stored]
 
-    def draft_from_hints(self, project: str, server: str) -> ClassificationDraft:
-        """Store a draft of the project's server made from the latest listing its client
-        reported, from its hints alone (MC-32): each tool pinned by the digest the report
-        gave it, ``read`` where its hint is, else ``unclassified``, never a model's word.
-        The server must be one the project's policy classifies ``accepted``, a server added
+    def draft_from_hints(
+        self, project: str, server: str, by: AnsweredBy | None = None
+    ) -> ClassificationDraft:
+        """Store a draft of the project's server made from the latest listing reported of
+        it, from its hints alone (MC-32): each tool pinned by the digest the report gave it,
+        ``read`` where its hint is, else ``unclassified``, never a model's word. The listing
+        must be a check's or a canary's, never a run's, taken under the project's policy
+        revision in force, and it is kept with the draft, with who asked (``by``). The
+        server must be one the project's policy classifies ``accepted``, a server added
         through the managed records: one with a checked-in classification keeps the
         catalog's word, and one with none would not take a revision. A tool outside its
         tool prefix, or whose name no classification holds, is left out. Blocking."""
@@ -228,6 +236,16 @@ class ClassificationDesk:
                 "the project's check first",
                 "missing",
             )
+        if kept.report.session is not None or kept.report.run is not None:
+            raise ClassificationReviewError(
+                f"the latest listing of {server} is a run's: list it with the project's check "
+                "first, and draft from that"
+            )
+        if kept.policy != loaded.digest:
+            raise ClassificationReviewError(
+                f"the latest listing of {server} was not taken under the project's policy "
+                "revision in force: list it with the project's check again"
+            )
         prefix = entry.tool_prefix or ""
         tools = [
             (tool.name.removeprefix(prefix), tool.digest, tool.hint)
@@ -245,10 +263,19 @@ class ClassificationDesk:
         if left:
             _log.info("a hints draft of %s/%s leaves out %d tools", project, server, len(left))
         current = self._current(project, server, entry)
+        listing = DraftListing(
+            listing=kept.report.listing, reported_at=kept.reported_at, policy=loaded.digest
+        )
+        about: dict[str, object] = {
+            "source": "hints",
+            "listing": listing.model_dump(mode="json"),
+            "requested_by": by.model_dump(mode="json") if by is not None else None,
+        }
         try:
             stored = self.store.add_classification_draft(
-                project, server, text.encode(), created_at=self.clock.now(), model=None
-            )
+                project, server, text.encode(), created_at=self.clock.now(), model=None,
+                about=about,
+            )  # fmt: skip
         except StoreError as exc:
             raise PermissionStoreError(str(exc)) from exc
         hints = _hints(self._drift(self._drifts(), server, current, project))
@@ -269,20 +296,29 @@ class ClassificationDesk:
     # Acceptances.
 
     def accept_draft(
-        self, project: str, server: str, draft: str, text: str, reason: str, operation_id: str
+        self,
+        project: str,
+        server: str,
+        draft: str,
+        text: str,
+        reason: str,
+        operation_id: str,
+        by: AnsweredBy | None = None,
     ) -> ClassificationAccepted:
         """Put the user's edit of a draft in force for the project (CL-3), once per
-        ``operation_id``. Blocking."""
+        ``operation_id``, recorded as ``by``'s, else as the workspace's one user's.
+        Blocking."""
         asked = {
             "accept": "draft",
             "server": server,
             "draft": draft,
             "yaml": text,
             "reason": reason,
+            "by": by.user if by is not None else None,
         }
 
         def act() -> str:
-            accepted = self._accept_draft(project, server, draft, text, reason, operation_id)
+            accepted = self._accept_draft(project, server, draft, text, reason, operation_id, by)
             return accepted.model_dump_json()
 
         answer = self._once(project, operation_id, asked, act)
@@ -295,14 +331,22 @@ class ClassificationDesk:
         reason: str,
         operation_id: str,
         listings: Sequence[str] = (),
+        by: AnsweredBy | None = None,
     ) -> DriftAccepted:
         """Re-accept a server's drifted tool list for the project (CL-4), once per
-        ``operation_id``: exactly the drifted ``listings`` the review showed. Blocking."""
+        ``operation_id``: exactly the drifted ``listings`` the review showed, recorded as
+        ``by``'s. Blocking."""
         shown = sorted(set(listings))
-        asked = {"accept": "drift", "server": server, "reason": reason, "listings": shown}
+        asked = {
+            "accept": "drift",
+            "server": server,
+            "reason": reason,
+            "listings": shown,
+            "by": by.user if by is not None else None,
+        }
 
         def act() -> str:
-            accepted = self._accept_drift(project, server, reason, operation_id, shown)
+            accepted = self._accept_drift(project, server, reason, operation_id, shown, by)
             return accepted.model_dump_json()
 
         return DriftAccepted.model_validate_json(self._once(project, operation_id, asked, act))
@@ -322,7 +366,14 @@ class ClassificationDesk:
             raise ClassificationReviewError(str(exc)) from None
 
     def _accept_draft(
-        self, project: str, server: str, draft: str, text: str, reason: str, operation_id: str
+        self,
+        project: str,
+        server: str,
+        draft: str,
+        text: str,
+        reason: str,
+        operation_id: str,
+        by: AnsweredBy | None = None,
     ) -> ClassificationAccepted:
         loaded, entry = self._server(project, server)
         if entry.classification is None:
@@ -336,6 +387,13 @@ class ClassificationDesk:
             raise ClassificationReviewError(str(exc), "missing") from exc
         if stored is None:
             raise ClassificationReviewError(f"no draft {draft} for {server}", "missing")
+        if stored.about.get("source") == "hints" and entry.classification != ACCEPTED:
+            # Made while the policy classified it ``accepted``: it is no word on a server
+            # whose policy names a checked-in classification since.
+            raise ClassificationReviewError(
+                f"a draft from hints applies only while the project's policy classifies "
+                f"{server} 'accepted'"
+            )
         data = text.encode()
         try:
             proposed = revision_classification(data, server, source="the edited classification")
@@ -350,7 +408,8 @@ class ClassificationDesk:
         diff = {**changed_tools(current, proposed), "widenings": widened}
         now = self.clock.now()
         previous = self._binding(project, server)
-        acceptance = Acceptance(ACTOR, now, reason, draft, previous, diff)
+        actor = by.user if by is not None else ACTOR
+        acceptance = Acceptance(actor, now, reason, draft, previous, diff)
         try:
             revision = cast(
                 str, self.store.accept_classification(project, server, data, acceptance).revision
@@ -367,8 +426,9 @@ class ClassificationDesk:
             "widenings": widened,
             "widening_reasons": reasons,
             "diff": diff,
-            "actor": ACTOR,
+            "actor": actor,
             "operation_id": operation_id,
+            **({"sub": by.sub} if by is not None and by.sub is not None else {}),
         }
         try:
             self.permissions.record_acceptance(CLASSIFICATION_ACCEPTED, payload)
@@ -384,7 +444,13 @@ class ClassificationDesk:
         )
 
     def _accept_drift(
-        self, project: str, server: str, reason: str, operation_id: str, shown: list[str]
+        self,
+        project: str,
+        server: str,
+        reason: str,
+        operation_id: str,
+        shown: list[str],
+        by: AnsweredBy | None = None,
     ) -> DriftAccepted:
         _, entry = self._server(project, server)
         current = self._current(project, server, entry)
@@ -409,8 +475,9 @@ class ClassificationDesk:
             "listing": seen.listing,
             "listings": unaccepted,
             "reason": reason,
-            "actor": ACTOR,
+            "actor": by.user if by is not None else ACTOR,
             "operation_id": operation_id,
+            **({"sub": by.sub} if by is not None and by.sub is not None else {}),
         }
         self.permissions.record_acceptance(ACCEPTED_RECORD, payload)
         return DriftAccepted(accepted_at=now)
@@ -424,7 +491,7 @@ class ClassificationDesk:
         hold, never end one: one whose listing the project accepted while another drift of
         the server holds it is refused. At most ``MAX_REPORTS`` a minute per caller, project
         and server, for runs and for checks apart. Blocking."""
-        _, entry = self._server(report.project_id, report.server)
+        loaded, entry = self._server(report.project_id, report.server)
         seen = {
             tool.name: ListedTool(tool.name, tool.digest, EffectClass(tool.hint))
             for tool in report.tools
@@ -467,7 +534,7 @@ class ClassificationDesk:
                 {**subject, "pin": pin, "listing": report.listing, "drifted": drift is not None},
                 kind=LISTING_REPORTED_RECORD,
             )
-            self.kept.put(report, drift is not None, self.clock.now())
+            self.kept.put(report, drift is not None, self.clock.now(), loaded.digest)
         return ListingReported(drifted=drift is not None, record=seq)
 
     def listings(self, project: str) -> list[ReportedListing]:
@@ -803,6 +870,7 @@ class ClassificationDesk:
                     widening_reasons=reasons.get(name, [])[:16],
                 )
             )
+        hinted = draft.about.get("source") == "hints"
         return ClassificationDraft(
             draft=draft.draft,
             server=server,
@@ -810,6 +878,9 @@ class ClassificationDesk:
             model=draft.model,
             yaml=draft.data.decode("utf-8", "replace"),
             tools=tools,
+            source="hints" if hinted else "model",
+            listing=_about(DraftListing, draft.about.get("listing")) if hinted else None,
+            requested_by=_about(AnsweredBy, draft.about.get("requested_by")) if hinted else None,
         )
 
 
@@ -886,6 +957,16 @@ def project_policy(environments: Environments, project: str) -> LoadedPolicy | N
         return environments.store.policy(revision) if revision is not None else None
     except StoreError as exc:
         raise PermissionStoreError(str(exc)) from exc
+
+
+def _about[T: BaseModel](model: type[T], value: object) -> T | None:
+    """A draft's sidecar value as ``model``, or None when it is not one: the sidecar is the
+    worker's own, and a value that no longer reads shows as none rather than hiding the
+    draft."""
+    try:
+        return model.model_validate(value) if value is not None else None
+    except ValidationError:
+        return None
 
 
 def _check_tools(

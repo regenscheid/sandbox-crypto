@@ -14,6 +14,7 @@ from aiohttp.test_utils import TestClient
 
 from sandbox_science.contracts import ErrorKind
 from sandbox_science.contracts.classifications import ClassificationAcceptance, DriftAcceptance
+from sandbox_science.contracts.permission_requests import AnsweredBy
 from sandbox_science.orchestrator.worker_client import (
     ClassificationExport,
     WorkerAPIError,
@@ -110,6 +111,8 @@ class FakeClassifications:
         self.refusal: WorkerAPIError | None = None
         self.records: list[Any] = [_in_force("papers"), _in_force("web"), _in_force("elsewhere")]
         self.receipts: dict[str, tuple[tuple[object, ...], object]] = {}
+        self.asked_by: list[AnsweredBy | None] = []
+        """Who each acceptance and draft names, as the workspace relays them (MC-43)."""
 
     def _check(self) -> None:
         if self.refusal is not None:
@@ -141,8 +144,11 @@ class FakeClassifications:
             }
         ]
 
-    async def make_classification_draft(self, project_id: str, server: str) -> object:
+    async def make_classification_draft(
+        self, project_id: str, server: str, by: AnsweredBy | None = None
+    ) -> object:
         self.calls.append(("draft", project_id, server))
+        self.asked_by.append(by)
         self._check()
         drafts = await self.classification_drafts(project_id, server)
         return cast(list[object], drafts)[0]
@@ -171,6 +177,7 @@ class FakeClassifications:
             acceptance.operation_id,
         )
         self.calls.append(request)
+        self.asked_by.append(acceptance.by)
         self._check()
         answer = {
             "revision": REVISION,
@@ -190,6 +197,7 @@ class FakeClassifications:
             acceptance.operation_id,
         )
         self.calls.append(request)
+        self.asked_by.append(acceptance.by)
         self._check()
         return self._once(
             acceptance.operation_id, request[:-1], {"accepted_at": "2026-10-25T10:05:00Z"}
@@ -473,6 +481,11 @@ async def test_with_an_admin_group_accepting_is_the_admins(
         response = await client.post(path, json=body, headers={**admin, **origin(client)})
         assert response.status == 200, await response.text()
     assert [call[0] for call in fake.calls][-2:] == ["accept", "drift"]
+    # Each names the admin who took it, which the worker records (MC-43, review note 5).
+    assert [(by.user, by.sub) if by else None for by in fake.asked_by] == [
+        ("authentik:carol", "sub-carol"),
+        ("authentik:carol", "sub-carol"),
+    ]
 
 
 async def test_without_an_admin_group_every_user_accepts(
@@ -589,3 +602,6 @@ async def test_a_draft_from_hints_is_an_admins_and_the_workers_to_make(
     found = await response.json()
     assert (found["project"], found["server"], found["draft"]) == ("p1", "papers", DRAFT)
     assert ("draft", "p1", "papers") in fake.calls
+    (by,) = fake.asked_by  # the admin who asked, which the worker keeps with the draft
+    assert by is not None
+    assert (by.user, by.sub) == ("authentik:carol", "sub-carol")

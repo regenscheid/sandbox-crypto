@@ -120,6 +120,7 @@ from sandbox_science.contracts.environment_claims import (
 from sandbox_science.contracts.mcp_traffic import WorkerMcpTraffic
 from sandbox_science.contracts.monitor import MonitorWindow, WorkerMonitor
 from sandbox_science.contracts.permission_requests import (
+    AnsweredBy,
     GrantWithdrawal,
     GrantWithdrawn,
     PermissionConfirmation,
@@ -709,14 +710,16 @@ class WorkerClient:
         )
         return list(found.root)
 
-    async def make_classification_draft(self, project_id: str, server: str) -> ClassificationDraft:
+    async def make_classification_draft(
+        self, project_id: str, server: str, by: AnsweredBy | None = None
+    ) -> ClassificationDraft:
         """Have the worker draft the project's server's classification from the latest
-        listing its client reported, from its hints alone (MC-32)."""
+        listing a check of it reported, from its hints alone (MC-32), as ``by`` asked."""
         return await self._call(
             "POST",
             f"/v1/classifications/{_server(server)}/drafts",
             ClassificationDraft,
-            DraftRequest(project=project_id, source="hints"),
+            DraftRequest(project=project_id, source="hints", by=by),
             max_bytes=MAX_CLASSIFICATION_DRAFTS_BYTES // MAX_DRAFTS,
         )
 

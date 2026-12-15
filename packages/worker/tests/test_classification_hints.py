@@ -66,8 +66,10 @@ ClientFactory = Callable[..., Awaitable[TestClient[Any, Any]]]
 
 
 class Api:
-    def __init__(self, client: TestClient[Any, Any], store: PolicyStore) -> None:
-        self.client, self.store = client, store
+    def __init__(
+        self, client: TestClient[Any, Any], store: PolicyStore, policies: dict[str, LoadedPolicy]
+    ) -> None:
+        self.client, self.store, self.policies = client, store, policies
         self.operations = 0
 
     async def post(
@@ -80,9 +82,12 @@ class Api:
         response = await self.client.get(path, headers=headers(who))
         return response.status, await response.json()
 
-    async def report(self, project: str = "p1", server: str = "papers") -> None:
-        """The project's client reports its listing of ``server``: the search tool hinted
-        read, the save tool hinted write, and a tool whose name no classification holds."""
+    async def report(
+        self, project: str = "p1", server: str = "papers", **scope: str
+    ) -> dict[str, Any]:
+        """The project's check or canary reports its listing of ``server`` (a run's with
+        ``scope``, its session and run): the search tool hinted read, the save tool hinted
+        write, and a tool whose name no classification holds."""
         hints = {SEARCH: "read", SAVE: "write", ODD: "read"}
         tools = [{"name": name, "digest": PINS[name], "hint": hint} for name, hint in hints.items()]
         body = {
@@ -90,18 +95,23 @@ class Api:
             "server": server,
             "tools": tools,
             "listing": pin_digest({tool["name"]: tool["digest"] for tool in tools}),
+            **scope,
         }
         status, found = await self.post("/v1/mcp-listings", body, "harness")
         assert status == 200, found
         assert found["drifted"] is (server == "crypto-research-mcp")  # papers has no pin
+        return body
 
-    async def accept(self, draft: str, text: str, project: str = "p1") -> tuple[int, Any]:
+    async def accept(
+        self, draft: str, text: str, project: str = "p1", **extra: object
+    ) -> tuple[int, Any]:
         self.operations += 1
         body = {
             "project": project,
             "operation_id": f"op-{self.operations}",
             "yaml": text,
             "reason": "Reviewed the hints.",
+            **extra,
         }
         return await self.post(f"/v1/classifications/papers/drafts/{draft}/accept", body)
 
@@ -143,7 +153,7 @@ async def api(aiohttp_client: ClientFactory, tmp_path: Path) -> AsyncIterator[Ap
         create_app(manager, POOL, environments, clients, classification_desk=desk)
     )
     try:
-        yield Api(client, store)
+        yield Api(client, store, policies)
     finally:
         permissions.close()
         events.close()
@@ -259,3 +269,66 @@ async def test_the_workspaces_worker_client_asks_for_a_hints_draft(api: Api) -> 
         with pytest.raises(WorkerAPIError) as refused:
             await other.make_classification_draft("p1", "papers")
     assert refused.value.status == 403
+
+
+CAROL = {"kind": "user", "user": "authentik:carol", "sub": "sub-carol"}
+
+
+async def test_a_hints_draft_is_made_from_a_checks_listing_under_the_policy_in_force(
+    api: Api,
+) -> None:
+    """Review L-2: the draft is made only from a listing a check or a canary reported, not
+    a run's, and only from one taken under the project's policy revision in force; the
+    draft says which listing, when, whose and under which revision it was taken, and who
+    asked for it, and the drafts listing says so too."""
+    body = {"project": "p1", "source": "hints", "by": CAROL}
+    await api.report(session="s1", run="20261026T120000000000Z-main-1")
+    status, refused = await api.post("/v1/classifications/papers/drafts", body)
+    assert (status, refused["error"]["kind"]) == (409, "conflict")
+    assert "a run's" in refused["error"]["message"]
+    checked = await api.report()
+    status, draft = await api.post("/v1/classifications/papers/drafts", body)
+    assert status == 201, draft
+    assert draft["source"] == "hints"
+    assert draft["requested_by"] == CAROL
+    listing = draft["listing"]
+    assert (listing["listing"], listing["scope"]) == (checked["listing"], "check")
+    assert listing["policy"] == api.policies["p1"].digest
+    assert listing["reported_at"] == "2026-10-25T12:00:00Z"
+    status, listed = await api.get("/v1/classifications/papers/drafts?project=p1")
+    assert (listed[0]["source"], listed[0]["listing"]) == ("hints", listing)
+    # A new policy revision: the listing taken under the last one drafts nothing.
+    api.policies["p1"] = api.store.add_policy(POLICY + b"    # a later revision\n")
+    status, refused = await api.post("/v1/classifications/papers/drafts", body)
+    assert (status, refused["error"]["kind"]) == (409, "conflict")
+    assert "policy revision in force" in refused["error"]["message"]
+    await api.report()
+    status, again = await api.post("/v1/classifications/papers/drafts", body)
+    assert status == 201, again
+
+
+async def test_a_hints_draft_is_accepted_only_while_its_server_awaits_and_names_who(
+    api: Api,
+) -> None:
+    """Review L-2 and note 5: a hints draft made while the policy classified the server
+    ``accepted`` is refused once the policy names a checked-in classification for it; and
+    an acceptance the workspace relays names the admin who made it, in the revision's
+    record and its event, where one with none names the workspace's one user."""
+    await api.report()
+    _, draft = await api.post(
+        "/v1/classifications/papers/drafts", {"project": "p1", "source": "hints"}
+    )
+    catalogued = POLICY.replace(
+        b"classification: accepted", b"classification: crypto-research-mcp", 1
+    )
+    original = api.policies["p1"]
+    api.policies["p1"] = api.store.add_policy(catalogued)
+    status, refused = await api.accept(draft["draft"], draft["yaml"])
+    assert (status, refused["error"]["kind"]) == (409, "conflict")
+    assert "applies only while" in refused["error"]["message"]
+    api.policies["p1"] = original
+    status, accepted = await api.accept(draft["draft"], draft["yaml"], by=CAROL)
+    assert status == 201, accepted
+    record = api.store.acceptance("p1", "papers", accepted["revision"])
+    assert record is not None
+    assert record.accepted_by == "authentik:carol"
