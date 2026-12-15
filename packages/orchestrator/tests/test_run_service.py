@@ -176,6 +176,29 @@ async def ended(harness: Harness, count: int = 1, *, timeout: float = 45) -> lis
     return records(harness)
 
 
+async def reconciled(harness: Harness, expected: dict[str, str], *, timeout: float = 30) -> None:
+    """Wait until the session's messages are in the states ``expected`` gives them, read
+    as ``ended`` reads: one store, kept open, a twentieth of a second apart.
+
+    What a run that ended left unanswered for its unfinished work is held by the service's
+    next look, whose reconciliation comes before it admits anything (RS-9), not by the
+    run's end. A look lets go of the ended run before it reconciles, so a test that stops
+    the service in between finds the message still queued, for the replacement's first
+    look to hold: a test waits for the hold while the service runs."""
+    store = ProjectStore(harness.state)
+    state = RunState(store.control)
+
+    def reached() -> bool:
+        return {m.message_id: m.state for m in state.messages(PROJECT, SESSION)} == expected
+
+    try:
+        await eventually(
+            reached, timeout=timeout, interval=0.05, describe=f"the messages to be {expected}"
+        )
+    finally:
+        store.close()
+
+
 def post(harness: Harness, message_id: str, text: str) -> None:
     runs(harness).post(PROJECT, SESSION, message_id, text, author="user")
 
@@ -934,6 +957,8 @@ async def test_a_run_that_stops_for_its_lost_lease_ends_and_backs_off(
         # The stopped event is written before the failure is counted.
         await eventually(lambda: service.failures == {(PROJECT, SESSION): 1})
         assert (PROJECT, SESSION) in service.waiting_until
+        # The run left its message queued; a look holds it for its interrupted work.
+        await reconciled(harness, {"m-1": "held"})
     stopped = [
         e.data for e in runs(harness).events(PROJECT, SESSION, lease.run) if e.kind == "stopped"
     ]
