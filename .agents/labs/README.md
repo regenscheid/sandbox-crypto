@@ -727,3 +727,35 @@ What it builds:
 ```
 
 [Report](f21-refresh-2026-12-15.md).
+
+## F22: stable placeholders across a provider update (2026-12-15)
+
+`f22_stable_placeholder.py` answers fixture F22 of [managed connectors](../../docs/specs/managed-connectors-and-skills.md)
+(MC-57, with the registrar refreshing OAuth tokens itself): whether a credential whose profile
+sets `stable_placeholder: true` keeps one placeholder in every process and across `provider
+update`, whether a running process's new connections carry the new value with no restart, what
+becomes of a long call in flight and an idle keep-alive that carried it, and whether updating one
+key of a two-key provider affects the other. It repeats an ordinary update for comparison. It
+reuses F21's harness, needs no other lab and no real credential, and pulls nothing.
+
+What it builds:
+- a marked `/var/tmp/ss-f22-*` root with its own `HOME`, XDG directories, ports, gateway (VM
+  driver) and transient units;
+- three endpointless profiles bound by the sandbox policy's `credential_binding`, as the
+  registrar's are: a stable bearer, an ordinary bearer, and two stable keys (`Authorization` and
+  `X-F22-Key`); two more profiles are linted only;
+- an HTTPS upstream that logs each request's `Authorization` and `X-F22-Key` values and the
+  moment the proxy closes a connection (REST and a minimal MCP server);
+- one sandbox from the local `sandbox-science/minimal` image, which is also the VM bootstrap image.
+
+`collect` also keeps the supervisor's own log from the VM driver's state, since `openshell logs`
+answers only about the last 2,000 lines.
+
+```bash
+.venv/bin/python -I .agents/labs/f22_stable_placeholder.py prepare     # prints LAB
+.venv/bin/python -I .agents/labs/f22_stable_placeholder.py up "$LAB"
+.venv/bin/python -I .agents/labs/f22_stable_placeholder.py run "$LAB"   # about 8 minutes
+.venv/bin/python -I .agents/labs/f22_stable_placeholder.py cleanup "$LAB"
+```
+
+[Report](f22-stable-placeholder-2026-12-15.md).
