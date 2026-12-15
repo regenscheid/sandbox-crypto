@@ -268,9 +268,10 @@ class Lab:
 
     @property
     def os_env(self) -> dict[str, str]:
-        """The whole environment of every OpenShell command and of the gateway: the lab's."""
+        """The whole environment of every OpenShell command and of the gateway: the lab's.
+        The VM driver finds mkfs.ext4 on PATH, so the system's sbin directories are on it."""
         return {
-            "PATH": f"{os_bin()}:/usr/local/bin:/usr/bin:/bin",
+            "PATH": f"{os_bin()}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
             "LANG": "C.UTF-8",
             "HOME": str(self.root / "home"),
             "XDG_CONFIG_HOME": str(self.root / "config"),
