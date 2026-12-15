@@ -26,6 +26,7 @@ of reach.
 from __future__ import annotations
 
 import hashlib
+import logging
 import re
 from collections.abc import Callable
 from typing import Annotated, Final, Literal, Protocol
@@ -47,6 +48,7 @@ from .sources import (
     shown_origin,
 )
 
+_log = logging.getLogger(__name__)
 MAX_RESULT: Final = 48 * 1024 * 1024
 """A fetch's result, at most, as the runtime manager reads it from the sandbox."""
 MAX_OBJECTS: Final = 4 * MAX_FILES + 2
@@ -54,6 +56,7 @@ WITHHELD: Final = "left out by the fetch: over 1 MiB, or withheld by its sandbox
 """Why a file the commit's tree names is not in the pack when its blob is not sent."""
 _MODE_BYTES: Final = 7
 """A tree entry's mode, at most: git writes six octal digits, ``40000`` five."""
+_OCTAL: Final = re.compile(rb"[0-7]{1,7}")
 _NAME_BYTES: Final = 255
 _PATH_CHARS: Final = 16 * 1024 * 1024
 """Characters of the paths a walk builds, at most: 4,096 files' paths of 1,024 bytes each,
@@ -98,6 +101,10 @@ def verified(
     except ControlError:
         raise
     except Exception as error:  # untrusted input: whatever fails, refuses it
+        # Said, so that a fault of control's own reading stays seen: its kind, and where
+        # it was at debug.
+        _log.warning("a fetch result could not be read: %s", type(error).__name__)
+        _log.debug("the failure reading a fetch result", exc_info=True)
         raise _refused(f"it cannot be read ({type(error).__name__})") from None
 
 
@@ -225,7 +232,11 @@ class _Walk:
                 raise _refused(f"a tree's entry has a name over {_NAME_BYTES} bytes")
             if nul + 1 + width > len(content):
                 raise _refused("a tree's entry cannot be read")
-            mode, name = content[at:space], content[space + 1 : nul].decode(errors="replace")
+            mode = content[at:space]
+            if not _OCTAL.fullmatch(mode):
+                # As git's own reading: octal digits alone, no sign, space or underscore.
+                raise _refused("a tree's entry has a mode git does not read")
+            name = content[space + 1 : nul].decode(errors="replace")
             oid = content[nul + 1 : nul + 1 + width].hex()
             at = nul + 1 + width
             if not name or "/" in name:
@@ -257,11 +268,8 @@ class _Walk:
 def _kind(mode: bytes) -> str:
     """An entry's kind by its mode, canonicalised as git reads one: any regular file's
     mode is a file's, executable when its owner may run it (``100664`` is ``100644``), and
-    a zero-padded ``040000`` is a tree's; a mode that is not octal is a special file."""
-    try:
-        value = int(mode, 8)
-    except ValueError:
-        return "special file"
+    a zero-padded ``040000`` is a tree's."""
+    value = int(mode, 8)  # octal digits alone (``_OCTAL``), which the walk checked
     return {
         0o040000: "tree",
         0o100000: "executable" if value & 0o100 else "file",

@@ -123,7 +123,8 @@ def _action(records: ManagedRecords, args: argparse.Namespace, actor: Actor) -> 
             return asdict(pins.unpin(records, actor, args.project, args.source))
         case "fetch-owner", _:
             hosts = frozenset(host.lower() for host in args.source_host)
-            return _shown(asyncio.run(owner.own(records, hosts, owner.runner(args))))
+            made = owner.own(records, hosts, owner.runner(args), budget=args.pass_budget)
+            return _shown(asyncio.run(made))
         case _:
             found, digest = declared.load(args.file)
             adopt = frozenset(args.adopt)
@@ -283,6 +284,12 @@ def add_parser(commands: Any) -> None:
     owning.add_argument("--api-key-file", type=Path)
     owning.add_argument("--metadata-model")
     owning.add_argument("--embedding-model")
+    owning.add_argument(
+        "--pass-budget",
+        type=int,
+        default=fetches.PASS_TOKENS,
+        help="tokens a fetch's pass may take by its estimate (MC-39)",
+    )
     applying = actions.add_parser("apply", parents=[common], help="apply a declarative file")
     applying.add_argument("file", type=Path)
     applying.add_argument("--dry-run", action="store_true", help="print the plan only")

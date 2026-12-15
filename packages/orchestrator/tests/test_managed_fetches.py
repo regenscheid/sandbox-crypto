@@ -604,9 +604,10 @@ def test_the_paths_a_walk_builds_are_bounded():
         )  # fmt: skip
 
 
-def test_any_failure_in_reading_a_result_refuses_it(tmp_path, monkeypatch):
+def test_any_failure_in_reading_a_result_refuses_it(tmp_path, monkeypatch, caplog):
     """Re-review HIGH: whatever fails in reading an untrusted result refuses it, so its
-    fetch fails, rather than being an error of control's listener."""
+    fetch fails, rather than being an error of control's listener; and it is logged by its
+    kind, so that a fault of control's own stays seen."""
     repo = _repo(tmp_path, PACK)
 
     def failing(*args: object) -> None:
@@ -615,6 +616,7 @@ def test_any_failure_in_reading_a_result_refuses_it(tmp_path, monkeypatch):
     monkeypatch.setattr(objects, "select", failing)
     with pytest.raises(ControlError, match=r"cannot be read \(ValueError\)"):
         verified(_result(repo), origin=str(repo), ref=None, root=None)
+    assert "a fetch result could not be read: ValueError" in caplog.text
 
 
 async def test_a_fetch_cancelled_while_its_pack_is_imported_keeps_nothing(
@@ -646,3 +648,60 @@ async def test_a_fetch_cancelled_while_its_pack_is_imported_keeps_nothing(
     (crypto,) = fetches.fetches(records, "crypto")
     assert (crypto.state, crypto.import_id) == ("failed", None)
     assert [found.source for found in SkillStore(records.control).imports()] == ["other"]
+
+
+async def test_a_fetch_cancelled_during_its_pass_keeps_no_import(tmp_path, records):
+    """Re-review L-f: the pass runs before the import, and the import and the fetch's end
+    are one transaction that finds the fetch still open, so a cancel while the pass runs
+    keeps no import a pin could name; what the pass cost is an event of the source."""
+    repo = _repo(tmp_path, PACK)
+    _source(records, repo, model_pass=True)
+    fetch = fetches.ask(records, ADMIN, "crypto").fetch
+
+    async def cancelled_meanwhile(skills: SkillStore, snap: Snapshot) -> dict[str, object]:
+        fetches.cancel(records, OPERATOR, "crypto")
+        return {"derived": {"alias": "main"}, "cost": 0.25}
+
+    with pytest.raises(ControlError, match="no import is kept"):
+        await fetches.complete(records, fetch, from_git(str(repo)), runner=cancelled_meanwhile)
+    assert SkillStore(records.control).imports() == []
+    (ended,) = fetches.fetches(records)
+    assert (ended.state, ended.import_id, ended.detail) == (
+        "failed", None, {"reason": "cancelled by cli:andy"},
+    )  # fmt: skip
+    (paid,) = [e for e in records.events(kind="source") if e.operation == "pass"]
+    assert paid.detail["fetch"] == fetch
+    assert cast(dict[str, object], paid.detail["pass"])["cost"] == 0.25
+
+
+def test_a_mode_git_does_not_read_refuses_the_result():
+    """Re-review L-g: a mode is octal digits alone, as git reads one: a sign, an underscore
+    or white space, which Python's own reading of a number takes, refuse the result."""
+    skill = SKILL.format("a").encode()
+    inner = b"100644 SKILL.md\0" + bytes.fromhex(_id("blob", skill))
+    for mode in (b"\t40000", b"+40000", b"4_0000", b"40000\n"):
+        top = mode + b" a\0" + bytes.fromhex(_id("tree", inner))
+        with pytest.raises(ControlError, match="mode git does not read"):
+            verified(
+                _crafted(("blob", skill), ("tree", inner), ("tree", top),
+                         commit_tree=_id("tree", top)),
+                origin="https://git.example.test/pack", ref=None, root=None,
+            )  # fmt: skip
+
+
+async def test_the_hosts_owner_takes_the_pass_budget_it_is_given(tmp_path, records, monkeypatch):
+    """Re-review notes: the pass's budget is the operator's setting, given to the host's
+    owner ([skills] pass_budget), not only the default."""
+    repo = _repo(tmp_path, PACK)
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", f"url.{repo.as_uri()}.insteadOf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "https://git.example.test/pack")
+    body = Source(kind="git", origin="https://git.example.test/pack", model_pass=True)
+    records.add(ADMIN, "source", "crypto", body)
+    fetches.ask(records, ADMIN, "crypto")
+
+    async def runner(skills: SkillStore, snap: Snapshot) -> dict[str, object]:
+        raise AssertionError("a pass past its budget is not run")
+
+    (done,) = await owner.own(records, frozenset({"git.example.test"}), runner, budget=10)
+    assert "past a fetch's 10" in cast(dict[str, str], done.detail["pass"])["refused"]

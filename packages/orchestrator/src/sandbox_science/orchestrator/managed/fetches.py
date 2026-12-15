@@ -23,14 +23,13 @@ import json
 import re
 import sqlite3
 from collections.abc import Awaitable, Callable
-from functools import partial
 from typing import Final, Literal, cast
 
 from sandbox_science.contracts.model import Contract
 from sandbox_science.orchestrator.control import ControlError
 from sandbox_science.orchestrator.control.errors import CONFLICT, INVALID_REQUEST, NOT_FOUND
 from sandbox_science.orchestrator.documents.models import Author
-from sandbox_science.orchestrator.skills import Fetched, SkillStore, Snapshot, snapshot
+from sandbox_science.orchestrator.skills import Fetched, Imported, SkillStore, Snapshot, snapshot
 from sandbox_science.orchestrator.skills.derive import ANSWER_TOKENS, messages
 from sandbox_science.orchestrator.skills.embeddings import EMBEDDED_BODY
 from sandbox_science.orchestrator.skills.objects import WITHHELD
@@ -180,39 +179,82 @@ async def complete(
     runner: PassRunner | None = None,
     budget: int = PASS_TOKENS,
 ) -> Fetch:
-    """End an open fetch with the pack its owner got: imported as ``skills import``
-    imports one (SK-6, SK-13), or failed with why, nothing kept; then the import's pass
-    within its budget when the source asks for it (MC-39). The import is kept before the
-    fetch ends, so an owner that stops between makes the same import again, unchanged."""
+    """End an open fetch with the pack its owner got: its pass first, within its budget,
+    when the source asks for it (MC-39), then the import, made as ``skills import`` makes
+    one (SK-6, SK-13), and the fetch's ending in one transaction, which keeps no import
+    once the fetch has ended otherwise, cancelled or its source removed; or failed with
+    why, nothing kept. An owner that stops before the end makes the fetch again."""
     found = await asyncio.to_thread(_open_fetch, records, fetch)
     skills = SkillStore(records.control)
     with records.control.read() as tx:
         source = store.row(tx.sql, "source", found.source)
+    passed: dict[str, object] | None = None
     try:
         if source is None or source.status != "active" or not isinstance(source.body, Source):
             raise ControlError(NOT_FOUND, f"source {found.source} was removed")
         snap = snapshot(fetched)
-        # The import is the asker's, as a skill import is its user's (SK-2).
-        author = Author(kind="user", user=found.actor.shown)
-        imported, same = await asyncio.to_thread(
-            partial(skills.add, found.source, snap, author, before=partial(_still_open, fetch))
+        if source.body.model_pass:
+            if runner is not None:
+                # The snapshot's files and skills, which its embeddings read: no import yet.
+                await asyncio.to_thread(skills.keep, snap)
+            passed = await _pass(skills, snap, runner, budget)
+        return await asyncio.to_thread(
+            _imported, records, found, fetched, snap, signed, passed, skills
         )
     except _EndedError:
-        raise  # cancelled, or its source removed, meanwhile: nothing was kept
+        if passed is not None:
+            await asyncio.to_thread(_said_pass, records, found, passed)
+        raise  # cancelled, or its source removed, meanwhile: no import was kept
     except ControlError as error:
         return await asyncio.to_thread(_ended, records, fetch, "failed", {"reason": error.message})
-    detail: dict[str, object] = {
-        "unchanged": same,
-        "license": imported.report.get("license"),
-        "signed": list(signed),
-    }
-    if withheld := sum(item["reason"] == WITHHELD for item in fetched.skipped):
-        detail["withheld"] = withheld
-    if source.body.model_pass:
-        detail["pass"] = await _pass(skills, snap, runner, budget)
-    return await asyncio.to_thread(
-        _ended, records, fetch, "done", detail, fetched.commit, imported.import_id
-    )
+
+
+def _imported(
+    records: store.ManagedRecords,
+    found: Fetch,
+    fetched: Fetched,
+    snap: Snapshot,
+    signed: tuple[str, ...],
+    passed: dict[str, object] | None,
+    skills: SkillStore,
+) -> Fetch:
+    """The import and the fetch's ending ``done``, in one transaction, once it is still
+    open; the import is the asker's, as a skill import is its user's (SK-2)."""
+    ended: list[Fetch] = []
+
+    def within(db: sqlite3.Connection, imported: Imported, same: bool) -> None:
+        _still_open(found.fetch, db)
+        detail: dict[str, object] = {
+            "unchanged": same,
+            "license": imported.report.get("license"),
+            "signed": list(signed),
+        }
+        if withheld := sum(item["reason"] == WITHHELD for item in fetched.skipped):
+            detail["withheld"] = withheld
+        if passed is not None:
+            detail["pass"] = passed
+        ended.append(
+            _end(db, found, "done", detail, commit=fetched.commit, import_id=imported.import_id)
+        )
+
+    author = Author(kind="user", user=found.actor.shown)
+    with store.held() as lines:
+        skills.add(found.source, snap, author, within=within)
+    store.emit(lines)
+    return ended[0]
+
+
+def _said_pass(records: store.ManagedRecords, found: Fetch, passed: dict[str, object]) -> None:
+    """A pass whose fetch ended while it ran: what it cost and derived is an event of the
+    source, since the fetch, which ended, keeps it no more (MC-43)."""
+    with store.held() as lines, records.control.write() as tx:
+        record = store.row(tx.sql, "source", found.source)
+        revision = 0 if record is None else record.revision
+        shown: dict[str, object] = {"fetch": found.fetch, "pass": passed}
+        if len(json.dumps(shown)) > _DETAIL:
+            shown["pass"] = {"omitted": "what the pass said is too large to keep"}
+        store.event(tx.sql, found.actor, "pass", "source", found.source, revision, revision, shown)
+    store.emit(lines)
 
 
 def fetches(
@@ -271,7 +313,7 @@ def _still_open(fetch: int, db: sqlite3.Connection) -> None:
     """In the import's own transaction: refuse it when the fetch ended meanwhile."""
     found = _fetch(db, fetch)
     if found.state not in OPEN:
-        raise _EndedError(CONFLICT, f"fetch {fetch} ended {found.state}: its import is not kept")
+        raise _EndedError(CONFLICT, f"fetch {fetch} ended {found.state}: no import is kept")
 
 
 def _open(db: sqlite3.Connection, source: str) -> int | None:

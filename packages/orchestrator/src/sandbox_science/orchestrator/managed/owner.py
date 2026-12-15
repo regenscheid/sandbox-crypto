@@ -46,14 +46,17 @@ def source_host(origin: Origin, schemes: tuple[str, ...] = ("https",)) -> str | 
 
 
 async def own(
-    records: ManagedRecords, hosts: frozenset[str], runner: fetches.PassRunner | None = None
+    records: ManagedRecords,
+    hosts: frozenset[str],
+    runner: fetches.PassRunner | None = None,
+    budget: int = fetches.PASS_TOKENS,
 ) -> list[fetches.Fetch]:
     """Make each open fetch whose source's host ``hosts`` lists, one at a time: the
     fetches that ended, and those that wait for their host."""
     made: list[fetches.Fetch] = []
     for pending in fetches.pending(records):
         try:
-            made.append(await _made(records, pending, hosts, runner))
+            made.append(await _made(records, pending, hosts, runner, budget))
         except ControlError as error:
             # Cancelled, or its source removed, while it was made: the others go on.
             _log.warning("fetch %d of %s: %s", pending.fetch, pending.source, error.message)
@@ -65,6 +68,7 @@ async def _made(
     pending: fetches.Pending,
     hosts: frozenset[str],
     runner: fetches.PassRunner | None,
+    budget: int,
 ) -> fetches.Fetch:
     host = source_host(pending.origin, ("https", "ssh"))
     if host is None or host not in hosts:
@@ -75,7 +79,7 @@ async def _made(
         fetched = await asyncio.to_thread(from_git, pending.origin, pending.ref, pending.path)
     except ControlError as error:
         return fetches.report(records, pending.fetch, "failed", error.message)
-    return await fetches.complete(records, pending.fetch, fetched, runner=runner)
+    return await fetches.complete(records, pending.fetch, fetched, runner=runner, budget=budget)
 
 
 def runner(args: argparse.Namespace) -> fetches.PassRunner | None:

@@ -179,91 +179,28 @@ class SkillStore:
         author: Author,
         *,
         derived: dict[str, Any] | None = None,
-        before: Callable[[sqlite3.Connection], None] | None = None,
+        within: Callable[[sqlite3.Connection, Imported, bool], None] | None = None,
     ) -> tuple[Imported, bool]:
         """Keep an import of ``source``; ``True`` when its latest import is already this
         one, from the same place at the same revision, and nothing was added. ``derived``
-        is what the import's model pass derived, for the report (SK-32). ``before`` is a
-        check made first in the import's own transaction, which keeps nothing if it fails,
-        as a managed fetch's that its fetch is still open."""
+        is what the import's model pass derived, for the report (SK-32). ``within`` runs in
+        the import's own transaction once it is made, which keeps nothing if it fails: a
+        managed fetch's check that it is still open, and its ending."""
         _source(source)
         got = snapshot.fetched
         if (source == BUILTIN) != (got.kind == BUILTIN):
             raise ControlError(INVALID_REQUEST, f"{BUILTIN!r} names the built-in skills only")
         with self.control.write() as tx:
-            db = tx.sql
-            if before is not None:
-                before(db)
-            latest = next(iter(_imports(db, source)), None)
-            here = (snapshot.sha256, got.kind, got.origin, got.ref, got.commit)
-            if latest is not None and here == (
-                latest.snapshot, latest.kind, latest.origin, latest.ref, latest.commit
-            ):  # fmt: skip
-                return latest, True
-            _keep(db, snapshot)
-            report: dict[str, Any] = {
-                "skills": [skill.name for skill in snapshot.skills],
-                "excluded": _capped(snapshot.excluded),
-                "skipped": _capped(got.skipped),
-            }
-            if got.default_branch is not None:
-                report["default_branch"] = got.default_branch
-            if got.kind != BUILTIN:
-                # Named, never a gate: packs stay in platform storage (MC-40, D30).
-                named = dict(zip(("file", "line"), got.license or (None, None), strict=True))
-                report["license"] = named
-            if links := broken_links(got.files):
-                # Relative links that name no file of the snapshot (SK-32).
-                report["broken_links"] = _capped(links)
-            if marked := hidden(got.files):
-                # Shown as code points wherever a run is given them (SK-14).
-                report["hidden_characters"] = _capped(marked)
-            warnings = list(got.warnings)
-            if latest is not None and latest.origin != got.origin:
-                warnings.append(f"{source} was imported before from {latest.origin}")
-            if warnings:
-                report["warnings"] = warnings[:REPORT_ITEMS]
-            if latest is not None:
-                report["changes"] = {"since": latest.import_id, **_changes(db, latest, snapshot)}
-            if derived is not None:
-                # The bindings a project sets only once its user approves them (SK-31).
-                given = cast(dict[str, str], derived.get("bindings", {}))
-                rows = db.execute("SELECT DISTINCT source FROM skill_imports").fetchall()
-                others = {allow.namespace(s) for (s,) in rows}
-                names, refused = allow.granted(source, None, others - {allow.namespace(source)})
-                held = [
-                    {"variable": variable, "path": path, "reason": why}
-                    for variable, path in sorted(given.items())
-                    if (why := allow.held(variable, source, names=names, refused=refused))
-                ]
-                report["derived"] = {**derived, "held": held} if held else derived
-            user, more = _user_set(db, source, {skill.name for skill in snapshot.skills})
-            if user:
-                report["user_set"] = user  # by project: what overrides the pass (SK-33)
-            if more:
-                report["user_set_more"] = more  # projects whose overrides did not fit
-            if source == BUILTIN:
-                # Each project's built-in skills that a pinned pack's of the same name
-                # leaves out of its runs (SK-4).
-                names = {skill.name for skill in snapshot.skills}
-                left = {
-                    project: found
-                    for (project,) in db.execute(
-                        "SELECT DISTINCT project FROM project_skill_pins WHERE source!=? "
-                        "ORDER BY project",
-                        (BUILTIN,),
-                    ).fetchall()
-                    if (found := _displaced(db, project, names))
-                }
-                if left:
-                    report["left_out"] = left
-            row = (*here[:3], got.ref, got.commit, got.archive_sha256, got.root)
-            cursor = db.execute(
-                "INSERT INTO skill_imports(snapshot,kind,origin,ref,commit_id,archive_sha256,"
-                "root,source,report,author,created) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                (*row, source, json.dumps(report), author.model_dump_json(), _now()),
-            )
-            return _imports(db, import_id=cast(int, cursor.lastrowid))[0], False
+            made = _add(tx.sql, source, snapshot, author, derived)
+            if within is not None:
+                within(tx.sql, *made)
+            return made
+
+    def keep(self, snapshot: Snapshot) -> None:
+        """Keep a snapshot's files and skills, which no import names yet: what a managed
+        fetch's pass reads before its import is made (MC-39)."""
+        with self.control.write() as tx:
+            _keep(tx.sql, snapshot)
 
     def imports(self, source: str | None = None) -> list[Imported]:
         """Every import, or ``source``'s, the latest first."""
@@ -721,6 +658,86 @@ class SkillStore:
             return []
         with self.control.read() as tx:
             return _pins(tx.sql, project)
+
+
+def _add(
+    db: sqlite3.Connection,
+    source: str,
+    snapshot: Snapshot,
+    author: Author,
+    derived: dict[str, Any] | None,
+) -> tuple[Imported, bool]:
+    """``SkillStore.add`` in the open change ``db``."""
+    got = snapshot.fetched
+    latest = next(iter(_imports(db, source)), None)
+    here = (snapshot.sha256, got.kind, got.origin, got.ref, got.commit)
+    if latest is not None and here == (
+        latest.snapshot, latest.kind, latest.origin, latest.ref, latest.commit
+    ):  # fmt: skip
+        return latest, True
+    _keep(db, snapshot)
+    report: dict[str, Any] = {
+        "skills": [skill.name for skill in snapshot.skills],
+        "excluded": _capped(snapshot.excluded),
+        "skipped": _capped(got.skipped),
+    }
+    if got.default_branch is not None:
+        report["default_branch"] = got.default_branch
+    if got.kind != BUILTIN:
+        # Named, never a gate: packs stay in platform storage (MC-40, D30).
+        named = dict(zip(("file", "line"), got.license or (None, None), strict=True))
+        report["license"] = named
+    if links := broken_links(got.files):
+        # Relative links that name no file of the snapshot (SK-32).
+        report["broken_links"] = _capped(links)
+    if marked := hidden(got.files):
+        # Shown as code points wherever a run is given them (SK-14).
+        report["hidden_characters"] = _capped(marked)
+    warnings = list(got.warnings)
+    if latest is not None and latest.origin != got.origin:
+        warnings.append(f"{source} was imported before from {latest.origin}")
+    if warnings:
+        report["warnings"] = warnings[:REPORT_ITEMS]
+    if latest is not None:
+        report["changes"] = {"since": latest.import_id, **_changes(db, latest, snapshot)}
+    if derived is not None:
+        # The bindings a project sets only once its user approves them (SK-31).
+        given = cast(dict[str, str], derived.get("bindings", {}))
+        rows = db.execute("SELECT DISTINCT source FROM skill_imports").fetchall()
+        others = {allow.namespace(s) for (s,) in rows}
+        names, refused = allow.granted(source, None, others - {allow.namespace(source)})
+        held = [
+            {"variable": variable, "path": path, "reason": why}
+            for variable, path in sorted(given.items())
+            if (why := allow.held(variable, source, names=names, refused=refused))
+        ]
+        report["derived"] = {**derived, "held": held} if held else derived
+    user, more = _user_set(db, source, {skill.name for skill in snapshot.skills})
+    if user:
+        report["user_set"] = user  # by project: what overrides the pass (SK-33)
+    if more:
+        report["user_set_more"] = more  # projects whose overrides did not fit
+    if source == BUILTIN:
+        # Each project's built-in skills that a pinned pack's of the same name
+        # leaves out of its runs (SK-4).
+        names = {skill.name for skill in snapshot.skills}
+        left = {
+            project: found
+            for (project,) in db.execute(
+                "SELECT DISTINCT project FROM project_skill_pins WHERE source!=? ORDER BY project",
+                (BUILTIN,),
+            ).fetchall()
+            if (found := _displaced(db, project, names))
+        }
+        if left:
+            report["left_out"] = left
+    row = (*here[:3], got.ref, got.commit, got.archive_sha256, got.root)
+    cursor = db.execute(
+        "INSERT INTO skill_imports(snapshot,kind,origin,ref,commit_id,archive_sha256,"
+        "root,source,report,author,created) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        (*row, source, json.dumps(report), author.model_dump_json(), _now()),
+    )
+    return _imports(db, import_id=cast(int, cursor.lastrowid))[0], False
 
 
 def pin_in(

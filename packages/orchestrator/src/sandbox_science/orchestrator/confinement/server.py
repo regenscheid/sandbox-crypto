@@ -49,6 +49,7 @@ from sandbox_science.orchestrator.harness import (
 from sandbox_science.orchestrator.jobstate import JobState
 from sandbox_science.orchestrator.managed import ManagedRecords, listener
 from sandbox_science.orchestrator.managed.declared import apply_at_start
+from sandbox_science.orchestrator.managed.fetches import PASS_TOKENS
 from sandbox_science.orchestrator.mathcheck import MathChecker
 from sandbox_science.orchestrator.mcp_canaries import (
     INTERVAL,
@@ -314,6 +315,9 @@ class ControlSettings(Contract):
     """The SHA-256 of the workspace's token for ``POST /mcp-check``, the user's "Check
     availability" of a ``direct`` server: one listing by the runtime's client, as a canary's
     (``list_mcp_tools``). Without it, or without ``direct``, the route answers 404."""
+    fetch_pass_budget: int = Field(default=PASS_TOKENS, ge=1, le=100_000_000)
+    """Tokens a managed fetch's import pass may take by its estimate (MC-39); the owner
+    accepted 100,000, near which its own packs sit, so a site may raise it."""
     managed_file: Path | None = None
     """The site's managed file, whose servers, connector projects and packs control applies
     as records at each start (docs/specs/managed-connectors-and-skills.md, MC-50); nothing
@@ -419,6 +423,7 @@ def _manager_app(
     connectors: ConnectorCredentials | None = None,
     hub: ConnectorHub | None = None,
     managed: ManagedRecords | None = None,
+    budget: int = PASS_TOKENS,
 ) -> web.Application:
     """The runtime manager's listener: health and credential issue, the runtime's and, on
     connector sandboxes, each connector project's and its unregister (CS-10), and the
@@ -520,7 +525,7 @@ def _manager_app(
         app.router.add_post("/connectors/credentials", issue_connector)
         app.router.add_post("/connectors/unregister", unregister_connector)
     if managed is not None:
-        listener.add_routes(app, managed, body_of)
+        listener.add_routes(app, managed, body_of, budget)
     return app
 
 
@@ -1019,7 +1024,14 @@ def create_app(settings: ControlSettings) -> web.Application:
         managed = ManagedRecords(ControlStore(control_path(settings.state_dir)))
         manager = web.AppRunner(
             _manager_app(
-                digest_file, lifecycle, credentials, health, connector_credentials, hub, managed
+                digest_file,
+                lifecycle,
+                credentials,
+                health,
+                connector_credentials,
+                hub,
+                managed,
+                settings.fetch_pass_budget,
             )
         )
 

@@ -37,8 +37,14 @@ class _State(Contract):
     reason: Annotated[str, StringConstraints(max_length=2000)] = ""
 
 
-def add_routes(app: web.Application, records: ManagedRecords, body_of: BodyOf) -> None:
-    """The fetches' routes, on the manager listener ``app``."""
+def add_routes(
+    app: web.Application,
+    records: ManagedRecords,
+    body_of: BodyOf,
+    budget: int = fetches.PASS_TOKENS,
+) -> None:
+    """The fetches' routes, on the manager listener ``app``; ``budget``, the tokens a
+    fetch's pass may take (MC-39), control's setting ``fetch_pass_budget``."""
 
     async def open_fetches(request: web.Request) -> web.Response:
         if isinstance(body := await body_of(request, 0), web.Response):
@@ -77,7 +83,7 @@ def add_routes(app: web.Application, records: ManagedRecords, body_of: BodyOf) -
             made = await asyncio.to_thread(fetches.report, records, fetch, "failed", error.message)
         else:
             try:
-                made = await fetches.complete(records, fetch, fetched, signed=signed)
+                made = await fetches.complete(records, fetch, fetched, signed=signed, budget=budget)
             except ControlError as error:
                 return _refused(409, error.message)
         return web.json_response(
