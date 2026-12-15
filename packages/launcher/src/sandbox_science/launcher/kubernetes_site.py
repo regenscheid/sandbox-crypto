@@ -651,11 +651,13 @@ def manager_settings(site: Site, bundle: BundleConfig) -> RuntimeManagerSettings
 
 
 def _manager_document(settings: RuntimeManagerSettings) -> dict[str, Any]:
-    """``runtime-manager.json`` as written: without ``[connectors]`` none of their keys, so
-    that the direct path's file is the one an earlier manager reads too."""
+    """``runtime-manager.json`` as written: without ``[connectors]`` none of their keys, and
+    without fetch sandboxes, which no site renders yet, no ``fetches``, so that the direct
+    path's file is the one an earlier manager reads too."""
     document = settings.model_dump(mode="json")
-    if document.get("connectors") is None:
-        document.pop("connectors", None)
+    for key in ("connectors", "fetches"):
+        if document.get(key) is None:
+            document.pop(key, None)
     mcp = document.get("mcp")
     for server in cast(dict[str, dict[str, Any]], mcp["servers"] if mcp else {}).values():
         if server.get("projects") is None:
