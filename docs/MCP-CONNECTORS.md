@@ -267,42 +267,48 @@ owners and control follow them, in place of `[mcp_direct]`, which is the first f
 - **Credentials** ([M3 as built](specs/managed-connectors-and-skills.md#m3-as-built)). A
   `headers` or `bearer` server's credential is entered once and stored only as an envelope
   sealed to the **registrar**'s public key (ECDH P-256, HKDF-SHA-256, AES-256-GCM), for
-  that server, write, provider and headers: the CLI seals in the operator's own process
-  (`managed credential set SERVER --from-file F` or `--from-env KEY=VARIABLE`, never an
-  argument; on a host a file's `credential_file` at `apply`), the web app in the browser
-  (lane M6, with `GET /api/v0/managed/key` and `POST
+  that server, write, provider and headers, and with the time it was sealed: the CLI seals
+  in the operator's own process (`managed credential set SERVER --from-file F` or
+  `--from-env KEY=VARIABLE`, never an argument; on a host a file's `credential_file` at
+  `apply`), the web app in the browser (lane M6, with `GET /api/v0/managed/key` and `POST
   /api/v0/managed/servers/{server}/credential`, an admin's, refused to everyone while the
   workspace has no admin group). An adopted provider is the operator's: only the CLI and a
   file give a server one, change it or drop it, or set the credential of a server that
-  adopts one, and a server the app adds gets `ss-mcp-<name>`. Control keeps the envelope
-  apart from the record and cannot open it; the record shows the key names, the state, who
-  set it and when, and why it failed or waits, never a value or an envelope. The
-  registrar, the runtime manager in Kubernetes and the launcher on a host, reads the
-  envelopes pending at each poll (`GET /managed/credentials`), opens each in a hardened
-  process of its own (`sealed_provider`, as `access_provider` is), creates the provider
+  adopts one, and a server the app adds gets `ss-mcp-<name>`; no provider the operator
+  names, and none a server adopts, is named `ss-mcp-…`. Control keeps the envelope apart
+  from the record and cannot open it; the record shows the key names, the state, who set
+  it and when, and why it failed or waits, never a value or an envelope. The registrar,
+  the runtime manager in Kubernetes and the launcher on a host, reads the envelopes
+  pending at each poll (`GET /managed/credentials`), opens each in a hardened process of
+  its own (`sealed_provider`, as `access_provider` is), creates the provider
   `ss-mcp-<name>` from a profile it generates for the server (each key in its header, no
   endpoint), or updates the existing one, and reports `applied` with the provider's
   revision, `failed` with why, or `waiting` with why it is not applied yet (the gateway
   away, an adopted provider not registered, a create or update that failed and is tried
-  again, three times at most); control clears the envelope at `applied` or `failed`. A
-  provider update closes every attached sandbox's connections (CS-31), so the registrar
-  has the owner attach again each connector that attaches the provider, whichever server
-  it serves. Setting a credential again is a rotation: the server stays served meanwhile,
-  and a running sandbox may keep using the old value (rotation is not revocation: revoke
-  upstream a value that must stop working). Removing a server, or withdrawing its
-  credential, clears what is pending, and the registrar deletes the server's
-  `ss-mcp-<name>` once no server uses it and no connector sandbox attaches it, even when
-  control never heard it was written; it deletes no other provider, whatever control
-  names, and an adopted provider is the operator's to delete. In Kubernetes `site` makes
-  the key pair in the site's `sealing_key` file at its first render and reads it there at
-  each later one (without it, a new pair at each render fails what is pending under the
-  old), its private half `sealing-key.json` in the manager's Secret alone; on a host the
-  launcher makes it once under `<state_dir>/sealing/`, mode 600, and itself reads only the
-  public half beside it. Control has the public half (`control.json`'s `sealing`), which
-  `managed key` prints. On a host control and the workspace run as the launcher's user and
-  can read the private half, so there sealing keeps values out of the store, its backups
-  and its logs, not out of a compromised control's reach. A bearer server's `scheme` is
-  sent as `<scheme> <placeholder>`.
+  again, three times at most); control clears the envelope at `applied` or `failed`. It
+  applies no envelope of a server sealed no later than the newest one it took for that
+  server, which it remembers on its own storage, so that a restored store of control's
+  puts no old value back; if that memory is lost, it takes nothing sealed before it began
+  it again, and those credentials are set again. A provider update closes every attached
+  sandbox's connections (CS-31), so the registrar has the owner attach again each
+  connector that attaches the provider, whichever server it serves. Setting a credential
+  again is a rotation: the server stays served meanwhile, and a running sandbox may keep
+  using the old value (rotation is not revocation: revoke upstream a value that must stop
+  working). A server the operator moves to another provider waits for its credential
+  there. Removing a server, or withdrawing its credential, clears what is pending, and the
+  registrar deletes the server's `ss-mcp-<name>` once it holds no value the server takes
+  and no connector sandbox attaches it, even when control never heard it was written; it
+  deletes no other provider, whatever control names, nor one whose profile the gateway's
+  listing does not name, and an adopted provider is the operator's to delete. In
+  Kubernetes `site` makes the key pair in the site's `sealing_key` file at its first
+  render and reads it there at each later one (without it, a new pair at each render fails
+  what is pending under the old), its private half `sealing-key.json` in the manager's
+  Secret alone; on a host the launcher makes it once under `<state_dir>/sealing/`, mode
+  600, and itself reads only the public half beside it. Control has the public half
+  (`control.json`'s `sealing`), which `managed key` prints. On a host control and the
+  workspace run as the launcher's user and can read the private half, so there sealing
+  keeps values out of the store, its backups and its logs, not out of a compromised
+  control's reach. A bearer server's `scheme` is sent as `<scheme> <placeholder>`.
 - **Reasons.** The owner registers, beside the servers its connector serves, why it left
   out each other server the records assign (`left_out`) and the policy revision it compiled
   against: `awaiting_policy` (not declared, at another URL, bound to another provider),
