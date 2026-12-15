@@ -17,6 +17,7 @@ import asyncio
 import json
 import re
 import sqlite3
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -45,7 +46,7 @@ from sandbox_science.orchestrator.projects import ProjectStore, run_name
 from sandbox_science.orchestrator.runstate import RunState
 from sandbox_science.orchestrator.runtree import RunTrees
 from sandbox_science.orchestrator.worker_client import WorkerAPIError
-from sandbox_science.testing import FakeClock
+from sandbox_science.testing import FakeClock, eventually
 
 from .control_versions import older_store
 from .loop_harness import AREA, PROJECT, SESSION, Harness, Reply, call, own
@@ -292,12 +293,19 @@ async def test_a_closed_tasks_jobs_are_cancelled_and_its_parents_keep_running(
 
     states: list[dict[str, str]] = []
 
-    async def jobs() -> dict[str, str]:
+    async def listed() -> dict[str, str]:
         async with WorkerClient(delegating.worker.url, TOKEN) as client:
             listing = await client.jobs(delegating.context())
-        found = {j.job.purpose: j.state.value for j in listing.jobs if j.job is not None}
+        return {j.job.purpose: j.state.value for j in listing.jobs if j.job is not None}
+
+    async def jobs() -> dict[str, str]:
+        found = await listed()
         states.append(found)
         return found
+
+    async def jobs_if(done: Callable[[dict[str, str]], bool]) -> dict[str, str] | None:
+        found = await listed()
+        return found if done(found) else None
 
     root = await delegating.run(
         "root",
@@ -315,9 +323,17 @@ async def test_a_closed_tasks_jobs_are_cancelled_and_its_parents_keep_running(
     assert delegation(delegating, identity).review == "accepted"
     # Returned and awaiting review: both jobs ran.
     assert states[0] == {"wait for parent": "running", "wait for child": "running"}
+    # Accepted: the child's job is cancelled before the parent's next turn. The worker
+    # ends it as its process exits, so the turn may see it still cancelling; it ends after.
     found = states[1]
-    assert found["wait for child"] in {s.value for s in TERMINAL_STATES}
+    ended = {s.value for s in TERMINAL_STATES}
+    assert found["wait for child"] in {*ended, "cancelling"}
     assert found["wait for parent"] == "running"
+    after = await eventually(
+        lambda: jobs_if(lambda found: found["wait for child"] in ended),
+        describe="the child's job ended",
+    )
+    assert after["wait for child"] == "cancelled"
     async with WorkerClient(delegating.worker.url, TOKEN) as client:
         listing = await client.jobs(delegating.context())
     (child_job,) = [
