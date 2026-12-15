@@ -1712,38 +1712,66 @@ the browser, under these limits.
   key names, state, who set it and when and when it was applied, and each project it is
   assigned to in its state there; the deployment's projects, whether each is a
   connector project, its open sessions and its connector; each source with its latest
-  five fetches, its latest twenty fetched revisions with their license lines, and the
-  projects that pin it, each pin with its owner; each record's revision and owner, with
-  the digest of its file's last apply; the removed records' last revisions; and the
-  import passes' tokens and cost over the fetches kept (MC-39). `GET …/events` pages the
-  events by kind, name, way and actor as shown (`ManagedRecords.events` gained those
-  filters and a `before`), each with whether undo reverses it now: a record's latest
-  change that has an inverse (`store.has_undo`), on a record the app may change, never
-  one that touches an adopted provider. `GET …/sources/{source}/revisions/{revision}` is
-  one fetched revision's import report. The writes are one route each, with the CLI's
-  verbs: a server's add, change, disable, restore and remove, a credential's withdrawal,
+  five fetches, its latest twenty fetched revisions (read so, by the store) with their
+  license lines and the origin and ref each was fetched from, flagged when that is not
+  the source's origin now, its host when a fetch owner fetches from it (an https or SSH
+  origin's alone, MC-35), and the projects that pin it, each pin with its owner; each
+  record's revision and owner, with the digest of its file's last apply; the removed
+  records' last revisions; and the import passes' tokens and cost, summed by the store
+  over the newest 1,000 fetches (MC-39). `GET …/events` pages the events by kind, name,
+  way and actor as shown (`ManagedRecords.events` gained those filters and a `before`),
+  each with whether the app's undo reverses it now: a record's latest change that has an
+  inverse (`store.has_undo`), on a record the app may change, that the store's undo would
+  not refuse the app (`store.undo_refusal`), and that makes no connector project or
+  assignment again in a project the deployment has not.
+  `GET …/sources/{source}/revisions/{revision}` is one fetched revision's import report.
+  The writes are one route each, with the CLI's verbs: a server's add, change, disable,
+  restore and remove, a credential's withdrawal,
   a connector project's add and remove, an assignment and its removal, a pin and an
   unpin, a source's add, change and remove, a fetch and its cancel, a detach and an undo.
-  Every one calls `require_admin` first, so that a member's write is a 403 that reads and
-  writes nothing, not even an event (the store's own refusal of an `app` actor who is not
-  an admin stays behind it); the withdrawal calls `require_credential_admin`, refused to
-  everyone without an admin group, as M3 left the setting. Each builds `Actor(way="app",
+  Every one calls `require_managed_admin` first, so that a member's write is a 403 that
+  reads and writes nothing, not even an event (the store's own refusal of an `app` actor
+  who is not an admin stays behind it); without an admin group it refuses every session
+  but the operator's login link (`Identity.login`, set where the session opens: one
+  Authentik's token opened is never the login link's), since every user Authentik admits
+  would be an admin then (D104 as amended); the withdrawal calls
+  `require_credential_admin`, refused to everyone without an admin group, the login link
+  included, as M3 left the setting. Each builds `Actor(way="app",
   name, sub, admin)` from the session the guard found, never from the body, and goes
   through the operations the CLI uses (`ManagedRecords`, `fetches`, `pins`), in the
   workspace's writer; the guard takes a write only with a session (its cookie, SameSite
   Strict, or the Authentik token its outpost adds) and the server's own `Origin`, which is
   the barrier against another site's page. A body is read within 16 KiB, strictly
   (`extra="forbid"`), and refused naming its fields and what is wrong with them, never
-  what they held; a path's name that no record could have is refused before anything is
-  read, with no event. The app sets a server's fields but its adopted provider and the
-  servers behind it, which a change keeps from the record as it reads it (MC-50; a
-  conflict, MC-3, if it moved since the admin read it), and adds git sources only.
+  what they held, nor a dictionary's key or a field the body made up (a value pasted as a
+  header's name would be said again), a record's own field name excepted; a path's name,
+  and a detach's, that no record could have is refused before anything is read, with no
+  event. The app sets a server's fields but its adopted provider and the servers behind
+  it, which a change keeps from the record as it reads it (MC-50; a conflict, MC-3, if it
+  moved since the admin read it), and adds git sources only. An undo is the store's
+  (`ManagedRecords.undo`), which refuses for everyone a removal that went with another
+  record's (`with`: a server's assignments and credential, whose undo would put them on a
+  server made again under the name), and refuses the app a change of a server's adopted
+  provider or of the servers behind it, and one that would leave an archive source; the
+  route refuses an undo that makes a connector project or an assignment again in a
+  project the deployment has not, as the routes that make them do. The app pins a
+  revision of a managed source alone (`pins.pinned`): one the records hold, have not
+  removed and can read, so that every pin it makes is one the Settings page shows; a
+  pack the CLI imported under a name no record holds is the CLI's to pin, and an unpin
+  takes any.
 - **Revisions** (MC-3): every write of a record names the revision it read; the
   overview's `removed` gives a tombstone's last revision, which a record made again
-  under its name names, as the store requires. Pins and fetches are not records and name
-  none: a fetch is one open at a time (MC-4), an undo is refused for a change that is no
-  longer its record's latest, and two admins' pins of one source in one project end with
-  the later one's.
+  under its name names, as the store requires. A form names the revision it opened with,
+  and so does each confirmation (`ConfirmAction`), never the page's latest, which the
+  page reads again every 30 seconds and after each change: a change another admin, the
+  CLI or a file made meanwhile is a 409 that changes nothing, its `details.revision` the
+  revision the record is at, and the page reads the records again, says that nothing was
+  saved, and offers the form with the record as it is now (or asks the confirmation
+  again). A credential's form is sealed for the server as it opened with it, and refuses
+  to seal once the page shows the server changed. Pins and fetches are not records and
+  name none: a fetch is one open at a time (MC-4), an undo is refused for a change that
+  is no longer its record's latest, and two admins' pins of one source in one project end
+  with the later one's.
 - **Control's status** (MC-15, MC-16): the workspace now reads each left-out server's
   `reason` and `approval` (the entry, the revision compared, the command) and the slots'
   `max`; the project's service list names the reason (`McpServiceView.reason`). Without
@@ -1755,8 +1783,11 @@ the browser, under these limits.
   HKDF-SHA-256 salted with the two points, AES-256-GCM with a random nonce and the
   associated data as Python makes it, keys in sorted order, `"scheme": null`, headers by
   code unit, `sealed_at` as `max(Date.now(), last + 1)`. The key's ID is computed from its
-  point, and a key whose served `id` disagrees, whose point is not on P-256, or whose
-  deployment is not the bound's is refused; a bound the registrar would refuse is refused
+  point, and a key whose served `id` disagrees or whose point is not on P-256 is refused.
+  The page knows no deployment of its own to check the key's against, so it seals for
+  the deployment the key names, and trusting the key is trusting the workspace that
+  serves it (the threat model's residual); the registrar opens only an envelope bound to
+  its own. A bound the registrar would refuse is refused
   before sealing, and so is a value that is not 1 to 8,192 characters (code points, as
   Python counts them), not printable by `/^(?:[^\p{C}\p{Z}]| )+$/u`, or past 32 KiB of
   JSON together, each refusal naming the key, never the value. **Interoperability** is
@@ -1766,15 +1797,22 @@ the browser, under these limits.
   of them byte for byte with WebCrypto, the pinned associated data among them; and the F1
   check below sealed a credential in Brave's WebCrypto, whose envelope Python's `unseal`
   opened for its server and refused for another.
-- **Where a value is in the browser**: in the password field and the form's state while
-  it is typed; when the form is sent it is copied into one object and the fields are
-  emptied, it is sealed, the plaintext's bytes are overwritten once encrypted and the
-  object emptied, whatever the outcome; Escape or Cancel removes the form with its state.
-  No draft store, `sessionStorage` or log holds it, and only the envelope is sent (a DOM
-  test and the browser check look for the value in every request, field and stored
-  item). JavaScript's strings cannot be wiped, so the typed copies wait for the garbage
-  collector; and `autocomplete="off"` is a hint, so a browser's password manager may still
-  offer to save the value.
+- **Where a value is in the browser**: in its field (`SecretField.svelte`) and the form's
+  state while it is typed. The field is a text field masked as it is typed
+  (`-webkit-text-security`), no password field, in no form, with `autocomplete="off"`
+  and the marks the common password managers read (`data-1p-ignore`, `data-lpignore`,
+  `data-bwignore`, `data-form-type="other"`), since browsers and password managers offer
+  to keep what is typed into a password field whatever `autocomplete` says; it has no
+  `maxlength`, so a pasted value is taken whole and one past 8,192 characters is refused
+  naming its key, never cut and sealed. When the form is sent the values are copied into
+  one object and the fields are emptied, they are sealed, the plaintext's bytes are
+  overwritten once encrypted and the object emptied, whatever the outcome; Escape or
+  Cancel removes the form with its state. No draft store, `sessionStorage` or log holds
+  it, and only the envelope is sent (a DOM test and the browser check look for the value
+  in every request, field and stored item). JavaScript's strings cannot be wiped, so the
+  typed copies wait for the garbage collector; a browser or password manager that
+  honours none of the marks may still offer to keep the value, and a browser that masks
+  no text shows it as it is typed.
 - **Settings → Connectors & skills** (`ManagedPage.svelte`, `#/settings/connectors`, in the
   sidebar's footer for every user, laid out as the project's Settings is, with its section
   links beside it): the summary line; server cards with every MC-46 fact and action, and
@@ -1783,11 +1821,20 @@ the browser, under these limits.
   projects table, each change asking first and naming the project; source cards, with
   Pin in a project and Unpin beside each pin, each naming its project; the
   pending approvals, a source waiting for its host among them with the helper policy's
-  command in words; and the activity with Undo. Forms and confirmations open beside their
-  button (`Popover`, `ConfirmAction`), never in a side panel. A member sees every control
-  disabled with the reason; without an admin group the page says every user is an admin
-  and that credentials are the operator's to set. A commit's word that it is signed is
-  shown as recorded, never verified, and no reason to trust a pack (M5).
+  command in words (its host through `visible()`; a source whose origin is no https or
+  SSH URL is fetched by no owner, which its card says, and waits for no approval), and,
+  while control's status is not read, that what the servers wait for is not known, never
+  that nothing waits; and the activity with Undo. Forms and confirmations open beside
+  their button (`Popover`, `ConfirmAction`), never in a side panel. A header's name or a
+  provider key that looks like a pasted value (`looksSecret`: 24 or more letters and
+  digits, both, with no dash) is said before the server is saved, and saved only when
+  asked again. A member sees every control disabled with the reason (`managedBlock`);
+  without an admin group the page says that only the operator's login link changes these
+  here, a user signed in through Authentik seeing them read-only with the reason, and
+  that credentials are the operator's to set. Each fetched revision shows the origin and
+  ref it was fetched from, flagged when another, on its card and in both pin pickers. A
+  commit's word that it is signed is shown as recorded, never verified, and no reason to
+  trust a pack (M5).
 - **The projects' pages** (MC-47, MC-48): the Connectors page opens with **Servers for
   this project** (`ProjectServers.svelte`), assigned servers in their states with what
   the operator must approve, Assign and Unassign, or the action that makes the project a
@@ -1809,12 +1856,23 @@ the browser, under these limits.
   reasons and approvals, the events' filters, pages and undo, a source fetched,
   cancelled, pinned and unpinned, names refused before any event, a body refused without
   repeating it, a project of another deployment, an adopted provider kept, and the
-  passes' usage. Vitest: the sealing's vectors and refusals, the states and their words,
-  the summary, the approvals and the YAML, and the pages in a DOM (a member's view, no
-  admin group, an admin's add and seal whose envelope the test opens, a file's record
-  until detached, the projects table, the project's servers, a hints draft, pin and
-  unpin). **F1 in the browser**: a throwaway workspace (a temporary state directory with
-  two projects, a test sealing key and a file's server) behind a local TLS proxy, with
+  passes' usage; after the review, every write refused to an Authentik user without an
+  admin group while the login link makes it, undo refused what the routes refuse, the
+  app's pin of a source no record holds or one removed, a value pasted as a header's
+  name never said again, a detach's bad name, and each revision's origin and a source's
+  host. The store's tests: a cascaded removal's undo, the app's undo of the operator's
+  fields and of an archive, the app's pins, the passes' usage summed by the store and the
+  latest imports read alone. Vitest: the sealing's vectors and refusals, the states and
+  their words, the summary, the approvals and the YAML, and the pages in a DOM (a
+  member's view, no admin group for the login link and for an Authentik user, an admin's
+  add and seal whose envelope the test opens, a file's record until detached, the
+  projects table, the project's servers, a hints draft, pin and unpin; and after the
+  review, an Edit form, a source's form, a confirmation and a credential's form each
+  naming the revision it opened with and offering the record as it is now, a pasted
+  value taken whole and refused past the bound, a header name that looks like a value,
+  approvals not known, and a revision from another origin). **F1 in the browser**: a
+  throwaway workspace (a temporary state directory with two projects, a test sealing key
+  and a file's server) behind a local TLS proxy, with
   login through forward auth from HS256 tokens minted with a synthetic secret, an admin
   group set; in headless Brave the admin added a server and sealed its credential (no
   request or field held the value, and Python opened the envelope), found the file's
