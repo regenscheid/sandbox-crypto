@@ -1017,6 +1017,35 @@ class Connectors(Model):
         return self
 
 
+FETCH_REQUESTS = KubernetesResources(cpu_millicores=100, memory_mib=256, ephemeral_storage_mib=256)
+"""A fetch sandbox's requests by default (docs/specs/managed-connectors-and-skills.md, MC-36)."""
+FETCH_LIMITS = KubernetesResources(cpu_millicores=1000, memory_mib=1024, ephemeral_storage_mib=512)
+"""A fetch sandbox's limits by default: git writes at most 64 MiB of a pack's one commit."""
+
+
+class Fetches(Model):
+    """Fetch sandboxes for the managed skill sources (opt-in,
+    docs/specs/managed-connectors-and-skills.md, MC-36): the runtime manager makes one for
+    each fetch from the image of the site's profile ``profile``, which must have git and
+    Python at ``/opt/sandbox-science/bin/python`` (``crypto-base`` has both, ``minimal`` no
+    git), under that profile's Kata class and node labels with these requests and limits,
+    mounting the fetches' claim, which the bundle renders beside the connectors' anchor
+    claims for the same OpenShell workspace. Needs ``[connectors]``: beside connector
+    sandboxes the manager binds no runtime sandbox, so its worker client may act for the
+    helper sandboxes' project too."""
+
+    profile: Annotated[str, StringConstraints(pattern=_PROJECT)]
+    requests: KubernetesResources = FETCH_REQUESTS
+    limits: KubernetesResources = FETCH_LIMITS
+
+    @model_validator(mode="after")
+    def bounded(self) -> Self:
+        for field in KubernetesResources.model_fields:
+            if getattr(self.requests, field) > getattr(self.limits, field):
+                raise _rule(f"fetches.requests.{field} exceeds its limit")
+        return self
+
+
 def anchor_digest(namespace: str, workspace: str, project: str) -> str:
     """The 10 hex digits that name a connector project's anchor claims: of the bundle's
     namespace, the OpenShell workspace and the project together, so that two instances
@@ -1050,6 +1079,9 @@ class BundleConfig(Model):
     """Absent, the agent runtime makes no MCP request."""
     connectors: Connectors | None = None
     """Absent, ``[mcp_direct]`` serves its one project on the direct path."""
+    fetches: Fetches | None = None
+    """Absent, the managed skill sources' fetches wait as asked: nothing in the cluster
+    makes them."""
     checkpoint: Checkpoint | None = None
     """Absent, no checkpoint Job can be rendered and the pool does not reach the store."""
     image_pull_secret: Name = "ghcr-pull"  # noqa: S105 - a Secret's name, not a value
@@ -1145,6 +1177,15 @@ class BundleConfig(Model):
                     "runtime_manager.volumes.openshell_workspace name the instance's one "
                     "OpenShell workspace"
                 )
+        return self
+
+    @model_validator(mode="after")
+    def fetches_beside_connectors(self) -> Self:
+        if self.fetches is not None and self.connectors is None:
+            raise _rule(
+                "[fetches] needs [connectors]: without them the manager's worker client binds "
+                "the runtime's sandbox, and the fetches' claim is the anchors' kind"
+            )
         return self
 
     def connector_projects(self) -> tuple[str, ...]:

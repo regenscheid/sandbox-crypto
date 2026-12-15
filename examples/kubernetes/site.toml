@@ -24,6 +24,9 @@ sessions = ["main"]
 # [skills]
 # embedding_model = "YOUR_EMBEDDING_ALIAS"
 # metadata_model = "YOUR_MODEL_ALIAS"
+# With the bundle's [fetches]: the hosts managed skill sources are fetched from, which the
+# site writes as the first helper policy (bootstrap/helpers.yaml).
+# source_hosts = ["github.com"]
 
 # The model gateway. https, or http to an in-cluster Service (*.svc, *.svc.<cluster_domain>),
 # whose key then crosses the Pod network unencrypted. The agent runtime reaches it from its

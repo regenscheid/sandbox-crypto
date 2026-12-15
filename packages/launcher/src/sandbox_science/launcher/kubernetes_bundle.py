@@ -71,6 +71,8 @@ CONNECTOR_PORT = 8445
 (docs/specs/connector-sandboxes.md, CS-9)."""
 ANCHOR = "anchor"
 """The infix of the connector sandboxes' anchor claims in the sandbox namespace."""
+FETCH = "fetch"
+"""The infix of the fetch sandboxes' claim in the sandbox namespace (MC-36)."""
 ANCHOR_PROJECT = "sandbox-science.io/connector-project"
 """The label naming the connector project an anchor claim is for, for the operator."""
 ANCHOR_NAMESPACE = "sandbox-science.io/connector-namespace"
@@ -618,6 +620,47 @@ def _anchor_suffixes(config: BundleConfig, project: str) -> tuple[str, str]:
     workspace = anchor.openshell_workspace if anchor is not None else ""
     digest = anchor_digest(config.namespace, workspace, project)
     return (f"{ANCHOR}-{digest}-a", f"{ANCHOR}-{digest}-b")
+
+
+def fetch_claim(config: BundleConfig) -> str:
+    """The fetch sandboxes' claim's name in the sandbox namespace, named as anchor claims are,
+    by the bundle's namespace and OpenShell workspace (MC-36)."""
+    connectors = config.connectors
+    anchor = connectors.anchor if connectors is not None else None
+    workspace = anchor.openshell_workspace if anchor is not None else ""
+    # ".fetches" is no project's name: a project's starts with a letter or a digit.
+    return f"{config.name}-{FETCH}-{anchor_digest(config.namespace, workspace, '.fetches')}"
+
+
+def _fetch_claim(config: BundleConfig) -> list[dict[str, object]]:
+    """With ``[fetches]``, the claim every fetch sandbox mounts read-only under ``/sandbox``,
+    so that OpenShell gives none a workspace claim of its own: one, since fetches are made one
+    at a time and a sandbox's deletion is confirmed before the next is made; in the sandbox
+    namespace, the anchors' size and class, labelled attachable for the instance's OpenShell
+    workspace. The runtime manager never creates or deletes it."""
+    connectors, sandboxes = config.connectors, config.sandboxes
+    anchor = connectors.anchor if connectors is not None else None
+    if config.fetches is None or anchor is None or sandboxes is None:
+        return []
+    spec: dict[str, object] = {
+        "accessModes": ["ReadWriteOnce"],
+        "volumeMode": "Filesystem",
+        "resources": {"requests": {"storage": anchor.size}},
+    }
+    if anchor.storage_class is not None:
+        spec["storageClassName"] = anchor.storage_class
+    suffix = fetch_claim(config).removeprefix(f"{config.name}-")
+    claim = _object(
+        config, "PersistentVolumeClaim", suffix, namespace=sandboxes.namespace, spec=spec
+    )
+    metadata = cast(dict[str, object], claim["metadata"])
+    metadata["labels"] = {
+        **cast(dict[str, str], metadata["labels"]),
+        ANCHOR_NAMESPACE: config.namespace,
+        ATTACHABLE: "true",
+        ATTACHABLE_WORKSPACE: anchor.openshell_workspace,
+    }
+    return [claim]
 
 
 def anchor_claims(config: BundleConfig) -> dict[str, tuple[str, str]]:
@@ -1515,6 +1558,7 @@ def render(config: BundleConfig) -> dict[str, object]:
             *((("connector", CONNECTOR_PORT),) if config.connectors is not None else ()),
         ),
         *_anchor_claims(config),
+        *_fetch_claim(config),
         _service(config, "pool", "worker", ("worker", 8100)),
         _service(config, "pool", "middleware", ("middleware", 50051)),
     ]

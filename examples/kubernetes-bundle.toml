@@ -210,6 +210,15 @@ scratch_mib = 512
 # openshell_workspace = "default"
 # storage_class = "YOUR_REPLICATED_CLASS"
 
+# Optional, off by default: fetch sandboxes for the managed skill sources
+# (docs/KUBERNETES-BUNDLE.md#fetch-sandboxes-opt-in). Needs [connectors]: the runtime manager
+# makes one sandbox for each fetch, from the image of the site's profile `profile`, which needs
+# git and Python (crypto-base has both), mounting one claim the bundle renders beside the anchor
+# claims. The hosts they may reach are the helper policy the site writes from its [skills]
+# source_hosts, which the operator stores (the site's README, step 3).
+# [fetches]
+# profile = "crypto-base"
+
 # Optional: workspace checkpoints by Job (D92, docs/KUBERNETES-BUNDLE.md#workspace-checkpoints).
 # Needs [sandboxes]. The bundle renders the Jobs' NetworkPolicy in the sandbox namespace and the
 # pool's egress to the store; `sandbox-science-kubernetes checkpoint` renders and runs each Job.

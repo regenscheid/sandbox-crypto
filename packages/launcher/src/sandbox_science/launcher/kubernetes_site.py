@@ -39,8 +39,9 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 from sandbox_science.contracts.openshell_version import OPENSHELL_VERSION
-from sandbox_science.policy import load_ceiling, load_policy
+from sandbox_science.policy import load_ceiling, load_policy, parse_policy
 from sandbox_science.policy.errors import PolicyLoadError
+from sandbox_science.policy.helpers import HELPERS, helper_hosts
 from sandbox_science.policy.openshell import load_targets
 
 from . import direct_mcp, toml
@@ -56,6 +57,7 @@ from .kubernetes_bundle import (
     RUNTIME_CREDENTIALS,
     anchor_claims,
     data_claim,
+    fetch_claim,
     volume_objects,
 )
 from .kubernetes_checkpoint import storage_settings
@@ -79,6 +81,7 @@ from .parts import worker_client
 from .runtime_manager.settings import (
     ManagerAnchor,
     ManagerConnectors,
+    ManagerFetches,
     ManagerMcp,
     ManagerVolumes,
     RuntimeManagerSettings,
@@ -434,7 +437,7 @@ def worker_settings(site: Site, bundle: BundleConfig, digests: dict[str, str]) -
                 digests[name],
                 # The manager's binds and reads for the direct path's one project, or each
                 # connector project.
-                list(_manager_projects(bundle))
+                [*_manager_projects(bundle), *((HELPERS,) if bundle.fetches is not None else ())]
                 if name == MANAGER_CLIENT and bundle.mcp_direct is not None
                 else projects,
                 # The manager only binds the runtime's sandbox: it makes no environment.
@@ -624,6 +627,7 @@ def manager_settings(site: Site, bundle: BundleConfig) -> RuntimeManagerSettings
         worker=link,
         mcp=mcp,
         connectors=connectors,
+        fetches=manager_fetches(site, bundle) if bundle.fetches is not None else None,
         volumes=volumes,
         control_url=f"{control}:{CONTROL_PORT}",
         manager_url=f"{control}:{MANAGER_PORT}",
@@ -704,6 +708,71 @@ def manager_connectors(site: Site, bundle: BundleConfig, url: str) -> ManagerCon
         placement=checked,
         anchor=ManagerAnchor(claims=anchor_claims(bundle)),
     )
+
+
+def manager_fetches(site: Site, bundle: BundleConfig) -> ManagerFetches:
+    """``runtime-manager.json``'s ``fetches`` (MC-36): the image of the site's profile
+    ``[fetches] profile``, its Kata class and node labels with the fetches' requests and
+    limits, the fetches' claim, and the pool ceiling and targets the helper policy is
+    compiled under, which the manager's Secret holds beside connector sandboxes."""
+    fetches = bundle.fetches
+    assert fetches is not None  # noqa: S101 - with [fetches]
+    profile = site.profiles.get(fetches.profile)
+    if profile is None:
+        raise BundleError(f"fetches.profile {fetches.profile} is not one of the site's profiles")
+    placement = profile.profile().model_copy(
+        update={"requests": fetches.requests, "limits": fetches.limits}
+    )
+    try:
+        checked = type(placement).model_validate(placement.model_dump())
+    except ValueError as exc:
+        raise BundleError(f"the fetch sandboxes' placement is invalid: {exc}") from None
+    return ManagerFetches(
+        image=profile.image,
+        placement=checked,
+        claim=fetch_claim(bundle),
+        ceiling_file=Path(PRIVATE, "agent-mcp-ceiling.yaml"),
+        targets_file=Path(PRIVATE, "agent-mcp-targets.yaml"),
+    )
+
+
+def helper_policy(site: Site) -> bytes:
+    """``bootstrap/helpers.yaml``: the deployment's first helper policy (MC-35), from the
+    site's ``[skills] source_hosts``: denying by default, and git upload-pack to those hosts
+    on 443 alone. The operator stores it with ``policy add --helpers``, which is the approval
+    (MC-13); a later revision is the operator's file. Checked as ``policy add`` checks it."""
+    hosts = site.skills.source_hosts
+    lines = [
+        "# SPDX-License-Identifier: MIT",
+        "# The helper policy: the hosts fetch sandboxes may reach for skill sources",
+        "# (docs/specs/managed-connectors-and-skills.md, MC-35), from the site's",
+        "# [skills] source_hosts. Store it with policy add --helpers (README, step 3).",
+        "apiVersion: sandbox-science/v0alpha1",
+        "kind: ProjectPolicy",
+        "metadata:",
+        "  name: helpers",
+        "defaults:",
+        "  action: deny",
+    ]
+    if hosts:
+        lines += [
+            "network:",
+            "  rules:",
+            "    - name: skill-sources",
+            "      operation: git",
+            "      action: allow",
+            "      match:",
+            f"        hosts: [{', '.join(hosts)}]",
+            "        git_service: upload-pack",
+            "        ports: [443]",
+        ]
+    text = "\n".join(lines) + "\n"
+    try:
+        found = helper_hosts(parse_policy(text.encode(), source="bootstrap/helpers.yaml"))
+    except PolicyLoadError as exc:
+        raise BundleError(f"[skills] source_hosts make no helper policy: {exc}") from None
+    assert found.sources == frozenset(hosts)  # noqa: S101 - as written above
+    return text.encode()
 
 
 def _check_inputs(site: Site, bundle: BundleConfig) -> dict[str, bytes]:
@@ -811,6 +880,16 @@ def _connector_notices(site: Site, bundle: BundleConfig) -> tuple[str, ...]:
             f"the runs of {', '.join(others)} have no connector tools: mcp_direct.projects does "
             "not name them (docs/KUBERNETES-BUNDLE.md#connector-sandboxes-opt-in)"
         )
+    if bundle.fetches is not None:
+        hosts = site.skills.source_hosts
+        found.append(
+            f"[fetches] fetches managed skill sources in sandboxes of the profile "
+            f"{bundle.fetches.profile}, from {', '.join(hosts)}, once bootstrap/helpers.yaml is "
+            "stored (README, step 3)"
+            if hosts
+            else "[fetches] without [skills] source_hosts: the helper policy lists no host, so "
+            "every managed skill source's fetch waits for its host"
+        )
     if bundle.runtime_manager.volumes is None:
         found.append(
             "[connectors] without [runtime_manager.volumes]: nothing would notice an OpenShell "
@@ -848,6 +927,7 @@ def plan(site: Site, bundle: BundleConfig) -> dict[str, bytes]:
         }
     if bundle.mcp_direct is not None and bundle.connectors is not None:
         check["control"][MANAGED_FILE] = site_document(site, bundle).encode()
+    helpers = helper_policy(site) if bundle.fetches is not None else None
     models = control_models(site.model, site.skills, site.runtime.revision)
     gateway = bundle.runtime_manager.openshell_gateway
     profile = _cli_tree(gateway, site.openshell.endpoint, manager_identity)
@@ -946,6 +1026,8 @@ def plan(site: Site, bundle: BundleConfig) -> dict[str, bytes]:
     files["gateway/middleware-ca.crt"] = authority.pem
     files[GATEWAY_VALUES] = _gateway_values(site, bundle).encode()
     files["bootstrap/policy.yaml"] = _read(site.worker_policy)
+    if helpers is not None:
+        files["bootstrap/helpers.yaml"] = helpers
     files.update({f"secrets/checkpoint-upload/{key}": value for key, value in upload.items()})
     files.update({f"secrets/checkpoint-restore/{key}": value for key, value in restore.items()})
     files.update(keeper_files(site, bundle))
@@ -1142,6 +1224,17 @@ def _readme(site: Site, bundle: BundleConfig) -> str:
         for project in site.projects
     )
     granted = " ".join(f"--project {project.id}" for project in site.projects)
+    helper_file, helper_step = (
+        (
+            "- `bootstrap/helpers.yaml`: the helper policy, the hosts fetch sandboxes may reach\n"
+            "  for skill sources (`[skills] source_hosts`), stored with `--helpers` below.\n",
+            f"kubectl -n {ns} exec -i deploy/{name}-pool -c worker -- sandbox-science-worker "
+            f"policy add \\\n  --settings {PRIVATE}/worker.toml --helpers /dev/stdin < "
+            "bootstrap/helpers.yaml\n",
+        )
+        if bundle.fetches is not None
+        else ("", "")
+    )
     fence = "```"
     plain = (
         f"- The model gateway is `{site.model.url}`: over `http` the manager's model key\n"
@@ -1253,7 +1346,7 @@ token, generate a new directory, replace every Secret and recreate the Pods.
 - `gateway/`: the CA the gateway must trust for the middleware, and the OpenShell
   chart's values that mount it and register the middleware.
 - `bootstrap/policy.yaml`: the project policy, granted to every project below.
-{checkpoints}
+{helper_file}{checkpoints}
 ## Steps
 
 1. `sh secrets.sh`, then render and apply the bundle (docs/KUBERNETES-PREP.md step 8).
@@ -1284,7 +1377,7 @@ kubectl -n {ns} rollout restart deploy/{name}-pool
 {fence}sh
 kubectl -n {ns} exec -i deploy/{name}-pool -c worker -- sandbox-science-worker policy add \\
   --settings {PRIVATE}/worker.toml {granted} /dev/stdin < bootstrap/policy.yaml
-{projects}{fence}
+{helper_step}{projects}{fence}
 
 ## TODO(operator)
 

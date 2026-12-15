@@ -32,13 +32,15 @@ from sandbox_science.launcher.kubernetes_config import (
     projected_files,
 )
 from sandbox_science.launcher.kubernetes_config import load as load_bundle
-from sandbox_science.launcher.kubernetes_site import plan, write
+from sandbox_science.launcher.kubernetes_site import plan, site_notices, write
 from sandbox_science.launcher.kubernetes_site_config import CACHE_ECOSYSTEMS, load
 from sandbox_science.launcher.runtime_manager import settings as manager_settings
 from sandbox_science.launcher.runtime_manager.fence import compile_egress
 from sandbox_science.orchestrator.confinement.server import ControlSettings
 from sandbox_science.package_cache.settings import Settings as CacheSettings
 from sandbox_science.package_cache.settings import load_settings as load_cache
+from sandbox_science.policy import parse_policy
+from sandbox_science.policy.helpers import helper_hosts
 from sandbox_science.policy.openshell import compile_orchestrator
 from sandbox_science.policy_middleware.settings import load_settings as load_middleware
 from sandbox_science.worker.settings import load_settings as load_worker
@@ -1666,3 +1668,105 @@ def test_connectors_for_a_project_the_site_lacks_are_refused(tmp_path):
     bundle.write_text(toml.dumps(document))
     with pytest.raises(BundleError, match="connector projects not of the site"):
         plan(*load(site_file(tmp_path, values)))
+
+
+# Fetch sandboxes (opt-in, docs/specs/managed-connectors-and-skills.md, MC-35, MC-36)
+
+
+def _fetching(tmp_path: Path, hosts: tuple[str, ...] = ("github.com",), **fetches: Any) -> Path:
+    """A site with connectors, ``[fetches]`` in its bundle, and ``hosts`` as its
+    ``[skills] source_hosts``."""
+    values = site_values(tmp_path, connectors=CONNECTORS)
+    bundle = {
+        **bundle_values(connectors=CONNECTORS),
+        "fetches": {"profile": "crypto-base", **fetches},
+    }
+    (tmp_path / "inputs" / "bundle.toml").write_text(toml.dumps(bundle))
+    values["skills"] = {**values["skills"], "source_hosts": list(hosts)}
+    return site_file(tmp_path, values)
+
+
+def test_fetches_give_the_manager_its_fetch_sandboxes_and_the_helper_policy_to_store(tmp_path):
+    """MC-35, MC-36: the manager gets the profile's image, its Kata class and node labels
+    with the fetches' sizes, the fetches' claim the bundle renders, and the ceiling and
+    targets; its worker client acts for the helper sandboxes' project too; and the site
+    writes the first helper policy from ``source_hosts``, with the command that stores it."""
+    output = tmp_path / "out"
+    write(output, plan(*load(_fetching(tmp_path, ("github.com", "codeberg.org")))))
+    secrets = output / "secrets"
+    manager = manager_settings.load(secrets / "runtime-manager/runtime-manager.json")
+    fetches = manager.fetches
+    assert fetches is not None
+    assert fetches.image == _image("crypto-base")
+    assert fetches.python == "/opt/sandbox-science/bin/python"
+    assert fetches.placement.runtime_class_name == "kata"
+    assert fetches.placement.node_selector == {
+        "test.example/compute-tier": "high",
+        "kubernetes.io/arch": "amd64",
+    }
+    assert fetches.placement.requests.model_dump() == {
+        "cpu_millicores": 100, "memory_mib": 256, "ephemeral_storage_mib": 256,
+    }  # fmt: skip
+    assert fetches.placement.limits.model_dump() == {
+        "cpu_millicores": 1000, "memory_mib": 1024, "ephemeral_storage_mib": 512,
+    }  # fmt: skip
+    assert (str(fetches.ceiling_file), str(fetches.targets_file)) == (
+        "/private/agent-mcp-ceiling.yaml",
+        "/private/agent-mcp-targets.yaml",
+    )
+    assert {"agent-mcp-ceiling.yaml", "agent-mcp-targets.yaml", "manager-worker.token"} <= {
+        path.name for path in (secrets / "runtime-manager").iterdir()
+    }
+    digest = hashlib.sha256(f"{NAMESPACE}\ndefault\n.fetches".encode()).hexdigest()[:10]
+    assert fetches.claim == f"{NAME}-fetch-{digest}"
+    worker = load_worker(secrets / "worker/worker.toml")
+    (client,) = [client for client in worker.clients if client.name == "manager"]
+    assert client.binding_only
+    assert client.projects == ("crypto", "ss-helpers")
+    # The bundle renders the one claim every fetch sandbox mounts, attachable for the
+    # instance's OpenShell workspace, beside the anchor claims.
+    items = cast(
+        list[dict[str, Any]], render(load_bundle(tmp_path / "inputs/bundle.toml"))["items"]
+    )
+    (claim,) = [item for item in items if item["metadata"]["name"] == fetches.claim]
+    assert claim["kind"] == "PersistentVolumeClaim"
+    assert claim["metadata"]["namespace"] == "openshell-sandboxes"
+    assert claim["metadata"]["labels"]["openshell.ai/sandbox-attachable"] == "true"
+    assert claim["metadata"]["labels"]["openshell.ai/sandbox-attachable-workspace"] == "default"
+    assert claim["spec"]["accessModes"] == ["ReadWriteOnce"]
+    # The helper policy is one policy add --helpers takes, and the README stores it.
+    text = (output / "bootstrap/helpers.yaml").read_bytes()
+    found = helper_hosts(parse_policy(text, source="helpers.yaml"))
+    assert (found.sources, found.auth) == (frozenset({"github.com", "codeberg.org"}), frozenset())
+    readme = (output / "README.md").read_text()
+    assert "--settings /private/worker.toml --helpers /dev/stdin < bootstrap/helpers.yaml" in readme
+    assert "`bootstrap/helpers.yaml`: the helper policy" in readme
+
+
+def test_a_site_with_fetches_and_no_source_host_says_every_fetch_waits(tmp_path):
+    site, bundle = load(_fetching(tmp_path, ()))
+    notices = site_notices(site, bundle)
+    assert any("every managed skill source's fetch waits" in notice for notice in notices)
+    output = tmp_path / "out"
+    write(output, plan(site, bundle))
+    found = helper_hosts(parse_policy((output / "bootstrap/helpers.yaml").read_bytes()))
+    assert found.sources == frozenset()
+
+
+def test_fetches_need_connectors_and_one_of_the_sites_profiles(tmp_path):
+    """Without connectors the manager's worker client would bind the runtime's sandbox, so
+    ``[fetches]`` needs them; its profile is one of the site's; and a site without
+    ``[fetches]`` writes no helper policy and gives the manager no fetches."""
+    bundle = {**bundle_values(direct=True), "fetches": {"profile": "crypto-base"}}
+    path = tmp_path / "bundle.toml"
+    path.write_text(toml.dumps(bundle))
+    with pytest.raises(BundleError, match=r"\[fetches\] needs \[connectors\]"):
+        load_bundle(path)
+    for directory in ("unknown", "plain"):
+        (tmp_path / directory).mkdir()
+    with pytest.raises(BundleError, match="not one of the site's profiles"):
+        plan(*load(_fetching(tmp_path / "unknown", profile="gpu")))
+    output = generate(tmp_path / "plain", connectors=CONNECTORS)
+    assert not (output / "bootstrap/helpers.yaml").exists()
+    manager = json.loads((output / "secrets/runtime-manager/runtime-manager.json").read_text())
+    assert "fetches" not in manager
