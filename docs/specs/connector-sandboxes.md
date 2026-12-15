@@ -612,8 +612,20 @@ no placeholder             record; mcp_request(relay)          revision) ─► 
   update stays right. A gateway refresh or `provider refresh rotate` of an OAuth credential
   closes the connections that carried it the same way, idle keep-alive ones too, while the
   running process's placeholder resolves the new token on its next connection, with no
-  restart: lane M7's quiet-moment rotation follows from it
-  ([managed connectors](managed-connectors-and-skills.md#m7-as-built), MC-57).* Rotation
+  restart: lane M7's quiet-moment refresh follows from it
+  ([managed connectors](managed-connectors-and-skills.md#m7-as-built), MC-57). Since the
+  owner's decision of 2026-12-15, lane M7's registrar refreshes an `oauth` server's token
+  itself and pushes it with `provider update` onto a credential with `stable_placeholder:
+  true`, which OpenShell documents as keeping one placeholder across value-only updates for
+  an external updater. Lab F22 (0.1.12, VM driver, 2026-12-15) found that it does: one
+  placeholder in every process across updates, a running process's next connections
+  carrying the new value from the sandbox's apply, with no restart and no attach again;
+  the connections that carried the old value close at the apply, as here, and `provider
+  update --wait` returns just after it; an update of one key leaves a provider's other keys
+  and their connections alone. An ordinary credential's running process keeps its old
+  value, and its connections that carry a superseded value close at every later change of
+  any provider in the sandbox, so the owner's attach again after an update of a static
+  credential stays right.* Rotation
   is not revocation inside OpenShell: a
   credential that must stop working is revoked upstream, or every sandbox it is attached to
   is replaced. `down` on a host and

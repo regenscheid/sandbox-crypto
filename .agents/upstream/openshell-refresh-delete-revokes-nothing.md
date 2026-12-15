@@ -4,7 +4,12 @@
 **Status.** Kept here, not filed upstream: filing is the user's call. Found on 2026-12-15 while
 building lane M7 of [managed connectors and skills](../../docs/specs/managed-connectors-and-skills.md#m7-as-built),
 by reading the OpenShell source at tag v0.1.12; not observed in a lab. A feature request more
-than a bug: the documentation does not promise revocation.
+than a bug: the documentation does not promise revocation. It no longer stands in lane M7's
+way: since the owner's decision of the same day, its registrar refreshes the token itself,
+holding the refresh token sealed, and revokes the grant at a disconnect (MC-57's option C),
+so it uses no gateway-managed refresh. It is kept because a revocation on `provider refresh
+delete` would still let a client that leaves refresh to the gateway, as lane M7 first did,
+end the grant it hands over.
 
 **Affects.** OpenShell v0.1.12. Paths below are relative to the OpenShell repository at that tag.
 

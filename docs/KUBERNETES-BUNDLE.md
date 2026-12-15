@@ -960,8 +960,9 @@ source_hosts = ["github.com"]
   48 MiB, deletes and unbinds the sandbox, and hands the result to control, which checks it
   against its commit before keeping anything. Public repositories only: no git credential
   reaches a fetch sandbox.
-- **An auth job** of a managed `oauth` server's connection (a discovery and registration, or
-  an attempt's exchange, [managed connectors](specs/managed-connectors-and-skills.md#m7-as-built))
+- **An auth job** of a managed `oauth` server's connection (a discovery and registration, an
+  attempt's exchange, a refresh of its access token or a revocation of its grant, [managed
+  connectors](specs/managed-connectors-and-skills.md#m7-as-built))
   is a sandbox `ss-auth-<10 hex>`, labelled `sandbox-science.io/project=ss-helpers` and
   `sandbox-science.io/auth=<job>`, made as a fetch's is, from the helper policy's auth rules
   narrowed to its auth hosts on 443, mounting the same claim, one helper sandbox at a time.
@@ -971,14 +972,17 @@ source_hosts = ["github.com"]
   helper policy lists a server's hosts its connection waits, `awaiting_auth_hosts`, naming
   the host. An authorization server's endpoints must be on its issuer's own host, and the
   auth hosts are the deployment's, not a server's: an authorization server on a listed host
-  may serve as any server's. The gateway itself reaches each server's token endpoint to
-  refresh, which is the OpenShell gateway's egress, the operator's outside this bundle
-  (MC-13).
+  may serve as any server's. The registrar refreshes each connection's token itself, from
+  an auth sandbox made before the quiet moment's pause, and pushes it with `provider update`
+  onto its stable placeholder; the gateway's own egress needs no token endpoint (MC-57's
+  option C, the owner's decision of 2026-12-15).
 - **Not run on a cluster yet** (lane M8, fixture F15): whether the gateway admits the fetch
   and auth sandboxes' labels, claim and narrowed policy under Kata, whether the profile's
   image runs the fetch program and the auth program, whether the policy middleware decides
-  their requests by the `ss-helpers` binding, and whether the gateway reaches a token
-  endpoint.
+  their requests by the `ss-helpers` binding, and whether a running connector takes the
+  registrar's `provider update` of its stable placeholder on the Kubernetes driver as lab
+  F22 found it does on the VM driver, with several connector sandboxes attached to one
+  provider.
 
 ## Job sandboxes and node drains
 
