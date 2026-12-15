@@ -42,7 +42,7 @@ from pydantic import Field, JsonValue, ValidationError, model_validator
 
 from sandbox_science.contracts import SYSTEM_CLOCK, Clock
 from sandbox_science.contracts.clock import wait_or_sleep
-from sandbox_science.contracts.managed_connectors import Reason, listed_apart
+from sandbox_science.contracts.managed_connectors import LISTED, Reason, listed_apart
 from sandbox_science.contracts.model import Contract, Identifier
 from sandbox_science.orchestrator.connectors import CONNECTION, ConnectorError
 from sandbox_science.orchestrator.continuity.records import Ownership
@@ -140,6 +140,11 @@ class ConnectorRegistration(Contract):
         """The servers its runs may be offered: those its connector holds, but for any held
         for listings only."""
         return tuple(server for server in self.servers if server not in self.left_out)
+
+    @property
+    def listed(self) -> frozenset[str]:
+        """The servers its connector holds for listings only, awaiting their classification."""
+        return frozenset(server for server, why in self.left_out.items() if why == LISTED)
 
     def presented(self, digest: bytes) -> bool:
         """Whether a connection that presented the token of SHA-256 ``digest`` holds this
@@ -283,6 +288,13 @@ class ConnectorHub:
                 # saw one (MC-43), at its first read of the owner's new registration.
                 self.observed(project, found.servers, found.left_out, found.policy)
         return found
+
+    def listed(self, project: str) -> frozenset[str]:
+        """The servers the project's last registration read held for listings only, kept
+        while it has none (its connector down, or being replaced), so that no run started
+        meanwhile is offered one (MC-31)."""
+        last = self._seen.get(project)
+        return last.listed if last is not None else frozenset()
 
     def current(self, project: str) -> Link | None:
         """The project's connection that takes new relays, once handshaken and current."""
@@ -630,7 +642,16 @@ class ConnectorHub:
             if self.current(project) is link:
                 break
             link.slots.release()
-        if server not in link.servers:
+        registration = self.registration(project)
+        if registration is not None and server in registration.listed:
+            # Held for listings only (MC-31): the canaries and the user's check list it, and
+            # no run's request goes out, whatever the run was offered while it was down.
+            link.slots.release()
+            raise ConnectorError(
+                LISTED, "the project's connector holds the server for listings only, awaiting "
+                "its classification; nothing was sent",
+            )  # fmt: skip
+        if server not in link.servers or registration is None or server not in registration.served:
             link.slots.release()
             raise ConnectorError(
                 "undeclared_server", "the project's connector serves no such server; nothing "

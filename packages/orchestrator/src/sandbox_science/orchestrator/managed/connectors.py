@@ -32,6 +32,7 @@ from sandbox_science.orchestrator.control import ControlError, ControlStore
 from sandbox_science.orchestrator.documents import DocumentStore
 from sandbox_science.policy.effects import ACCEPTED
 
+from .approvals import listed
 from .records import Server
 from .store import UNREADABLE, ManagedRecords
 
@@ -59,6 +60,10 @@ class View:
     held_in: dict[str, dict[str, Reason]] = field(default_factory=dict[str, dict[str, Reason]])
     """Each project's servers held back for it alone: one whose assignment to it no longer
     reads, ``invalid_record``, served to no project by that assignment."""
+    listed: dict[str, frozenset[str]] = field(default_factory=dict[str, frozenset[str]])
+    """Each project's servers control last saw its connector hold for listings only, awaiting
+    their classification (MC-31; ``approvals``): offered to no run while the project's
+    registration is missing."""
 
     def reason(self, project: str, server: str) -> Reason | None:
         """Why the records hold ``server`` back from ``project``, or None."""
@@ -82,6 +87,7 @@ def view(control: ControlStore, deployment: Collection[str]) -> View:
             "SELECT coalesce(max(event_id), 0) FROM managed_events WHERE outcome='done' "
             "AND way!='owner'"
         ).fetchone()
+        seen = listed(tx.sql)
     live = [record for record in found if record.status == "active"]
     invalid = tuple(f"{r.kind} {r.name}" for r in live if r.state == UNREADABLE)
     broken = {r.name for r in live if r.kind == "server" and r.state == UNREADABLE}
@@ -147,7 +153,8 @@ def view(control: ControlStore, deployment: Collection[str]) -> View:
                 about[f"{name}/{behind}"] = said.about
             keys[f"{name}/{behind}"] = said.index
     shown = None if all(keys.values()) else tuple(sorted(k for k, v in keys.items() if v))
-    return View(served, assigned, held, servers, about, shown, outside, invalid, held_in)
+    known = {project: seen[project] for project in assigned if project in seen}
+    return View(served, assigned, held, servers, about, shown, outside, invalid, held_in, known)
 
 
 def entry(name: str, server: Server) -> dict[str, JsonValue]:

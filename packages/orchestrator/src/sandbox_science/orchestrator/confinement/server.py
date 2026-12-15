@@ -647,6 +647,8 @@ def create_app(settings: ControlSettings) -> web.Application:
         service: RunService | None = None
         selection: Selection | None = None
         hello = False
+        listed: frozenset[str] = frozenset()
+        """On the direct path, the servers the runtime's client holds for listings only."""
         try:
             projects = ProjectStore(settings.state_dir)
             documents = DocumentStore(store_path(settings.state_dir), producer="harness")
@@ -658,7 +660,7 @@ def create_app(settings: ControlSettings) -> web.Application:
             ) as worker:
 
                 async def handle(kind: Capability, value: JsonValue) -> JsonValue:
-                    nonlocal hello
+                    nonlocal hello, listed
                     # Rotation revokes established connections as well as new handshakes.
                     current = hashlib.sha256(
                         private_token(settings.runtime_token_file).encode()
@@ -673,6 +675,8 @@ def create_app(settings: ControlSettings) -> web.Application:
                         # The adapters the runtime chose from the gateway (CM-41), before
                         # any caller's profile is read.
                         gateway.adopt(request.apis)
+                        # Its word only narrows what runs are offered (MC-31).
+                        listed = frozenset(request.listed)
                         hello = True
                         lifecycle.handshaken = True
                         runtime_seen.set()
@@ -785,6 +789,7 @@ def create_app(settings: ControlSettings) -> web.Application:
                         WorkerToolClasses(
                             worker, direct.project, ControlGrants(documents, direct.project)
                         ),
+                        lambda: listed,
                     )
                 metadata = (
                     Metadata(

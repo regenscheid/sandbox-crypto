@@ -146,14 +146,21 @@ class ConnectorAccess:
         """The servers a run of ``project`` is offered, or None when it gets none: those the
         records give its owner, narrowed to the ones its registration names, if it has one."""
         found = self.managed()
-        named = found.served.projects.get(project) if found is not None else None
-        if named is None or project not in self.hub.projects:
+        if found is None or project not in self.hub.projects:
+            return None
+        named = found.served.projects.get(project)
+        if named is None:
             return None
         registration = self.hub.registration(project)
-        # Not registered: its connector is down, not left out, and its own servers wait for
-        # it (CS-34). One its connector holds for listings only is not offered (MC-31).
         if registration is not None:
+            # One its connector holds for listings only is not offered (MC-31).
             named = tuple(server for server in named if server in registration.served)
+        else:
+            # Not registered: its connector is down, not left out, and its own servers wait
+            # for it (CS-34), but for any its last registration, or control's observations of
+            # one before a restart, held for listings only (MC-31).
+            listed = self.hub.listed(project) | found.listed.get(project, frozenset[str]())
+            named = tuple(server for server in named if server not in listed)
         return named or None
 
     def offer(self, project: str) -> McpOffer | None:
@@ -209,4 +216,9 @@ class ConnectorAccess:
         return self._reasons(project) == {"awaiting_slot"}
 
     def _listed(self, project: str) -> bool:
-        return LISTED in self._reasons(project)
+        if LISTED in self._reasons(project):
+            return True
+        found = self.managed()
+        down = project in self.hub.projects and self.hub.registration(project) is None
+        known = found.listed.get(project, frozenset[str]()) if found is not None else None
+        return down and bool(self.hub.listed(project) | (known or frozenset[str]()))

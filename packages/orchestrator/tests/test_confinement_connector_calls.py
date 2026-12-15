@@ -12,7 +12,7 @@ import contextlib
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import pytest
 import pytest_asyncio
@@ -340,3 +340,60 @@ def test_control_refuses_the_retired_proxy_settings(tmp_path: Any) -> None:
     proxy = {"url": "http://127.0.0.1:2", "token_file": str(tmp_path / "t"), "project": "crypto"}
     with pytest.raises(ValidationError, match="proxy"):
         ControlSettings.model_validate({**base, "direct": direct, "proxy": proxy})
+
+
+async def test_a_server_held_for_listings_only_takes_no_runs_request() -> None:
+    """Review M-2 (MC-31): a server the client's settings hold for listings only, awaiting
+    its classification, takes no run's request, a listing or a call, whatever control
+    relayed: nothing is sent, so nothing the server says reaches a run. Its canaries' and
+    the user's check's listings are another path (``RuntimeListings``)."""
+    from sandbox_science.orchestrator.confinement.wire import McpRequest
+
+    runtime = RuntimeConnectorCalls(
+        DirectSettings(
+            project="crypto",
+            servers={SERVER: DirectServerSettings(url="https://127.0.0.1:9/mcp", listed=True)},
+        ),
+        cast(Channel, None),
+    )
+    asks: tuple[tuple[Literal["tools/list", "tools/call"], dict[str, Any]], ...] = (
+        ("tools/list", {}),
+        ("tools/call", {"name": "x", "arguments": {}}),
+    )
+    for method, params in asks:
+        asked = McpRequest(
+            attempt="cap-" + "a" * 48, server=SERVER, method=method, params=params, session="s"
+        )
+        answer = await runtime.request(payload(asked))
+        assert isinstance(answer, dict)
+        assert cast(dict[str, Any], answer["failure"])["kind"] == "awaiting_classification"
+
+
+def test_the_direct_path_offers_no_run_a_server_held_for_listings_only() -> None:
+    """Review M-2 on the direct path: the runtime's handshake names the servers its client
+    holds for listings only (``Hello.listed``, from its settings), and control's access
+    offers a run of the project none of them; with none other, no connector at all, told
+    why. Its word only narrows: a server its handshake does not name is offered as
+    configured."""
+    from sandbox_science.orchestrator.confinement.wire import Hello
+    from sandbox_science.orchestrator.harness import McpAccess
+
+    settings = DirectSettings(
+        project="crypto",
+        servers={
+            SERVER: DirectServerSettings(url="https://127.0.0.1:9/mcp", listed=True),
+            "papers": DirectServerSettings(url="https://127.0.0.1:9/papers"),
+        },
+    )
+    hello = Hello(image_revision="a" * 40, listed=settings.listed)
+    assert hello.listed == (SERVER,)
+    held: frozenset[str] = frozenset(hello.listed)
+    access = McpAccess(cast(Any, None), (SERVER, "papers"), "crypto", listed=lambda: held)
+    offer = access.offer("crypto")
+    assert offer is not None
+    assert offer.servers == ("papers",)
+    assert access.withheld("crypto") is None
+    alone = McpAccess(cast(Any, None), (SERVER,), "crypto", listed=lambda: held)
+    assert alone.offer("crypto") is None
+    assert alone.withheld("crypto") == {"offered": False, "reason": "awaiting_classification"}
+    assert McpAccess(cast(Any, None), (SERVER,), "crypto").offer("crypto") is not None

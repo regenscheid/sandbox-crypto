@@ -1914,3 +1914,39 @@ def test_a_connector_whose_control_connection_ends_says_so_in_one_line(
     said = capsys.readouterr().err
     assert f"connector stopped: {error}" in said
     assert "Traceback" not in said
+
+
+async def test_the_hub_relays_no_runs_request_for_a_server_held_for_listings_only(
+    control: Control,
+) -> None:
+    """Review M-2 (MC-31): a run offered a server while its project's registration was
+    missing (CS-34), which the registration then holds for listings only, gets no relay of
+    it, a listing or a call: the hub refuses it before anything is sent, saying why, as it
+    refuses a server the connector does not hold. The canaries and the user's check list it
+    as before."""
+    path = control.files["crypto"]
+    digest = hashlib.sha256(TOKENS["crypto"].encode()).hexdigest()
+    path.write_text(
+        json.dumps(
+            {
+                "token_sha256": digest,
+                "servers": [SERVER],
+                "left_out": {SERVER: "awaiting_classification"},
+            }
+        )
+    )
+    path.chmod(0o600)
+    crypto = await control.connect("crypto")
+    for method, params in (
+        ("tools/list", {}),
+        ("tools/call", {"name": READ_TOOL, "arguments": {"query": "x"}}),
+    ):
+        with pytest.raises(ConnectorError) as refused:
+            await control.hub.request(
+                "crypto", "cap-" + "1" * 48, owner("crypto"), lambda: None, server=SERVER,
+                method=method, params=params, session="s-1", run=None, call=None,
+            )  # fmt: skip
+        assert refused.value.kind == "awaiting_classification"
+    assert crypto.asked == []
+    listed = await control.hub.list_tools("crypto", SERVER)
+    assert listed.status == "listed"

@@ -337,8 +337,10 @@ def _egress(
             }
             if listed:
                 # Held for listings only (MC-31): its connector lists it, for the canaries,
-                # the user's check and the admin's draft, and its runs are not offered it.
+                # the user's check and the admin's draft; its runs are not offered it, and
+                # its client makes no run's request of it.
                 reasons[name] = LISTED
+                runtime[name]["listed"] = True
         return compiled, network, runtime, left
 
     try:

@@ -677,6 +677,7 @@ def test_a_server_awaiting_its_classification_is_held_for_listings_only(tmp_path
     assert list(awaiting.servers) == ["papers"]
     assert awaiting.left_out == {"papers": "awaiting_classification", "closed": "not_in_policy"}
     assert awaiting.servers["papers"]["tools"] == {"allow": [], "deny": []}
+    assert awaiting.servers["papers"]["listed"] is True  # its client makes no run's request
     assert list(awaiting.fragment.network_policies) == ["mcp-papers"]
     assert "awaits the project's accepted classification" in " ".join(awaiting.fence_notes())
     revision = (
@@ -685,6 +686,7 @@ def test_a_server_awaiting_its_classification_is_held_for_listings_only(tmp_path
     )
     served = compiled({"papers": revision})
     assert served.left_out == {"closed": "not_in_policy"}
+    assert "listed" not in served.servers["papers"]
     assert served.servers["papers"]["tools"]["allow"] == ["**"]  # its rules, once classified
     assert served.revisions["papers"] == hashlib.sha256(revision.encode()).hexdigest()
 
