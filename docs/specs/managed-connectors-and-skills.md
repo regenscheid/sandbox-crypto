@@ -1714,16 +1714,19 @@ the browser, under these limits.
   connector project, its open sessions and its connector; each source with its latest
   five fetches, its latest twenty fetched revisions (read so, by the store) with their
   license lines and the origin and ref each was fetched from, flagged when that is not
-  the source's origin now, its host when a fetch owner fetches from it (an https or SSH
-  origin's alone, MC-35), and the projects that pin it, each pin with its owner; each
+  the source's origin now, its host when this deployment's fetch owner fetches from it
+  (an origin of the kinds serve's `--source-schemes` names, the overview's
+  `source_schemes`: https and SSH on a host, https alone in Kubernetes, whose bundle
+  says so, MC-35), and the projects that pin it, each pin with its owner; each
   record's revision and owner, with the digest of its file's last apply; the removed
   records' last revisions; and the import passes' tokens and cost, summed by the store
   over the newest 1,000 fetches (MC-39). `GET …/events` pages the events by kind, name,
   way and actor as shown (`ManagedRecords.events` gained those filters and a `before`),
   each with whether the app's undo reverses it now: a record's latest change that has an
   inverse (`store.has_undo`), on a record the app may change, that the store's undo would
-  not refuse the app (`store.undo_refusal`), and that makes no connector project or
-  assignment again in a project the deployment has not.
+  not refuse the app (`store.undo_refusal`, which takes the way, `app`, and no actor of
+  the reader's), and that makes no connector project or assignment again in a project
+  the deployment has not.
   `GET …/sources/{source}/revisions/{revision}` is one fetched revision's import report.
   The writes are one route each, with the CLI's verbs: a server's add, change, disable,
   restore and remove, a credential's withdrawal,
@@ -1734,7 +1737,11 @@ the browser, under these limits.
   who is not an admin stays behind it); without an admin group it refuses every session
   but the operator's login link (`Identity.login`, set where the session opens: one
   Authentik's token opened is never the login link's), since every user Authentik admits
-  would be an admin then (D104 as amended); the withdrawal calls
+  would be an admin then (D104 as amended). Forward auth opens no session for a username
+  the records could not name as an author (`contracts.model.UserName`: printable, so no
+  separator but the space, such as a no-break space or a line separator, at most 128
+  bytes as `authentik:<username>`), saying so at sign-in, so that every session's change
+  is one the records can attribute; the withdrawal calls
   `require_credential_admin`, refused to everyone without an admin group, the login link
   included, as M3 left the setting. Each builds `Actor(way="app",
   name, sub, admin)` from the session the guard found, never from the body, and goes
@@ -1758,7 +1765,10 @@ the browser, under these limits.
   revision of a managed source alone (`pins.pinned`): one the records hold, have not
   removed and can read, so that every pin it makes is one the Settings page shows; a
   pack the CLI imported under a name no record holds is the CLI's to pin, and an unpin
-  takes any.
+  takes any. The credential route (M3's) takes the server's revision the envelope was
+  sealed for (`server_revision`, which the page always sends): a server changed since,
+  its headers, scheme or provider perhaps, is a 409 naming the revision it is at, and
+  nothing is pending for the registrar, which would otherwise refuse it later.
 - **Revisions** (MC-3): every write of a record names the revision it read; the
   overview's `removed` gives a tombstone's last revision, which a record made again
   under its name names, as the store requires. A form names the revision it opened with,
@@ -1804,9 +1814,11 @@ the browser, under these limits.
   `data-bwignore`, `data-form-type="other"`), since browsers and password managers offer
   to keep what is typed into a password field whatever `autocomplete` says; it has no
   `maxlength`, so a pasted value is taken whole and one past 8,192 characters is refused
-  naming its key, never cut and sealed. When the form is sent the values are copied into
-  one object and the fields are emptied, they are sealed, the plaintext's bytes are
-  overwritten once encrypted and the object emptied, whatever the outcome; Escape or
+  naming its key, never cut and sealed. When a credential's form is sent, or once Add
+  server's server is stored, the values are copied into one object and the fields are
+  emptied, they are sealed, the plaintext's bytes are overwritten once encrypted and the
+  object emptied, whatever the outcome; an addition refused (a name another admin took
+  meanwhile, say) leaves the whole form, values included, for another name. Escape or
   Cancel removes the form with its state. No draft store, `sessionStorage` or log holds
   it, and only the envelope is sent (a DOM test and the browser check look for the value
   in every request, field and stored item). JavaScript's strings cannot be wiped, so the
@@ -1821,8 +1833,9 @@ the browser, under these limits.
   projects table, each change asking first and naming the project; source cards, with
   Pin in a project and Unpin beside each pin, each naming its project; the
   pending approvals, a source waiting for its host among them with the helper policy's
-  command in words (its host through `visible()`; a source whose origin is no https or
-  SSH URL is fetched by no owner, which its card says, and waits for no approval), and,
+  command in words (its host through `visible()`; a source whose origin is of no kind
+  the deployment's fetch owner fetches is fetched by none, which its card says, naming
+  the kinds, and waits for no approval of the operator's), and,
   while control's status is not read, that what the servers wait for is not known, never
   that nothing waits; and the activity with Undo. Forms and confirmations open beside
   their button (`Popover`, `ConfirmAction`), never in a side panel. A header's name or a
@@ -1870,7 +1883,13 @@ the browser, under these limits.
   review, an Edit form, a source's form, a confirmation and a credential's form each
   naming the revision it opened with and offering the record as it is now, a pasted
   value taken whole and refused past the bound, a header name that looks like a value,
-  approvals not known, and a revision from another origin). **F1 in the browser**: a
+  approvals not known, and a revision from another origin; after the re-check, a
+  credential naming the server revision it was sealed for, a name taken meanwhile that
+  keeps the form, and a source's host only for the origins the deployment fetches; and
+  in the routes and at sign-in, the events read for a session named as no record could
+  name it, a username with a no-break space or a line separator refused at sign-in, a
+  credential sealed for a server changed since refused at once, and the hosts by the
+  deployment's origins). **F1 in the browser**: a
   throwaway workspace (a temporary state directory with two projects, a test sealing key
   and a file's server) behind a local TLS proxy, with
   login through forward auth from HS256 tokens minted with a synthetic secret, an admin
