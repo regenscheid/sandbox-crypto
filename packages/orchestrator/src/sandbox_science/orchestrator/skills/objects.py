@@ -50,6 +50,8 @@ from .sources import (
 MAX_RESULT: Final = 48 * 1024 * 1024
 """A fetch's result, at most, as the runtime manager reads it from the sandbox."""
 MAX_OBJECTS: Final = 4 * MAX_FILES + 2
+MAX_DEPTH: Final = 64
+"""Folders deep a pack's tree may be: deeper ones refuse the result."""
 _HEADER_BYTES: Final = 4096
 _MODES: Final = {
     b"100644": "file",
@@ -173,9 +175,12 @@ def _walk(
     used: set[str],
     entries: list[TreeEntry],
     missing: list[str],
+    depth: int = 0,
 ) -> None:
     """The entries under ``tree``, with their paths from the commit's top: blobs with
     their content, others by kind; a tree the result leaves out goes in ``missing``."""
+    if depth > MAX_DEPTH:
+        raise _refused(f"its tree is over {MAX_DEPTH} folders deep")
     used.add(tree)
     kind, content = objects.get(tree, ("", b""))
     if kind != "tree":
@@ -191,11 +196,13 @@ def _walk(
         mode, name = content[at:space], content[space + 1 : nul].decode(errors="replace")
         oid = content[nul + 1 : nul + 1 + width].hex()
         at = nul + 1 + width
+        if not name or "/" in name:
+            raise _refused("a tree's entry has a name git does not write")
         path = prefix + name
         if len(entries) + len(missing) > 4 * MAX_FILES:
             raise _refused("the pack's tree is too large to list")
         if mode == b"40000":
-            _walk(objects, oid, f"{path}/", width, used, entries, missing)
+            _walk(objects, oid, f"{path}/", width, used, entries, missing, depth + 1)
             continue
         kind = _MODES.get(mode, "special file")
         blob = objects.get(oid) if kind in ("file", "executable") else None

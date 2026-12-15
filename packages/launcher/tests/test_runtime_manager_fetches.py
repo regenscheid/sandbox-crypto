@@ -28,6 +28,7 @@ from sandbox_science.orchestrator.skills.objects import verified
 
 from .manager_support import KATA, settings_document
 
+pytestmark = pytest.mark.slow
 TARGETS = Path(__file__).parents[3] / "examples" / "openshell" / "targets.yaml"
 HELPERS = """apiVersion: sandbox-science/v0alpha1
 kind: ProjectPolicy
@@ -300,3 +301,22 @@ def test_https_host():
     assert https_host("https://user@github.com/o/r") is None
     assert https_host("http://github.com/o/r") is None
     assert https_host("git@github.com:o/r") is None
+
+
+async def test_a_host_the_ceiling_denies_waits_and_gets_no_sandbox(
+    tmp_path: Path, fake_openshell: Path
+) -> None:
+    """MC-13, MC-35: the helper policy is compiled under the pool ceiling, so a listed host
+    the ceiling denies compiles no endpoint; the fetch waits for the operator."""
+    control = Control()
+    owner = _owner(tmp_path, fake_openshell, control, Worker(), HELPERS)
+    (tmp_path / "ceiling.yaml").write_text(
+        "apiVersion: sandbox-science/v0alpha1\nkind: PoolCeiling\n"
+        "network: {deny_hosts: [git.example.test]}\n"
+    )
+    await owner.fetch(_pending(4))
+    ((fetch, state, why),) = control.states
+    assert (fetch, state, "compiles no endpoint for git.example.test" in why) == (
+        4, "awaiting_source_host", True,
+    )  # fmt: skip
+    assert _state(tmp_path).get("created", []) == []

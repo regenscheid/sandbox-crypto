@@ -42,6 +42,8 @@ PASS_TOKENS: Final = 100_000
 """Tokens a fetch's pass may take, its embeddings with it, by its estimate (MC-39)."""
 _REF: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}")
 _REASON: Final = 2000
+_DETAIL: Final = 60000
+"""A fetch's detail as JSON, at most, within the store's 64 KiB."""
 
 type State = Literal["asked", "running", "awaiting_source_host", "done", "failed"]
 type PassRunner = Callable[[SkillStore, Snapshot], Awaitable[dict[str, object]]]
@@ -88,7 +90,9 @@ def ask(records: store.ManagedRecords, actor: Actor, source: str, ref: str | Non
             raise ControlError(
                 INVALID_REQUEST, "an archive source is not fetched: a new archive is its revision"
             )
-        if ref is not None and (not _REF.fullmatch(ref) or ".." in ref):
+        effective = ref or found.body.ref
+        if effective is not None and (not _REF.fullmatch(effective) or ".." in effective):
+            # The source's own ref too: it reaches git's command line in the fetch sandbox.
             raise ControlError(INVALID_REQUEST, "a ref is a branch, a tag or a full commit hash")
         if open_ := _open(db, source):
             raise ControlError(CONFLICT, f"fetch {open_} of {source} is still open")
@@ -98,7 +102,7 @@ def ask(records: store.ManagedRecords, actor: Actor, source: str, ref: str | Non
             "VALUES(?,?,'asked',?,?,?,'{}')",
             (source, ref, actor.model_dump_json(), now, now),
         ).lastrowid
-        detail: dict[str, object] = {"fetch": made, "ref": ref or found.body.ref}
+        detail: dict[str, object] = {"fetch": made, "ref": effective}
         store.event(db, actor, "fetch", "source", source, found.revision, found.revision, detail)
         return _fetch(db, cast(int, made))
 
@@ -269,6 +273,8 @@ def _end(
 ) -> Fetch:
     """Move the fetch to ``state``, and keep an event of its source when it ends or first
     waits for the helper policy (MC-43), attributed to who asked it."""
+    if len(json.dumps(detail)) > _DETAIL:
+        detail = {**detail, "pass": {"omitted": "what the pass said is too large to keep"}}
     db.execute(
         "UPDATE managed_fetches SET state=?,commit_id=?,import_id=?,changed=?,detail=? "
         "WHERE fetch_id=?",

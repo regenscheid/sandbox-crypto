@@ -72,6 +72,8 @@ def listed(repo: str, protocols: str, commit: str, path: str | None) -> list[lis
 
 
 def fetch(origin: str, ref: str, path: str, protocols: str) -> bytes:
+    if origin.startswith("-") or ref.startswith("-"):
+        sys.exit("an origin or a ref is never an option")
     with tempfile.TemporaryDirectory(prefix="sandbox-fetch-") as scratch:
         repo = os.path.join(scratch, "pack.git")
         git(repo, protocols, "init", "-q", "--bare")

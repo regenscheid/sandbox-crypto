@@ -44,7 +44,12 @@ from sandbox_science.launcher.runtime_owner import (
 from sandbox_science.launcher.state import private_dir, write_private
 from sandbox_science.policy import LoadedPolicy, PolicyLoadError, load_ceiling, parse_policy
 from sandbox_science.policy.helpers import HELPERS, helper_hosts
-from sandbox_science.policy.openshell import Endpoint, compile_sandbox, load_targets
+from sandbox_science.policy.openshell import (
+    CompileError,
+    Endpoint,
+    compile_sandbox,
+    load_targets,
+)
 
 from . import fetch_program
 from .control import ControlClient, PendingFetch
@@ -143,7 +148,13 @@ class FetchSandboxes:
             await self._state(pending, "awaiting_source_host", why)
             return
         policy = self.root / f"{pending.fetch}.yaml"
-        write_private(policy, await asyncio.to_thread(self._compiled, loaded, host))
+        try:
+            write_private(policy, await asyncio.to_thread(self._compiled, loaded, host))
+        except (LauncherError, CompileError, PolicyLoadError, OSError) as exc:
+            # The floor or the ceiling refuses the host, or the operator's files do not
+            # compile: it waits for the operator, as a host the policy lacks does.
+            await self._state(pending, "awaiting_source_host", error_text(exc))
+            return
         record = self.root / f"{pending.fetch}.json"
         store = FileOwnership(record)
         await self._state(pending, "running")

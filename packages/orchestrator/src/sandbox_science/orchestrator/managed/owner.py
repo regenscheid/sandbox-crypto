@@ -86,7 +86,10 @@ def runner(args: argparse.Namespace) -> fetches.PassRunner | None:
                         snap.sha256, alias, VERSION, derived.model, derived.derived,
                         derived.dropped,
                     )  # fmt: skip
-                done["derived"] = derived.report(alias) | {"cost": derived.cost}
+                found = derived.report(alias)
+                kept = {key: found[key] for key in ("alias", "model", "version", "cached")}
+                counts = {key: len(found.get(key) or ()) for key in ("topics", "entry", "dropped")}
+                done["derived"] = {**kept, **counts, "cost": derived.cost}
             else:
                 done["derived"] = {"alias": alias, "failed": str(derived)}
         if args.embedding_model is not None:

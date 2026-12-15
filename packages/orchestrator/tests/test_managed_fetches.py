@@ -389,3 +389,49 @@ def test_a_store_from_version_100_gains_the_fetches(tmp_path):
             tx.sql.execute("DELETE FROM managed_fetches")
     finally:
         control.close()
+
+
+def _crafted(*objects: tuple[str, bytes], commit_tree: str) -> bytes:
+    commit = f"tree {commit_tree}\nauthor t <t@example.test> 0 +0000\n\nx\n".encode()
+    commit_id = hashlib.sha1(f"commit {len(commit)}\0".encode() + commit).hexdigest()  # noqa: S324 - git's object ID
+    header = {"version": 1, "format": "sha1", "commit": commit_id, "default_branch": None}
+    sent = b"".join(_object(kind, content) for kind, content in objects)
+    return json.dumps(header).encode() + b"\n" + _object("commit", commit) + sent
+
+
+def _id(kind: str, content: bytes) -> str:
+    return hashlib.sha1(f"{kind} {len(content)}\0".encode() + content).hexdigest()  # noqa: S324 - git's object ID
+
+
+def test_a_crafted_tree_too_deep_or_naming_a_path_is_refused():
+    """Objects of the right IDs can still be ones git never writes: a tree entry named as a
+    path, and a tree deeper than any pack's, refuse the result."""
+    skill = SKILL.format("a").encode()
+    blob = _id("blob", skill)
+    flat = b"100644 a/SKILL.md\0" + bytes.fromhex(blob)
+    with pytest.raises(ControlError, match="name git does not write"):
+        verified(
+            _crafted(("blob", skill), ("tree", flat), commit_tree=_id("tree", flat)),
+            origin="https://git.example.test/pack", ref=None, root=None,
+        )  # fmt: skip
+    trees: list[tuple[str, bytes]] = [("blob", skill)]
+    inner = b"100644 SKILL.md\0" + bytes.fromhex(blob)
+    for _ in range(70):
+        trees.append(("tree", inner))
+        inner = b"40000 d\0" + bytes.fromhex(_id("tree", inner))
+    trees.append(("tree", inner))
+    with pytest.raises(ControlError, match="folders deep"):
+        verified(
+            _crafted(*trees, commit_tree=_id("tree", inner)),
+            origin="https://git.example.test/pack", ref=None, root=None,
+        )  # fmt: skip
+
+
+def test_a_sources_own_ref_must_be_a_ref_to_be_fetched(tmp_path, records):
+    """The source's ref reaches git's command line in the fetch sandbox: one that is not a
+    branch, a tag or a hash is refused when a fetch is asked."""
+    body = Source(kind="git", origin="https://git.example.test/pack", ref="--upload-pack=x")
+    records.add(ADMIN, "source", "crypto", body)
+    with pytest.raises(ControlError, match="a branch, a tag"):
+        fetches.ask(records, ADMIN, "crypto")
+    assert fetches.ask(records, ADMIN, "crypto", "main").ref == "main"
