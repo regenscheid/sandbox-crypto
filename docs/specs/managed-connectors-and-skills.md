@@ -1717,7 +1717,8 @@ the browser, under these limits.
   the source's origin now, its host when this deployment's fetch owner fetches from it
   (an origin of the kinds serve's `--source-schemes` names, the overview's
   `source_schemes`: https and SSH on a host, https alone in Kubernetes, whose bundle
-  says so, MC-35), and the projects that pin it, each pin with its owner; each
+  says so beside `[connectors]`, a render without them staying as it was, MC-35), and
+  the projects that pin it, each pin with its owner; each
   record's revision and owner, with the digest of its file's last apply; the removed
   records' last revisions; and the import passes' tokens and cost, summed by the store
   over the newest 1,000 fetches (MC-39). `GET …/events` pages the events by kind, name,

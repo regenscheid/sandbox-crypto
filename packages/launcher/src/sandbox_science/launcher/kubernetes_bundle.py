@@ -794,10 +794,7 @@ def _command(config: BundleConfig, name: str) -> list[str]:
             f"{PRIVATE}/worker-token",
             "--worker-ca-file",
             f"{PRIVATE}/worker-ca.crt",
-            # The runtime manager's fetch sandboxes reach https origins alone (MC-35):
-            # the Connectors & skills page names a source's host only for those.
-            "--source-schemes",
-            "https",
+            *_source_schemes(config),
             *config.models.workspace_arguments(),
             *_mcp_services(config),
         ]
@@ -805,6 +802,14 @@ def _command(config: BundleConfig, name: str) -> list[str]:
     # each so that each keeps its own credentials, limits and probes; ``--only`` picks the
     # container's service from the file all three share (docs/UNIT.md).
     return [UNIT, "serve", "--config", f"{UNIT_DIR}/unit.toml", "--only", name]
+
+
+def _source_schemes(config: BundleConfig) -> list[str]:
+    """With ``[connectors]``, beside which ``[fetches]`` may run the managed skill sources'
+    fetch sandboxes, the origins they reach: https alone (MC-35), which the workspace's
+    Connectors & skills page names a source's host by. Without them the render stays as it
+    was before connector sandboxes."""
+    return ["--source-schemes", "https"] if config.connectors is not None else []
 
 
 def _mcp_services(config: BundleConfig) -> list[str]:
