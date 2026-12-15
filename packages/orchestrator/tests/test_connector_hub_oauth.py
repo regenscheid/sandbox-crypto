@@ -29,6 +29,7 @@ from sandbox_science.orchestrator.confinement.connector_hub import CONNECTOR_CAL
 from sandbox_science.orchestrator.confinement.wire import McpAnswer, McpFailure, payload
 from sandbox_science.orchestrator.connectors import ConnectorError, Connectors
 from sandbox_science.orchestrator.managed import Actor, Server, connections
+from sandbox_science.orchestrator.mcp_canaries import LIST_SECONDS
 from sandbox_science.orchestrator.mcp_direct import DirectClient
 from sandbox_science.policy.openshell import ToolAdmission
 from sandbox_science.testing import eventually
@@ -43,7 +44,7 @@ from .test_confinement_connectors import (
     relay,
 )
 from .test_confinement_connectors import control as control
-from .test_managed_connections import ADMIN, CALLBACK
+from .test_managed_connections import ADMIN, BINDING, ORIGIN
 
 
 async def test_a_paused_servers_new_calls_wait_and_go_on_at_its_end(control: Control) -> None:
@@ -118,6 +119,28 @@ async def test_a_call_that_waited_for_a_slot_waits_for_a_pause_that_began_meanwh
     control.hub.resume(SERVER)
     await asyncio.wait_for(asked[-1], 10)
     assert len(crypto.asked) == CONNECTOR_CALLS + 1
+
+
+async def test_a_paused_servers_listing_waits_for_the_pause_as_a_call_does(
+    control: Control,
+) -> None:
+    """Review L3: a canary's or the user's listing of a paused server waits for the pause,
+    within its own bound, with nothing sent; past it, it is unavailable, as a call is."""
+    crypto = await control.connect("crypto")
+    control.hub.pause(SERVER, 60)
+    waiting = asyncio.create_task(control.hub.list_tools("crypto", SERVER))
+    await eventually(lambda: control.clock.sleepers == 1)
+    assert crypto.listed == []  # held at control
+    control.hub.resume(SERVER)
+    found = await asyncio.wait_for(waiting, 10)
+    assert (found.status, crypto.listed) == ("listed", [SERVER])
+    control.hub.pause(SERVER, 90)
+    waiting = asyncio.create_task(control.hub.list_tools("crypto", SERVER))
+    await eventually(lambda: control.clock.sleepers == 1)
+    control.clock.advance(LIST_SECONDS + 1)
+    found = await asyncio.wait_for(waiting, 10)
+    assert (found.status, found.error_kind) == ("unavailable", "connector_unavailable")
+    assert crypto.listed == [SERVER]
 
 
 async def test_an_expired_connections_server_has_no_call_relayed(control: Control) -> None:
@@ -251,9 +274,10 @@ async def test_a_call_refused_for_a_scope_is_scope_needed_until_a_reconnect_gran
             assert upstream.calls == ["write_note"]  # not retried
             await eventually(lambda: store.connection().connection.state == "scope_needed")
             assert store.connection().connection.wanted == ("notes:write",)
-            # An admin reconnects, asking the union; the new grant has the scope.
-            _, query = store.attempt()
-            assert query["scope"].split() == ["notes:read", "notes:write"]
+            # An admin reconnects, ticking the scope the call was refused for (MC-58); the
+            # new grant has it.
+            _, query = store.attempt(scopes=("notes:write",))
+            assert query["scope"].split() == ["notes:write", "notes:read"]
             store.called_back(query, ("notes:read", "notes:write"))
             assert store.connection().connection.state == "connected"
             upstream.granted = True
@@ -288,28 +312,33 @@ def connected_store(tmp_path: Path) -> Any:
         def attempt(self, scopes: tuple[str, ...] = ()) -> Any:
             made = connections.connect(
                 self.records, ADMIN, SERVER, expected=self.connection().revision,
-                callback=CALLBACK, scopes=scopes,
+                origin=ORIGIN, scopes=scopes, binding=BINDING,
             )  # fmt: skip
             self.last = made
             return made, {k: v[0] for k, v in parse_qs(urlsplit(made.url or "").query).items()}
 
         def called_back(self, query: dict[str, str], scopes: tuple[str, ...]) -> None:
             connections.callback(
-                self.records, ADMIN, query["state"], code="test-secret-code-1",
-                iss=REGISTRATION.issuer,
+                self.records, ADMIN, query["state"], server=SERVER, binding=BINDING,
+                code="test-secret-code-1", iss=REGISTRATION.issuer,
             )  # fmt: skip
             (job,) = connections.jobs(self.records).exchange
             said = Exchanged(attempt=job.attempt, outcome="connected", scopes=scopes)
             connections.report(self.records, SERVER, said)
 
     store = Connected(tmp_path)
-    made = connections.connect(store.records, ADMIN, SERVER, expected=0, callback=CALLBACK)
+    made = connections.connect(
+        store.records, ADMIN, SERVER, expected=0, origin=ORIGIN, binding=BINDING
+    )
     discovery = made.shown.connection.discovery
     assert discovery is not None
+    registration = REGISTRATION.model_copy(
+        update={"redirect_uri": made.shown.connection.redirect_uri}
+    )
     connections.report(
         store.records,
         SERVER,
-        Discovered(write=discovery, outcome="registered", registration=REGISTRATION),
+        Discovered(write=discovery, outcome="registered", registration=registration),
     )
     _, query = store.attempt()
     store.called_back(query, ("notes:read",))

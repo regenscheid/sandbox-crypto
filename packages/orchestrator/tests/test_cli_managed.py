@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 
 from sandbox_science.contracts import sealing
-from sandbox_science.orchestrator import cli
+from sandbox_science.orchestrator import cli, cli_managed
 from sandbox_science.orchestrator.control import ControlStore
 from sandbox_science.orchestrator.control.store import store_path
 from sandbox_science.orchestrator.managed import ManagedRecords
@@ -404,8 +404,9 @@ def test_connect_prints_the_authorization_url_and_waits_for_the_connection(
     tmp_path, capsys, monkeypatch
 ):
     """MC-55: ``managed connect`` waits for the registrar's discovery, makes the attempt and
-    prints its URL for whoever signs in, in a browser signed in to the workspace as an admin;
-    ``--wait`` waits for the connection; ``disconnect`` says it revokes nothing."""
+    prints its URL on standard error alone, which holds its state (review L4); ``--wait``
+    waits for the connection, an admin confirming it in the app; ``disconnect`` says it
+    revokes nothing."""
     from urllib.parse import parse_qs, urlsplit
 
     from sandbox_science.contracts.oauth import Discovered, Exchanged, Registration
@@ -426,7 +427,7 @@ def test_connect_prints_the_authorization_url_and_waits_for_the_connection(
     status, _, err = _run(capsys, tmp_path, "connect", "notes", "--timeout", "0.5")
     assert (status, "still discovering" in err) == (1, True)
     (job,) = connections.jobs(records).discover
-    assert job.redirect_uri == "http://127.0.0.1:8200/oauth/callback"
+    assert job.redirect_uri == "http://127.0.0.1:8200/oauth/callback/notes"
     registration = Registration(
         issuer="https://auth.example.test",
         authorization_endpoint="https://auth.example.test/authorize",
@@ -444,8 +445,9 @@ def test_connect_prints_the_authorization_url_and_waits_for_the_connection(
     revision = connections.connection(records, "notes").revision
     status, made, err = _run(capsys, tmp_path, "connect", "notes", "--expected", str(revision))
     assert status == 0
-    assert made["authorization_url"] in err
-    assert "signed in to the workspace as an admin" in err
+    assert "authorization_url" not in made  # machine-readable output holds no state
+    assert "share it with no one" in err
+    assert "https://auth.example.test/authorize?" in err
     assert made["connection"]["step"] == "signing_in"
     started: list[str] = []
     real = connections.connect
@@ -456,29 +458,113 @@ def test_connect_prints_the_authorization_url_and_waits_for_the_connection(
         return found
 
     def signed_in(_: float) -> None:
-        # The admin signs in meanwhile; the callback comes and the registrar exchanges.
+        # The admin signs in meanwhile and confirms the attempt the CLI began; the
+        # registrar exchanges.
         state = parse_qs(urlsplit(started[-1]).query)["state"][0]
         admin = Actor(way="app", name="carol", admin=True)
         if connections.connection(records, "notes").connection.step == "signing_in":
-            connections.callback(records, admin, state, code="test-secret-code-cli")
+            connections.callback(
+                records, admin, state, server="notes", code="test-secret-code-cli", claim=True
+            )
             (exchange,) = connections.jobs(records).exchange
             said = Exchanged(attempt=exchange.attempt, outcome="connected", scopes=("a",))
             connections.report(records, "notes", said)
 
     monkeypatch.setattr(connections, "connect", recording)
     monkeypatch.setattr("time.sleep", signed_in)
+    monkeypatch.setattr(cli_managed, "_line", lambda timeout: signed_in(timeout))
     revision = connections.connection(records, "notes").revision
     status, made, err = _run(
         capsys, tmp_path, "connect", "notes", "--expected", str(revision), "--wait"
     )
     assert status == 0
     assert made["connection"]["state"] == "connected"
-    assert made["connection"]["connected_by"]["name"] == "carol"
+    assert made["connection"]["connected_by"] == "carol"
     status, made, err = _run(
         capsys, tmp_path, "disconnect", "notes", "--expected", str(made["revision"])
     )
     assert status == 0
     assert "no revocation" in err
+    assert "account's own settings" in err
     assert made["connection"]["step"] == "disconnecting"
     status, shown, _ = _run(capsys, tmp_path, "connection", "notes")
     assert shown["connection"]["state"] == "awaiting_connection"
+
+
+def test_connect_wait_takes_the_address_the_browser_was_sent_back_to(tmp_path, capsys, monkeypatch):
+    """Review L4: with no admin group, the app takes no callback; the operator pastes the
+    address the callback page shows into ``managed connect --wait``, which completes the
+    attempt from the CLI. An address of another server's callback is refused, said, and
+    waited past."""
+    from urllib.parse import parse_qs, urlsplit
+
+    from sandbox_science.contracts.oauth import Discovered, Exchanged, Registration
+    from sandbox_science.orchestrator.managed import Actor, Server, connections
+
+    records = _records(tmp_path)
+    record_key(tmp_path, sealing.public(sealing.generate("host-0123456789abcdef")))
+    records.add(
+        Actor(way="cli", name="andy"),
+        "server",
+        "notes",
+        Server(url="https://mcp.example.test/mcp", auth="oauth"),
+    )
+    connections.record_callback(tmp_path, "http://127.0.0.1:8200")
+    _run(capsys, tmp_path, "connect", "notes", "--timeout", "0.1")
+    (job,) = connections.jobs(records).discover
+    registration = Registration(
+        issuer="https://auth.example.test",
+        authorization_endpoint="https://auth.example.test/authorize",
+        token_endpoint="https://auth.example.test/token",
+        resource="https://mcp.example.test/mcp",
+        auth_method="none",
+        client_id="client-1",
+        redirect_uri=job.redirect_uri,
+    )
+    connections.report(
+        records,
+        "notes",
+        Discovered(write=job.write, outcome="registered", registration=registration),
+    )
+    started: list[str] = []
+    real = connections.connect
+
+    def recording(*args: Any, **kwargs: Any) -> Any:
+        found = real(*args, **kwargs)
+        started.append(found.url or "")
+        return found
+
+    pasted: list[str] = []
+
+    def line(_: float) -> str | None:
+        # The operator pastes another server's address, then the right one; the registrar
+        # exchanges once the CLI took it.
+        step = connections.connection(records, "notes").connection.step
+        if step == "exchanging":
+            (exchange,) = connections.jobs(records).exchange
+            said = Exchanged(attempt=exchange.attempt, outcome="connected", scopes=("a",))
+            connections.report(records, "notes", said)
+            return None
+        state = parse_qs(urlsplit(started[-1]).query)["state"][0]
+        answer = f"?code=test-secret-code-pasted&state={state}"
+        address = (
+            f"http://127.0.0.1:8200/oauth/callback/other{answer}\n"
+            if not pasted
+            else f"http://127.0.0.1:8200/oauth/callback/notes{answer}\n"
+        )
+        pasted.append(address)
+        return address
+
+    monkeypatch.setattr(connections, "connect", recording)
+    monkeypatch.setattr(cli_managed, "_line", line)
+    revision = connections.connection(records, "notes").revision
+    status, made, err = _run(
+        capsys, tmp_path, "connect", "notes", "--expected", str(revision), "--wait"
+    )
+    assert status == 0
+    assert made["connection"]["state"] == "connected"
+    assert made["connection"]["connected_by"].startswith("cli:")
+    assert "not an address of server notes's callback" in err
+    assert "test-secret-code-pasted" not in err
+    events = [e for e in records.events(name="notes") if e.operation == "callback"]
+    assert events[0].actor.way == "cli"

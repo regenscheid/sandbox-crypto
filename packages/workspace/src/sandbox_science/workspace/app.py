@@ -128,7 +128,7 @@ from .mathrepair import (
 )
 from .mcp_metadata import AvailabilityClient
 from .preview import Preview
-from .proxy import Exposure, ForwardedHeaderError
+from .proxy import EXPOSURE, Exposure, ForwardedHeaderError
 
 _log = logging.getLogger(__name__)
 
@@ -605,6 +605,7 @@ def create_app(
 
     app = web.Application(middlewares=[guard], client_max_size=64 * 1024)
     app[SESSIONS] = sessions
+    app[EXPOSURE] = reached
     if forward_auth is not None and forward_auth.settings.admin_group is not None:
         app[ADMIN_GROUP] = forward_auth.settings.admin_group
     if skills_metadata is not None:

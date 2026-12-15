@@ -405,6 +405,9 @@ def _connections(
         reattach=owner.reattach,
         memory=oauth_registrar.memory_file(key.parent),
         hosts=frozenset(config.mcp_direct.auth_hosts if config.mcp_direct is not None else ()),
+        private=frozenset(
+            config.mcp_direct.auth_private_hosts if config.mcp_direct is not None else ()
+        ),
         say=owner.say,
     )
 

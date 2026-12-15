@@ -185,6 +185,7 @@ def compile_connector_egress(
     classifications: FenceClassifications | None = None,
     providers: Mapping[str, Collection[str]] | None = None,
     attachable: Collection[str] | None = None,
+    granted: Mapping[str, Collection[str]] | None = None,
 ) -> DirectEgress:
     """Compile a project's connector sandbox's MCP egress (docs/specs/connector-sandboxes.md,
     CS-4, CS-22): as the runtime's, from ``policy``, the project's revision in force, but a
@@ -193,7 +194,9 @@ def compile_connector_egress(
     whose compiled native rules admit no tool name is left out for this project alone, with
     a warning and its reason (``DirectEgress.left_out``), rather than refusing; so is one
     whose provider is not of ``attachable``, the operator's, which its owner would not
-    attach (``awaiting_credential``). A server its policy classifies ``accepted`` with no
+    attach (``awaiting_credential``); and so is a managed ``oauth`` server whose connection
+    holds scopes (``granted``) the project's policy, naming the scopes it may have, does not
+    approve (``awaiting_policy``, MC-58). A server its policy classifies ``accepted`` with no
     revision in force is kept for listings only, its endpoint admitting no tool, and given
     the reason ``awaiting_classification`` beside (MC-31). The egress
     may then serve no server at all, and its project gets no connector sandbox. A policy
@@ -215,7 +218,7 @@ def compile_connector_egress(
             kept[name] = server
     egress = _egress(
         policy, pool, middleware, project, kept, python, classifications,
-        leave_out=True, providers=providers, attachable=attachable,
+        leave_out=True, providers=providers, attachable=attachable, granted=granted,
     )  # fmt: skip
     return replace(
         egress,
@@ -252,6 +255,7 @@ def _egress(
     leave_out: bool = False,
     providers: Mapping[str, Collection[str]] | None = None,
     attachable: Collection[str] | None = None,
+    granted: Mapping[str, Collection[str]] | None = None,
 ) -> DirectEgress:
     """The egress to ``servers`` for ``project`` under ``loaded``; with ``leave_out`` a server
     that does not compile, whose rules admit no tool, or whose endpoint binds a provider
@@ -327,6 +331,18 @@ def _egress(
                 continue
             if accepted is not None and not _headers_agree(server, declared[name].auth):
                 why = "its policy does not name the server's credential headers and keys"
+                left.append(_left_out(project, name, why))
+                reasons[name] = "awaiting_policy"
+                continue
+            held = (granted or {}).get(name, ())
+            if (beyond := _beyond(held, declared[name].auth)) and accepted is not None:
+                # One connection serves every project given the server (MC-51): a project
+                # whose policy names the scopes it may have is not given one that holds more.
+                why = (
+                    "its connection holds scopes its policy does not approve: "
+                    + ", ".join(beyond[:8])
+                    + (" …" if len(beyond) > 8 else "")
+                )
                 left.append(_left_out(project, name, why))
                 reasons[name] = "awaiting_policy"
                 continue
@@ -421,6 +437,15 @@ def _headers_agree(server: McpDirectServer, auth: McpAuth) -> bool:
         if found is None or found.group(1) != key:
             return False
     return len({header.lower() for header, _ in sent}) == len(sent)
+
+
+def _beyond(held: Collection[str], auth: McpAuth) -> list[str]:
+    """The scopes a managed ``oauth`` server's connection holds (``held``) that its policy,
+    naming the scopes the project may have (``OAuthAuth.scopes``), does not approve; none
+    when the policy names none (MC-58)."""
+    if not isinstance(auth, OAuthAuth) or not auth.scopes:
+        return []
+    return [scope for scope in held if scope not in auth.scopes]
 
 
 def _bound(name: str, host: str, pool: PoolCeiling) -> Reason:

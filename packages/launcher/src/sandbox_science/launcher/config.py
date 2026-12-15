@@ -86,6 +86,7 @@ from sandbox_science.contracts.managed_connectors import (
     Scheme,
     ServerName,
 )
+from sandbox_science.policy.evaluate import DEFAULT_FLOOR
 
 from .access_provider import PROVIDER
 
@@ -572,6 +573,20 @@ RETIRED_PROXY = (
 """Why a config with ``[mcp_proxy]`` is refused, and what replaces it."""
 
 
+def _auth_host(host: str) -> str:
+    """An auth host as the floor admits it: a name, not an IP address, and none the floor
+    denies (loopback, metadata, the platform's own names, MC-13)."""
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        raise ValueError(f"{host}: an auth host is a name, not an IP address")
+    if (why := DEFAULT_FLOOR.check_host(host)) is not None:
+        raise ValueError(f"{host}: the floor denies it ({why})")
+    return host
+
+
 class McpDirectServer(_Strict):
     """A server the projects' connector sandboxes reach (D98,
     docs/specs/connector-sandboxes.md)."""
@@ -635,18 +650,30 @@ class McpDirectConfig(_Strict):
     """The provider's OpenShell profile, ``examples/openshell/profiles/cloudflare-access
     .yaml``, imported when the gateway has none yet; needed with ``provider_env_file``."""
     auth_hosts: tuple[
-        Annotated[str, StringConstraints(pattern=r"^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$")],
+        Annotated[
+            str,
+            StringConstraints(pattern=r"^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$"),
+            AfterValidator(_auth_host),
+        ],
         ...,
     ] = Field(default=(), max_length=64)
     """The hosts a managed ``oauth`` server's discovery, registration, token and revocation
     requests may reach, over HTTPS on port 443, from the launcher's own process: the host's
     helper policy for them (docs/specs/managed-connectors-and-skills.md, MC-35, MC-52);
-    ``up`` is its approval. None by default: every connection waits for its hosts."""
+    ``up`` is its approval. None by default: every connection waits for its hosts. Each is
+    a name the floor admits (no IP address, owner or platform name), and its addresses are
+    checked at each request: one that resolves to an address that is not public is refused
+    unless ``auth_private_hosts`` lists it."""
+    auth_private_hosts: tuple[str, ...] = Field(default=(), max_length=64)
+    """The auth hosts that may resolve to addresses that are not public (an authorization
+    server on the operator's own network): each one of ``auth_hosts``. None by default."""
 
     @model_validator(mode="after")
     def _registered(self) -> Self:
         if self.project is not None and self.projects is not None:
             raise ValueError("mcp_direct names its projects in projects: leave project out")
+        if stray := sorted(set(self.auth_private_hosts) - set(self.auth_hosts)):
+            raise ValueError(f"auth_private_hosts names hosts auth_hosts does not: {stray}")
         if self.projects is not None and len(set(self.projects)) != len(self.projects):
             raise ValueError("mcp_direct.projects lists a project once")
         for name, server in self.servers.items():

@@ -176,6 +176,7 @@ class OAuthRegistrar:
         reattach: Callable[[str], Awaitable[None]],
         memory: Path,
         hosts: frozenset[str] = frozenset(),
+        private: frozenset[str] = frozenset(),
         helpers: AuthHelpers | None = None,
         sandboxed: bool = False,
         say: Callable[[str], None] = print,
@@ -188,6 +189,8 @@ class OAuthRegistrar:
     ) -> None:
         self.key_file, self.cli, self.control, self.reattach = key_file, cli, control, reattach
         self.memory_file, self.listed, self.helpers = memory, hosts, helpers
+        self.private = private
+        """The auth hosts that may resolve to addresses that are not public, on a host."""
         self.sandboxed = sandboxed
         """The requests are made from auth sandboxes alone (Kubernetes), never from here."""
         self.say, self.python, self.timeout = say, python, timeout
@@ -287,14 +290,17 @@ class OAuthRegistrar:
             await self._report(job.server, known.report)
             return
         hosts = await self._hosts()
-        found = await self._job({"exchange": job.model_dump(mode="json")}, job.attempt, hosts)
+        found = await self._job(
+            {"exchange": job.model_dump(mode="json")}, job.attempt, hosts, spend=job
+        )
         if found is None:
             return
         try:
             said = Exchanged.model_validate({k: v for k, v in found.items() if k != "updated"})
         except ValidationError:
             raise LauncherError("the auth job answered no exchange") from None
-        updated = found.get("updated") is True and said.outcome == "connected"
+        # A new refresh epoch, the exchange's or a failed reconnect's (``replaced``).
+        updated = found.get("updated") is True and (said.outcome == "connected" or said.replaced)
         servers = {**memory.servers, job.server: Exchange(attempt=job.attempt, report=said,
                                                           updated=updated)}  # fmt: skip
         try:
@@ -312,14 +318,22 @@ class OAuthRegistrar:
         )
 
     async def _job(
-        self, payload: Mapping[str, object], name: str, hosts: frozenset[str]
+        self,
+        payload: Mapping[str, object],
+        name: str,
+        hosts: frozenset[str],
+        *,
+        spend: ExchangeJob | None = None,
     ) -> dict[str, object] | None:
         """``payload`` run by ``oauth_job`` in a process of its own, through an auth sandbox
-        made for it in Kubernetes: what it came to, or None when it waits (said)."""
+        made for it in Kubernetes: what it came to, or None when it waits (said). An
+        exchange's process asks, just before it spends the code, whether it may: yes only
+        while control still has ``spend``'s attempt exchanging, with time left past the
+        process's own bound to take its outcome."""
         if self.helpers is None:
-            return await self._process(payload, hosts, None, name)
+            return await self._process(payload, hosts, None, name, spend)
         async with self.helpers.sandbox(name) as sandbox:
-            return await self._process(payload, hosts, sandbox, name)
+            return await self._process(payload, hosts, sandbox, name, spend)
 
     async def _process(
         self,
@@ -327,11 +341,13 @@ class OAuthRegistrar:
         hosts: frozenset[str],
         sandbox: str | None,
         name: str,
+        spend: ExchangeJob | None = None,
     ) -> dict[str, object] | None:
         argv = [
             self.python, "-I", "-m", oauth_job.__name__, "--key", str(self.key_file),
             "--openshell", absolute(self.cli.cli, self.cli.env),
             *(item for host in sorted(hosts) for item in ("--host", host)),
+            *(item for host in sorted(self.private) for item in ("--private-host", host)),
         ]  # fmt: skip
         if sandbox is not None and self.helpers is not None:
             argv += ["--sandbox", sandbox, "--python", self.helpers.python]
@@ -339,9 +355,10 @@ class OAuthRegistrar:
             *argv, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE, env=dict(self.cli.env), start_new_session=True,
         )  # fmt: skip
+        started = self.clock.monotonic()
         try:
             output, errors = await asyncio.wait_for(
-                process.communicate(json.dumps(payload).encode() + b"\n"), self.timeout
+                self._talked(process, payload, spend, started), self.timeout
             )
         except TimeoutError:
             await _ended(process)
@@ -359,6 +376,54 @@ class OAuthRegistrar:
         if not isinstance(found, dict) or "refused" in found:
             raise LauncherError(f"auth job {name} was refused: control's job is not one taken")
         return cast(dict[str, object], found)
+
+    async def _talked(
+        self,
+        process: asyncio.subprocess.Process,
+        payload: Mapping[str, object],
+        spend: ExchangeJob | None,
+        started: float,
+    ) -> tuple[bytes, bytes]:
+        """The job's process given ``payload``, each of its questions answered, until it
+        ends: its last line of output, and its standard error."""
+        stdin, stdout, stderr = process.stdin, process.stdout, process.stderr
+        assert stdin is not None  # noqa: S101 - piped
+        assert stdout is not None  # noqa: S101 - piped
+        assert stderr is not None  # noqa: S101 - piped
+        errors = asyncio.create_task(_tail(stderr))
+        stdin.write(json.dumps(payload).encode() + b"\n")
+        await stdin.drain()
+        output = b""
+        while line := await stdout.readline():
+            try:
+                asked = json.loads(line)
+            except ValueError:
+                asked = None
+            if isinstance(asked, dict) and set(cast(dict[str, object], asked)) == {"spend"}:
+                go = spend is not None and await self._spendable(spend, started)
+                stdin.write(json.dumps({"go": go}).encode() + b"\n")
+                await stdin.drain()
+                continue
+            output = line
+        with contextlib.suppress(OSError):
+            stdin.close()
+        await process.wait()
+        return output, await errors
+
+    async def _spendable(self, job: ExchangeJob, started: float) -> bool:
+        """Whether control still has ``job``'s attempt exchanging, as it answers now, with
+        time left past this process's own bound for control to take its outcome."""
+        try:
+            answer = await asyncio.to_thread(self.control.connections)
+        except (LauncherError, OSError, ValueError):
+            return False
+        left = self.timeout - (self.clock.monotonic() - started)
+        return any(
+            found.server == job.server
+            and found.attempt == job.attempt
+            and found.until - self._now() > left * 1000
+            for found in answer.exchange
+        )
 
     async def _unrefresh(self, job: Unrefresh) -> None:
         if job.provider in provider_names(await self.cli.json("provider", "list")):
@@ -428,18 +493,22 @@ class OAuthRegistrar:
                 self.say(f"server {watched.server}'s refresh: {status}, {recovery} ({failure})")
 
     def due(self, watched: Watched, expires: int | None, now: int) -> str | None:
-        """Whether the server's token is rotated now, ``quiet`` or ``forced``: once after a
-        401, forced; else by its expiry, from ``QUIET`` before it, forced from ``FORCED``,
-        and never within ``LEFT`` of it, nor within ``GAP`` of its last rotation."""
+        """Whether the server's token is rotated now, ``quiet`` or ``forced``: never within
+        ``LEFT`` of its expiry, when the gateway's own sweep may come first, nor within
+        ``GAP`` of its last rotation; once a 401 asked one, at the next quiet moment, as any
+        other; else by its expiry, from ``QUIET`` before it; and forced, whatever is in
+        flight, from ``FORCED``."""
+        left = expires - now if expires is not None else None
+        if left is not None and left <= LEFT:
+            return None
+        if now - self.rotated_at.get(watched.server, -math.inf) < GAP:
+            return None
+        if left is not None and left <= FORCED:
+            return "forced"
         if watched.rotate:
-            return "forced"
-        if expires is None:
+            return "quiet"
+        if left is None:
             return None
-        left = expires - now
-        if left <= LEFT or now - self.rotated_at.get(watched.server, -math.inf) < GAP:
-            return None
-        if left <= FORCED:
-            return "forced"
         return "quiet" if left <= QUIET else None
 
     async def _rotate(self, watched: Watched, *, quiet: bool) -> bool:
@@ -544,6 +613,14 @@ def memory_file(directory: Path) -> Path:
 
 def _bound[T](step: Callable[[T], Awaitable[None]], job: T) -> Callable[[], Awaitable[None]]:
     return lambda: step(job)
+
+
+async def _tail(stream: asyncio.StreamReader, keep: int = 4096) -> bytes:
+    """What ``stream`` gave until its end, its last ``keep`` bytes alone kept."""
+    kept = b""
+    while chunk := await stream.read(65536):
+        kept = (kept + chunk)[-keep:]
+    return kept
 
 
 async def _ended(process: asyncio.subprocess.Process) -> None:

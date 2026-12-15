@@ -54,6 +54,7 @@ configure moves); ``provider refresh status`` prints 0.1.12's table, its header 
 ``provider refresh rotate`` mints, moving the expiry by the state's ``refresh_lifetime``
 (3600 s by default), the provider's revision and its ``mints``, and prints "Rotation
 requested", or with ``refresh-parks`` in the behaviour parks it as ``reauthorize``
+(``refresh-rotate-fails`` makes it fail outright)
 (``oauth_invalid_grant``) and prints "Rotation request recorded", both exit 0;
 ``provider refresh delete`` drops it; and ``provider update`` of a credential whose refresh
 is configured fails, as the gateway refuses it. ``provider list`` gives each configured
@@ -338,6 +339,9 @@ def refresh(rest: list[str]) -> None:
         note(f"provider refresh delete {name} {key}")
         print(f"\u2713 Deleted refresh config for {name} {key}")
         return
+    if "refresh-rotate-fails" in behaviours():
+        print("error: the gateway could not mint from the refresh token", file=sys.stderr)
+        sys.exit(1)
     if "refresh-parks" in behaviours():
         found.update(status="reauthorization_required", recovery="reauthorize",
                      failure="oauth_invalid_grant")  # fmt: skip

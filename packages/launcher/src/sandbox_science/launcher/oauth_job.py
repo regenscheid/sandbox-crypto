@@ -64,7 +64,8 @@ import os
 import subprocess
 import sys
 import tempfile
-from collections.abc import Mapping, Sequence
+import time
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -88,6 +89,7 @@ from sandbox_science.contracts.oauth import (
     checked_value,
     https_url,
     open_value,
+    same_host,
     scopes_of,
     seal_value,
 )
@@ -124,6 +126,9 @@ CLIENT_NAME: Final = "Sandbox Science"
 _METADATA_BYTES: Final = 64 * 1024
 _STDIN_BYTES: Final = 256 * 1024
 _EXEC_SECONDS: Final = 120.0
+REQUESTS_SECONDS: Final = 240.0
+"""How long all of one job's requests may take together, each within ``oauth_http``'s own
+bound: a server that answers slowly, request after request, keeps no job past it."""
 MCP_REVISION: Final = "2025-11-25"
 _JSON: Final = {"Accept": "application/json"}
 
@@ -134,6 +139,11 @@ class JobError(Exception):
 
 class UnavailableError(Exception):
     """Trouble that is not the job's (the gateway, the sandbox, the key): it waits."""
+
+
+class RotationError(RegistrationError):
+    """A reconnect's new refresh epoch configured, whose rotation then failed: the old
+    grant's refresh is replaced all the same."""
 
 
 @dataclass(frozen=True)
@@ -165,8 +175,15 @@ class Requests:
         cli: str | None = None,
         sandbox: str | None = None,
         python: str | None = None,
+        private: frozenset[str] = frozenset(),
+        budget: float = REQUESTS_SECONDS,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        self.hosts = hosts
+        self.hosts, self.private, self.clock = hosts, private, clock
+        """``private``: the auth hosts the operator lets resolve to addresses that are not
+        public, on a host (``[mcp_direct] auth_private_hosts``)."""
+        self.deadline = clock() + budget
+        self.budget = budget
         self._process: subprocess.Popen[str] | None = None
         if sandbox is not None:
             if cli is None or python is None:
@@ -196,16 +213,21 @@ class Requests:
         headers: Mapping[str, str],
         body: str | None = None,
     ) -> Answer:
-        """One request's answer; a ``JobError`` when there is none."""
+        """One request's answer, within what is left of the job's ``REQUESTS_SECONDS``; a
+        ``JobError`` when there is none."""
+        left = self.deadline - self.clock()
+        if left <= 0:
+            raise JobError(f"the job's requests took over {self.budget:g} s")
         asked = {
             "method": method,
             "url": url,
             "headers": dict(headers),
             "body": body,
             "limit": _METADATA_BYTES,
+            "timeout": min(oauth_http.TIMEOUT, left),
         }
         if self._process is None:
-            found = oauth_http.fetch(asked, self.hosts)
+            found = oauth_http.fetch(asked, self.hosts, checked=True, private=self.private)
         else:
             found = self._relayed(asked)
         if "error" in found:
@@ -293,7 +315,13 @@ def discover(job: DiscoveryJob, requests: Requests, key: RegistrarKey) -> Discov
             raise JobError("the server publishes no protected resource metadata (RFC 9728)")
         resource = _resource(metadata.get("resource"), job.url)
         issuers = _list(metadata.get("authorization_servers"), "authorization_servers", 16)
-        asked = job.scopes or scopes_of(said.get("scope", "")) or _scopes(metadata)
+        supported = (
+            _scopes(metadata) if isinstance(metadata.get("scopes_supported"), list) else None
+        )
+        offered = scopes_of(said.get("scope", "")) or _scopes(metadata)
+        if supported is not None:
+            offered = tuple(scope for scope in offered if scope in supported)
+        asked = job.scopes or offered
         found, issuer = None, ""
         for issuer in [_https(item, "an authorization server") for item in issuers[:4]]:
             for url in _issuer_metadata(issuer):
@@ -323,14 +351,24 @@ def discover(job: DiscoveryJob, requests: Requests, key: RegistrarKey) -> Discov
             )
         if "authorization_endpoint" not in endpoints or "token_endpoint" not in endpoints:
             raise JobError(f"{issuer}'s metadata names no authorization or token endpoint")
+        revocation = found.get("revocation_endpoint")
+        revocation = _https(revocation, "revocation_endpoint") if revocation else None
+        # Each endpoint on the issuer's own host: no server's metadata names another
+        # authorization server's endpoints as its own, so that no code, token or secret of
+        # one server's grant goes to another's, nor one's grant is taken for another's
+        # (RFC 9700, 4.4).
+        for name, value in (*endpoints.items(), ("revocation_endpoint", revocation)):
+            if value is not None and not same_host(value, issuer):
+                raise JobError(
+                    f"{issuer}'s {name} is not on its own host: an authorization server's "
+                    "endpoints are taken on its issuer's host alone"
+                )
         # The authorization endpoint is the admin's browser's to open, not this job's to
         # reach: it is listed all the same, so that no server's word sends the admin to sign
         # in on a host the operator did not approve.
         for name in ("token_endpoint", "registration_endpoint", "authorization_endpoint"):
             if not requests.allowed(endpoints[name]):
                 return waiting(endpoints[name])
-        revocation = found.get("revocation_endpoint")
-        revocation = _https(revocation, "revocation_endpoint") if revocation else None
         client: dict[str, object] = {
             "redirect_uris": [job.redirect_uri],
             "token_endpoint_auth_method": method,
@@ -365,6 +403,7 @@ def discover(job: DiscoveryJob, requests: Requests, key: RegistrarKey) -> Discov
                 revocation_endpoint=revocation,
                 resource=resource,
                 scopes=asked,
+                supported=supported,
                 iss_required=found.get("authorization_response_iss_parameter_supported") is True,
                 auth_method=given,
                 client_id=str(registered.get("client_id", "")),
@@ -387,6 +426,12 @@ def discover(job: DiscoveryJob, requests: Requests, key: RegistrarKey) -> Discov
         )
     except JobError as exc:
         return Discovered(write=job.write, outcome="failed", reason=str(exc)[:2000])
+    except ValueError as exc:
+        # An answer no model of this job takes, a host name among them: the discovery
+        # fails, said, rather than waiting at every poll; never the error's own text,
+        # which could repeat what was answered.
+        why = f"an answer is not one a discovery takes ({type(exc).__name__})"
+        return Discovered(write=job.write, outcome="failed", reason=why)
 
 
 _INITIALIZE: Final = {
@@ -564,11 +609,18 @@ def profile(job: ExchangeJob) -> dict[str, object]:
 
 
 def exchange(
-    job: ExchangeJob, requests: Requests, key: RegistrarKey, openshell: OpenShell
+    job: ExchangeJob,
+    requests: Requests,
+    key: RegistrarKey,
+    openshell: OpenShell,
+    spend: Callable[[], bool] = lambda: True,
 ) -> tuple[Exchanged, bool]:
     """The attempt's code exchanged and its tokens handed to the gateway: the report, and
-    whether an existing provider was updated. Trouble before the code is sent raises
-    ``UnavailableError``, which leaves the job for the next poll."""
+    whether the gateway's refresh of an existing provider was configured anew (a new epoch,
+    which has its connectors attached again). Trouble before the code is sent raises
+    ``UnavailableError``, which leaves the job for the next poll; and the code is spent only
+    once ``spend`` says control still has this attempt's exchange under way, with time
+    left to take its outcome (the registrar asks control at that moment)."""
     registration = job.registration
     wanted = profile(job)
     provider = f"ss-mcp-{job.server}"
@@ -606,6 +658,11 @@ def exchange(
         "code_verifier": verifier,
         "resource": registration.resource,
     }
+    if job.until <= int(time.time() * 1000) or not spend():
+        raise UnavailableError(
+            "control no longer has this attempt's exchange under way, or too little time is "
+            "left to take its outcome: its code is not spent"
+        )
     try:
         answer = requests.call(
             "POST", registration.token_endpoint, *_authenticated(registration, secret, form)
@@ -627,7 +684,10 @@ def exchange(
     except (RegistrationError, OSError) as exc:
         revoked = _revoke(registration, requests, secret, [tokens.refresh, tokens.access])
         why = f"the gateway did not take the tokens: {exc}"
-        return _failed(job, why, revoked=revoked), False
+        replaced = isinstance(exc, RotationError)
+        # A new epoch whose rotation failed: the old grant's refresh is gone all the same,
+        # and running connectors' handles fail closed, so they are attached again.
+        return _failed(job, why, revoked=revoked, replaced=replaced), replaced
     report = Exchanged(
         attempt=job.attempt,
         outcome="connected",
@@ -732,7 +792,12 @@ def _handed(
         values[SECRET_ENV] = secret
     if exists:
         openshell.registered(configure, values)
-        openshell.checked("provider", "refresh", "rotate", provider, "--credential-key", ACCESS_KEY)
+        try:
+            openshell.checked(
+                "provider", "refresh", "rotate", provider, "--credential-key", ACCESS_KEY
+            )
+        except RegistrationError as exc:
+            raise RotationError(str(exc)) from None
         return
     if not has_profile(openshell.json("provider", "profile", "list"), str(wanted["id"])):
         with tempfile.TemporaryDirectory(prefix="ss-profile-") as folder:
@@ -776,6 +841,7 @@ def _failed(
     reason: str,
     refused: bool = False,
     revoked: Literal["revoked", "failed", "not_named"] | None = None,
+    replaced: bool = False,
 ) -> Exchanged:
     return Exchanged(
         attempt=job.attempt,
@@ -783,6 +849,7 @@ def _failed(
         reason=reason[:2000],
         refused_client=refused,
         revoked=revoked,
+        replaced=replaced,
     )
 
 
@@ -794,8 +861,11 @@ def run(
     hosts: frozenset[str],
     sandbox: str | None,
     python: str | None,
+    private: frozenset[str] = frozenset(),
+    spend: Callable[[str], bool] = lambda _: True,
 ) -> dict[str, object]:
-    """One job, as its standard input gives it: what it came to."""
+    """One job, as its standard input gives it: what it came to. ``spend`` asks the
+    registrar, just before an exchange's code is spent, whether it may be."""
     environment = dict(os.environ)
     check_environment(environment)
     for name in (REFRESH_ENV, SECRET_ENV):
@@ -820,16 +890,35 @@ def run(
         raise UnavailableError(str(exc)) from None
     openshell = OpenShell(check_cli(cli)) if sandbox is not None or exchanging else None
     requests = Requests(
-        hosts, cli=openshell.cli if openshell else None, sandbox=sandbox, python=python
+        hosts,
+        cli=openshell.cli if openshell else None,
+        sandbox=sandbox,
+        python=python,
+        private=private,
     )
     try:
         if isinstance(job, DiscoveryJob):
             return discover(job, requests, key).model_dump(mode="json")
         assert openshell is not None  # noqa: S101 - made for an exchange
-        report, updated = exchange(job, requests, key, openshell)
+        attempt = job.attempt
+        report, updated = exchange(job, requests, key, openshell, lambda: spend(attempt))
         return {**report.model_dump(mode="json"), "updated": updated}
     finally:
         requests.close()
+
+
+def _asked_to_spend(attempt: str) -> bool:
+    """Ask the registrar, on standard output, whether the attempt's code may be spent now,
+    and read its answer on standard input: one line each, ``{"spend": attempt}`` and
+    ``{"go": true}``. Anything else is no."""
+    sys.stdout.write(json.dumps({"spend": attempt}) + "\n")
+    sys.stdout.flush()
+    line = sys.stdin.buffer.readline(256)
+    try:
+        answer = json.loads(line)
+    except ValueError:
+        return False
+    return isinstance(answer, dict) and cast(dict[str, object], answer).get("go") is True
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -842,6 +931,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--sandbox", help="the auth sandbox the requests go through")
     parser.add_argument("--python", help="the auth sandbox's Python")
     parser.add_argument("--host", action="append", default=[], help="an auth host it may reach")
+    parser.add_argument(
+        "--private-host",
+        action="append",
+        default=[],
+        help="an auth host that may resolve to an address that is not public",
+    )
     args = parser.parse_args(argv)
     try:
         harden()
@@ -855,6 +950,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             hosts=frozenset(host.lower() for host in args.host),
             sandbox=args.sandbox,
             python=args.python,
+            private=frozenset(host.lower() for host in args.private_host),
+            spend=_asked_to_spend,
         )
     except (UnavailableError, RegistrationError) as exc:
         print(f"error: {exc}", file=sys.stderr)

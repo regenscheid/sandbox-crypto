@@ -974,3 +974,37 @@ def test_an_oauth_entry_approves_the_access_token_in_authorization_alone(tmp_pat
     for credentials in ({"Authorization": "OTHER_KEY"}, {"X-Token": "OAUTH_ACCESS_TOKEN"}):
         moved = compiled(credentials)
         assert (moved.servers, moved.left_out) == ({}, {"keys": "awaiting_policy"}), credentials
+
+
+def test_a_project_whose_policy_names_its_scopes_is_given_no_connection_holding_more(
+    tmp_path: Path,
+) -> None:
+    """MC-58, review M4: one connection serves every project given the server (MC-51); a
+    project whose policy's oauth entry names the scopes it may have is not given one whose
+    grant holds a scope beyond them, and is told which; one that names none is given it."""
+    from sandbox_science.policy import parse_policy
+
+    site = direct_files(tmp_path)
+    bounded = OAUTH.replace("provider: ss-mcp-keys}", "provider: ss-mcp-keys, scopes: [keys:read]}")
+
+    def compiled(policy: str, scopes: tuple[str, ...]) -> direct_mcp.DirectEgress:
+        server = McpDirectServer(
+            credentials={"Authorization": "OAUTH_ACCESS_TOKEN"}, scheme="Bearer"
+        )
+        return direct_mcp.compile_connector_egress(
+            policy=parse_policy(policy),
+            ceiling=site / "pool-ceiling.yaml",
+            targets=site / "targets.yaml",
+            project="lattice",
+            servers={"keys": server},
+            python="/opt/sandbox-science/bin/python",
+            providers={"keys": {"ss-mcp-keys"}},
+            attachable=("ss-mcp-keys",),
+            granted={"keys": scopes},
+        )
+
+    assert list(compiled(bounded, ("keys:read",)).servers) == ["keys"]
+    beyond = compiled(bounded, ("keys:read", "keys:admin"))
+    assert (beyond.servers, beyond.left_out) == ({}, {"keys": "awaiting_policy"})
+    assert any("keys:admin" in warning for warning in beyond.warnings())
+    assert list(compiled(OAUTH, ("keys:read", "keys:admin")).servers) == ["keys"]

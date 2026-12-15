@@ -348,7 +348,17 @@ def put(
         before = found.body.provider or f"ss-mcp-{name}"
         if (body.provider or f"ss-mcp-{name}") != before:
             _moved(db, actor, name, before)
+    if isinstance(body, Server):
+        _connection(db, actor, name)
     return stored
+
+
+def _connection(db: sqlite3.Connection, actor: Actor, server: str) -> None:
+    """An ``oauth`` connection that its server's change, or removal, leaves stale is
+    retired in the same change (``connections.retired``, MC-45, MC-53)."""
+    from . import connections  # which imports this module
+
+    connections.retired(db, actor, server)
 
 
 def _moved(db: sqlite3.Connection, actor: Actor, name: str, before: str) -> None:
@@ -493,9 +503,12 @@ def _removed(
             _removed(
                 db, actor, depending.kind, depending.name, expected=depending.revision, note=with_it
             )
-    return _store(
+    gone = _store(
         db, actor, "remove", found, found.owner, "removed", found.body, found.detached_from, note
     )
+    if kind == "server":
+        _connection(db, actor, name)
+    return gone
 
 
 def kept_as(
@@ -706,7 +719,14 @@ def authorized(actor: Actor) -> None:
 
 
 def _check(db: sqlite3.Connection, kind: str, name: str, body: Body, *, sealed: bool) -> None:
-    """What a record's body must agree with in the other records."""
+    """What a record's body must agree with in the other records; an ``oauth`` server's,
+    that a connection can be made for it (``connections.oauth_record``), so that no record
+    stops the jobs of every other (MC-53)."""
+    if isinstance(body, Server) and body.auth == "oauth" and body.url is not None:
+        from . import connections  # which imports this module
+
+        if (why := connections.oauth_record(body)) is not None:
+            raise ControlError(INVALID_REQUEST, f"server {name}: {why}")
     if isinstance(body, Credential):
         server = row(db, "server", name)
         if server is None or server.status == "removed" or not isinstance(server.body, Server):

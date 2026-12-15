@@ -9,10 +9,11 @@ the registrar reports back.
   their own (``LABEL``), so that no such envelope opens as a credential's or the other way
   round. The associated data (``OAuthBound.associated_data``) binds the deployment, the
   server, the attempt's or the registration's ID, what it is (``kind``), when it was sealed,
-  and the authorization server's issuer, token endpoint, the client ID, the redirect URI
-  and the resource the value is for: a control that hands the registrar another token
-  endpoint, client or redirect URI than the one the value was sealed for gets nothing
-  opened. The plaintext is the value as UTF-8, a printable ASCII string.
+  and the authorization server's issuer, token and revocation endpoints, the client ID, the
+  redirect URI and the resource the value is for: a control that hands the registrar
+  another token or revocation endpoint, client or redirect URI than the one the value was
+  sealed for gets nothing opened, so that no value or token goes where its registration
+  did not say. The plaintext is the value as UTF-8, a printable ASCII string.
 - **Asked** (``GET /managed/connections``, ``ManagedConnections``): discoveries and
   registrations (``DiscoveryJob``), exchanges of an attempt whose callback arrived
   (``ExchangeJob``), the deletion of a disconnected server's refresh configuration
@@ -36,7 +37,7 @@ from urllib.parse import urlsplit
 
 from pydantic import AfterValidator, Field, StringConstraints, model_validator
 
-from .managed_connectors import ProviderName, ServerName
+from .managed_connectors import SERVER_NAME, ProviderName, ServerName
 from .model import Contract
 from .sealing import (
     VERSION,
@@ -56,7 +57,9 @@ ACCESS_KEY: Final = "OAUTH_ACCESS_TOKEN"
 """The provider key of an ``oauth`` server's access token: its connectors send it as
 ``Authorization: Bearer <placeholder>`` (MC-56)."""
 CALLBACK_PATH: Final = "/oauth/callback"
-"""The redirect URI's path on the workspace's origin (MC-52)."""
+"""The redirect URIs' path on the workspace's origin, each server's ``/oauth/callback/<server>``
+(MC-52): one a server, so that an authorization server's answer for one server's client is
+never taken as another's (RFC 9700, 4.4.2)."""
 ATTEMPT_SECONDS: Final = 600
 """How long an attempt waits for its callback, and then its exchange (MC-1: 10 minutes)."""
 PAUSE_MOST: Final = 90.0
@@ -70,6 +73,10 @@ _REASON: Final = 2000
 
 Millis = Annotated[int, Field(strict=True, ge=0, lt=2**53)]
 """A time in milliseconds since the Unix epoch."""
+_HOST: Final = re.compile(r"[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?")
+"""A host name as the auth hosts list one: what ``Host`` takes, and every host an https URL
+of a connection may name."""
+_CALLBACK: Final = re.compile(rf"{re.escape(CALLBACK_PATH)}/({SERVER_NAME})")
 
 
 def https_url(value: str) -> str:
@@ -90,6 +97,8 @@ def https_url(value: str) -> str:
         raise ValueError("not an https:// URL with a valid port") from None
     if _address(parts.hostname):
         raise ValueError("an https URL whose host is an IP address is refused")
+    if _HOST.fullmatch(parts.hostname) is None:
+        raise ValueError("an https URL whose host is not a host name the auth hosts may list")
     return value
 
 
@@ -105,13 +114,21 @@ LOOPBACK: Final = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
 def redirect_uri(value: str) -> str:
-    """The workspace's callback: ``https://HOST[:PORT]/oauth/callback``, or on a host its
-    loopback address over plain HTTP with its port, which MCP allows without TLS."""
+    """A server's callback on the workspace: ``https://HOST[:PORT]/oauth/callback/<server>``,
+    or on a host its loopback address over plain HTTP with its port, which MCP allows
+    without TLS."""
     if not 0 < len(value) <= 2048 or not value.isascii() or not value.isprintable():
         raise ValueError("not a printable ASCII URL")
     parts = urlsplit(value)
-    if parts.path != CALLBACK_PATH or parts.query or "#" in value or "@" in parts.netloc:
-        raise ValueError(f"a redirect URI is the workspace's {CALLBACK_PATH}, and nothing more")
+    if (
+        _CALLBACK.fullmatch(parts.path) is None
+        or parts.query
+        or "#" in value
+        or "@" in parts.netloc
+    ):
+        raise ValueError(
+            f"a redirect URI is the workspace's {CALLBACK_PATH}/<server>, and nothing more"
+        )
     try:
         port = parts.port
     except ValueError:
@@ -121,6 +138,25 @@ def redirect_uri(value: str) -> str:
     if parts.scheme == "http" and parts.hostname in LOOPBACK and port is not None:
         return value
     raise ValueError("a redirect URI is https://, or http:// on a loopback address and port")
+
+
+def callback_of(origin: str, server: str) -> str:
+    """``server``'s redirect URI on the workspace at ``origin``; a ValueError when that is
+    not one a redirect URI may be."""
+    return redirect_uri(f"{origin.rstrip('/')}{CALLBACK_PATH}/{server}")
+
+
+def server_of(uri: str) -> str:
+    """The server a redirect URI is for."""
+    found = _CALLBACK.fullmatch(urlsplit(redirect_uri(uri)).path)
+    assert found is not None  # noqa: S101 - redirect_uri checked it
+    return found.group(1)
+
+
+def same_host(url: str, other: str) -> bool:
+    """Whether two https URLs name the same host and port."""
+    first, second = urlsplit(url), urlsplit(other)
+    return (first.hostname, first.port or 443) == (second.hostname, second.port or 443)
 
 
 HttpsUrl = Annotated[str, AfterValidator(https_url)]
@@ -143,7 +179,8 @@ Kind = Literal["verifier", "code", "client_secret"]
 class OAuthBound(Contract):
     """What a connection's sealed value is for, its associated data: the deployment, the
     server, the attempt's (or the registration's) ID, what the value is, when it was
-    sealed, and the authorization server, client and redirect URI it may be used with."""
+    sealed, and the authorization server, client and redirect URI it may be used with, and
+    where its tokens may be revoked (none: nowhere)."""
 
     deployment: Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9.:/-]{0,126}$")]
     server: ServerName
@@ -152,6 +189,7 @@ class OAuthBound(Contract):
     sealed_at: SealedAt
     issuer: HttpsUrl
     token_endpoint: HttpsUrl
+    revocation_endpoint: HttpsUrl | None
     client_id: ClientId
     redirect_uri: RedirectUri
     resource: HttpsUrl
@@ -228,6 +266,9 @@ class Registration(Contract):
     scopes: Scopes = ()
     """The scopes the server asks: ``WWW-Authenticate``'s ``scope``, else its metadata's
     ``scopes_supported``; none, and no ``scope`` is sent."""
+    supported: Scopes | None = None
+    """Its protected resource metadata's ``scopes_supported``, when it lists them: what an
+    attempt may ask when no project's policy names the scopes (MC-58)."""
     iss_required: bool = False
     """The authorization server says it sends ``iss`` with its answer (RFC 9207)."""
     auth_method: AuthMethod
@@ -247,10 +288,21 @@ class Registration(Contract):
             sealed_at=sealed_at,
             issuer=self.issuer,
             token_endpoint=self.token_endpoint,
+            revocation_endpoint=self.revocation_endpoint,
             client_id=self.client_id,
             redirect_uri=self.redirect_uri,
             resource=self.resource,
         )
+
+    def pinned(self) -> str | None:
+        """Why its endpoints are not all on its issuer's own host, or None: no endpoint is
+        taken on another host, so that no server's metadata names another authorization
+        server's endpoints as its own (RFC 9700, 4.4)."""
+        for name in ("authorization_endpoint", "token_endpoint", "revocation_endpoint"):
+            value = getattr(self, name)
+            if value is not None and not same_host(value, self.issuer):
+                return f"its {name} is not on its issuer's host"
+        return None
 
 
 class DiscoveryJob(Contract):
@@ -268,7 +320,8 @@ class DiscoveryJob(Contract):
 class ExchangeJob(Contract):
     """An attempt's exchange (MC-54): its sealed verifier and code, and, for a
     confidential client, the client secret sealed at its registration; the registration
-    each was sealed for, which opens nothing if it is not the one they name."""
+    each was sealed for, which opens nothing if it is not the one they name; and until
+    when control takes its outcome, past which no code is spent."""
 
     server: ServerName
     provider: ProviderName
@@ -279,6 +332,7 @@ class ExchangeJob(Contract):
     verifier: Envelope
     code: Envelope
     secret: Envelope | None = None
+    until: Millis
 
     @model_validator(mode="after")
     def _secret(self) -> Self:
@@ -340,8 +394,10 @@ class Discovered(Contract):
 class Exchanged(Contract):
     """An exchange's outcome: connected, with the scopes granted and the access token's
     expiry; or failed, with why, whether the client was refused (``invalid_client``: the
-    next connect registers anew) and, when tokens were issued and could not be handed to
-    the gateway, whether they were revoked."""
+    next connect registers anew), when tokens were issued and could not be handed to the
+    gateway, whether they were revoked, and whether the old grant's refresh was replaced
+    all the same (``replaced``: a reconnect's new epoch, whose rotation failed), which
+    leaves the connection needing a reconnect and its connectors attached again."""
 
     kind: Literal["exchanged"] = "exchanged"
     attempt: WriteId
@@ -351,6 +407,7 @@ class Exchanged(Contract):
     reason: Reason = ""
     refused_client: bool = False
     revoked: Literal["revoked", "failed", "not_named"] | None = None
+    replaced: bool = False
 
 
 class Refreshed(Contract):

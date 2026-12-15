@@ -544,21 +544,29 @@ class ConnectorHub:
         status, as the runtime's (``RuntimeSource``)."""
         if self.closed is not None and self.closed(server) is not None:
             return Listing("unavailable", error_kind="reconnect_needed")
-        await self._quiet(server, self.clock.monotonic() + LIST_SECONDS)
-        link = self.current(project)
-        if link is None or link.channel is None:
-            return Listing("unavailable", error_kind="connector_unavailable")
-        if server not in link.servers:
-            return Listing("unavailable", error_kind="undeclared_server")
-        # A slot first, outside the listing's own bound: a connector busy with relays is
-        # said to be so, not to be slow to list.
-        if not await _acquire(self.clock, link.slots, LIST_SECONDS):
-            return Listing("unavailable", error_kind="connector_busy")
-        if self.current(project) is not link:
-            # Fenced, superseded or gone as it waited: nothing goes out on a connection
-            # that only drains (CS-30), and nothing was sent.
+        deadline = self.clock.monotonic() + LIST_SECONDS
+        while True:
+            # A pause of the server's calls holds its listings too, as its token is rotated
+            # (MC-57), and a listing that waited for a slot checks it again, as a call does.
+            if not await self._quiet(server, deadline):
+                return Listing("unavailable", error_kind="connector_unavailable")
+            link = self.current(project)
+            if link is None or link.channel is None:
+                return Listing("unavailable", error_kind="connector_unavailable")
+            if server not in link.servers:
+                return Listing("unavailable", error_kind="undeclared_server")
+            # A slot first, outside the listing's own bound: a connector busy with relays is
+            # said to be so, not to be slow to list.
+            if not await _acquire(self.clock, link.slots, LIST_SECONDS):
+                return Listing("unavailable", error_kind="connector_busy")
+            if self.current(project) is not link:
+                # Fenced, superseded or gone as it waited: nothing goes out on a connection
+                # that only drains (CS-30), and nothing was sent.
+                link.slots.release()
+                return Listing("unavailable", error_kind="connector_unavailable")
+            if not self._is_paused(server):
+                break
             link.slots.release()
-            return Listing("unavailable", error_kind="connector_unavailable")
         try:
             try:
                 self._flight[server] = self._flight.get(server, 0) + 1

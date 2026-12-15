@@ -6,13 +6,21 @@ host imports. It imports nothing but Python's own modules, since the runtime man
 its text to the sandbox's Python.
 
 Each request is one JSON line on standard input, ``{"method": "GET" | "POST", "url",
-"headers", "body", "limit"}``, and each answer one JSON line on standard output:
+"headers", "body", "limit", "timeout"}``, and each answer one JSON line on standard output:
 ``{"status", "type", "challenge", "body"}``, or ``{"error"}`` saying why there is none.
 Only ``GET`` and ``POST`` to ``https://`` URLs on port 443 of the hosts named on its
 command line are made; no redirect is followed (a 3xx is the answer); at most ``limit``
-bytes of a body are read, within ``TIMEOUT`` seconds. Nothing is printed but the answers,
-and an error says no more than the kind of trouble: what a request or answer holds, a code,
-a verifier or a token, is never in it.
+bytes of a body are read, the whole request within ``timeout`` seconds (at most
+``TIMEOUT``). Nothing is printed but the answers, and an error says no more than the kind
+of trouble: what a request or answer holds, a code, a verifier or a token, is never in it.
+
+On a host, where the registrar's job makes its requests itself with no proxy between it
+and the internet, each host's addresses are resolved and checked first (``checked``): one
+that resolves to an address that is not public (loopback, private, link-local, reserved)
+is refused, unless the operator listed it as one that may (``private``), and the request
+goes to the address checked, so that no answer of a resolver between the check and the
+connection sends it elsewhere. Through a proxy, as in an auth sandbox, the proxy resolves
+the host, and its policy decides.
 """
 
 from __future__ import annotations
@@ -20,13 +28,18 @@ from __future__ import annotations
 import http.client
 import ipaddress
 import json
+import socket
+import ssl
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import cast
+from typing import Any, cast
 
 TIMEOUT = 30.0
+PORT = 443
+"""The one port a request goes to (``allowed``)."""
 LIMIT = 256 * 1024
 """The most bytes of an answer's body read: metadata, a registration and tokens fit."""
 
@@ -64,14 +77,22 @@ def allowed(url: object, hosts: frozenset[str]) -> bool:
     )
 
 
-def fetch(asked: object, hosts: frozenset[str]) -> dict[str, object]:
-    """One request's answer, or why there is none."""
+def fetch(
+    asked: object,
+    hosts: frozenset[str],
+    *,
+    checked: bool = False,
+    private: frozenset[str] = frozenset(),
+) -> dict[str, object]:
+    """One request's answer, or why there is none; with ``checked``, its host's addresses
+    checked first (the module's docstring)."""
     if not isinstance(asked, dict):
         return {"error": "not a request"}
     given = cast(dict[str, object], asked)
     method, url = given.get("method"), given.get("url")
     headers: object = given.get("headers") or {}
     body, limit = given.get("body"), given.get("limit", LIMIT)
+    timeout = given.get("timeout", TIMEOUT)
     if method not in ("GET", "POST") or not allowed(url, hosts):
         return {"error": "not a GET or POST of an https URL on port 443 of a listed host"}
     if not isinstance(headers, dict):
@@ -83,29 +104,102 @@ def fetch(asked: object, hosts: frozenset[str]) -> dict[str, object]:
         return {"error": "its body is not text"}
     if not isinstance(limit, int) or not 0 < limit <= LIMIT:
         limit = LIMIT
+    if not isinstance(timeout, int | float) or not 0 < timeout <= TIMEOUT:
+        timeout = TIMEOUT
+    deadline = time.monotonic() + float(timeout)
+    data = body.encode("utf-8") if body is not None else None
+    fields = {str(k): str(v) for k, v in named.items()}
+    if checked and not _proxied(str(url)):
+        return _direct(str(method), str(url), fields, data, limit, deadline, private)
     request = urllib.request.Request(  # noqa: S310 - an https URL, checked above
-        str(url),
-        data=body.encode("utf-8") if body is not None else None,
-        method=str(method),
-        headers={str(k): str(v) for k, v in named.items()},
+        str(url), data=data, method=str(method), headers=fields
     )
     opener = urllib.request.build_opener(_Kept())
     try:
-        with opener.open(request, timeout=TIMEOUT) as response:
-            return _answer(response.status, response.headers, response, limit)
+        with opener.open(request, timeout=float(timeout)) as response:
+            return _answer(response.status, response.headers, response, limit, deadline)
     except urllib.error.HTTPError as error:
         with error:
-            return _answer(error.code, error.headers, error, limit)
+            return _answer(error.code, error.headers, error, limit, deadline)
     except urllib.error.URLError as error:
         return {"error": f"the host could not be reached ({type(error.reason).__name__})"}
     except (OSError, http.client.HTTPException, ValueError) as error:
         return {"error": f"the request failed ({type(error).__name__})"}
 
 
-def _answer(status: int, headers: object, stream: object, limit: int) -> dict[str, object]:
-    read = getattr(stream, "read", None)
-    data: object = read(limit + 1) if callable(read) else b""
-    if not isinstance(data, bytes) or len(data) > limit:
+def _proxied(url: str) -> bool:
+    """Whether a proxy of this process's environment takes ``url``'s request."""
+    host = urllib.parse.urlsplit(url).hostname or ""
+    return "https" in urllib.request.getproxies() and not urllib.request.proxy_bypass(host)
+
+
+def public(address: str) -> bool:
+    """Whether ``address`` is one on the public internet: not loopback, private,
+    link-local, reserved, multicast or unspecified, in any of its forms."""
+    try:
+        found = ipaddress.ip_address(address.split("%", 1)[0])
+    except ValueError:
+        return False
+    if isinstance(found, ipaddress.IPv6Address) and found.ipv4_mapped is not None:
+        found = found.ipv4_mapped
+    return found.is_global and not found.is_multicast
+
+
+class _Pinned(http.client.HTTPSConnection):
+    """A TLS connection to ``address``, verified for its host name."""
+
+    def __init__(self, host: str, address: str, timeout: float) -> None:
+        super().__init__(host, PORT, timeout=timeout, context=ssl.create_default_context())
+        self._address = address
+
+    def connect(self) -> None:
+        raw = socket.create_connection((self._address, PORT), self.timeout)
+        context = cast(Any, self)._context
+        self.sock = context.wrap_socket(raw, server_hostname=self.host)
+
+
+def _direct(
+    method: str,
+    url: str,
+    headers: dict[str, str],
+    data: bytes | None,
+    limit: int,
+    deadline: float,
+    private: frozenset[str],
+) -> dict[str, object]:
+    """``url``'s request made to an address of its host checked to be public, or one the
+    operator listed in ``private``."""
+    parts = urllib.parse.urlsplit(url)
+    host = parts.hostname or ""
+    try:
+        found = socket.getaddrinfo(host, PORT, type=socket.SOCK_STREAM)
+    except (OSError, UnicodeError):
+        return {"error": "the host could not be resolved"}
+    addresses = list(dict.fromkeys(str(item[4][0]) for item in found))
+    if not addresses:
+        return {"error": "the host could not be resolved"}
+    if host not in private and not all(public(address) for address in addresses):
+        return {"error": "the host resolves to an address that is not public"}
+    path = parts.path or "/"
+    target = f"{path}?{parts.query}" if parts.query else path
+    connection = _Pinned(host, addresses[0], max(deadline - time.monotonic(), 0.1))
+    try:
+        connection.request(method, target, body=data, headers=headers)
+        response = connection.getresponse()
+        return _answer(response.status, response.headers, response, limit, deadline)
+    except (OSError, http.client.HTTPException, ValueError) as error:
+        return {"error": f"the request failed ({type(error).__name__})"}
+    finally:
+        connection.close()
+
+
+def _answer(
+    status: int, headers: object, stream: object, limit: int, deadline: float
+) -> dict[str, object]:
+    data = _read(stream, limit, deadline)
+    if data is None:
+        return {"error": "its answer did not come in time"}
+    if len(data) > limit:
         return {"error": f"its answer is over {limit} bytes"}
     get = getattr(headers, "get", None)
     kind = get("Content-Type", "") if callable(get) else ""
@@ -120,6 +214,23 @@ def _answer(status: int, headers: object, stream: object, limit: int) -> dict[st
         "challenge": str(asked)[:8192],
         "body": text,
     }
+
+
+def _read(stream: object, limit: int, deadline: float) -> bytes | None:
+    """At most ``limit + 1`` bytes of ``stream``, a chunk at a time, or None once
+    ``deadline`` passed: no answer that trickles takes longer than its request's bound."""
+    read = getattr(stream, "read1", None) or getattr(stream, "read", None)
+    if not callable(read):
+        return b""
+    data = bytearray()
+    while len(data) <= limit:
+        if time.monotonic() > deadline:
+            return None
+        chunk = read(min(16384, limit + 1 - len(data)))
+        if not isinstance(chunk, bytes) or not chunk:
+            break
+        data += chunk
+    return bytes(data)
 
 
 def main() -> None:

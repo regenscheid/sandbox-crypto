@@ -44,7 +44,13 @@ from sandbox_science.launcher.runtime_manager.settings import RuntimeManagerSett
 from sandbox_science.launcher.state import private_dir
 from sandbox_science.orchestrator.control import ControlError, ControlStore
 from sandbox_science.orchestrator.control.store import store_path
-from sandbox_science.orchestrator.managed import Actor, ManagedRecords, Server
+from sandbox_science.orchestrator.managed import (
+    Actor,
+    Assignment,
+    ManagedRecords,
+    Project,
+    Server,
+)
 from sandbox_science.orchestrator.managed import connections as managed
 from sandbox_science.orchestrator.managed.connectors import view
 from sandbox_science.orchestrator.managed.credentials import pending, record_key, report
@@ -66,7 +72,9 @@ pytestmark = pytest.mark.slow
 
 ADMIN = Actor(way="app", name="carol", sub="sub-carol", admin=True)
 OPERATOR = Actor(way="cli", name="andy")
-CALLBACK = "http://127.0.0.1:18200/oauth/callback"
+ORIGIN = "http://127.0.0.1:18200"
+CALLBACK = f"{ORIGIN}/oauth/callback/notes"
+BINDING = "test-binding-" + "b" * 31
 HOSTS = frozenset({AUTH_HOST, SERVER_HOST})
 
 
@@ -141,19 +149,27 @@ class Deployment:
     async def connected(self, place: World, registrar: OAuthRegistrar) -> dict[str, str]:
         """An admin's Connect, the discovery, the sign-in and the exchange: what the
         browser carried to the callback."""
-        first = managed.connect(self.records, ADMIN, "notes", expected=0, callback=CALLBACK)
+        first = managed.connect(
+            self.records, ADMIN, "notes", expected=0, origin=ORIGIN, binding=BINDING
+        )
         assert first.url is None
         assert first.shown.connection.step == "discovering"
         await registrar.once()
         found = self.connection()
         assert found.connection.step == "ready", found.connection.reason
         made = managed.connect(
-            self.records, ADMIN, "notes", expected=found.revision, callback=CALLBACK
+            self.records, ADMIN, "notes", expected=found.revision, origin=ORIGIN, binding=BINDING
         )
         assert made.url is not None
         answered = await place.sign_in(made.url)
         managed.callback(
-            self.records, ADMIN, answered["state"], code=answered["code"], iss=answered.get("iss")
+            self.records,
+            ADMIN,
+            answered["state"],
+            server="notes",
+            binding=BINDING,
+            code=answered["code"],
+            iss=answered.get("iss"),
         )
         await registrar.once()
         return {**answered, "url": made.url}
@@ -174,8 +190,7 @@ async def test_an_admins_connect_is_discovered_registered_signed_in_and_exchange
         authority = place.authority
     found = site.connection().connection
     assert (found.state, found.scopes) == ("connected", ("notes:read",))
-    assert found.connected_by is not None
-    assert found.connected_by.name == "carol"
+    assert found.connected_by == "carol"
     registration = found.registration
     assert registration is not None
     assert (registration.issuer, registration.auth_method) == (ISSUER, "none")
@@ -221,9 +236,15 @@ async def test_an_admins_connect_is_discovered_registered_signed_in_and_exchange
     assert "oauth2_refresh_token" in profile
     assert f"token_url: {ISSUER}/token" in profile
     assert "endpoints" not in profile
-    # Served to the owners as a bearer token in Authorization.
+    # Served to the owners as a bearer token in Authorization, with the scopes it holds
+    # (review N8: a project given the server, so that this checks something).
+    site.records.add(OPERATOR, "project", "crypto", Project())
+    site.records.add(OPERATOR, "assignment", "crypto/notes", Assignment())
     served = view(site.control, ["crypto"]).served
-    assert served.servers == {} or served.servers["notes"].headers == {"Authorization": ACCESS_KEY}
+    given = served.servers["notes"]
+    assert (given.headers, given.scheme, given.scopes) == (
+        {"Authorization": ACCESS_KEY}, "Bearer", ("notes:read",),
+    )  # fmt: skip
     # Nothing of ours keeps a value: the store, the events, the answers and the logs.
     secrets_ = [access, refresh, answered["code"], answered["state"], form["code_verifier"]]
     stored = site.stored()
@@ -292,7 +313,7 @@ async def test_discovery_stops_at_a_host_the_auth_hosts_do_not_list(
 ) -> None:
     async with world(tmp_path / "oauth") as place:
         registrar = site.registrar(place, hosts=frozenset({SERVER_HOST}))
-        managed.connect(site.records, ADMIN, "notes", expected=0, callback=CALLBACK)
+        managed.connect(site.records, ADMIN, "notes", expected=0, origin=ORIGIN, binding=BINDING)
         await registrar.once()
         found = site.connection().connection
         assert (found.state, found.step, found.host) == (
@@ -358,7 +379,7 @@ async def test_a_disconnect_deletes_the_refresh_then_the_provider_after_the_drai
         before = site.connection()
         made = managed.disconnect(site.records, ADMIN, "notes", expected=before.revision)
         assert made.connection.state == "awaiting_connection"
-        assert made.revocation == f"{ISSUER}/revoke"
+        assert made.revocation_endpoint == f"{ISSUER}/revoke"
         # Held back from every project at once: no owner is given it.
         assert "notes" not in view(site.control, ["crypto"]).served.servers
         # The provider is kept until the refresh configuration is deleted...
@@ -420,12 +441,23 @@ async def test_a_reconnect_configures_a_new_epoch_and_attaches_each_connector_ag
         assert site.reattached == []
         first = site.gateway()["provider_values"]["ss-mcp-notes"][ACCESS_KEY]
         made = managed.connect(
-            site.records, ADMIN, "notes", expected=site.connection().revision, callback=CALLBACK
+            site.records,
+            ADMIN,
+            "notes",
+            expected=site.connection().revision,
+            origin=ORIGIN,
+            binding=BINDING,
         )
         assert made.url is not None
         answered = await place.sign_in(made.url)
         managed.callback(
-            site.records, ADMIN, answered["state"], code=answered["code"], iss=answered["iss"]
+            site.records,
+            ADMIN,
+            answered["state"],
+            server="notes",
+            binding=BINDING,
+            code=answered["code"],
+            iss=answered["iss"],
         )
         await registrar.once()
     gateway = site.gateway()
@@ -521,26 +553,117 @@ async def test_a_short_lived_token_is_rotated_no_sooner_than_its_gap(
     assert rotations(site) == 1
 
 
+async def test_a_reconnect_whose_rotation_fails_needs_reconnecting_and_reattaches(
+    site: Deployment, tmp_path: Path
+) -> None:
+    """Review L6: the new epoch is configured, its rotation fails: the new grant is revoked,
+    each connector is attached again for the epoch, and control shows ``reconnect_needed``
+    rather than ``connected`` while its connectors' handles fail closed."""
+    async with world(tmp_path / "oauth") as place:
+        registrar = site.registrar(place)
+        await site.connected(place, registrar)
+        made = managed.connect(
+            site.records, ADMIN, "notes", expected=site.connection().revision, origin=ORIGIN,
+            binding=BINDING,
+        )  # fmt: skip
+        assert made.url is not None
+        answered = await place.sign_in(made.url)
+        managed.callback(
+            site.records, ADMIN, answered["state"], server="notes", binding=BINDING,
+            code=answered["code"], iss=answered["iss"],
+        )  # fmt: skip
+        state = site.gateway()
+        site.fake.write_text(json.dumps({**state, "behaviour": "refresh-rotate-fails"}))
+        await registrar.once()
+        revoked = place.authority.paths("/revoke")
+    found = site.connection().connection
+    assert found.state == "reconnect_needed"
+    assert site.reattached == ["ss-mcp-notes"]
+    assert len(revoked) == 2  # the refresh token, then the access token
+
+
+async def test_no_code_is_spent_once_control_has_ended_its_exchange(
+    site: Deployment, tmp_path: Path
+) -> None:
+    """Review L5: the job asks the registrar just before the token request, and the
+    registrar asks control then: an attempt control no longer has exchanging (a disconnect
+    meanwhile) has its code left unspent, and nothing is reported or remembered."""
+    async with world(tmp_path / "oauth") as place:
+        registrar = site.registrar(place)
+        first = managed.connect(
+            site.records, ADMIN, "notes", expected=0, origin=ORIGIN, binding=BINDING
+        )
+        assert first.url is None
+        await registrar.once()
+        made = managed.connect(
+            site.records, ADMIN, "notes", expected=site.connection().revision, origin=ORIGIN,
+            binding=BINDING,
+        )  # fmt: skip
+        assert made.url is not None
+        answered = await place.sign_in(made.url)
+        managed.callback(
+            site.records, ADMIN, answered["state"], server="notes", binding=BINDING,
+            code=answered["code"], iss=answered["iss"],
+        )  # fmt: skip
+        asked: list[str] = []
+        jobs = site.connections
+
+        def connections() -> Any:
+            # The poll hands the exchange out; by the job's question, it was disconnected.
+            asked.append("asked")
+            if len(asked) == 2:
+                managed.disconnect(
+                    site.records, ADMIN, "notes", expected=site.connection().revision
+                )
+            return jobs()
+
+        site.connections = connections  # type: ignore[method-assign]
+        await registrar.once()
+        tokens = place.authority.paths("/token")
+    assert len(asked) == 2
+    assert tokens == []  # the code was never spent
+    assert "ss-mcp-notes" not in [p["name"] for p in site.gateway()["providers"]]
+    assert not site.key_file.with_name("oauth-exchanged.json").exists()
+    assert any("not spent" in said for said in site.said)
+
+
 async def test_a_401_has_the_token_rotated_once_and_a_failed_rotation_is_reconnect_needed(
     site: Deployment, tmp_path: Path
 ) -> None:
-    """MC-58: a call answered 401 has the registrar rotate once at its next poll, outside
-    any window; a rotation that then fails makes the connection ``reconnect_needed``."""
+    """MC-58: a call answered 401 has the registrar rotate once at its next quiet moment,
+    outside any window; a rotation that then fails makes the connection
+    ``reconnect_needed``."""
+    async with world(tmp_path / "oauth") as place:
+        await site.connected(place, site.registrar(place))
+        registrar = site.registrar(place, hold=0.1)
+        managed.trouble(site.control, "crypto", "notes", "unauthorized")
+        state = site.gateway()
+        site.fake.write_text(json.dumps({**state, "behaviour": "refresh-parks"}))
+        await registrar.once()
+    assert [asked.pause is not None for _, asked in site.paused] == [True, False]  # drained
+    found = site.connection().connection
+    assert found.state == "reconnect_needed"
+    assert "reauthorize" in (found.reason or "")
+
+
+async def test_a_401_after_the_rotation_it_asked_is_reconnect_needed_with_no_more(
+    site: Deployment, tmp_path: Path
+) -> None:
+    """Review M3: a 401's rotation is made once, at a quiet moment; the server refusing the
+    new token too makes the connection ``reconnect_needed``, and no rotation repeats."""
     async with world(tmp_path / "oauth") as place:
         await site.connected(place, site.registrar(place))
         registrar = site.registrar(place, hold=0.1)
         managed.trouble(site.control, "crypto", "notes", "unauthorized")
         await registrar.once()
         assert rotations(site) == 1
-        assert not site.connection().connection.rotate
+        assert not any(job.rotate for job in managed.jobs(site.records).watch)
         assert site.connection().connection.state == "connected"
         managed.trouble(site.control, "crypto", "notes", "unauthorized")
-        state = site.gateway()
-        site.fake.write_text(json.dumps({**state, "behaviour": "refresh-parks"}))
+        found = site.connection().connection
+        assert found.state == "reconnect_needed"
         await registrar.once()
-    found = site.connection().connection
-    assert found.state == "reconnect_needed"
-    assert "reauthorize" in (found.reason or "")
+        assert rotations(site) == 1
 
 
 AUTH_HELPERS = """apiVersion: sandbox-science/v0alpha1
@@ -632,7 +755,7 @@ async def test_in_kubernetes_a_connection_waits_for_the_helper_policy_or_fails_w
 ) -> None:
     helpers, _ = auth_sandboxes(site, None)
     async with world(tmp_path / "oauth") as place:
-        managed.connect(site.records, ADMIN, "notes", expected=0, callback=CALLBACK)
+        managed.connect(site.records, ADMIN, "notes", expected=0, origin=ORIGIN, binding=BINDING)
         await site.registrar(place, helpers=helpers, sandboxed=True).once()
         found = site.connection().connection
         assert (found.step, found.host) == ("awaiting_auth_hosts", SERVER_HOST)

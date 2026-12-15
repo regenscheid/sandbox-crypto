@@ -17,15 +17,18 @@ import contextlib
 import getpass
 import json
 import os
+import select
 import sys
 import time
 from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, cast
+from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 from pydantic import BaseModel, ValidationError
 
+from sandbox_science.contracts.oauth import server_of
 from sandbox_science.contracts.sealing import Envelope, SealingKey
 
 from .control import ControlError, ControlStore
@@ -233,15 +236,18 @@ def _action(records: ManagedRecords, args: argparse.Namespace, actor: Actor) -> 
 
 def _connected(records: ManagedRecords, actor: Actor, args: argparse.Namespace) -> object:
     """``connect``: an attempt, once the registrar's discovery and registration stand for
-    the workspace's callback, which it waits for (MC-55); the authorization URL printed,
-    which whoever opens it signs in with, in a browser signed in to the workspace as an
-    admin; with ``--wait``, until the connection is made or the attempt ends."""
-    callback = connections.recorded_callback(credentials.state_dir(records))
+    the server's redirect URI on the workspace, which it waits for (MC-55). The
+    authorization URL, which holds the attempt's state, is printed on standard error alone,
+    for the operator to open: an admin's session takes the answer only once it confirms it
+    completes the attempt (a claim), and with ``--wait`` the operator may instead paste here
+    the address the browser was sent back to, which completes it from the CLI; ``--wait``
+    waits until the connection is made or the attempt ends."""
+    origin = connections.recorded_callback(credentials.state_dir(records))
     deadline = time.monotonic() + args.timeout
     expected = args.expected
     while True:
         made = connections.connect(
-            records, actor, args.server, expected=expected, callback=callback,
+            records, actor, args.server, expected=expected, origin=origin,
             scopes=args.scope or (),
         )  # fmt: skip
         if made.url is not None:
@@ -252,30 +258,70 @@ def _connected(records: ManagedRecords, actor: Actor, args: argparse.Namespace) 
             return _shown(found)
         expected = found.revision
     print(
-        f"Open this URL in a browser signed in to the workspace as an admin, by "
-        f"{made.expires}:\n    {made.url}",
+        "This URL holds the attempt's state, which completes it: open it yourself, by "
+        f"{made.expires}, and share it with no one:\n    {made.url}",
         file=sys.stderr,
         flush=True,
     )
     if not args.wait:
-        return {**_shown_dict(made.shown), "authorization_url": made.url, "expires": made.expires}
+        print(
+            "Then confirm the connection on the page the browser is sent back to, signed in "
+            "to the workspace as an admin.",
+            file=sys.stderr,
+            flush=True,
+        )
+        return {**_shown_dict(made.shown), "expires": made.expires}
+    print(
+        "Then confirm it on the page the browser is sent back to, signed in to the workspace "
+        "as an admin; or paste here the address that page shows, and press Enter:",
+        file=sys.stderr,
+        flush=True,
+    )
     attempt = made.shown.connection.attempt
+
+    def pasted(line: str) -> None:
+        state, values = _returned(line, args.server)
+        connections.callback(
+            records, actor, state, server=args.server, code=values.get("code"),
+            iss=values.get("iss"), error=values.get("error"),
+        )  # fmt: skip
+
     return _shown(
         _until(
             records, args.server, deadline + connections.EXCHANGE_SECONDS,
-            lambda c: c.attempt != attempt,
+            lambda c: c.attempt != attempt, pasted=pasted,
         )
     )  # fmt: skip
+
+
+def _returned(line: str, server: str) -> tuple[str, dict[str, str]]:
+    """The state and the answer of the address the browser was sent back to, which must be
+    ``server``'s redirect URI; never repeated in a refusal."""
+    parts = urlsplit(line.strip())
+    try:
+        path_server = server_of(urlunsplit((parts.scheme, parts.netloc, parts.path, "", "")))
+    except ValueError:
+        path_server = None
+    if path_server != server:
+        raise ControlError(INVALID_REQUEST, f"that is not an address of server {server}'s callback")
+    found = dict(parse_qsl(parts.query))
+    state = found.get("state")
+    if not state:
+        raise ControlError(INVALID_REQUEST, "that address carries no state")
+    return state, {name: found[name] for name in ("code", "iss", "error") if name in found}
 
 
 def _until(
     records: ManagedRecords,
     server: str,
     deadline: float,
-    done: Callable[[connections.Connection], bool],
+    done: Callable[[connections.ConnectionShown], bool],
+    pasted: Callable[[str], None] | None = None,
 ) -> connections.Shown:
     """The server's connection once ``done`` holds of it, read every second until
-    ``deadline``; refused past it."""
+    ``deadline``; refused past it. With ``pasted``, each line pasted on standard input
+    meanwhile is given to it, a refusal of one said and waited past."""
+    reading = pasted is not None
     while True:
         found = connections.connection(records, server)
         if done(found.connection):
@@ -284,15 +330,46 @@ def _until(
             raise ControlError(
                 UNAVAILABLE, f"server {server}'s connection is still {found.connection.step}"
             )
-        time.sleep(1.0)
+        line = _line(1.0) if reading else None
+        if line is None:
+            if not reading:
+                time.sleep(1.0)
+            continue
+        if not line:
+            reading = False  # its end: the wait goes on in the browser alone
+            continue
+        if not line.strip():
+            continue
+        assert pasted is not None  # noqa: S101 - reading only with it
+        try:
+            pasted(line)
+        except ControlError as error:
+            print(f"error: {error.kind}: {error.message}", file=sys.stderr, flush=True)
+
+
+def _line(timeout: float) -> str | None:
+    """A line of standard input, once one comes within ``timeout``; ``""`` at its end;
+    None meanwhile, or when it cannot be waited on."""
+    try:
+        ready, _, _ = select.select([sys.stdin], [], [], timeout)
+    except (OSError, TypeError, ValueError):
+        time.sleep(timeout)
+        return None
+    if not ready:
+        return None
+    return sys.stdin.readline(8192)
 
 
 def _disconnected(found: connections.Shown) -> str:
-    where = found.revocation or "the authorization server"
+    named = (
+        f"; its metadata states a revocation endpoint for clients, {found.revocation_endpoint}, "
+        "which nothing here calls"
+        if found.revocation_endpoint
+        else ""
+    )
     return (
         "note: disconnecting is no revocation: the gateway held the refresh token and nothing "
-        "of ours does, so the grant stays valid at the authorization server until its owner "
-        f"revokes it there ({where})"
+        f"of ours does, so {connections.UPSTREAM}{named}"
     )
 
 
@@ -473,14 +550,17 @@ def add_parser(commands: Any) -> None:
         connecting = actions.add_parser(
             verb,
             parents=[changed],
-            help="sign an oauth server in: prints the authorization URL"
+            help="sign an oauth server in: prints the authorization URL on standard error"
             if verb == "connect"
             else "connect a connected server again, asking the scopes it lacks",
         )
         connecting.add_argument("server")
         connecting.add_argument("--scope", action="append", help="a scope to ask besides")
         connecting.add_argument(
-            "--wait", action="store_true", help="wait until it is connected or the attempt ends"
+            "--wait",
+            action="store_true",
+            help="wait until it is connected or the attempt ends, taking on standard input "
+            "the address the callback page shows when the workspace takes no answer",
         )
         connecting.add_argument(
             "--timeout", type=float, default=600.0, help="seconds to wait, at most"

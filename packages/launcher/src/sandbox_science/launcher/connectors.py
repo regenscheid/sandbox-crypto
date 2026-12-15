@@ -268,6 +268,16 @@ def managed_servers(
     return servers, {name: managed.servers[name].providers(name, configured) for name in names}
 
 
+def granted(managed: ManagedConnectors, project: str) -> dict[str, tuple[str, ...]]:
+    """The scopes each managed ``oauth`` server given ``project`` holds of its connection,
+    which the project's policy must approve when it names the server's (MC-58)."""
+    return {
+        name: managed.servers[name].scopes
+        for name in managed.projects.get(project, ())
+        if managed.servers[name].scopes
+    }
+
+
 def attachable(
     managed: ManagedConnectors | None, project: str, configured: Sequence[str]
 ) -> tuple[str, ...]:
@@ -334,6 +344,7 @@ def compile_fence(
         classifications=direct_mcp.worker_classifications(answer),
         providers=providers,
         attachable=attachable(managed, project, configured),
+        granted=granted(managed, project),
     )
     platform = compile_connector(
         ConnectorTarget(

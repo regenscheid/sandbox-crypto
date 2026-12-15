@@ -340,12 +340,19 @@ def pending(records: ManagedRecords) -> ManagedCredentials:
 
 def uses(db: sqlite3.Connection, server: str) -> bool:
     """Whether ``ss-mcp-<server>`` holds, or is about to hold, the value ``server`` takes
-    now: an ``oauth`` server's while its connection does (``connections.holds``); an
+    now: whatever its record became, while an ``oauth`` connection holds it or its refresh
+    configuration is still to delete (``connections.holds``); an
     active or disabled ``headers`` or ``bearer`` server that adopts no provider,
     with a credential not withdrawn that is pending, or whose last value the registrar
     applied there. One that holds an earlier value, which a later one replaced in an adopted
     provider before the server came back to its own, is used by none and deleted. A record
     that does not read is taken to use it: nothing is deleted on a doubt."""
+    from . import connections  # which imports this module
+
+    if connections.holds(db, server):
+        # An oauth connection's token, or its refresh configuration still to delete, which
+        # goes first (MC-59), whatever became of its server since.
+        return True
     with tolerant():
         target = row(db, "server", server)
         held = row(db, "credential", server)
@@ -354,10 +361,7 @@ def uses(db: sqlite3.Connection, server: str) -> bool:
     if UNREADABLE in (target.state, held.state if held is not None else None):
         return True
     if isinstance(target.body, Server) and target.body.auth == "oauth":
-        from . import connections  # which imports this module
-
-        # Its connection's token, or its refresh configuration still to delete (MC-59).
-        return target.body.provider is None and connections.holds(db, server)
+        return False
     if not isinstance(target.body, Server) or target.body.auth not in STATIC:
         return False
     if target.body.provider is not None or held is None or held.status != "active":

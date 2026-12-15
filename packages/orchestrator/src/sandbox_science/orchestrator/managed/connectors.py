@@ -115,6 +115,8 @@ def view(control: ControlStore, deployment: Collection[str]) -> View:
             elif record.state == "awaiting_connection":
                 held[record.name] = "awaiting_connection"
     closed = _closed(control, servers)
+    with control.read() as tx:
+        granted = {name: held.scopes for name, held in connections.live(tx.sql).items()}
     connectors = sorted(r.name for r in live if r.kind == "project" and r.state != UNREADABLE)
     outside = tuple(project for project in connectors if project not in deployment)
     assigned: dict[str, tuple[str, ...]] = {
@@ -145,7 +147,11 @@ def view(control: ControlStore, deployment: Collection[str]) -> View:
     given = {name for names in projects.values() for name in names}
     served = ManagedConnectors(
         revision=int(revision),
-        servers={name: _given(server) for name, server in servers.items() if name in given},
+        servers={
+            name: _given(server, granted.get(name, ()))
+            for name, server in servers.items()
+            if name in given
+        },
         projects=projects,
     )
     about: dict[str, str] = {}
@@ -165,13 +171,16 @@ def view(control: ControlStore, deployment: Collection[str]) -> View:
     )
 
 
-def _given(server: Server) -> ConnectorServer:
+def _given(server: Server, granted: tuple[str, ...] = ()) -> ConnectorServer:
     """A server as the owners compile it: an ``oauth`` server's access token is its
-    provider's ``ACCESS_KEY``, sent as ``Authorization: Bearer <placeholder>`` (MC-56)."""
+    provider's ``ACCESS_KEY``, sent as ``Authorization: Bearer <placeholder>`` (MC-56),
+    with the scopes its connection holds, which a project's policy that names its scopes
+    must approve (MC-58)."""
     if server.auth == "oauth":
         return ConnectorServer(
-            url=server.url, headers={"Authorization": ACCESS_KEY}, scheme="Bearer"
-        )
+            url=server.url, headers={"Authorization": ACCESS_KEY}, scheme="Bearer",
+            scopes=granted,
+        )  # fmt: skip
     return ConnectorServer(
         url=server.url, headers=server.headers, provider=server.provider, scheme=server.scheme
     )
