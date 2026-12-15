@@ -169,6 +169,12 @@ class FakeControl:
     managed: dict[str, Any] | None = None
     """The managed connectors it answers; None answers 404, as control without them."""
     managed_reads: int = 0
+    credentials: dict[str, Any] | None = None
+    """What the registrar has to do (``GET /managed/credentials``); None answers 404."""
+    credential_reports: list[tuple[str, dict[str, Any]]] = field(
+        default_factory=list[tuple[str, dict[str, Any]]]
+    )
+    """Each outcome the registrar reported, by server, in order."""
     left_out: dict[str, dict[str, str]] = field(default_factory=dict[str, dict[str, str]])
     """Each project's latest registration's servers left out, by reason (MC-15)."""
     health_calls: int = 0
@@ -284,6 +290,35 @@ class FakeControl:
         self.managed_reads += 1
         return web.json_response(self.managed)
 
+    async def managed_credentials(self, request: web.Request) -> web.Response:
+        supplied = request.headers.get("Authorization", "").removeprefix("Bearer ")
+        if (
+            hashlib.sha256(supplied.encode()).digest()
+            != hashlib.sha256(MANAGER_TOKEN.encode()).digest()
+            or self.credentials is None
+        ):
+            raise web.HTTPNotFound()
+        return web.json_response(self.credentials)
+
+    async def credential_report(self, request: web.Request) -> web.Response:
+        """The registrar's outcome: what it reports on is no longer asked."""
+        supplied = request.headers.get("Authorization", "").removeprefix("Bearer ")
+        if (
+            hashlib.sha256(supplied.encode()).digest()
+            != hashlib.sha256(MANAGER_TOKEN.encode()).digest()
+            or self.credentials is None
+        ):
+            raise web.HTTPNotFound()
+        server, said = request.match_info["server"], json.loads(await request.read())
+        self.credential_reports.append((server, said))
+        if said["state"] == "deleted":
+            removed = self.credentials["removed"]
+            self.credentials["removed"] = [item for item in removed if item["server"] != server]
+        else:
+            waiting = self.credentials["pending"]
+            self.credentials["pending"] = [item for item in waiting if item["server"] != server]
+        return web.json_response({"server": server, "state": said["state"]})
+
     async def issue_connector(self, request: web.Request) -> web.Response:
         supplied = request.headers.get("Authorization", "").removeprefix("Bearer ")
         if (
@@ -355,6 +390,8 @@ class FakeControl:
         app.router.add_post("/connectors/credentials", self.issue_connector)
         app.router.add_post("/connectors/unregister", self.unregister_connector)
         app.router.add_get("/managed/connectors", self.managed_connectors)
+        app.router.add_get("/managed/credentials", self.managed_credentials)
+        app.router.add_post("/managed/credentials/{server}", self.credential_report)
         self.runner = web.AppRunner(app)
         await self.runner.setup()
         self.site = web.TCPSite(self.runner, "127.0.0.1", 0, ssl_context=tls.server())

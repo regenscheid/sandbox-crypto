@@ -236,6 +236,10 @@ class ManagerConnectors(Contract):
     """The connector sandboxes' Kata placement, requests and limits."""
     anchor: ManagerAnchor | None = None
     """None only in a settings file no site would write: then no connector sandbox is made."""
+    sealing_key_file: Path | None = None
+    """The registrar's private key (docs/specs/managed-connectors-and-skills.md, MC-19), a
+    key of the manager's Secret alone: with it the manager is the registrar, which puts
+    each managed server's sealed credential into its provider (MC-20)."""
 
     @field_validator("url")
     @classmethod

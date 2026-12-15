@@ -39,6 +39,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 from sandbox_science.contracts.openshell_version import OPENSHELL_VERSION
+from sandbox_science.contracts.sealing import generate, public
 from sandbox_science.policy import load_ceiling, load_policy, parse_policy
 from sandbox_science.policy.errors import PolicyLoadError
 from sandbox_science.policy.helpers import HELPERS, helper_hosts
@@ -69,6 +70,7 @@ from .kubernetes_config import (
     FORWARD_AUTH_SECRET,
     GATEWAY_PROFILE,
     MANAGED_FILE,
+    SEALING_KEY,
     BundleConfig,
     BundleError,
     Secret,
@@ -687,8 +689,9 @@ def _manager_document(settings: RuntimeManagerSettings) -> dict[str, Any]:
             document.pop(key, None)
     mcp = document.get("mcp")
     for server in cast(dict[str, dict[str, Any]], mcp["servers"] if mcp else {}).values():
-        if server.get("projects") is None:
-            server.pop("projects", None)
+        for key in ("projects", "scheme"):
+            if server.get(key) is None:
+                server.pop(key, None)
     return document
 
 
@@ -729,6 +732,7 @@ def manager_connectors(site: Site, bundle: BundleConfig, url: str) -> ManagerCon
         providers=(direct.provider,),
         placement=checked,
         anchor=ManagerAnchor(slots=anchor_claims(bundle)),
+        sealing_key_file=Path(PRIVATE, SEALING_KEY),
     )
 
 
@@ -961,11 +965,18 @@ def plan(site: Site, bundle: BundleConfig) -> dict[str, bytes]:
             raise BundleError(error_text(exc)) from None
     helpers = helper_policy(site) if bundle.fetches is not None else None
     models = control_models(site.model, site.skills, site.runtime.revision)
+    # The registrar's key pair, made at each render (MC-19): its private half for the
+    # manager's Secret alone, its public half in control's settings. A new pair fails the
+    # envelopes still pending under the old one, which are entered again.
+    registrar = generate(f"{bundle.namespace}/{bundle.name}") if bundle.connectors else None
+    control = control_settings(site, bundle)
+    if registrar is not None:
+        control["sealing"] = public(registrar).model_dump(mode="json")
     gateway = bundle.runtime_manager.openshell_gateway
     profile = _cli_tree(gateway, site.openshell.endpoint, manager_identity)
     content: dict[str, dict[str, bytes]] = {
         "control": {
-            "control.json": _json(control_settings(site, bundle)),
+            "control.json": _json(control),
             "runtime-manager-token.sha256": _digest(tokens["manager"]).encode(),
             "worker-token": tokens["harness"].encode(),
             "control.crt": certificates["control"][0],
@@ -1006,6 +1017,9 @@ def plan(site: Site, bundle: BundleConfig) -> dict[str, bytes]:
                 }
                 if bundle.mcp_direct is not None
                 else {}
+            ),
+            **(
+                {SEALING_KEY: registrar.model_dump_json().encode()} if registrar is not None else {}
             ),
         },
     }

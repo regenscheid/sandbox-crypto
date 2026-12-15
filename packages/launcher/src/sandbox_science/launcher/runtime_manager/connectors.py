@@ -112,6 +112,7 @@ from sandbox_science.launcher.connectors import (
     NO_PROJECT,
     Compiled,
     Fence,
+    attachable,
     inputs,
     managed_servers,
     older,
@@ -418,7 +419,7 @@ def compile_fence(
         python=settings.python,
         classifications=direct_mcp.worker_classifications(answer),
         providers=providers,
-        attachable=connectors.providers,
+        attachable=attachable(managed, project, connectors.providers),
     )
     platform = compile_connector(
         ConnectorTarget(
@@ -1811,10 +1812,11 @@ class ConnectorSandboxes:
         return holders
 
     def _providers(self, project: str, egress: direct_mcp.DirectEgress) -> tuple[str, ...]:
-        """The providers the connector's endpoints bind that the site names (CS-6): the
-        compile left out a server whose policy binds any other, so a binding of another is
-        said, and is not attached."""
-        named = set(self.connectors.providers)
+        """The providers the connector's endpoints bind that the site names, or the
+        registrar made for the project's servers (CS-6, MC-20): the compile left out a
+        server whose policy binds any other, so a binding of another is said, and is not
+        attached."""
+        named = set(attachable(self.managed, project, self.connectors.providers))
         for provider in egress.providers:
             if provider not in named:
                 self.say(
@@ -1822,6 +1824,42 @@ class ConnectorSandboxes:
                     "site does not name: it is not attached"
                 )
         return tuple(provider for provider in egress.providers if provider in named)
+
+    def attaching(self, server: str) -> bool:
+        """Whether a connector sandbox this manager records may attach ``server``'s
+        provider (MC-45): its held connector or a retiring one that serves the server, or
+        one recorded whose making it does not hold (at a start, or in its deletion), which
+        may. A record that cannot be read may too."""
+        for project in self.projects:
+            folder = self.root / project
+            if not folder.is_dir():
+                continue
+            try:
+                found = recorded(folder)
+            except LauncherError:
+                return True
+            held = self.held.get(project)
+            for record, _ in found:
+                made = held if held is not None and held.record == record else None
+                made = made or self.retiring_held.get(record)
+                if made is None or server in made.servers:
+                    return True
+        return False
+
+    async def reattach(self, server: str) -> None:
+        """Each running connector that serves ``server`` attached again after its
+        provider's update, which closed its connections (CS-31): its new process takes the
+        new value. One that does not attach is its recovery's."""
+        for project in self.projects:
+            async with self.locks[project]:
+                held = self.held.get(project)
+                if held is None or server not in held.servers or held.process is None:
+                    continue
+                try:
+                    await self._attach(project, held)
+                except Exception as exc:  # said; its recovery attaches it
+                    self.say(f"project {project}'s connector was not attached again after "
+                             f"its provider's update: {_reason(exc)}")  # fmt: skip
 
     def _remember(self, project: str, held: Held) -> None:
         current = CurrentRecord(

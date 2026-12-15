@@ -259,11 +259,24 @@ def managed_servers(
     names = managed.projects.get(project, ())
     servers = {
         name: McpDirectServer(
-            url=managed.servers[name].url, credentials=managed.servers[name].headers
+            url=managed.servers[name].url,
+            credentials=managed.servers[name].headers,
+            scheme=managed.servers[name].scheme,
         )
         for name in names
     }
     return servers, {name: managed.servers[name].providers(name, configured) for name in names}
+
+
+def attachable(
+    managed: ManagedConnectors | None, project: str, configured: Sequence[str]
+) -> tuple[str, ...]:
+    """The providers an owner attaches to ``project``'s connector (MC-13, MC-20): the
+    operator's, ``configured``, and the registrar's ``ss-mcp-<name>`` of each server the
+    records give the project that adopts no provider, its own and no other server's."""
+    names = managed.projects.get(project, ()) if managed is not None else ()
+    made = (f"ss-mcp-{name}" for name in names if managed and not managed.servers[name].provider)
+    return tuple(dict.fromkeys((*configured, *made)))
 
 
 @dataclass(frozen=True)
@@ -320,7 +333,7 @@ def compile_fence(
         python=runtime.python,
         classifications=direct_mcp.worker_classifications(answer),
         providers=providers,
-        attachable=configured,
+        attachable=attachable(managed, project, configured),
     )
     platform = compile_connector(
         ConnectorTarget(
@@ -638,6 +651,8 @@ class ConnectorOwner:
         connector is made for them, by this ``up`` (CS-25)."""
         self.locks = {project: asyncio.Lock() for project in self.projects}
         self.retiring: set[asyncio.Task[None]] = set()
+        self.retiring_held: dict[Path, Held] = {}
+        """The replaced connectors being retired, by their records (``attaching``)."""
         self.recoveries: dict[str, InfrastructureRecovery] = {}
         """Each project's recovery while ``keep`` runs, which new inputs begin anew."""
         self.away: dict[str, str] = {}
@@ -1091,9 +1106,11 @@ class ConnectorOwner:
 
     def _providers(self, project: str, egress: direct_mcp.DirectEgress) -> tuple[str, ...]:
         """The providers the connector's endpoints bind that ``[mcp_direct] providers``
-        names (CS-6): the compile left out a server whose policy binds any other, so a
-        binding of another is said, and is not attached."""
-        named = set(self.config.mcp_direct.providers if self.config.mcp_direct else ())
+        names, or the registrar made for the project's servers (CS-6, MC-20): the compile
+        left out a server whose policy binds any other, so a binding of another is said,
+        and is not attached."""
+        configured = self.config.mcp_direct.providers if self.config.mcp_direct else ()
+        named = set(attachable(self.managed, project, configured))
         for provider in egress.providers:
             if provider not in named:
                 self.say(
@@ -1101,6 +1118,36 @@ class ConnectorOwner:
                     "[mcp_direct] providers does not name: it is not attached"
                 )
         return tuple(provider for provider in egress.providers if provider in named)
+
+    def attaching(self, server: str) -> bool:
+        """Whether a connector sandbox this ``up`` records may attach ``server``'s
+        provider (MC-45): its held connector or a retiring one that serves the server, or
+        one recorded that it holds no connector of, which may."""
+        for project in self.projects:
+            records = root(self.layout) / project / "records"
+            held = self.held.get(project)
+            for record in sorted(records.glob("*.json")) if records.is_dir() else ():
+                made = held if held is not None and held.record == record else None
+                made = made or self.retiring_held.get(record)
+                if made is None or server in made.compiled.egress.servers:
+                    return True
+        return False
+
+    async def reattach(self, server: str) -> None:
+        """Each held connector that serves ``server`` attached again after its provider's
+        update, which closed its connections (CS-31): its new process takes the new value."""
+        for project in self.projects:
+            async with self.locks[project]:
+                held = self.held.get(project)
+                if held is None or server not in held.compiled.egress.servers:
+                    continue
+                try:
+                    await self._attach(project, held)
+                except StopRequested:
+                    raise
+                except Exception as exc:  # said; its recovery attaches it
+                    self.say(f"project {project}'s connector was not attached again after "
+                             f"its provider's update: {_reason(exc)}")  # fmt: skip
 
     def _token_file(self, project: str) -> Path:
         return self.directory(project) / TOKEN
@@ -1179,13 +1226,18 @@ class ConnectorOwner:
         async def retire() -> None:
             running = old.running
             deadline = self.clock.monotonic() + self.drain
-            while running is not None and running.process.returncode is None:
-                if self.clock.monotonic() >= deadline:
-                    break
-                await self.clock.sleep(1)
-            if running is not None:
-                await self.supervisor.stop_running(running)
-            await self._delete(project, old)
+            try:
+                while running is not None and running.process.returncode is None:
+                    if self.clock.monotonic() >= deadline:
+                        break
+                    await self.clock.sleep(1)
+                if running is not None:
+                    await self.supervisor.stop_running(running)
+                await self._delete(project, old)
+            finally:
+                self.retiring_held.pop(old.record, None)
+
+        self.retiring_held[old.record] = old
 
         task = asyncio.ensure_future(retire())
         self.retiring.add(task)

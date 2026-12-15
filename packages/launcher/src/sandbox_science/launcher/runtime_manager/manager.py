@@ -72,6 +72,7 @@ from sandbox_science.launcher.config import LauncherError, error_text
 from sandbox_science.launcher.direct_mcp import DirectEgress, merged
 from sandbox_science.launcher.infrastructure import InfrastructureRecovery, RecoveryState
 from sandbox_science.launcher.mcp import DEAD_PHASES, OpenShell, SandboxMissingError
+from sandbox_science.launcher.registrar import Registrar
 from sandbox_science.launcher.runtime_binding import BindingApi, WorkerBinding
 from sandbox_science.launcher.runtime_owner import CreateRolledBackError, Owned
 from sandbox_science.launcher.sandboxes import WorkerApi
@@ -355,6 +356,24 @@ class RuntimeManager:
             else None
         )  # fmt: skip
         """The managed skill sources' fetch sandboxes, with ``fetches`` (``fetches``)."""
+        key = settings.connectors.sealing_key_file if settings.connectors is not None else None
+        self.registrar = (
+            Registrar(
+                key_file=key,
+                cli=self.cli,
+                attachable=settings.connectors.providers,
+                read=self.control.credentials,
+                report=self.control.credential_report,
+                attaching=self.connectors.attaching,
+                reattach=self.connectors.reattach,
+                say=say,
+                clock=clock,
+                poll=connector_poll,
+            )
+            if key is not None and self.connectors is not None and settings.connectors
+            else None
+        )
+        """The registrar of the managed servers' credentials, with the sealing key (MC-20)."""
         self.connector_delete_delays = connector_delete_delays
         self.connector_delete_bound = connector_delete_bound
         self._pruning: asyncio.Task[None] | None = None
@@ -507,6 +526,8 @@ class RuntimeManager:
             )
         if self.fetches is not None:
             tasks.append(asyncio.create_task(self.fetches.keep(self.stopping)))
+        if self.registrar is not None:
+            tasks.append(asyncio.create_task(self.registrar.keep(self.stopping)))
         # Beside the serve loop, never its end when it is done; a teardown takes it over.
         self._pruning = (
             asyncio.create_task(self._prune()) if (self.root / "connectors").is_dir() else None

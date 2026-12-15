@@ -1820,3 +1820,40 @@ def test_the_helper_policy_is_checked_without_an_assert(tmp_path, monkeypatch):
     )
     with pytest.raises(BundleError, match="not the helper policy its hosts make"):
         plan(site, bundle)
+
+
+def test_connectors_give_the_manager_the_registrars_key_and_control_its_public_half(tmp_path):
+    """MC-19: with ``[connectors]`` the site makes the registrar's key pair at each render:
+    its private half is a key of the manager's Secret and no other, its public half
+    control's settings; another render makes another pair."""
+    from sandbox_science.contracts import sealing
+    from sandbox_science.launcher.runtime_manager.settings import RuntimeManagerSettings
+
+    output = generate(tmp_path, connectors=CONNECTORS)
+    secrets = output / "secrets"
+    private = sealing.RegistrarKey.model_validate_json(
+        (secrets / "runtime-manager/sealing-key.json").read_text()
+    )
+    control = ControlSettings.model_validate_json((secrets / "control/control.json").read_text())
+    assert control.sealing is not None
+    assert control.sealing == sealing.public(private)
+    assert control.sealing.deployment == private.deployment
+    manager = RuntimeManagerSettings.model_validate_json(
+        (secrets / "runtime-manager/runtime-manager.json").read_text()
+    )
+    assert manager.connectors is not None
+    assert str(manager.connectors.sealing_key_file) == "/private/sealing-key.json"
+    holders = [
+        path.relative_to(secrets).as_posix()
+        for path in secrets.rglob("*")
+        if path.is_file()
+        and "PRIVATE KEY" in path.read_text(errors="replace")
+        and "-----BEGIN PRIVATE KEY-----" in path.read_text(errors="replace")
+        and private.private_key.splitlines()[1] in path.read_text(errors="replace")
+    ]
+    assert holders == ["runtime-manager/sealing-key.json"]
+    (tmp_path / "again").mkdir()
+    again = generate(tmp_path / "again", connectors=CONNECTORS) / "secrets/control/control.json"
+    other = ControlSettings.model_validate_json(again.read_text())
+    assert other.sealing is not None
+    assert other.sealing.id != control.sealing.id

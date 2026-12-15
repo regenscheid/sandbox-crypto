@@ -83,6 +83,7 @@ from sandbox_science.contracts.managed_connectors import (
     HeaderName,
     ProviderKey,
     ProviderName,
+    Scheme,
     ServerName,
 )
 
@@ -584,6 +585,10 @@ class McpDirectServer(_Strict):
     holds its OpenShell placeholder: the provider's, never a value. Both as the managed
     records and the policy take them (``contracts.managed_connectors``), since ``up`` makes
     records of them."""
+    scheme: Scheme | None = None
+    """A bearer server's scheme, which its connector sends before the placeholder, as
+    ``<scheme> <placeholder>`` (docs/specs/managed-connectors-and-skills.md, MC-24): a
+    managed record's, which the owners take."""
     projects: tuple[Identifier, ...] | None = Field(default=None, min_length=1)
     """The connector projects this server is for, a narrowing of ``[mcp_direct] projects``;
     by default every one."""

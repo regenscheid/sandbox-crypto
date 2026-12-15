@@ -58,6 +58,7 @@ from . import (
     openshell_version,
     orchestrator,
     parts,
+    registrar,
     replacement,
     sandboxes,
     skills,
@@ -345,13 +346,39 @@ async def _watch(
         else None
     )
     fetching = asyncio.ensure_future(fetches.keep(config, layout, supervisor))
+    registering = (
+        asyncio.ensure_future(_registrar(config, layout, owner).keep(supervisor.stop_requested))
+        if owner is not None
+        else None
+    )
     try:
         return await _supervised(config, layout, supervisor, replacing)
     finally:
-        for task in (keeping, fetching):
+        for task in (keeping, fetching, registering):
             if task is not None:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
+
+
+def _registrar(
+    config: LauncherConfig, layout: Layout, owner: connectors.ConnectorOwner
+) -> registrar.Registrar:
+    """The host's registrar (MC-20): the sealed credentials control holds, put into their
+    providers with the key ``prepare`` made, beside the connectors it owns."""
+    control = registrar.HostControl(
+        f"http://{orchestrator.configured(config).control_listen}",
+        layout.token(parts.FENCE_CALLER),
+    )
+    return registrar.Registrar(
+        key_file=orchestrator.sealing_key_file(layout),
+        cli=mcp.OpenShell(config),
+        attachable=config.mcp_direct.providers if config.mcp_direct is not None else (),
+        read=control.credentials,
+        report=control.report,
+        attaching=owner.attaching,
+        reattach=owner.reattach,
+        say=owner.say,
+    )
 
 
 async def _kept(

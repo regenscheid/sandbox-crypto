@@ -12,25 +12,35 @@ an admin's change of the records, and a worker that answers each project's fence
   left out, ``awaiting_policy``; once the operator stores a revision that declares it, the
   next poll serves it;
 - MC-28: with every slot held, another connector project waits, its servers
-  ``awaiting_slot``, and is made once a slot frees.
+  ``awaiting_slot``, and is made once a slot frees;
+- F5, the manager as the registrar (MC-20, CS-31): a credential set again updates the
+  server's provider, and each connector serving it is attached again in its sandbox;
+- F13 (MC-45): a server served to two projects is removed: each connector is fenced and
+  replaced without it, and only once no connector sandbox made with it is left is its
+  provider, the registrar's, deleted.
 """
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 from collections.abc import Sequence
 from typing import Any, cast
 
 import pytest
 
+from sandbox_science.contracts import sealing
 from sandbox_science.contracts.classifications import RuntimeClassifications
 from sandbox_science.launcher.config import LauncherError
+from sandbox_science.launcher.registrar import make_key
 from sandbox_science.launcher.runtime_manager.connectors import ConnectorSandboxes, Held
 from sandbox_science.launcher.runtime_manager.control import ControlError
 from sandbox_science.launcher.runtime_owner import Owned
+from sandbox_science.launcher.state import private_dir
 
 from .test_connector_owner import Worker, bound_to
+from .test_direct_mcp import ROOT
 from .test_runtime_manager import Site, eventually, serving
 from .test_runtime_manager import site as site
 from .test_runtime_manager_connectors import (
@@ -407,3 +417,108 @@ async def test_a_dropped_projects_connector_stays_held_until_its_fence_is_made(
         await sandboxes._drop("crypto", "the managed records make it no connector project")
     assert sandboxes.held["crypto"] is held
     assert not sandboxes.retiring
+
+
+VALUE = "test-secret-rotated-client-id-0123456789"
+
+
+def registrar(site: Site) -> tuple[sealing.RegistrarKey, dict[str, Any]]:
+    """The registrar's key, in a private file, and the connectors' settings naming it."""
+    key_file = private_dir(site.tmp_path / "sealing") / "registrar.json"
+    key = make_key(key_file, "research/atlas-test")
+    settings = connector_settings(site)["connectors"] | {"sealing_key_file": str(key_file)}
+    site.control.credentials = {"pending": [], "removed": []}
+    return key, settings
+
+
+async def test_a_credential_set_again_updates_the_provider_and_attaches_its_connectors_again(
+    site: Site,
+) -> None:
+    """F5 with the manager as the registrar (MC-20, CS-31): a pending envelope for the
+    server's adopted provider is opened in a process of its own and the provider updated;
+    control is told, and crypto's connector, which serves the server, is attached again in
+    the same sandbox with a new token, its new process taking the new value. The manager
+    says nothing that holds the value."""
+    site.set_fake(providers=[SERVER])
+    site.control.managed = managed({"crypto": [SERVER]})
+    key, connectors_ = registrar(site)
+    found = worker(site)
+    held = manager(site, found, connectors=connectors_)
+    async with serving(held):
+        assert await site.ask(held, "bootstrap") is None
+        await eventually(lambda: connected(site, "crypto"), describe="crypto's connector")
+        (sandbox,) = of(site, "crypto")
+        issued = len(site.control.connector_issues["crypto"])
+        headers = {"CF-Access-Client-Id": "CF_ACCESS_CLIENT_ID"}
+        bound = sealing.Bound(
+            deployment=key.deployment, server=SERVER, write=sealing.new_write(),
+            provider=SERVER, headers=headers,
+        )  # fmt: skip
+        envelope = sealing.seal(sealing.public(key), bound, {"CF_ACCESS_CLIENT_ID": VALUE})
+        job = sealing.PendingCredential(
+            server=SERVER, write=bound.write, provider=SERVER, headers=headers, envelope=envelope
+        )
+        assert site.control.credentials is not None
+        site.control.credentials["pending"] = [job.model_dump(mode="json")]
+        await eventually(lambda: site.control.credential_reports, describe="the outcome")
+        ((server, said),) = site.control.credential_reports
+        assert (server, said["state"], said["write"]) == (SERVER, "applied", bound.write)
+        await eventually(
+            lambda: (
+                len(site.control.connector_issues["crypto"]) > issued and connected(site, "crypto")
+            ),
+            describe="crypto's connector attached again",
+        )
+        assert of(site, "crypto") == [sandbox]  # attached again, not replaced
+    digest = hashlib.sha256(VALUE.encode()).hexdigest()
+    assert site.fake()["provider_values"][SERVER] == {"CF_ACCESS_CLIENT_ID": digest}
+    assert VALUE not in "\n".join(site.steps())
+    assert VALUE not in json.dumps(site.status())
+
+
+async def test_a_removed_servers_provider_goes_after_every_connector_made_with_it(
+    site: Site,
+) -> None:
+    """F13 (MC-45, CS-29, CS-30): a server served to crypto and lattice through the
+    registrar's provider is removed: each project's connector is fenced and its sandbox
+    deleted, and only then is the provider deleted, and control told."""
+    provider = f"ss-mcp-{SERVER}"
+    policy = (
+        (ROOT / "examples/policy.yaml")
+        .read_text()
+        .replace(f"${{provider:{SERVER}.", f"${{provider:{provider}.")
+    )
+    site.set_fake(providers=[provider])
+    credentials = {"CF-Access-Client-Id": "CF_ACCESS_CLIENT_ID"}
+    site.control.managed = {
+        "revision": 1,
+        "servers": {SERVER: {"headers": credentials}},
+        "projects": {"crypto": [SERVER], "lattice": [SERVER]},
+    }
+    _, connectors_ = registrar(site)
+    found = Worker({"crypto": policy.encode(), "lattice": policy.encode()})
+    held = manager(site, found, connectors=connectors_)
+    async with serving(held):
+        assert await site.ask(held, "bootstrap") is None
+        await eventually(lambda: connected(site, "crypto", "lattice"), describe="both connectors")
+        made = {project: of(site, project) for project in PROJECTS}
+        # Removed: the records give neither project the server, and its provider is gone.
+        site.control.managed = {"revision": 2, "servers": {}, "projects": {}}
+        assert site.control.credentials is not None
+        site.control.credentials["removed"] = [{"server": SERVER, "provider": provider}]
+        await eventually(
+            lambda: (
+                [
+                    (server, said["state"], said["provider"])
+                    for server, said in site.control.credential_reports
+                ]
+                == [(SERVER, "deleted", provider)]
+            ),
+            describe="the provider's deletion",
+        )
+    steps = site.steps()
+    deleted = steps.index(f"openshell provider delete {provider}")
+    for names in made.values():
+        (name,) = names
+        assert steps.index(f"openshell sandbox gone {name}") < deleted
+    assert provider not in site.fake()["providers"]

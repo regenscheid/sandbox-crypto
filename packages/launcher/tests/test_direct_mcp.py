@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import signal
+import stat
 import tomllib
 from datetime import UTC, datetime
 from pathlib import Path
@@ -179,6 +180,30 @@ def test_on_a_host_the_runtime_has_no_mcp_egress_and_control_has_the_connectors(
     )
     assert set(commands) == {"policy", "ceiling", "max", "provider"}
     assert "[mcp_direct] providers" in commands["provider"]
+
+
+def test_on_a_host_the_launcher_holds_the_registrars_key_and_control_its_public_half(
+    make_config: Any, tmp_path: Path
+) -> None:
+    """MC-19: on a host the launcher makes the registrar's key pair once, mode 600 in a
+    directory of mode 700 under its state directory, and gives control its public half;
+    a later ``up`` keeps it, so that nothing pending under it fails."""
+    from sandbox_science.contracts import sealing
+
+    direct_files(tmp_path)
+    config = load_config(make_config({"mcp_direct": DIRECT}))
+    layout = parts.prepare(config)
+    directory, _ = orchestrator.prepare(config, layout)
+    key_file = orchestrator.sealing_key_file(layout)
+    assert stat.S_IMODE(key_file.stat().st_mode) == 0o600
+    assert stat.S_IMODE(key_file.parent.stat().st_mode) == 0o700
+    private = sealing.RegistrarKey.model_validate_json(key_file.read_text())
+    assert private.deployment.startswith("host-")
+    host = json.loads((directory / "control.json").read_text())
+    assert host["sealing"] == sealing.public(private).model_dump(mode="json")
+    assert "PRIVATE KEY" not in (directory / "control.json").read_text()
+    directory, _ = orchestrator.prepare(config, layout)
+    assert json.loads((directory / "control.json").read_text())["sealing"] == host["sealing"]
 
 
 def test_control_is_told_each_projects_own_servers(make_config: Any, tmp_path: Path) -> None:
@@ -789,3 +814,50 @@ def test_a_header_is_compared_with_the_one_its_policy_names_never_folded(
     twice = '          x-id: "${provider:first.OTHER}"\n          X-Id: "${provider:first.ID}"'
     found = headed(site, twice, {"X-Id": "ID"})
     assert (found.servers, found.left_out) == ({}, {"keys": "awaiting_policy"})
+
+
+def test_an_owner_attaches_the_registrars_provider_of_each_server_and_no_other(
+    tmp_path: Path,
+) -> None:
+    """MC-20 and the owners' gate: beside the operator's providers, an owner attaches the
+    registrar's ``ss-mcp-<name>`` of each server the records give the project that adopts
+    none, its own and no other server's; without it the server is
+    ``provider_not_attached``. A bearer server's scheme reaches its connector (MC-24)."""
+    from sandbox_science.contracts.managed_connectors import ConnectorServer, ManagedConnectors
+    from sandbox_science.launcher.connectors import attachable, managed_servers
+
+    managed = ManagedConnectors(
+        revision=1,
+        servers={
+            "keys": ConnectorServer(headers={"X-Api-Key": "API_TOKEN"}, scheme="Token"),
+            "adopted": ConnectorServer(provider="shared-access"),
+        },
+        projects={"lattice": ("keys", "adopted")},
+    )
+    assert attachable(managed, "lattice", ("operators",)) == ("operators", "ss-mcp-keys")
+    assert attachable(managed, "crypto", ("operators",)) == ("operators",)
+    servers, providers = managed_servers(managed, "lattice", ())
+    site = direct_files(tmp_path)
+
+    def compiled(bound: str, gate: tuple[str, ...]) -> direct_mcp.DirectEgress:
+        from sandbox_science.policy import parse_policy
+
+        policy = KEYED.replace("shared-access", bound) % ", header: X-Api-Key, key: API_TOKEN"
+        return direct_mcp.compile_connector_egress(
+            policy=parse_policy(policy),
+            ceiling=site / "pool-ceiling.yaml",
+            targets=site / "targets.yaml",
+            project="lattice",
+            servers={"keys": servers["keys"]},
+            python="/opt/sandbox-science/bin/python",
+            providers={"keys": providers["keys"]},
+            attachable=gate,
+        )
+
+    served = compiled("ss-mcp-keys", attachable(managed, "lattice", ()))
+    assert (list(served.servers), served.providers) == (["keys"], ("ss-mcp-keys",))
+    assert served.servers["keys"]["scheme"] == "Token"
+    unattached = compiled("ss-mcp-keys", ())
+    assert unattached.left_out == {"keys": "provider_not_attached"}
+    another = compiled("ss-mcp-adopted", ("ss-mcp-adopted", *attachable(managed, "lattice", ())))
+    assert another.left_out == {"keys": "awaiting_policy"}

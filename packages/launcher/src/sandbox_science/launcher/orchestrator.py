@@ -23,7 +23,7 @@ from sandbox_science.policy.openshell import (
     compile_orchestrator,
 )
 
-from . import mcp, parts, runtime_owner, sandboxes
+from . import mcp, parts, registrar, runtime_owner, sandboxes
 from .config import (
     LauncherConfig,
     LauncherError,
@@ -202,6 +202,12 @@ def connector_access(config: LauncherConfig, layout: Layout) -> dict[str, Any] |
     return access
 
 
+def sealing_key_file(layout: Layout) -> Path:
+    """The registrar's private key on a host (MC-19): the launcher's alone, mode 600 in a
+    directory of mode 700 under its state directory."""
+    return private_dir(layout.root / "sealing") / "registrar.json"
+
+
 def approval_commands(config: LauncherConfig, layout: Layout) -> dict[str, str]:
     """``control.json``'s ``approval_commands`` (MC-16): how the operator approves a policy
     entry on this host, and where the pool ceiling and the bound on connector projects are."""
@@ -266,6 +272,10 @@ def prepare(config: LauncherConfig, layout: Layout) -> tuple[Path, Path]:
         write_private(fence, ensure_token(layout.token(parts.FENCE_CALLER)) + "\n")
         host["fence_token_sha256_file"] = str(fence)
         host["approval_commands"] = approval_commands(config, layout)
+        # The registrar's key pair, made once (MC-19): control gets its public half.
+        key = sealing_key_file(layout)
+        registrar.make_key(key, f"host-{secrets.token_hex(8)}")
+        host["sealing"] = registrar.public_key(key)
     aliases = tuple(
         dict.fromkeys(
             alias

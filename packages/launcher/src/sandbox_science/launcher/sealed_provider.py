@@ -1,0 +1,284 @@
+# SPDX-License-Identifier: MIT
+"""The registrar's process for one sealed credential (docs/specs/managed-connectors-and-
+skills.md, MC-19 to MC-22, MC-24): it opens the envelope and puts the values into the
+server's OpenShell provider, as ``access_provider`` does with the owner's file.
+
+    python -I -m sandbox_science.launcher.sealed_provider --key KEY_FILE \\
+        --openshell /absolute/path/to/openshell [--attachable PROVIDER ...] < credential.json
+
+Its standard input is one ``PendingCredential`` as control gave it to the registrar. It:
+
+1. refuses to run with a variable the tests' stand-ins record calls with (``FAKE_*``), or
+   one that loads code (``LD_*``), writes no core file and cannot be traced
+   (``access_provider.harden``), and refuses an OpenShell CLI that is not the user's or
+   root's own, outside every git checkout (``access_provider.check_cli``);
+2. reads the registrar's key file, a regular file of the user's own that no one else may
+   read (``read_key``; in Kubernetes a copy, mode 600, in a volume mounted read-only);
+3. refuses a provider that is neither the server's own, ``ss-mcp-<server>``, nor one the
+   owner's configuration lets it attach (``--attachable``): control cannot have it write
+   another provider;
+4. opens the envelope for the key's deployment and the job's server, write, provider,
+   headers and scheme (``sealing.unseal``): moved to another server, offered as another
+   write, or for another provider or other headers, it does not open;
+5. refuses a provider key that names a variable of its own environment or one that
+   changes how a program runs (``RESERVED``), since each value reaches the provider's
+   command as a variable of that name;
+6. creates the provider from a profile it generates for the server (``profile``: each key
+   ``auth_style: header`` with its header, or ``bearer`` for a bearer server's
+   ``Authorization``; no endpoints, D57), imported after ``lint`` when the gateway lacks
+   it; or, when the provider exists, updates it with ``--wait``;
+7. prints what it did and the provider's revision, as JSON.
+
+It exits ``REFUSED`` when the credential itself cannot be applied (``RefusedError``: steps
+3 to 5, and a provider that exists for other headers), which the registrar reports
+``failed``, and ``WAIT`` for anything else, such as a gateway that does not answer or a key
+file the operator must mend, which leaves the credential pending, tried at the next poll.
+
+The values reach one child only, ``openshell provider create`` or ``update``, through that
+child's environment, as ``access_provider.register`` gives them; nothing that child says
+is kept or shown. They are never in an argument, an error or anything this process prints.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import stat
+import sys
+import tempfile
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Final, cast
+
+import yaml
+
+from sandbox_science.contracts.sealing import (
+    PendingCredential,
+    RegistrarKey,
+    SealingError,
+    unseal,
+)
+
+from .access_provider import (
+    OpenShell,
+    RegistrationError,
+    check_cli,
+    check_environment,
+    harden,
+    has_profile,
+    provider_names,
+)
+
+RESERVED: Final = (
+    "LD_", "DYLD_", "PYTHON", "OPENSHELL", "SSL", "RUST", "GLIBC", "MALLOC", "LANG", "LC_",
+    "TZ", "TMP", "TEMP", "PATH", "HOME", "USER", "LOGNAME", "SHELL", "XDG_", "KUBE", "HTTP",
+    "NO_PROXY", "ALL_PROXY", "GRPC", "CURL", "GIT_", "IFS", "ENV", "BASH", "PS4", "TERM",
+    "OPENSSL", "NSS", "GCONV", "LOCPATH", "NLSPATH", "HOSTALIASES", "RES_OPTIONS",
+    "LOCALDOMAIN", "GODEBUG",
+)  # fmt: skip
+"""Prefixes of the variables a provider key may not be: they change how a program runs,
+where it connects or what it writes (``SSLKEYLOGFILE``, ``RUST_LOG``, ``HTTPS_PROXY``)."""
+_STDIN_BYTES: Final = 256 * 1024
+REFUSED: Final = 1
+"""The exit status of a credential that cannot be applied: ``failed`` until set again."""
+WAIT: Final = 3
+"""The exit status of trouble that is not the credential's: it stays pending."""
+_KEY_BYTES: Final = 16 * 1024
+
+
+class RefusedError(RegistrationError):
+    """The credential itself cannot be applied: it is ``failed`` until set again."""
+
+
+def provider_type(job: PendingCredential) -> str:
+    """The generated profile's ID: the server and its credential's shape, so that another
+    shape is another profile, which an existing provider of the old one does not take."""
+    # The scheme is the connector's to send, not the profile's: a new one keeps the profile.
+    shape = json.dumps({"server": job.server, "headers": job.headers}, sort_keys=True)
+    return "ss-mcp-" + hashlib.sha256(shape.encode()).hexdigest()[:24]
+
+
+def profile(job: PendingCredential) -> dict[str, object]:
+    """The provider profile generated for ``job``'s server (MC-20, MC-24): each provider key
+    a credential placed in its header, with no endpoint, the connectors' compiled policy
+    binding it to the server's host (D57)."""
+    by_key: dict[str, str] = {}
+    for header, key in sorted(job.headers.items()):
+        if by_key.setdefault(key, header) != header:
+            raise RefusedError(f"{key} is named by two headers: one header a key")
+    credentials: list[dict[str, object]] = []
+    for key, header in sorted(by_key.items()):
+        # OpenShell takes Bearer, token and Basic in Authorization (profiles, "auth_style").
+        authorization = header.lower() == "authorization"
+        credentials.append(
+            {
+                "name": key.lower(),
+                "description": f"{header} of the managed MCP server {job.server}",
+                "env_vars": [key],
+                "required": True,
+                "auth_style": "bearer" if authorization else "header",
+                "header_name": header.lower(),
+            }
+        )
+    return {
+        "id": provider_type(job),
+        "display_name": f"{job.server} (managed MCP server)",
+        "description": "A managed MCP server's credential, bound to its host by the "
+        "connectors' compiled policy",
+        "category": "other",
+        "credentials": credentials,
+    }
+
+
+def read_key(path: Path) -> RegistrarKey:
+    """The registrar's key: a regular file, not a link, with one link, the user's own, that
+    its group and others may not read. Its directory is not checked as the owner's file's
+    is: in Kubernetes it is the root of a volume the kubelet makes, mounted read-only."""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK | os.O_NOCTTY
+    try:
+        descriptor = os.open(path, flags)
+    except OSError as exc:
+        raise RegistrationError(f"cannot open the registrar's key {path}: {exc.strerror}") from None
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise RegistrationError(f"the registrar's key {path} is not a regular file")
+        if info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise RegistrationError(f"the registrar's key {path} must be this user's, mode 600")
+        raw = os.read(descriptor, _KEY_BYTES + 1)
+    finally:
+        os.close(descriptor)
+    try:
+        if len(raw) > _KEY_BYTES:
+            raise ValueError("too large")
+        return RegistrarKey.model_validate_json(raw)
+    except ValueError:  # a ValidationError is one
+        raise RegistrationError("the registrar's key file is not a registrar key") from None
+
+
+def refused_key(key: str, environment: Mapping[str, str]) -> bool:
+    return key in environment or key.startswith(RESERVED)
+
+
+def revision_of(listing: object, provider: str) -> str | None:
+    """The provider's revision as ``provider list -o json`` names it, if it names one."""
+    found = cast(dict[str, object], listing) if isinstance(listing, dict) else {}
+    items = found.get("providers")
+    for item in cast(list[object], items) if isinstance(items, list) else []:
+        entry = cast(dict[str, object], item) if isinstance(item, dict) else {}
+        if entry.get("name") != provider:
+            continue
+        metadata = entry.get("metadata")
+        places = [entry, cast(dict[str, object], metadata) if isinstance(metadata, dict) else {}]
+        for place in places:
+            for key in ("revision", "resource_version", "generation", "version"):
+                value = place.get(key)
+                text = str(value) if isinstance(value, str | int) else ""
+                if (
+                    0 < len(text) <= 128
+                    and text.isascii()
+                    and text.isprintable()
+                    and " " not in text
+                ):
+                    return text
+    return None
+
+
+def _type_of(listing: object, provider: str) -> str | None:
+    found = cast(dict[str, object], listing) if isinstance(listing, dict) else {}
+    items = found.get("providers")
+    for item in cast(list[object], items) if isinstance(items, list) else []:
+        entry = cast(dict[str, object], item) if isinstance(item, dict) else {}
+        if entry.get("name") == provider and isinstance(entry.get("type"), str):
+            return str(entry["type"])
+    return None
+
+
+def register(
+    job: PendingCredential, key_file: Path, *, cli: str, attachable: Sequence[str]
+) -> dict[str, object]:
+    """Put ``job``'s values into its provider; what was done."""
+    environment = dict(os.environ)
+    check_environment(environment)
+    openshell = OpenShell(check_cli(cli))
+    if job.provider != f"ss-mcp-{job.server}" and job.provider not in attachable:
+        raise RefusedError(
+            f"the provider {job.provider} is neither ss-mcp-{job.server} nor one the "
+            "owner's configuration lets it attach"
+        )
+    key = read_key(key_file)
+    try:
+        values = unseal(key, job.envelope, job.bound(key.deployment))
+    except SealingError as error:
+        raise RefusedError(f"the envelope cannot be opened: {error}") from None
+    if refused := sorted(name for name in values if refused_key(name, environment)):
+        raise RefusedError(
+            f"{', '.join(refused)} cannot be a provider key: it names a variable that changes "
+            "how a program runs"
+        )
+    credentials = [option for name in sorted(values) for option in ("--credential", name)]
+    listing = openshell.json("provider", "list")
+    if job.provider in provider_names(listing):
+        wanted, held = provider_type(job), _type_of(listing, job.provider)
+        if job.provider == f"ss-mcp-{job.server}" and held not in (None, wanted):
+            raise RefusedError(
+                f"the provider {job.provider} exists for other headers: withdraw the "
+                "credential, wait for its provider's deletion, then set it again"
+            )
+        openshell.registered(["provider", "update", job.provider, *credentials, "--wait"], values)
+        action = "updated"
+    else:
+        generated = profile(job)
+        if not has_profile(openshell.json("provider", "profile", "list"), str(generated["id"])):
+            with tempfile.TemporaryDirectory(prefix="ss-profile-") as folder:
+                path = Path(folder) / f"{generated['id']}.yaml"
+                path.write_text(yaml.safe_dump(generated, sort_keys=False), encoding="utf-8")
+                openshell.checked("provider", "profile", "lint", "-f", str(path))
+                openshell.checked("provider", "profile", "import", "-f", str(path))
+        kind = str(generated["id"])
+        openshell.registered(
+            ["provider", "create", "--name", job.provider, "--type", kind, *credentials], values
+        )
+        action = "created"
+    revision = revision_of(openshell.json("provider", "list"), job.provider)
+    return {"action": action, "provider": job.provider, "revision": revision}
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="python -I -m sandbox_science.launcher.sealed_provider",
+        description="Open one sealed credential and put it into its OpenShell provider.",
+    )
+    parser.add_argument("--key", type=Path, required=True, help="the registrar's key file")
+    parser.add_argument("--openshell", required=True, help="the OpenShell CLI's absolute path")
+    parser.add_argument("--attachable", action="append", default=[], metavar="PROVIDER")
+    args = parser.parse_args(argv)
+    try:
+        harden()
+        raw = sys.stdin.buffer.read(_STDIN_BYTES + 1)
+        if len(raw) > _STDIN_BYTES:
+            raise RegistrationError("the credential is over its byte bound")
+        try:
+            job = PendingCredential.model_validate_json(raw)
+        except ValueError:
+            raise RefusedError("the credential is not one control gives") from None
+        done = register(job, args.key, cli=args.openshell, attachable=args.attachable)
+    except RefusedError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return REFUSED
+    except RegistrationError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return WAIT
+    except KeyboardInterrupt:
+        return 130
+    except Exception as exc:
+        print(f"error: {type(exc).__name__} while registering the provider", file=sys.stderr)
+        return WAIT
+    print(json.dumps(done))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

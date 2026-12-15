@@ -1814,3 +1814,31 @@ async def test_a_revision_that_does_not_compile_holds_no_place(sites: Sites) -> 
         site.worker.policies[first] = NO_COMPILE
         await eventually(lambda: other in owner.held, timeout=60, describe="the other's")
         assert first not in owner.placed
+
+
+async def test_the_hosts_registrar_waits_for_the_connectors_made_with_a_server(
+    sites: Sites,
+) -> None:
+    """MC-20 and MC-45 on a host: after its provider's update, each connector that serves
+    the server is attached again in its sandbox with a new token, and no other; once the
+    records give no project the server, the owner says no connector sandbox attaches its
+    provider only after the old sandbox is deleted."""
+    site = sites()
+    owner = site.owner(poll=0.05, drain=0.3)
+    await owner.start()
+    crypto = owner.held["crypto"].owned.name
+    tokens = {project: site.registered(project)["token_sha256"] for project in PROJECTS}
+    assert owner.attaching(SERVER)
+    assert not owner.attaching("notes")
+    await owner.reattach(SERVER)
+    assert owner.held["crypto"].owned.name == crypto
+    assert site.registered("crypto")["token_sha256"] != tokens["crypto"]
+    assert site.registered("lattice")["token_sha256"] == tokens["lattice"]
+    async with keeping(site, owner):
+        site.managed = ManagedConnectors(
+            revision=site.managed.revision + 1,
+            servers={"papers": site.managed.servers["papers"]},
+            projects={"lattice": ("papers",)},
+        )
+        await eventually(lambda: not owner.attaching(SERVER), timeout=60)
+        assert crypto not in site.sandboxes()
