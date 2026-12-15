@@ -10,6 +10,8 @@ from typing import Any
 
 from sandbox_science.contracts import EnvironmentState, ExecutionContext
 from sandbox_science.orchestrator.continuity.records import WorkRecords
+from sandbox_science.orchestrator.documents import USER, DocumentStore, store_path
+from sandbox_science.orchestrator.documents.annotations import Annotations
 from sandbox_science.orchestrator.projects import ProjectStore
 from sandbox_science.orchestrator.questions import Questions
 from sandbox_science.orchestrator.runstate import RunState
@@ -309,6 +311,72 @@ async def test_a_held_message_its_researchs_resume_sends_is_not_sent_again(
         assert refused["details"] == {"reason": "tree_resume"}
     resumed = await client.post(SESSION + "/resume", json={}, headers=origin(client))
     assert (await resumed.json())["resume_request"] is not None
+
+
+async def test_held_work_requests_are_listed_and_settled_as_held_messages_are(
+    aiohttp_client: ClientFactory, state_dir: Path, static_dir: Path
+) -> None:
+    """RS-6b, RS-12 and the owner's decision of 2026-12-15, through the page's routes: the
+    work requests a stopped run was offered are listed with the session's messages, held
+    for the user, who sends each again or discards it."""
+    documents = DocumentStore(store_path(state_dir))
+    store = ProjectStore(state_dir)
+    try:
+        documents.create("p1", name="notes", title="Notes", text="A result.\n", author=USER)
+        annotations = Annotations(documents)
+        requests = [
+            str(
+                annotations.change(
+                    "p1",
+                    "notes",
+                    {
+                        "action": "create",
+                        "anchor": {"revision": 1, "block": "b1"},
+                        "body": f"Explain {number}.",
+                        "addressed_to": "a",
+                        "operation_id": f"op-{number}",
+                    },
+                    USER,
+                )["request_id"]
+            )
+            for number in (1, 2)
+        ]
+        WorkRecords(store.control).admit("p1", "a", ROOT)
+        RunState(store.control).acquire("p1", "a", ROOT, "a-service")
+        assert len(annotations.pending("p1", "a", ROOT.partition("-")[2], seen=set())) == 2
+        annotations.release("p1", "a", ROOT.partition("-")[2])
+    finally:
+        documents.close()
+        store.close()
+    client = await workspace(aiohttp_client, state_dir, static_dir)
+    assert (await client.post(SESSION + "/stop", json={}, headers=origin(client))).ok
+    runs(state_dir).release("p1", "a", "a-service")  # the stopped run ends
+    listing = await (await client.get(SESSION + "/messages")).json()
+    assert [
+        (r["request_id"], r["text"], r["reason"], r["release"]) for r in listing["requests"]
+    ] == [
+        (requests[0], "Explain 1.", "user_stop", "send_again"),
+        (requests[1], "Explain 2.", "user_stop", "send_again"),
+    ]
+    resend = SESSION + f"/requests/{requests[0]}/resend"
+    assert (await client.post(resend, json={})).status == 403  # not from the page
+    await error_of(
+        await client.post(resend, json={"now": True}, headers=origin(client)),
+        400,
+        "invalid_request",
+    )
+    for _ in range(2):  # asked again, the answer is the same
+        resent = await client.post(resend, json={}, headers=origin(client))
+        assert await resent.json() == {"request_id": requests[0], "action": "resend"}
+    discard = SESSION + f"/requests/{requests[1]}/discard"
+    dropped = await client.post(discard, json={}, headers=origin(client))
+    assert await dropped.json() == {"request_id": requests[1], "action": "discard"}
+    assert (await (await client.get(SESSION + "/messages")).json())["requests"] == []
+    await error_of(
+        await client.post(SESSION + "/requests/req-none/resend", json={}, headers=origin(client)),
+        404,
+        "not_found",
+    )
 
 
 async def test_a_waiting_message_says_what_the_worker_is_making(

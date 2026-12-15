@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: MIT
 """Work requests and the run service: a comment the user addresses to a session's main
 agent reaches it as a chat message does (LD-22). It starts a run for an idle session
-(RS-6) and ends a job wait (RS-7). A request has no held or refused state, so where a
-message would be held (RS-9, RS-11, RS-12) the service keeps it from starting a run by
-itself, and a spent budget (RS-6a) makes it wait.
+(RS-6) and ends a job wait (RS-7). A request has no held or refused state of its own: what
+a run of research work was offered and did not answer is held for the user as a message
+is (RS-6b, RS-12), until the user's Resume, Send again or Discard; elsewhere where a
+message would be held (RS-9, RS-11) the service keeps it from starting a run by itself,
+and a spent budget (RS-6a) makes it wait.
 
 Lab 38 found the gap: a comment addressed to the agent waited until a chat message came.
 """
@@ -18,6 +20,10 @@ import pytest
 
 from sandbox_science.orchestrator.context.history import Archive, Entry, body
 from sandbox_science.orchestrator.context.history.usage import AnsweredUsage
+from sandbox_science.orchestrator.continuity.holds import USER_STOP
+from sandbox_science.orchestrator.continuity.outage import UNAVAILABLE
+from sandbox_science.orchestrator.continuity.records import WorkRecords
+from sandbox_science.orchestrator.control import ControlError
 from sandbox_science.orchestrator.documents import DocumentStore, store_path
 from sandbox_science.orchestrator.documents.annotations import Annotations
 from sandbox_science.orchestrator.documents.tool import REQUESTS_TASK
@@ -168,10 +174,15 @@ async def test_a_comment_ends_a_job_wait(harness: Harness) -> None:
     await harness.end_job()
 
 
-async def test_a_cancelled_run_leaves_its_requests_to_the_next_run(harness: Harness) -> None:
+async def test_a_stopped_runs_requests_wait_for_the_user(harness: Harness) -> None:
+    """RS-6b, RS-12 and the owner's decision of 2026-12-15: a work request a stopped run
+    was offered waits for the user, as that run's chat messages do. The run a new message
+    starts answers that message alone; the user's Send again sends the request to a run
+    of its own."""
     gate = Gate()
     request = harness.work_request()
-    async with serving(harness, Reply("Never.", before=gate), Reply("Both answered.")):
+    replies = (Reply("Never.", before=gate), Reply("Answered m-1."), Reply("Explained."))
+    async with serving(harness, *replies):
         await asyncio.wait_for(gate.entered.wait(), 20)
         lease = runs(harness).lease(PROJECT, SESSION)
         assert lease is not None
@@ -182,10 +193,148 @@ async def test_a_cancelled_run_leaves_its_requests_to_the_next_run(harness: Harn
         assert len(names(harness)) == 1  # the cancel stands: no run starts by itself
         assert harness.request_states() == {request: "queued"}
         post(harness, "m-1", "Go on.")
-        records = await ended(harness, 2)
+        answered = (await ended(harness, 2))[-1]
+        await asyncio.sleep(0.3)
+        assert len(names(harness)) == 2  # the request starts no run by itself
+        documents = harness.documents()
+        try:
+            annotations = Annotations(documents)
+            (held,) = annotations.held(PROJECT, SESSION)
+            assert (held.request_id, held.reason, held.release) == (
+                request,
+                USER_STOP,
+                "send_again",
+            )
+            assert annotations.settle(PROJECT, SESSION, request, "resend").action == "resend"
+            assert annotations.held(PROJECT, SESSION) == []
+        finally:
+            documents.close()
+        resent = (await ended(harness, 3))[-1]
     assert cancelled.stopped == "cancelled"
-    assert records[-1].delivered["requests"] == [request]
+    assert answered.delivered.get("requests", []) == []
     assert states(harness) == {"m-1": "delivered"}
+    assert resent.delivered["requests"] == [request]
+    assert harness.request_states() == {request: "delivered"}
+
+
+STOPPED, OLDER, NEWER = (
+    "20261215T000000000000Z-stopped",
+    "20261215T000001000000Z-older",
+    "20261215T000002000000Z-newer",
+)
+"""Roots of research work: one the user stopped, and two whose process died."""
+
+
+def offered(harness: Harness, run: str, operation: str, *, stopped: bool = False) -> str:
+    """A new work request, offered to ``run``, a root of research work that its process's
+    loss pauses, or the user's Stop stops; the request's ID."""
+    request = harness.work_request(operation, f"Request {operation}.")
+    projects = ProjectStore(harness.state)
+    documents = harness.documents()
+    try:
+        works = WorkRecords(projects.control)
+        works.admit(PROJECT, SESSION, run)
+        state = RunState(projects.control)
+        state.acquire(PROJECT, SESSION, run, f"holder-{run}")
+        annotations = Annotations(documents)
+        leased = annotations.pending(PROJECT, SESSION, run.partition("-")[2], seen=set())
+        assert [found["request_id"] for found in leased] == [request]
+        annotations.release(PROJECT, SESSION, run.partition("-")[2])
+        works.interrupt_run(PROJECT, SESSION, run, stopped=stopped)
+        state.release(PROJECT, SESSION, f"holder-{run}")
+    finally:
+        documents.close()
+        projects.close()
+    return request
+
+
+def held(annotations: Annotations) -> list[tuple[str, str, str]]:
+    return [(h.request_id, h.reason, h.release) for h in annotations.held(PROJECT, SESSION)]
+
+
+async def test_held_requests_settle_as_held_messages_do(harness: Harness) -> None:
+    """RS-6b, RS-12: a work request held for research is listed with what sends it again,
+    as a held message is: the Resume of its tree, or the user's Send again or Discard, which
+    stop unfinished research the session's Resume would not continue now. Sent again, it
+    waits for a run as a new request does; discarded, nothing offers it again; the session's
+    Resume sends again those no unfinished research was offered."""
+    stopped = offered(harness, STOPPED, "op-stopped", stopped=True)
+    older = offered(harness, OLDER, "op-older")
+    newer = offered(harness, NEWER, "op-newer")
+    fresh = harness.work_request("op-fresh", "A request no run was offered.")
+    projects = ProjectStore(harness.state)
+    documents = harness.documents()
+    try:
+        annotations = Annotations(documents)
+        works = WorkRecords(projects.control)
+        assert held(annotations) == [
+            (stopped, USER_STOP, "send_again"),
+            (older, "interrupted", "stops_research"),
+            (newer, "interrupted", "tree_resume"),
+        ]
+        assert annotations.waiting((PROJECT, SESSION)) == [(PROJECT, SESSION, fresh)]
+        for action in ("resend", "discard"):
+            with pytest.raises(ControlError) as refused:
+                annotations.settle(PROJECT, SESSION, newer, action)
+            assert refused.value.details == {"reason": "tree_resume"}
+            with pytest.raises(ControlError) as waiting:
+                annotations.settle(PROJECT, SESSION, fresh, action)
+            assert waiting.value.details == {"reason": "queued"}
+            with pytest.raises(ControlError) as missing:
+                annotations.settle(PROJECT, SESSION, "req-none", action)
+            assert missing.value.kind == "not_found"
+        # Its Discard stops the older research, which no later Resume asks it again.
+        assert annotations.settle(PROJECT, SESSION, older, "discard").action == "discard"
+        assert works.get(PROJECT, SESSION, OLDER).state == "stopped"
+        assert works.get(PROJECT, SESSION, NEWER).state == "paused"
+        assert annotations.settle(PROJECT, SESSION, older, "discard").action == "discard"
+        # The session's Resume sends the stopped tree's again, not the newer tree's.
+        assert annotations.resume(PROJECT, SESSION) == 1
+        assert [h.request_id for h in annotations.held(PROJECT, SESSION)] == [newer]
+        assert annotations.waiting((PROJECT, SESSION)) == [
+            (PROJECT, SESSION, stopped),
+            (PROJECT, SESSION, fresh),
+        ]
+        assert {stopped} <= annotations.released()
+        run = "20261215T000003000000Z-fresh"
+        works.admit(PROJECT, SESSION, run)
+        state = RunState(projects.control)
+        state.acquire(PROJECT, SESSION, run, "fresh-holder")
+        leased = annotations.pending(PROJECT, SESSION, run.partition("-")[2], seen=set())
+        assert [found["request_id"] for found in leased] == [stopped, fresh]
+        annotations.release(PROJECT, SESSION, run.partition("-")[2])
+        state.release(PROJECT, SESSION, "fresh-holder")
+    finally:
+        documents.close()
+        projects.close()
+
+
+async def test_a_stop_holds_the_requests_that_waited_for_the_model(harness: Harness) -> None:
+    """M1 of the review, for work requests: one the user made while the research waited
+    for the model service, which no run was offered, waits for that research, and the
+    user's Stop holds it with it, as it holds such a message: Stop sends nothing by itself.
+    It is the user's to send again."""
+    waited = offered(harness, OLDER, "op-waited")
+    projects = ProjectStore(harness.state)
+    documents = harness.documents()
+    try:
+        works = WorkRecords(projects.control)
+        works.block(PROJECT, SESSION, OLDER, f"{UNAVAILABLE}: the gateway cannot connect")
+        late = harness.work_request("op-late", "Are you there?")
+        annotations = Annotations(documents)
+        assert RunState(projects.control).waits_for_model(PROJECT, SESSION)
+        assert annotations.waiting((PROJECT, SESSION)) == [(PROJECT, SESSION, late)]
+        works.stop_session(PROJECT, SESSION)
+        assert held(annotations) == [
+            (waited, USER_STOP, "send_again"),
+            (late, USER_STOP, "send_again"),
+        ]
+        assert annotations.waiting((PROJECT, SESSION)) == []
+        annotations.settle(PROJECT, SESSION, late, "resend")
+        assert annotations.waiting((PROJECT, SESSION)) == [(PROJECT, SESSION, late)]
+    finally:
+        documents.close()
+        projects.close()
 
 
 async def test_requests_an_interrupted_run_held_start_no_run(harness: Harness) -> None:

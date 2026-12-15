@@ -369,6 +369,11 @@ class RunService:
         whose research waits for the model service starts no fresh run: what the user
         writes meanwhile waits for the Resume that continues that research, whose
         continuation answers it with the rest, oldest first (D100)."""
+        # A request the user sent again starts a run by itself, as a new one does, whatever
+        # an earlier run's end held of it here.
+        released = await threaded(self.annotations.released)
+        for held in self.held.values():
+            held.difference_update(released)
         waiting = set(await threaded(self.runs.waiting))
         for project, session, request in await threaded(self.annotations.waiting):
             if request not in self.held.get((project, session), ()):

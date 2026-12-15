@@ -36,6 +36,8 @@ from pydantic import Field, JsonValue
 from sandbox_science.contracts import SYSTEM_CLOCK, Clock, Identifier
 from sandbox_science.contracts.model import Contract, UserName
 
+from .continuity.holds import USER_STOP, Release, resumable, stop_tree
+from .continuity.holds import waits_for_model as _waits_for_model
 from .continuity.outage import UNAVAILABLE
 from .control import ControlError, ControlStore
 from .control.errors import BUSY, CONFLICT, INVALID_REQUEST, NOT_FOUND
@@ -199,15 +201,11 @@ PAGE: Final = 200
 """The most messages or events one read returns."""
 
 MessageState = Literal["queued", "delivered", "refused", "held"]
-Release = Literal["tree_resume", "send_again"]
-"""What sends a held message again (``ChatMessage.release``)."""
 SENT_AGAIN: Final = "sent_again"
 """The reason of a held message the user sent again (``RunState.send_again``): a run
 receives it as the user's own message, never as one an earlier run left to finish."""
 DISCARDED: Final = "discarded"
 """The reason of a held message the user discarded (``RunState.discard``)."""
-USER_STOP: Final = "user_stop"
-"""The reason of input the user's Stop held (``WorkRecords.stop_session``)."""
 RESEARCH_STATE: Final = "research_state"
 """Why a session's messages are held when its decisions do not fit its view (CM-45)."""
 EventKind = Literal[
@@ -304,46 +302,25 @@ _CONSUMED: Final = (
 )
 """Whether a model response consumed the message ``m``: reconciliation delivers it, and
 nothing queues it again (the claim of a tree's Resume leaves it too)."""
-_NEXT_ROOT: Final = (
-    "coalesce((SELECT q.root FROM research_resumes q WHERE q.project=m.project_id "
-    "AND q.session=m.session_id AND q.status IN ('queued','running') LIMIT 1),"
-    "(SELECT n.work FROM research_work n WHERE n.project=m.project_id "
-    "AND n.session=m.session_id AND n.parent IS NULL "
-    "AND n.state IN ('paused','blocked','waiting') ORDER BY n.work DESC LIMIT 1))"
-)
-"""The root the session's Resume continues now: a queued or running Resume's, or else the
-newest unfinished root's, as ``WorkRecords.request`` picks it."""
-_RESUMED: Final = (
-    f"{_UNFINISHED} AND w.root={_NEXT_ROOT} AND (coalesce((SELECT q.status "  # noqa: S608 - fixed fragments
-    "FROM research_resumes q WHERE q.project=w.project AND q.session=w.session "
-    "AND q.root=w.root ORDER BY q.created DESC,q.request DESC LIMIT 1),'')!='blocked' "
-    "OR EXISTS (SELECT 1 FROM research_work r WHERE r.project=w.project "
-    "AND r.session=w.session AND r.root=w.root AND r.state IN ('paused','blocked') "
-    f"AND r.reason GLOB '{UNAVAILABLE}:*'))"
-)
-"""Whether the session's Resume would send the held message ``m`` now: its research is
-unfinished, the Resume continues that tree next, and the tree's latest Resume did not end
-blocked (its blueprint lost, its model alias changed, an effect no adapter reconciles),
-unless the tree waits for the model service, which the next Resume tries again."""
 _RELEASE: Final = (
-    "CASE WHEN m.state!='held' THEN NULL "
-    f"WHEN EXISTS ({_RESUMED}) THEN 'tree_resume' ELSE 'send_again' END"
+    f"CASE WHEN m.state!='held' OR EXISTS ({_CONSUMED}) THEN NULL "
+    f"WHEN EXISTS ({_UNFINISHED} AND {resumable('w')}) THEN 'tree_resume' "
+    f"WHEN EXISTS ({_UNFINISHED}) THEN 'stops_research' ELSE 'send_again' END"
 )
-"""What sends the held message ``m`` again (``ChatMessage.release``)."""
+"""What sends the held message ``m`` again (``ChatMessage.release``, ``continuity/holds``);
+none for one a response consumed, which reconciliation delivers."""
 _MESSAGE_COLUMNS: Final = (
     "m.message_id, m.number, m.text, m.author, m.created_at, m.state, m.run, m.reason, "  # noqa: S608 - fixed fragments
     "m.offered, (SELECT pins FROM chat_pins c WHERE c.project_id = m.project_id AND "
     "c.session_id = m.session_id AND c.source = 'message' AND c.key = m.message_id), "
     f"{_RELEASE}"
 )
-_FRESH: Final = (
-    f"NOT EXISTS ({_OFFERED_WORK}) AND NOT EXISTS ({_CONSUMED}) "
-    f"AND coalesce(m.reason,'') NOT IN ('{RESEARCH_STATE}','{USER_STOP}')"
+_SETTLED_ROOT: Final = (
+    "SELECT w.root FROM research_attempts a JOIN research_work w USING(project,session,work) "
+    "WHERE a.project=? AND a.session=? AND a.run=? AND w.state NOT IN ('completed','stopped')"
 )
-"""Whether the held message ``m`` goes with the user's next message: no research work was
-offered it, no response consumed it, and neither a research-state hold, which waits for the
-session's decisions to change (CM-45), nor a Stop's holds it (RS-11). What is left is a
-hold from before durable work, or input no run saw, such as a failing session's."""
+"""The root of the unfinished work a settled message was offered to, which its settling
+stops (``stops_research``)."""
 
 
 class RunState:
@@ -564,19 +541,19 @@ class RunState:
     def lift(self, project: str, session: str, reason: str) -> int:
         """The prerequisite of the session's messages held for ``reason`` has changed, as
         the research state's does when the session's decisions change (CM-45); how many are
-        queued again. As a new message does, this queues again only those no research work
-        was offered. The others still wait for the user's Resume, held for their work alone
-        from now on, with the reason reconciliation gives unfinished work's input, or none
-        for a stopped tree's, as a Stop holds it."""
+        queued again: those no research work was offered. The others still wait for the
+        user, held for their work alone from now on, with the reason that work gives them:
+        reconciliation's for unfinished work's input, ``user_stop`` for a stopped tree's, as
+        a Stop holds it."""
         now = self._now().isoformat()
         with self.control.write() as tx:
             _session(tx.sql, project, session)
             tx.sql.execute(
                 "UPDATE session_messages AS m SET updated_at=?,reason=CASE WHEN EXISTS "  # noqa: S608 - fixed fragments
                 f"({_OFFERED_WORK} AND w.reason GLOB ?) THEN ? WHEN EXISTS ({_UNFINISHED}) "
-                "THEN 'interrupted' END WHERE m.project_id=? AND m.session_id=? "
+                "THEN 'interrupted' ELSE ? END WHERE m.project_id=? AND m.session_id=? "
                 f"AND m.state='held' AND m.reason=? AND EXISTS ({_OFFERED_WORK})",
-                (now, f"{UNAVAILABLE}:*", UNAVAILABLE, project, session, reason),
+                (now, f"{UNAVAILABLE}:*", UNAVAILABLE, USER_STOP, project, session, reason),
             )
             return tx.sql.execute(
                 "UPDATE session_messages AS m SET state='queued',reason=NULL,updated_at=? "  # noqa: S608 - fixed fragments
@@ -587,17 +564,21 @@ class RunState:
 
     def send_again(self, project: str, session: str, message_id: str) -> ChatMessage:
         """The user's Send again of a held message that the session's Resume would not
-        send now (``release`` ``send_again``): queued once more, as fresh input no longer
-        attached to the work it was offered to, which a run receives as the user's own
-        message rather than as one an earlier run left to finish (``SENT_AGAIN``). One that
-        the Resume sends (``tree_resume``) is refused: Resume continues its research and
-        answers it there. Asked again, the message is returned as it is."""
+        send now (``release`` ``send_again`` or ``stops_research``): queued once more, as
+        fresh input no longer attached to the work it was offered to, which a run receives
+        as the user's own message rather than as one an earlier run left to finish
+        (``SENT_AGAIN``). Unfinished research it was offered to is stopped in the same
+        write, so that no later Resume asks it again (``stops_research``). One the Resume
+        sends (``tree_resume``) is refused, and so is one a response consumed, which is
+        delivered instead. Asked again, the message is returned as it is."""
         return self._settle(project, session, message_id, "queued", SENT_AGAIN)
 
     def discard(self, project: str, session: str, message_id: str) -> ChatMessage:
         """The user's Discard of a held message that the session's Resume would not send
-        now: refused, ``discarded``, so that nothing sends it again. One the Resume sends
-        is refused, as for ``send_again``. Asked again, the message is returned as it is."""
+        now: refused, ``discarded``, so that nothing sends it again, the unfinished research
+        it was offered to stopped as for ``send_again``. A queued message that waits for
+        the model service, which no run was offered, can be discarded too. Refused as for
+        ``send_again``; asked again, the message is returned as it is."""
         return self._settle(project, session, message_id, "refused", DISCARDED)
 
     def _settle(
@@ -608,6 +589,8 @@ class RunState:
         state: Literal["queued", "refused"],
         reason: str,
     ) -> ChatMessage:
+        # A message a response consumed is delivered, never settled (RS-9).
+        self.reconcile_inputs(project, session)
         now = self._now().isoformat()
         with self.control.write() as tx:
             db = tx.sql
@@ -616,19 +599,37 @@ class RunState:
             if row is None or tuple(row[-2:]) != (project, session):
                 raise ControlError(NOT_FOUND, f"session {session!r} has no message {message_id!r}")
             found = _message(row)
-            if found.state != "held":
+            # What waits for the model service, which no run was offered, can be dropped.
+            waiting = (
+                state == "refused"
+                and found.state == "queued"
+                and found.offered is None
+                and _waits_for_model(db, project, session)
+            )
+            if found.state != "held" and not waiting:
                 if found.reason == reason:
                     return found  # done already: a retried request
-                raise ControlError(CONFLICT, f"message {message_id!r} is not held")
+                raise ControlError(
+                    CONFLICT, f"message {message_id!r} is not held", {"reason": found.state}
+                )
+            if found.state == "held" and found.release is None:
+                # A response consumed it since: reconciliation delivers it (RS-9).
+                raise ControlError(
+                    CONFLICT, f"message {message_id!r} was answered", {"reason": "delivered"}
+                )
             if found.release == "tree_resume":
                 raise ControlError(
                     CONFLICT,
                     "Resume sends this message: it continues the research it was offered to",
                     {"reason": "tree_resume"},
                 )
+            if found.release == "stops_research" and found.offered is not None:
+                (root,) = db.execute(_SETTLED_ROOT, (project, session, found.offered)).fetchone()
+                stop_tree(db, project, session, str(root), now)
             db.execute(
                 "UPDATE session_messages SET state=?,reason=?,updated_at=?,offered=CASE "
-                "WHEN ?='queued' THEN NULL ELSE offered END WHERE message_id=? AND state='held'",
+                "WHEN ?='queued' THEN NULL ELSE offered END WHERE message_id=? "
+                "AND state IN ('held','queued')",
                 (state, reason, now, state, message_id),
             )
             settled = _row(db, message_id)
@@ -641,15 +642,7 @@ class RunState:
         whose continuation answers it with the rest, oldest first, rather than start a run
         that would fail the same way and hold it for a tree of its own."""
         with self.control.read() as tx:
-            found = tx.sql.execute(
-                "SELECT 1 FROM research_work w WHERE w.project=? AND w.session=? "
-                "AND w.state IN ('paused','blocked') AND w.reason GLOB ? AND w.root=("
-                "SELECT n.work FROM research_work n WHERE n.project=w.project "
-                "AND n.session=w.session AND n.parent IS NULL "
-                "AND n.state IN ('paused','blocked','waiting') ORDER BY n.work DESC LIMIT 1)",
-                (project, session, f"{UNAVAILABLE}:*"),
-            ).fetchone()
-        return found is not None
+            return _waits_for_model(tx.sql, project, session)
 
     def held_for(self, reason: str) -> list[tuple[str, str]]:
         """Every session with messages held for ``reason``, as (project, session)."""
@@ -1416,16 +1409,9 @@ def _queue(
     except sqlite3.IntegrityError as error:
         raise ControlError(INVALID_REQUEST, f"the message is refused: {error}") from None
     pinned = _pin_chat(db, project, session, "message", message_id, text)
-    # Fresh input is eligible on its own (RS-12). Held input goes with it only where it is
-    # fresh too (``_FRESH``). What a run was offered stays held for the user, whether its
-    # work is unfinished or stopped (RS-11), and so do a Stop's and a research-state hold,
-    # in this same write: queued, even until the service's next look, a run already
-    # working would take it at its next model call.
-    db.execute(
-        "UPDATE session_messages AS m SET state='queued',updated_at=? "  # noqa: S608 - fixed fragments
-        f"WHERE m.project_id=? AND m.session_id=? AND m.state='held' AND {_FRESH}",
-        (now, project, session),
-    )
+    # Fresh input is eligible on its own, and sends no held input with it (RS-12): queued
+    # by a new message, even until the service's next look, held input would be taken by
+    # a run already working at its next model call. Only the user sends it again.
     return ChatMessage(
         message_id=message_id,
         number=cast(int, cursor.lastrowid),

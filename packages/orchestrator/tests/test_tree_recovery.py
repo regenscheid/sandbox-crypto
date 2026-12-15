@@ -14,6 +14,7 @@ import pytest
 from sandbox_science.contracts import KernelObservation, new_id
 from sandbox_science.orchestrator.agent_messages import AgentMessageStore
 from sandbox_science.orchestrator.continuity.blueprints import Blueprint, Blueprints
+from sandbox_science.orchestrator.continuity.holds import UNRESUMABLE
 from sandbox_science.orchestrator.continuity.models import ModelIntents
 from sandbox_science.orchestrator.continuity.plans import Plans
 from sandbox_science.orchestrator.continuity.records import WorkRecords
@@ -806,6 +807,9 @@ async def test_unknown_paid_child_without_old_pins_resumes_with_new_pins(tmp_pat
 
 
 async def test_legacy_missing_alias_blocks_before_new_model_dispatch(tmp_path: Path):
+    """A Resume refused for good, as one of work whose saved attempt names no model alias,
+    marks the work so (``UNRESUMABLE``): what its runs were offered is no longer that
+    Resume's to send, but the user's to send again, which stops the research (RS-12)."""
     state, documents, works = prepare_tree(tmp_path, alias=None)
     model = ScriptedModel([ModelTurn("Must not be called")])
     harness = Harness(
@@ -815,13 +819,26 @@ async def test_legacy_missing_alias_blocks_before_new_model_dispatch(tmp_path: P
         stores=state,
         settings=Settings(min_isolation_tier=None),
     )
+    chat = RunState(state.projects.control)
+    chat.post("p", "s", "m-1", "The original question.", author="user")
+    chat.acquire("p", "s", RUN, "original-holder")
+    chat.offer("p", "s", ["m-1"], RUN)
+    chat.release("p", "s", "original-holder")
+    chat.hold("p", "s", ["m-1"], "interrupted")
+    assert [m.release for m in chat.messages("p", "s")] == ["tree_resume"]
     request = works.request("p", "s")
     assert request is not None
     assert request
     try:
         assert await drive(Recovery(harness, "p", "s", request), Sink(), asyncio.Event())
         assert not model.requests
-        assert "original model alias" in (works.get("p", "s", RUN).reason or "")
+        reason = works.get("p", "s", RUN).reason or ""
+        assert reason.startswith(f"{UNRESUMABLE}: ")
+        assert "original model alias" in reason
+        chat.reconcile_inputs("p", "s")
+        assert [(m.state, m.release) for m in chat.messages("p", "s")] == [
+            ("held", "stops_research")
+        ]
     finally:
         documents.close()
         state.projects.close()

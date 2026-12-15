@@ -19,18 +19,23 @@ The workspace writes and reads the run service's records in the control store
   running (RS-3): without it, a message waits. While a message is queued, no run holds
   the session and the service is running, the listing also says what the worker's record
   of the session's environment is, since the first run of a project waits for its sandbox
-  to be made (``creating``), which takes a minute or more.
+  to be made (``creating``), which takes a minute or more. It also lists the session's
+  work requests held for the user (``requests``), as its held messages are.
 - ``POST …/sessions/{session}/messages/{message}/resend`` with ``{}`` sends a held message
   again, once, as fresh input: the user's message once more, not one to finish.
-  ``…/discard`` with ``{}`` drops it instead, so that nothing sends it. Each is for a held
-  message that the session's Resume would not send now (``release`` ``send_again``: a
-  Stop's hold, a hold no research work was offered, or one whose research the Resume would
-  not continue now); one the Resume sends (``tree_resume``) is refused, a conflict with the
-  reason ``tree_resume``. Asking again answers the message as it is (RS-11, RS-12).
+  ``…/discard`` with ``{}`` drops it instead, so that nothing sends it, and also drops a
+  queued message that waits for the model service. Each is for a held message that the
+  session's Resume would not send now: a Stop's hold, a hold no research work was offered
+  (``release`` ``send_again``), or one whose unfinished research the Resume would not
+  continue now, which either stops (``stops_research``). One the Resume sends
+  (``tree_resume``) is refused, a conflict with the reason ``tree_resume``, and so is one a
+  response consumed. Asking again answers the message as it is (RS-11, RS-12).
+- ``POST …/sessions/{session}/requests/{request}/resend`` and ``…/discard`` with ``{}`` do
+  the same for a held work request (RS-6b, RS-12).
 - ``POST …/sessions/{session}/resume`` with ``{}`` resumes unfinished research work, or,
-  when none waits, queues the held messages again, a stopped tree's among them, but never
-  what unfinished work was offered, which only its tree's Resume sends (RS-12). Optional
-  ``root`` selects its tree;
+  when none waits, queues the held messages again and sends the held work requests again,
+  a stopped tree's among them, but never what unfinished work was offered, which only its
+  tree's Resume sends (RS-12). Optional ``root`` selects its tree;
   ``reasoning_effort`` plus an explicit operator ``reason`` audits effort changes, with the
   request's user as their operator, for new attempts only, preserving aliases, API kinds
   and original blueprints.
@@ -63,11 +68,16 @@ import asyncio
 from typing import Final, Literal, cast
 
 from aiohttp import web
-from pydantic import TypeAdapter, ValidationError
+from pydantic import Field, TypeAdapter, ValidationError
 
 from sandbox_science.contracts import Contract, EnvironmentState, ErrorKind, Identifier
 from sandbox_science.orchestrator.continuity.effort import ResumeRequest
 from sandbox_science.orchestrator.continuity.records import WorkRecords
+from sandbox_science.orchestrator.documents.annotations import (
+    Annotations,
+    HeldRequest,
+    SettledRequest,
+)
 from sandbox_science.orchestrator.projects import ProjectError
 from sandbox_science.orchestrator.questions import MAX_ANSWER, Answer, Question, Questions
 from sandbox_science.orchestrator.runstate import PAGE, ChatMessage, RunEvent, RunLease, RunState
@@ -87,6 +97,8 @@ from .identity import operator
 from .requests import dumps
 
 PATH: Final = "/api/v0/projects/{project}/sessions/{session}"
+MAX_HELD_REQUESTS: Final = 100
+"""The most held work requests a message listing carries."""
 _IDENTIFIER: Final = TypeAdapter[str](Identifier)
 
 
@@ -121,6 +133,9 @@ class MessageListing(Contract):
     """The worker's record of the session's environment, read only while a message is
     queued, no run holds the session and the service is running: what the message waits
     on before its run starts. ``None`` otherwise, and when the worker does not say."""
+    requests: list[HeldRequest] = Field(default_factory=list[HeldRequest])
+    """The session's work requests held for the user, as its held messages are: at most
+    ``MAX_HELD_REQUESTS``, oldest first (RS-6b, RS-12)."""
 
 
 class Requested(Contract):
@@ -129,7 +144,7 @@ class Requested(Contract):
     requested: bool
     resume_request: str | None = None
     resumed: int = 0
-    """The held messages queued again, for a resume."""
+    """The held messages queued again, and held work requests sent again, for a resume."""
 
 
 class EventPage(Contract):
@@ -145,6 +160,8 @@ def add_routes(app: web.Application) -> None:
     app.router.add_post(PATH + "/messages", post)
     app.router.add_post(PATH + "/messages/{message}/resend", resend)
     app.router.add_post(PATH + "/messages/{message}/discard", discard)
+    app.router.add_post(PATH + "/requests/{request}/resend", resend_request)
+    app.router.add_post(PATH + "/requests/{request}/discard", discard_request)
     app.router.add_get(PATH + "/runs/{run}/events", events)
     app.router.add_post(PATH + "/resume", resume)
     app.router.add_post(PATH + "/runs/{run}/cancel", cancel)
@@ -262,6 +279,34 @@ async def _settle(request: web.Request, action: Literal["resend", "discard"]) ->
     return json_answer(await asyncio.to_thread(write))
 
 
+async def resend_request(request: web.Request) -> web.Response:
+    """The user's Send again of a held work request (RS-6b, RS-12)."""
+    return await _settle_request(request, "resend")
+
+
+async def discard_request(request: web.Request) -> web.Response:
+    """The user's Discard of a held work request (RS-6b, RS-12)."""
+    return await _settle_request(request, "discard")
+
+
+async def _settle_request(
+    request: web.Request, action: Literal["resend", "discard"]
+) -> web.Response:
+    project, session = _scope(request)
+    request_id = identifier(request, "request")
+    await _empty(request, action)
+    context = request.app[CONTEXT]
+
+    def write() -> str:
+        session_record(context.projects, project, session)
+        found: SettledRequest = Annotations(context.writer).settle(
+            project, session, request_id, action
+        )
+        return dumps(found.model_dump(mode="json"))
+
+    return json_answer(await asyncio.to_thread(write))
+
+
 async def listed(request: web.Request) -> web.Response:
     project, session = _scope(request)
     after = _cursor(request, "after", 0, 2**62)
@@ -274,6 +319,7 @@ async def listed(request: web.Request) -> web.Response:
             messages=state.messages(project, session, after=after),
             run=state.lease(project, session),
             service=state.service_running(),
+            requests=Annotations(context.documents).held(project, session)[:MAX_HELD_REQUESTS],
         )
         return listing, found.environment_id
 
@@ -357,7 +403,12 @@ async def resume(request: web.Request) -> web.Response:
         )
         # Durable tree claims admit only their own inputs atomically. Global legacy
         # requeue here could release another tree's or a stopped branch's messages.
-        resumed = RunState(context.writer).resume(project, session) if recovery is None else 0
+        resumed = (
+            RunState(context.writer).resume(project, session)
+            + Annotations(context.writer).resume(project, session)
+            if recovery is None
+            else 0
+        )
         return dumps(
             Requested(requested=True, resumed=resumed, resume_request=recovery).model_dump(
                 mode="json"

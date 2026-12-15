@@ -37,6 +37,7 @@ from .auto_recovery import mark_transient
 from .blueprints import Blueprints
 from .child_settlement import ChildSettlement
 from .effort import apply_resume_effort
+from .holds import UNRESUMABLE, UnresumableError
 from .kernels import KernelJournal
 from .outage import unavailable_reason
 from .plans import Plans
@@ -106,6 +107,11 @@ class Recovery:
         except ControlError as exc:
             await threaded(
                 self.records.reject_queued, self.project, self.session, self.request, str(exc)
+            )
+            # No later Resume finds the blueprint either: what the tree's runs were offered
+            # is the user's to send again or discard (RS-12).
+            await threaded(
+                self.records.block, self.project, self.session, root, f"{UNRESUMABLE}: {exc}"
             )
             return True
         began = blueprint.context.policy_revision
@@ -308,6 +314,9 @@ class Recovery:
                 # Not retried: the model service cannot be reached (D100, 2026-12-15).
                 else unavailable_reason(said)
                 if said is not None
+                # Refused for good: the next Resume would be refused the same way (RS-12).
+                else f"{UNRESUMABLE}: {exc}"
+                if isinstance(exc, UnresumableError)
                 else f"{type(exc).__name__}: {exc}"
             )
             await threaded(
@@ -439,7 +448,7 @@ class Recovery:
         original = TypeAdapter(RunRequest).validate_python(blueprint.request)
         alias = request.alias or original.alias
         if alias is None:
-            raise ControlError(CONFLICT, "recovery configuration lacks the original model alias")
+            raise UnresumableError("recovery configuration lacks the original model alias")
         request = dataclasses.replace(request, alias=alias)
         if request.model_profiles is None:
             request = dataclasses.replace(
@@ -464,7 +473,7 @@ class Recovery:
             for role, profile in pinned.items():
                 observed = known.get(profile.alias, set())
                 if len(observed) > 1:
-                    raise ControlError(CONFLICT, "legacy work has ambiguous model adapter history")
+                    raise UnresumableError("legacy work has ambiguous model adapter history")
                 if observed:
                     api = next(iter(observed))
                     api = "chat" if api == "chat_completions" else api
@@ -485,7 +494,7 @@ class Recovery:
             ),
         )
         if alias != self.harness.role(request).alias:
-            raise ControlError(CONFLICT, "model alias changed since the saved attempt")
+            raise UnresumableError("model alias changed since the saved attempt")
         await Reconciler(control, self.harness.client, clock=self.harness.clock).work(work)
         plan = await threaded(self.plans.get, work.work)
         owner = Ownership(

@@ -19,9 +19,9 @@ from sandbox_science.orchestrator.control.guard import guarded
 from sandbox_science.orchestrator.documents import DocumentStore
 from sandbox_science.orchestrator.notices import PLATFORM_AUTHORS
 from sandbox_science.orchestrator.projects import RunName, RunRecord, run_id_of, run_name
-from sandbox_science.orchestrator.runstate import USER_STOP
 
 from .effort import EffortAudit, ResumeEffort, read_override
+from .holds import USER_STOP, hold_requests, stop_tree, waiting_on_model, waiting_root
 from .outage import unavailable_of, unavailable_reason
 
 State = Literal["running", "waiting", "paused", "blocked", "completed", "stopped"]
@@ -746,13 +746,17 @@ class WorkRecords:
         the owner's decision of 2026-12-15), in one transaction: the run that holds the
         session is cancelled, as its own Stop cancels it; every queued Resume, the user's
         or automatic recovery's, is blocked; and the session's current tree, with the
-        tree of a Resume that is queued or running, is stopped where unfinished, so that
-        automatic recovery neither starts it nor waits to. Input that a run was offered
-        and that waits to be tried again, and the platform's own queued input, is held
-        for the user (``user_stop``). A stopped tree stays stopped, and so does its held
-        input (the owner's decision of 2026-12-15): a new message is answered on its own,
-        and only the user sends that input again, by the session's Resume once no
-        unfinished research waits for one, or by the message's own Send again."""
+        tree of a Resume that is queued or running, and every tree that waits for the
+        model service, is stopped where unfinished, so that automatic recovery neither
+        starts it nor waits to, and no wait for the model service is left. Input that a run
+        was offered and that waits to be tried again, the platform's own queued input, and
+        what the user wrote while the research waited for the model service, messages and
+        work requests alike, is held for the user (``user_stop``): Stop releases nothing by
+        itself. A stopped tree stays stopped,
+        and so does its held input (the owner's decision of 2026-12-15): a new message is
+        answered on its own, and only the user sends that input again, by the session's
+        Resume once no unfinished research waits for one, or by the message's own Send
+        again."""
         now = self.clock.now()
         with self.control.write() as tx:
             db = tx.sql
@@ -773,6 +777,7 @@ class WorkRecords:
                     "INSERT OR IGNORE INTO run_cancels VALUES (?,?,?,?)",
                     (project, session, lease[0], now.isoformat()),
                 )
+            waited = waiting_root(db, project, session)
             roots = {
                 str(row[0])
                 for row in db.execute(
@@ -781,34 +786,30 @@ class WorkRecords:
                     "FROM research_sessions WHERE project=? AND session=?",
                     (project, session, project, session),
                 )
-            }
+            } | set(waiting_on_model(db, project, session))
             resumes = db.execute(
                 "UPDATE research_resumes SET status='blocked',reason='user_stop' "
                 "WHERE project=? AND session=? AND status='queued'",
                 (project, session),
             ).rowcount
-            stopped = 0
-            for root in sorted(roots):
-                db.execute(
-                    "WITH RECURSIVE tree(work) AS (SELECT work FROM research_work "
-                    "WHERE project=? AND session=? AND work=? UNION ALL SELECT w.work "
-                    "FROM research_work w JOIN tree p ON w.parent=p.work WHERE w.project=? "
-                    "AND w.session=?) UPDATE research_work SET state='stopped',"
-                    "reason='user_stop' WHERE project=? AND session=? AND work IN tree "
-                    "AND state NOT IN ('completed','stopped')",
-                    (project, session, root, project, session, project, session),
-                )
-                # A statement that begins with WITH has no row count in sqlite3.
-                stopped += int(db.execute("SELECT changes()").fetchone()[0])
+            stopped = sum(
+                stop_tree(db, project, session, root, now.isoformat(), hold=False)
+                for root in sorted(roots)
+            )
+            if waited is not None:
+                hold_requests(db, project, session, waited, now.timestamp())
+            # What waited for the model service waited for the stopped research: held with
+            # it, as no run was offered it.
             held = db.execute(
                 "UPDATE session_messages SET state='held',reason=?,updated_at=? "
-                "WHERE project_id=? AND session_id=? AND state='queued' "
-                "AND (offered IS NOT NULL OR author IN (SELECT value FROM json_each(?)))",
+                "WHERE project_id=? AND session_id=? AND state='queued' AND (? "
+                "OR offered IS NOT NULL OR author IN (SELECT value FROM json_each(?)))",
                 (
                     USER_STOP,
                     now.isoformat(),
                     project,
                     session,
+                    waited is not None,
                     json.dumps(sorted(PLATFORM_AUTHORS)),
                 ),
             ).rowcount
