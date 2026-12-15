@@ -40,6 +40,7 @@ from sandbox_science.orchestrator.confinement.connector_access import ConnectorA
 from sandbox_science.orchestrator.confinement.connector_calls import ConnectorMcpClient
 from sandbox_science.orchestrator.confinement.connector_hub import (
     CONNECTOR_WAIT,
+    ConnectorHub,
     ConnectorSource,
 )
 from sandbox_science.orchestrator.confinement.server import (
@@ -892,6 +893,7 @@ async def test_controls_status_lists_the_servers_named_for_each_project(tmp_path
                             "url": "https://papers.example.test/mcp",
                             "revision": "2025-11-25",
                             "auth": {"mode": "none"},
+                            "classification": "accepted",
                         }
                     },
                     "compared": revision,
@@ -921,3 +923,109 @@ async def test_controls_status_lists_the_servers_named_for_each_project(tmp_path
             finally:
                 await crypto.close()
                 await session.close()
+
+
+def listed_only(path: Path) -> dict[str, Any]:
+    """Turn the project's registration at ``path`` into one whose connector holds the
+    server for listings only, awaiting its classification (MC-31); its registration as it
+    was, served, is returned."""
+    found: dict[str, Any] = json.loads(path.read_text())
+    path.write_text(json.dumps({**found, "left_out": {SERVER: "awaiting_classification"}}))
+    return found
+
+
+async def test_a_server_awaiting_its_classification_is_checked_and_never_offered(
+    tmp_path: Path,
+) -> None:
+    """F9's control side (MC-31): crypto's connector holds the server for listings only,
+    awaiting its classification. The user's check lists it through crypto's connector;
+    control's status says it is ``awaiting_classification``, with no approval of the
+    operator's, since an admin accepts it; and no run of crypto is offered it, told why.
+    Once its owner registers it served, after an admin accepted a classification, crypto's
+    runs are offered it."""
+    digest = tmp_path / "check.sha256"
+    digest.write_text(hashlib.sha256(CHECK.encode()).hexdigest() + "\n")
+    digest.chmod(0o600)
+
+    async def ready(request: web.Request) -> web.Response:
+        return web.json_response(
+            {"protocol": PROTOCOL_VERSION, "ready": True},
+            headers={PROTOCOL_HEADER: str(PROTOCOL_VERSION)},
+        )
+
+    worker = web.Application()
+    worker.router.add_get("/v1/ready", ready)
+    port = unused_port()
+    async with TestServer(worker) as backend:
+        options = connector_settings(tmp_path, f"127.0.0.1:{port}")
+        path = tmp_path / "connectors" / "crypto" / "registration.json"
+        served = listed_only(path)
+        settings = control_settings(
+            tmp_path,
+            worker=str(backend.make_url("")),
+            check_token_sha256_file=digest,
+            **options,
+        )
+        async with TestClient(TestServer(create_app(settings))) as client:
+            session = aiohttp.ClientSession()
+            crypto = await open_connector(session, f"http://127.0.0.1:{port}/connector", "crypto")
+            try:
+                await crypto.hello()
+                auth = {"Authorization": "Bearer " + CHECK}
+                response = await client.post(
+                    "/mcp-check", json={"server": SERVER, "project": "crypto"}, headers=auth
+                )
+                assert response.status == 200
+                assert (await response.json())["status"] == "listed"
+                assert (crypto.listed, crypto.asked) == ([SERVER], [])  # a listing, no call
+                response = await client.get("/mcp-status", headers=auth)
+                status = (await response.json())["projects"]["crypto"]["servers"][SERVER]
+                assert (status["state"], status["reason"], status["approval"]) == (
+                    "not_in_policy",
+                    "awaiting_classification",
+                    None,
+                )
+                given = managed((SERVER,), {"crypto": (SERVER,)})
+                hub = ConnectorHub({"crypto": path}, image_revision="r")
+                access = ConnectorAccess(cast(Any, None), hub, given)
+                assert access.served("crypto") is None
+                assert access.withheld("crypto") == {
+                    "offered": False,
+                    "reason": "awaiting_classification",
+                }
+                path.write_text(json.dumps(served))  # served, once classified
+                assert access.served("crypto") == (SERVER,)
+            finally:
+                await crypto.close()
+                await session.close()
+
+
+async def test_controls_canaries_list_a_server_awaiting_its_classification(
+    control: Control, tmp_path: Path
+) -> None:
+    """F9: control's canaries list a server its project's connector holds for listings
+    only, through that connector, recorded as the project's, as they list a served one."""
+    crypto = await control.connect("crypto")
+    listed_only(control.files["crypto"])
+    store = ControlStore(store_path(tmp_path / "control"))
+    store.initialize()
+    stop = asyncio.Event()
+    canaries = CanaryStore(store)
+    given = managed((SERVER,), {"crypto": (SERVER,)})
+    running = asyncio.create_task(
+        _project_canaries(
+            control.hub, canaries, ConnectorCanaries(interval=60), stop, given, clock=control.clock
+        )
+    )
+    try:
+        await eventually(lambda: control.clock.sleepers == 1)
+        control.clock.advance(CONNECTOR_WAIT)
+        await eventually(lambda: crypto.listed == [SERVER])
+        listed = canaries.latest_of("crypto", [SERVER])[SERVER]
+        assert (listed.status, listed.project) == ("listed", "crypto")
+        assert crypto.asked == []
+        stop.set()
+        await asyncio.wait_for(running, 5)
+    finally:
+        running.cancel()
+        store.close()

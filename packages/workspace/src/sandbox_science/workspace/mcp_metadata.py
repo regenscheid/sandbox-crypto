@@ -55,6 +55,7 @@ from pydantic import (
 )
 
 from sandbox_science.contracts import Contract, Identifier
+from sandbox_science.contracts.managed_connectors import LISTED
 from sandbox_science.orchestrator.confinement.canaries import MARGIN
 from sandbox_science.orchestrator.mcp_canaries import LIST_SECONDS
 from sandbox_science.orchestrator.transport_tls import client_tls
@@ -158,10 +159,17 @@ class ConnectorConnection(_Answer):
 class ServerState(_Answer):
     """A server the deployment names for a project, as control finds it: ``served`` by its
     connector, ``not_in_policy`` when the project's revision in force, the floor or the
-    ceiling leaves it out, or ``connector_unavailable`` since ``since``."""
+    ceiling leaves it out, or ``connector_unavailable`` since ``since``. ``listed``: left
+    out awaiting its classification, which its connector holds for listings only, so that
+    it is checked and has canaries, while no run is offered it (MC-31)."""
 
     state: Literal["served", "not_in_policy", "connector_unavailable"]
     since: AwareDatetime | None = None
+    reason: str | None = Field(default=None, max_length=64)
+
+    @property
+    def listed(self) -> bool:
+        return self.state == "not_in_policy" and self.reason == LISTED
 
 
 class ProjectStatus(_Answer):

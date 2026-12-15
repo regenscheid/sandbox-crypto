@@ -54,9 +54,13 @@ from pathlib import Path
 from typing import Any, Final
 
 from sandbox_science.contracts.classifications import RuntimeClassifications
-from sandbox_science.contracts.managed_connectors import Reason
+from sandbox_science.contracts.managed_connectors import LISTED, Reason
 from sandbox_science.policy import LoadedPolicy, PoolCeiling, load_ceiling, load_policy
-from sandbox_science.policy.classification import ServerClassification, revision_classification
+from sandbox_science.policy.classification import (
+    ServerClassification,
+    awaiting_classification,
+    revision_classification,
+)
 from sandbox_science.policy.errors import PolicyLoadError
 from sandbox_science.policy.evaluate import DEFAULT_FLOOR
 from sandbox_science.policy.model import BearerAuth, HeadersAuth, McpAuth, McpServer
@@ -97,7 +101,9 @@ class DirectEgress:
     attaches (docs/specs/connector-sandboxes.md, CS-6)."""
     left_out: dict[str, Reason] = field(default_factory=dict[str, Reason])
     """Each server a project's connector leaves out, by reason
-    (docs/specs/managed-connectors-and-skills.md, MC-15), which its owner registers."""
+    (docs/specs/managed-connectors-and-skills.md, MC-15), which its owner registers. One
+    awaiting its classification (``LISTED``) is in ``servers`` too: its connector holds it
+    for listings only, its endpoint admitting no tool (MC-31)."""
 
     def runtime(self) -> dict[str, Any]:
         """``runtime.json``'s ``mcp``: the project and each server's URL, credential
@@ -120,6 +126,12 @@ class DirectEgress:
         notes: list[str] = []
         for server in sorted(self.servers):
             revision = self.revisions.get(server)
+            if self.left_out.get(server) == LISTED:
+                notes.append(
+                    f"{server} awaits the project's accepted classification: its connector "
+                    "lists it and admits none of its tools until an admin accepts one"
+                )
+                continue
             if revision is not None:
                 notes.append(
                     f"{server}'s tools are admitted by the project's accepted "
@@ -180,7 +192,9 @@ def compile_connector_egress(
     whose compiled native rules admit no tool name is left out for this project alone, with
     a warning and its reason (``DirectEgress.left_out``), rather than refusing; so is one
     whose provider is not of ``attachable``, the operator's, which its owner would not
-    attach (``awaiting_credential``). The egress
+    attach (``awaiting_credential``). A server its policy classifies ``accepted`` with no
+    revision in force is kept for listings only, its endpoint admitting no tool, and given
+    the reason ``awaiting_classification`` beside (MC-31). The egress
     may then serve no server at all, and its project gets no connector sandbox. A policy
     whose servers do not compile together (two on one endpoint, say) still raises
     LauncherError."""
@@ -282,7 +296,8 @@ def _egress(
                 continue
             (endpoint,) = entry.endpoints
             admitted = tool_admission(endpoint)
-            if leave_out and not admitted.allow:
+            listed = awaiting_classification(declared[name], chosen.get(name))
+            if leave_out and not admitted.allow and not listed:
                 left.append(_left_out(project, name, "its policy admits none of its tools"))
                 reasons[name] = "not_in_policy"
                 continue
@@ -320,6 +335,12 @@ def _egress(
                 "credentials": dict(server.credentials),
                 "tools": admitted.model_dump(mode="json"),
             }
+            if listed:
+                # Held for listings only (MC-31): its connector lists it, for the canaries,
+                # the user's check and the admin's draft; its runs are not offered it, and
+                # its client makes no run's request of it.
+                reasons[name] = LISTED
+                runtime[name]["listed"] = True
         return compiled, network, runtime, left
 
     try:

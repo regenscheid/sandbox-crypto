@@ -17,7 +17,7 @@ import asyncio
 import dataclasses
 import functools
 import logging
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -497,17 +497,27 @@ class McpAccess:
     classes: ToolClassSource | None = None
     """Where the listed tools' classes come from: the project's classification in force,
     on the trusted side (DA-7); without it, no connector tool has a class."""
+    listed: Callable[[], Collection[str]] | None = None
+    """The servers the runtime's client holds for listings only, awaiting their
+    classification, as its handshake said (MC-31): offered to no run."""
+
+    def _offered(self) -> tuple[str, ...]:
+        held = frozenset(self.listed()) if self.listed is not None else frozenset[str]()
+        return tuple(server for server in self.servers if server not in held)
 
     def offer(self, project: str) -> McpOffer | None:
-        if project != self.project:
-            return None
-        return McpOffer(self.client, self.servers, self.classes)
+        servers = self._offered() if project == self.project else ()
+        return McpOffer(self.client, servers, self.classes) if servers else None
 
     def withheld(self, project: str) -> dict[str, object] | None:
-        return dict(WITHHELD) if project != self.project else None
+        if project != self.project:
+            return dict(WITHHELD)
+        return None if self._offered() else {"offered": False, "reason": "awaiting_classification"}
 
     def why(self, project: str) -> str:
-        return f"the deployment's connectors serve project {self.project}, not {project}"
+        if project != self.project:
+            return f"the deployment's connectors serve project {self.project}, not {project}"
+        return f"project {project}'s connector servers await their classification"
 
 
 WITHHELD: Final = {"offered": False, "reason": "other_project"}

@@ -15,6 +15,7 @@ from .ceiling import PoolCeiling
 from .classification import (
     CallClass,
     ServerClassification,
+    awaiting_classification,
     class_action,
     named,
     resolve,
@@ -66,6 +67,24 @@ MCP_PROTOCOL_METHODS: Final = frozenset(
     }
 )
 """MCP methods allowed without tool rules; any other method except tools/call is denied."""
+LISTING_METHODS: Final = frozenset(
+    {
+        "initialize",
+        "ping",
+        "notifications/initialized",
+        "notifications/cancelled",
+        "notifications/progress",
+        "notifications/roots/list_changed",
+        "tools/list",
+        "resources/list",
+        "resources/templates/list",
+        "prompts/list",
+    }
+)
+"""The methods of a server awaiting its classification (MC-31): a session's start and end,
+and the listings, none of which reads or asks for content; ``prompts/get``,
+``resources/read``, ``resources/subscribe``, ``resources/unsubscribe``,
+``completion/complete``, ``logging/setLevel`` and every ``tools/call`` are denied."""
 
 
 class _Specificity(NamedTuple):
@@ -688,6 +707,17 @@ def _evaluate_mcp(
     if operation.origin == "worker":
         # Research code has no MCP access since the MCP proxy retired (D98, 2026-10-26).
         return _deny("policy", "worker code may not call MCP servers (D98)", policy)
+    if awaiting_classification(server, classification) and operation.method not in LISTING_METHODS:
+        # Listings only until an admin accepts a classification (MC-31): neither the
+        # policy's tool rules nor the server's own hints admit a call before then, and no
+        # method that reads or asks for content (a prompt, a resource, a completion).
+        return _deny(
+            "policy",
+            f"MCP server {operation.server!r} awaits its classification: it serves listings "
+            "only until the project's classification is accepted",
+            policy,
+            rule=f"mcp.servers.{operation.server}.classification",
+        )
     if operation.method in MCP_PROTOCOL_METHODS:
         return _decision(
             Action.ALLOW,

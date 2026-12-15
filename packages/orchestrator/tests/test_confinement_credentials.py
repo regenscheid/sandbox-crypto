@@ -687,6 +687,37 @@ def test_a_registration_says_why_the_owner_left_each_other_server_out(tmp_path: 
     assert other.value.kind == "invalid_request"
 
 
+def test_a_server_held_for_listings_only_is_registered_served_and_left_out(
+    tmp_path: Path,
+) -> None:
+    """MC-31 in Kubernetes: the manager names a server awaiting its classification both
+    among the servers its connector holds and among those left out, which control
+    registers, its token issued; its runs are offered none of it. A server named in both
+    for any other reason, or one awaiting its classification the connector does not hold,
+    is refused."""
+    issuer = connector_credentials(tmp_path)
+    listed: dict[str, Reason] = {"papers": "awaiting_classification"}
+    issued = issuer.issue(FIRST, "crypto", ("papers",), listed)
+    assert issued.token is not None
+    path = connector_files(tmp_path)["crypto"].registration
+    assert json.loads(path.read_text())["servers"] == ["papers"]
+    access = ConnectorAccess(
+        cast(Any, None),
+        ConnectorHub({"crypto": path}, image_revision="r"),
+        managed(SERVERS, {"crypto": SERVERS}),
+    )
+    assert access.served("crypto") is None
+    assert access.withheld("crypto") == {"offered": False, "reason": "awaiting_classification"}
+    wrong: tuple[tuple[tuple[str, ...], dict[str, Reason]], ...] = (
+        (("papers",), {"papers": "awaiting_policy"}),
+        ((), {"papers": "awaiting_classification"}),
+    )
+    for servers, left in wrong:
+        with pytest.raises(CredentialsError) as refused:
+            issuer.issue(SECOND, "crypto", servers, left)
+        assert refused.value.kind == "invalid_request"
+
+
 def test_a_changed_registration_ends_the_replay_of_its_token(tmp_path: Path) -> None:
     issuer = connector_credentials(tmp_path)
     issuer.issue(FIRST, "crypto", ("papers",))

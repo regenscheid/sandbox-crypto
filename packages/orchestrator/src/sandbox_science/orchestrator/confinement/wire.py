@@ -75,6 +75,10 @@ class Hello(Contract):
     apis: dict[ModelAlias, ApiKind] | None = Field(default=None, max_length=256)
     """The adapter the runtime chose for each of its aliases from the gateway's model
     information (CM-41); ``None`` when the gateway could not be asked."""
+    listed: tuple[Identifier, ...] = Field(default=(), max_length=64)
+    """On the direct path, the servers its client holds for listings only, awaiting their
+    classification (MC-31): control offers no run one. Its word only narrows what runs are
+    offered, and its client makes no run's request of them in any case."""
 
 
 class Ready(Contract):

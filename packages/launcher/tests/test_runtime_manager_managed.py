@@ -31,6 +31,7 @@ from sandbox_science.launcher.runtime_manager.control import ControlError
 from sandbox_science.launcher.runtime_owner import Owned
 
 from .test_connector_owner import Worker, bound_to
+from .test_direct_mcp import LATTICE
 from .test_runtime_manager import Site, eventually, serving
 from .test_runtime_manager import site as site
 from .test_runtime_manager_connectors import (
@@ -407,3 +408,44 @@ async def test_a_dropped_projects_connector_stays_held_until_its_fence_is_made(
         await sandboxes._drop("crypto", "the managed records make it no connector project")
     assert sandboxes.held["crypto"] is held
     assert not sandboxes.retiring
+
+
+async def test_a_server_awaiting_its_classification_is_listed_until_an_admin_accepts_one(
+    site: Site,
+) -> None:
+    """F9 in Kubernetes, the owner's side (MC-31): lattice's policy approves papers with
+    ``classification: accepted`` and lattice has no revision of it in force. The manager
+    makes lattice's connector, holding papers for listings only, its endpoint admitting no
+    tool, and asks control for a token naming papers both among its servers and as
+    ``awaiting_classification``. Once an admin's acceptance is in force, the next poll
+    replaces the connector with one that serves papers's classified tools."""
+    site.set_fake(providers=[SERVER])
+    site.control.managed = managed({"lattice": [PAPERS]})
+    found = worker(site)
+    found.policies["lattice"] = LATTICE.replace(
+        'tools: {allow: ["papers_*"]}', "classification: accepted"
+    ).encode()
+    held = manager(site, found)
+    async with serving(held):
+        assert await site.ask(held, "bootstrap") is None
+        await eventually(lambda: connected(site, "lattice"), describe="lattice's connector")
+        assert site.control.left_out["lattice"] == {PAPERS: "awaiting_classification"}
+        assert site.control.connector_issues["lattice"][-1].servers == (PAPERS,)
+        (first,) = of(site, "lattice")
+        assert "tools/call" not in json.dumps(connectors(site)[first]["policy"])
+        found.classifications["lattice"] = {
+            PAPERS: "apiVersion: sandbox-science/v0alpha1\nkind: ToolClassification\n"
+            'server: papers\ntools:\n  papers_search:\n    class: read\n    reason: "Reviewed."\n'
+        }
+
+        def served() -> bool:
+            names = of(site, "lattice")
+            return (
+                site.control.left_out["lattice"] == {}
+                and names != [first]
+                and connected(site, "lattice")
+            )
+
+        await eventually(served, describe="papers served after the admin's acceptance")
+        (second,) = of(site, "lattice")
+        assert "papers_search" in json.dumps(connectors(site)[second]["policy"])

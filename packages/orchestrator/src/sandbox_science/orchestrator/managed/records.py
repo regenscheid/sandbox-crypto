@@ -29,7 +29,7 @@ from sandbox_science.contracts.model import Sha256, UserName
 KINDS: Final = ("server", "credential", "project", "assignment", "source")
 type Kind = Literal["server", "credential", "project", "assignment", "source"]
 type Status = Literal["active", "disabled", "removed"]
-type Way = Literal["app", "cli", "file", "migration"]
+type Way = Literal["app", "cli", "file", "migration", "owner"]
 
 MAX_SERVERS: Final = 64
 """Servers one deployment has, as ``[mcp_direct.servers]`` allows today (MC-4)."""
@@ -222,7 +222,9 @@ BODIES: Final[dict[str, type[Body]]] = {
 class Actor(Contract):
     """Who makes a change, and which way (MC-7, MC-43): a workspace user (with their
     Authentik ``sub`` and whether they are an admin), the operator's login name on the CLI,
-    a declarative file's label (with the file's digest), or a store migration."""
+    a declarative file's label (with the file's digest), a store migration, or control
+    observing an owner's registration (``owner``: an approval of the operator's, which no
+    operation makes, ``approvals``)."""
 
     way: Way
     name: UserName

@@ -1192,7 +1192,14 @@ class Checks:
         return False
 
     async def report(
-        self, value: ListingReportRequest, project: str, session: str | None, run: str | None
+        self,
+        value: ListingReportRequest,
+        project: str,
+        session: str | None,
+        run: str | None,
+        *,
+        reporter: str,
+        policy: str | None = None,
     ) -> ListingReportReply:
         self.reports.append((value.server, project))
         return ListingReportReply(drifted=False)
@@ -1814,3 +1821,133 @@ async def test_a_revision_that_does_not_compile_holds_no_place(sites: Sites) -> 
         site.worker.policies[first] = NO_COMPILE
         await eventually(lambda: other in owner.held, timeout=60, describe="the other's")
         assert first not in owner.placed
+
+
+async def test_a_server_awaiting_its_classification_is_listed_until_an_admin_accepts_one(
+    sites: Sites,
+) -> None:
+    """F9 on a host, the owner's side (MC-31): lattice's policy approves papers, added
+    through the records, with ``classification: accepted`` and no revision of lattice's in
+    force. Its connector is made and holds papers for listings only, admitting none of its
+    tools; the registration names it among the servers and as ``awaiting_classification``,
+    and lattice's runs are told so, offered nothing. Once an admin's acceptance is in
+    force, the next poll serves papers, with the tools the revision admits, and lattice's
+    runs are offered it."""
+    site = sites(
+        lattice=LATTICE.replace('tools: {allow: ["papers_*"]}', "classification: accepted")
+    )
+    owner = site.owner(poll=0.05, drain=0.3)
+    await owner.start()
+    found = site.registered("lattice")
+    assert (found["servers"], found["left_out"]) == (
+        ["papers"],
+        {SERVER: "awaiting_policy", "papers": "awaiting_classification"},
+    )
+    assert "lattice" in owner.held  # its connector runs, to list papers
+    held = owner.held["lattice"].compiled.egress.servers["papers"]
+    assert held["tools"] == {"allow": [], "deny": []}
+    assert site.told("lattice") == {"offered": False, "reason": "awaiting_classification"}
+    async with keeping(site, owner):
+        accepted = (
+            "apiVersion: sandbox-science/v0alpha1\nkind: ToolClassification\nserver: papers\n"
+            'tools:\n  papers_search:\n    class: read\n    reason: "Reviewed."\n'
+        )
+        site.worker.classifications["lattice"] = {"papers": accepted}
+        await eventually(
+            lambda: site.registered("lattice").get("left_out") == {SERVER: "awaiting_policy"},
+            timeout=60,
+        )
+        assert site.registered("lattice")["servers"] == ["papers"]
+        assert site.told("lattice") is None
+
+        def admitted() -> list[str]:
+            made = owner.held.get("lattice")
+            return made.compiled.egress.servers["papers"]["tools"]["allow"] if made else []
+
+        await eventually(lambda: admitted() == ["papers_search"], timeout=60)
+
+
+async def test_f9_a_hints_draft_an_admin_accepts_gives_the_projects_runs_its_tools(
+    sites: Sites, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F9 end to end on a host, with the worker's own review: papers, approved with
+    ``classification: accepted``, is held by lattice's connector for listings only, and
+    lattice's runs are offered nothing. The listing its connector reports reaches the
+    worker; an admin's draft from its hints, accepted for lattice, is the revision the
+    worker answers the owner, whose next poll serves papers's classified tools, and
+    lattice's runs are offered them. crypto, which accepted nothing, is untouched."""
+    from sandbox_science.contracts.classifications import ListingReport
+    from sandbox_science.event_store import EventStore
+    from sandbox_science.policy.detection import pin_digest
+    from sandbox_science.policy.store import PolicyStore as WorkerPolicyStore
+    from sandbox_science.testing import FakeClock
+    from sandbox_science.worker.classifications import ClassificationDesk, runtime_classifications
+    from sandbox_science.worker.permissions import Permissions
+    from sandbox_science.worker.store import Store
+
+    policy = LATTICE.replace('tools: {allow: ["papers_*"]}', "classification: accepted")
+    site = sites(lattice=policy)
+    store = WorkerPolicyStore(tmp_path / "policy-store")
+    loaded = store.add_policy(policy.encode())
+    events = EventStore(tmp_path / "policy-store" / "events.db", timeout=5)
+    permissions = Permissions(tmp_path / "policy-store" / "events.db")
+    worker = Store(tmp_path / "worker.sqlite3")
+    desk = ClassificationDesk(
+        store, permissions, {"lattice": loaded}.get, worker.classification_receipts,
+        FakeClock(), listings=worker.listing_reports,
+    )  # fmt: skip
+    fixed = site.worker.read
+
+    async def read(project: str, servers: Sequence[str]) -> RuntimeClassifications:
+        found = await fixed(project, servers)
+        if project != "lattice":
+            return found
+        accepted = runtime_classifications(store, project, servers)
+        return found.model_copy(update={"servers": accepted.servers})
+
+    monkeypatch.setattr(site.worker, "read", read)
+    owner = site.owner(poll=0.05, drain=0.3)
+    await owner.start()
+    try:
+        assert site.told("lattice") == {"offered": False, "reason": "awaiting_classification"}
+        tools = {
+            "papers_search": (hashlib.sha256(b"search").hexdigest(), "read"),
+            "papers_save": (hashlib.sha256(b"save").hexdigest(), "unclassified"),
+        }
+        # The connector's check, as control's hub reports it: its connector's, under the
+        # policy revision the owner registered it with, the one the worker has in force.
+        revision = site.registered("lattice")["policy"]
+        assert revision == loaded.digest
+        report = ListingReport.model_validate(
+            {
+                "project_id": "lattice",
+                "server": "papers",
+                "tools": [
+                    {"name": name, "digest": pin, "hint": hint}
+                    for name, (pin, hint) in tools.items()
+                ],
+                "listing": pin_digest({name: pin for name, (pin, _) in tools.items()}),
+                "reporter": "connector",
+                "policy": revision,
+            }
+        )
+        desk.report_listing(report, "connector")
+        draft = desk.draft_from_hints("lattice", "papers")
+        accepted = desk.accept_draft("lattice", "papers", draft.draft, draft.yaml, "Read.", "op-1")
+        assert accepted.widenings == ["papers_search"]
+        async with keeping(site, owner):
+
+            def admitted() -> set[str]:
+                made = owner.held.get("lattice")
+                egress = made.compiled.egress if made is not None else None
+                if egress is None or "papers" in egress.left_out:
+                    return set()
+                return set(egress.servers["papers"]["tools"]["allow"])
+
+            await eventually(lambda: admitted() == {"papers_search", "papers_save"}, timeout=60)
+            await eventually(lambda: site.told("lattice") is None, timeout=60)
+            assert site.registered("lattice")["left_out"] == {SERVER: "awaiting_policy"}
+            assert site.told("crypto") is None
+    finally:
+        permissions.close()
+        events.close()

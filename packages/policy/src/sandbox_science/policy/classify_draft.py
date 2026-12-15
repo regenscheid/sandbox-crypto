@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
-"""Drafting a server's classification file from its tool list with a model (D96).
+"""Drafting a server's classification file from its tool list with a model (D96), or from
+its listing's hints alone (``hints_draft``, MC-32).
 
 A trusted-side model proposes each tool's class, a one-line reason, argument rules and
 significant arguments; the admin reviews and edits the draft, and only the accepted,
@@ -20,7 +21,7 @@ from typing import Any, Final, cast
 
 from pydantic import ValidationError
 
-from .effects import ArgumentRule, ToolEntry
+from .effects import ArgumentRule, EffectClass, ToolEntry
 from .mcp_wire import tool_digest
 
 MAX_TOOLS: Final = 256
@@ -192,6 +193,43 @@ def render_draft(
                 effect = rule.effect.value
                 lines.append(f"      - {{argument: {rule.argument}, {condition}, class: {effect}}}")
     return "\n".join(lines) + "\n"
+
+
+_TOOL_NAME: Final = re.compile(r"[A-Za-z0-9_./-]{1,128}")
+"""A name a classification file can classify (``effects.ToolName``)."""
+HINTED: Final = "The reported listing's hint says it only reads: review it before accepting."
+UNHINTED: Final = "No hint of the reported listing says it only reads."
+
+
+def hints_draft(server: str, tools: Sequence[tuple[str, str, str]]) -> tuple[str, list[str]]:
+    """A draft from a listing's hints alone, with no model call (MC-32): each tool of
+    ``tools`` (its name after the server's tool prefix, its digest and the class its hints
+    give it) pinned by its digest, ``read`` when its hint is, else ``unclassified``. The
+    hints are the reported listing's word, the server's as its client reported it: the
+    draft decides nothing until an admin accepts it. A name a classification cannot hold is
+    left out, and returned beside the draft."""
+    lines = [
+        "# SPDX-License-Identifier: MIT",
+        "# DRAFT from the reported listing's hints, with no model: every tool is unclassified",
+        "# unless its hint says it only reads. Review every class before accepting it (MC-32).",
+        "apiVersion: sandbox-science/v0alpha1",
+        "kind: ToolClassification",
+        f"server: {server}",
+        "tools:",
+    ]
+    left: list[str] = []
+    for name, digest, hint in tools:
+        if _TOOL_NAME.fullmatch(name) is None or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+            left.append(name)
+            continue
+        read = hint == EffectClass.READ.value
+        lines += [
+            f"  {json.dumps(name)}:",
+            f"    class: {EffectClass.READ.value if read else EffectClass.UNCLASSIFIED.value}",
+            f"    reason: {_quoted(HINTED if read else UNHINTED)}",
+            f"    sha256: {digest}",
+        ]
+    return "\n".join(lines) + "\n", left
 
 
 def _quoted(text: str) -> str:

@@ -128,7 +128,7 @@ const drafts = {
   ],
 };
 
-function stub() {
+function stub(found: unknown = drafts) {
   const requests: { method: string; url: string; body: unknown }[] = [];
   vi.stubGlobal('innerWidth', 1400);
   vi.stubGlobal(
@@ -149,7 +149,7 @@ function stub() {
           widening_reasons: { monitor: [WHY] },
         };
       else if (url.endsWith('/drift/accept')) answer = { accepted_at: '2026-10-25T10:05:00Z' };
-      else if (url.endsWith('/classification/drafts')) answer = drafts;
+      else if (url.endsWith('/classification/drafts')) answer = found;
       else if (url.endsWith('/classification')) answer = view;
       else if (url.endsWith('/classifications'))
         answer = { project: 'p1', classifications: [view] };
@@ -171,8 +171,8 @@ function stub() {
   return requests;
 }
 
-async function tab() {
-  const requests = stub();
+async function tab(found: unknown = drafts) {
+  const requests = stub(found);
   const target = document.createElement('div');
   document.body.append(target);
   mounted.push(mount(ClassificationTab, { target, props: { projectId: 'p1', server: 'papers' } }));
@@ -399,4 +399,37 @@ it('disables accepting and re-accepting for a user outside the admin group (D104
   expect(requests.filter((item) => item.method === 'POST')).toEqual([]);
   // The view itself is everyone's: the classification in force and the drafts are shown.
   expect(target.textContent).toContain('calls no tool');
+});
+
+it("says a hints draft is the reported listing's, and a model's draft the model's", async () => {
+  const hints = {
+    ...drafts.drafts[0]!,
+    draft: 'cd34'.repeat(16),
+    model: null,
+    source: 'hints',
+    listing: {
+      listing: 'f'.repeat(64),
+      reported_at: '2026-10-25T07:00:00Z',
+      scope: 'check',
+      policy: 'sha256:' + '1'.repeat(64),
+    },
+    requested_by: { kind: 'user', user: 'authentik:carol', sub: 'sub-carol' },
+  };
+  const { target } = await tab({
+    ...drafts,
+    drafts: [{ ...drafts.drafts[0]!, source: 'model' }, hints],
+  });
+  const [model, hinted] = [...target.querySelectorAll('.classification-draft')];
+  expect(model!.textContent).toContain('model test-model');
+  expect(model!.textContent).toContain('Proposed by a model');
+  expect(model!.textContent).toContain("model's text");
+  expect(hinted!.querySelector('header')!.textContent).toContain(
+    "from the reported listing's hints · asked by authentik:carol",
+  );
+  expect(hinted!.textContent).toContain('Drafted with no model');
+  expect(hinted!.querySelector('.framing code')?.textContent).toBe('f'.repeat(12));
+  expect(hinted!.textContent).toContain("Proposed (from the listing's hints)");
+  expect(hinted!.textContent).not.toContain('Proposed by a model');
+  expect(hinted!.textContent).not.toContain("model's text");
+  expect(hinted!.querySelector('header')!.textContent).not.toContain('model');
 });

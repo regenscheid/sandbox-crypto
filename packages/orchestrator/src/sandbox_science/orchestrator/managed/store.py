@@ -532,6 +532,10 @@ def authorized(actor: Actor) -> None:
         # Only the control store's migration writes as itself, in SQL: a record an
         # operation made this way would stay the file's to take without --adopt (MC-50).
         raise ControlError(POLICY_DENIED, "no operation is the control store's migration")
+    if actor.way == "owner":
+        # Only control's observations of the owners' registrations are the owners' way
+        # (``approvals``): they change no record, and no change may pass for one.
+        raise ControlError(POLICY_DENIED, "no operation is an observation of an owner's")
     if actor.way == "app" and not actor.admin:
         raise ControlError(
             POLICY_DENIED, "changing the managed records is for the workspace's admins"

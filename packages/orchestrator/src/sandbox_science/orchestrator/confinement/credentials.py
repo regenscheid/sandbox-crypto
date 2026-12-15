@@ -29,7 +29,7 @@ from typing import Annotated, Final, Literal
 
 from pydantic import Field, StringConstraints, field_validator
 
-from sandbox_science.contracts.managed_connectors import Reason
+from sandbox_science.contracts.managed_connectors import Reason, listed_apart
 from sandbox_science.contracts.model import Contract, Identifier, Sha256, StrictContract
 
 JOURNAL: Final = "runtime-credentials.json"
@@ -380,12 +380,16 @@ class ConnectorCredentials:
                 "invalid_request", f"the managed records make {project} no connector project"
             )
         unknown = sorted((set(servers) | set(left)) - set(assigned))
-        if unknown or set(servers) & set(left):
+        if unknown:
             raise CredentialsError(
                 "invalid_request",
-                f"servers the records do not assign to {project}, or named twice: "
-                f"{', '.join(unknown)}"[:500],
+                f"servers the records do not assign to {project}: {', '.join(unknown)}"[:500],
             )
+        try:
+            # A server named in both is one its connector holds for listings only (MC-31).
+            listed_apart(servers, left)
+        except ValueError as error:
+            raise CredentialsError("invalid_request", str(error)) from None
         issues = self._journal.projects.get(project, ())
         latest = issues[-1] if issues else None
         if latest is not None and latest.request == request and latest.state == "issued":

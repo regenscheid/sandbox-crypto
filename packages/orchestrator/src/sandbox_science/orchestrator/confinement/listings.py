@@ -9,7 +9,9 @@ digest and hint, and the listing's digest) over ``report_mcp_listing``
 (``ControlListingReports``). The host names the project, session and run (the attempt's,
 or for the canaries' client the canaries' project) and forwards the report to the worker
 (``WorkerListings``), which compares it with the project's pin and records a drift as the
-middleware would. The runtime reports; the trusted side decides drift.
+middleware would. The runtime reports; the trusted side decides drift. A project's
+connector reports its listings to control's hub the same way; control names whose client
+listed (``Reporter``), so the worker can tell a connector's listing from the runtime's word.
 
 The host also takes each listed tool's class from the trusted side, never from the listing
 (DA-7): ``WorkerToolClasses`` asks the worker, by each tool's name and the digest the host
@@ -21,7 +23,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Mapping, Sequence
-from typing import Final, Protocol
+from typing import Final, Literal, Protocol
 
 from pydantic import ValidationError
 
@@ -50,6 +52,10 @@ REPORT_SECONDS = 30.0
 CLASS_SECONDS: Final = 10.0
 """How long the host waits for the worker's classes of one server's listed tools."""
 
+type Reporter = Literal["connector", "runtime"]
+"""Whose client listed: a project's connector, through control's hub (CS-10), or the agent
+runtime's, whose word it then is (the direct path's, and any the runtime reports)."""
+
 
 class ControlListingReports:
     """The runtime's ``ListingReporter``: each complete listing goes to the host over
@@ -77,14 +83,21 @@ class ControlListingReports:
 
 
 class WorkerListings:
-    """The host's side: a report, bound to a project, session and run the host names,
-    forwarded to the worker with the host's own token."""
+    """The host's side: a report, bound to a project, session and run the host names, and
+    to whose client listed it, forwarded to the worker with the host's own token."""
 
     def __init__(self, worker: WorkerClient) -> None:
         self._worker = worker
 
     async def report(
-        self, value: ListingReportRequest, project: str, session: str | None, run: str | None
+        self,
+        value: ListingReportRequest,
+        project: str,
+        session: str | None,
+        run: str | None,
+        *,
+        reporter: Reporter,
+        policy: str | None = None,
     ) -> ListingReportReply:
         try:
             answer = await self._worker.report_mcp_listing(
@@ -95,6 +108,8 @@ class WorkerListings:
                     run=run,
                     tools=value.tools,
                     listing=value.listing,
+                    reporter=reporter,
+                    policy=policy,
                 )
             )
         except WorkerAPIError as exc:
@@ -116,15 +131,19 @@ async def report(
     *,
     project: str,
     servers: Sequence[str],
+    reporter: Reporter,
     session: str | None = None,
     run: str | None = None,
+    policy: str | None = None,
 ) -> ListingReportReply:
-    """Forward one report for ``project``, of one of ``servers`` only."""
+    """Forward one report for ``project``, of one of ``servers`` only, listed by
+    ``reporter``'s client; ``policy`` the revision of the registration of the connector
+    that listed it, for a check's or a canary's."""
     if sink is None:
         raise TransportError("denied", "this host checks no listings")
     if value.server not in servers:
         raise TransportError("denied", "the server is not one this caller lists")
-    return await sink.report(value, project, session, run)
+    return await sink.report(value, project, session, run, reporter=reporter, policy=policy)
 
 
 class GrantCheck(Protocol):

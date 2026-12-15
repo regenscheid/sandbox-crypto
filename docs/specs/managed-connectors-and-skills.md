@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: MIT -->
 # Managed connectors and skills: servers, sources, projects and pins from the app, a CLI or a file
 
-Status: Decided by the owner on 2026-12-15 ("accept the defaults and build it"), with the open questions below as proposed; being built, lanes M1 to M8. Lane M1 is built ([as built](#m1-as-built)): the records, their operations, events and states, the harness CLI with `apply`, and the migration from the configurations. Lane M2 is built ([as built](#m2-as-built)): control and the owners of connector sandboxes follow the records, within the deployment's projects, with the reasons in control's status and anchor slots. Lane M5 is built ([as built](#m5-as-built)): the helper policy, fetches and fetch sandboxes, rendered by a site's `[fetches]`, the check of a fetch's result, the pass's budget, the license line, pin and unpin; the fetch sandboxes have not run on a cluster (M8). It answers the owner's request of
+Status: Decided by the owner on 2026-12-15 ("accept the defaults and build it"), with the open questions below as proposed; being built, lanes M1 to M8. Lane M1 is built ([as built](#m1-as-built)): the records, their operations, events and states, the harness CLI with `apply`, and the migration from the configurations. Lane M2 is built ([as built](#m2-as-built)): control and the owners of connector sandboxes follow the records, within the deployment's projects, with the reasons in control's status and anchor slots. Lane M5 is built ([as built](#m5-as-built)): the helper policy, fetches and fetch sandboxes, rendered by a site's `[fetches]`, the check of a fetch's result, the pass's budget, the license line, pin and unpin; the fetch sandboxes have not run on a cluster (M8). Lane M4 is built ([as built](#m4-as-built)): `classification: accepted`, servers awaiting their classification held for listings only, drafts from a listing's hints and their acceptance per project, and the operator's approvals control observes as events; a draft by a model from the app is not built. It answers the owner's request of
 2026-12-14 and 2026-12-15 for "a coherent interface for adding connectors and skills,
 globally and per-project", where "the servers and sources [are] addable from the app, too".
 It carries four owner decisions of 2026-12-15, marked where they apply: the app adds and
@@ -764,6 +764,14 @@ registrar (manager / launcher) ─ open in memory ─► openshell provider crea
     and its servers' `behind` reach every run of the projects given it, in the tool
     index, marked as the operator's: like a pinned pack's skill text, it grants nothing
     but can steer (T2).
+  - **A hints draft is a connector's word.** A listing's hints are the server's own word
+    as the project's connector listed it and reported it to control's hub (MC-32); a
+    listing the agent runtime reports is the runtime's word, which a compromised runtime
+    (T8) chooses, so none drafts, and on the direct path, where the runtime's client lists
+    for the canaries and the check, no server drafts from hints. The worker takes whose
+    listing it is, and the revision, as its caller names them: any worker client the
+    project allows may report its listings, as before, and so name a connector; what it
+    gains is a draft, which grants nothing until an admin accepts it, class by class (A3).
   - **T8 is unchanged:** the agent runtime reaches no managed record, envelope, token,
     registrar, fetch or auth sandbox.
 
@@ -1040,7 +1048,8 @@ F8, with the fake OpenShell CLI, under these limits.
   ceiling, and of no other reason; not an event in the store, since `managed_events` admits
   only the ways `app`, `cli`, `file` and `migration`, and an event of control's needs a
   migration that widens it, left for a later lane, which plugs in at the hub's `approved`
-  seam. A control restart between the two registrations says nothing.
+  seam. A control restart between the two registrations says nothing. (Lane M4 made it an
+  event of the way `owner`, kept across restarts: [M4 as built](#m4-as-built).)
 - **The records take only what the policy does** (MC-16): a server's name of at most 56
   characters, so that `ss-mcp-<name>` is a provider's; credential headers of letters,
   digits and `-`, never two that differ only in case (one name to HTTP, which a connector
@@ -1264,6 +1273,176 @@ the limits.
   source cannot be unpinned.
 - **The CLI**: `managed fetch SOURCE [--ref REF | --cancel]`, `fetches [--source S]`, `pin
   PROJECT SOURCE [REVISION]`, `unpin PROJECT SOURCE`, and the host's `fetch-owner`.
+
+### M4 as built
+
+Built on 2026-12-15: MC-31 to MC-33, fixture F9, and the observed approval of MC-43 as an
+event, then mended after two rounds of adversarial review, under these limits.
+
+- **`classification: accepted`** (MC-32; `policy/effects.py`, `policy/classification.py`):
+  a policy entry may name `accepted` in place of a checked-in classification, a name no
+  catalog directory takes. Only the project's accepted revision classifies such a server;
+  while the project has none, it **awaits its classification** (`awaiting_classification`)
+  and serves listings only (MC-31). Listings only means exactly these methods
+  (`evaluate.LISTING_METHODS`): `initialize`, `ping`, the four `notifications/*` (initialized,
+  cancelled, progress, roots/list_changed), `tools/list`, `resources/list`,
+  `resources/templates/list` and `prompts/list`; never `tools/call`, `prompts/get`,
+  `resources/read`, `resources/subscribe` or `unsubscribe`, `completion/complete` or
+  `logging/setLevel`. That holds in three places: the fence compiles its endpoint with
+  those methods and no tool name, whatever its tool rules say (`policy/openshell.py`); the
+  policy middleware's decision denies every other method before its tool rules,
+  `classify` entries or hints are read (`policy/evaluate.py`), so a read hint passes
+  nothing; and the middleware's rewrite passes its listing pages whole
+  (`policy/mcp_answers.py`), so that its client reports every tool for the draft, while
+  the client shows none, its fence admitting none. MC-16's entry
+  (`managed/connectors.entry`) now names `classification: accepted`; a server whose entry
+  names a checked-in classification is unchanged.
+- **The check MC-31 asks for:** OpenShell 0.1.12's `openshell policy lint` takes, offline,
+  a compiled policy whose `protocol: mcp` endpoint admits no tool name, as it takes one
+  that admits a tool, and refuses an unknown field in the same rules; so the server is
+  held, not left out. Whether the proxy, the middleware's listing read and a real server
+  behave so with it is lane M8's lab, as is everything on real OpenShell.
+- **Held for listings only** (`launcher/direct_mcp.py`; both owners otherwise unchanged):
+  the compile keeps a server awaiting its classification among a connector's servers,
+  with an empty tool admission and `listed` in its client's settings, and gives it the
+  reason `awaiting_classification` beside, where a server whose rules admit no tool is
+  still `not_in_policy`. Both owners register it as they register any server they hold, so
+  a registration names it both among the servers and as left out, which the hub's
+  registration and control's token issue take for that reason alone
+  (`contracts.managed_connectors.listed_apart`) and refuse for any other. Control's
+  canaries and the user's check (`POST /mcp-check`) list it through the project's
+  connector, and the listing is reported to the worker as any is (`report_mcp_listing`).
+  No run is offered it, and no run's request reaches it, at four places:
+  - the offer (`ConnectorRegistration.served`), its runs told `{"offered": false,
+    "reason": "awaiting_classification"}` when no other server is served;
+  - while its project's registration is missing (its connector down or being replaced,
+    or control restarted, CS-34), the offer leaves out what the last registration held
+    for listings only, as the hub read it or, after a restart, as control's observations
+    of it recorded it (`View.listed`, below); a server never registered nor observed is
+    offered as before, since CS-34 offers a down connector's servers to wait for it, and
+    the next two places refuse its requests once its registration holds it so, so that
+    neither its tools nor its text reach a run;
+  - the hub relays no run's request for a server not in the registration's served set,
+    refusing one held for listings only as `awaiting_classification`, nothing sent;
+  - the client, the connector's and on the direct path the runtime's, makes no run's
+    request of a server its settings hold for listings only (`RuntimeConnectorCalls`).
+  On the direct path (one project, without connector sandboxes) the runtime's handshake
+  names those servers (`Hello.listed`), which control offers no run; its word only
+  narrows the offer. Control's status keeps such a server `not_in_policy`, with the
+  reason, its canary and no approval, since the next step is an admin's; the workspace's
+  check and canary view take that reason (`ServerState.listed`). A revision in force that
+  cannot be read, or does not compile, leaves the fence admitting no tool as well (there
+  is no checked-in file to fall back on), and the status says `awaiting_classification`
+  beside the owner's warning; the middleware refuses the server's calls, and listings,
+  while the binding cannot be read.
+- **Drafts from hints** (MC-32): the worker's `POST /v1/classifications/{server}/drafts`
+  (`DraftRequest`, `{"project", "source": "hints", "by"}`, operator client) drafts from
+  the latest listing a check or a canary of the project reported through its connector,
+  never a run's, and only one listed by a connector whose registration was made under the
+  project's policy revision in force. Control names both with each report
+  (`ListingReport.reporter` and `policy`, protocol 29): `connector` for a listing a
+  project's connector reported to its hub, with, for a check's or a canary's, the policy
+  revision of the registration whose token the connection holds; `runtime` for anything
+  the agent runtime reports, which is its word. On the direct path the runtime's client
+  lists for the canaries and the check too, so no listing there drafts from hints:
+  classify such a server with `classify-draft --project`. The kept listing keeps the
+  report as control named it; a row an earlier worker kept names neither, and drafts
+  nothing. The draft pins each tool by its reported digest, `read` where the reported
+  listing's hint is and `unclassified` for any other hint, a `write` hint included; a tool
+  outside the server's `tool_prefix`, or named as no classification can hold, is left out;
+  no model is asked (`classify_draft.hints_draft`). It is stored as
+  `classify-draft --project` stores a draft, with no model named, at most 1,024 tools,
+  with the listing it came from (its digest, when it was taken, its scope and policy
+  revision) and who asked beside it, which the draft answers (`source: hints`, `listing`,
+  `requested_by`). It is refused for a server its policy does not classify `accepted`, one
+  with the catalog's or none, for a latest listing that is the runtime's, a run's or
+  listed under another policy revision (`conflict`), and with no listing reported
+  (`not_found`). The workspace relays an admin's request
+  (`POST …/mcp-services/{server}/classification/drafts`, `{"source": "hints"}`,
+  `require_admin`, MC-42) and answers the draft with its project. Its widenings count from
+  what is in force while the server awaits, every call denied: every tool the draft lets
+  pass unasked, or whose escalation a session's or the project's grant may answer, is
+  marked, whatever the policy's `effects` make of `unclassified`.
+- **Acceptance per project** is CL-3's: the edited draft must name only the draft's tools
+  with the draft's pins (with no classification in force and no drift, the server's tools
+  are known from that listing alone), and each project's acceptance is its own revision,
+  with its own widenings. A hints draft is accepted only while the project's policy still
+  classifies the server `accepted`. Each acceptance, and each re-acceptance of a drift,
+  names the user the workspace relays (`by`, worker protocol 29), which the revision's
+  record (`accepted_by`) and its event (`actor`, with the Authentik `sub`) keep; the
+  worker's protocol moved to 29 for these fields and the new route (lane M5's change of
+  `GET /v1/runtime-classifications`, which takes no server now, only relaxed a check, and
+  is in it too). Once an acceptance is in force, the owner's next poll replaces the
+  connector, whose fence admits the classified tools, and its registration serves the
+  server. "Accept for every project the server is assigned to" is one such acceptance
+  per project, which the app's page (M6) makes; no route takes several projects at once.
+  Without an admin group configured, every workspace user may accept, as D104 has it for
+  every admin action; M6's page should say when no admin group is set. A project's drafts
+  of a server are kept to the newest 64 as each is added (`PolicyStore`), so that listing
+  them reads no more.
+- **What a class may do stays the operator's** (MC-33): a revision names classes only (the
+  strict dialect refuses any other key), and the policy's `effects`, grant ceilings,
+  `browser_automation` and `lockdown.mcp` decide each class, as for any server.
+- **What control observes** (MC-43; `managed/approvals.py`): control's hub hands each
+  changed registration it reads to `Observations`, which records, on a thread of its own,
+  events of the way `owner` (actor `control`) on the assignment, each when its state there
+  changes:
+  - `awaiting`, with the reason and the policy revision compared, when the server is left
+    out awaiting its policy or the ceiling, again under each new revision while it waits;
+  - once a later registration holds it, served or for listings only, `approved` when the
+    operator's side changed, else the neutral `held`. A record change ends a wait too (its
+    URL or headers made those the policy names, or the server or assignment made again),
+    and control cannot tell which change a registration shows, so a server whose record
+    or assignment changed after the wait compared, by anyone but control (any way but
+    `owner`), is `held`, under whatever policy revision: hidden across an unrelated
+    revision and then made to match the policy, or changed within the poll that brings a
+    new revision. Otherwise the ceiling decides by the policy's name and host of the
+    server, so a server held after awaiting the ceiling was approved; one held after
+    awaiting its policy was approved only under another policy revision than the one it
+    last awaited under. A policy approved into `awaiting_classification` is the operator's
+    approval; an admin's acceptance after it is not, and is the worker's
+    `mcp-classification-accepted`;
+  - `listed` when the server is first held for listings only otherwise, and `served` when
+    one last held so is served: what the offer uses while a registration is missing.
+
+  The latest observation of the assignment decides what is due, so polls and control's
+  restarts write nothing again, and an approval made while control was down is recorded at
+  its first read. An approval of the operator's made while a record change also took the
+  server through its wait, or out of it, is recorded `held`: the observations err towards
+  missing an approval, never towards crediting one. One race remains: a registration shows
+  the records as its owner read them, so a record change made between that read and
+  control's first read of the registration, before any event of the wait it shows was
+  written, is not seen as one; it credits an approval only for a wait on the policy, and
+  only if the project's policy revision also changed before the owner's next read. At most
+  eight observations of one assignment are written an hour, approvals aside: the eighth is
+  `paused`, with the state it saw, after which only an approval is written until the hour
+  has passed. A pause that saw the server waiting is that wait, which an approval ends as
+  it would an `awaiting`, so the cap loses no approval; and since no wait is written while
+  paused, at most one approval is. A flapping owner grows the events by at most eight an
+  hour per assignment, and the approvals by no more than the waits they end. Each approval
+  is also the log line `managed approval observed: …` ("served", or "held for listings
+  only"), said even when its event cannot be written; no observation is a
+  `managed change:` line, and none moves the records' revision the owners follow. No
+  operation may be made as the way `owner` (`policy_denied`), and none has an undo.
+  **Version 100's own definition** now admits `owner` in `managed_events.way`, since
+  versions 100 and 101 are unreleased: there is no migration of the lane's own. A store
+  made at version 100 before this change keeps the old check and refuses these events:
+  control logs that at error and keeps what it observes in memory until it restarts, each
+  approval still said in its line, as M2 said them (but for a wait a record change may
+  have ended), and nothing recorded.
+- **Not built:** a draft by the drafting model from the app (MC-32's second way). Control
+  makes model calls only within a run's attempt (`HostLoops.model_capability`), as lane M5
+  found for a fetch's pass, and the tools' descriptions and schemas a model drafts from
+  reach no trusted component (a reported listing carries names, digests and hints); the
+  two are a lane of their own. `sandbox-science-harness classify-draft --project` remains
+  the model's way, from a listing the operator takes. The app's pages (Classify, the
+  reason shown) are M6's: until then the workspace's service list shows such a server
+  `not_in_policy`. The existing draft view of the workspace's Classification tab says a
+  hints draft is the reported listing's, which one and who asked, not a model's. Nothing
+  here has run on real OpenShell or a cluster (M8). The lane's product code came to about
+  1,220 lines added and 170 removed with the two review rounds' fixes, past the M
+  estimate, most of the growth the observations, the listing-only offers and the hints
+  drafts' provenance.
 
 ## Open questions
 

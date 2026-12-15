@@ -1,7 +1,8 @@
 <!-- SPDX-License-Identifier: MIT -->
 <!-- One classification draft beside the classification in force, tool by tool
-     (docs/specs/workspace-browsers.md, CL-2 and CL-3): the model's proposal, framed as
-     such, with an editor per tool and an acceptance that confirms every widening. -->
+     (docs/specs/workspace-browsers.md, CL-2 and CL-3): a model's proposal, or one the
+     worker made from a reported listing's hints (MC-32), framed as such, with an editor per
+     tool and an acceptance that confirms every widening. -->
 <script lang="ts">
   import { untrack } from 'svelte';
   import { api } from '../lib/api';
@@ -50,6 +51,12 @@
   } = $props();
   /** Why this user may not take the admin-only action here (D104); null when they may. */
   const blocked = $derived(adminBlock());
+  /** Made by the worker from a reported listing's hints, with no model (MC-32). */
+  const hinted = $derived(draft.source === 'hints');
+  /** Who asked for a hints draft, as its header names them. */
+  const asked = $derived(
+    draft.requested_by ? ` · asked by ${visible(draft.requested_by.user)}` : '',
+  );
 
   let edits = $state<Record<string, EditedTool>>(
     untrack(() => Object.fromEntries(draft.tools.map((tool) => [tool.name, editable(tool)]))),
@@ -204,13 +211,28 @@
 <section class="classification-draft" aria-label={`Draft ${draft.draft.slice(0, 12)}`}>
   <header>
     <strong>Draft <code>{draft.draft.slice(0, 12)}</code></strong>
-    <span class="muted"
-      >created {formatTime(draft.created_at)} · model {visible(draft.model ?? 'unknown')}</span
-    >
+    {#if hinted}
+      <span class="muted"
+        >created {formatTime(draft.created_at)} · from the reported listing's hints{asked}</span
+      >
+    {:else}
+      <span class="muted"
+        >created {formatTime(draft.created_at)} · model {visible(draft.model ?? 'unknown')}</span
+      >
+    {/if}
   </header>
   <p class="framing" role="note">
-    Proposed by a model from the server's tool list. Classes, reasons and rules below are the
-    model's text, not a decision: review each one before accepting.
+    {#if hinted}
+      Drafted with no model, from the hints in the listing
+      <code>{draft.listing?.listing.slice(0, 12) ?? 'unknown'}</code> a check of the project
+      reported {draft.listing ? formatTime(draft.listing.reported_at) : 'at a time not kept'}: a
+      tool is <code>read</code> where its hint says it only reads, else <code>unclassified</code>.
+      The hints are the server's own word as its connector listed it, not a decision: review each
+      class before accepting.
+    {:else}
+      Proposed by a model from the server's tool list. Classes, reasons and rules below are the
+      model's text, not a decision: review each one before accepting.
+    {/if}
   </p>
   <div class="table-scroll">
     <table class="compare">
@@ -218,7 +240,11 @@
         <tr>
           <th scope="col">Tool</th>
           <th scope="col">In force</th>
-          <th scope="col">Proposed (model's text{edited.length ? ', edited' : ''})</th>
+          <th scope="col"
+            >Proposed ({hinted ? "from the listing's hints" : "model's text"}{edited.length
+              ? ', edited'
+              : ''})</th
+          >
           <th scope="col"><span class="sr-only">Edit</span></th>
         </tr>
       </thead>

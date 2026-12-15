@@ -769,6 +769,35 @@ def test_kept_listings_are_one_per_server_and_bounded(tmp_path: Path) -> None:
         worker.close()
 
 
+def test_a_kept_listing_keeps_whose_listing_it_is_and_its_revision(tmp_path: Path) -> None:
+    """Review L-2, and round 2's low 3 and note 3: a kept listing keeps whose client listed
+    it and, for a connector's check, the policy revision its registration was made under,
+    as control reported them, so that a hints draft is made only from a connector's
+    listing under the revision in force; a row an earlier worker kept, a report naming
+    neither, still reads, naming neither."""
+    from sandbox_science.contracts.classifications import ListingReport
+    from sandbox_science.worker.listing_reports import ListingReports
+
+    worker = Store(tmp_path / "worker.sqlite3")
+    try:
+        kept = ListingReports(worker.listing_reports.db)
+        revision = "sha256:" + "7" * 64
+        checked = {**reported(), "session": None, "run": None}
+        report = ListingReport.model_validate(
+            {**checked, "reporter": "connector", "policy": revision}
+        )
+        at = datetime(2026, 10, 25, 12, 0, tzinfo=UTC)
+        kept.put(report, False, at)
+        (found,) = kept.of("p1")
+        assert (found.report.reporter, found.report.policy) == ("connector", revision)
+        earlier = report.model_dump_json(exclude={"reporter", "policy"})
+        worker.listing_reports.db.execute("UPDATE mcp_listing_reports SET report=?", (earlier,))
+        (older,) = kept.of("p1")
+        assert (older.report.reporter, older.report.policy, older.reported_at) == (None, None, at)
+    finally:
+        worker.close()
+
+
 # Classes on direct listings the host trusts (DA-7).
 
 
