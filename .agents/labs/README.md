@@ -703,3 +703,27 @@ credentials (the model is a loopback port nothing listens on; no direct MCP path
 ```
 
 [Report](../docs/agent-reports/babbage-da20-lab-2026-11-01.md), with the recheck as its addendum.
+
+## F21: the gateway's OAuth refresh and established connections (2026-12-15)
+
+`f21_refresh.py` answers fixture F21 of [managed connectors](../../docs/specs/managed-connectors-and-skills.md)
+(MC-57): whether OpenShell's gateway-managed refresh, or `provider refresh rotate`, closes an
+attached sandbox's established connections, and whether a running process's placeholder resolves
+the new token. It also repeats CS-31's `provider update` for comparison. It needs no
+other lab and no real credential, and pulls nothing.
+
+What it builds:
+- a marked `/var/tmp/ss-f21-*` root with its own `HOME`, XDG directories, ports, gateway (VM
+  driver) and transient units;
+- a token endpoint that rotates refresh tokens, and an HTTPS upstream that logs each connection's
+  `Authorization` (REST and a minimal MCP server);
+- one sandbox from the local `sandbox-science/minimal` image, which is also the VM bootstrap image.
+
+```bash
+.venv/bin/python -I .agents/labs/f21_refresh.py prepare     # prints LAB
+.venv/bin/python -I .agents/labs/f21_refresh.py up "$LAB"
+.venv/bin/python -I .agents/labs/f21_refresh.py run "$LAB"   # about 12 minutes
+.venv/bin/python -I .agents/labs/f21_refresh.py cleanup "$LAB"
+```
+
+[Report](f21-refresh-2026-12-15.md).
