@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: MIT -->
 # Managed connectors and skills: servers, sources, projects and pins from the app, a CLI or a file
 
-Status: Decided by the owner on 2026-12-15 ("accept the defaults and build it"), with the open questions below as proposed; being built, lanes M1 to M8. Lane M1 is built ([as built](#m1-as-built)): the records, their operations, events and states, the harness CLI with `apply`, and the migration from the configurations. Lane M2 is built ([as built](#m2-as-built)): control and the owners of connector sandboxes follow the records, within the deployment's projects, with the reasons in control's status and anchor slots. Lane M3 is built ([as built](#m3-as-built)), with its three reviews' fixes: the sealing key, envelopes, the registrar on both owners, generated profiles, rotation and removal; the registrar has not run on real OpenShell (M8). Lane M4 is built ([as built](#m4-as-built)): `classification: accepted`, servers awaiting their classification held for listings only, drafts from a listing's hints and their acceptance per project, and the operator's approvals control observes as events; a draft by a model from the app is not built. Lane M5 is built ([as built](#m5-as-built)): the helper policy, fetches and fetch sandboxes, rendered by a site's `[fetches]`, the check of a fetch's result, the pass's budget, the license line, pin and unpin; the fetch sandboxes have not run on a cluster (M8). Lane M7 is built ([as built](#m7-as-built)), with its review's fixes and the owner's decision of 2026-12-15 that a disconnect revoke the grant (MC-57's option C): the connector auth service, its discovery and registration, a redirect URI a server, the attempt and its callback, bound to the session that began it, auth sandboxes, the registrar's refresh with the refresh token sealed in control, pushed at quiet moments onto a stable placeholder, the scope and reconnect states, and disconnect, which revokes the grant (RFC 7009); lab F22 confirmed the stable placeholder and the push on OpenShell 0.1.12 with the VM driver, and nothing else of it has run against a real authorization server or OpenShell (M8). It answers the owner's request of
+Status: Decided by the owner on 2026-12-15 ("accept the defaults and build it"), with the open questions below as proposed; being built, lanes M1 to M8. Lane M1 is built ([as built](#m1-as-built)): the records, their operations, events and states, the harness CLI with `apply`, and the migration from the configurations. Lane M2 is built ([as built](#m2-as-built)): control and the owners of connector sandboxes follow the records, within the deployment's projects, with the reasons in control's status and anchor slots. Lane M3 is built ([as built](#m3-as-built)), with its three reviews' fixes: the sealing key, envelopes, the registrar on both owners, generated profiles, rotation and removal; the registrar has not run on real OpenShell (M8). Lane M4 is built ([as built](#m4-as-built)): `classification: accepted`, servers awaiting their classification held for listings only, drafts from a listing's hints and their acceptance per project, and the operator's approvals control observes as events; a draft by a model from the app is not built. Lane M5 is built ([as built](#m5-as-built)): the helper policy, fetches and fetch sandboxes, rendered by a site's `[fetches]`, the check of a fetch's result, the pass's budget, the license line, pin and unpin; the fetch sandboxes have not run on a cluster (M8). Lane M7 is built ([as built](#m7-as-built)), with its two reviews' fixes and the owner's decision of 2026-12-15 that a disconnect revoke the grant (MC-57's option C): the connector auth service, its discovery and registration, a redirect URI a server, the attempt and its callback, bound to the session that began it, auth sandboxes, the registrar's refresh with the refresh token sealed in control, pushed at quiet moments onto a stable placeholder, the scope and reconnect states, and disconnect, which revokes the grant (RFC 7009); lab F22 confirmed the stable placeholder and the push on OpenShell 0.1.12 with the VM driver, and nothing else of it has run against a real authorization server or OpenShell (M8). It answers the owner's request of
 2026-12-14 and 2026-12-15 for "a coherent interface for adding connectors and skills,
 globally and per-project", where "the servers and sources [are] addable from the app, too".
 It carries four owner decisions of 2026-12-15, marked where they apply: the app adds and
@@ -1766,7 +1766,8 @@ documentation show them), a fake authorization server and the MCP server it guar
 reached through a test proxy by name over TLS; nothing has run against a real
 authorization server, the owner's portal or real OpenShell (M8). The pages' buttons are
 M6's (below). Its adversarial review's findings (one high, four medium, six low and their
-notes) are fixed as described here, and so is the owner's decision of the same day that a
+notes) are fixed as described here, and so are its second review's (one medium, seven low
+and six notes, marked "second review"), and the owner's decision of the same day that a
 disconnect revoke the grant: the registrar holds the refresh token sealed, refreshes the
 access token and revokes the grant (MC-57's option C, MC-56 and MC-59 as amended), with lab
 F22's findings on how OpenShell 0.1.12 takes the pushed token. These are the limits.
@@ -1804,7 +1805,10 @@ F22's findings on how OpenShell 0.1.12 takes the pushed token. These are the lim
   fragment or user) and OAuth scope tokens, both checked at every write of the record too
   (review M2), and its own provider (one adopting a provider is refused: `ss-mcp-<name>` is
   the registrar's). Each server has a redirect URI of its own, the workspace's
-  `/oauth/callback/<server>` (review H1), on the origin the workspace records in control's
+  `/oauth/callback/<server>/<segment>` (review H1), its segment 22 random characters made
+  for each registration, so that no server's is a prefix of another's for an
+  authorization server that matches redirect URIs by prefix, and none is guessed (second
+  review, note 3), on the origin the workspace records in control's
   state directory at its start (`oauth-callback.json`: its public origin, or on a host its
   loopback address over plain HTTP; any other `http` origin records none, and Connect is
   refused): the origin its sessions are on, which both ways use. The first Connect, or one
@@ -1814,10 +1818,12 @@ F22's findings on how OpenShell 0.1.12 takes the pushed token. These are the lim
   the scopes (below), `resource` and the redirect URI, after the authorization endpoint's
   own query, none of whose parameters may be one of these. Its URL, with the state, is in
   that answer alone. A new attempt ends the open one. An attempt the app began is bound to
-  the browser session that began it: the route sets a cookie of its own,
-  `sandbox_science_oauth` (with the listener's port, as the session's), 32 random bytes,
-  `HttpOnly`, `SameSite=Strict`, `Secure` over HTTPS, on `/api/v0/managed` alone, and the
-  attempt keeps its SHA-256 (review L4).
+  the browser session that began it: the route sets a cookie of its own, 32 random bytes
+  new at each Connect, never a value the browser sent (second review, note 1):
+  `__Host-sandbox_science_oauth-<port>` over HTTPS, `Secure`, `HttpOnly`, `SameSite=Lax`,
+  `Path=/`, no domain, so that a browser keeps it for this origin alone; on a host's
+  loopback over plain HTTP the same without the prefix and `Secure`, which a browser may
+  refuse there. The attempt keeps its SHA-256 (review L4).
 - **Sealing** (`contracts/oauth.py`): M3's construction (`sealing.seal_bytes`,
   `open_bytes`), under a label of its own (`sandbox-science managed oauth v1`), so that no
   connection's envelope opens as a credential's or the other way round; its associated data
@@ -1832,17 +1838,19 @@ F22's findings on how OpenShell 0.1.12 takes the pushed token. These are the lim
   already has.
 - **The callback** (MC-54), **not as specified**: a cross-site redirect carries no
   `SameSite=Strict` session cookie, so each server's redirect URI is a page outside
-  `/api/`, `GET /oauth/callback/<server>`, served with no session, which echoes nothing,
-  takes the parameters out of the address bar and history at once, and posts them, naming
-  the path's server, from the same origin to `POST /api/v0/managed/oauth/callback`, where
+  `/api/`, `GET /oauth/callback/<server>/<segment>`, served with no session, which echoes
+  nothing, takes the parameters out of the address bar and history at once, and posts
+  them, naming the path's server and segment, from the same origin to `POST
+  /api/v0/managed/oauth/callback`, where
   the session is (behind Authentik the outpost's token opens one either way). As Connect,
   that route takes nothing while no admin group is configured (`require_credential_admin`:
   the operator's CLI completes it then, below). It takes the answer only in an admin's
   session (D104; a member's is refused, as an event), for an open attempt within its ten
   minutes, once, of the server whose callback it came back to (one for another server's
   attempt is refused, kept as a refusal of that server: an authorization server answered
-  for a client that is not this server's, RFC 9700 4.4.2, review H1), whose server's
-  registration is still the attempt's; one the app began only in the session that began it
+  for a client that is not this server's, RFC 9700 4.4.2, review H1), at the segment of
+  its registration's redirect URI (another is refused), whose server's registration is
+  still the attempt's; one the app began only in the session that began it
   (its binding cookie's SHA-256 the attempt's); one the operator's CLI began only once the
   admin confirms it: the first answer, without `claim`, names the server, who began it and
   until when, and the page asks the admin to confirm, which posts again with `claim: true`
@@ -1866,13 +1874,19 @@ F22's findings on how OpenShell 0.1.12 takes the pushed token. These are the lim
   job's within 240 s (review L1): on a host from that process to `[mcp_direct] auth_hosts`,
   each a name the floor admits, resolved and checked first, one that resolves to an address
   that is not public refused unless `[mcp_direct] auth_private_hosts` lists it, and the
-  request made to the address checked (review N2); and in Kubernetes from an **auth
+  request made to the address checked (review N2); an IPv6 address that carries an IPv4
+  one (mapped, compatible, NAT64's `64:ff9b::/96`, 6to4) is judged by the IPv4 one, and a
+  proxy the environment names (`https_proxy`) is not used, as it would resolve and connect
+  out of the check's reach, but for a host `auth_private_hosts` lists, whose addresses are
+  not checked (second review, note 4); and in Kubernetes from an **auth
   sandbox**, `ss-auth-<10 hex>` (`launcher/runtime_manager/auth.py`), made for the job as a
   fetch sandbox is, from the helper policy's `http` rules narrowed to its auth hosts on 443,
   through the sandbox's proxy, whose policy and the deployment's floor decide what a host
   resolves to, labelled for `ss-helpers` and the job, bound to the helper policy's revision,
   mounting the fetches' claim read-only (so it needs `[fetches]`, and one helper sandbox
-  lives at a time, a lock shared with the fetches), with the job's process exchanging its
+  lives at a time, a lock shared with the fetches, which take it one fetch at a time, at
+  most 4 a poll, so that an auth job waiting for it goes after the fetch under way, not
+  after a batch: second review, L-4), with the job's process exchanging its
   requests with it over `openshell sandbox exec`, and deleted and unbound after. A server on
   no listed host waits, `awaiting_auth_hosts`, with no process or sandbox made; so does
   every connection while there is no helper policy. The site renders `[mcp_direct]
@@ -1908,10 +1922,15 @@ F22's findings on how OpenShell 0.1.12 takes the pushed token. These are the lim
   attempt expires, nor is disconnected unseen, while its code is spent (review L5); the
   token request (`authorization_code`, `code_verifier`, `redirect_uri`, `resource`, the
   client's authentication, form-encoded into a Basic header for `client_secret_basic`); a
-  bearer access token and a refresh token required, the lifetime an integer, the scopes
-  granted those asked when the response names none. The refresh token is sealed in the job
-  to the registrar's key, under a grant ID of its own, and reported to control, which keeps
-  it (`managed_connections.refresh`); the access token goes into the provider
+  bearer access token (a response that names no type taken as one) and a refresh token
+  required, the lifetime a number of seconds (an integer, a finite number or digits, as
+  servers send it), the scopes granted those asked when the response names none. The
+  refresh token is sealed in the job to the registrar's key, under a grant ID of its own,
+  and handed to the registrar, which keeps it before the job does anything else with it
+  (`{"keep": report}`, the report control is to be told should the job go no further; a
+  registrar that does not keep it has what was issued revoked: second review, L-2); then
+  reported to control, which keeps it (`managed_connections.refresh`); the access token
+  goes into the provider
   `ss-mcp-<server>`, created from a profile generated for the server (`ss-mcp-<24 hex>`,
   which M3's deletion takes): one `OAUTH_ACCESS_TOKEN` credential, `auth_style: bearer` in
   `authorization`, `stable_placeholder: true` with `refresh: {strategy: external}`, no
@@ -1920,16 +1939,33 @@ F22's findings on how OpenShell 0.1.12 takes the pushed token. These are the lim
   old provider awaits its deletion), updated with the token's expiry (`provider update
   ss-mcp-<server> --credential OAUTH_ACCESS_TOKEN --credential-expires-at
   OAUTH_ACCESS_TOKEN=<RFC 3339, UTC, to the second> --wait`), which its stable placeholder
-  keeps for the running processes, so no connector is attached again (lab F22); then a
-  reconnect's old grant is revoked (RFC 7009, with its hint), and what came of it is kept
-  and shown. Each value is in its command's environment alone. Tokens the
-  gateway did not take are revoked (the refresh token first) where the metadata names a
-  revocation endpoint on a listed host, and the exchange fails, a reconnect's old grant
-  kept, still connected. An outcome is remembered (`oauth-exchanged.json`, beside M3's
-  memory) before control is told, so that a report lost is made again rather than a code
-  spent twice. A live connection whose registration no longer fits (another redirect URI,
-  a client refused) is not reconnected: it is disconnected first, which revokes its grant
-  with the client it was issued to.
+  keeps for the running processes, so no connector is attached again (lab F22). Each value
+  is in its command's environment alone. A reconnect's old grant is queued for revocation
+  once the new one is in (below). A grant the gateway did not take, or a token response
+  otherwise refused that holds a refresh token, is reported sealed and queued alike, the
+  exchange failed, a reconnect's old grant kept, still connected; tokens issued that
+  cannot be sealed (a refresh token over 8,192 characters, or none) are revoked at once
+  where the metadata names a revocation endpoint on a listed host. An outcome is kept
+  (`oauth-exchanged.json`, beside M3's memory) until control takes it, so that a report
+  lost is told again rather than a code spent twice. A live connection whose registration
+  no longer fits (another redirect URI, a client refused) is not reconnected: it is
+  disconnected first, which revokes its grant with the client it was issued to.
+- **Grants queued for revocation** (MC-59, second review M-1 and L-5): a grant the
+  connection no longer holds is kept, sealed with the registration and client secret it
+  was issued under, in `managed_revocations` until it is revoked or its revocation said to
+  have failed: a reconnect's old grant, and a grant an exchange got that control could not
+  take as the connection's, its attempt ended while the job ran (a disconnect, or the
+  server's change, after the job asked to spend the code), or one the gateway did not
+  take. Control hands each out as a retired revocation (`Revoke.retired`), which the
+  registrar makes with no pause of calls, as no connector uses it, tried again at each poll
+  for 30 minutes while it meets trouble that passes, then said failed; the outcome names
+  the grant (`Revoked.retired`), and control deletes the row, overwritten, and says it
+  beside the connection's own revocation: "the old grant was revoked …", or "the grant an
+  exchange got that the connection did not take was …"; a disconnect's says its own first.
+  `revoking`, on the connection, counts those still queued. An exchange's report told
+  twice queues its grant once, and one of an attempt control does not know is refused
+  (409, the listener's only refusal: the store's passing trouble is 503), which the
+  registrar answers by revoking the grant the report holds itself, as nothing else will.
 - **Custody** (MC-56 as amended): the `state` is in the attempt's answer and the browser,
   kept as its SHA-256 alone; the CLI prints the authorization URL that holds it on standard
   error alone, saying it completes the attempt and is to be shared with no one, and none of
@@ -1943,7 +1979,10 @@ F22's findings on how OpenShell 0.1.12 takes the pushed token. These are the lim
   keeps it sealed, the registrar's processes pass it sealed, and only a job's process opens
   it, to refresh (the token endpoint) or to revoke (the revocation endpoint); a refresh
   token the server issues in place of the old is sealed alike, the old overwritten, and a
-  disconnect overwrites it once revoked. That is the trade-off the owner chose for a
+  disconnect overwrites it once revoked. The registrar's memory keeps a report, with the
+  sealed token it holds, only until control takes it, the file then replaced and its old
+  bytes overwritten in place (as far as the file system writes in place: second review,
+  L-6). That is the trade-off the owner chose for a
   revocation: a refresh token lives sealed on our side, as M3's static credentials do,
   rather than in the gateway alone. A client secret is kept sealed with the connection and
   reaches only the token, refresh and revocation requests. No route, command, page, event
@@ -1966,17 +2005,25 @@ F22's findings on how OpenShell 0.1.12 takes the pushed token. These are the lim
   grant at the pinned token endpoint with the client's authentication and `resource`, and
   no scope (a refresh that names none keeps the scopes granted, RFC 6749 6); pushes the new
   access token with `provider update` onto its stable placeholder, that key alone with its
-  expiry, as the exchange's update; and seals a refresh
-  token the server issued in place of the old, which control stores over it (none issued,
-  the old kept). Control must hold the grant's current refresh token whatever comes
-  meanwhile, since a disconnect or a reconnect revokes what it holds, and revoking a token
-  the server replaced could leave the grant live. So a refresh's outcome is remembered
-  before control is told when it spent the old refresh token, and a report lost is told
-  at the next poll, not a spent token used, before the provider is checked, and before a
-  revocation or a reconnect's exchange is given the grant, each of which waits a poll for
-  it; each report names the sealed token it was made with (`spent`), and control refuses
-  one made with a token it no longer holds, changing nothing, and keeps the token issued
-  in place of the one a refresh spent as a disconnect came, for the revocation. A
+  expiry, as the exchange's update; and seals a refresh token the server issued in place
+  of the old, which control stores over it (none issued, the old kept). That token is
+  sealed and handed to the registrar to keep before anything else, whatever else of the
+  answer is wrong (a lifetime that is no number, no access token, another type: second
+  review, L-1), since the server may have spent the old one: such a refresh fails as
+  trouble that passes, the new token reported all the same; one the platform cannot keep
+  (over 8,192 characters) is revoked, and the grant is for a reconnect; and one the
+  registrar does not keep (it stopped) is revoked too, rather than left live with none
+  knowing it (L-2). A job stopped once it handed the token over (its bound passed, the
+  registrar stopping) is read for it before it is ended. Control must hold the grant's
+  current refresh token whatever comes meanwhile, since a disconnect or a reconnect
+  revokes what it holds, and revoking a token the server replaced could leave the grant
+  live. So a refresh's outcome is kept until control takes it, and at each poll each
+  report kept is told first, the server's jobs waiting for the next poll: not a spent
+  token used, nor the provider checked, nor a revocation or a reconnect's exchange given
+  the grant before it; each report names the sealed token it was made with (`spent`), and
+  control refuses one made with a token it no longer holds, changing nothing (told twice,
+  it is taken once), and keeps the token issued in place of the one a refresh spent as a
+  disconnect came, for the revocation. A
   connection that needs reconnecting is not refreshed, as no refresh mends it (past its
   expiry each poll would ask one, in Kubernetes from an auth sandbox), nor one whose
   reconnect is exchanging, whose poll installs the new grant and revokes the old. Every
@@ -1985,10 +2032,21 @@ F22's findings on how OpenShell 0.1.12 takes the pushed token. These are the lim
   (`invalid_client`), or a provider gone from the gateway's listing, or one of another
   profile than the registrar's (whose running processes would keep the old value, so no
   refresh token is spent for it), makes the connection `reconnect_needed`, with an event
-  `refresh_failed` naming why, and nothing but a reconnect clears it; other trouble (no answer, a 5xx, the gateway not taking the token) is kept and
-  shown (`refresh_failure`) while the next poll tries again. Past the token's expiry,
-  refreshed or not, control relays none of the server's calls (`View.closed`): its listing
-  fails, which the run's index names, for its reason (F19).
+  `refresh_failed` naming why, and nothing but a reconnect clears it; other trouble (no
+  answer, a 5xx, the gateway not taking the token, a token endpoint no longer an auth
+  host) is kept and shown (`refresh_failure`) while a later poll tries again, no sooner
+  than a backoff of a minute, doubling at each failure in a row up to 15 minutes, past the
+  token's expiry too, since each try pauses calls, makes an auth sandbox in Kubernetes and
+  may rotate the refresh token (second review, L-3); a refresh whose push failed after the
+  server issued a token keeps the gap of 5 minutes as a refresh made does; and a token
+  endpoint that is no auth host fails before any sandbox is made or call paused. Past the
+  token's expiry, refreshed or not, control relays none of the server's calls
+  (`View.closed`): its listing fails, which the run's index names, for its reason (F19). A
+  token response that names no lifetime (second review, note 6) leaves no expiry: such a
+  token is refreshed by when it was obtained (`Watched.obtained_at`), at a quiet moment
+  from 50 minutes after it, whatever is in flight from 61, and pushed with no
+  `--credential-expires-at`, so the gateway places it until the next push, and no call is
+  closed by time: one the server refuses once it lapses is a 401, which asks a refresh.
 - **Quiet-moment refresh** (MC-57), with labs F21 and F22: from 15 minutes before the
   token's expiry, at each poll, the registrar has control's hub pause new calls to the
   server's connectors (`POST /managed/connections/{server}/calls`, at most 90 s a pause,
@@ -1998,7 +2056,9 @@ F22's findings on how OpenShell 0.1.12 takes the pushed token. These are the lim
   a slot checks the pause again before it is sent), then runs the refresh (in Kubernetes
   its auth sandbox is made before the pause), whose `provider update --wait` returns once
   the sandbox has applied the new value, and lets the calls go on as soon as the job
-  returns. Lab F22 measured `--wait` returning 0.03 to 0.21 s after the apply, and the
+  returns, the pause renewed every 30 s while the job runs, so that no call goes on before
+  it returns however long the update waits (second review, L-7). Lab F22 measured
+  `--wait` returning 0.03 to 0.21 s after the apply, and the
   proxy closing the connections that carried the old value 0.01 to 0.02 s after it, so a
   call that goes on then opens a connection with the new value; this replaced a hold of
   15 s past the settings poll. No margin is kept: in every sample the closing came before
@@ -2039,8 +2099,9 @@ F22's findings on how OpenShell 0.1.12 takes the pushed token. These are the lim
   holds the server back from every project; then the registrar pauses the server's calls
   and drains those in flight, revokes the grant's refresh token at the pinned revocation
   endpoint (on its issuer's host, bound into what was sealed) with
-  `token_type_hint=refresh_token` and the client's authentication (RFC 7009), resumes the
-  calls, and reports what came of it: revoked; not revoked, as the authorization server
+  `token_type_hint=refresh_token` and the client's authentication (RFC 7009), the pause
+  renewed while its job runs, resumes the calls, and reports what came of it: revoked;
+  not revoked, as the authorization server
   names no revocation endpoint; not revoked, with the error; or none held. Control keeps it
   and shows it (`revocation`), never silent, with an event, and overwrites the sealed
   refresh token either way; trouble that passes (no answer, a 5xx) is tried again at each
@@ -2051,9 +2112,12 @@ F22's findings on how OpenShell 0.1.12 takes the pushed token. These are the lim
   owner revokes it there, in the account's own settings for connected apps (the Cloudflare
   portal's Sign out, say). The current access token is not ours to revoke: nothing of ours
   holds it, the provider holding it goes, and RFC 7009 lets an authorization server end a
-  grant's access tokens with its refresh token. A reconnect revokes the old grant once the
-  new one is installed, and a server removed or changed is revoked as a disconnect's
-  (MC-45). The registration is kept for a later connect, unless the server changed or went.
+  grant's access tokens with its refresh token. A reconnect queues the old grant for
+  revocation once the new one is installed, and a server removed or changed is revoked as a
+  disconnect's (MC-45). A disconnect that comes while an exchange's job runs, after it
+  asked to spend the code, leaves the job's grant to no connection: it is queued and
+  revoked beside the connection's own, and the connection says both (second review, M-1).
+  The registration is kept for a later connect, unless the server changed or went.
   RFC 7592's deletion of the client at a disconnect is not built: the registration access
   token is dropped, as before.
 - **Events** (MC-60): `connect` and `reconnect` (who, which way, the attempt or the
@@ -2080,15 +2144,17 @@ F22's findings on how OpenShell 0.1.12 takes the pushed token. These are the lim
   /api/v0/managed/servers/{server}/connection` (every user; each person by name alone,
   review N4), `POST …/{server}/connect` and `POST …/{server}/disconnect` (an admin with an
   admin group configured, `{"expected"}`), `POST /api/v0/managed/oauth/callback` (an admin's
-  session, an admin group configured, `{"server", "state", "code" | "error", "iss",
-  "claim"}`), and the page `GET /oauth/callback/{server}` with its script.
+  session, an admin group configured, `{"server", "segment", "state", "code" | "error",
+  "iss", "claim"}`), and the page `GET /oauth/callback/{server}/{segment}` with its
+  script.
 - **What M6's pages must wire**: on the Settings page's row of an `oauth` server, its
   connection from `GET /api/v0/managed/connections` (state; `step` with `reason`, and the
   `host` to list when `awaiting_auth_hosts`; issuer, client ID, scopes granted and
   `wanted`, the scopes a call was refused for; the token's `expires_at`; who connected it
   and when, by name; an open attempt's initiator and expiry; when it was last refreshed
   and why the last refresh failed, `refreshed_at` and `refresh_failure`; what came of the
-  last revocation, `revocation`, which a disconnect's result is); **Connect** and
+  last revocation, `revocation`, which a disconnect's result is, and `revoking`, the grants
+  it no longer holds still being revoked, as "revoking N old grants"); **Connect** and
   **Reconnect** as `POST …/connect` with the connection's revision and the scopes the admin
   ticks (offer `wanted` as boxes, unticked), which answers `discovering` (poll the connection
   until `step` is `ready`, then post again) or `authorization_url`, opened with
@@ -2113,8 +2179,14 @@ F22's findings on how OpenShell 0.1.12 takes the pushed token. These are the lim
   `--credential-expires-at`; the expiry itself (the docs say the placeholder then fails
   closed); `refresh: {strategy: external}` beyond lint; and an update with no `--wait`. So
   are the auth sandboxes under Kata and the exec relaying the requests, and a search of the
-  gateway's and the sandboxes' supervisor logs for the `test-secret` values after an
-  exchange, a refresh and a revocation in Kubernetes (review N6). M3's generated profiles
+  gateway's and the sandboxes' supervisor logs for the `test-secret` values, the
+  synthetic tokens' own, after an exchange, after each refresh's push and after a
+  revocation in Kubernetes (review N6, second review note 7). The helper sandboxes' lock
+  stays shared: an auth sandbox mounts the fetches' claim because OpenShell 0.1.12 gives a
+  sandbox that mounts none a workspace claim of its own, and a claim of the auth sandboxes'
+  own would be another volume for the bundle and M8 to make sure of; so the fetches take
+  the lock one fetch at a time, at most 4 a poll, and an auth job waits for one fetch at
+  most (second review, L-4). M3's generated profiles
   for static credentials are left as they were, each update followed by an attach again:
   giving them `stable_placeholder: true` needs a new profile ID (the gateway keeps an
   imported profile of the same ID), the existing providers of the old one taken and told
@@ -2131,8 +2203,8 @@ F22's findings on how OpenShell 0.1.12 takes the pushed token. These are the lim
   old client at the authorization server. A server's token endpoint or client
   authentication that changes needs a disconnect and its drain before a connect. The app's
   page is M6's, and the app refuses Connect without an admin group. The lane's product code
-  came to about 5,500 lines added (some 4,000 of them code, the rest docstrings and
-  comments) and 5,000 of tests and test helpers, past the L estimate, most of it the job
+  came to about 6,300 lines added (some 4,400 of them code, the rest docstrings and
+  comments) and 5,800 of tests and test helpers, past the L estimate, most of it the job
   process, the store's operations and the registrar's loop.
 
 ## Open questions

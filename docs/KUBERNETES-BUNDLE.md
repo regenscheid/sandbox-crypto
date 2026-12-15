@@ -965,7 +965,9 @@ source_hosts = ["github.com"]
   connectors](specs/managed-connectors-and-skills.md#m7-as-built))
   is a sandbox `ss-auth-<10 hex>`, labelled `sandbox-science.io/project=ss-helpers` and
   `sandbox-science.io/auth=<job>`, made as a fetch's is, from the helper policy's auth rules
-  narrowed to its auth hosts on 443, mounting the same claim, one helper sandbox at a time.
+  narrowed to its auth hosts on 443, mounting the same claim, one helper sandbox at a time:
+  the fetches take the helpers' lock one fetch at a time, at most 4 a poll, so that an auth
+  job (a refresh before its token's expiry) waits for one fetch at most.
   The registrar's job process (`oauth_job`, a process of its own beside the manager's)
   makes its requests there through `openshell sandbox exec`, so that the manager's own
   process holds no code or token; the sandbox is deleted and unbound after. Until the
