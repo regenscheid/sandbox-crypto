@@ -40,6 +40,7 @@ from sandbox_science.policy.helpers import HELPERS, helper_hosts
 from sandbox_science.policy.openshell import CompileError, Endpoint, compile_sandbox, load_targets
 
 from .fence import Reader
+from .fetches import FETCH_SECONDS
 from .settings import ManagerFetches, RuntimeManagerSettings
 
 AUTH_PREFIX: Final = "ss-auth-"
@@ -72,6 +73,12 @@ class AuthSandboxes:
     @property
     def python(self) -> str:
         return self.fetches.python
+
+    @property
+    def longest_wait(self) -> float:
+        """The longest a job waits for the helper sandboxes while a fetch holds them: its
+        sandbox's start, the fetch program's run and its deletion, in seconds."""
+        return FETCH_SECONDS + 2 * self.timeout
 
     async def hosts(self) -> frozenset[str]:
         """The helper policy's auth hosts; a ``LauncherError`` saying why there are none."""

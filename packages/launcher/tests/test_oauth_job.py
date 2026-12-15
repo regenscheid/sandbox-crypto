@@ -39,6 +39,7 @@ from sandbox_science.contracts.oauth import (
 )
 from sandbox_science.launcher import oauth_http, oauth_job
 from sandbox_science.launcher.access_provider import OpenShell, RegistrationError
+from sandbox_science.launcher.config import LauncherError
 from sandbox_science.launcher.oauth_job import Answer, JobError, Requests, UnavailableError
 
 SERVER = "https://mcp.example.test/mcp"
@@ -1090,3 +1091,252 @@ def test_the_registrars_memory_is_rewritten_over_what_it_held(tmp_path: Path) ->
         os.close(old)
     assert path.read_text() == "{}\n"
     assert oct(path.stat().st_mode & 0o777) == "0o600"
+
+
+def test_a_registrar_gone_is_no_keep_and_the_grant_is_revoked(key: Any) -> None:
+    """Third review, 1: a registrar gone (its end of the pipes closed) is no keep, not an
+    error: the job then revokes what the server issued, and for a refresh the grant's spent
+    token too, so that nothing of it stays valid that control does not know of."""
+    import subprocess
+    import sys
+
+    program = (
+        "import os, sys\n"
+        "from sandbox_science.launcher import oauth_job\n"
+        "r, w = os.pipe()\n"
+        "os.close(r)\n"
+        "sys.stdout = os.fdopen(w, 'w')\n"
+        "print(oauth_job._asked({'keep': {'x': 1}}), file=sys.stderr)\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-I", "-c", program], capture_output=True, text=True, check=False
+    )
+    assert done.stderr.strip() == "False"
+    held = watched(key, "test-secret-refresh-0")
+    stub = Stub(answers={f"{ISSUER}/token": ok(TOKENS), f"{ISSUER}/revoke": ok({})})
+    said, _ = oauth_job.refresh(held, stub, key, cast(OpenShell, Gateway()), keep=lambda _: False)
+    assert (said.outcome, said.failure) == ("failed", "invalid_grant")
+    revoked = [body for _, url, _, body in stub.asked if url.endswith("/revoke")]
+    tokens = [dict(p.split("=", 1) for p in (b or "").split("&"))["token"] for b in revoked]
+    assert tokens == ["test-secret-refresh-1", "test-secret-access-1", "test-secret-refresh-0"]
+    assert "with the grant" in said.reason
+
+
+class Told:
+    """Control's routes as the registrar calls them, in memory: what it was told, and
+    whether it takes reports (``refusing``: an answer other than 409, every time)."""
+
+    def __init__(self, refusing: bool = False) -> None:
+        self.reports: list[Any] = []
+        self.refusing = refusing
+
+    def connections(self) -> Any:
+        from sandbox_science.contracts.oauth import ManagedConnections
+
+        return ManagedConnections()
+
+    def connection_report(self, server: str, report: Any) -> None:
+        if self.refusing:
+            raise LauncherError("control answered /managed/connections/notes with 400")
+        self.reports.append((server, report))
+
+    def calls(self, server: str, asked: Any) -> Any:
+        from sandbox_science.contracts.oauth import CallsAnswer
+
+        return CallsAnswer(in_flight=0, paused=asked.pause is not None)
+
+
+def registrar_at(memory: Path, control: Any, **options: Any) -> Any:
+    from sandbox_science.launcher.oauth_registrar import OAuthRegistrar
+
+    return OAuthRegistrar(
+        key_file=Path("/nonexistent"), cli=cast(Any, None), control=control, memory=memory,
+        say=lambda _: None, **options,
+    )  # fmt: skip
+
+
+def test_a_hand_over_the_registrar_cannot_save_is_no_keep(key: Any, tmp_path: Path) -> None:
+    """Third review, 2: the registrar answers ``go`` only once it saved the report handed
+    over; a memory it cannot save (a link where its file is, here) is no keep, for the job
+    to revoke what was issued rather than go on with a grant none would know of."""
+    real = tmp_path / "real.json"
+    real.write_text('{"servers": {}, "refreshes": {}}\n')
+    link = tmp_path / "oauth-exchanged.json"
+    link.symlink_to(real)
+    registrar = registrar_at(link, Told())
+    held = watched(key)
+    issued = seal_value(
+        sealing.public(key),
+        REGISTRATION.bound(key.deployment, "notes", "d" * 32, "refresh_token", 5),
+        "test-secret-refresh-2",
+    )
+    handed = Refreshed(
+        outcome="failed", failure="transient", spent=held.refresh.write, refresh=issued,
+        reason="unfinished",
+    )  # fmt: skip
+    assert registrar._kept_refresh(held)(handed.model_dump(mode="json")) is False
+    link.unlink()
+    assert registrar._kept_refresh(held)(handed.model_dump(mode="json")) is True
+
+
+async def test_no_refresh_and_no_exchange_while_the_memory_cannot_be_saved(
+    key: Any, tmp_path: Path
+) -> None:
+    """Third review, 2: while the registrar's memory cannot be saved (a full or read-only
+    disk), no refresh token is spent nor code exchanged, as a grant issued could not be
+    kept: the server is said to wait, with why, its refresh failing as trouble that passes
+    and its attempt ending for a connect again."""
+    import os
+
+    if os.geteuid() == 0:
+        pytest.skip("a read-only folder is written all the same by root")
+    folder = tmp_path / "state"
+    folder.mkdir()
+    told = Told()
+    registrar = registrar_at(folder / "oauth-exchanged.json", told)
+    os.chmod(folder, 0o500)
+    try:
+        await registrar.once()
+        assert registrar.unsaved is not None
+        held = watched(key).model_copy(update={"expires_at": 1})
+        ran: list[str] = []
+
+        async def refreshed(*_: Any, **__: Any) -> Any:
+            ran.append("refresh")
+            return None
+
+        registrar._refresh = refreshed
+        listing = {"providers": [{"name": "ss-mcp-notes", "type": oauth_job.profile_id("notes")}]}
+        await registrar._watch(held, listing)
+        await registrar._exchange(exchange_job(key))
+    finally:
+        os.chmod(folder, 0o700)
+    assert ran == []
+    (_, refresh), (_, exchanged) = told.reports
+    assert (refresh.outcome, refresh.failure) == ("failed", "transient")
+    assert "cannot be saved" in refresh.reason
+    assert exchanged.outcome == "failed"
+    assert "no code was exchanged" in exchanged.reason
+
+
+async def test_a_report_control_never_takes_holds_its_server_back_no_longer_than_a_bound(
+    key: Any, tmp_path: Path
+) -> None:
+    """Third review, 3: a kept report control answers with trouble at every try (400 here)
+    holds its server's jobs back for ``HOLD_MOST`` alone; then the grant it holds is
+    revoked here, said, and the server's jobs (its revocation, its refresh) go on."""
+    from sandbox_science.launcher.oauth_registrar import HOLD_MOST, Memory, Refresh
+
+    told = Told(refusing=True)
+    memory = tmp_path / "oauth-exchanged.json"
+    registrar = registrar_at(memory, told)
+    held = watched(key)
+    issued = seal_value(
+        sealing.public(key),
+        REGISTRATION.bound(key.deployment, "notes", "d" * 32, "refresh_token", 5),
+        "test-secret-refresh-2",
+    )
+    report = Refreshed(
+        outcome="failed", failure="transient", spent=held.refresh.write, refresh=issued,
+        reason="unfinished",
+    )  # fmt: skip
+    entry = Refresh(
+        spent=report.spent, report=report, registration=REGISTRATION, since=registrar._now()
+    )
+    registrar._remember(Memory(refreshes={"notes": entry}))
+    revoked: list[Any] = []
+
+    async def revoking(payload: Any, name: str, hosts: Any, **_: Any) -> Any:
+        revoked.append(payload["revoke"])
+        return {"kind": "revoked", "outcome": "revoked"}
+
+    async def hosts() -> frozenset[str]:
+        return frozenset({"auth.example.test"})
+
+    registrar._job = revoking
+    registrar._hosts = hosts
+    assert await registrar._retold() == {"notes"}  # within its hold: held back
+    assert revoked == []
+    old = entry.model_copy(update={"since": registrar._now() - int(HOLD_MOST * 1000) - 1})
+    registrar._remember(Memory(refreshes={"notes": old}))
+    assert await registrar._retold() == {"notes"}  # its hold over: its grant revoked here
+    ((job),) = revoked
+    assert (job["retired"], job["refresh"]["write"]) == (True, issued.write)
+    assert Memory.model_validate_json(memory.read_bytes()) == Memory()
+    assert await registrar._retold() == set()  # and its server's jobs go on
+
+
+async def test_one_servers_wait_holds_no_other_back(key: Any, tmp_path: Path) -> None:
+    """Third review, 7: each server's work runs apart from the others', so a job waiting
+    for the helper sandboxes (a fetch holding them) holds no other server's back; and the
+    quiet window opens sooner by the longest such wait."""
+    from sandbox_science.contracts.oauth import DiscoveryJob, ManagedConnections
+    from sandbox_science.launcher.oauth_registrar import QUIET
+
+    first = DiscoveryJob(server="first", write="a" * 32, url=SERVER, redirect_uri=CALLBACK)
+    second = first.model_copy(update={"server": "second", "write": "b" * 32})
+
+    class Asked(Told):
+        def connections(self) -> Any:
+            return ManagedConnections(discover=(first, second))
+
+    registrar = registrar_at(tmp_path / "oauth-exchanged.json", Asked())
+    release = asyncio.Event()
+    done: list[str] = []
+
+    async def discovered(job: DiscoveryJob) -> None:
+        if job.server == "first":
+            await release.wait()
+        done.append(job.server)
+
+    registrar._discover = discovered
+    polled = asyncio.create_task(registrar.once())
+    for _ in range(100):
+        if done:
+            break
+        await asyncio.sleep(0.01)
+    assert done == ["second"]  # while the first still waits
+    release.set()
+    await asyncio.wait_for(polled, 5)
+    assert done == ["second", "first"]
+
+    class Helpers:
+        python = "/usr/bin/python3"
+        longest_wait = 1200.0
+
+    behind = registrar_at(tmp_path / "other.json", Told(), helpers=cast(Any, Helpers()))
+    held = cast(Any, Watched).model_construct(server="s", provider="ss-mcp-s", rotate=False)
+    now = 10**12
+    assert registrar.due(held, now + QUIET + 10 * 60_000, now) is None
+    assert behind.due(held, now + QUIET + 10 * 60_000, now) == "quiet"
+
+
+async def test_a_report_taken_that_cannot_be_forgotten_holds_nothing_back(
+    key: Any, tmp_path: Path
+) -> None:
+    """Third review, 2: a report control took whose memory cannot be rewritten without it
+    (the file not saved) is marked taken here: its server's jobs are held back no more,
+    and it is forgotten once the memory saves again."""
+    from sandbox_science.launcher.oauth_registrar import Memory, Refresh
+
+    memory = tmp_path / "oauth-exchanged.json"
+    told = Told()
+    registrar = registrar_at(memory, told)
+    held = watched(key)
+    report = Refreshed(outcome="refreshed", spent=held.refresh.write)
+    entry = Refresh(
+        spent=report.spent, report=report, registration=REGISTRATION, since=registrar._now()
+    )
+    registrar._remember(Memory(refreshes={"notes": entry}))
+    real = tmp_path / "real.json"
+    memory.rename(real)
+    memory.symlink_to(real)  # the memory can be read, not rewritten
+    assert await registrar._retold() == {"notes"}  # told, and taken
+    assert len(told.reports) == 1
+    assert await registrar._retold() == set()  # not told again, nor held back
+    assert len(told.reports) == 1
+    memory.unlink()
+    real.rename(memory)
+    await registrar._retold()
+    assert Memory.model_validate_json(memory.read_bytes()) == Memory()
+    assert registrar.taken == set()

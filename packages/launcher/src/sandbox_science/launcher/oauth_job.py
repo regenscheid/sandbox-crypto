@@ -80,6 +80,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import hashlib
 import json
 import math
@@ -763,10 +764,13 @@ def refresh(
             "is kept",
         )  # fmt: skip
         if not keep(unfinished):
+            # The token issued and the one spent, which a server may still take a while:
+            # nothing is left of the grant that control would not know of.
             _revoke(registration, requests, secret, _maybe_tokens(answer))
+            _revoke(registration, requests, secret, [held])
             return _unrefreshed(
                 job, "invalid_grant", "the registrar did not keep the refresh token the server "
-                "issued, which was revoked: connect again",
+                "issued, which was revoked with the grant: connect again",
             )  # fmt: skip
     try:
         tokens = _tokens(answer, None, refresh=False)
@@ -1148,14 +1152,30 @@ def _asked_to_keep(report: dict[str, object]) -> bool:
 
 
 def _asked(question: dict[str, object]) -> bool:
-    sys.stdout.write(json.dumps(question) + "\n")
-    sys.stdout.flush()
-    line = sys.stdin.buffer.readline(256)
+    """Whether the registrar answers ``go`` to ``question``: a registrar gone, its end of
+    the pipes closed (a launcher that stopped, on a host where the job runs in a session of
+    its own), is no, and nothing more is written where none reads."""
+    try:
+        sys.stdout.write(json.dumps(question) + "\n")
+        sys.stdout.flush()
+        line = sys.stdin.buffer.readline(256)
+    except OSError:
+        _unheard()
+        return False
     try:
         answer = json.loads(line)
     except ValueError:
         return False
     return isinstance(answer, dict) and cast(dict[str, object], answer).get("go") is True
+
+
+def _unheard() -> None:
+    """Standard output sent nowhere from now on: its reader is gone, and what is left to
+    print, or flush at the exit, would fail again."""
+    with contextlib.suppress(OSError, ValueError):
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull, sys.stdout.fileno())
+        os.close(devnull)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -1199,7 +1219,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     except Exception as exc:
         print(f"error: {type(exc).__name__} in the auth job", file=sys.stderr)
         return WAIT
-    print(json.dumps(done))
+    try:
+        print(json.dumps(done), flush=True)
+    except OSError:
+        _unheard()  # the registrar gone: what it would have been told is lost with it
+        return WAIT
     return 0
 
 

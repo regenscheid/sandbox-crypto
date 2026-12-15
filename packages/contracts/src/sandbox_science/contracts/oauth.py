@@ -502,12 +502,21 @@ class Revoked(Contract):
     """What came of a revocation (MC-59): its grant revoked, the revocation refused or
     unreached, none made since the authorization server names no revocation endpoint, or
     none to make (``none``: it held no grant); ``retired`` names the queued grant it was
-    (``Revoke.retired``), by its sealed refresh token's write."""
+    (``Revoke.retired``), by its sealed refresh token's write; and ``orphan`` one the
+    registrar revoked itself, as control never took a report of it (refused, or not taken
+    in time), for control to show."""
 
     kind: Literal["revoked"] = "revoked"
     outcome: Literal["revoked", "failed", "not_named", "none"]
     reason: Reason = ""
     retired: WriteId | None = None
+    orphan: bool = False
+
+    @model_validator(mode="after")
+    def _named(self) -> Self:
+        if self.orphan and self.retired is None:
+            raise ValueError("a grant the registrar revoked itself is named (retired)")
+        return self
 
 
 type ConnectionReport = Annotated[

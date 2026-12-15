@@ -1039,7 +1039,12 @@ async def test_a_report_control_refuses_has_its_grant_revoked_by_the_registrar(
         authority = place.authority
     (token,) = authority.refresh
     assert authority.revoked == [token]
-    assert any("control refused a report holding a grant" in said for said in site.said)
+    assert any("control did not take a report holding a grant" in said for said in site.said)
+    # Third review, 6: what came of it is told control, which shows it with the connection.
+    found = site.connection().connection
+    assert "a grant whose report control could not take was revoked" in (found.revocation or "")
+    (event,) = [e for e in site.records.events(name="notes") if e.operation == "revoked"]
+    assert event.detail["grant"] == "orphan"
     assert Memory.model_validate_json(memory_file(site.key_file.parent).read_text()) == Memory()
 
 

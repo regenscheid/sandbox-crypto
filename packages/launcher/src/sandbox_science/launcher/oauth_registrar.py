@@ -113,6 +113,9 @@ DRAIN: Final = 60.0
 REVOKE_TRYING: Final = 30 * 60.0
 """How long a revocation that meets trouble that passes is tried again, at each poll,
 before it is reported as failed."""
+HOLD_MOST: Final = 30 * 60.0
+"""How long a report control does not take holds its server's jobs back, in seconds: past
+it, the grant the report holds is revoked here, said, and the server's jobs go on."""
 RENEW: Final = PAUSE_MOST / 3
 """How often a pause is renewed while a refresh's or a revocation's job runs, in seconds."""
 BACKOFF: Final = 60 * 1000
@@ -146,6 +149,11 @@ class AuthHelpers(Protocol):
 
     @property
     def python(self) -> str: ...
+
+    @property
+    def longest_wait(self) -> float:
+        """The longest a job waits for the helper sandboxes another holds, in seconds."""
+        ...
 
     async def hosts(self) -> frozenset[str]: ...
 
@@ -227,6 +235,13 @@ class OAuthRegistrar:
         self.say, self.python, self.timeout = say, python, timeout
         self.clock, self.poll, self.drain, self.renew = clock, poll, drain, renew
         self.said = _Said()
+        self.unsaved: str | None = None
+        """Why the registrar's memory cannot be saved, at this poll, if it cannot."""
+        self.taken: set[tuple[Kind, str, str]] = set()
+        """Reports control took that the memory could not be rewritten without."""
+        self.helper_wait = int(helpers.longest_wait * 1000) if helpers is not None else 0
+        """How much sooner the quiet window opens when each job waits for the helper
+        sandboxes, which a fetch may hold that long (milliseconds)."""
         self.reported: dict[str, Refreshed] = {}
         self.rotated_at: dict[str, float] = {}
         self.backoff: dict[str, tuple[int, int]] = {}
@@ -248,79 +263,100 @@ class OAuthRegistrar:
     async def once(self) -> None:
         answer = await asyncio.to_thread(self.control.connections)
         self.said.last.pop("poll", None)
+        self.unsaved = self._unsaved()
         # A report control has not taken yet is told first; its server's jobs, which it
         # may change (a grant's token replaced, queued or revoked), wait for the next poll.
         waiting = await self._retold()
-        work: list[tuple[str, Callable[[], Awaitable[None]]]] = [
-            *((f"server:{job.server}", _bound(self._discover, job)) for job in answer.discover
-              if job.server not in waiting),
-            *((f"server:{job.server}", _bound(self._exchange, job)) for job in answer.exchange
-              if job.server not in waiting),
-            *((f"server:{job.server}", _bound(self._revoke, job)) for job in answer.revoke
-              if job.server not in waiting),
-        ]  # fmt: skip
-        for subject, step in work:
+        steps: dict[str, list[tuple[str, str, Callable[[], Awaitable[None]]]]] = {}
+        for subject, said, server, step in (
+            *(("server", "connection", job.server, _bound(self._discover, job))
+              for job in answer.discover),
+            *(("server", "connection", job.server, _bound(self._exchange, job))
+              for job in answer.exchange),
+            *(("server", "connection", job.server, _bound(self._revoke, job))
+              for job in answer.revoke),
+        ):  # fmt: skip
+            if server not in waiting:
+                steps.setdefault(server, []).append((f"{subject}:{server}", said, step))
+        watch = [watched for watched in answer.watch if watched.server not in waiting]
+        if watch:
+            listing = await self.cli.json("provider", "list")
+            for watched in watch:
+                step = _watched(self._watch, watched, listing)
+                steps.setdefault(watched.server, []).append(
+                    (f"watch:{watched.server}", "refresh", step)
+                )
+        # Each server's work apart from the others': one that waits (for the helper
+        # sandboxes a fetch holds, say) holds no other back.
+        await asyncio.gather(*(self._served(server, done) for server, done in steps.items()))
+
+    async def _served(
+        self, server: str, steps: list[tuple[str, str, Callable[[], Awaitable[None]]]]
+    ) -> None:
+        for subject, said, step in steps:
             try:
                 await step()
             except (LauncherError, OSError, ValueError) as exc:
                 if self.said.new(subject, error_text(exc)):
-                    self.say(f"{subject.replace(':', ' ')}'s connection: {error_text(exc)}")
-        watch = [watched for watched in answer.watch if watched.server not in waiting]
-        if not watch:
-            return
-        listing = await self.cli.json("provider", "list")
-        for watched in watch:
-            try:
-                await self._watch(watched, listing)
-            except (LauncherError, OSError, ValueError) as exc:
-                if self.said.new(f"watch:{watched.server}", error_text(exc)):
-                    self.say(f"server {watched.server}'s refresh: {error_text(exc)}")
+                    self.say(f"server {server}'s {said}: {error_text(exc)}")
 
     # Reports kept until control takes them (MC-57, MC-59).
 
     async def _retold(self) -> set[str]:
-        """Each report kept, told control again: the servers it was told for."""
+        """Each report kept, told control again: the servers whose jobs wait for the next
+        poll, as one told changes what control asks of them. One taken whose memory could
+        not be rewritten holds nothing back; it is forgotten again."""
         memory = self._memory()
         kept: list[tuple[str, Kind, Exchange | Refresh]] = [
             *((server, "servers", entry) for server, entry in memory.servers.items()),
             *((server, "refreshes", entry) for server, entry in memory.refreshes.items()),
         ]
+        waiting: set[str] = set()
         for server, kind, entry in kept:
+            if (kind, server, _identity(entry)) in self.taken:
+                self._forget(server, kind)
+                continue
+            waiting.add(server)
             try:
                 await self._retell(server, kind, entry)
             except (LauncherError, OSError, ValueError) as exc:
                 if self.said.new(f"retell:{server}", error_text(exc)):
                     self.say(f"server {server}'s report kept: {error_text(exc)}")
-        return {server for server, _, _ in kept}
+        return waiting
 
     async def _retell(self, server: str, kind: Kind, entry: Exchange | Refresh) -> None:
         """``entry``'s report told: forgotten once control takes it; while control does not
-        answer, kept for the next poll; and when control refuses it, which it does only of
-        a report no connection can take, the grant the report holds revoked here first, as
-        no connection holds it."""
+        answer, or answers with trouble, kept for the next poll, for ``HOLD_MOST``; and when
+        control refuses it (409, a report no connection can take), or its hold is over, the
+        grant the report holds revoked here, as no connection holds it, and said."""
         try:
             await self._report(server, entry.report)
         except ReportRefusedError as exc:
             await self._unclaimed(server, kind, entry, error_text(exc))
             return
         except (LauncherError, OSError) as exc:
+            if self._now() - entry.since >= HOLD_MOST * 1000:
+                minutes = HOLD_MOST / 60
+                why = f"control did not take it for {minutes:g} minutes: {error_text(exc)}"
+                await self._unclaimed(server, kind, entry, why)
+                return
             if self.said.new(f"retell:{server}", error_text(exc)):
-                self.say(
-                    f"server {server}'s report is told again at the next poll: {error_text(exc)}"
-                )
+                self.say(f"server {server}'s report is not taken yet: {error_text(exc)}")
             return
         self.said.last.pop(f"retell:{server}", None)
-        self._forget(server, kind)
+        self._forget(server, kind, entry)
 
     async def _unclaimed(
         self, server: str, kind: Kind, entry: Exchange | Refresh, why: str
     ) -> None:
-        """A report control refused: the grant it holds revoked, tried at each poll for
-        ``REVOKE_TRYING`` while it meets trouble that passes, then said; then forgotten."""
+        """A report control did not take: the grant it holds revoked, tried at each poll for
+        ``REVOKE_TRYING`` while it meets trouble that passes; what came of it said, and told
+        control (``Revoked.orphan``), which shows it, if it takes that; then the report
+        forgotten, so that its server's jobs go on."""
         grant = entry.report.refresh
         if grant is None:
-            self._forget(server, kind)
-            self.say(f"server {server}'s report was refused, and held no grant: {why}")
+            self._forget(server, kind, entry)
+            self.say(f"server {server}'s report was not taken, and held no grant: {why}")
             return
         job = Revoke(
             server=server, provider=f"ss-mcp-{server}", registration=entry.registration,
@@ -329,22 +365,35 @@ class OAuthRegistrar:
         found = await self._job(
             {"revoke": job.model_dump(mode="json")}, server, await self._hosts(), waits=True
         )
+        subject = f"orphan:{grant.write}"
         if found is None:
-            if self._now() - entry.since < REVOKE_TRYING * 1000:
+            since = self.revoking_since.setdefault(subject, self.clock.monotonic())
+            if self.clock.monotonic() - since < REVOKE_TRYING:
                 return  # said: tried again at the next poll
             minutes = REVOKE_TRYING / 60
-            outcome = f"was not revoked: its revocation met trouble for {minutes:g} minutes"
+            said = Revoked(
+                outcome="failed", reason=f"its revocation met trouble for {minutes:g} minutes",
+                retired=grant.write, orphan=True,
+            )  # fmt: skip
         else:
             try:
-                said = Revoked.model_validate(found)
+                said = Revoked.model_validate(found).model_copy(
+                    update={"retired": grant.write, "orphan": True}
+                )
             except ValidationError:
                 raise LauncherError("the auth job answered no revocation") from None
-            outcome = f"{said.outcome}" + (f" ({said.reason})" if said.reason else "")
-        self._forget(server, kind)
         self.say(
-            f"server {server}: control refused a report holding a grant no connection holds "
-            f"({why}); that grant: {outcome}"
+            f"server {server}: control did not take a report holding a grant no connection "
+            f"holds ({why}); that grant was {said.outcome}"
+            + (f" ({said.reason})" if said.reason else "")
         )
+        try:
+            await self._report(server, said)  # shown with the connection's revocations
+        except (LauncherError, OSError) as exc:
+            # Said here alone: control takes none of it, and the server's jobs go on.
+            self.say(f"server {server}: control was not told of it either: {error_text(exc)}")
+        self.revoking_since.pop(subject, None)
+        self._forget(server, kind, entry)
 
     def _kept_refresh(self, watched: Watched) -> Callable[[object], bool]:
         """What keeps the report a refresh's job hands over once the server issued a refresh
@@ -358,8 +407,7 @@ class OAuthRegistrar:
                 return False
             if report.spent != watched.refresh.write or report.refresh is None:
                 return False
-            self._keep_refresh(watched, report)
-            return True
+            return self._keep_refresh(watched, report)
 
         return keep
 
@@ -373,12 +421,12 @@ class OAuthRegistrar:
                 return False
             if report.attempt != job.attempt or report.refresh is None:
                 return False
-            self._keep_exchange(job, report)
-            return True
+            return self._keep_exchange(job, report)
 
         return keep
 
-    def _keep_refresh(self, watched: Watched, report: Refreshed) -> None:
+    def _keep_refresh(self, watched: Watched, report: Refreshed) -> bool:
+        """``report`` kept until control takes it: whether it was saved."""
         memory = self._memory()
         found = memory.refreshes.get(watched.server)
         since = found.since if found is not None and found.spent == report.spent else self._now()
@@ -387,9 +435,10 @@ class OAuthRegistrar:
             secret=watched.secret, since=since,
         )  # fmt: skip
         refreshes = {**memory.refreshes, watched.server: entry}
-        self._remember(memory.model_copy(update={"refreshes": refreshes}))
+        return self._remember(memory.model_copy(update={"refreshes": refreshes}))
 
-    def _keep_exchange(self, job: ExchangeJob, report: Exchanged) -> None:
+    def _keep_exchange(self, job: ExchangeJob, report: Exchanged) -> bool:
+        """``report`` kept until control takes it: whether it was saved."""
         memory = self._memory()
         found = memory.servers.get(job.server)
         since = found.since if found is not None and found.attempt == job.attempt else self._now()
@@ -397,15 +446,24 @@ class OAuthRegistrar:
             attempt=job.attempt, report=report, registration=job.registration,
             secret=job.secret, since=since,
         )  # fmt: skip
-        self._remember(memory.model_copy(update={"servers": {**memory.servers, job.server: entry}}))
+        servers = {**memory.servers, job.server: entry}
+        return self._remember(memory.model_copy(update={"servers": servers}))
 
-    def _forget(self, server: str, kind: Kind) -> None:
-        """A report control took: nothing of it is kept, the file's old bytes overwritten."""
+    def _forget(self, server: str, kind: Kind, entry: Exchange | Refresh | None = None) -> None:
+        """A report control took: nothing of it is kept, the file's old bytes overwritten.
+        One that cannot be forgotten (the memory not saved) is marked taken here, so that
+        it holds its server back no more, and forgotten again at each poll."""
         memory = self._memory()
-        if server not in getattr(memory, kind):
+        found = getattr(memory, kind).get(server)
+        if found is None:
             return
+        if entry is not None and _identity(found) != _identity(entry):
+            return  # another, newer, report of the server's: still to tell
         left = {k: v for k, v in getattr(memory, kind).items() if k != server}
-        self._remember(memory.model_copy(update={kind: left}))
+        if self._remember(memory.model_copy(update={kind: left})):
+            self.taken.discard((kind, server, _identity(found)))
+        else:
+            self.taken.add((kind, server, _identity(found)))
 
     # Discovery and exchange.
 
@@ -453,6 +511,13 @@ class OAuthRegistrar:
         self.say(f"server {job.server}'s discovery: {said.outcome}")
 
     async def _exchange(self, job: ExchangeJob) -> None:
+        if self.unsaved is not None:
+            # No code is spent while a grant could not be kept: said, for a connect again.
+            why = f"no code was exchanged: the registrar's {self.unsaved}; connect again"
+            await self._report(
+                job.server, Exchanged(attempt=job.attempt, outcome="failed", reason=why[:2000])
+            )
+            return
         hosts = await self._hosts()
         found = await self._job(
             {"exchange": job.model_dump(mode="json")}, job.attempt, hosts, spend=job,
@@ -464,13 +529,17 @@ class OAuthRegistrar:
             said = Exchanged.model_validate({k: v for k, v in found.items() if k != "updated"})
         except ValidationError:
             raise LauncherError("the auth job answered no exchange") from None
+        entry = Exchange(
+            attempt=job.attempt, report=said, registration=job.registration, secret=job.secret,
+            since=self._now(),
+        )  # fmt: skip
         if said.refresh is not None:
             # A grant: kept until control takes it, a report lost told again rather than a
             # code spent twice; a reconnect's update is onto the stable placeholder, so no
             # connector is attached again (lab F22).
             self._keep_exchange(job, said)
-        await self._report(job.server, said)
-        self._forget(job.server, "servers")
+            entry = self._memory().servers.get(job.server) or entry
+        await self._retell(job.server, "servers", entry)
         self.say(
             f"server {job.server}'s exchange: {said.outcome}"
             + (f": {said.reason}" if said.reason else "")
@@ -685,9 +754,17 @@ class OAuthRegistrar:
         failures, retry_at = self.backoff.get(server, (0, 0))
         if due is None or now < retry_at:
             return
-        said = await self._refresh(watched, quiet=due == "quiet")
-        if said is None:
-            return  # calls stayed in flight: tried at the next poll
+        if self.unsaved is not None:
+            # No refresh token is spent while the one issued in its place could not be kept.
+            said = Refreshed(
+                outcome="failed", failure="transient", spent=watched.refresh.write,
+                reason=f"no refresh was made: the registrar's {self.unsaved}"[:2000],
+            )  # fmt: skip
+        else:
+            found = await self._refresh(watched, quiet=due == "quiet")
+            if found is None:
+                return  # calls stayed in flight: tried at the next poll
+            said = found
         if said.outcome == "refreshed" or said.refresh is not None:
             self.rotated_at[server] = now  # the gap, a push that failed too
         if said.outcome == "refreshed":
@@ -695,13 +772,17 @@ class OAuthRegistrar:
         else:
             wait = min(BACKOFF * 2 ** min(failures, 16), BACKOFF_MOST)
             self.backoff[server] = (failures + 1, now + wait)
+        entry = Refresh(
+            spent=said.spent, report=said, registration=watched.registration,
+            secret=watched.secret, since=now,
+        )  # fmt: skip
         if said.refresh is not None:
             # The old refresh token is spent: the one issued in its place must reach
             # control, so it is kept until it has (as the job's hand-over kept it).
             self._keep_refresh(watched, said)
-        await self._report(server, said)
+            entry = self._memory().refreshes.get(server) or entry
+        await self._retell(server, "refreshes", entry)
         self.reported[server] = said
-        self._forget(server, "refreshes")
         if said.outcome == "failed":
             self.say(f"server {server}'s refresh failed ({said.failure}): {said.reason}")
 
@@ -714,6 +795,7 @@ class OAuthRegistrar:
         obtained, for its refresh alone."""
         if expires is None and watched.obtained_at is not None:
             expires = watched.obtained_at + UNTIMED
+        quiet = QUIET + self.helper_wait
         left = expires - now if expires is not None else None
         if left is not None and left <= LEFT:
             return "forced"
@@ -721,7 +803,7 @@ class OAuthRegistrar:
             return None
         if left is not None and left <= FORCED:
             return "forced"
-        if watched.rotate or (left is not None and left <= QUIET):
+        if watched.rotate or (left is not None and left <= quiet):
             return "quiet"
         return None
 
@@ -826,11 +908,30 @@ class OAuthRegistrar:
             # Control ends the pause at its own time whatever happens here.
             self.say(f"server {server}'s calls are not resumed yet: {error_text(exc)}")
 
-    def _remember(self, memory: Memory) -> None:
+    def _remember(self, memory: Memory) -> bool:
+        """``memory`` saved: whether it was, said when it was not."""
         try:
             _scrubbed(self.memory_file, memory.model_dump_json() + "\n")
         except OSError as exc:
-            self.say(f"the registrar's memory {self.memory_file} cannot be saved: {exc.strerror}")
+            if self.said.new("remember", str(exc.strerror)):
+                self.say(
+                    f"the registrar's memory {self.memory_file} cannot be saved: {exc.strerror}"
+                )
+            return False
+        self.said.last.pop("remember", None)
+        return True
+
+    def _unsaved(self) -> str | None:
+        """Why the registrar's memory cannot be saved now, if it cannot: a file beside it
+        written and removed, so that no refresh token is spent, nor code, while a new grant
+        could not be kept (as a full or read-only disk would have it)."""
+        probe = self.memory_file.with_name(f".{self.memory_file.name}.probe")
+        try:
+            write_private(probe, "kept\n")
+            probe.unlink()
+        except OSError as exc:
+            return f"its memory {self.memory_file} cannot be saved: {exc.strerror}"
+        return None
 
     async def _calls(self, server: str, asked: CallsAsked) -> CallsAnswer:
         return await asyncio.to_thread(self.control.calls, server, asked)
@@ -881,6 +982,18 @@ async def _tail(stream: asyncio.StreamReader, keep: int = 4096) -> bytes:
     while chunk := await stream.read(65536):
         kept = (kept + chunk)[-keep:]
     return kept
+
+
+def _identity(entry: Exchange | Refresh) -> str:
+    """What tells one report kept from another of its server's: its attempt, or the token
+    it spent."""
+    return entry.attempt if isinstance(entry, Exchange) else entry.spent
+
+
+def _watched(
+    watch: Callable[[Watched, object], Awaitable[None]], watched: Watched, listing: object
+) -> Callable[[], Awaitable[None]]:
+    return lambda: watch(watched, listing)
 
 
 def _question(line: bytes) -> dict[str, object] | None:

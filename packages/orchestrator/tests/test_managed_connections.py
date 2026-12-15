@@ -13,6 +13,7 @@ import json
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any, cast
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -1352,6 +1353,79 @@ def test_a_disconnect_during_an_exchange_revokes_the_grant_it_got(
         found.revocation or ""
     )
     assert store.rows("managed_revocations") == []
+
+
+def test_a_late_exchange_is_queued_under_its_attempts_registration_or_refused(
+    store: Store,
+) -> None:
+    """Third review, 5: an exchange's report that comes once its attempt ended has its
+    grant queued under the registration the attempt was begun under; when that is no
+    longer the connection's (the server changed, its registration dropped once revoked),
+    the report is refused (409), for the registrar to revoke the grant with its own."""
+    store.registered()
+    job = called_back(store)
+    managed.disconnect(store.records, ADMIN, "notes", expected=store.connection().revision)
+    raced = store.grant("test-secret-refresh-raced-02")
+    said = Exchanged(
+        attempt=job.attempt, outcome="connected", scopes=("notes:read",), refresh=raced
+    )
+    managed.report(store.records, "notes", said)
+    (queued,) = [found for found in managed.jobs(store.records).revoke if found.retired]
+    assert (queued.refresh, queued.registration) == (raced, REGISTRATION)
+    # Another attempt, its server then changed and its grant revoked: the registration goes.
+    managed.report(store.records, "notes", Revoked(outcome="none"))
+    managed.report(store.records, "notes", Revoked(outcome="revoked", retired=raced.write))
+    job = called_back(store)
+    revision = store.records.record("server", "notes").revision
+    store.records.change(
+        ADMIN, "server", "notes", Server(url="https://moved.example.test/mcp", auth="oauth"),
+        expected=revision,
+    )  # fmt: skip
+    managed.report(store.records, "notes", Revoked(outcome="none"))
+    assert store.connection().connection.registration is None
+    late = Exchanged(
+        attempt=job.attempt, outcome="connected", scopes=("notes:read",),
+        refresh=store.grant("test-secret-refresh-late-03"),
+    )  # fmt: skip
+    with pytest.raises(ControlError, match="registrar's to revoke") as refused:
+        managed.report(store.records, "notes", late)
+    assert refused.value.kind == "conflict"
+    assert store.rows("managed_revocations") == []
+
+
+def test_a_grant_the_registrar_revoked_itself_is_said_with_the_connection(store: Store) -> None:
+    """Third review, 6: a grant whose report control did not take, which the registrar
+    revoked itself, is said beside the connection's revocations, with an event; it names
+    the grant it was."""
+    store.registered()
+    store.exchanged()
+    with pytest.raises(ValueError, match="named"):
+        Revoked(outcome="revoked", orphan=True)
+    said = Revoked(outcome="failed", reason="HTTP 400", retired=new_write(), orphan=True)
+    found = managed.report(store.records, "notes", said).connection
+    assert found.state == "connected"
+    assert found.revocation == (
+        "a grant whose report control could not take was not revoked (HTTP 400), so it stays "
+        "valid there until its owner revokes it"
+    )
+    (event,) = [e for e in store.records.events(name="notes") if e.operation == "revoked"]
+    assert (event.detail["grant"], event.detail["revocation"]) == ("orphan", "failed")
+
+
+def test_a_queued_grant_that_breaks_a_check_is_refused_not_skipped(store: Store) -> None:
+    """Third review's note: a queued grant is inserted once, a second of the same grant
+    changing nothing, but a row that breaks one of the table's checks fails loudly."""
+    store.registered()
+    store.exchanged()
+    grant = store.grant("test-secret-refresh-queued-04")
+    with store.control.write() as tx:
+        managed._queue(tx.sql, "notes", "unclaimed", REGISTRATION, grant)
+        managed._queue(tx.sql, "notes", "unclaimed", REGISTRATION, grant)
+    assert len(store.rows("managed_revocations")) == 1
+    with store.control.write() as tx, pytest.raises(sqlite3.IntegrityError):
+        managed._queue(
+            tx.sql, "notes", cast(Any, "bogus"), REGISTRATION, store.grant("test-secret-x-05")
+        )
 
 
 def test_a_connection_shows_people_by_name_and_says_its_revocation(store: Store) -> None:

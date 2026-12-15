@@ -457,7 +457,10 @@ def connect(
             "client_id": registration.client_id,
             "redirect_uri": uri,
         }
-        kept = {**detail, "binding": _digest(binding) if binding is not None else None}
+        kept = {
+            **detail, "binding": _digest(binding) if binding is not None else None,
+            "registration": registration.model_dump(mode="json"),
+        }  # fmt: skip
         db.execute(
             "INSERT INTO managed_attempts(attempt, server, state_sha256, outcome, verifier, "
             "actor, created, expires, detail) VALUES(?,?,?,?,?,?,?,?,?)",
@@ -1068,7 +1071,8 @@ def _exchanged(
     said: Exchanged,
 ) -> Shown:  # fmt: skip
     found = db.execute(
-        "SELECT outcome FROM managed_attempts WHERE attempt=? AND server=?", (said.attempt, server)
+        "SELECT outcome, detail FROM managed_attempts WHERE attempt=? AND server=?",
+        (said.attempt, server),
     ).fetchone()
     if found is None:
         raise ControlError(CONFLICT, f"attempt {said.attempt} is not one of server {server}'s")
@@ -1076,10 +1080,19 @@ def _exchanged(
         return shown(db, server)  # told before: taken, or queued
     if found[0] != "called_back" or body.attempt != said.attempt:
         # Its attempt ended while the job ran (a disconnect, the server's change): a grant
-        # it got is no connection's, so it is revoked, as the disconnect's own is.
-        if said.refresh is None or body.registration is None:
+        # it got is no connection's, so it is revoked, as the disconnect's own is, with the
+        # registration the job had it issued under, the attempt's.
+        if said.refresh is None:
             return shown(db, server)
-        _queue(db, server, "unclaimed", body.registration, said.refresh)
+        issued = _attempted(found[1])
+        if issued is None or issued != body.registration:
+            # Its registration, and the client secret that goes with it, are gone: the
+            # registrar revokes it with its own (``Revoked.orphan``).
+            raise ControlError(
+                CONFLICT, f"attempt {said.attempt}'s registration is no longer the "
+                "connection's: its grant is the registrar's to revoke",
+            )  # fmt: skip
+        _queue(db, server, "unclaimed", issued, said.refresh)
         note = {"by": "registrar", "attempt": said.attempt, "outcome": "unclaimed"}
         return _put(db, actor, "exchanged", server, revision, body, note)
     registration = body.registration
@@ -1134,6 +1147,15 @@ def _exchanged(
     return _put(db, actor, "exchanged", server, revision, body, note, refresh=sealed)
 
 
+def _attempted(detail: str) -> Registration | None:
+    """The registration an attempt was begun under, as its detail keeps it."""
+    try:
+        found = json.loads(detail).get("registration")
+        return Registration.model_validate(found) if found is not None else None
+    except (ValueError, AttributeError):
+        return None
+
+
 def _known(db: sqlite3.Connection, server: str, write: str) -> bool:
     """Whether the grant whose sealed refresh token is ``write`` is the connection's, or
     queued for revocation: a report that names it was taken before."""
@@ -1162,8 +1184,8 @@ def _queue(
         "SELECT secret FROM managed_connections WHERE server=?", (server,)
     ).fetchone() or (None,)
     db.execute(
-        "INSERT OR IGNORE INTO managed_revocations(grant_id, server, why, registration, "
-        "refresh, secret, since) VALUES(?,?,?,?,?,?,?)",
+        "INSERT INTO managed_revocations(grant_id, server, why, registration, refresh, "
+        "secret, since) VALUES(?,?,?,?,?,?,?) ON CONFLICT(grant_id) DO NOTHING",
         (grant.write, server, why, registration.model_dump_json(), grant.model_dump_json(),
          secret, now()),
     )  # fmt: skip
@@ -1171,10 +1193,11 @@ def _queue(
 
 def _said_retired(why: str, said: Revoked) -> str:
     """What came of revoking a grant the connection no longer held, said."""
-    grant = (
-        "the old grant" if why == "replaced"
-        else "the grant an exchange got that the connection did not take"
-    )  # fmt: skip
+    grant = {
+        "replaced": "the old grant",
+        "unclaimed": "the grant an exchange got that the connection did not take",
+        "orphan": "a grant whose report control could not take",
+    }[why]
     why_not = said.reason or "the authorization server refused it"
     return {
         "revoked": f"{grant} was revoked at the authorization server (RFC 7009)",
@@ -1196,13 +1219,19 @@ def _revoked(
     connection's registration with its client secret, as nothing revokes with it any more.
     One told twice changes nothing."""
     if said.retired is not None:
-        found = db.execute(
-            "SELECT why FROM managed_revocations WHERE grant_id=? AND server=?",
-            (said.retired, server),
-        ).fetchone()
+        found = (
+            ("orphan",) if said.orphan
+            else db.execute(
+                "SELECT why FROM managed_revocations WHERE grant_id=? AND server=?",
+                (said.retired, server),
+            ).fetchone()
+        )  # fmt: skip
         if found is None:
             return shown(db, server)  # settled before
-        securely(db, server, "DELETE FROM managed_revocations WHERE grant_id=?", (said.retired,))
+        if not said.orphan:
+            securely(
+                db, server, "DELETE FROM managed_revocations WHERE grant_id=?", (said.retired,)
+            )
         said_now = _said_retired(found[0], said)
         kept = body.revocation if not body.live and body.revocation else None
         changed = body.model_copy(
