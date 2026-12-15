@@ -76,6 +76,8 @@ Moving a pin makes a new revision of the text, whose words are unchanged.
 
 You may not see the figure. Check it the way a reader without the picture would: count the rows the chart plots, check the ranges and units against the data, and make sure the output file is not empty. A reference that does not resolve is listed when the text is saved: fix its path, or record the file first.
 
+The platform checks each chart and file reference you save. A figure it rejects in a document or a ledger statement comes back as a figure finding when your turn ends: fix the fence or the path with `document_patch` or `ledger_change`, and the next check confirms the fix; do not answer the finding with `review_respond`. A chat message cannot be changed, so a figure that fails in one makes no finding: you are told when your turn ends, and send the corrected figure in a new message.
+
 ## Figures and claims
 
 A figure illustrates; it is not evidence. When a claim or result rests on what a figure shows, cite the data file and the script that made it, not the picture. A caption says only what the data show.

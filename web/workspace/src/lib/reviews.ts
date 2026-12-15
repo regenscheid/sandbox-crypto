@@ -92,7 +92,7 @@ export interface RecheckEnded {
 export interface Finding {
   finding_id: string;
   review_id: string | null;
-  origin?: 'review' | 'math';
+  origin?: 'review' | 'math' | 'figure';
   source?: Record<string, Json>;
   severity: string;
   category: string;

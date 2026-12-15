@@ -1,7 +1,8 @@
 <!-- SPDX-License-Identifier: MIT -->
 <!--
-  The session's findings, from the reviews and the math checks: the unresolved ones first,
-  then those fixed, dismissed or superseded, folded (CR-41), among the findings loaded so far.
+  The session's findings, from the reviews and the math and figure checks: the unresolved
+  ones first, then those fixed, dismissed or superseded, folded (CR-41), among the findings
+  loaded so far.
   One keyed list, so a card that changes group keeps its state, a save in progress included.
 -->
 <script lang="ts">

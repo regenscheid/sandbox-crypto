@@ -153,7 +153,9 @@
     >
     <p>{statusText(finding.status, finding.latest_recheck)}</p>
     <p class="muted">Severity {finding.severity}: {severityText(finding.severity)}.</p>
-    {#if finding.origin !== 'math'}<p class="muted">{raisedText(finding, review)}</p>{/if}
+    {#if finding.origin !== 'math' && finding.origin !== 'figure'}<p class="muted">
+        {raisedText(finding, review)}
+      </p>{/if}
     <!-- The reviewer's calls are its review's audit records, in the review panel (B10.3). -->
     {#if finding.review_id}<p class="muted">
         <a href={reviewHref(projectId, sessionId, finding.review_id)}>The review's audit records</a>
@@ -166,13 +168,22 @@
         model was used.
       </p>
       {#if finding.source?.excluded}<p role="status">{String(finding.source.excluded)}</p>{/if}
+    {:else if finding.origin === 'figure'}<p>
+        Mechanical figure check: the figure's library, or its pin, rejected it. No reviewer model
+        was used.
+      </p>
+      {#if finding.source?.excluded}<p role="status">{String(finding.source.excluded)}</p>{/if}
     {/if}
     {#each finding.macro_context?.problems ?? [] as problem}<p role="status">
         {problem} Display uses a diagnostic context.
       </p>{/each}
     <section class="statement" aria-label="Statement">
       <h4>
-        {finding.origin === 'math' ? "The math check's statement" : "The reviewer's statement"}
+        {finding.origin === 'math'
+          ? "The math check's statement"
+          : finding.origin === 'figure'
+            ? "The figure check's statement"
+            : "The reviewer's statement"}
       </h4>
       <Markdown source={finding.statement} {macros} />
       <HiddenBanner text={finding.statement} links />
@@ -288,7 +299,9 @@
       <p>
         {finding.origin === 'math'
           ? 'The math checker confirms accepted or removed formulas; unavailable evidence does not resolve a finding.'
-          : 'A claimed fix queues a re-check; only a re-check or the user makes a finding fixed.'} Setting
+          : finding.origin === 'figure'
+            ? 'The figure check confirms accepted or removed figures; an unavailable check does not resolve a finding.'
+            : 'A claimed fix queues a re-check; only a re-check or the user makes a finding fixed.'} Setting
         a status, or dismissing, is your explicit decision: give the reason in the explanation.
       </p>
       <!-- What the user decides on, exactly as agents read it (threat model, A3): the

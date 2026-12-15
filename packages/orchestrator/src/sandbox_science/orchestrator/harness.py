@@ -98,6 +98,8 @@ from .delegation.tracks import TrackGrant, TrackTools, grant, regrant, stated_ou
 from .documents import DocumentError, DocumentStore, DocumentTool
 from .documents.tool import REQUESTS_TASK, WorkRequests
 from .environment_claim import UNREACHABLE, ClaimLostError, environment_claim
+from .figurecheck import FigureChecker
+from .figurechecks import FigureChecks
 from .file_settings import ProjectFiles
 from .finalization import AttemptCompletion, AttemptFinalizer
 from .finalization import save as save
@@ -835,6 +837,7 @@ class Harness:
         watcher: Role | None = None,
         reviewer: Role | None = None,
         checker: Checker | None = None,
+        figures: FigureChecker | None = None,
         settings: Settings | None = None,
         clock: Clock = SYSTEM_CLOCK,
         mcp: McpReach | None = None,
@@ -846,17 +849,23 @@ class Harness:
         prepare_attempt: Callable[[Admitted], AbstractAsyncContextManager[None]] | None = None,
     ) -> None:
         """``checker`` is the configured math checker; without it, math checks report
-        the renderer unavailable. A reviewer and a checker need stores. ``delegated`` is
-        the model delegated runs call (PD-27, PD-28); MAIN's without it. ``gateway``
+        the renderer unavailable. ``figures`` is the configured figure checker, which the
+        harness's figure checks (``self.figures``) use for the run service and for each
+        run's closing; without it, charts are unavailable (FG-20). A reviewer and either
+        checker need stores. ``delegated`` is the model delegated runs call (PD-27,
+        PD-28); MAIN's without it. ``gateway``
         serves the other aliases a brief may choose, and says which it lists (PD-30);
         without it, delegated runs call ``delegated``'s alias only. ``vectors`` makes the
         skills' embeddings in the background, so that runs compare them by meaning too
         once they exist (docs/specs/skills.md, SK-29). ``skills_metadata`` is the alias
         of the import's model pass whose derivations, of this harness's version, runs are
         given (SK-30); without it, none."""
-        if stores is None and (reviewer is not None or checker is not None):
-            raise ValueError("a reviewer and a math checker need the state directory's stores")
+        if stores is None and (reviewer, checker, figures) != (None, None, None):
+            raise ValueError("a reviewer and a checker need the state directory's stores")
         self.client, self.main, self.stores = client, main, stores
+        self.figures = None if stores is None else FigureChecks(stores.documents, figures)
+        """The figure checks of the stores' saved texts, which the run service drains and
+        each run's closing drains for its project (FG-22, CR-37)."""
         self.loop_runner = loop_runner
         self.prepare_attempt = prepare_attempt
         self.vectors = vectors
@@ -2603,7 +2612,21 @@ class Harness:
         bundles.append(caps.files(recorder))
         jobs.recorder = ledger.recorder = recorder
         math_checks = MathController(
-            review_store, context.project_id, context.session_id, run_id, checker=self.checker
+            review_store,
+            context.project_id,
+            context.session_id,
+            run_id,
+            checker=self.checker,
+            # The run's closing checks its project's saved figures and its own chat
+            # messages' (FG-22), as its events keep them.
+            figures=self.figures,
+            events=(
+                None
+                if chat is None
+                else functools.partial(
+                    stores.runs.answers, context.project_id, context.session_id, chat.run
+                )
+            ),
         )
         bundles.append(caps.math(math_checks))
         # The plan tools hold nothing to close: the run's project store is the stores'.

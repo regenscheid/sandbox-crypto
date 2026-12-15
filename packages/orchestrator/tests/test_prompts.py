@@ -240,6 +240,10 @@ GOLDEN = {
         "37d2f85e902081c4fc1623d53bfe31a9b7443f88352d655fa8e50de424f5763e"
     ),
     "sandbox-notice-math-1": "c65c1f751f7b2928f15f0d846b816e2287eeb3ddd63fa63ad083226fe0cf19c9",
+    "sandbox-notice-figure-1": "5e11eb9abf4032fe9f65fb9ba465564ce19c6074f99e69b7edbe485df51b970d",
+    "sandbox-notice-chat-figures-1": (
+        "33f72a68091eeac5160c336a2681cb596d9f19c97aaf39ea0b2fdcc47c5d0a96"
+    ),
     "sandbox-kernels-1": "a0211d3dbc39708fdf924610123e76f5cb70c5c25d888c29188d858b594733d9",
     "sandbox-notice-delegations-2": (
         "c5205b989bf47c287caabdd8f9b7c3c8a7190be02ab1cabfc53631e904c1157a"

@@ -49,7 +49,6 @@ from .control.errors import BUSY, LAPSED
 from .delegation.records import DelegationRecords
 from .documents.annotations import Annotations
 from .documents.tool import REQUESTS_TASK, WorkRequests
-from .figurecheck import FigureChecker
 from .figurechecks import FigureChecks
 from .harness import Harness, RunRequest, admit, save
 from .hooks import TurnHook
@@ -116,7 +115,6 @@ class RunService:
         poll: float = POLL_SECONDS,
         retry: float = RETRY_SECONDS,
         clock: Clock = SYSTEM_CLOCK,
-        figures: FigureChecker | None = None,
         look_retry: float = LOOK_RETRY,
         look_retry_max: float = LOOK_RETRY_MAX,
         failing_max: float = LOOK_FAILING_MAX,
@@ -154,7 +152,10 @@ class RunService:
             harness.stores.projects.control, harness.stores.documents, self.runs
         )
         self.ledger = Ledger(harness.stores.documents)
-        self.figures = FigureChecks(harness.stores.documents, figures)
+        assert harness.figures is not None  # noqa: S101 - a harness with stores has them
+        self.figures: FigureChecks = harness.figures
+        """The harness's figure checks, with its figure checker, which the service drains
+        at each look and the runs' closings drain for their projects (FG-22)."""
         self.local_branches: set[asyncio.Task[bool]] = set()
         self.checking: asyncio.Task[int] | None = None
         """The figure checks running, which the next look does not start again."""

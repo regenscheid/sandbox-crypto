@@ -683,8 +683,8 @@ class ReviewStore:
             )
 
     def finding_states(self, project: str, session: str) -> Json:
-        """The session's review findings by status, without math findings and
-        suggestions; an open finding at its re-flag bound counts as ``open at bound``."""
+        """The session's review findings by status, without math and figure findings
+        and suggestions; an open finding at its re-flag bound counts as ``open at bound``."""
         self.scope(project, session)
         with self.documents.control.read() as tx:
             db = tx.sql
@@ -692,7 +692,7 @@ class ReviewStore:
                 db.execute(
                     "SELECT CASE WHEN status='open' AND at_bound=1 THEN 'open at bound' "
                     "ELSE status END,count(*) FROM review_findings WHERE project=? AND session=? "
-                    "AND category NOT IN ('math','handle_citation') "
+                    "AND category NOT IN ('math','figure','handle_citation') "
                     "GROUP BY 1",
                     (project, session),
                 )
@@ -902,7 +902,7 @@ class ReviewStore:
             rows = db.execute(
                 "SELECT severity,count(*) FROM review_findings "
                 "WHERE project=? AND session=? AND status='open' "
-                "AND category NOT IN ('math','handle_citation') GROUP BY severity",
+                "AND category NOT IN ('math','figure','handle_citation') GROUP BY severity",
                 (project, session),
             ).fetchall()
             claimed = 0
@@ -910,7 +910,7 @@ class ReviewStore:
             for finding, severity, statement, queued in db.execute(
                 "SELECT finding_id,severity,statement,recheck FROM review_findings "
                 "WHERE project=? AND session=? AND status='open' AND recheck IS NOT NULL "
-                "AND category NOT IN ('math','handle_citation') ORDER BY rowid",
+                "AND category NOT IN ('math','figure','handle_citation') ORDER BY rowid",
                 (project, session),
             ):
                 tries = tries_ended(db, finding, str(stored_json(queued).get("session") or session))
@@ -940,7 +940,7 @@ class ReviewStore:
                 for finding, severity, status, latest, dismissal in tx.sql.execute(
                     "SELECT finding_id,severity,status,latest_recheck,dismissal "
                     "FROM review_findings "
-                    "WHERE review_id=? AND category NOT IN ('math','handle_citation') "
+                    "WHERE review_id=? AND category NOT IN ('math','figure','handle_citation') "
                     "ORDER BY rowid LIMIT ?",
                     (review, UNREVIEWED_SHOWN),
                 ):
@@ -1273,7 +1273,7 @@ class ReviewStore:
                 "SELECT f.rowid,f.finding_id,f.revision FROM review_findings f WHERE "
                 "f.project=:project AND recheck IS NOT NULL "
                 "AND coalesce(json_extract(recheck,'$.session'),f.session)=:session "
-                "AND category NOT IN ('math','handle_citation') "
+                "AND category NOT IN ('math','figure','handle_citation') "
                 "AND status IN ('open','stale') "
                 "AND (SELECT count(*) FROM review_finding_history h JOIN review_runs r "
                 "ON r.review_id=h.review_id WHERE h.finding_id=f.finding_id "

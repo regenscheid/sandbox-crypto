@@ -378,7 +378,7 @@ store enforces:
 | Status | Meaning | Set by |
 | --- | --- | --- |
 | `open` | Raised, and not settled | The review controller, for a review or a check; the user |
-| `fixed` | A re-check on a later revision found it resolved, or the math check passed | The review controller on the reviewer's `resolved`, the math check; the user |
+| `fixed` | A re-check on a later revision found it resolved, or the math or figure check passed | The review controller on the reviewer's `resolved`, the math check, the figure check; the user |
 | `dismissed` | Set aside with a reason | The main agent (`dismiss`); the user |
 | `superseded` | Replaced by a later review's finding, which `superseded_by` names | The review controller; the user |
 | `stale` | What it reviewed has a newer revision and no re-check ran in its session | The platform at the session's close; the user |
@@ -446,8 +446,8 @@ last, which gave no verdict, records the limit it was told (`ReviewerRunner._spe
 one read again after the call, as the hour can roll over during it; a refused call that no
 limit refuses by the time the refusal is read was refused by the hourly calls
 (`ReviewStore.refusal`). Re-checks count
-toward the review's budget, not toward its 10 findings. A math finding is re-checked by
-its check.
+toward the review's budget, not toward its 10 findings. A math or figure finding is
+re-checked by its check.
 
 **Dismissals** (CR-43). The main agent's `dismiss` replaces `rebut`: a reason of at most
 2,000 characters, checked as agent text (also when the reason is corrected), shown to the
@@ -587,6 +587,10 @@ server and directory afterwards.
 
 D82 math checks use the same finding/history and authenticated USER decision surfaces, with explicit `math` origin, a real mechanical check ID and no synthetic reviewer run. Reviewer categories/grants are unchanged and exclude this mechanical authority. Generic re-check, reflag, replacement, staleness and threshold delivery paths cannot decide math findings. A separate bounded controller checks immutable document revisions and collects closing-only notices together with terminal findings, sharing at most two author response rounds. Accepted current formulas and complete parsed removal make the finding `fixed` mechanically; stale, skipped and unavailable evidence never does. USER takeover retains unresolved historical evidence while excluding new author reflags/notices. The checks cover document revisions, comment and reply bodies ([comment math](COMMENT-MATH.md)), MAIN fix and dismissal explanations and ledger statements ([ledger](LEDGER.md)); details and limits are in [document math checks](MATH-CHECKS.md).
 
+## Mechanical figure findings
+
+The figure check's findings (FG-22; CR-36 to CR-38 as amended) take the same records, history and USER decision surfaces, with the `figure` origin and category, severity `warn`, and neither a review nor a math check behind them (control store version 99). As for math, no review weighs, re-checks, supersedes or decides them, the agent's `review_respond` is refused, and only the check or the user changes them: the check of a document's or a ledger statement's current revision raises one for the session of the agent run that last changed the figure's block or statement, makes it `fixed` when the figure is accepted or gone from a revision read whole, and re-flags it when its block or statement was changed and it still fails, two re-flags leaving it open at its bound; an unavailable check decides nothing, and a user's takeover of the block keeps it open but offers it to no agent. Their notices (`figure_notices`) are offered by the math checks' turn hook at the closing, beside the math and terminal review findings, in the same response rounds; the hook first drains the project's saved figures for at most ten seconds. The figures of an agent's chat messages make no finding: the same closing tells the run which failed, in one notice. Details are in [the figure check as built](specs/figures.md#the-figure-check-as-built).
+
 The [MAIN explanation math checks](FINDING-PROSE-MATH.md) cover only
 agent MAIN fix and dismissal explanation source (earlier rebuttals too). Its ordinary corrections preserve the
 original scientific action/evidence, use exact body and finding CAS, and fence
@@ -608,7 +612,7 @@ These are the reviewer's tables in the control store's schema
 | `review_confirmation_targets` | The finding revisions a re-check review (kind `confirmation`) holds, append-only |
 | `review_calls` | Each reviewer model call's usage and prompt provenance |
 | `review_records` | A review's checked items, findings, deferred reflags, re-check successors and dismissal decisions, append-only |
-| `review_findings` | Findings with their current severity, category, statement, anchors, remedy, status (one of five), revision and origin (`review` or `math`), their successor, latest re-check, dismissal, queued re-check and whether they are at their re-flag bound |
+| `review_findings` | Findings with their current severity, category, statement, anchors, remedy, status (one of five), revision and origin (`review`, `math` or `figure`), their successor, latest re-check, dismissal, queued re-check and whether they are at their re-flag bound |
 | `review_finding_entries` | The ledger entries each finding is anchored to, kept by triggers as findings are written and their anchors change ([ledger](LEDGER.md)) |
 | `review_transitions` | Every finding revision with its status, actor, reason and payload, append-only |
 | `review_finding_history` | Each change of a finding: its revision, status, actor and actor's kind, reason, and for a re-check its answer, review and record; the earlier status name for rows the lifecycle step copied, append-only |

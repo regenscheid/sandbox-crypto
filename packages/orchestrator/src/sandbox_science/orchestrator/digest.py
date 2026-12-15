@@ -529,7 +529,7 @@ class Digest:
         if self.findings is not None:
             listed = self.findings.listing(project, session, statuses=("open", "stale"))
             for finding in listed["findings"]:
-                if finding.get("origin") == "math":
+                if finding.get("origin") in ("math", "figure"):
                     continue
                 status = str(finding["status"])
                 waiting.lines.append(

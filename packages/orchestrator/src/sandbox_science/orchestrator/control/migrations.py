@@ -4426,6 +4426,73 @@ def _mcp_canary_projects(schema: Schema) -> None:
     schema.execute("CREATE INDEX mcp_canaries_project ON mcp_canaries (project, server, canary_id)")
 
 
+_FINDING_ORIGINS: Final = (
+    "CHECK((origin='review' AND review_id IS NOT NULL AND math_check_id IS NULL "
+    "AND category!='math')\n"
+    "       OR (origin='math' AND review_id IS NULL AND math_check_id IS NOT NULL\n"
+    "           AND category='math' AND severity='warn'))"
+)
+"""The origins ``review_findings`` admitted before version 99, as the baseline wrote them."""
+
+
+def _figure_findings(schema: Schema) -> None:
+    """Version 99: the figure check's findings (docs/specs/figures.md, FG-22; consistency
+    review, CR-17 and CR-36 to CR-38 as amended 2026-10-16). ``review_findings`` admits a
+    third origin, ``figure``: a finding of category ``figure`` and severity ``warn`` that
+    no review and no math check made; the table is made again with the wider CHECK, its
+    rows, indexes and triggers as they were. ``figure_finding_state`` keys each such
+    finding to its figure (the text, the block or ``statement``, and the figure's place
+    there), with the input it last failed on, the revision of the last change to its block
+    or statement, the revision last checked, and, when the current owner of the block or
+    statement is not an agent's run, why it is excluded from delivery; ``figure_notices``
+    and ``figure_ignored`` lease the findings to the author's runs and stage those a run
+    left unresolved, as ``math_notices`` and ``math_ignored`` do for math."""
+    (create,) = schema.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='review_findings'"
+    ).fetchone()
+    if create.count(_FINDING_ORIGINS) != 1:
+        raise ControlError(INTERNAL, "the review_findings table is not as version 98 left it")
+    rebuild(
+        schema,
+        "review_findings",
+        create.replace(
+            _FINDING_ORIGINS,
+            """CHECK((origin='review' AND review_id IS NOT NULL AND math_check_id IS NULL
+           AND category NOT IN ('math','figure'))
+       OR (origin='math' AND review_id IS NULL AND math_check_id IS NOT NULL
+           AND category='math' AND severity='warn')
+       OR (origin='figure' AND review_id IS NULL AND math_check_id IS NULL
+           AND category='figure' AND severity='warn'))""",
+            1,
+        ),
+    )
+    for statement in (
+        """CREATE TABLE figure_finding_state (
+    finding_id TEXT PRIMARY KEY REFERENCES review_findings(finding_id),
+    subject_type TEXT NOT NULL CHECK (subject_type IN ('document', 'statement')),
+    subject_id TEXT NOT NULL,
+    place TEXT NOT NULL,
+    figure TEXT NOT NULL CHECK (figure GLOB 'chart:[0-9]*' OR figure GLOB 'file:[0-9]*'),
+    input_sha256 TEXT NOT NULL CHECK (length(input_sha256) = 64),
+    owner_revision INTEGER NOT NULL,
+    checked_revision INTEGER NOT NULL,
+    excluded TEXT,
+    UNIQUE (subject_type, subject_id, place, figure)
+) STRICT""",
+        """CREATE TABLE figure_notices (
+    finding_id TEXT NOT NULL REFERENCES review_findings(finding_id),
+    revision INTEGER NOT NULL, project TEXT NOT NULL, session TEXT NOT NULL,
+    authored_run TEXT, claimed_run TEXT, claim_until REAL, delivered_run TEXT,
+    PRIMARY KEY (finding_id, revision)
+) STRICT""",
+        """CREATE TABLE figure_ignored (
+    finding_id TEXT NOT NULL, revision INTEGER NOT NULL, run TEXT NOT NULL,
+    PRIMARY KEY (finding_id, revision)
+) STRICT""",
+    ):
+        schema.execute(statement)
+
+
 MIGRATIONS: Final[tuple[Migration, ...]] = (
     _baseline,
     _projects,
@@ -4524,6 +4591,7 @@ MIGRATIONS: Final[tuple[Migration, ...]] = (
     _kept_results,
     _handovers,
     _mcp_canary_projects,
+    _figure_findings,
 )
 """``MIGRATIONS[0]`` creates the baseline in an empty database, and ``MIGRATIONS[i]``
 takes a database in version ``BASELINE + i - 1`` to ``BASELINE + i``."""

@@ -208,9 +208,15 @@ async def test_the_run_service_starts_the_checks_as_it_looks(tmp_path: Path) -> 
     stores = Stores(
         projects, store, JobState(tmp_path, control=store.control), RunState(projects.control)
     )
-    core = Harness(cast(WorkerClient, object()), Role(ScriptedModel([]), "scripted"), stores=stores)
     checker = Checker()
-    service = RunService(core, figures=cast(FigureChecker, checker))
+    core = Harness(
+        cast(WorkerClient, object()),
+        Role(ScriptedModel([]), "scripted"),
+        stores=stores,
+        figures=cast(FigureChecker, checker),
+    )
+    service = RunService(core)
+    assert service.figures is core.figures  # one drain at a time, the service's or a run's
     try:
         store.create("p", name="n", title="T", text=f"# T\n\n{chart()}\n", author=AGENT,
                      session_id="s")  # fmt: skip
