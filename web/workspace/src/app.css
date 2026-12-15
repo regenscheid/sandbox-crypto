@@ -2400,6 +2400,11 @@ button.primary-button:hover:not(:disabled) {
   width: 260px;
   max-width: 100%;
 }
+/* A page drawn narrower in a session's pane: no title, its search taking what is left. */
+.page-head.compact input[type='search'] {
+  flex: 1 1 140px;
+  width: auto;
+}
 .segmented {
   display: flex;
   gap: 2px;
