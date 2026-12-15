@@ -102,7 +102,7 @@ for embedded subcomponents.
 | grpcio | Apache-2.0 | Policy middleware gRPC server |
 | protobuf | BSD-3-Clause | Policy middleware messages |
 | PyJWT | MIT | Policy middleware: verifies OpenShell extension tokens; workspace: verifies Authentik's forward-auth tokens against the provider's JWKS (D104) |
-| cryptography | Apache-2.0 OR BSD-3-Clause | Ed25519, RSA and EC verification for PyJWT; the launcher's Kubernetes Secret generation (`sandbox-science-kubernetes site`: the site's private CA and server certificates); the throwaway test CA of the test-support package (development only) |
+| cryptography | Apache-2.0 OR BSD-3-Clause | Ed25519, RSA and EC verification for PyJWT; the launcher's Kubernetes Secret generation (`sandbox-science-kubernetes site`: the site's private CA and server certificates); the managed credentials' sealing, ECDH P-256, HKDF-SHA-256 and AES-256-GCM (`contracts.sealing`, the contracts' optional `sealing` extra, which the launcher's dependency brings; [managed connectors](specs/managed-connectors-and-skills.md#m3-as-built)); the throwaway test CA of the test-support package (development only) |
 | cffi, pycparser | MIT-0; BSD-3-Clause | Required by cryptography. MIT-0 is MIT without the attribution condition |
 | aiohttp | Apache-2.0 AND MIT | HTTP servers and clients: the worker API, the harness's worker client, the workspace server, the package cache and the harness's MCP client |
 | aiohappyeyeballs, aiosignal, attrs, frozenlist, multidict, propcache, yarl, idna | PSF-2.0; Apache-2.0; MIT; Apache-2.0; Apache-2.0; Apache-2.0; Apache-2.0; BSD-3-Clause | Required by aiohttp |
