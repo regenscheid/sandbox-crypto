@@ -46,19 +46,23 @@ design, which the owner can reverse):
   and no Resume of that tree was refused for good. That Resume sends it, and the user's
   Send again and Discard refuse it, so that it is not answered twice.
 - `stops_research`: its work is unfinished, but the session's Resume would not continue it
-  now: that Resume continues a newer unfinished tree first, or a Resume of the tree was
-  refused for good. A Resume is refused for good, and the work it was refused for marked
-  so (its reason begins `unresumable:`), exactly when the next would be refused the same
-  way: the tree's recovery blueprint is lost; the saved attempt names no model alias, or
+  now: that Resume continues a newer unfinished tree first, or a Resume was refused for
+  good for the tree's root or for the work the item was offered to; a delegated child
+  refused for good does not count, since the Resume still claims the tree and continues
+  its root. A Resume is refused for good, and the work it was refused for marked so (its
+  reason begins `unresumable:`), exactly when the next would be refused the same way: the
+  tree's recovery blueprint is not found; the saved attempt names no model alias, or
   another than the session's now, or its legacy adapter history is ambiguous; or an
   effect of it that no adapter reconciles (a call of a tool that needs explicit
   reconciliation, an operation the worker does not know or lost, or a question,
-  delegation or resource decision with no durable record). A
-  Resume that a process loss interrupted, that the model service's outage stopped, or
-  that only automatic recovery may not start (a changed policy) is not refused for
-  good: the tree keeps its Resume. The user's Send again or Discard of such an item
-  stops that research first, in the same write, as the user's Stop stops a tree, so that
-  no later Resume asks the item again.
+  delegation or resource decision with no durable record). A Resume that a process loss
+  interrupted, that the model service's outage stopped, that a store error ended (a
+  blueprint the store was too busy or absent to read among them), or that only automatic
+  recovery may not start (a changed policy) is not refused for good: the tree keeps its
+  Resume. The user's Send again or Discard of such an item stops that research first, in
+  the same write, as the user's Stop stops a tree, so that no later Resume asks the item
+  again. It stops it for every item held for that research (each says which root,
+  `root`), and the chat names them beside the item: they then wait for the user too.
 - `send_again`: its work stopped, as a Stop leaves it, or no research work was offered
   it. The user's Send again or Discard; the session's Resume also sends these once no
   unfinished tree waits for one.
@@ -66,9 +70,20 @@ design, which the owner can reverse):
 Send again queues the message once more, as fresh input the run reads as the user's own
 words (not the redelivery notice, which is for resumed work); Discard refuses it
 (`discarded`). A work request sent again waits for a run, and starts one, as a new request
-does; a discarded one is offered to no run again, though it stays open in its thread. A
-message a response consumed is delivered by reconciliation, never sent again: Send
-again and Discard refuse it.
+does; a discarded one is offered to no run again, and no run answers it in its thread,
+which marks it discarded (`hold`). A held one is marked held there, and no run answers
+it but one it is offered to again. A message or request a response consumed is delivered
+by reconciliation, and by the chat's listing as it reads it, never sent again: Send again
+and Discard refuse it.
+
+Nothing settles input a live run may still answer (the coordinator's design). A work
+request is held only once the attempt it was offered to has ended: its outcome is
+saved, or its work is paused, blocked or stopped and no run of its tree holds the
+session's lease (`continuity/holds.py`, `ended`, `live`). While a run of its research
+holds that lease, a fresh run, a Resume's continuation or a run that waits for its
+delegated child, the request is not held, and the chat lists nothing for it. Send again
+and Discard refuse an item whose research holds the session's lease, as a stopped run
+does until it ends (409, `running`), and never stop research that holds it.
 
 Work states are running, waiting, paused, blocked, completed and stopped. A failed or
 limited attempt pauses work; a missing result blocks it. A completed parent has no
@@ -168,8 +183,14 @@ input waits for the user, a work request a stopped run was offered among it, and
 message is answered on its own; only the item's Send again, or the session's Resume once
 no unfinished tree waits for one, sends it. Stop releases nothing either: what the user
 wrote while the research waited for the model service, which waited for that research and
-which no run was offered, is held with it (`user_stop`), messages and work requests alike;
-a fresh message written otherwise stays queued. The recovery status
+which no run was offered, is held with it (`user_stop`), messages and work requests alike,
+a request the user sent again after an earlier Stop among them. A message the user wrote
+while a run worked, which that run had not taken, is not held: it stays queued, and a
+run of its own answers it after the Stop (the owner's decision of 2026-12-15). Stop also
+stops every unfinished tree whose latest Resume failed, for any cause but the user's own
+Stop, and the page offers Stop then, with **Stop this research** beside Resume, so that
+research a Resume cannot continue always has a way out (the coordinator's design). The
+recovery status
 (`RecoveryStatus.page`) carries `retry`, the automatic retry the root waits for between
 attempts (its cause, the attempts made, at most ten, and when the next may be queued),
 from the scheduler's own eligibility check (`AutoRecovery.pending`), and `unavailable`,
