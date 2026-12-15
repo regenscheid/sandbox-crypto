@@ -835,6 +835,10 @@ source_hosts = ["github.com"]
   workspace. Every fetch sandbox mounts it read-only at `/sandbox/.anchor`, as a connector
   mounts its anchor, so that OpenShell gives it no workspace claim; fetches are made one at a
   time, and a sandbox's deletion is confirmed before the next is made, so one claim serves.
+  It is read-write-once: a fetch whose Pod lands on another node than the last one's waits
+  for the claim to detach there, and a detach slower than the manager's `start_timeout`
+  fails that fetch, which is then asked again. Read-only-many would suit a claim that holds
+  nothing, if the class provisions one; that is not checked here.
   `site` gives `runtime-manager.json` its `fetches`: the profile's image, its Kata class and
   node labels with the fetches' requests and limits, the claim, and the pool ceiling and
   targets, which the manager's Secret already holds beside connector sandboxes. The manager's

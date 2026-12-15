@@ -958,7 +958,10 @@ the limits.
   allowed: it changes no record. The ask is an event `fetch` of the source, and its
   ending, or its first wait for the host, an event `fetched`, attributed to who asked, or
   to who cancelled it or removed its source; the source record's revision is unchanged by
-  either. Removing a source fails its open fetch. A fetch never moves a pin. The owner's
+  either. Removing a source fails its open fetch. The import checks, in its own
+  transaction, that its fetch is still open, so a cancel that lands while a pack is read
+  keeps no import, and the host's owner goes on with its other fetches. A fetch never
+  moves a pin. The owner's
   reasons lose their control characters. The import is recorded as made by who asked the
   fetch. The source record's own `state` stays `unknown`: `awaiting_source_host` is its
   fetch's state.
@@ -978,7 +981,8 @@ the limits.
 - **Fetch sandboxes** (`launcher/runtime_manager/fetches.py`, MC-36): with
   `runtime-manager.json`'s `fetches` (the image git runs in by digest, its Python, a Kata
   placement, a claim, the ceiling, the targets and the deployment's floor, the worker's
-  `admin_hosts` and `owner_addresses`), the manager reads control's open
+  `admin_hosts` and `owner_addresses`, read when the settings are), the manager reads
+  control's open
   fetches at each poll (`GET /managed/fetches`), and the helper policy in force through its
   worker client, checking its digest. A source not on an `https://` host the git rules
   list, or any while there is no helper policy, is reported `awaiting_source_host` and no
@@ -998,7 +1002,13 @@ the limits.
   the fetch rather than being made again; the line of the program's that the manager logs
   and reports loses its control and escape characters. A record whose
   deletion is not confirmed stays, and every poll deletes recorded sandboxes before it makes
-  another, so fetches wait behind one. Fetches are made one at a time. An unrecorded
+  another, so fetches wait behind one. Fetches are made one at a time. The claim is
+  read-write-once: when a fetch's Pod lands on another node than the last one's, the claim
+  must first detach there, and a slow detach can keep the new sandbox Provisioning past
+  `start_timeout` (300 s by default), which fails that fetch, to be asked again. The claim
+  holds nothing and is mounted read-only, so read-only-many would suit it, but whether the
+  usual replicated block classes (Longhorn's among them) provision an empty volume in that
+  mode is not checked here, so it stays read-write-once. An unrecorded
   `ss-fetch-` sandbox is not swept, since the record is written before the create. That
   OpenShell admits the labels, the claim and the narrowed policy under Kata, that the
   profile's image runs the fetch program, and that the middleware decides a fetch sandbox's
@@ -1024,7 +1034,15 @@ the limits.
   entry named with a `/` or nothing, a tree over 64 folders deep, more than 4 × 4,096 + 2
   objects, or more than 4 × 4,096 entries visited, trees and every revisit of a tree shared
   by several paths included (a few trees naming the next twice would otherwise make the walk
-  exponential), refuse it. Modes are read as git reads them (`040000` is a tree, `100664`
+  exponential), an entry's mode over 7 bytes or name over 255 bytes, both bounded before
+  either is sliced or decoded, or more than 16 Mi characters of paths built (every path
+  below a folder repeats its name), refuse it; and so does any other failure in reading the
+  result, which the check turns into its refusal rather than an error of control's. The
+  visits count what the walk reads, not what `from_git` lists: the top's own entries, the
+  siblings on the pack's path and the trees, as the fetch program's `ls-tree -r -t` counts
+  trees too; so a repository with over 16,384 entries at its top, along the pack's path or
+  under the pack's directory, trees included, is refused in Kubernetes, though `from_git`
+  on a host may import it. Modes are read as git reads them (`040000` is a tree, `100664`
   a file). The fetch then fails with the check's reason and keeps nothing (F11). A blob a
   tree names that the result leaves out is left out of the pack as "over 1 MiB, or withheld
   by its sandbox", which the check cannot tell apart, and the fetch's detail counts them
@@ -1045,8 +1063,11 @@ the limits.
   `skills import`'s is, and is not checked as a sandbox's is.
 - **The pass** (MC-39): with the source's `model_pass` and an owner's runner, the pass and
   the embeddings run after the import, within 100,000 tokens by an estimate (the catalog's
-  messages and the embedded texts at four bytes of UTF-8 a token, so text in other scripts
-  than Latin counts at its weight, and the whole answer); past it, `refused`. The pass's
+  messages and the embedded texts, ASCII at four bytes a token and every byte of any other
+  character as a token, since text no tokenizer has seen, such as rare characters, can cost
+  a token a byte; and the whole answer); past it, `refused`. The owner's crypto packs come
+  to 92,580 and 93,564 tokens by it (`crypto-analysis-skills` and its `-general` sibling, at
+  their default branches on 2026-12-15). The pass's
   call is made once: a fetch's budget counts it once, and the next fetch of the same commit,
   which keeps the import, runs a pass that failed again. Only the host's owner has a runner (the gateway, as `skills import`
   calls it, its calls for no project): control has no model connection for a fetch, so a
