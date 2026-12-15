@@ -20,6 +20,7 @@
     MAX_MESSAGE_BYTES,
     messageBytes,
     pendingMessages,
+    startedBy,
     sendMessage,
     startingText,
     type ChatView,
@@ -171,6 +172,9 @@
   );
   // Messages not yet in a run's transcript: queued, held or refused.
   const waiting = $derived(chat ? pendingMessages(chat.messages, chat.runs) : []);
+  // The messages the current run was started for go above it, the rest under it.
+  const before = $derived(chat ? startedBy(waiting, chat.runs.at(-1)) : []);
+  const after = $derived(waiting.filter((message) => !before.includes(message)));
   const held = $derived(waiting.some((message) => message.state === 'held'));
   const starting = $derived(chat ? startingText(chat, waiting) : null);
   const combined = $derived(attachmentMessage(draft.text, attachments));
@@ -376,7 +380,8 @@
           </p>
         </div>
       {/if}
-      {#each chat.runs as run (run.run)}
+      {#each chat.runs as run, index (run.run)}
+        {#if index === chat.runs.length - 1 && before.length}<ChatWaiting messages={before} />{/if}
         <ChatRun
           {run}
           {projectId}
@@ -395,7 +400,7 @@
           {showAgent}
         />
       {/each}
-      <ChatWaiting messages={waiting} {starting} sending={echo} />
+      <ChatWaiting messages={after} {starting} sending={echo} />
       <ChatRecovery {projectId} {sessionId} {held} busy={asking.busy} {closed} {resume} />
       {#if asking.error}<ErrorMessage error={asking.error} />{/if}
     {/if}

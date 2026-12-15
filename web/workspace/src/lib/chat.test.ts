@@ -21,6 +21,7 @@ import {
   messageState,
   PAGE,
   pendingMessages,
+  startedBy,
   placeQuestions,
   sendMessage,
   startingText,
@@ -707,6 +708,24 @@ describe('the transcript of a run', () => {
     expect(listed.map((item) => item.message_id)).toEqual(['m2', 'm3']);
     const held = { ...message(1, 'held', 'r1') };
     expect(pendingMessages([held], [run])).toEqual([held]); // a held one stays, with Resume
+  });
+
+  it('lists the messages a run was started for above it, the rest under it', () => {
+    const at = (time: string, number: number, state: ChatMessage['state'] = 'queued') => ({
+      ...message(number, state),
+      created_at: `2026-10-14T12:00:${time}Z`,
+    });
+    // The run started at 12:00:05, for the message written at 12:00:04.
+    const started = { ...event(1, 'started', { run_id: 'r2' }), at: '2026-10-14T12:00:05Z' };
+    const run = { run: 'r2', state: 'active' as const, events: [started] };
+    const waiting = [at('04', 1), at('07', 2), at('03', 3, 'held')];
+    expect(startedBy(waiting, run).map((item) => item.message_id)).toEqual(['m1']);
+    // A message written while it works steers it, and goes under its "Working" line.
+    expect(startedBy([at('07', 2)], run)).toEqual([]);
+    // An ended run keeps everything under it, as does one whose start is not read yet.
+    expect(startedBy(waiting, { ...run, state: 'ended' as const })).toEqual([]);
+    expect(startedBy(waiting, { ...run, events: [] })).toEqual([]);
+    expect(startedBy(waiting, undefined)).toEqual([]);
   });
 
   it('says what a queued message waits on only while the sandbox is being made', () => {

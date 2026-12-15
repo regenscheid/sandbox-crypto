@@ -876,6 +876,25 @@ export function pendingMessages(
 }
 
 /**
+ * The waiting messages that were written before `run` started, so that it was started for
+ * them: the chat lists them above that run rather than under its "Working" line, in the
+ * order things happened. Only queued ones, and only for a run still active: a held message
+ * stays under the run that left it. None when the run's start is not among its events read.
+ */
+export function startedBy(
+  waiting: readonly ChatMessage[],
+  run: WatchedRun | undefined,
+): ChatMessage[] {
+  if (run?.state !== 'active') return [];
+  const started = run.events.find((event) => event.kind === 'started')?.at;
+  if (started === undefined) return [];
+  const at = Date.parse(started);
+  return waiting.filter(
+    (message) => message.state === 'queued' && Date.parse(message.created_at) <= at,
+  );
+}
+
+/**
  * What a queued message waits on, when the server can say. A project's first run waits for
  * its sandbox to be made, a minute or more, with no run to show yet, so "Queued" alone would
  * look like nothing happened. Null when no message waits for a run, one holds the session, or
