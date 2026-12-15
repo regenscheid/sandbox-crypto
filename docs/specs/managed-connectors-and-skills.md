@@ -1730,8 +1730,9 @@ the browser, under these limits.
   everyone without an admin group, as M3 left the setting. Each builds `Actor(way="app",
   name, sub, admin)` from the session the guard found, never from the body, and goes
   through the operations the CLI uses (`ManagedRecords`, `fetches`, `pins`), in the
-  workspace's writer; the guard takes a write only with the server's own `Origin` and the
-  session's cookie (SameSite Strict). A body is read within 16 KiB, strictly
+  workspace's writer; the guard takes a write only with a session (its cookie, SameSite
+  Strict, or the Authentik token its outpost adds) and the server's own `Origin`, which is
+  the barrier against another site's page. A body is read within 16 KiB, strictly
   (`extra="forbid"`), and refused naming its fields and what is wrong with them, never
   what they held; a path's name that no record could have is refused before anything is
   read, with no event. The app sets a server's fields but its adopted provider and the
