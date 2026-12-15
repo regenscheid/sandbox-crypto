@@ -138,7 +138,8 @@ def entry(name: str, server: Server) -> dict[str, JsonValue]:
     elif server.auth == "none":
         auth = {"mode": "none"}
     elif server.auth == "bearer":
-        auth = {"mode": "bearer", "provider": provider}
+        ((header, key),) = server.headers.items()  # a bearer server names its one header
+        auth = {"mode": "bearer", "provider": provider, "header": header, "key": key}
     else:
         auth = {"mode": "oauth", "registration": "dcr", "refresh": "gateway", "provider": provider}
     return {

@@ -38,25 +38,31 @@ INTERACTIVE: Final = "interactive"
 """The owner of what the app and the CLI make, and of what is detached from a file."""
 
 NAME: Final = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
-"""A server's name: a policy server name, which is also a label value; and a file's label."""
+"""A file's label and a provider's name: a label value, as the policy's names are."""
+SERVER: Final = r"[a-z0-9](?:[a-z0-9-]{0,54}[a-z0-9])?"
+"""A server's name: a policy server name short enough that its provider, ``ss-mcp-<name>``,
+is a policy name too, so that the entry its approval needs is one the policy takes (MC-16)."""
 PROJECT: Final = r"[A-Za-z0-9](?:[A-Za-z0-9._-]{0,61}[A-Za-z0-9])?"
 """A connector project: a project ID that can label a sandbox."""
 SOURCE: Final = r"[a-z0-9-]{1,64}"
 """A skill source: its skills' source name (SK-3), ``builtin`` reserved."""
 NAMES: Final[dict[str, str]] = {
-    "server": NAME,
-    "credential": NAME,
+    "server": SERVER,
+    "credential": SERVER,
     "project": PROJECT,
-    "assignment": rf"{PROJECT}/{NAME}",
+    "assignment": rf"{PROJECT}/{SERVER}",
     "source": SOURCE,
 }
 """Each kind's names: a credential is named by its server, an assignment ``PROJECT/SERVER``."""
 
-ServerName = Annotated[str, StringConstraints(pattern=rf"^{NAME}$")]
+ServerName = Annotated[str, StringConstraints(pattern=rf"^{SERVER}$")]
 ProjectName = Annotated[str, StringConstraints(pattern=rf"^{PROJECT}$")]
 Label = Annotated[str, StringConstraints(pattern=rf"^{NAME}$")]
-HeaderName = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,128}$")]
-ProviderKey = Annotated[str, StringConstraints(pattern=r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")]
+ProviderName = Annotated[str, StringConstraints(pattern=rf"^{NAME}$")]
+HeaderName = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9-]{1,128}$")]
+"""A credential header's name as the policy's ``headers`` take it."""
+ProviderKey = Annotated[str, StringConstraints(pattern=r"^[A-Z][A-Z0-9_]{0,127}$")]
+"""A provider's key as the policy's placeholders name it (``${provider:NAME.KEY}``)."""
 About = Annotated[str, StringConstraints(max_length=200)]
 
 
@@ -139,11 +145,11 @@ class Server(Contract):
         default=(), max_length=32
     )
     """``oauth``'s scopes, if the record lists its own (MC-54)."""
-    provider: ServerName | None = None
+    provider: ProviderName | None = None
     """An adopted provider (MC-50); None for ``ss-mcp-<name>``."""
     about: About = ""
     index: bool = True
-    behind: dict[ServerName, Behind] = Field(default_factory=dict[str, Behind], max_length=32)
+    behind: dict[ProviderName, Behind] = Field(default_factory=dict[str, Behind], max_length=32)
 
     @model_validator(mode="after")
     def _mode(self) -> Self:

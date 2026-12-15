@@ -153,4 +153,8 @@ async def apply(
     if status == 0:
         return []
     said = text.strip().splitlines()[-1:] or ["no output"]
-    return [f"managed records: the config was not applied as the file launcher: {said[0]}"]
+    return [
+        f"error: managed records: the config was not applied as the file launcher: {said[0]}; "
+        "the connectors follow the records as they stand, so a connector project the config "
+        "names and the records do not gets no connector"
+    ]

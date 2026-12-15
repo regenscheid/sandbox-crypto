@@ -620,6 +620,83 @@ def test_each_server_a_connector_leaves_out_has_its_reason(tmp_path: Path) -> No
         assert (moved.servers, moved.left_out) == ({}, {SERVER: "awaiting_policy"}), headers
 
 
+KEYED = """apiVersion: sandbox-science/v0alpha1
+kind: ProjectPolicy
+metadata: {name: lattice}
+mcp:
+  servers:
+    keys:
+      url: https://keys.example.invalid/mcp
+      revision: "2025-11-25"
+      auth: {mode: bearer, provider: shared-access%s}
+      tools: {allow: ["*"]}
+"""
+"""A policy with a bearer server whose provider is a shared one: ``%s`` adds its header and
+key, or not."""
+
+
+def keyed(site: Path, policy: str, credentials: dict[str, str]) -> direct_mcp.DirectEgress:
+    from sandbox_science.policy import parse_policy
+
+    return direct_mcp.compile_connector_egress(
+        policy=parse_policy(policy),
+        ceiling=site / "pool-ceiling.yaml",
+        targets=site / "targets.yaml",
+        project="lattice",
+        servers={"keys": McpDirectServer(credentials=credentials)},
+        python="/opt/sandbox-science/bin/python",
+        providers={"keys": {"shared-access"}},
+        attachable=("shared-access",),
+    )
+
+
+def test_a_bearer_server_sends_only_the_header_and_key_its_policy_names(tmp_path: Path) -> None:
+    """Review of M2, finding 1 (MC-13, MC-21): a bearer policy names the header the token
+    goes in and the provider's key that holds it; a managed server's record that sends any
+    other header or key, such as another server's secret from the shared provider, is left
+    out, ``awaiting_policy``; one whose policy names no key approves no record's."""
+    site = direct_files(tmp_path)
+    named = KEYED % ", header: X-Api-Key, key: API_TOKEN"
+    served = keyed(site, named, {"x-api-key": "API_TOKEN"})
+    assert (list(served.servers), served.left_out) == (["keys"], {})
+    for credentials in (
+        {"Cookie": "CF_ACCESS_CLIENT_SECRET"},
+        {"X-Api-Key": "CF_ACCESS_CLIENT_SECRET"},
+        {"Authorization": "API_TOKEN"},
+        {"X-Api-Key": "API_TOKEN", "Cookie": "API_TOKEN"},
+    ):
+        moved = keyed(site, named, credentials)
+        assert (moved.servers, moved.left_out) == ({}, {"keys": "awaiting_policy"}), credentials
+    # A bearer policy of before, which names no key, approves no record's credential.
+    unnamed = keyed(site, KEYED % "", {"Authorization": "TOKEN"})
+    assert (unnamed.servers, unnamed.left_out) == ({}, {"keys": "awaiting_policy"})
+    assert any("credential headers and keys" in f.message for f in unnamed.findings)
+
+
+def test_a_server_whose_provider_its_owner_does_not_attach_is_left_out(tmp_path: Path) -> None:
+    """Review of M2, L4: the operator's providers gate what either owner attaches; a server
+    whose policy binds its own provider, which the operator's list lacks, is left out,
+    ``awaiting_credential``, never shown served without its provider."""
+    from sandbox_science.policy import parse_policy
+
+    site = direct_files(tmp_path)
+    found = direct_mcp.compile_connector_egress(
+        policy=parse_policy((ROOT / "examples/policy.yaml").read_text()),
+        ceiling=site / "pool-ceiling.yaml",
+        targets=site / "targets.yaml",
+        project="crypto",
+        servers={SERVER: McpDirectServer.model_validate(DIRECT["servers"][SERVER])},
+        python="/opt/sandbox-science/bin/python",
+        providers={SERVER: {SERVER}},
+        attachable=("another-provider",),
+    )
+    assert (found.servers, found.providers, found.left_out) == (
+        {},
+        (),
+        {SERVER: "awaiting_credential"},
+    )
+
+
 def test_a_connector_leaves_out_what_its_project_cannot_have_instead_of_refusing(
     tmp_path: Path,
 ) -> None:

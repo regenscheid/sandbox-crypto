@@ -415,7 +415,7 @@ def _manager_app(
     health: Callable[[web.Request], Awaitable[web.Response]],
     connectors: ConnectorCredentials | None = None,
     hub: ConnectorHub | None = None,
-    managed: Callable[[], View] | None = None,
+    managed: Callable[[], View | None] | None = None,
 ) -> web.Application:
     """The runtime manager's listener: health and credential issue, the runtime's and, on
     connector sandboxes, each connector project's and its unregister (CS-10), and the
@@ -480,6 +480,8 @@ def _manager_app(
             )
         if lifecycle.draining:
             return refused(503, "unavailable", "control service is draining")
+        if managed is not None and managed() is None:
+            return refused(503, "unavailable", "control has not read the managed records yet")
         try:
             issued = connectors.issue(
                 asked.request, asked.project, asked.servers, asked.left_out, asked.policy
@@ -518,7 +520,10 @@ def _manager_app(
         assert managed is not None  # noqa: S101 - routed only with connectors
         if isinstance(found := await body_of(request), web.Response):
             return found
-        return web.json_response(managed().served.model_dump(mode="json"))
+        if (now := managed()) is None:
+            # Never an empty set, which the manager would follow by retiring every connector.
+            return refused(503, "unavailable", "control has not read the managed records yet")
+        return web.json_response(now.served.model_dump(mode="json"))
 
     app.router.add_get("/health", health)
     app.router.add_post("/runtime/credentials", issue)
@@ -531,7 +536,7 @@ def _manager_app(
 
 
 def _connector_credentials(
-    settings: ControlSettings, managed: Callable[[], View]
+    settings: ControlSettings, managed: Callable[[], View | None]
 ) -> ConnectorCredentials | None:
     """Each connector project's token as control issues it to the runtime manager, for the
     projects of the deployment the managed records make connector projects (MC-27)."""
@@ -542,7 +547,7 @@ def _connector_credentials(
         settings.state_dir / CONNECTOR_JOURNAL,
         connectors.directory,
         settings.projects,
-        lambda project: managed().served.projects.get(project),
+        lambda project: found.served.projects.get(project) if (found := managed()) else None,
     )
 
 
@@ -569,7 +574,11 @@ def create_app(settings: ControlSettings) -> web.Application:
             issuer.start()
 
         app.on_startup.append(revoke_connectors)
-    hub = _connector_hub(app, settings) if settings.connectors is not None else None
+    hub = (
+        _connector_hub(app, settings, managed)
+        if settings.connectors is not None and managed is not None
+        else None
+    )
     canaries_read = (
         CanaryStore(ControlStore(control_path(settings.state_dir), readonly=True))
         if settings.connectors is not None and settings.connectors.canaries is not None
@@ -951,10 +960,20 @@ def create_app(settings: ControlSettings) -> web.Application:
                 text='expected {"server": "<name>"}, with "project" on connector sandboxes'
             ) from None
         direct = settings.direct
-        if hub is not None:
+        if hub is not None and managed is not None:
             project = asked.project
+            if (now := managed()) is None:
+                raise web.HTTPServiceUnavailable(text="the managed records are not read yet")
             registration = hub.registration(project) if project in hub.projects else None
-            if project is None or registration is None or asked.server not in registration.servers:
+            # What the records no longer give the project is not listed through its
+            # connector, whatever its registration still names (MC-26).
+            given = now.served.projects.get(project or "", ())
+            if (
+                project is None
+                or registration is None
+                or asked.server not in registration.servers
+                or asked.server not in given
+            ):
                 raise web.HTTPNotFound(text="not a server of that project's connector")
             async with checking.setdefault(project, asyncio.Lock()):
                 found = await hub.list_tools(project, asked.server)
@@ -977,6 +996,8 @@ def create_app(settings: ControlSettings) -> web.Application:
             raise web.HTTPNotFound()
         # The hub's state on its own loop; only the canaries' rows are read in a thread.
         now = managed()
+        if now is None:
+            raise web.HTTPServiceUnavailable(text="the managed records are not read yet")
         found = {
             project: connector
             for project, connector in hub.status().items()
@@ -1004,7 +1025,10 @@ def create_app(settings: ControlSettings) -> web.Application:
         if digest_file is None or managed is None:
             raise web.HTTPNotFound()
         bearer(request, digest_file)
-        return web.json_response(managed().served.model_dump(mode="json"))
+        if (now := managed()) is None:
+            # Never an empty set, which the launcher would follow by retiring every connector.
+            raise web.HTTPServiceUnavailable(text="the managed records are not read yet")
+        return web.json_response(now.served.model_dump(mode="json"))
 
     app.router.add_get("/health", service_health)
     app.router.add_get("/live", live)
@@ -1062,7 +1086,9 @@ def create_app(settings: ControlSettings) -> web.Application:
     return app
 
 
-def _connector_hub(app: web.Application, settings: ControlSettings) -> ConnectorHub:
+def _connector_hub(
+    app: web.Application, settings: ControlSettings, managed: Callable[[], View | None]
+) -> ConnectorHub:
     """The connectors' hub and listener (docs/specs/connector-sandboxes.md, CS-9): it lives
     as long as the service, beside every runtime connection, with a worker client of its
     own for the connectors' held calls and listing reports, and runs the connector
@@ -1099,7 +1125,9 @@ def _connector_hub(app: web.Application, settings: ControlSettings) -> Connector
         if connectors.canaries is not None:
             await asyncio.to_thread(control.initialize)
             canaries = asyncio.create_task(
-                _project_canaries(hub, CanaryStore(control), connectors.canaries, stop_canaries)
+                _project_canaries(
+                    hub, CanaryStore(control), connectors.canaries, stop_canaries, managed
+                )
             )
 
     async def stop(app: web.Application) -> None:
@@ -1125,22 +1153,27 @@ async def _project_canaries(
     store: CanaryStore,
     canaries: ConnectorCanaries,
     stop: asyncio.Event,
+    managed: Callable[[], View | None],
     clock: Clock = SYSTEM_CLOCK,
 ) -> None:
     """Each connector project's canaries, every ``interval``, the first once the connectors
-    have had ``CONNECTOR_WAIT`` to connect: each project's registered servers listed
-    through its own connector, recorded as that project's (CS-19)."""
+    have had ``CONNECTOR_WAIT`` to connect: each project's registered servers that the
+    records still give it listed through its own connector, recorded as that project's
+    (CS-19, MC-26); none while the records are not read."""
     if await wait_or_sleep(clock, stop, CONNECTOR_WAIT):
         return
     while not stop.is_set():
-        for project in sorted(hub.projects):
+        now = managed()
+        for project in sorted(hub.projects) if now is not None else ():
             registration = hub.registration(project)
-            if registration is None or not registration.servers:
+            given = now.served.projects.get(project, ()) if now is not None else ()
+            servers = tuple(s for s in registration.servers if s in given) if registration else ()
+            if not servers:
                 continue
             runner = CanaryRunner(
                 store,
                 ConnectorSource(hub, project),
-                registration.servers,
+                servers,
                 interval=canaries.interval,
                 project=project,
             )

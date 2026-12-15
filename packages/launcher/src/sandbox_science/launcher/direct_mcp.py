@@ -171,13 +171,16 @@ def compile_connector_egress(
     python: str,
     classifications: FenceClassifications | None = None,
     providers: Mapping[str, Collection[str]] | None = None,
+    attachable: Collection[str] | None = None,
 ) -> DirectEgress:
     """Compile a project's connector sandbox's MCP egress (docs/specs/connector-sandboxes.md,
     CS-4, CS-22): as the runtime's, from ``policy``, the project's revision in force, but a
     server the project's policy does not declare, names at another URL or binds to a
     provider ``providers`` does not give it, the floor or the pool ceiling rules out, or
     whose compiled native rules admit no tool name is left out for this project alone, with
-    a warning and its reason (``DirectEgress.left_out``), rather than refusing. The egress
+    a warning and its reason (``DirectEgress.left_out``), rather than refusing; so is one
+    whose provider is not of ``attachable``, the operator's, which its owner would not
+    attach (``awaiting_credential``). The egress
     may then serve no server at all, and its project gets no connector sandbox. A policy
     whose servers do not compile together (two on one endpoint, say) still raises
     LauncherError."""
@@ -197,7 +200,7 @@ def compile_connector_egress(
             kept[name] = server
     egress = _egress(
         policy, pool, middleware, project, kept, python, classifications,
-        leave_out=True, providers=providers,
+        leave_out=True, providers=providers, attachable=attachable,
     )  # fmt: skip
     return replace(
         egress,
@@ -233,6 +236,7 @@ def _egress(
     *,
     leave_out: bool = False,
     providers: Mapping[str, Collection[str]] | None = None,
+    attachable: Collection[str] | None = None,
 ) -> DirectEgress:
     """The egress to ``servers`` for ``project`` under ``loaded``; with ``leave_out`` a server
     that does not compile, whose rules admit no tool, or whose endpoint binds a provider
@@ -288,6 +292,15 @@ def _egress(
                 why = f"its policy binds the provider {binding.provider}, not the server's"
                 left.append(_left_out(project, name, why))
                 reasons[name] = "awaiting_policy"
+                continue
+            if (
+                attachable is not None
+                and binding is not None
+                and binding.provider not in attachable
+            ):
+                why = f"its provider {binding.provider} is not one its owner attaches"
+                left.append(_left_out(project, name, why))
+                reasons[name] = "awaiting_credential"
                 continue
             if accepted is not None and not _headers_agree(server, declared[name].auth):
                 why = "its policy does not name the server's credential headers and keys"
@@ -351,12 +364,14 @@ _PLACEHOLDER: Final = re.compile(r"\$\{provider:[a-z0-9-]+\.([A-Z][A-Z0-9_]*)\}"
 def _headers_agree(server: McpDirectServer, auth: McpAuth) -> bool:
     """Whether each credential header a managed server's record sends is one its policy
     names, with the same provider key (MC-13: the policy's ``auth`` names them): a record
-    never puts a placeholder in a header the operator did not approve. A ``bearer`` server
-    sends its one header, which the policy's provider binds."""
+    never puts a placeholder in a header, or a key in one, the operator did not approve. A
+    ``bearer`` policy names its one header and key (``BearerAuth.header``, ``key``), which
+    the record must send exactly; one that names no key approves no record's."""
     if not server.credentials:
         return True
     if isinstance(auth, BearerAuth):
-        return len(server.credentials) == 1
+        sent = {header.lower(): key for header, key in server.credentials.items()}
+        return auth.key is not None and sent == {auth.header.lower(): auth.key}
     if not isinstance(auth, HeadersAuth):
         return False
     named = {header.lower(): value for header, value in auth.headers.items()}

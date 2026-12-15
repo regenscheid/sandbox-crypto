@@ -18,11 +18,18 @@ an admin's change of the records, and a worker that answers each project's fence
 from __future__ import annotations
 
 import json
-from typing import Any
+from collections.abc import Sequence
+from typing import Any, cast
 
 import pytest
 
-from .test_connector_owner import bound_to
+from sandbox_science.contracts.classifications import RuntimeClassifications
+from sandbox_science.launcher.config import LauncherError
+from sandbox_science.launcher.runtime_manager.connectors import ConnectorSandboxes, Held
+from sandbox_science.launcher.runtime_manager.control import ControlError
+from sandbox_science.launcher.runtime_owner import Owned
+
+from .test_connector_owner import Worker, bound_to
 from .test_runtime_manager import Site, eventually, serving
 from .test_runtime_manager import site as site
 from .test_runtime_manager_connectors import (
@@ -144,8 +151,15 @@ async def test_a_server_its_policy_does_not_declare_waits_for_the_operators_revi
         )
 
         def served() -> bool:
+            # Its successor alone, running: the status the manager wrote last may still name
+            # its predecessor for a moment after the successor's token was issued.
             issues = site.control.connector_issues["lattice"]
-            return issues[-1].servers == (SERVER, PAPERS) and connected(site, "lattice")
+            names = of(site, "lattice")
+            return (
+                issues[-1].servers == (SERVER, PAPERS)
+                and names != [first]
+                and connected(site, "lattice")
+            )
 
         await eventually(served, describe="the server served after the operator's revision")
         assert site.control.left_out["lattice"] == {}
@@ -192,3 +206,115 @@ async def test_a_connector_project_waits_for_a_slot_until_one_frees(site: Site) 
         assert of(site, first) == []
         assert site.control.left_out[other] == {}
     assert no_claim_twice(site) == []
+
+
+async def test_an_older_answer_or_a_failed_read_of_the_records_changes_nothing(
+    site: Site,
+) -> None:
+    """Review of M2, finding 2: control's answer at an earlier revision than the manager
+    follows, such as an empty one, and an answer it refuses (404 here, 503 before control's
+    first read), change nothing; a newer answer naming no connector project retires them."""
+    site.set_fake(providers=[SERVER])
+    found = worker(site)
+    held = manager(site, found)
+    async with serving(held):
+        assert await site.ask(held, "bootstrap") is None
+        await eventually(lambda: connected(site, *PROJECTS), describe="the connectors")
+        names = {project: of(site, project) for project in PROJECTS}
+        reads = site.control.managed_reads
+        site.control.managed = {"revision": 0, "servers": {}, "projects": {}}
+        await eventually(lambda: site.control.managed_reads > reads + 3)
+        site.control.managed = None  # refused
+        await site.ticks(20)
+        assert {project: of(site, project) for project in PROJECTS} == names
+        assert connected(site, *PROJECTS)
+        site.control.managed = {"revision": 2, "servers": {}, "projects": {}}
+        await eventually(lambda: all(of(site, p) == [] for p in PROJECTS), describe="retired")
+
+
+class StrictWorker(Worker):
+    """The worker's route as it is: fence inputs that name no server are refused."""
+
+    def __init__(self, inner: Worker) -> None:
+        super().__init__(inner.policies, inner.store, inner.classifications)
+        self.asked: list[tuple[str, tuple[str, ...]]] = []
+
+    async def read(self, project: str, servers: Sequence[str]) -> RuntimeClassifications:
+        self.asked.append((project, tuple(servers)))
+        if not servers:
+            raise LauncherError("the worker refused GET /v1/runtime-classifications: 400")
+        return await super().read(project, servers)
+
+
+async def test_a_connector_project_left_with_no_server_loses_its_connector(site: Site) -> None:
+    """Review of M2, finding 3: once the records give crypto no server, the worker is not
+    asked for fence inputs naming none; crypto is fenced and its connector retired and
+    deleted, and status says why; given its server again, it gets a connector again."""
+    site.set_fake(providers=[SERVER])
+    found = StrictWorker(worker(site))
+    held = manager(site, found)
+    async with serving(held):
+        assert await site.ask(held, "bootstrap") is None
+        await eventually(lambda: connected(site, *PROJECTS), describe="the connectors")
+        (first,) = of(site, "crypto")
+        site.control.managed = managed({"crypto": [], "lattice": [SERVER, PAPERS]})
+        await eventually(lambda: of(site, "crypto") == [], describe="crypto's retired")
+        assert site.control.reading("crypto") == "down"
+        shown = site.status()["connectors"]["crypto"]
+        assert shown == "no connector: the managed records give its connector no server", shown
+        assert ("crypto", ()) not in found.asked
+        assert connected(site, "lattice")
+        site.control.managed = managed()
+        await eventually(lambda: connected(site, "crypto"), describe="crypto's again")
+        assert of(site, "crypto") != [first]
+
+
+def test_a_slot_a_project_the_settings_dropped_still_holds_is_given_to_none(
+    site: Site,
+) -> None:
+    """Review of M2, L1: a slot recorded for a project the settings no longer name, whose
+    sandbox may still mount its claim, is counted held; the next project is given another,
+    and no two projects one."""
+    settings = site.settings(**connector_settings(site))
+    sandboxes = ConnectorSandboxes(
+        settings, cli=cast(Any, None), env={}, control=cast(Any, None), api=cast(Any, None),
+        read=cast(Any, None),
+    )  # fmt: skip
+    for project in PROJECTS:
+        (site.root / "connectors" / project / "slot.json").unlink()
+    old = site.root / "connectors" / "dropped"
+    old.mkdir(mode=0o700)
+    (old / "slot.json").write_text(json.dumps({"slot": 0}))
+    assert sandboxes._free_slot() == 1
+    assert sandboxes._take_slot("crypto") == tuple(SLOTS[1])
+    assert sandboxes._take_slot("lattice") is None  # both held
+    (old / "slot.json").unlink()
+    assert sandboxes._take_slot("lattice") == tuple(SLOTS[0])
+
+
+async def test_a_dropped_projects_connector_stays_held_until_its_fence_is_made(
+    site: Site,
+) -> None:
+    """Review of M2, L2: when control does not take the fence of a project the records
+    dropped, its connector stays held, for the next poll to fence and retire, never
+    forgotten unfenced."""
+
+    class Refusing:
+        def unregister_connector(self, request: str, project: str) -> None:
+            raise ControlError("control answered the connector unregister with HTTP 503")
+
+    settings = site.settings(**connector_settings(site))
+    sandboxes = ConnectorSandboxes(
+        settings, cli=cast(Any, None), env={}, control=cast(Any, Refusing()),
+        api=cast(Any, None), read=cast(Any, None),
+    )  # fmt: skip
+    sandboxes.fence_allowed = lambda: None
+    held = Held(
+        cast(Any, None), SLOTS[0][0], (SERVER,), "{}", Owned("ss-conn-0123456789", "id"),
+        site.root / "record.json",
+    )  # fmt: skip
+    sandboxes.held["crypto"] = held
+    with pytest.raises(ControlError):
+        await sandboxes._drop("crypto", "the managed records make it no connector project")
+    assert sandboxes.held["crypto"] is held
+    assert not sandboxes.retiring

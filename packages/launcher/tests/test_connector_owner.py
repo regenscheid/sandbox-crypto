@@ -1720,3 +1720,97 @@ async def test_past_its_bound_a_connector_project_waits_for_a_place(sites: Sites
         await eventually(lambda: other in owner.held, timeout=60, describe="the other's")
         assert site.registered(other)["servers"]
         assert first not in owner.held
+
+
+async def test_an_older_answer_or_a_failed_read_of_the_records_changes_nothing(
+    sites: Sites,
+) -> None:
+    """Review of M2, finding 2: control's answer at an earlier revision than the owner
+    follows, such as an empty one before control's first read of the records, and a read
+    that fails, change nothing; a newer answer that names no connector project retires
+    them all."""
+    site = sites()
+    owner = site.owner(poll=0.05, drain=0.3)
+    await owner.start()
+    held = {project: owner.held[project].owned.name for project in owner.held}
+    assert set(held) == set(PROJECTS)
+    async with keeping(site, owner):
+        site.managed = ManagedConnectors(revision=0, servers={}, projects={})
+        await eventually(lambda: any("before 1, which the owner follows" in line
+                                     for line in site.said), timeout=30)  # fmt: skip
+        failing = site.records
+
+        async def unread() -> ManagedConnectors:
+            raise LauncherError("control did not answer the managed connectors: refused")
+
+        owner.read_records = unread
+        await eventually(lambda: any("refused; the last read stands" in line
+                                     for line in site.said), timeout=30)  # fmt: skip
+        await asyncio.sleep(0.5)  # ten more polls
+        assert {project: owner.held[project].owned.name for project in owner.held} == held
+        assert all(name in site.sandboxes() for name in held.values())
+        owner.read_records = failing
+        site.managed = ManagedConnectors(revision=2, servers={}, projects={})
+        await eventually(lambda: not owner.held, timeout=60)
+        await eventually(lambda: all(n not in site.sandboxes() for n in held.values()), timeout=60)
+
+
+async def test_a_connector_project_left_with_no_server_loses_its_connector(
+    sites: Sites,
+) -> None:
+    """Review of M2, finding 3: once the records give crypto no server (its last assignment
+    removed, or its server held back), the worker is not asked for fence inputs naming
+    none, which it refuses; crypto's connector is fenced and retired, so that nothing calls
+    the server through it, and its runs are told no server is named. Given one again, it is
+    made again."""
+    site = sites()
+    asked: list[tuple[str, tuple[str, ...]]] = []
+    real = site.worker.read
+
+    async def worker_read(project: str, servers: Sequence[str]) -> RuntimeClassifications:
+        asked.append((project, tuple(servers)))
+        if not servers:  # as the worker's route refuses it
+            raise LauncherError("the worker refused GET /v1/runtime-classifications: 400")
+        return await real(project, servers)
+
+    site.worker.read = worker_read
+    owner = site.owner(poll=0.05, drain=0.3)
+    await owner.start()
+    first = owner.held["crypto"].owned.name
+    async with keeping(site, owner):
+        projects = {**site.managed.projects, "crypto": ()}
+        site.managed = site.managed.model_copy(update={"projects": projects, "revision": 2})
+        await eventually(lambda: first not in site.sandboxes(), timeout=60)
+        assert "crypto" not in owner.held
+        assert site.registered("crypto") == {}
+        assert ("crypto", {}) in site.fenced
+        assert site.told("crypto") == {"offered": False, "reason": "not_configured"}
+        assert connectors.states(site.config, site.layout)["crypto"] == (
+            f"no connector: {connectors.NO_SERVER}"
+        )
+        assert ("crypto", ()) not in asked
+        site.managed = site.managed.model_copy(
+            update={"projects": {**projects, "crypto": (SERVER,)}, "revision": 3}
+        )
+        await eventually(lambda: "crypto" in owner.held, timeout=60)
+        assert owner.held["crypto"].owned.name != first
+
+
+async def test_a_revision_that_does_not_compile_holds_no_place(sites: Sites) -> None:
+    """Review of M2, L3: with one place, crypto holds it and lattice waits; once crypto's
+    revision does not compile, crypto holds no connector and so no place, and lattice's
+    connector is made."""
+    site = sites()
+    owner = site.owner(poll=0.05, drain=0.3)
+    owner.max = 1
+    site.worker.policies["lattice"] = bound_to(SERVER).encode()
+    site.managed = site.managed.model_copy(
+        update={"projects": {"crypto": (SERVER,), "lattice": (SERVER,)}}
+    )
+    await owner.start()
+    (first,) = owner.held
+    (other,) = [project for project in PROJECTS if project != first]
+    async with keeping(site, owner):
+        site.worker.policies[first] = NO_COMPILE
+        await eventually(lambda: other in owner.held, timeout=60, describe="the other's")
+        assert first not in owner.placed

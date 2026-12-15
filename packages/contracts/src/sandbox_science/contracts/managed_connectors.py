@@ -40,7 +40,9 @@ applied, an ``oauth`` server not connected); ``awaiting_slot``, the project wait
 connector's place (MC-28); ``not_in_policy``, anything else that leaves it out, such as a
 policy that admits none of its tools."""
 
-ServerName = Annotated[str, StringConstraints(pattern=r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")]
+ServerName = Annotated[str, StringConstraints(pattern=r"^[a-z0-9](?:[a-z0-9-]{0,54}[a-z0-9])?$")]
+"""A managed server's name, short enough that ``ss-mcp-<name>`` is a provider's."""
+ProviderName = Annotated[str, StringConstraints(pattern=r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")]
 
 
 class ConnectorServer(Contract):
@@ -50,10 +52,10 @@ class ConnectorServer(Contract):
 
     url: Annotated[str, StringConstraints(pattern=r"^https?://[\x21-\x7e]{1,2040}$")] | None = None
     headers: dict[
-        Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,128}$")],
-        Annotated[str, StringConstraints(pattern=r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")],
+        Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9-]{1,128}$")],
+        Annotated[str, StringConstraints(pattern=r"^[A-Z][A-Z0-9_]{0,127}$")],
     ] = Field(default_factory=dict[str, str], max_length=16)
-    provider: ServerName | None = None
+    provider: ProviderName | None = None
 
     def providers(self, name: str, configured: tuple[str, ...]) -> frozenset[str]:
         """The providers a project's policy may bind this server's headers to (MC-13): its

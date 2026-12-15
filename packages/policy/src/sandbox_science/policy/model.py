@@ -441,10 +441,15 @@ class OAuthAuth(StrictModel):
 
 
 class BearerAuth(StrictModel):
-    """A bearer token held by an OpenShell provider."""
+    """A bearer token held by an OpenShell provider. ``header`` and ``key`` name the header
+    the token goes in and the provider's key that holds it: a server added through the
+    managed records sends exactly those, and one whose policy names no ``key`` is not
+    served (docs/specs/managed-connectors-and-skills.md, MC-13, MC-24)."""
 
     mode: Literal["bearer"]
     provider: Name
+    header: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9-]{1,128}$")] = "Authorization"
+    key: Annotated[str, StringConstraints(pattern=r"^[A-Z][A-Z0-9_]{0,127}$")] | None = None
 
 
 _PLACEHOLDER_RE: Final = re.compile(

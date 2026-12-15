@@ -33,7 +33,7 @@ from sandbox_science.contracts import SYSTEM_CLOCK, Clock
 from sandbox_science.orchestrator.connectors import ToolClassSource
 from sandbox_science.orchestrator.control import ControlError, ControlStore
 from sandbox_science.orchestrator.harness import McpOffer
-from sandbox_science.orchestrator.managed.connectors import EMPTY, View, view
+from sandbox_science.orchestrator.managed.connectors import View, view
 
 from .connector_calls import ConnectorMcpClient
 from .connector_hub import ConnectorHub
@@ -48,6 +48,9 @@ LEFT_OUT: Final = {"offered": False, "reason": "policy"}
 out (CS-22)."""
 AWAITING_SLOT: Final = {"offered": False, "reason": "awaiting_slot"}
 """What they say when its project's connector waits for a place (MC-28)."""
+UNREAD: Final = {"offered": False, "reason": "records_unread"}
+"""What they say while control has not read the managed records since its start: no run
+is offered a connector it cannot tell is still the project's."""
 FRESH: Final = 1.0
 """Seconds a read of the managed records answers for: a run's start reads them several
 times."""
@@ -57,8 +60,9 @@ _log = logging.getLogger(__name__)
 
 class ManagedSource:
     """The managed connectors in control's store (``managed.connectors.view``), read again
-    at most every ``fresh`` seconds; a read that fails keeps the last one, and before any
-    is read, nothing is given."""
+    at most every ``fresh`` seconds; a read that fails keeps the last one. Before the first
+    good read it answers None, never an empty set, which the owners would take as every
+    connector project gone: the routes answer 503 and runs are offered nothing."""
 
     def __init__(
         self,
@@ -70,22 +74,26 @@ class ManagedSource:
     ) -> None:
         self.control, self.deployment = control, frozenset(deployment)
         self.fresh, self.clock = fresh, clock
-        self._view: View = EMPTY
+        self._view: View | None = None
         self._at = -math.inf
         self._failing: str | None = None
 
-    def __call__(self) -> View:
+    def __call__(self) -> View | None:
         if self.clock.monotonic() - self._at < self.fresh:
             return self._view
         try:
             found = view(self.control, self.deployment)
-        except (ControlError, sqlite3.Error) as exc:
+        except (ControlError, sqlite3.Error, ValueError) as exc:
+            # One record that cannot be read fails the whole read: dropping it would retire
+            # whatever it served, unasked.
             why = str(exc)[:200]
             if why != self._failing:
-                _log.warning("the managed connectors cannot be read, the last read stands: %s", why)
+                stands = "the last read stands" if self._view is not None else "none is given"
+                _log.error("the managed connectors cannot be read, %s: %s", stands, why)
             self._failing = why
             return self._view
-        if found.outside != self._view.outside and found.outside:
+        last = self._view.outside if self._view is not None else ()
+        if found.outside != last and found.outside:
             _log.warning(
                 "the managed records name connector projects that are not the deployment's, "
                 "left out (MC-27): %s",
@@ -101,28 +109,32 @@ class ConnectorAccess:
 
     loops: HostLoops
     hub: ConnectorHub
-    managed: Callable[[], View]
-    """The managed connectors now (``ManagedSource``)."""
+    managed: Callable[[], View | None]
+    """The managed connectors now (``ManagedSource``); None before control read them."""
     classes: Callable[[str], ToolClassSource] | None = None
     """Each project's source of its listed tools' classes (DA-7), on the trusted side."""
 
     @property
     def servers(self) -> tuple[str, ...]:
         """The deployment's servers, of which each project is offered those it gets."""
-        return tuple(sorted(self.managed().servers))
+        found = self.managed()
+        return tuple(sorted(found.servers)) if found is not None else ()
 
     @property
     def about(self) -> Mapping[str, str]:
-        return self.managed().about
+        found = self.managed()
+        return found.about if found is not None else {}
 
     @property
     def shown(self) -> tuple[str, ...] | None:
-        return self.managed().shown
+        found = self.managed()
+        return found.shown if found is not None else None
 
     def served(self, project: str) -> tuple[str, ...] | None:
         """The servers a run of ``project`` is offered, or None when it gets none: those the
         records give its owner, narrowed to the ones its registration names, if it has one."""
-        named = self.managed().served.projects.get(project)
+        found = self.managed()
+        named = found.served.projects.get(project) if found is not None else None
         if named is None or project not in self.hub.projects:
             return None
         registration = self.hub.registration(project)
@@ -149,11 +161,15 @@ class ConnectorAccess:
     def withheld(self, project: str) -> dict[str, object] | None:
         if self.served(project) is not None:
             return None
+        if self.managed() is None:
+            return dict(UNREAD)
         if self._unnamed(project):
             return dict(NOT_CONFIGURED)
         return dict(AWAITING_SLOT if self._waiting(project) else LEFT_OUT)
 
     def why(self, project: str) -> str:
+        if self.managed() is None:
+            return "control has not read the managed records since its start"
         if self._unnamed(project):
             return f"no connector server is named for project {project}"
         if self._waiting(project):
@@ -162,7 +178,9 @@ class ConnectorAccess:
 
     def _unnamed(self, project: str) -> bool:
         """Whether the records assign ``project``'s connector no server its owner is given."""
-        return project not in self.hub.projects or not self.managed().served.projects.get(project)
+        found = self.managed()
+        named = found.served.projects.get(project) if found is not None else None
+        return project not in self.hub.projects or not named
 
     def _waiting(self, project: str) -> bool:
         registration = self.hub.registration(project) if project in self.hub.projects else None

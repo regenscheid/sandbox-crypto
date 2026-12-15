@@ -893,9 +893,9 @@ def test_control_issues_connector_tokens_through_the_manager_listener_alone(
         )
 
 
-MANY_SERVERS = tuple(f"server-{index:02d}-" + "x" * 50 for index in range(20))
-"""Twenty servers of 60 characters: within the config's bounds (64 servers, names of up to
-63 characters), and past the runtime's route's byte bound once named in one request."""
+MANY_SERVERS = tuple(f"server-{index:02d}-" + "x" * 46 for index in range(20))
+"""Twenty servers of 56 characters: within the records' bounds (64 servers, names of up to
+56 characters), and past the runtime's route's byte bound once named in one request."""
 
 
 async def test_a_project_with_many_servers_gets_its_connector_token(

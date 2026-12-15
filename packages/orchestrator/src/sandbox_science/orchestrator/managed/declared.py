@@ -59,6 +59,11 @@ GENERATED: Final = frozenset({"launcher", "site"})
 """The labels of the files the launcher and the site generator write from today's
 configuration, which take what the control store's migration made from it (MC-50)."""
 _ORDER: Final[tuple[Kind, ...]] = ("server", "credential", "project", "assignment", "source")
+UNAPPLIED: Final = (
+    "the connectors follow the records as they stand, so a connector project the file names "
+    "and the records do not loses its connector at the owners' next poll"
+)
+"""What a refused apply of the site's or the launcher's file means (MC-25, MC-50)."""
 NO_SEALING: Final = (
     "credential_file is sealed to the registrar's public key (MC-9, MC-19), which this "
     "version does not have yet: until it does, the operator registers the provider "
@@ -271,10 +276,12 @@ def apply_at_start(state_dir: Path, path: Path) -> Plan | None:
         found, digest = load(path)
         made = apply(store.ManagedRecords(control), found, digest, by="control at its start")
     except ControlError as error:
-        _log.warning("managed records: %s was not applied: %s", path, error.message)
+        _log.error("managed records: %s was not applied: %s; %s", path, error.message, UNAPPLIED)
         return None
     except sqlite3.Error as error:
-        _log.warning("managed records: %s was not applied: the control store: %s", path, error)
+        _log.error(
+            "managed records: %s was not applied: the control store: %s; %s", path, error, UNAPPLIED
+        )
         return None
     finally:
         control.close()

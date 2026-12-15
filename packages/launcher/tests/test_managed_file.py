@@ -214,15 +214,18 @@ class _Harness:
 
 
 def test_up_says_when_the_file_is_refused_and_goes_on(make_config):
-    """MC-50: nothing reads the records yet, so ``up`` says what was refused and starts."""
+    """MC-50: ``up`` says what was refused, loudly, and what it means now that the
+    connectors follow the records (MC-25), and starts."""
     config = load_config(make_config())
     layout = Layout(config.state_dir)
     layout.make()
     refused = _Harness(1)
     said = asyncio.run(managed_file.apply(config, layout, cast(Any, refused), {}))
     assert said == [
-        "managed records: the config was not applied as the file launcher: "
-        "error: conflict: the file cannot be applied: server papers"
+        "error: managed records: the config was not applied as the file launcher: "
+        "error: conflict: the file cannot be applied: server papers; the connectors follow "
+        "the records as they stand, so a connector project the config names and the records "
+        "do not gets no connector"
     ]
     written = Path(refused.argv[3])
     assert refused.argv[1:3] == ["managed", "apply"]

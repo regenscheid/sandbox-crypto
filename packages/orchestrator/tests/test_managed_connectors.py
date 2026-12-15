@@ -19,12 +19,13 @@ import aiohttp
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
+from pydantic import TypeAdapter, ValidationError
 
 from sandbox_science.contracts.managed_connectors import ManagedConnectors
 from sandbox_science.orchestrator.confinement.connector_access import ConnectorAccess, ManagedSource
-from sandbox_science.orchestrator.confinement.connector_hub import ConnectorHub
+from sandbox_science.orchestrator.confinement.connector_hub import Approved, ConnectorHub
 from sandbox_science.orchestrator.confinement.server import ConnectorAccessSettings, create_app
-from sandbox_science.orchestrator.control import ControlStore
+from sandbox_science.orchestrator.control import ControlError, ControlStore
 from sandbox_science.orchestrator.control.store import store_path
 from sandbox_science.orchestrator.managed import (
     Assignment,
@@ -34,6 +35,7 @@ from sandbox_science.orchestrator.managed import (
     Server,
 )
 from sandbox_science.orchestrator.managed.connectors import entry, view
+from sandbox_science.policy.model import McpAuth
 from sandbox_science.testing import FakeClock
 
 from .managed_support import OPERATOR, assign
@@ -110,7 +112,12 @@ def test_the_policy_entry_a_server_needs_names_its_provider(tmp_path: Path) -> N
         },
     }
     keyed = entry("keys", Server(auth="bearer", headers={"Authorization": "KEY"}))
-    assert keyed["auth"] == {"mode": "bearer", "provider": "ss-mcp-keys"}
+    assert keyed["auth"] == {
+        "mode": "bearer",
+        "provider": "ss-mcp-keys",
+        "header": "Authorization",
+        "key": "KEY",
+    }
     assert entry("signed", Server(auth="oauth"))["auth"] == {
         "mode": "oauth",
         "registration": "dcr",
@@ -119,19 +126,106 @@ def test_the_policy_entry_a_server_needs_names_its_provider(tmp_path: Path) -> N
     }
 
 
-def test_a_read_that_fails_keeps_the_last_one(tmp_path: Path) -> None:
-    """A read of the records that fails changes nothing a run sees: the last read stands,
-    and before any, nothing is given."""
+def test_a_read_that_fails_keeps_the_last_one_and_before_any_gives_none(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A read of the records that fails changes nothing a run sees: the last read stands.
+    Before the first good read there is none, never an empty set, which the owners would
+    follow by retiring every connector; and one stored record that cannot be read fails the
+    whole read, loudly, rather than dropping what it gives."""
     state = tmp_path / "state"
     assign(state, {"crypto": ("papers",)})
+    good = store_path(state).read_bytes()
+    store_path(state).write_bytes(b"not a database")
     clock = FakeClock()
     control = ControlStore(store_path(state))
     source = ManagedSource(control, ("crypto",), clock=clock)
-    assert source().served.projects == {"crypto": ("papers",)}
+    assert source() is None
     control.close()
-    store_path(state).write_bytes(b"not a database")
+    store_path(state).write_bytes(good)
+    control = ControlStore(store_path(state))
+    source = ManagedSource(control, ("crypto",), clock=clock)
+    found = source()
+    assert found is not None
+    assert found.served.projects == {"crypto": ("papers",)}
+    with control.write() as tx:  # one record that no longer parses
+        tx.sql.execute("DROP TRIGGER managed_records_forward")
+        tx.sql.execute(
+            'UPDATE managed_records SET body=\'{"auth": "none", "stray": 1}\' WHERE kind=\'server\''
+        )
     clock.advance(5)
-    assert source().served.projects == {"crypto": ("papers",)}
+    caplog.set_level(logging.ERROR)
+    again = source()
+    assert again is not None
+    assert again.served.projects == {"crypto": ("papers",)}
+    assert any("the last read stands" in r.getMessage() for r in caplog.records)
+    control.close()
+
+
+async def test_until_control_reads_the_records_it_gives_nothing_of_them(
+    tmp_path: Path, unused_tcp_port_factory: Callable[[], int]
+) -> None:
+    """Review of M2, finding 2: while control has not read the records since its start,
+    both routes the owners read answer 503, never an empty set; the manager's token issue
+    and the status answer 503 too; and a run is offered no connector, told why."""
+    port, listen = unused_tcp_port_factory(), unused_tcp_port_factory()
+    state = tmp_path / "state"
+    assign(state, {"crypto": ("research",)}, {"research": ACCESS})
+    fence = private(tmp_path / "fence.sha256", hashlib.sha256(LAUNCHER.encode()).hexdigest())
+    check = private(tmp_path / "check.sha256", hashlib.sha256(LAUNCHER.encode()).hexdigest())
+    worker = web.Application()
+    worker.router.add_get("/v1/ready", worker_ready)
+    async with TestServer(worker) as backend:
+        settings = configured(
+            tmp_path,
+            str(backend.make_url("")),
+            port,
+            projects=("crypto",),
+            check_token_sha256_file=check,
+            connectors=ConnectorAccessSettings(
+                listen=f"127.0.0.1:{listen}", directory=tmp_path / "memory", issued=True
+            ),
+        )
+        app = create_app(settings)
+        async with TestServer(app) as control, aiohttp.ClientSession() as http:
+            store_path(state).write_bytes(b"not a database")  # before control's first read
+            manager = {"Authorization": "Bearer " + MANAGER}
+            async with http.get(
+                f"http://127.0.0.1:{port}/managed/connectors", headers=manager
+            ) as refused:
+                assert refused.status == 503
+            issue = {"request": FIRST, "project": "crypto", "servers": ["research"]}
+            async with http.post(
+                f"http://127.0.0.1:{port}/connectors/credentials", json=issue, headers=manager
+            ) as refused:
+                assert refused.status == 503
+            status = str(control.make_url("/mcp-status"))
+            async with http.get(status, headers={"Authorization": "Bearer " + LAUNCHER}) as no:
+                assert no.status == 503
+    host = configured(
+        tmp_path,
+        "http://127.0.0.1:9",
+        unused_tcp_port_factory(),
+        projects=("crypto",),
+        manager_token_sha256_file=None,
+        fence_token_sha256_file=fence,
+        connectors=ConnectorAccessSettings(
+            listen=f"127.0.0.1:{unused_tcp_port_factory()}", directory=tmp_path / "connectors"
+        ),
+    )
+    async with TestServer(create_app(host)) as control, aiohttp.ClientSession() as http:
+        own = str(control.make_url("/managed/connectors"))
+        async with http.get(own, headers={"Authorization": "Bearer " + LAUNCHER}) as refused:
+            assert refused.status == 503
+    path = tmp_path / "crypto.json"
+    path.write_text(json.dumps({"token_sha256": "0" * 64, "servers": ["research"]}))
+    path.chmod(0o600)
+    access = ConnectorAccess(
+        cast(Any, None), ConnectorHub({"crypto": path}, image_revision="r"), lambda: None
+    )
+    assert (access.offer("crypto"), access.servers, access.about) == (None, (), {})
+    assert access.withheld("crypto") == {"offered": False, "reason": "records_unread"}
+    assert "not read the managed records" in access.why("crypto")
 
 
 def test_a_run_is_offered_only_what_the_records_still_assign(tmp_path: Path) -> None:
@@ -164,28 +258,46 @@ def test_a_run_is_offered_only_what_the_records_still_assign(tmp_path: Path) -> 
 def test_control_observes_an_approval_in_the_owners_registration(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """F6's control side and MC-43: a server the owner left out awaiting its policy, served
-    in its next registration after the operator's ``policy add``, is said as observed, with
-    the revision, once."""
+    """F6's control side and MC-43: a server the owner left out awaiting its policy or the
+    ceiling, served in its next registration after the operator's approval, is said as an
+    approval observed, with the revision, once, in a line of its own kind, through the seam
+    a store event will use; one served once a slot freed, or left out by its rules, is no
+    approval of the operator's and is not said."""
     path = tmp_path / "crypto.json"
-    hub = ConnectorHub({"crypto": path}, image_revision="r")
+    seen: list[Approved] = []
+    hub = ConnectorHub({"crypto": path}, image_revision="r", approved=seen.append)
+    said = ConnectorHub({"crypto": path}, image_revision="r")
 
     def registered(found: dict[str, object]) -> None:
         path.write_text(json.dumps({"token_sha256": "0" * 64, **found}))
         path.chmod(0o600)
 
-    registered({"servers": ["papers"], "left_out": {"web": "awaiting_policy"}})
+    left = {
+        "web": "awaiting_policy",
+        "wiki": "awaiting_ceiling",
+        "docs": "awaiting_slot",
+        "closed": "not_in_policy",
+    }
+    registered({"servers": ["papers"], "left_out": left})
     assert hub.registration("crypto") is not None
+    assert said.registration("crypto") is not None
     caplog.set_level(logging.INFO)
     revision = "sha256:" + "2" * 64
-    registered({"servers": ["papers", "web"], "policy": revision})
+    registered({"servers": ["closed", "docs", "papers", "web", "wiki"], "policy": revision})
     for _ in range(3):
         hub.registration("crypto")
-    said = [r.getMessage() for r in caplog.records if "observed" in r.getMessage()]
-    assert said == [
-        f"managed change: observed crypto/web served under the policy revision {revision}, "
-        "awaiting_policy before"
+        said.registration("crypto")
+    assert seen == [
+        Approved("crypto", "web", revision, "awaiting_policy"),
+        Approved("crypto", "wiki", revision, "awaiting_ceiling"),
     ]
+    lines = [r.getMessage() for r in caplog.records if "observed" in r.getMessage()]
+    assert lines == [
+        f"managed approval observed: crypto/{server} served under the policy revision "
+        f"{revision}, {before} before"
+        for server, before in (("web", "awaiting_policy"), ("wiki", "awaiting_ceiling"))
+    ]
+    assert not any(r.getMessage().startswith("managed change:") for r in caplog.records)
 
 
 async def test_the_owners_read_the_managed_connectors_each_with_its_own_token(
@@ -254,3 +366,29 @@ async def test_the_owners_read_the_managed_connectors_each_with_its_own_token(
                 "crypto": ("research",)
             }
             assert "test-secret" not in await ok.text()
+
+
+def test_a_record_whose_approval_the_policy_could_not_take_is_refused(tmp_path: Path) -> None:
+    """Review of M2, L5 (MC-16): the records take a server's name, its credential headers
+    and its provider keys only as the policy does, so that the entry an approval needs is
+    always one the policy takes: a name past 56 characters (``ss-mcp-<name>``), a
+    lowercase or ``_``-led key, a header with ``_`` or ``.``, are refused when written."""
+    records = records_of(tmp_path / "state")
+    longest = "a" * 56
+    records.add(OPERATOR, "server", longest, Server())
+    with pytest.raises(ControlError) as refused:
+        records.add(OPERATOR, "server", "a" * 57, Server())
+    assert refused.value.kind == "invalid_request"
+    for headers in ({"X-Api-Key": "api_key"}, {"X-Api-Key": "_KEY"}, {"X_Api_Key": "KEY"},
+                    {"X.Api.Key": "KEY"}):  # fmt: skip
+        with pytest.raises(ValidationError):
+            Server(auth="headers", headers=headers)
+    auth: TypeAdapter[McpAuth] = TypeAdapter(McpAuth)
+    for server in (
+        Server(auth="headers", headers={"X-Api-Key": "API_KEY"}),
+        Server(auth="bearer", headers={"Authorization": "TOKEN"}),
+        Server(auth="oauth"),
+        Server(),
+    ):
+        auth.validate_python(entry(longest, server)["auth"])
+    records.control.close()

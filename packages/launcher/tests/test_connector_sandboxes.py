@@ -170,8 +170,9 @@ def test_up_gives_each_project_a_connector_sandbox_and_the_runtime_no_mcp_egress
     for name, project, servers in named:
         found = registered(layout, project)
         assert found["servers"] == servers
-        # Control reads the token's digest alone; the connector holds the token.
-        assert set(found) == {"token_sha256", "servers"}
+        # Control reads the token's digest alone, beside what the owner left out and the
+        # revision it compiled; the connector holds the token.
+        assert set(found) == {"token_sha256", "servers", "left_out", "policy"}
         uploaded = (tmp_path / "uploads" / name / "connector.token").read_text().strip()
         assert hashlib.sha256(uploaded.encode()).hexdigest() == found["token_sha256"]
         assert tokens(site["journal"], name) == [found["token_sha256"][:16]]
@@ -185,8 +186,11 @@ def test_up_gives_each_project_a_connector_sandbox_and_the_runtime_no_mcp_egress
         token = (tmp_path / "uploads" / name / "connector.token").read_text().strip()
         assert token not in launcher.output
     host = json.loads((layout.root / "orchestrator/control.json").read_text())
-    assert host["connectors"]["servers"] == [SERVER, PAPERS]
-    assert set(host["connectors"]["projects"]) == {"crypto", "lattice"}
+    assert host["connectors"]["directory"] == str(layout.root / "connectors")
+    # The servers and connector projects are the records the file launcher makes (MC-26).
+    records = json.loads(Path(f"{site['journal']}.managed.json").read_text())
+    assert list(records["servers"]) == [SERVER, PAPERS]
+    assert set(records["projects"]) == {"crypto", "lattice"}
     shown = launcher.command("status")
     assert shown.returncode == 0, shown.stdout + shown.stderr
     for project, name in (("crypto", crypto_name), ("lattice", lattice_name)):

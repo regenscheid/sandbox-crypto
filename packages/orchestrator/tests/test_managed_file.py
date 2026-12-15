@@ -273,7 +273,9 @@ def test_control_applies_its_file_at_start_and_a_refusal_lets_it_start(tmp_path,
     control.close()
     other = _file(tmp_path, "[projects.crypto]\n", label="site")
     assert apply_at_start(state, other) is None
-    assert "was not applied" in caplog.text
+    (refusal,) = [r for r in caplog.records if "was not applied" in r.getMessage()]
+    assert refusal.levelname == "ERROR"  # loud: the connectors follow the records as they stand
+    assert "loses its connector" in refusal.getMessage()
     assert json.dumps([r.message for r in caplog.records])
 
 

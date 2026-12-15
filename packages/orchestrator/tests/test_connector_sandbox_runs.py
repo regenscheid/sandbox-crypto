@@ -15,7 +15,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -58,6 +58,7 @@ from sandbox_science.orchestrator.connectors import (
 from sandbox_science.orchestrator.control import ControlStore, store_path
 from sandbox_science.orchestrator.effects import UnknownEffectError
 from sandbox_science.orchestrator.managed import Assignment, ManagedRecords, Server
+from sandbox_science.orchestrator.managed.connectors import View
 from sandbox_science.orchestrator.mcp_canaries import CanaryRunner, CanaryStore
 from sandbox_science.orchestrator.mcp_direct import parameters_digest
 from sandbox_science.orchestrator.worker_client import WorkerAPIError, WorkerClient
@@ -675,16 +676,26 @@ async def test_controls_canaries_list_each_projects_servers_on_its_clock(
 ) -> None:
     """CS-19, as control runs them (``_project_canaries``): nothing until the connectors have
     had ``CONNECTOR_WAIT`` to connect, then each project's registered servers through its
-    own connector, recorded as its own, and again every interval, until control stops."""
+    own connector, recorded as its own, and again every interval, until control stops. A
+    server the records no longer give the project is not listed through its connector,
+    whatever its registration still names, nor is any while the records are not read
+    (MC-26)."""
     crypto = await control.connect("crypto")
     register(control.files["lattice"], None, ())  # its policy leaves every server out
     store = ControlStore(store_path(tmp_path / "control"))
     store.initialize()
     stop = asyncio.Event()
     canaries = CanaryStore(store)
+    given = managed((SERVER,), dict.fromkeys(PROJECTS, (SERVER,)))
+    records: list[Callable[[], View | None]] = [given]
     running = asyncio.create_task(
         _project_canaries(
-            control.hub, canaries, ConnectorCanaries(interval=60), stop, clock=control.clock
+            control.hub,
+            canaries,
+            ConnectorCanaries(interval=60),
+            stop,
+            lambda: records[0](),
+            clock=control.clock,
         )
     )
     try:
@@ -698,6 +709,15 @@ async def test_controls_canaries_list_each_projects_servers_on_its_clock(
         await eventually(lambda: control.clock.sleepers == 1)
         control.clock.advance(60)
         await eventually(lambda: crypto.listed == [SERVER, SERVER])
+        for withdrawn in (managed((SERVER,), dict.fromkeys(PROJECTS, ())), lambda: None):
+            records[0] = withdrawn
+            await eventually(lambda: control.clock.sleepers == 1)
+            control.clock.advance(60)
+            await eventually(lambda: control.clock.sleepers == 1)
+            assert crypto.listed == [SERVER, SERVER]  # registered with it, never listed again
+        records[0] = given
+        control.clock.advance(60)
+        await eventually(lambda: crypto.listed == [SERVER, SERVER, SERVER])
         stop.set()
         await asyncio.wait_for(running, 5)
     finally:

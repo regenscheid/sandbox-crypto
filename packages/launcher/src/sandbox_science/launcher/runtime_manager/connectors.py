@@ -114,7 +114,9 @@ from sandbox_science.launcher.connectors import (
     Fence,
     inputs,
     managed_servers,
+    older,
     servers_digest,
+    unnamed,
 )
 from sandbox_science.launcher.mcp import DEAD_PHASES
 from sandbox_science.launcher.runtime_binding import BindingApi, ConnectorBinding
@@ -416,6 +418,7 @@ def compile_fence(
         python=settings.python,
         classifications=direct_mcp.worker_classifications(answer),
         providers=providers,
+        attachable=connectors.providers,
     )
     platform = compile_connector(
         ConnectorTarget(
@@ -970,8 +973,10 @@ class ConnectorSandboxes:
         managed = await self._read_managed()
         if managed is None:
             return  # a read that fails changes nothing (MC-25)
-        if project not in managed.projects:
-            await self._drop(project)
+        if not managed.projects.get(project):
+            # No connector project, or none of its servers given: the worker is not asked,
+            # and the connector goes, as for a policy that leaves every server out.
+            await self._drop(project, unnamed(managed, project))
             return
         self.dropped.discard(project)
         if project not in self.wanted and project not in self.held:
@@ -1165,7 +1170,7 @@ class ConnectorSandboxes:
         if why is not None:
             raise NotNowError(why)
         if not self._named(project):
-            raise NotNowError("the managed records make it no connector project now")
+            raise NotNowError("the managed records give it no connector now")
         answer = await self._read(project)
         if answer is None:
             raise NotNowError(
@@ -1199,8 +1204,8 @@ class ConnectorSandboxes:
     async def _recover(self, project: str, answer: RuntimeClassifications, fence: Fence) -> None:
         """Attach the connector again while its sandbox is Ready and it is current, else
         fence and make it anew; with none held, take up the one recorded."""
-        if self.managed is None or project not in self.managed.projects:
-            raise NotNowError("the managed records make it no connector project now")
+        if self.managed is None or not self._named(project):
+            raise NotNowError("the managed records give it no connector now")
         now = made_from(self.settings, project, fence, self.managed)
         held = self.held.get(project)
         if held is None:
@@ -1315,8 +1320,13 @@ class ConnectorSandboxes:
         return pairs[slot] if slot is not None and slot < len(pairs) else None
 
     def _free_slot(self) -> int | None:
-        """A slot no project holds, or None: each held one is recorded on the volume."""
-        held = {self._slot(project) for project in self.projects}
+        """A slot no project holds, or None: each held one is recorded on the volume, a
+        project's the settings no longer name included, whose claim a sandbox it left may
+        still mount until its start's pass deletes it, and its directory with it."""
+        held: set[int] = set()
+        for found in self.root.glob(f"*/{SLOT}") if self.root.is_dir() else ():
+            if (slot := self._slot(found.parent.name)) is not None:
+                held.add(slot)
         return next((i for i in range(len(anchor_slots(self.connectors))) if i not in held), None)
 
     def _take_slot(self, project: str) -> tuple[str, str] | None:
@@ -1346,8 +1356,9 @@ class ConnectorSandboxes:
         self.say(f"project {project}'s anchor slot is free: none of its sandboxes is left")
 
     def _named(self, project: str) -> bool:
-        """Whether the records, as last read, make ``project`` a connector project."""
-        return self.managed is not None and project in self.managed.projects
+        """Whether the records, as last read, make ``project`` a connector project with a
+        server its owner may be given."""
+        return self.managed is not None and bool(self.managed.projects.get(project))
 
     async def _read_managed(self) -> ManagedConnectors | None:
         """The managed connectors, read from control again at most every half ``poll``; a
@@ -1357,6 +1368,8 @@ class ConnectorSandboxes:
                 return self.managed
             try:
                 found = await self._thread(self.control.managed_connectors)
+                if (later := older(self.managed, found)) is not None:
+                    raise LauncherError(later)
             except (LauncherError, OSError) as exc:
                 why = _reason(exc)[:400]
                 if why != self.unread_records:
@@ -1369,25 +1382,28 @@ class ConnectorSandboxes:
             self.managed_at = self.clock.monotonic()
             return found
 
-    async def _drop(self, project: str) -> None:
-        """A project the records no longer make a connector project, as a project dropped
-        from the settings at a start (CS-25), but at once: fenced, its connector retired and
-        every other sandbox of its deleted by its ID, its slot freed once none is left."""
+    async def _drop(self, project: str, why: str) -> None:
+        """A project the records no longer make a connector project, or give no server, as
+        a project dropped from the settings at a start (CS-25), but at once: fenced, its
+        connector retired and every other sandbox of its deleted by its ID, its slot freed
+        once none is left. The worker is not asked for its fence inputs."""
         if not (self.root / project).is_dir():
             return
-        held = self.held.pop(project, None)
+        held = self.held.get(project)
         records = self._records(project)
         if held is None and project in self.fenced and not records:
             self._release_slot(project)
             return
         if project not in self.dropped:
             self.dropped.add(project)
-            self.say(f"project {project} is no connector project now: its connector is retired")
+            self.say(f"project {project} gets no connector: {why}; its connector is retired")
         self.awaiting_slot.discard(project)
         self.tried.pop(project, None)
         if held is not None or project not in self.fenced:
             await self._fence(project)
         if held is not None:
+            # Only once fenced: a fence that fails leaves it held, for the next poll's.
+            self.held.pop(project, None)
             self._retire(project, held)
         for record, owned in records:
             if record not in self.retiring_held and record not in self.deleting:
@@ -1564,8 +1580,8 @@ class ConnectorSandboxes:
 
     async def _made(self, project: str, answer: RuntimeClassifications, now: MadeFrom) -> None:
         managed = self.managed
-        if managed is None or project not in managed.projects:
-            raise NotNowError("the managed records make it no connector project now")
+        if managed is None or not managed.projects.get(project):
+            raise NotNowError("the managed records give it no connector now")
         try:
             compiled = await self._thread(compile_fence, self.settings, project, answer, managed)
         except LauncherError as exc:
@@ -1610,7 +1626,7 @@ class ConnectorSandboxes:
                 if (
                     fence is None
                     or managed is None
-                    or project not in managed.projects
+                    or not managed.projects.get(project)
                     or made_from(self.settings, project, fence, managed).change(now)
                 ):
                     raise LauncherError(
@@ -1740,8 +1756,9 @@ class ConnectorSandboxes:
         return holders
 
     def _providers(self, project: str, egress: direct_mcp.DirectEgress) -> tuple[str, ...]:
-        """The providers the connector's endpoints bind that the site names (CS-6); a
-        binding of another is said, and is not attached."""
+        """The providers the connector's endpoints bind that the site names (CS-6): the
+        compile left out a server whose policy binds any other, so a binding of another is
+        said, and is not attached."""
         named = set(self.connectors.providers)
         for provider in egress.providers:
             if provider not in named:
@@ -2231,7 +2248,8 @@ class ConnectorSandboxes:
             elif project in self.waiting:
                 text = self.waiting[project]
             elif not self._named(project) and held is None:
-                text = f"no connector: {NO_PROJECT}"
+                none = unnamed(self.managed, project) if self.managed else NO_PROJECT
+                text = f"no connector: {none}"
             elif project not in self.wanted:
                 text = f"no connector: {self.no_connector.get(project, 'its inputs give none')}"
             elif held is not None and held.process is not None and held.process.returncode is None:

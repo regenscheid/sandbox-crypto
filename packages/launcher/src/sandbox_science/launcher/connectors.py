@@ -123,6 +123,28 @@ Reader = Callable[[str, Sequence[str]], Awaitable[RuntimeClassifications]]
 Records = Callable[[], Awaitable[ManagedConnectors]]
 """Reads the managed connectors from control (``read_managed``)."""
 NO_PROJECT: Final = "the managed records make it no connector project"
+NO_SERVER: Final = "the managed records give its connector no server"
+"""Why a connector project has no connector when the records assign it none it may be
+given: its last assignment removed, or each server held back (awaiting its credential)."""
+
+
+def unnamed(managed: ManagedConnectors, project: str) -> str:
+    """Why the records give ``project`` no connector: no connector project, or no server."""
+    return NO_SERVER if project in managed.projects else NO_PROJECT
+
+
+def older(managed: ManagedConnectors | None, found: ManagedConnectors) -> str | None:
+    """Why ``found`` is not to be followed after ``managed``, the last answer followed: an
+    answer at an earlier revision, such as control's before its first read of the records,
+    is no newer word of theirs, and changes nothing. None for one to follow."""
+    if managed is None or found.revision >= managed.revision:
+        return None
+    return (
+        f"control answered the managed connectors at revision {found.revision}, before "
+        f"{managed.revision}, which the owner follows"
+    )
+
+
 MAX_MANAGED_BYTES: Final = 1024 * 1024
 """Control's answer of the managed connectors: 64 servers, 32 projects, well within."""
 Change = Literal["policy", "classification"]
@@ -233,7 +255,7 @@ def managed_servers(
 ) -> tuple[dict[str, McpDirectServer], dict[str, frozenset[str]]]:
     """``project``'s servers as its connector's compile takes them, and the providers its
     policy may bind each to (MC-13): the record's own, or ``ss-mcp-<name>`` or one of
-    ``configured``, the operator's."""
+    ``configured``, the operator's, which the compile then gates on ``configured``."""
     names = managed.projects.get(project, ())
     servers = {
         name: McpDirectServer(
@@ -298,6 +320,7 @@ def compile_fence(
         python=runtime.python,
         classifications=direct_mcp.worker_classifications(answer),
         providers=providers,
+        attachable=configured,
     )
     platform = compile_connector(
         ConnectorTarget(
@@ -639,6 +662,8 @@ class ConnectorOwner:
             return self.managed
         try:
             found = await self.read_records()
+            if (later := older(self.managed, found)) is not None:
+                raise LauncherError(later)
         except StopRequested:
             raise
         except Exception as exc:  # said once; the last read stands
@@ -678,7 +703,7 @@ class ConnectorOwner:
                 )
         self.supervisor.on_stop("delete the connector sandboxes", self.stop)
         managed = await self.records()
-        named = [p for p in self.projects if managed is not None and p in managed.projects]
+        named = [p for p in self.projects if managed is not None and managed.projects.get(p)]
         self.wanted.update(named)
         await asyncio.gather(*(self._first(p) for p in named if p not in self.blocked))
 
@@ -753,8 +778,10 @@ class ConnectorOwner:
         managed = await self.records()
         if managed is None:
             return  # a read that fails changes nothing (MC-25)
-        if project not in managed.projects:
-            await self._drop(project)
+        if not managed.projects.get(project):
+            # No connector project, or none of its servers given: the worker is not asked,
+            # and the connector goes, as for a policy that leaves every server out.
+            await self._drop(project, unnamed(managed, project))
             return
         if project in self.waiting_place and not self._place(project):
             return  # it waits for a connector's place, which none has freed
@@ -908,8 +935,8 @@ class ConnectorOwner:
         fence = inputs(answer) if answer is not None else None
         managed = self.managed
         if held is not None and fence is not None and managed is not None:
-            if project not in managed.projects:
-                await self._drop(project)
+            if not managed.projects.get(project):
+                await self._drop(project, unnamed(managed, project))
                 return
             changed = held.made_from.change(made_from(self.config, fence, managed, project))
             ready = found is not None and (found.get("id"), found.get("phase")) == (
@@ -938,8 +965,8 @@ class ConnectorOwner:
         makes it from, and shows as waiting, never as one whose revision does not compile."""
         await self._fence(project)
         managed = await self.records()
-        if managed is None or project not in managed.projects:
-            await self._drop(project)
+        if managed is None or not managed.projects.get(project):
+            await self._drop(project, NO_PROJECT if managed is None else unnamed(managed, project))
             return
         if answer is None:
             answer = await self.read(project, self._servers(project))
@@ -966,6 +993,7 @@ class ConnectorOwner:
             compiled = await asyncio.to_thread(compile_fence, self.config, project, answer, managed)
         except LauncherError as exc:
             self.made[project] = now
+            self.placed.discard(project)  # it holds no connector, so no place of max's
             self._none(project, f"its policy revision does not compile: {error_text(exc)}")
             return
         for warning in compiled.egress.warnings():
@@ -1046,9 +1074,10 @@ class ConnectorOwner:
         """Whether ``project`` holds a connector's place, or one is free (MC-28)."""
         return project in self.placed or len(self.placed) < self.max
 
-    async def _drop(self, project: str) -> None:
-        """A project the records no longer make a connector project: fenced, its connector
-        retired as a dropped project's (CS-25), its place freed, and said once."""
+    async def _drop(self, project: str, why: str) -> None:
+        """A project the records no longer make a connector project, or give no server:
+        fenced, its connector retired as a dropped project's (CS-25), its place freed, and
+        said once."""
         registered = self.registration(project).exists()
         if project not in self.held and not registered and project not in self.wanted:
             return
@@ -1058,12 +1087,20 @@ class ConnectorOwner:
         self.tried.pop(project, None)
         self.made.pop(project, None)
         self._journal_wait(project, None)
-        self._none(project, NO_PROJECT)
+        self._none(project, why)
 
     def _providers(self, project: str, egress: direct_mcp.DirectEgress) -> tuple[str, ...]:
-        """The providers the connector's endpoints bind (CS-6): each one its server's, which
-        the compile checked, leaving out a server whose policy binds another (MC-13)."""
-        return egress.providers
+        """The providers the connector's endpoints bind that ``[mcp_direct] providers``
+        names (CS-6): the compile left out a server whose policy binds any other, so a
+        binding of another is said, and is not attached."""
+        named = set(self.config.mcp_direct.providers if self.config.mcp_direct else ())
+        for provider in egress.providers:
+            if provider not in named:
+                self.say(
+                    f"project {project}'s policy binds the provider {provider}, which "
+                    "[mcp_direct] providers does not name: it is not attached"
+                )
+        return tuple(provider for provider in egress.providers if provider in named)
 
     def _token_file(self, project: str) -> Path:
         return self.directory(project) / TOKEN
