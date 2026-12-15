@@ -438,6 +438,8 @@ def test_the_canaries_list_through_each_connector_and_are_off_by_default(
             "mcp_direct.providers must name",
         ),
         ({"mcp_direct": {**DIRECT, "about": {"other": "x"}}}, "mcp_direct.about and index"),
+        # The registrar's own provider names (a note of the re-check of M3).
+        ({"mcp_direct": {**DIRECT, "providers": ["ss-mcp-crypto"]}}, "registrar's own"),
         ({"mcp_direct": {**DIRECT, "project": "other"}}, "not a project of [[projects]]"),
         ({"mcp_direct": {**DIRECT, "projects": ["other"]}}, "not a project of [[projects]]"),
         (

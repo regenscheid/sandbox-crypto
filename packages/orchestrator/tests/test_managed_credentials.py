@@ -573,3 +573,107 @@ def test_a_credential_file_is_read_as_the_owners_file_is_and_no_name_is_repeated
     with pytest.raises(ControlError) as refused:
         managed_credentials.from_environment({"A": "test-secret-sk/abc+123"}, ("A",), {})
     assert "test-secret" not in refused.value.message
+
+
+def test_a_server_moved_to_another_provider_waits_for_its_credential_there(
+    records: ManagedRecords,
+) -> None:
+    """L5 of the re-check of M3: a credential's value is in the provider it went to, the
+    registrar's last or, for the operator's, the one its server had: a server moved to
+    another waits for a credential there, never served from a provider that holds none or
+    an earlier value; and its own provider, holding an earlier value, is listed to delete."""
+    adopted = NOTES.model_copy(update={"provider": "operator-p"})
+    # (A) The operator's value, in its adopted provider: moved to its own, the server waits.
+    records.change(OPERATOR, "server", "notes", adopted, expected=1)
+    records.add(OPERATOR, "credential", "notes", Credential(keys=NOTES.keys(), state="external"))
+    assert records.record("server", "notes").state != "awaiting_credential"
+    records.change(OPERATOR, "server", "notes", NOTES, expected=2)
+    assert records.record("server", "notes").state == "awaiting_credential"
+    moved = records.record("credential", "notes").body
+    assert isinstance(moved, Credential)
+    assert (moved.state, moved.provider) == ("external", "operator-p")
+    records.change(OPERATOR, "server", "research", ACCESS, expected=1)  # an unrelated change
+    records.change(OPERATOR, "server", "notes", adopted, expected=3)  # back: served again
+    assert records.record("server", "notes").state != "awaiting_credential"
+    # (B) Applied to its own, rotated into an adopted one, moved back to its own: it waits,
+    # and its own provider, which holds the earlier value, is listed to delete.
+    records.remove(OPERATOR, "credential", "notes", expected=2)
+    records.change(OPERATOR, "server", "notes", NOTES, expected=4)
+    set_sealed(
+        records, OPERATOR, "notes", seal(records, "notes", {"NOTES_TOKEN": VALUE}), expected=3
+    )
+    applied(records, "notes")
+    records.change(OPERATOR, "server", "notes", adopted, expected=5)
+    assert [gone.provider for gone in pending(records).removed] == ["ss-mcp-notes"]
+    set_sealed(
+        records, OPERATOR, "notes", seal(records, "notes", {"NOTES_TOKEN": OTHER}), expected=5
+    )
+    applied(records, "notes")
+    records.change(OPERATOR, "server", "notes", NOTES, expected=6)
+    assert records.record("server", "notes").state == "awaiting_credential"
+    assert [gone.provider for gone in pending(records).removed] == ["ss-mcp-notes"]
+    # Set again: its own provider takes it, and is used.
+    set_sealed(
+        records, OPERATOR, "notes", seal(records, "notes", {"NOTES_TOKEN": VALUE}), expected=7
+    )
+    assert pending(records).removed == ()
+    assert [job.provider for job in pending(records).pending] == ["ss-mcp-notes"]
+
+
+def test_waiting_reasons_make_a_few_events_a_write_at_most(records: ManagedRecords) -> None:
+    """A note of the re-check of M3: a reason that changes at every poll changes the record
+    and makes an event no more than ``MAX_WAITING`` times for one write."""
+    set_sealed(records, ADMIN, "notes", seal(records, "notes", {"NOTES_TOKEN": VALUE}), expected=0)
+    (job,) = pending(records).pending
+    for attempt in range(3 * managed_credentials.MAX_WAITING):
+        said = CredentialReport(
+            state="waiting", provider=job.provider, write=job.write, reason=f"try {attempt}"
+        )
+        report(records, "notes", said)
+    waits = [e for e in records.events(kind="credential", limit=100) if e.operation == "waiting"]
+    assert len(waits) == managed_credentials.MAX_WAITING
+    held = records.record("credential", "notes").body
+    assert isinstance(held, Credential)
+    assert held.reason == f"try {managed_credentials.MAX_WAITING - 1}"
+
+
+def test_a_cleared_envelope_is_left_in_no_write_ahead_log(
+    tmp_path: Path, records: ManagedRecords
+) -> None:
+    """L6 of the re-check of M3: once a change clears an envelope, control checkpoints and
+    truncates the store's write-ahead log, whose frames held it; a reader that holds the
+    log then leaves the truncation owed, which the registrar's next poll makes."""
+    wal = Path(f"{store_path(tmp_path)}-wal")
+
+    def held(marker: bytes) -> bool:
+        return marker in (wal.read_bytes() if wal.exists() else b"") or (
+            marker in store_path(tmp_path).read_bytes()
+        )
+
+    envelope = seal(records, "notes", {"NOTES_TOKEN": VALUE + "-" + "x" * 2000})
+    set_sealed(records, ADMIN, "notes", envelope, expected=0)
+    marker = envelope.sealed[100:164].encode()
+    assert held(marker)
+    applied(records, "notes")
+    assert not held(marker)
+    values = {"CLIENT_ID": "id", "CLIENT_SECRET": VALUE + "-" + "y" * 2000}
+    envelope = seal(records, "research", values)
+    set_sealed(records, ADMIN, "research", envelope, expected=0)
+    marker = envelope.sealed[100:164].encode()
+    reader = sqlite3.connect(store_path(tmp_path))
+    try:
+        reader.execute("BEGIN")
+        reader.execute("SELECT count(*) FROM managed_records").fetchone()
+        applied(records, "research")
+        assert held(marker)  # the reader holds the log: owed
+    finally:
+        reader.close()
+    pending(records)
+    assert not held(marker)
+
+
+def test_no_server_adopts_a_provider_named_as_the_registrars(records: ManagedRecords) -> None:
+    """A note of the re-check of M3: ``ss-mcp-…`` is the registrar's own: no server adopts
+    a provider of that name, so that no server's credential is written into another's."""
+    with pytest.raises(ValueError, match="registrar's own"):
+        Server.model_validate({**NOTES.model_dump(), "provider": "ss-mcp-research"})

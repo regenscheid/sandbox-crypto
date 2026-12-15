@@ -18,9 +18,11 @@ Its standard input is one ``PendingCredential`` as control gave it to the regist
 3. lists the gateway's providers, and waits, opening nothing, while the gateway does not
    answer, or while an adopted provider, the operator's (MC-50), does not exist: it
    updates one, never makes one; and refuses ``ss-mcp-<server>`` when it exists with
-   another profile than this shape's;
+   another profile than this shape's, or one the listing does not name;
 4. reads the registrar's key file, a regular file of the user's own that no one else may
-   read (``read_key``; in Kubernetes a copy, mode 600, in a volume mounted read-only);
+   read (``read_key``; in Kubernetes a copy, mode 600, in a volume mounted read-only),
+   and on a host checks it against the public half beside it, which control was given
+   (``public_file``);
 5. opens the envelope for the key's deployment and the job's server, write, provider,
    headers and scheme (``sealing.unseal``): moved to another server, offered as another
    write, or for another provider or other headers, it does not open;
@@ -33,7 +35,8 @@ Its standard input is one ``PendingCredential`` as control gave it to the regist
    provider that exists with ``--wait``. One that fails may have taken all the same (an
    update whose wait times out on one stuck sandbox): the gateway's listing tells, by the
    provider made or its revision moved;
-8. prints what it did and the provider's revision, as JSON.
+8. prints what it did and the provider's revision, as JSON: unknown, with a warning, when
+   the listing after a create or update that took does not answer.
 
 It exits ``REFUSED`` when the credential itself cannot be applied (``RefusedError``: steps
 2, 5 and 6, a provider that exists for another shape, a key named by two headers), which
@@ -67,6 +70,8 @@ from sandbox_science.contracts.sealing import (
     PendingCredential,
     RegistrarKey,
     SealingError,
+    SealingKey,
+    public,
     unseal,
 )
 
@@ -143,6 +148,36 @@ def profile(job: PendingCredential) -> dict[str, object]:
         "category": "other",
         "credentials": credentials,
     }
+
+
+def public_file(path: Path) -> Path:
+    """Where the public half of the registrar's key at ``path`` is kept beside it on a
+    host, as the launcher gave it to control (``registrar.make_key``)."""
+    return path.with_name(path.stem + ".public.json")
+
+
+def matched(path: Path, key: RegistrarKey) -> None:
+    """``key``, the registrar's key at ``path``, checked against the public half beside it,
+    if there is one (a host's): control was given that half, so an envelope is sealed to it,
+    and a private half of another pair would open none."""
+    beside = public_file(path)
+    try:
+        raw = beside.read_bytes()
+    except FileNotFoundError:
+        return  # Kubernetes: the public half is in control's settings alone
+    except OSError as exc:
+        raise RegistrationError(f"cannot read the registrar's public key {beside}: {exc}") from None
+    try:
+        given = SealingKey.model_validate_json(raw)
+    except ValueError:  # a ValidationError is one
+        raise RegistrationError(f"{beside} is not the registrar's public key") from None
+    if given != public(key):
+        raise RegistrationError(
+            f"the registrar's public key {beside} is not the public half of its key {path}: "
+            "control was given another key than the one that opens envelopes; put back the "
+            f"pair's own files, or remove {path.parent} to make a new pair and set the "
+            "credentials again"
+        )
 
 
 def read_key(path: Path) -> RegistrarKey:
@@ -236,12 +271,20 @@ def register(
             "it, and its credential waits until then"
         )
     held, wanted = type_of(listing, job.provider), provider_type(job)
-    if own and exists and held not in (None, wanted):
+    if own and exists and held is None:
+        # Which profile it has, the listing does not say: it may be one the operator made
+        # by hand under this name, which the registrar writes no value into.
+        raise RefusedError(
+            f"the gateway's listing names no profile for the provider {job.provider}: the "
+            "registrar updates only one it knows it made"
+        )
+    if own and exists and held != wanted:
         raise RefusedError(
             f"the provider {job.provider} exists for other headers: withdraw the credential, "
             "wait for its provider's deletion, then set it again"
         )
     key = read_key(key_file)
+    matched(key_file, key)
     try:
         values = unseal(key, job.envelope, job.bound(key.deployment))
     except SealingError as error:
@@ -286,7 +329,13 @@ def register(
         if not took:
             raise TriedError(str(error)) from None
         warning = f"it took, though: {error}"
-    revision = revision_of(openshell.json("provider", "list"), job.provider)
+    try:
+        revision = revision_of(openshell.json("provider", "list"), job.provider)
+    except RegistrationError as error:
+        # Done all the same: a listing that does not answer now must not have it done again.
+        revision = None
+        unknown = f"its revision is not known: {error}"
+        warning = f"{warning}; {unknown}" if warning else unknown
     return {"action": action, "provider": job.provider, "revision": revision, "warning": warning}
 
 

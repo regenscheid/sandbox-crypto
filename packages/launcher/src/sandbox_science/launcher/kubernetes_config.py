@@ -25,7 +25,12 @@ from pydantic import (
 from pydantic_core import ErrorDetails, PydanticCustomError
 
 from sandbox_science.contracts import project_id_label_problem
-from sandbox_science.contracts.managed_connectors import HEADER_NAME, PROVIDER_KEY, ServerName
+from sandbox_science.contracts.managed_connectors import (
+    HEADER_NAME,
+    PROVIDER_KEY,
+    OperatorProviderName,
+    ServerName,
+)
 from sandbox_science.policy.floor import MAX_OWNER_ADDRESSES
 from sandbox_science.policy.hosts import IPNetwork, parse_network
 from sandbox_science.policy.kubernetes import KubernetesResources
@@ -908,8 +913,9 @@ class McpDirect(Model):
     index: (
         tuple[Annotated[str, StringConstraints(pattern=rf"^{_SERVER}(?:/{_SERVER})?$")], ...] | None
     ) = None
-    provider: Name = "crypto-research-mcp"
-    """The OpenShell provider with the servers' credentials."""
+    provider: OperatorProviderName = "crypto-research-mcp"
+    """The OpenShell provider with the servers' credentials, the operator's: never named
+    ``ss-mcp-…``, the registrar's own."""
     canaries: McpCanaries = Field(default_factory=McpCanaries)
     provider_secret: Name
     """The Secret with the provider's ``CF_ACCESS_CLIENT_ID`` and ``CF_ACCESS_CLIENT_SECRET``,

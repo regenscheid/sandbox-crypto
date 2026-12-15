@@ -314,6 +314,7 @@ def apply(
                 }
                 store.event(tx.sql, actor, "apply", None, found.label, 0, 0, detail)
             store.emit(lines)
+            store.truncated(records.control)
         return made.model_copy(update={"applied": True})
     except ControlError as error:
         said: dict[str, object] = {"file": digest, "by": by, "reason": error.message}

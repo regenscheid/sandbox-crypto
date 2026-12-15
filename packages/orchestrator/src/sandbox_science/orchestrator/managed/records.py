@@ -22,6 +22,7 @@ from sandbox_science.contracts.managed_connectors import (
     PROVIDER_NAME,
     SERVER_NAME,
     HeaderName,
+    OperatorProviderName,
     ProviderKey,
     distinct_headers,
 )
@@ -153,8 +154,9 @@ class Server(Contract):
         default=(), max_length=32
     )
     """``oauth``'s scopes, if the record lists its own (MC-54)."""
-    provider: ProviderName | None = None
-    """An adopted provider (MC-50); None for ``ss-mcp-<name>``."""
+    provider: OperatorProviderName | None = None
+    """An adopted provider, the operator's (MC-50), never ``ss-mcp-…``; None for
+    ``ss-mcp-<name>``."""
     about: About = ""
     index: bool = True
     behind: dict[ProviderName, Behind] = Field(default_factory=dict[str, Behind], max_length=32)
@@ -196,10 +198,11 @@ class Credential(Contract):
     """When the registrar last applied a value of it: its provider holds one since, through
     a later setting that is pending or failed (a rotation, MC-23)."""
     inherited: bool = False
-    """Set over an ``external`` credential: the operator's value is in its provider until
-    the registrar applies this one (MC-50)."""
+    """Set over an ``external`` credential: the operator's value is in its adopted provider
+    until the registrar applies this one (MC-50)."""
     provider: ProviderName | None = None
-    """The provider the registrar put a value into, until it deletes it (MC-45)."""
+    """The provider the registrar last put a value into; or, for the operator's value
+    (``external``, ``inherited``), the provider its server had when it moved to another."""
     revision: Annotated[str, StringConstraints(pattern=r"^[\x21-\x7e]{1,128}$")] | None = None
     """The provider's revision as the gateway reported it at the last apply."""
     reason: Annotated[str, StringConstraints(max_length=2000)] | None = None
@@ -212,14 +215,16 @@ class Credential(Contract):
             raise ValueError("a sealed credential names its write, key and digest; none else")
         return self
 
-    @property
-    def holds_value(self) -> bool:
-        """Whether its provider holds a value of it: one the operator registers, or one the
-        registrar applied, through a later setting still pending or failed, or the
-        operator's that a setting still pending replaces."""
-        return (
-            self.state in ("applied", "external") or self.applied_at is not None or self.inherited
-        )
+    def holds_value(self, provider: str) -> bool:
+        """Whether ``provider``, its server's provider now, holds a value of it: the one the
+        registrar last applied, if it applied it to that provider, through a later setting
+        still pending or failed; or the operator's (``external``, or a setting still pending
+        over it, ``inherited``), in the provider the server had when it moved to another,
+        if it did (``provider``), else in whichever it has. A server moved to another
+        provider waits for its credential there (MC-15)."""
+        if self.applied_at is not None and self.provider == provider:
+            return True
+        return (self.state == "external" or self.inherited) and self.provider in (None, provider)
 
 
 class Project(Contract):

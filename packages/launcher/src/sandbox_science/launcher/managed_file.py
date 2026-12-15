@@ -119,7 +119,8 @@ def _check(
         (_SERVER.validate_python, name, "a server's name: a-z, 0-9 and '-', at most 56"),
         (_SERVER_OF.validate_python, {"headers": dict(headers), "provider": provider},
          "credential headers of A-Z, a-z, 0-9 and '-', none twice in any case, each with a "
-         "provider key of A-Z, 0-9 and '_', led by A-Z, and a provider of a-z, 0-9 and '-'"),
+         "provider key of A-Z, 0-9 and '_', led by A-Z, and a provider of a-z, 0-9 and '-', "
+         "never ss-mcp-…, the registrar's own"),
     )  # fmt: skip
     behind = {
         key.partition("/")[2] for key in (*about, *(index or ())) if key.startswith(f"{name}/")

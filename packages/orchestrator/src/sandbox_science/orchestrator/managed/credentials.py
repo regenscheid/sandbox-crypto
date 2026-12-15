@@ -45,6 +45,7 @@ from sandbox_science.contracts.sealing import (
     SealingError,
     SealingKey,
     new_write,
+    sealed_now,
 )
 from sandbox_science.orchestrator.control import ControlError
 from sandbox_science.orchestrator.control.errors import (
@@ -70,6 +71,9 @@ from .store import (
 )
 
 MAX_BYTES: Final = 65536
+MAX_WAITING: Final = 8
+"""The ``waiting`` events one write gets at most: a reason that keeps changing, such as one
+with a time in it, changes the record and makes an event no more often than this."""
 _VARIABLE: Final = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
 _BLANK: Final = " \t"
 _COMMENT: Final = re.compile(r"[ \t]+#")
@@ -158,6 +162,7 @@ def seal_for(key: SealingKey, name: str, server: Server, values: Mapping[str, st
         deployment=key.deployment,
         server=name,
         write=new_write(),
+        sealed_at=sealed_now(),
         provider=provider_of(name, server),
         headers=server.headers,
         scheme=server.scheme,
@@ -231,9 +236,16 @@ def set_in(
     sound = before is not None and before.state != UNREADABLE
     held = before.body if sound and before and isinstance(before.body, Credential) else None
     live = before is not None and before.status == "active" and held is not None
-    # Its provider holds a value meanwhile: the registrar's last, or the operator's.
-    since = held.applied_at if live and held is not None else None
-    inherited = live and held is not None and (held.state == "external" or held.inherited)
+    # Its provider holds a value meanwhile: the registrar's last, if it went to the
+    # provider the server has now, or the operator's, if it is in that provider.
+    provider = provider_of(server, target.body)
+    since = held.applied_at if live and held is not None and held.provider == provider else None
+    inherited = (
+        live
+        and held is not None
+        and (held.state == "external" or held.inherited)
+        and held.provider in (None, provider)
+    )
     body = Credential(
         keys=target.body.keys(),
         state="pending",
@@ -272,6 +284,8 @@ def pending(records: ManagedRecords) -> ManagedCredentials:
     an adopted provider then still lists it until the registrar reports it deleted."""
     if records.control.missing:
         return ManagedCredentials()
+    # A truncation of the write-ahead log a reader kept from finishing (``clear_envelopes``).
+    records.control.truncate_log(owed=True)
     waiting: list[PendingCredential] = []
     removed: list[RemovedProvider] = []
     with records.control.read() as tx, tolerant():
@@ -324,10 +338,12 @@ def pending(records: ManagedRecords) -> ManagedCredentials:
 
 
 def uses(db: sqlite3.Connection, server: str) -> bool:
-    """Whether ``server`` takes its value from ``ss-mcp-<server>`` now: an active or
-    disabled ``headers`` or ``bearer`` server that adopts no provider, with a credential not
-    withdrawn. A record that does not read is taken to use it: nothing is deleted on a
-    doubt."""
+    """Whether ``ss-mcp-<server>`` holds, or is about to hold, the value ``server`` takes
+    now: an active or disabled ``headers`` or ``bearer`` server that adopts no provider,
+    with a credential not withdrawn that is pending, or whose last value the registrar
+    applied there. One that holds an earlier value, which a later one replaced in an adopted
+    provider before the server came back to its own, is used by none and deleted. A record
+    that does not read is taken to use it: nothing is deleted on a doubt."""
     with tolerant():
         target = row(db, "server", server)
         held = row(db, "credential", server)
@@ -337,7 +353,13 @@ def uses(db: sqlite3.Connection, server: str) -> bool:
         return True
     if not isinstance(target.body, Server) or target.body.auth not in STATIC:
         return False
-    return target.body.provider is None and held is not None and held.status == "active"
+    if target.body.provider is not None or held is None or held.status != "active":
+        return False
+    body = held.body
+    if not isinstance(body, Credential):
+        return True
+    own = f"ss-mcp-{server}"
+    return body.state == "pending" or (body.applied_at is not None and body.provider == own)
 
 
 def report(records: ManagedRecords, server: str, said: CredentialReport) -> Record:
@@ -396,6 +418,13 @@ def report(records: ManagedRecords, server: str, said: CredentialReport) -> Reco
         if said.state == "waiting":
             if body.reason == (said.reason or None):
                 return current  # said already
+            (told,) = db.execute(
+                "SELECT count(*) FROM managed_events WHERE kind='credential' AND name=? "
+                "AND operation='waiting' AND outcome='done' AND json_extract(detail, '$.write')=?",
+                (server, said.write),
+            ).fetchone()
+            if told >= MAX_WAITING:
+                return current  # bounded: the record keeps the last reason it took
             made = _changed(body, reason=said.reason or None)
             return kept_as(db, actor, "waiting", current, made, {**note, "write": said.write})
         clear_envelopes(db, server)
@@ -404,6 +433,7 @@ def report(records: ManagedRecords, server: str, said: CredentialReport) -> Reco
                 body,
                 state="applied",
                 applied_at=now(),
+                inherited=False,  # the registrar's value now, not the operator's
                 provider=said.provider,
                 revision=said.revision,
                 reason=said.reason or None,  # such as an update that took though it failed

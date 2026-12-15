@@ -15,6 +15,8 @@ from sandbox_science.contracts.sealing import Bound, Envelope, SealingError
 
 VALUE = "test-secret-sealed-0123456789"
 DEPLOYMENT = "research/atlas-test"
+SEALED_AT = 1_765_790_000_000
+"""2025-12-15T09:13:20Z, in milliseconds."""
 
 
 @pytest.fixture(scope="module")
@@ -27,6 +29,7 @@ def bound(**changes: object) -> Bound:
         "deployment": DEPLOYMENT,
         "server": "papers",
         "write": "0" * 31 + "1",
+        "sealed_at": SEALED_AT,
         "provider": "ss-mcp-papers",
         "headers": {"CF-Access-Client-Id": "CLIENT_ID", "CF-Access-Client-Secret": "SECRET"},
     }
@@ -50,6 +53,7 @@ def test_an_envelope_opens_with_the_registrars_key_for_what_it_was_sealed_for(ke
     [
         {"server": "notes"},
         {"write": "0" * 31 + "2"},
+        {"sealed_at": SEALED_AT + 1},
         {"provider": "crypto-research-mcp"},
         {"headers": {"CF-Access-Client-Id": "SECRET", "CF-Access-Client-Secret": "CLIENT_ID"}},
         {"scheme": "Bearer"},
@@ -57,16 +61,17 @@ def test_an_envelope_opens_with_the_registrars_key_for_what_it_was_sealed_for(ke
     ],
 )
 def test_an_envelope_moved_to_another_server_or_write_does_not_open(key, changed):
-    """MC-19: the associated data binds the deployment, the server, the write ID, the
-    provider and the headers: substituted for another, or replayed as another write, it
-    does not open."""
+    """MC-19: the associated data binds the deployment, the server, the write ID and when
+    it was sealed, the provider and the headers: substituted for another, or replayed as
+    another write or a later one, it does not open, even with the envelope's own clear
+    fields changed to match."""
     envelope = sealed(key)
+    update = {
+        "write": changed.get("write", envelope.write),
+        "sealed_at": changed.get("sealed_at", envelope.sealed_at),
+    }
     with pytest.raises(SealingError):
-        sealing.unseal(
-            key,
-            envelope.model_copy(update={"write": changed.get("write", envelope.write)}),
-            bound(**changed),
-        )
+        sealing.unseal(key, envelope.model_copy(update=update), bound(**changed))
 
 
 def test_an_altered_envelope_or_another_key_does_not_open(key):
@@ -122,9 +127,8 @@ def test_the_associated_data_is_the_documented_canonical_json(key):
     assert found == (
         b'{"deployment":"research/atlas-test","headers":[["CF-Access-Client-Id","CLIENT_ID"],'
         b'["CF-Access-Client-Secret","SECRET"]],"key":"' + b"ab" * 32 + b'","provider":'
-        b'"ss-mcp-papers","scheme":null,"server":"papers","version":1,"write":"'
-        + b"0" * 31
-        + b'1"}'
+        b'"ss-mcp-papers","scheme":null,"sealed_at":1765790000000,"server":"papers",'
+        b'"version":1,"write":"' + b"0" * 31 + b'1"}'
     )
     assert json.loads(found)["version"] == sealing.VERSION
 
@@ -164,8 +168,23 @@ def test_a_provider_key_that_changes_how_a_program_runs_is_no_key(key):
     variable of its key's name, so no key names one that changes how a program runs, as
     the records and the configurations take keys."""
     for name in ("LD_PRELOAD", "SSLKEYLOGFILE", "HTTPS_PROXY", "MIMALLOC_VERBOSE", "PATH",
-                 "OTEL_EXPORTER_OTLP_ENDPOINT", "RUST_LOG", "XDG_CONFIG_HOME"):  # fmt: skip
+                 "OTEL_EXPORTER_OTLP_ENDPOINT", "RUST_LOG", "XDG_CONFIG_HOME", "TERMINFO",
+                 "SHELLOPTS", "GOTRACEBACK", "SSH_AUTH_SOCK", "NODE_OPTIONS", "BASH_ENV", "ENV",
+                 "PERL5OPT", "PERL5LIB", "RUBYOPT", "JAVA_TOOL_OPTIONS", "PYTHONSTARTUP",
+                 "DYLD_INSERT_LIBRARIES", "GIT_SSH_COMMAND", "GCONV_PATH", "LOCPATH", "NLSPATH",
+                 "HOSTALIASES", "RES_OPTIONS", "LOCALDOMAIN", "TZDIR", "CURL_CA_BUNDLE",
+                 "GRPC_PROXY", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "HOME", "IFS", "PS4",
+                 "MALLOC_ARENA_MAX", "GLIBC_TUNABLES", "SOCKS_PROXY", "AWS_CA_BUNDLE"):  # fmt: skip
         with pytest.raises(ValidationError, match="changes how a program runs"):
             bound(headers={"X-Key": name})
-    for name in ("CF_ACCESS_CLIENT_ID", "LANGFUSE_SECRET_KEY", "PATHWAY_TOKEN", "USER_TOKEN"):
+    for name in ("CF_ACCESS_CLIENT_ID", "LANGFUSE_SECRET_KEY", "PATHWAY_TOKEN", "USER_TOKEN",
+                 "GITHUB_TOKEN", "GOOGLE_API_KEY", "TERMS_TOKEN"):  # fmt: skip
         assert bound(headers={"X-Key": name}).keys() == (name,)
+
+
+def test_the_sealings_of_one_process_keep_their_order():
+    """L1 of the re-check of M3: the registrar orders a server's writes by when they were
+    sealed, so two settings one process seals within a millisecond still get two times, in
+    their order."""
+    times = [sealing.sealed_now() for _ in range(2000)]
+    assert times == sorted(set(times))

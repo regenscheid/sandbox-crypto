@@ -18,17 +18,24 @@ At each poll it asks control what there is to do (``GET /managed/credentials``):
   closes every attached sandbox's connections (CS-31). After an update each connector that
   attaches the provider, whichever server it serves, is attached again (``reattach``), its
   new process taking the new value. A rotation is not a revocation (MC-23).
-- **A write the registrar saw before the one it last applied** is refused, ``failed``: a
-  store of control's restored to an earlier state could otherwise put an old value back.
-  The registrar keeps, in a file of its own (``Memory``), each server's last write applied
-  and every write it saw before it.
+- **An envelope sealed no later than the last one it took for its server** is refused,
+  ``failed``, whether the registrar saw it before or not: a store of control's restored to
+  an earlier state, or a control that kept an envelope back, could otherwise put an old
+  value back. The time an envelope was sealed is in its associated data, so control can
+  change neither it nor its order. The registrar keeps, in a file of its own (``Memory``),
+  the newest write it took for each server, saved before it applies it; and the time from
+  which it takes any: begun anew, when the file is missing or cannot be read, it takes no
+  envelope sealed before then, so that what it forgot is refused rather than replayed,
+  each credential to be set again. One sealed more than ``AHEAD`` ahead of its clock is
+  refused too, so that no clock moves a server's order far ahead.
 - **A provider of its own that no server uses** (its credential withdrawn or removed, or
   its server moved to an adopted provider): deleted once no connector sandbox of the
   owner's may attach it (``attaching``), which the owners know only after they have fenced
   and replaced the connectors that attach it and deleted the old ones, so the calls in
   flight finish first (CS-30); control is then told. Only ``ss-mcp-<server>`` with a
   profile the registrar generates is deleted, whatever control names: an adopted provider,
-  or one an operator made by hand, is the operator's.
+  or one an operator made by hand, is the operator's, and one whose profile the gateway's
+  listing does not name is left too.
 
 Each item is tried apart: one that fails is said, once for each new reason, and tried at the
 next poll, the others going on.
@@ -47,6 +54,7 @@ import signal
 import sys
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Final, Protocol, cast
 from urllib.parse import urlsplit
@@ -55,12 +63,14 @@ from pydantic import Field, ValidationError
 
 from sandbox_science.contracts import SYSTEM_CLOCK, Clock
 from sandbox_science.contracts.clock import wait_or_sleep
+from sandbox_science.contracts.managed_connectors import ProviderName, ServerName
 from sandbox_science.contracts.model import Contract
 from sandbox_science.contracts.sealing import (
     CredentialReport,
     ManagedCredentials,
     PendingCredential,
     RemovedProvider,
+    SealedAt,
     SealingKey,
     WriteId,
     generate,
@@ -82,8 +92,10 @@ _ERROR_BYTES: Final = 4096
 _CONTROL: Final = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 GENERATED: Final = re.compile(r"ss-mcp-[0-9a-f]{24}")
 """The profiles the registrar generates (``sealed_provider.provider_type``)."""
-MEMORY_WRITES: Final = 256
-"""The writes the registrar keeps of each server, the newest."""
+AHEAD: Final = 10 * 60 * 1000
+"""How far ahead of the registrar's clock an envelope's sealing may be, in milliseconds."""
+MEMORY: Final = "written.json"
+"""The registrar's memory beside its key file on a host (``memory_file``)."""
 
 MAX_ANSWER: Final = 4 * 1024 * 1024
 """Control's answer of what there is to do: 64 envelopes, well within."""
@@ -140,16 +152,21 @@ class HostControl:
         self._call("POST", f"/managed/credentials/{server}", outcome.model_dump_json().encode())
 
 
-def public_file(path: Path) -> Path:
-    """Where the public half of the registrar's key at ``path`` is kept beside it."""
-    return path.with_name(path.stem + ".public.json")
+public_file = sealed_provider.public_file
+
+
+def memory_file(path: Path) -> Path:
+    """Where the registrar keeps its memory beside its key at ``path`` on a host."""
+    return path.with_name(MEMORY)
 
 
 def make_key(path: Path, deployment: str) -> SealingKey:
     """The public half of the registrar's key at ``path``; the pair made when there is
-    none, the private half mode 600, the public half beside it (MC-19). This process reads
-    only the public half: the private one is the registrar's process's (``sealed_provider``).
-    A new pair fails the envelopes still pending under the old one."""
+    none, the private half mode 600, the public half beside it (MC-19), and the registrar's
+    memory begun with it, since no envelope sealed to the new key can be older. This
+    process reads only the public half: the private one is the registrar's process's
+    (``sealed_provider``). A new pair fails the envelopes still pending under the old
+    one."""
     if path.exists():
         try:
             return SealingKey.model_validate_json(public_file(path).read_bytes())
@@ -160,6 +177,7 @@ def make_key(path: Path, deployment: str) -> SealingKey:
                 "credentials pending under the old one again"
             ) from None
     made = generate(deployment)
+    write_private(memory_file(path), Memory(since=0).model_dump_json() + "\n")
     write_private(path, made.model_dump_json() + "\n")
     found = public(made)
     write_private(public_file(path), found.model_dump_json() + "\n")
@@ -177,18 +195,22 @@ def absolute(cli: str, env: Mapping[str, str]) -> str:
 
 
 class Written(Contract):
-    """One server's writes as the registrar saw them: the last one applied, with the
-    provider's revision then, and every one it saw before that (``retired``), never to be
-    applied again; and the ones seen since (``seen``)."""
+    """The newest write of one server the registrar took, saved before it applied it: when
+    it was sealed, which no other write of the server's may be at or before, the provider
+    it was for, and, once applied, the provider's revision then."""
 
-    last: WriteId | None = None
+    write: WriteId
+    sealed_at: SealedAt
+    provider: ProviderName
+    applied: bool = False
     revision: str | None = Field(default=None, max_length=128)
-    retired: tuple[WriteId, ...] = Field(default=(), max_length=MEMORY_WRITES)
-    seen: tuple[WriteId, ...] = Field(default=(), max_length=MEMORY_WRITES)
 
 
 class Memory(Contract):
-    servers: dict[str, Written] = Field(default_factory=dict[str, Written])
+    since: SealedAt
+    """No envelope sealed before this is taken: 0 for a memory begun with its key, else
+    when it was begun anew."""
+    servers: dict[ServerName, Written] = Field(default_factory=dict[str, Written])
 
 
 @dataclass
@@ -257,7 +279,10 @@ class Registrar:
 
     async def once(self) -> None:
         """One poll: every envelope pending applied, every provider of the registrar's that
-        no server uses deleted once nothing attaches it; each apart from the others."""
+        no server uses deleted once nothing attaches it; each apart from the others. The
+        memory is read, or begun anew, first, before anything sealed after it is asked."""
+        with contextlib.suppress(OSError):  # each credential waits for it, and says why
+            self._memory()
         answer = await asyncio.to_thread(self.read)
         self.said.last.pop("poll", None)
         asked = {job.write for job in answer.pending}
@@ -278,42 +303,70 @@ class Registrar:
     # An envelope pending.
 
     async def _pending(self, job: PendingCredential) -> None:
-        written = self._memory().servers.get(job.server, Written())
-        if job.write == written.last:
-            # Applied before, its report lost: told again, the provider left alone.
-            said = CredentialReport(
-                state="applied", provider=job.provider, write=job.write, revision=written.revision
-            )
-            await asyncio.to_thread(self.report, job.server, said)
+        try:
+            memory = self._memory()
+        except OSError as exc:
+            await self._waits(job, self._unsaved(exc))
             return
-        if job.write in written.retired:
-            reason = (
-                "it is a write from before the one last applied, which control gives again "
-                "(its store restored to an earlier state?): set the credential again"
-            )
-            said = CredentialReport(
-                state="failed", provider=job.provider, write=job.write, reason=reason
-            )
-            await asyncio.to_thread(self.report, job.server, said)
-            self.say(f"server {job.server}'s credential failed: {reason}")
-            return
-        if job.write not in written.seen:
-            self._remember(job.server, written, seen=job.write)
-            written = self._memory().servers[job.server]
-        outcome = await self.apply(job)
-        if outcome.report is None:
-            reason = outcome.waiting or "it waits"
-            if self.said.new(f"server:{job.server}", reason):
-                self.say(f"server {job.server}'s credential waits: {reason}")
+        written = memory.servers.get(job.server)
+        if written is not None and job.write == written.write:
+            if written.applied and job.provider == written.provider:
+                # Applied before, its report lost: told again, the provider left alone.
                 said = CredentialReport(
-                    state="waiting", provider=job.provider, write=job.write, reason=reason
+                    state="applied",
+                    provider=job.provider,
+                    write=job.write,
+                    revision=written.revision,
                 )
                 await asyncio.to_thread(self.report, job.server, said)
+                return
+            # Taken, not applied yet, or now for another provider, which it does not open
+            # for: tried again.
+        else:
+            if (refused := self._older(memory, written, job)) is not None:
+                said = CredentialReport(
+                    state="failed", provider=job.provider, write=job.write, reason=refused
+                )
+                await asyncio.to_thread(self.report, job.server, said)
+                self.say(f"server {job.server}'s credential failed: {refused}")
+                return
+            taken = Written(
+                write=job.write, sealed_at=job.envelope.sealed_at, provider=job.provider
+            )
+            try:
+                # Saved before it is applied: never a value the registrar would forget.
+                self._save(
+                    memory.model_copy(update={"servers": {**memory.servers, job.server: taken}})
+                )
+            except OSError as exc:
+                await self._waits(job, self._unsaved(exc))
+                return
+        outcome = await self.apply(job)
+        if outcome.report is None:
+            await self._waits(job, outcome.waiting or "it waits")
             return
         if outcome.report.state == "applied":
             # Remembered before control is told, so that a report lost is made again
             # rather than the provider updated again.
-            self._remember(job.server, written, applied=job.write, revision=outcome.report.revision)
+            memory = self._memory()
+            done = Written(
+                write=job.write,
+                sealed_at=job.envelope.sealed_at,
+                provider=job.provider,
+                applied=True,
+                revision=outcome.report.revision,
+            )
+            kept = memory.model_copy(update={"servers": {**memory.servers, job.server: done}})
+            try:
+                self._save(kept)
+            except OSError as exc:
+                # Applied all the same: kept in memory, and said, its connectors attached
+                # again and control told below.
+                self.memory = kept
+                self.say(
+                    f"the registrar's memory {self.memory_file} cannot be saved: "
+                    f"{error_text(exc)}; server {job.server}'s write is held in memory alone"
+                )
         self.tries.pop(job.write, None)
         self.said.last.pop(f"server:{job.server}", None)
         reason = outcome.report.reason
@@ -327,6 +380,50 @@ class Registrar:
             # control is told, which may fail and not be tried again for this write.
             await self.reattach(job.provider)
         await asyncio.to_thread(self.report, job.server, outcome.report)
+
+    def _older(self, memory: Memory, written: Written | None, job: PendingCredential) -> str | None:
+        """Why ``job``, a write the registrar has not taken, is refused for its time, if it
+        is: sealed before its memory was begun anew, no later than the last write of its
+        server it took, or too far ahead of the registrar's clock."""
+        sealed_at = job.envelope.sealed_at
+        if sealed_at < memory.since:
+            return (
+                f"it was sealed at {_at(sealed_at)}, before the registrar's memory was begun "
+                f"anew at {_at(memory.since)}, its file missing or unreadable: set the "
+                "credential again"
+            )
+        if written is not None and sealed_at <= written.sealed_at:
+            return (
+                f"it was sealed at {_at(sealed_at)}, no later than the write the registrar "
+                f"last took for the server, sealed at {_at(written.sealed_at)}: control gives "
+                "an older one (its store restored to an earlier state?); set the credential "
+                "again"
+            )
+        now = int(self.clock.now().timestamp() * 1000)
+        if sealed_at > now + AHEAD:
+            return (
+                f"it was sealed at {_at(sealed_at)}, more than {AHEAD // 60000} minutes ahead "
+                "of the registrar's clock: check the clock where it was sealed, and set the "
+                "credential again"
+            )
+        return None
+
+    def _unsaved(self, exc: OSError) -> str:
+        return (
+            f"the registrar's memory {self.memory_file} cannot be saved ({error_text(exc)}): "
+            "it applies nothing it could not remember"
+        )
+
+    async def _waits(self, job: PendingCredential, reason: str) -> None:
+        """``job`` is not applied yet: control told why, once for each new reason, in words
+        that do not change from one poll to the next (``steady``)."""
+        reason = steady(reason)
+        if self.said.new(f"server:{job.server}", reason):
+            self.say(f"server {job.server}'s credential waits: {reason}")
+            said = CredentialReport(
+                state="waiting", provider=job.provider, write=job.write, reason=reason
+            )
+            await asyncio.to_thread(self.report, job.server, said)
 
     async def apply(self, job: PendingCredential) -> _Outcome:
         """``job`` put into its provider by ``sealed_provider`` in a process of its own: the
@@ -351,15 +448,17 @@ class Registrar:
         except BaseException:
             await _ended(process)
             raise
-        said = _CONTROL.sub(" ", errors[-_ERROR_BYTES:].decode("utf-8", "replace")).strip()
-        said = said.removeprefix("error: ")[-1000:]
+        raw = errors[-_ERROR_BYTES:].decode("utf-8", "replace")
+        said = _CONTROL.sub(" ", raw).strip().removeprefix("error: ")[-1000:]
+        # Why it waits, as the same trouble says it at each poll: its first line.
+        first = steady(raw.strip().removeprefix("error: "))
         if process.returncode == sealed_provider.REFUSED:
             return _Outcome(self._failed(job, said or "it failed"))
         if process.returncode == sealed_provider.TRIED:
-            return self._tried(job, said or "its provider's command failed")
+            return self._tried(job, first or "its provider's command failed")
         if process.returncode != 0:
             # Its process could not finish (the gateway, a signal): not the credential's.
-            return _Outcome(None, waiting=said or f"its process ended with {process.returncode}")
+            return _Outcome(None, waiting=first or f"its process ended with {process.returncode}")
         try:
             done = cast(dict[str, object], json.loads(output))
             revision, warning = done.get("revision"), done.get("warning")
@@ -389,45 +488,35 @@ class Registrar:
             state="failed", provider=job.provider, write=job.write, reason=reason[:2000]
         )
 
-    # The registrar's memory of the writes it saw and applied (``Written``).
+    # The registrar's memory of the newest write of each server it took (``Written``).
 
     def _memory(self) -> Memory:
-        if self.memory is None:
-            try:
-                self.memory = Memory.model_validate_json(self.memory_file.read_bytes())
-            except FileNotFoundError:
-                self.memory = Memory()
-            except (OSError, ValidationError) as exc:
-                # Said, and begun anew: refusing every write would keep every credential
-                # from its provider, for a file only the registrar writes.
-                self.say(
-                    f"the registrar's memory {self.memory_file} cannot be read "
-                    f"({error_text(exc)}): it begins anew, without the writes it held"
-                )
-                self.memory = Memory()
-        return self.memory
-
-    def _remember(
-        self,
-        server: str,
-        written: Written,
-        *,
-        seen: str | None = None,
-        applied: str | None = None,
-        revision: str | None = None,
-    ) -> None:
-        if applied is not None:
-            retired = (*written.retired, *written.seen, applied)
-            written = Written(
-                last=applied,
-                revision=revision,
-                retired=tuple(dict.fromkeys(retired))[-MEMORY_WRITES:],
+        """The memory, read at the first poll; begun anew, at that time, when its file is
+        missing or cannot be read, so that an envelope sealed before then is refused, not
+        replayed, and saved so before anything is applied."""
+        if self.memory is not None:
+            return self.memory
+        try:
+            found = Memory.model_validate_json(self.memory_file.read_bytes())
+        except (OSError, ValidationError) as exc:
+            begun = Memory(since=int(self.clock.now().timestamp() * 1000))
+            missing = isinstance(exc, FileNotFoundError)
+            self._save(begun)  # raises, and nothing is applied, if it cannot be saved
+            self.say(
+                f"the registrar's memory {self.memory_file} "
+                + ("is missing" if missing else f"cannot be read ({error_text(exc)})")
+                + f": begun anew at {_at(begun.since)}, it takes no credential sealed "
+                "before then; set those pending again"
             )
-        elif seen is not None:
-            written = written.model_copy(update={"seen": (*written.seen, seen)[-MEMORY_WRITES:]})
-        memory = self._memory()
-        self.memory = Memory(servers={**memory.servers, server: written})
-        write_private(self.memory_file, self.memory.model_dump_json() + "\n")
+            return begun
+        self.memory = found
+        return found
+
+    def _save(self, memory: Memory) -> None:
+        """``memory`` written to its file, and then held: one that cannot be written is
+        not held either, and raises."""
+        write_private(self.memory_file, memory.model_dump_json() + "\n")
+        self.memory = memory
 
     # A provider of the registrar's that no server uses.
 
@@ -450,11 +539,17 @@ class Registrar:
         listing = await self.cli.json("provider", "list")
         if gone.provider in provider_names(listing):
             kind = sealed_provider.type_of(listing, gone.provider)
-            if kind is not None and GENERATED.fullmatch(kind) is None:
-                if self.said.new(f"provider:{gone.provider}", "not generated"):
+            if kind is None or GENERATED.fullmatch(kind) is None:
+                if self.said.new(f"provider:{gone.provider}", f"not generated: {kind}"):
                     self.say(
-                        f"the provider {gone.provider} has the profile {kind}, not one the "
-                        "registrar generates: it is the operator's, and left"
+                        f"the provider {gone.provider} "
+                        + (
+                            "has no profile the gateway's listing names"
+                            if kind is None
+                            else f"has the profile {kind}"
+                        )
+                        + ", not one the registrar generates: it may be the operator's, and "
+                        "is left"
                     )
                 return
             await self.cli.run("provider", "delete", gone.provider)
@@ -465,6 +560,30 @@ class Registrar:
             f"deleted the provider {gone.provider}: no server uses it; revoke its value "
             "upstream if it must stop working"
         )
+
+
+_VARYING: Final = re.compile(
+    r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:[.,]\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?"
+    r"|\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b"
+    r"|\b(?:0x)?[0-9a-f]{12,}\b"
+    r"|\b\d+(?:\.\d+)?(?:ns|us|µs|ms|s)\b",
+    re.IGNORECASE,
+)
+"""What a command's error says that changes from one try to the next: times, IDs and
+durations."""
+
+
+def steady(reason: str) -> str:
+    """``reason`` as the same trouble says it at each poll, so that control records it once:
+    its first line, without the times, IDs and durations a command's error may carry, at
+    most 500 characters."""
+    first = next((line.strip() for line in reason.splitlines() if line.strip()), "")
+    return " ".join(_VARYING.sub("…", first).split())[:500]
+
+
+def _at(milliseconds: int) -> str:
+    """A sealing time, as a reason says it."""
+    return datetime.fromtimestamp(milliseconds / 1000, UTC).isoformat(timespec="seconds")
 
 
 async def _ended(process: asyncio.subprocess.Process) -> None:

@@ -97,6 +97,7 @@ class ControlStore:
         self._db: sqlite3.Connection | None = None
         self._after: list[Callable[[], None]] | None = None
         self._subscribers: dict[str, list[Subscriber]] = {}
+        self._truncate_owed = False
 
     @property
     def missing(self) -> bool:
@@ -164,6 +165,31 @@ class ControlStore:
                 action()
             except Exception:
                 _log.exception("an action after a committed change failed")
+
+    def truncate_log(self, *, owed: bool = False, wait: float = 0.25) -> bool:
+        """Copy the write-ahead log into the database and truncate it to nothing, outside
+        any change, so that a page a change overwrote (such as a cleared envelope's, with
+        ``secure_delete``) is left in neither file. A reader holding the log past ``wait``
+        seconds keeps it from finishing: False, and the truncation is owed, which a later
+        call with ``owed`` makes; with ``owed`` and none owed, nothing is done."""
+        if self.readonly:
+            return False
+        with self._lock:
+            if owed and not self._truncate_owed:
+                return True
+            db = self._connection()
+            self._unnested(db)
+            db.execute(f"PRAGMA busy_timeout={max(0, int(wait * 1000))}")
+            try:
+                (busy, _, _) = db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            except sqlite3.OperationalError as error:
+                if not _busy(error):
+                    raise
+                busy = 1
+            finally:
+                db.execute(f"PRAGMA busy_timeout={int(self.timeout * 1000)}")
+            self._truncate_owed = busy != 0
+            return busy == 0
 
     def after_commit(self, action: Callable[[], None]) -> None:
         """Run ``action`` once the calling thread's open change commits, and never if it

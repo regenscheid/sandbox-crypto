@@ -44,7 +44,14 @@ from sandbox_science.contracts.sealing import (
 from sandbox_science.launcher import access_provider, sealed_provider
 from sandbox_science.launcher.config import LauncherError
 from sandbox_science.launcher.mcp import OpenShell
-from sandbox_science.launcher.registrar import TIMEOUT, TRIES, Registrar, make_key, public_file
+from sandbox_science.launcher.registrar import (
+    AHEAD,
+    TIMEOUT,
+    TRIES,
+    Registrar,
+    make_key,
+    public_file,
+)
 from sandbox_science.launcher.state import private_dir
 from sandbox_science.orchestrator.control import ControlError, ControlStore
 from sandbox_science.orchestrator.control.store import store_path
@@ -379,7 +386,12 @@ async def test_an_update_that_did_not_take_is_tried_a_few_times_then_failed(site
     assert site.records.record("credential", "notes").state == "failed"
     assert f"{TRIES} times" in (site.credential("notes").reason or "")
     await registrar.once()  # nothing pending: no more tries
-    assert [said.state for _, said in site.reports] == ["waiting"] * (TRIES - 1) + ["failed"]
+    # Its provider holds no value of the credential's, so control lists it to delete: not
+    # there, it is told deleted at once.
+    assert [said.state for _, said in site.reports] == ["waiting"] * (TRIES - 1) + [
+        "failed",
+        "deleted",
+    ]
     assert "provider create" not in site.journal.read_text()  # the wrapper refused each
 
 
@@ -466,29 +478,32 @@ def _running(pid: int) -> bool:
         return False
 
 
-async def test_a_write_from_before_the_one_applied_is_refused_and_a_lost_report_made_again(
+async def test_an_envelope_sealed_before_the_last_one_taken_is_refused_seen_or_not(
     site: Site,
 ) -> None:
-    """L7 of the review of M3: the registrar remembers, in a file of its own, each server's
-    last write applied and every write it saw before; a store of control's restored to an
-    earlier state gives an older write again, which is refused rather than putting an old
-    value back. A report of the last write that was lost is made again, the provider left
-    alone."""
+    """L7 of the review of M3 and its re-check: an envelope's sealing time is in its
+    associated data, and the registrar applies none of a server sealed no later than the
+    last it took for that server, so that a store of control's restored to an earlier state
+    puts no old value back: neither a write it applied before nor one it never saw, set and
+    then replaced before its poll. A report of the last write that was lost is made again,
+    the provider left alone."""
     site.set("notes", {"NOTES_TOKEN": VALUE})
-    (old,) = pending(site.records).pending
+    (seen,) = pending(site.records).pending
     registrar = site.registrar()
     await registrar.once()
-    site.set("notes", {"NOTES_TOKEN": OTHER})
+    site.set("notes", {"NOTES_TOKEN": "test-secret-never-seen"})
+    (unseen,) = pending(site.records).pending
+    site.set("notes", {"NOTES_TOKEN": OTHER})  # replaced before the registrar's poll
     await registrar.once()
     assert site.gateway()["provider_values"]["ss-mcp-notes"] == {"NOTES_TOKEN": digest(OTHER)}
-    restored = ManagedCredentials(pending=(old,))
-    reported: list[CredentialReport] = []
-    again = site.registrar(read=lambda: restored)
-    again.report = lambda server, said: reported.append(said)
-    await again.once()
-    assert [(said.state, "before the one last applied" in said.reason) for said in reported] == [
-        ("failed", True)
-    ]
+    for old in (seen, unseen):
+        reported: list[CredentialReport] = []
+        again = site.registrar(read=lambda old=old: ManagedCredentials(pending=(old,)))
+        again.report = lambda server, said, reported=reported: reported.append(said)
+        await again.once()
+        assert [(said.state, "no later than the write" in said.reason) for said in reported] == [
+            ("failed", True)
+        ]
     assert site.gateway()["provider_values"]["ss-mcp-notes"] == {"NOTES_TOKEN": digest(OTHER)}
     # The last write's report lost: made again, without updating the provider again.
     site.set("notes", {"NOTES_TOKEN": VALUE})
@@ -503,6 +518,101 @@ async def test_a_write_from_before_the_one_applied_is_refused_and_a_lost_report_
     await site.registrar().once()
     assert site.records.record("credential", "notes").state == "applied"
     assert site.gateway()["provider_revisions"]["ss-mcp-notes"] == revisions
+
+
+@pytest.mark.parametrize("memory", ["missing", "unreadable"])
+async def test_a_memory_lost_takes_nothing_sealed_before_it_is_begun_again(
+    site: Site, memory: str
+) -> None:
+    """L1 of the re-check of M3: a registrar whose memory is missing or cannot be read
+    begins it anew, at its time, and takes no envelope sealed before then, so that what it
+    forgot is refused rather than replayed; it says so, and a credential set again after it
+    is applied."""
+    site.set("notes", {"NOTES_TOKEN": VALUE})
+    (old,) = pending(site.records).pending
+    await site.registrar().once()
+    site.set("notes", {"NOTES_TOKEN": OTHER})
+    await site.registrar().once()
+    written = site.key_file.with_name("written.json")
+    if memory == "missing":
+        written.unlink()
+    else:
+        written.write_text("{not json")
+    reported: list[CredentialReport] = []
+    forgetful = site.registrar(read=lambda: ManagedCredentials(pending=(old,)))
+    forgetful.report = lambda server, said: reported.append(said)
+    await forgetful.once()
+    assert [(said.state, "begun anew" in said.reason) for said in reported] == [("failed", True)]
+    assert any("begun anew" in line and "set those pending again" in line for line in site.said)
+    assert site.gateway()["provider_values"]["ss-mcp-notes"] == {"NOTES_TOKEN": digest(OTHER)}
+    site.set("notes", {"NOTES_TOKEN": "test-secret-set-again"})
+    await site.registrar().once()
+    assert site.records.record("credential", "notes").state == "applied"
+
+
+async def test_a_memory_that_cannot_be_saved_applies_nothing_and_says_why(site: Site) -> None:
+    """A note of the re-check of M3: the registrar saves the write it takes before it
+    applies it; while it cannot, it applies nothing, at no poll, and the record says why."""
+    site.set("notes", {"NOTES_TOKEN": VALUE})
+    folder = site.key_file.parent
+    folder.chmod(0o500)
+    try:
+        registrar = site.registrar()
+        for _ in range(3):
+            await registrar.once()
+    finally:
+        folder.chmod(0o700)
+    credential = site.credential("notes")
+    assert site.records.record("credential", "notes").state == "pending"
+    assert "cannot be saved" in (credential.reason or "")
+    assert "ss-mcp-notes" not in site.gateway()["providers"]
+    await registrar.once()
+    assert site.records.record("credential", "notes").state == "applied"
+
+
+async def test_an_envelope_sealed_far_ahead_of_the_registrars_clock_fails(site: Site) -> None:
+    """L1 of the re-check of M3: no envelope sealed more than ``AHEAD`` ahead of the
+    registrar's clock is taken, so that no clock that runs ahead moves a server's order
+    past the credentials set after it."""
+    ahead = sealing.sealed_now() + AHEAD + 60_000
+    bound = sealing.Bound(
+        deployment=site.public.deployment, server="notes", write=sealing.new_write(),
+        sealed_at=ahead, provider="ss-mcp-notes", headers=NOTES.headers, scheme=NOTES.scheme,
+    )  # fmt: skip
+    envelope = sealing.seal(site.public, bound, {"NOTES_TOKEN": VALUE})
+    set_sealed(site.records, ADMIN, "notes", envelope, expected=0)
+    await site.registrar().once()
+    assert site.records.record("credential", "notes").state == "failed"
+    assert "ahead of the registrar's clock" in (site.credential("notes").reason or "")
+    assert "ss-mcp-notes" not in site.gateway()["providers"]
+
+
+async def test_a_lost_report_is_made_again_only_for_the_provider_its_value_went_to(
+    site: Site,
+) -> None:
+    """L4 of the re-check of M3: a report the registrar made again from its memory names
+    the provider the value went to; a server moved to another provider since is not told
+    applied there, and its envelope, sealed for the other, fails."""
+    site.records.change(
+        OPERATOR, "server", "notes", NOTES.model_copy(update={"provider": "operator-p"}),
+        expected=1,
+    )  # fmt: skip
+    site.fake.write_text(json.dumps({"providers": ["operator-p"], "sandboxes": {}}))
+    site.set("notes", {"NOTES_TOKEN": VALUE}, actor=OPERATOR)
+    lost = site.registrar(attachable=("operator-p",))
+
+    def lose(server: str, said: CredentialReport) -> None:
+        raise LauncherError("control did not answer")
+
+    lost.report = lose
+    await lost.once()
+    site.records.change(OPERATOR, "server", "notes", NOTES, expected=2)  # back to its own
+    await site.registrar(attachable=("operator-p",)).once()
+    credential = site.credential("notes")
+    assert site.records.record("credential", "notes").state == "failed"
+    assert credential.provider != "ss-mcp-notes"
+    assert site.gateway()["providers"] == ["operator-p"]
+    assert site.records.record("server", "notes").state == "awaiting_credential"
 
 
 async def test_a_provider_of_the_registrars_goes_once_nothing_attaches_it(site: Site) -> None:
@@ -556,6 +666,114 @@ async def test_the_registrar_deletes_only_its_own_providers_whatever_control_nam
     assert reported == []
     assert sum("registrar deletes only its own" in line for line in site.said) == 1
     assert sum("not one the registrar generates" in line for line in site.said) == 1
+
+
+STRIP_TYPES = """
+if sys.argv[1:3] == ['provider', 'list']:
+    found = json.loads(subprocess.run([real, *sys.argv[1:]], capture_output=True, text=True).stdout)
+    for item in found['providers']:
+        item.pop('type', None)
+    print(json.dumps(found))
+    sys.exit(0)
+"""
+"""An OpenShell CLI whose listing names no provider's profile."""
+
+
+async def test_a_provider_whose_profile_the_listing_does_not_name_is_left_alone(
+    site: Site,
+) -> None:
+    """L3 of the re-check of M3: when the gateway's listing names no profile, the registrar
+    cannot tell its own provider from one made by hand under its name: it neither deletes
+    it nor writes a value into it, and says so."""
+    site.set("notes", {"NOTES_TOKEN": VALUE})
+    await site.registrar().once()
+    untyped = site.wrapped("untyped", "import json\n" + STRIP_TYPES)
+    answer = ManagedCredentials(removed=(RemovedProvider(server="notes", provider="ss-mcp-notes"),))
+    reported: list[CredentialReport] = []
+    deleting = site.registrar(read=lambda: answer, cli=untyped)
+    deleting.report = lambda server, said: reported.append(said)
+    await deleting.once()
+    assert "ss-mcp-notes" in site.gateway()["providers"]
+    assert reported == []
+    assert any("no profile the gateway's listing names" in line for line in site.said)
+    site.set("notes", {"NOTES_TOKEN": OTHER})
+    await site.registrar(cli=untyped).once()
+    assert site.records.record("credential", "notes").state == "failed"
+    assert "names no profile" in (site.credential("notes").reason or "")
+    assert site.gateway()["provider_values"]["ss-mcp-notes"] == {"NOTES_TOKEN": digest(VALUE)}
+
+
+async def test_an_update_whose_last_listing_fails_is_applied_once(site: Site) -> None:
+    """L2 of the re-check of M3: an update that went through, whose listing after it does
+    not answer, is applied, its revision unknown, and its connectors attached again: never
+    made again at the next polls, each closing every attached sandbox's connections."""
+    site.set("notes", {"NOTES_TOKEN": VALUE})
+    await site.registrar().once()
+    marker = site.tmp_path / "updated"
+    flaky = site.wrapped(
+        "flaky-after",
+        "if sys.argv[1:3] == ['provider', 'update']:\n"
+        "    done = subprocess.run([real, *sys.argv[1:]], stdout=subprocess.DEVNULL,"
+        " stderr=subprocess.DEVNULL)\n"
+        f"    open({str(marker)!r}, 'w').close()\n"
+        "    sys.exit(done.returncode)\n"
+        f"if sys.argv[1:3] == ['provider', 'list'] and os.path.exists({str(marker)!r}):\n"
+        f"    os.unlink({str(marker)!r})\n"
+        "    print('error: the gateway is not reachable', file=sys.stderr)\n"
+        "    sys.exit(1)",
+    )
+    site.set("notes", {"NOTES_TOKEN": OTHER})
+    registrar = site.registrar(cli=flaky)
+    for _ in range(3):
+        await registrar.once()
+    credential = site.credential("notes")
+    assert site.records.record("credential", "notes").state == "applied"
+    assert credential.revision is None
+    assert "its revision is not known" in (credential.reason or "")
+    assert site.gateway()["provider_revisions"]["ss-mcp-notes"] == 2  # updated once
+    assert site.reattached == ["ss-mcp-notes"]
+
+
+async def test_a_public_key_file_that_is_not_the_private_keys_holds_every_credential(
+    site: Site,
+) -> None:
+    """A note of the re-check of M3: on a host the registrar's process checks its private
+    key against the public half beside it, which control was given; another pair's waits,
+    saying so, rather than failing every credential as sealed to another key."""
+    site.set("notes", {"NOTES_TOKEN": VALUE})
+    other = sealing.public(sealing.generate("host-0123456789abcdef"))
+    public_file(site.key_file).write_text(other.model_dump_json())
+    await site.registrar().once()
+    assert site.records.record("credential", "notes").state == "pending"
+    assert "is not the public half of its key" in (site.credential("notes").reason or "")
+    assert "ss-mcp-notes" not in site.gateway()["providers"]
+
+
+async def test_a_reason_that_changes_with_each_try_is_told_once(site: Site) -> None:
+    """A note of the re-check of M3: a command's error with a time or an ID in it says the
+    same trouble differently at each poll; the registrar tells control its first line
+    without them, once, not a new reason every poll."""
+    counter = site.tmp_path / "count"
+    noisy = site.wrapped(
+        "noisy",
+        "if sys.argv[1:3] == ['provider', 'list']:\n"
+        f"    n = int(open({str(counter)!r}).read()) + 1 \\\n"
+        f"        if os.path.exists({str(counter)!r}) else 1\n"
+        f"    open({str(counter)!r}, 'w').write(str(n))\n"
+        "    print(f'2026-12-15T05:00:{n:02d}.123Z gateway unreachable, request '\n"
+        "          f'{n:08x}-0000-4000-8000-{n:012x}, after {n}.5s', file=sys.stderr)\n"
+        "    print('second line', file=sys.stderr)\n"
+        "    sys.exit(1)",
+    )
+    site.set("notes", {"NOTES_TOKEN": VALUE})
+    registrar = site.registrar(cli=noisy)
+    for _ in range(4):
+        await registrar.once()
+    waits = [said for _, said in site.reports if said.state == "waiting"]
+    assert len(waits) == 1
+    assert "gateway unreachable" in waits[0].reason
+    assert "2026-12-15" not in waits[0].reason
+    assert "second line" not in waits[0].reason
 
 
 async def test_one_providers_deletion_that_fails_keeps_no_other_from_going(site: Site) -> None:

@@ -59,26 +59,40 @@ PROVIDER_KEY: Final = r"[A-Z][A-Z0-9_]{0,127}"
 """A provider's key, as the policy's placeholders name it (``${provider:NAME.KEY}``)."""
 
 RESERVED_KEYS: Final = frozenset(
-    {"PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "TZ", "TMPDIR", "TEMP", "TMP", "IFS",
-     "ENV", "PS4", "PWD", "CDPATH", "LANG", "LANGUAGE", "NO_PROXY", "ALL_PROXY", "HOSTALIASES",
-     "RES_OPTIONS", "LOCALDOMAIN", "LOCPATH", "NLSPATH", "GCONV_PATH", "GODEBUG",
-     "SSLKEYLOGFILE", "MALLOC_CONF"}
+    {"PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "TERMINFO", "TERMINFO_DIRS", "TZ",
+     "TZDIR", "TMPDIR", "TEMP", "TMP", "IFS", "ENV", "PS1", "PS2", "PS3", "PS4",
+     "PROMPT_COMMAND", "SHELLOPTS", "BASHOPTS", "PWD", "OLDPWD", "CDPATH", "INPUTRC", "ZDOTDIR",
+     "LANG", "LANGUAGE", "HOSTALIASES", "RES_OPTIONS", "LOCALDOMAIN", "LOCPATH", "NLSPATH",
+     "GCONV_PATH", "SSLKEYLOGFILE", "REQUESTS_CA_BUNDLE", "CLASSPATH", "EDITOR", "VISUAL",
+     "PAGER", "BROWSER", "DISPLAY", "XAUTHORITY", "GODEBUG", "GOTRACEBACK", "GOMAXPROCS", "GOGC",
+     "GOMEMLIMIT", "GOFLAGS", "GOENV", "GOROOT", "GOPATH", "GOCACHE", "GOTOOLCHAIN", "GOPROXY",
+     "GOPRIVATE", "GONOSUMDB", "GONOPROXY", "GOINSECURE", "RUSTFLAGS"}
 )  # fmt: skip
 RESERVED_KEY_PREFIXES: Final = (
-    "LD_", "DYLD_", "PYTHON", "OPENSHELL", "SSL_", "OPENSSL_", "NSS_", "RUST_", "CARGO_",
-    "GLIBC_", "MALLOC_", "MIMALLOC_", "JEMALLOC_", "TCMALLOC_", "LC_", "XDG_", "KUBE", "HTTP_",
-    "HTTPS_", "FTP_", "GRPC_", "CURL_", "GIT_", "BASH_", "OTEL_", "TOKIO_", "SYSTEMD_", "DBUS_",
+    "LD_", "DYLD_", "PYTHON", "PERL", "RUBY", "GEM_", "NODE_", "NPM_", "JAVA_", "JDK_", "PIP_",
+    "OPENSHELL", "SSL_", "OPENSSL_", "NSS_", "GNUTLS_", "KRB5", "SSH_", "GPG", "GNUPG",
+    "RUST_", "CARGO_", "GLIBC_", "MALLOC_", "MIMALLOC_", "JEMALLOC_", "TCMALLOC_", "LC_",
+    "XDG_", "KUBE", "DOCKER_", "HTTP_", "HTTPS_", "FTP_", "GRPC_", "CURL_", "GIT_", "BASH_",
+    "OTEL_", "TOKIO_", "SYSTEMD_", "DBUS_",
 )  # fmt: skip
+RESERVED_KEY_SUFFIXES: Final = ("_PROXY", "_CA_BUNDLE")
 """Provider keys no record takes: the registrar gives each value to ``openshell provider
 create`` or ``update`` as a variable of its key's name, and these are variables that change
-how a program runs, where it connects or what it writes (``LD_PRELOAD``, ``SSLKEYLOGFILE``,
-``HTTPS_PROXY``, ``RUST_LOG``, ``OTEL_EXPORTER_OTLP_ENDPOINT``). A denylist: the registrar
-also refuses a key that names a variable of its own environment."""
+how a program runs, what it loads, where it connects or what it writes (``LD_PRELOAD``,
+``NODE_OPTIONS``, ``SSLKEYLOGFILE``, ``HTTPS_PROXY``, ``GOTRACEBACK``, ``SSH_ASKPASS``,
+``OTEL_EXPORTER_OTLP_ENDPOINT``), by name (``RESERVED_KEYS``), by prefix
+(``RESERVED_KEY_PREFIXES``) or by suffix (``RESERVED_KEY_SUFFIXES``). A denylist, since an
+allowed shape would refuse keys in use, such as ``CF_ACCESS_CLIENT_ID``: the registrar also
+refuses a key that names a variable of its own environment."""
 
 
 def reserved_key(key: str) -> bool:
     """Whether ``key`` names a variable that changes how a program runs."""
-    return key in RESERVED_KEYS or key.startswith(RESERVED_KEY_PREFIXES)
+    return (
+        key in RESERVED_KEYS
+        or key.startswith(RESERVED_KEY_PREFIXES)
+        or key.endswith(RESERVED_KEY_SUFFIXES)
+    )
 
 
 def _unreserved(key: str) -> str:
@@ -90,8 +104,27 @@ def _unreserved(key: str) -> str:
     return key
 
 
+REGISTRARS: Final = "ss-mcp-"
+"""The prefix of the providers the registrar makes, ``ss-mcp-<server>``: no provider the
+operator names or a server adopts has it, so that no server's credential is ever written
+into a provider of the operator's by its name (MC-20, MC-50)."""
+
+
+def _operators(name: str) -> str:
+    if name.startswith(REGISTRARS):
+        raise ValueError(
+            f"{name} is a provider name of the registrar's own ({REGISTRARS}<server>): name "
+            "the operator's provider otherwise"
+        )
+    return name
+
+
 ServerName = Annotated[str, StringConstraints(pattern=rf"^{SERVER_NAME}$")]
 ProviderName = Annotated[str, StringConstraints(pattern=rf"^{PROVIDER_NAME}$")]
+OperatorProviderName = Annotated[
+    str, StringConstraints(pattern=rf"^{PROVIDER_NAME}$"), AfterValidator(_operators)
+]
+"""A provider the operator registers, and a server's adopted one: never ``ss-mcp-…``."""
 HeaderName = Annotated[str, StringConstraints(pattern=rf"^{HEADER_NAME}$")]
 ProviderKey = Annotated[
     str, StringConstraints(pattern=rf"^{PROVIDER_KEY}$"), AfterValidator(_unreserved)
@@ -119,7 +152,7 @@ class ConnectorServer(Contract):
     headers: Annotated[
         dict[HeaderName, ProviderKey], AfterValidator(distinct_headers), Field(max_length=16)
     ] = Field(default_factory=dict[str, str])
-    provider: ProviderName | None = None
+    provider: OperatorProviderName | None = None
     scheme: Scheme | None = None
     """A bearer server's scheme, sent as ``<scheme> <placeholder>`` (MC-24)."""
 

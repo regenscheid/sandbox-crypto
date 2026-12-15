@@ -78,6 +78,9 @@ _ROW: Final = (
 _SECURE_DELETE: Final = {0: "OFF", 1: "ON", 2: "FAST"}
 _HELD: ContextVar[list[tuple[object, ...]] | None] = ContextVar("managed_log", default=None)
 """The log lines of the change being made, which are logged once it commits."""
+_CLEARED: ContextVar[list[str] | None] = ContextVar("managed_cleared", default=None)
+"""The servers whose envelope the change being made cleared, after which the store's
+write-ahead log is truncated (``truncated``)."""
 _TOLERANT: ContextVar[bool] = ContextVar("managed_tolerant", default=False)
 """Whether reads take a stored record that no longer parses (``tolerant``)."""
 UNREADABLE: Final = "unreadable"
@@ -265,6 +268,7 @@ class ManagedRecords:
                 except sqlite3.IntegrityError as error:
                     raise ControlError(INVALID_REQUEST, refused(error)) from None
                 emit(lines)
+                truncated(self.control)
             return made
         except ControlError as error:
             if error.kind in _REFUSALS:
@@ -331,7 +335,28 @@ def put(
         )  # fmt: skip
     detached = None if adopt else found.detached_from
     keep = found.status if live else "active"
-    return _store(db, actor, operation, found, actor.owner, keep, body, detached, note)
+    stored = _store(db, actor, operation, found, actor.owner, keep, body, detached, note)
+    if isinstance(body, Server) and live and isinstance(found.body, Server):
+        before = found.body.provider or f"ss-mcp-{name}"
+        if (body.provider or f"ss-mcp-{name}") != before:
+            _moved(db, actor, name, before)
+    return stored
+
+
+def _moved(db: sqlite3.Connection, actor: Actor, name: str, before: str) -> None:
+    """Server ``name`` moved from the provider ``before`` to another: the operator's value
+    its credential stands for (``external``, or ``inherited`` by a setting pending) is in
+    ``before``, which it names from now on, so that the server waits for a credential in
+    its new provider rather than being served from one that may hold none (MC-15, MC-50).
+    A value the registrar applied names its provider already."""
+    with tolerant():
+        held = row(db, "credential", name)
+    if held is None or held.status != "active" or not isinstance(held.body, Credential):
+        return
+    body = held.body
+    if (body.state == "external" or body.inherited) and body.provider is None:
+        moved = Credential.model_validate({**body.model_dump(), "provider": before})
+        kept_as(db, actor, "change", held, moved, {"server_moved_from": before})
 
 
 def _adoption(
@@ -483,17 +508,19 @@ def kept_as(
 def clear_envelopes(db: sqlite3.Connection, server: str) -> None:
     """Clear ``server``'s envelope pending, if any: its row, and so its write ID, is kept.
     SQLite overwrites what it clears with zeros (``secure_delete``), so that its ciphertext
-    stays in no free page of the file, though its earlier page may stay in the write-ahead
-    log until the next checkpoint."""
+    stays in no free page of the file; once the change commits, the write-ahead log, which
+    still holds the pages that held it, is checkpointed and truncated (``truncated``)."""
     (was,) = db.execute("PRAGMA secure_delete").fetchone()
     db.execute("PRAGMA secure_delete=ON")
     try:
-        db.execute(
+        done = db.execute(
             "UPDATE managed_envelopes SET envelope=NULL WHERE server=? AND envelope IS NOT NULL",
             (server,),
         )
     finally:
         db.execute(f"PRAGMA secure_delete={_SECURE_DELETE.get(int(was), 'OFF')}")
+    if done.rowcount and (cleared := _CLEARED.get()) is not None:
+        cleared.append(server)
 
 
 def row(db: sqlite3.Connection, kind: str, name: str) -> Record | None:
@@ -548,10 +575,21 @@ def held() -> Generator[list[tuple[object, ...]]]:
     change has committed: a change rolled back, such as a dry run, logs none."""
     lines: list[tuple[object, ...]] = []
     token = _HELD.set(lines)
+    cleared = _CLEARED.set([])
     try:
         yield lines
     finally:
+        _CLEARED.reset(cleared)
         _HELD.reset(token)
+
+
+def truncated(control: ControlStore) -> None:
+    """After a change ``held`` that cleared an envelope has committed: the store's
+    write-ahead log checkpointed and truncated, so that the pages that held the envelope
+    are left in neither file; owed, and made at the registrar's next poll, if a reader
+    holds the log now (``ControlStore.truncate_log``)."""
+    if _CLEARED.get():
+        control.truncate_log()
 
 
 def emit(lines: list[tuple[object, ...]]) -> None:
@@ -743,7 +781,8 @@ def state(db: sqlite3.Connection, kind: str, name: str, status: str, body: Body)
                 held = None if found is None else Credential.model_validate_json(found[0])
             except ValidationError:
                 held = None  # one that no longer parses applies nothing
-            if held is None or held.keys != body.keys() or not held.holds_value:
+            provider = body.provider or f"ss-mcp-{name}"
+            if held is None or held.keys != body.keys() or not held.holds_value(provider):
                 return "awaiting_credential"
     return "unknown"
 

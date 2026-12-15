@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Sealed credentials (docs/specs/managed-connectors-and-skills.md, MC-18 to MC-22): a
+r"""Sealed credentials (docs/specs/managed-connectors-and-skills.md, MC-18 to MC-22): a
 server's credential values sealed where they are entered, to the registrar's public key,
 so that only the registrar opens them, and only for the write they were sealed for.
 
@@ -16,17 +16,27 @@ which WebCrypto offers as well as the ``cryptography`` package:
   ``TextEncoder`` make of it, which the registrar counts again when it opens one (the order
   of its keys does not matter);
 - the associated data (``Bound.associated_data``) is ``{"deployment", "headers", "key",
-  "provider", "scheme", "server", "version", "write"}`` as JSON with its keys sorted, no
-  spaces and ASCII only, ``headers`` the list of ``[header, key]`` pairs sorted by header.
-  So an envelope opens only for the deployment, the sealing key, the server, the
-  credential's write ID, the provider and the headers it was sealed for: moved to another
-  server, or offered as another write, it does not open.
+  "provider", "scheme", "sealed_at", "server", "version", "write"}`` as JSON with its keys
+  sorted, no spaces and ASCII only, ``headers`` the list of ``[header, key]`` pairs sorted
+  by header, ``sealed_at`` the integer the envelope carries. So an envelope opens only for
+  the deployment, the sealing key, the server, the credential's write ID and the time it
+  was sealed, the provider and the headers it was sealed for: moved to another server, or
+  offered as another write or as one sealed at another time, it does not open; and the
+  registrar applies no envelope of a server sealed no later than the last it took for that
+  server, so that an older value is not put back.
 
 For the browser's WebCrypto (lane M6), which must make the same bytes (a test pins them):
 the associated data's keys in exactly this sorted order, ``"scheme": null`` when there is
-none (never left out), the headers sorted by code unit (JavaScript's default ``sort()``,
+none (never left out), ``sealed_at`` as ``Date.now()``, an integer that ``JSON.stringify``
+writes as its digits, the headers sorted by code unit (JavaScript's default ``sort()``,
 never ``localeCompare``; header names are ASCII), and the sealing key's ID computed as the
-SHA-256 of the decoded point, never taken from the ``id`` the workspace serves with it.
+SHA-256 of the decoded point, never taken from the ``id`` the workspace serves with it. A
+value must be printable as Python's ``str.isprintable`` has it, which the registrar checks
+again: no character of Unicode's categories C (control, format such as ZWJ U+200D,
+unassigned) or Z (separators, such as NBSP U+00A0) but the space U+0020, by Python's own
+Unicode database, which may know fewer characters than the browser's; JavaScript's
+``/^(?:[^\p{C}\p{Z}]| )+$/u`` is the same test but for characters that database lacks,
+which the registrar refuses, naming the key.
 
 Every binary field is base64url without padding. The registrar's key pair is made by
 ``generate``: the private half is the registrar's alone (``RegistrarKey``, a file), the
@@ -44,6 +54,8 @@ import binascii
 import hashlib
 import json
 import os
+import threading
+import time
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Annotated, Final, Literal, cast
 
@@ -79,6 +91,10 @@ KeyId = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
 """A sealing key's ID: the SHA-256 of its uncompressed point."""
 WriteId = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{32}$")]
 """A credential's write ID, 128 random bits the sealer chooses: control takes each once."""
+SealedAt = Annotated[int, Field(ge=0, lt=2**53)]
+"""When an envelope was sealed, by the sealer's clock: milliseconds since the Unix epoch, an
+integer JavaScript holds exactly. The registrar applies no envelope of a server sealed no
+later than the last one it took for that server (``registrar.Written``)."""
 Deployment = Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9.:/-]{0,126}$")]
 """A deployment's name, as its key pair was made for it: ``<namespace>/<name>`` for a
 Kubernetes site, ``host-<16 hex>`` on a host."""
@@ -143,6 +159,9 @@ class Envelope(Contract):
     key: KeyId
     """The sealing key's ID it was sealed to."""
     write: WriteId
+    sealed_at: SealedAt
+    """When it was sealed, which its associated data binds, so that control can neither
+    change it nor give an older envelope for a newer one."""
     ephemeral: Point
     nonce: Nonce
     sealed: Sealed
@@ -152,14 +171,28 @@ class Envelope(Contract):
         return hashlib.sha256(self.model_dump_json().encode()).hexdigest()
 
 
+_SEALED: Final = [0]
+_SEALED_LOCK: Final = threading.Lock()
+
+
+def sealed_now() -> int:
+    """The time of a sealing now, in milliseconds since the Unix epoch: later than any this
+    process gave before, so that two settings it seals within a millisecond keep their
+    order."""
+    with _SEALED_LOCK:
+        _SEALED[0] = max(time.time_ns() // 1_000_000, _SEALED[0] + 1)
+        return _SEALED[0]
+
+
 class Bound(Contract):
     """What an envelope is sealed for, its associated data: the deployment, the server,
-    the write, the provider the registrar puts it into and each header with the provider
-    key it takes, and a ``bearer`` server's scheme."""
+    the write and when it was sealed, the provider the registrar puts it into and each
+    header with the provider key it takes, and a ``bearer`` server's scheme."""
 
     deployment: Deployment
     server: ServerName
     write: WriteId
+    sealed_at: SealedAt = Field(default_factory=sealed_now)
     provider: ProviderName
     headers: Annotated[
         dict[HeaderName, ProviderKey],
@@ -180,6 +213,7 @@ class Bound(Contract):
             "key": key,
             "provider": self.provider,
             "scheme": self.scheme,
+            "sealed_at": self.sealed_at,
             "server": self.server,
             "version": VERSION,
             "write": self.write,
@@ -203,7 +237,10 @@ def checked_values(values: Mapping[str, object], keys: tuple[str, ...]) -> dict[
         if not isinstance(value, str) or not value or len(value) > MAX_VALUE:
             raise SealingError(f"{key}'s value is not 1 to {MAX_VALUE} characters")
         if not value.isprintable():
-            raise SealingError(f"{key}'s value has a control character")
+            raise SealingError(
+                f"{key}'s value has a character that is not printable: a control, format, "
+                "unassigned or separator character other than the space, such as NBSP"
+            )
         found[key] = value
     if len(plaintext(found)) > MAX_PLAINTEXT:
         raise SealingError(f"the values are over {MAX_PLAINTEXT} bytes together, as UTF-8 JSON")
@@ -264,6 +301,7 @@ def seal(key: SealingKey, bound: Bound, values: Mapping[str, str]) -> Envelope:
     return Envelope(
         key=key.id,
         write=bound.write,
+        sealed_at=bound.sealed_at,
         ephemeral=encoded(point),
         nonce=encoded(nonce),
         sealed=encoded(sealed),
@@ -280,7 +318,11 @@ def unseal(key: RegistrarKey, envelope: Envelope, bound: Bound) -> dict[str, str
     mine = public(key)
     if envelope.key != mine.id:
         raise SealingError("it was sealed to another key: enter the credential again")
-    if envelope.write != bound.write or key.deployment != bound.deployment:
+    if (
+        envelope.write != bound.write
+        or envelope.sealed_at != bound.sealed_at
+        or key.deployment != bound.deployment
+    ):
         raise SealingError("it was not sealed for this write")
     try:
         sender = ec.EllipticCurvePublicKey.from_encoded_point(
@@ -356,6 +398,7 @@ class PendingCredential(Contract):
             deployment=deployment,
             server=self.server,
             write=self.write,
+            sealed_at=self.envelope.sealed_at,
             provider=self.provider,
             headers=self.headers,
             scheme=self.scheme,
