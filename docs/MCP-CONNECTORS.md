@@ -188,6 +188,28 @@ With `[mcp_direct]`, `sandbox-science up` gives each project of `[mcp_direct] pr
 - **The upgrade** from the direct path: the next `up` deletes and unbinds the recorded runtime sandbox, which held the provider and the MCP egress, as at any start, and makes the connectors; an older `[mcp_direct] project` is read as `projects = [project]`, and `up` says so.
 - **The workspace** is given every `[mcp_direct.servers]` server with its purpose and control's address with the workspace's check token (`--mcp-service`, `--mcp-check`), and no project. Each project's Connectors page lists the servers control's status names for it (`GET /mcp-status`), each served, not in its policy (its revision in force, the floor or the pool ceiling leaves it out) or with its connector unavailable since when, the time control said so, and the project's connector: connected since when, or not, and the superseded connections still draining, with their requests in flight; its canaries are its own, and its check lists through its connector, naming the project. A project the status names no server for has no connector and lists none, and one whose policy leaves every server out has none either, its servers listed out of its policy; a project whose connector is down, not connected or not registered at control (as while its owner fences it), lists its servers unavailable since when, and its check goes to control, which answers for it. While control cannot be asked, the page lists no server and says why; it reads control's status again every 30 s while shown, and marks it stale when it could not ([workspace](WORKSPACE.md), [spec](specs/connector-sandboxes.md), CS-20). The connector sandboxes reach `main`, and so the owner's instance, only after the lab on real OpenShell passes ([spec](specs/connector-sandboxes.md#delivery-and-tests)).
 
+### Managed records (lane M1)
+
+The servers, the connector projects with their servers, and the skill sources are also
+**managed records** in the control store, which the app, the operator's CLI and a
+declarative file change alike ([managed connectors and
+skills](specs/managed-connectors-and-skills.md), [M1 as
+built](specs/managed-connectors-and-skills.md#m1-as-built)). Until lane M2 nothing reads them
+to serve a run: the launcher, the runtime manager and control take `[mcp_direct]` as above.
+
+- `up` writes the config's `[mcp_direct]` and `[skills.packs]` as the file `launcher`
+  (`<state_dir>/launcher-managed.toml`) and applies it (`sandbox-science-harness managed
+  apply`): each server with credential headers names the config's one provider and has an
+  `external` credential, the one `provider_env_file` or the operator registers. A refusal
+  is said, and `up` goes on.
+- `sandbox-science-harness managed … --state-dir <state_dir>/control` lists, shows and
+  changes the records, each change at the revision read (`--expected`) and attributed to
+  `cli:<login name>`; `managed events` lists them. A record a file owns is read-only to the
+  CLI until `managed detach`; `managed apply FILE --dry-run` prints what an apply would
+  change and its plan digest, which `apply --plan` then requires. `managed credential set`
+  reads a credential from a private file or named variables, never an argument, and
+  stores nothing until the sealing key exists (lane M3).
+
 ## Classification files
 
 A server's tools are classified by effect (D96) in checked-in files that the policy names with `mcp.servers.<server>.classification: <name>`: every `*.yaml` under `packages/policy/src/sandbox_science/policy/classifications/<name>/`, read in the policy files' strict dialect. A portal gets one file per server behind it, each for the tools whose names start with its `prefix`; no tool may be in two files. The admin reviews each file, and only the accepted file decides calls ([effect classes](POLICY.md#effect-classes-d96-d97)).

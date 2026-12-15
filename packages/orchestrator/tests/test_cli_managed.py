@@ -1,0 +1,243 @@
+# SPDX-License-Identifier: MIT
+"""``sandbox-science-harness managed`` (docs/specs/managed-connectors-and-skills.md, MC-7
+to MC-9, MC-44): the operator's commands on the control store's records, attributed to
+their login name, credentials never taken as an argument, and ``apply`` with its dry run."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from sandbox_science.orchestrator import cli
+from sandbox_science.orchestrator.control import ControlStore
+from sandbox_science.orchestrator.control.store import store_path
+from sandbox_science.orchestrator.managed import ManagedRecords
+
+SECRET = "test-secret-0123456789"
+
+
+@pytest.fixture(autouse=True)
+def login(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("getpass.getuser", lambda: "andy")
+
+
+def _run(capsys: pytest.CaptureFixture[str], state: Path, *argv: str) -> tuple[int, Any, str]:
+    status = cli.main(["managed", *argv[:2], *argv[2:], "--state-dir", str(state)])
+    out, err = capsys.readouterr()
+    return status, json.loads(out) if status == 0 else None, err
+
+
+def _records(state: Path) -> ManagedRecords:
+    return ManagedRecords(ControlStore(store_path(state)))
+
+
+def test_the_operators_changes_are_attributed_to_their_login_name(tmp_path, capsys):
+    """MC-7: ``cli:<name>``, the way ``cli``."""
+    status, made, _ = _run(capsys, tmp_path, "server", "add", "papers", "--about", "Papers")
+    assert status == 0
+    assert (made["revision"], made["owner"], made["body"]["about"]) == (1, "interactive", "Papers")
+    status, events, _ = _run(capsys, tmp_path, "events")
+    assert (events[0]["actor"]["way"], events[0]["actor"]["name"]) == ("cli", "andy")
+
+
+def test_each_record_changes_through_its_command(tmp_path, capsys):
+    run = lambda *argv: _run(capsys, tmp_path, *argv)  # noqa: E731
+    assert (
+        run("server", "add", "papers", "--auth", "headers", "--header", "X-Key=PAPERS_KEY")[0] == 0
+    )
+    assert run("server", "change", "papers", "--no-index", "--expected", "1")[1]["revision"] == 2
+    assert run("project", "add", "crypto")[0] == 0
+    assert run("assign", "crypto", "papers")[1]["state"] == "awaiting_credential"
+    assert run("server", "disable", "papers", "--expected", "2")[1]["status"] == "disabled"
+    assert run("server", "restore", "papers", "--expected", "3")[1]["status"] == "active"
+    assert run("unassign", "crypto", "papers", "--expected", "1")[1]["status"] == "removed"
+    source = ("source", "add", "pack", "--git", "https://git.example/pack", "--ref", "main")
+    assert run(*source)[1]["body"]["ref"] == "main"
+    assert run("source", "change", "pack", "--model-pass", "--expected", "1")[1]["body"] == {
+        "kind": "git",
+        "origin": "https://git.example/pack",
+        "ref": "main",
+        "path": None,
+        "model_pass": True,
+    }
+    assert run("source", "remove", "pack", "--expected", "2")[0] == 0
+    assert run("project", "remove", "crypto", "--expected", "1")[0] == 0
+    _, listed, _ = run("list")
+    assert [record["name"] for record in listed] == ["papers"]
+    _, shown, _ = run("show", "server", "papers")
+    assert [event["operation"] for event in shown["events"]][:2] == ["restore", "disable"]
+
+
+def test_a_stale_revision_and_a_files_record_are_refused_with_their_reason(tmp_path, capsys):
+    _run(capsys, tmp_path, "server", "add", "papers")
+    status, _, err = _run(capsys, tmp_path, "server", "disable", "papers")
+    assert status == 1
+    assert err.startswith("error: conflict: server papers is at revision 1, not 0")
+    path = tmp_path / "site.toml"
+    path.write_text('label = "site"\n[servers.portal]\n')
+    assert _run(capsys, tmp_path, "apply", str(path))[0] == 0
+    shown = _run(capsys, tmp_path, "show", "server", "portal")[1]
+    assert shown["record"]["owner"] == "file:site"
+    assert shown["applied"] == hashlib.sha256(path.read_bytes()).hexdigest()
+    status, _, err = _run(capsys, tmp_path, "server", "remove", "portal", "--expected", "1")
+    assert "owned by the file site" in err
+    assert _run(capsys, tmp_path, "detach", "server", "portal", "--expected", "1")[0] == 0
+    assert _run(capsys, tmp_path, "server", "remove", "portal", "--expected", "2")[0] == 0
+
+
+def test_undo_reverses_a_latest_change(tmp_path, capsys):
+    _run(capsys, tmp_path, "server", "add", "papers")
+    _run(capsys, tmp_path, "project", "add", "crypto")
+    _run(capsys, tmp_path, "assign", "crypto", "papers")
+    event = _run(capsys, tmp_path, "events")[1][0]["event"]
+    status, undone, _ = _run(capsys, tmp_path, "undo", str(event))
+    assert (status, undone["status"]) == (0, "removed")
+
+
+def test_apply_prints_its_dry_run_and_applies_only_the_plan_it_showed(tmp_path, capsys):
+    """MC-8: ``--dry-run`` changes nothing; ``--plan`` refuses another plan."""
+    path = tmp_path / "file.toml"
+    path.write_text(
+        'label = "atlas-test"\n[servers.papers]\n[projects.crypto]\nservers = ["papers"]\n'
+    )
+    status, dry, _ = _run(capsys, tmp_path, "apply", str(path), "--dry-run")
+    assert (status, dry["applied"]) == (0, False)
+    assert [step["action"] for step in dry["steps"]] == ["add", "add", "add"]
+    assert _run(capsys, tmp_path, "list")[1] == []
+    status, _, err = _run(capsys, tmp_path, "apply", str(path), "--plan", "0" * 64)
+    assert (status, "changed since the dry run" in err) == (1, True)
+    status, made, _ = _run(capsys, tmp_path, "apply", str(path), "--plan", dry["digest"])
+    assert (status, made["applied"]) == (0, True)
+    events = _run(capsys, tmp_path, "events")[1]
+    assert (events[0]["operation"], events[0]["actor"]["name"]) == ("apply", "atlas-test")
+    assert events[0]["detail"]["by"] == "cli:andy"
+
+
+def test_a_credential_is_never_an_argument(tmp_path, capsys):
+    """MC-9, F4's CLI part: no option takes a value."""
+    _run(
+        capsys,
+        tmp_path,
+        "server",
+        "add",
+        "papers",
+        "--auth",
+        "bearer",
+        "--header",
+        "Authorization=TOKEN",
+    )
+    for given in (["--value", SECRET], [f"TOKEN={SECRET}"]):
+        with pytest.raises(SystemExit) as refused:
+            cli.main(
+                ["managed", "credential", "set", "papers", *given, "--state-dir", str(tmp_path)]
+            )
+        assert refused.value.code == 2
+    capsys.readouterr()
+
+
+def test_a_credential_file_must_be_the_operators_own_and_private(tmp_path, capsys):
+    _run(
+        capsys,
+        tmp_path,
+        "server",
+        "add",
+        "papers",
+        "--auth",
+        "bearer",
+        "--header",
+        "Authorization=TOKEN",
+    )
+    values = tmp_path / "papers.env"
+    values.write_text(f"# the token\nexport TOKEN='{SECRET}'\n")
+    values.chmod(0o644)
+    status, _, err = _run(
+        capsys, tmp_path, "credential", "set", "papers", "--from-file", str(values)
+    )
+    assert (status, "mode 600" in err) == (1, True)
+    link = tmp_path / "link.env"
+    link.symlink_to(values)
+    values.chmod(0o600)
+    status, _, err = _run(capsys, tmp_path, "credential", "set", "papers", "--from-file", str(link))
+    assert (status, "cannot open" in err) == (1, True)
+    values.write_text("OTHER=1\n")
+    status, _, err = _run(
+        capsys, tmp_path, "credential", "set", "papers", "--from-file", str(values)
+    )
+    assert "gives no TOKEN" in err
+
+
+def test_a_read_credential_waits_for_sealing_and_nothing_is_stored(tmp_path, capsys, monkeypatch):
+    """MC-9, MC-19: read from a file or the environment, it is sealed in the operator's
+    process, which needs the registrar's key of lane M3: until then nothing is stored,
+    and no output, record or event holds the value."""
+    _run(
+        capsys,
+        tmp_path,
+        "server",
+        "add",
+        "papers",
+        "--auth",
+        "bearer",
+        "--header",
+        "Authorization=TOKEN",
+    )
+    values = tmp_path / "papers.env"
+    values.write_text(f'TOKEN="{SECRET}"\n')
+    os.chmod(values, 0o600)
+    monkeypatch.setenv("PAPERS_TOKEN", SECRET)
+    for given in (["--from-file", str(values)], ["--from-env", "TOKEN=PAPERS_TOKEN"]):
+        status, _, err = _run(capsys, tmp_path, "credential", "set", "papers", *given)
+        assert (status, "registrar's public key" in err, SECRET in err) == (1, True, False)
+    for stored in tmp_path.glob(f"{store_path(tmp_path).name}*"):
+        assert SECRET.encode() not in stored.read_bytes()
+    records = _records(tmp_path)
+    assert records.record("server", "papers").state == "awaiting_credential"
+    assert SECRET not in json.dumps([e.model_dump(mode="json") for e in records.events()])
+    records.control.close()
+    monkeypatch.delenv("PAPERS_TOKEN")
+    status, _, err = _run(
+        capsys, tmp_path, "credential", "set", "papers", "--from-env", "TOKEN=PAPERS_TOKEN"
+    )
+    assert "the environment gives no TOKEN" in err
+
+
+def test_a_removed_server_or_source_is_added_again_at_its_tombstones_revision(tmp_path, capsys):
+    """MC-3: ``add --expected`` names the tombstone's revision."""
+    run = lambda *argv: _run(capsys, tmp_path, *argv)  # noqa: E731
+    origin = ("--git", "https://git.example/pack")
+    for kind, extra in (("server", ()), ("source", origin)):
+        assert run(kind, "add", "named", *extra)[0] == 0
+        assert run(kind, "remove", "named", "--expected", "1")[0] == 0
+        status, again, _ = run(kind, "add", "named", *extra, "--expected", "2")
+        assert (status, again["revision"], again["status"]) == (0, 3, "active")
+
+
+def test_an_empty_name_is_refused_as_a_request_with_its_event(tmp_path, capsys):
+    status, _, err = _run(capsys, tmp_path, "server", "add", "")
+    assert (status, err.startswith("error: invalid_request:")) == (1, True)
+    events = _run(capsys, tmp_path, "events")[1]
+    assert (events[0]["outcome"], events[0]["name"]) == ("refused", "-")
+
+
+def test_a_fifo_given_as_a_credential_file_is_refused_at_once(tmp_path, capsys):
+    """MC-9: the file is opened without waiting for a writer, then refused."""
+    _run(
+        capsys,
+        tmp_path,
+        "server",
+        "add",
+        "papers",
+        "--auth",
+        "bearer",
+        "--header",
+        "Authorization=TOKEN",
+    )
+    fifo = tmp_path / "papers.env"
+    os.mkfifo(fifo, 0o600)
+    status, _, err = _run(capsys, tmp_path, "credential", "set", "papers", "--from-file", str(fifo))
+    assert (status, "not a regular file" in err) == (1, True)

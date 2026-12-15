@@ -51,6 +51,7 @@ from sandbox_science.contracts.clock import wait_or_sleep
 from . import (
     connectors,
     instance,
+    managed_file,
     mcp,
     migrate_mcp,
     openshell_version,
@@ -466,6 +467,8 @@ async def _start(
     lines, _ = await skills.keep(config, layout, supervisor, update=update, models=False)
     for line in lines:  # a pack that failed is said here, and the rest starts without it
         print(line, flush=True)
+    for line in await managed_file.apply(config, layout, supervisor, harness_env):
+        print(line, flush=True)  # nothing reads the records yet (MC-50, lane M2)
     made = mcp.recorded(layout)
     if made is not None and await mcp.delete_recorded(config, layout):
         print(f"deleted the retired MCP proxy's sandbox {made[0]} an earlier launcher made")
