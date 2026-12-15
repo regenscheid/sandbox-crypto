@@ -2220,6 +2220,12 @@ button.primary-button:hover:not(:disabled) {
   min-height: 0;
   font-size: 12px;
 }
+/* A run a review's link brought into view in the conversation, marked for a moment. */
+.transcript.run-pointed {
+  outline: 2px solid var(--accent);
+  outline-offset: 6px;
+  border-radius: 8px;
+}
 .agent-activity {
   padding-top: 16px;
   border-top: 1px solid var(--border);

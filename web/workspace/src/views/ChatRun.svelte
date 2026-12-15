@@ -118,7 +118,7 @@
   });
 </script>
 
-<ol class="transcript">
+<ol class="transcript" data-run={run.run}>
   {#each items as item, index (item.seq + item.kind)}
     {#if item.kind === 'user' && isContinuation(item.text, item.message, continuations)}
       <!-- The platform's own prompt to go on with an open plan: folded, as steps are. -->

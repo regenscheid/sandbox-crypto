@@ -10,13 +10,19 @@
   import ErrorMessage from './ErrorMessage.svelte';
   import FindingList from './FindingList.svelte';
   import MathChecks from './MathChecks.svelte';
-  import ReviewDetail from './ReviewDetail.svelte';
   import ReviewList from './ReviewList.svelte';
   let {
     projectId,
     sessionId,
     reviewId = null,
-  }: { projectId: string; sessionId: string; reviewId?: string | null } = $props();
+    runName = () => null,
+  }: {
+    projectId: string;
+    sessionId: string;
+    reviewId?: string | null;
+    /** A run's name from its ID, as the session's run tree gives it. */
+    runName?: (id: string) => string | null;
+  } = $props();
   const panel = $state(emptyReviewPanel());
   const browser = new ReviewBrowser(panel, () => ({ project: projectId, session: sessionId }));
   const busy = $derived(panelBusy(panel));
@@ -49,16 +55,8 @@
   >
   {#if panel.notice}<p role="status">{panel.notice}</p>{/if}
   {#if panel.requestError}<ErrorMessage error={panel.requestError} />{/if}
-  <ReviewList {panel} {browser} {busy} />
+  <ReviewList {panel} {browser} {busy} {projectId} {sessionId} {runName} />
   {#if panel.reviews.error}<ErrorMessage error={panel.reviews.error} />{/if}
-  {#if panel.selected}<ReviewDetail
-      {panel}
-      {browser}
-      review={panel.selected}
-      {busy}
-      {projectId}
-      {sessionId}
-    />{/if}
   <MathChecks {panel} {browser} />
   <FindingList {projectId} {sessionId} {panel} {browser} {busy} />
 </section>
