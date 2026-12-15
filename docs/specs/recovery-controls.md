@@ -7,6 +7,11 @@ guard. They are never model tools and never contact a model, worker or executor.
 - `GET .../sessions/{session}/recovery` returns independently paged work and Resume
   request/status rows, at most 100 each. Work includes exact current attempt/epoch,
   state/reason and original unresolved model/tool IDs, paged separately when needed.
+  It also says, for the page's root, the automatic retry it waits for between attempts
+  (`retry`: cause, attempts made, at most ten, and when the next may be queued), and
+  what failed when its work stopped because the model service could not be reached
+  (`unavailable`), which nothing retries (D100, amended 2026-12-15; [tree
+  Resume](tree-resume.md)).
 - `GET .../sessions/{session}/recovery/works/{work}` pages unresolved identities for
   that exact work across its original attempts, at most 100 per kind; no tool argument
   payloads are copied into listings. Cursor queries use indexed identities/sequences.
