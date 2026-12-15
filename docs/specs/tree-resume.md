@@ -35,6 +35,10 @@ in the selected tree. This survives interruption immediately after the operator'
 durable request, before a coordinator exists. Other trees, terminal branches and
 canonical consumed receipts are excluded. The workspace does not globally unhold
 chat for a tree Resume; legacy sessions without durable work retain that fallback.
+Nothing else queues that input: a new message, and a Resume that finds no tree to
+claim, queue again only held input that no unfinished work waits for (a hold from
+before durable work, or a stopped tree's), in the same write, so a run already working
+is never offered the rest (RS-12).
 
 Work states are running, waiting, paused, blocked, completed and stopped. A failed or
 limited attempt pauses work; a missing result blocks it. A completed parent has no
@@ -46,7 +50,8 @@ are reported to their parent; Resume never restarts them implicitly.
 
 The existing session Resume action queues an idempotent durable request for the
 latest unfinished root. A selected work API may narrow this to a subtree. No held
-chat message is required. Ordinary message requeueing retains its existing behavior.
+chat message is required. A new message requeues only held input no unfinished work
+waits for (above).
 The service gives Resume requests priority over ordinary admission in that session.
 A durable response reports counts and paged branch states/reasons, including blocked
 branches; it never calls an incomplete tree successfully resumed.
@@ -108,10 +113,11 @@ the scheduler neither scans nor retries; the run's `stopped` event carries `reas
 `model_unavailable` and that `detail`; and the input it was offered is held with reason
 `model_unavailable`, once, by the run service at the run's end and by reconciliation
 for a Resume branch's run (a held input's reason follows its work's latest failure). The
-service's own failure backoff does not restart it either. The user's Resume, or a new
-message, sends the held input again once the service is back; a Resume while it is still
-down fails the same way and holds it again. A Resume branch that ends on such an error is
-blocked with the same reason.
+service's own failure backoff does not restart it either. The user's Resume sends the
+held input again once the service is back; a new message is fresh input, which a run
+answers alone while the held input waits for that Resume. A Resume while the service is
+still down fails the same way and holds it again. A Resume branch that ends on such an
+error is blocked with the same reason.
 
 **Stop always ends retries** (amended 2026-12-15 by the owner). The session's Stop
 (`WorkRecords.stop_session`, the workspace's `POST …/sessions/{session}/stop`), in one
