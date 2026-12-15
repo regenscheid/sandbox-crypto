@@ -24,6 +24,8 @@ describe('the view a draft opens in', () => {
 
   it('is Rich when what was kept is no view, or storage fails', () => {
     expect(readMode({ getItem: () => 'wysiwyg' })).toBe('rich');
+    // Preview is gone (owner, 2026-12-15): a view kept from before it reads as Rich.
+    expect(readMode({ getItem: () => 'preview' })).toBe('rich');
     expect(
       readMode({
         getItem: () => {

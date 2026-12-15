@@ -5,9 +5,11 @@
  * it, and what the toolbar writes into the Markdown of the Source view.
  */
 
-/** The editor's views: the document to write on, its Markdown, both, or as it will read. */
-export type EditorMode = 'rich' | 'source' | 'split' | 'preview';
-export const EDITOR_MODES: readonly EditorMode[] = ['rich', 'source', 'split', 'preview'];
+/** The editor's views: the document to write on, its Markdown, or both. The Rich view is
+ * the document as it reads (the owner's decision of 2026-12-15), so there is no preview; a
+ * view kept from before, such as `preview`, reads as Rich. */
+export type EditorMode = 'rich' | 'source' | 'split';
+export const EDITOR_MODES: readonly EditorMode[] = ['rich', 'source', 'split'];
 
 /** What the toolbar formats. */
 export type FormatName =

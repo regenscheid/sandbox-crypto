@@ -198,6 +198,10 @@ const modeButton = (root: HTMLElement, name: string) =>
   [...root.querySelectorAll<HTMLButtonElement>('[aria-label="Editor view"] button')].find(
     (button) => button.textContent === name,
   )!;
+const modes = (root: HTMLElement) =>
+  [...root.querySelectorAll<HTMLButtonElement>('[aria-label="Editor view"] button')].map(
+    (button) => button.textContent,
+  );
 
 it('opens a document in its editor and restores reading without losing the draft', async () => {
   documentDrafts.clear('p1:doc-a');
@@ -213,7 +217,6 @@ it('opens a document in its editor and restores reading without losing the draft
     root.querySelector<HTMLElement>('[aria-label="Rich document editor"]'),
   );
   expect(rich.textContent).toContain('Notebook text');
-  expect(root.querySelector('.preview-pane')).toBeNull();
 
   // Its Markdown is the draft, in the Source view.
   modeButton(root, 'Source').click();
@@ -237,10 +240,17 @@ it('opens a document in its editor and restores reading without losing the draft
   expect(root.querySelector('[aria-label="Markdown draft"]')).toBe(draft);
   expect(draft.value).toBe('Unsaved source');
 
-  // The other views show the same draft: as it will read, and to write on.
-  modeButton(root, 'Preview').click();
+  // The other views show the same draft: its Markdown beside the document, and to write on.
+  // There is no preview: the Rich view is the document as it reads.
+  expect(modes(root)).toEqual(['Rich', 'Source', 'Split']);
+  modeButton(root, 'Split').click();
   await settle();
-  expect(root.querySelector('.preview-pane')?.textContent).toContain('Unsaved source');
+  expect(draft.closest('[hidden]')).toBeNull();
+  await shown(() =>
+    root
+      .querySelector('[aria-label="Rich document editor"]')
+      ?.textContent?.includes('Unsaved source'),
+  );
   modeButton(root, 'Rich').click();
   await settle();
   expect(root.querySelector('[aria-label="Rich document editor"]')?.textContent).toContain(

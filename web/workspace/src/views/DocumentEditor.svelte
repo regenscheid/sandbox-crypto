@@ -1,8 +1,8 @@
 <!-- SPDX-License-Identifier: MIT -->
 <!--
   Editing a document, the whole source or one block: as a document to write on (the Rich
-  view, editor/richEditor.ts), as its Markdown (Source), as both side by side (Split), or
-  as it will read (Preview), with the reason and Save in a bar above. The draft is the
+  view, editor/richEditor.ts), as its Markdown (Source), or as both side by side (Split),
+  with the reason and Save in a bar above. The draft is the
   Markdown in every view: the Rich view writes each edit into it, and shows it again when
   it changes elsewhere. It also asks the user to confirm a move into the project or a
   restore, with the exact text either adopts. It stays mounted while hidden, so a draft
@@ -182,13 +182,6 @@
     macroSet(found.macros ?? {}, `${projectId}:${found.macro_context?.key ?? 'legacy-document'}`),
   );
   const editedBlock = $derived(found.blocks.find((item) => item.id === block) ?? null);
-  // The preview follows the draft after a pause in typing, not on every key.
-  let preview = $state(untrack(() => text));
-  $effect(() => {
-    const next = text;
-    const timer = setTimeout(() => (preview = next), 250);
-    return () => clearTimeout(timer);
-  });
   $effect(() => {
     const asked = request;
     if (!asked) return;
@@ -415,8 +408,6 @@
     mode = next;
     keepMode(next);
     equation = null;
-    // As it will read, now: not as it read before the last pause in typing.
-    if (next === 'preview') preview = text;
     if (next === 'source') queueMicrotask(() => field?.focus());
     else if (next === 'rich') queueMicrotask(() => rich?.focus());
   }
@@ -457,7 +448,6 @@
     // The whole new draft: an earlier resolution's retained text does not carry over.
     ({ base, text, reason, block, retained } = startDraft(found, selectedBlock, ''));
     baseText = found.text;
-    preview = text;
     current = null;
     result = null;
     error = null;
@@ -617,7 +607,7 @@
           >
         {/each}
       </div>
-      <div class="formats" role="toolbar" aria-label="Formatting" hidden={view === 'preview'}>
+      <div class="formats" role="toolbar" aria-label="Formatting">
         {#each [['bold', 'B', 'Bold'], ['italic', 'I', 'Italic'], ['code', '</>', 'Code'], ['heading', 'H', 'Heading'], ['paragraph', '¶', 'Plain paragraph'], ['bullets', '• List', 'Bulleted list'], ['numbers', '1. List', 'Numbered list'], ['quote', '❝', 'Quote']] as const as [name, label, title] (name)}
           <button
             type="button"
@@ -695,9 +685,9 @@
     {#if differing > 0 && showsRich}<p role="status" class="rich-notice">
         The Rich view shows {differing}
         {differing === 1 ? 'formula' : 'formulas'} of this draft differently from the document: where
-        one is laid out in a way only the document's own parser reads. Check {differing === 1
+        one is laid out in a way only the document's own parser reads. Edit {differing === 1
           ? 'it'
-          : 'them'} in Preview, and edit {differing === 1 ? 'it' : 'them'} in Source.
+          : 'them'} in Source; the reading view shows the saved document as it reads.
       </p>{/if}
     <div class="edit-panes view-{view}">
       <div class="rich-pane" hidden={!showsRich}>
@@ -739,16 +729,6 @@
           spellcheck="false"
           onfocus={() => (side = 'source')}></textarea></label
       >
-      {#if view === 'preview'}
-        <div class="preview-pane">
-          <span class="pane-label">As the document will read</span>
-          <div class="preview-body document">
-            {#if preview.trim()}<Markdown source={preview} {macros} />{:else}<p class="muted">
-                Nothing to show yet.
-              </p>{/if}
-          </div>
-        </div>
-      {/if}
     </div>
     <HiddenBanner {text} />
     {#if result}
@@ -991,8 +971,7 @@
     color: var(--muted);
     margin-bottom: 6px;
   }
-  .write-pane,
-  .preview-pane {
+  .write-pane {
     display: flex;
     flex-direction: column;
     min-width: 0;
@@ -1010,16 +989,6 @@
     font-size: 13px;
     line-height: 1.6;
     resize: vertical;
-  }
-  .preview-body {
-    flex: 1 1 auto;
-    min-height: 24rem;
-    max-height: 70vh;
-    overflow: auto;
-    padding: 12px 16px;
-    border: 1px solid var(--border);
-    border-radius: 10px;
-    background: var(--panel);
   }
   .reason {
     flex: 1 1 220px;
