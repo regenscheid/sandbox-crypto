@@ -379,6 +379,10 @@ class SkillsConfig(_Strict):
     """The hosts a managed skill source may be fetched from, with the user's git: the
     host's helper policy (docs/specs/managed-connectors-and-skills.md, MC-35); ``up`` is
     its approval. None by default: every managed source waits for its host."""
+    pass_budget: Annotated[int, Field(strict=True, ge=1, le=100_000_000)] = 100_000
+    """Tokens a managed fetch's import pass may take by its estimate (MC-39): the owner
+    accepted 100,000, near which its own crypto packs sit (about 93,000); a pack past it is
+    imported without derived metadata."""
 
     @field_validator("packs")
     @classmethod

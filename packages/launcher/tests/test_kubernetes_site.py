@@ -1687,7 +1687,7 @@ def _fetching(
         "fetches": {"profile": "crypto-base", **fetches},
     }
     (tmp_path / "inputs" / "bundle.toml").write_text(toml.dumps(bundle))
-    values["skills"] = {**values["skills"], "source_hosts": list(hosts)}
+    values["skills"] = {**values["skills"], "source_hosts": list(hosts), "pass_budget": 120000}
     return site_file(tmp_path, values)
 
 
@@ -1724,6 +1724,9 @@ def test_fetches_give_the_manager_its_fetch_sandboxes_and_the_helper_policy_to_s
     }
     digest = hashlib.sha256(f"{NAMESPACE}\ndefault\n.fetches".encode()).hexdigest()[:10]
     assert fetches.claim == f"{NAME}-fetch-{digest}"
+    # The pass's budget is the site's setting, in control's settings (MC-39).
+    control = ControlSettings.model_validate_json((secrets / "control/control.json").read_text())
+    assert control.fetch_pass_budget == 120000
     worker = load_worker(secrets / "worker/worker.toml")
     # The floor the worker compiles under is the manager's too (review L8).
     environments = worker.openshell.environments if worker.openshell else None
@@ -1781,6 +1784,8 @@ def test_fetches_need_connectors_and_one_of_the_sites_profiles(tmp_path):
     assert not (output / "bootstrap/helpers.yaml").exists()
     manager = json.loads((output / "secrets/runtime-manager/runtime-manager.json").read_text())
     assert "fetches" not in manager
+    control = json.loads((output / "secrets/control/control.json").read_text())
+    assert "fetch_pass_budget" not in control
 
 
 def test_fetch_settings_the_manager_refuses_are_the_sites_refusal(tmp_path):

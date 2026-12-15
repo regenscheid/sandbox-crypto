@@ -59,7 +59,11 @@ def test_the_owner_is_given_the_source_hosts_and_the_pass_models(make_config: An
         make_config(
             {
                 "bin_dir": str(HARNESS.parent),
-                "skills": {"source_hosts": ["github.com"], "metadata_model": "main"},
+                "skills": {
+                    "source_hosts": ["github.com"],
+                    "metadata_model": "main",
+                    "pass_budget": 150000,
+                },
             }
         )
     )
@@ -68,6 +72,7 @@ def test_the_owner_is_given_the_source_hosts_and_the_pass_models(make_config: An
     assert argv[argv.index("--source-host") + 1] == "github.com"
     assert argv[argv.index("--metadata-model") + 1] == "main"
     assert "--embedding-model" not in argv
+    assert argv[argv.index("--pass-budget") + 1] == "150000"  # the operator's setting
     assert argv[argv.index("--api-key-file") + 1] == str(config.model.api_key_file)
 
 

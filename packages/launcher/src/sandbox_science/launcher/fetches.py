@@ -35,6 +35,7 @@ def owner_argv(config: LauncherConfig, layout: Layout) -> list[str]:
     ]  # fmt: skip
     for host in config.skills.source_hosts:
         argv += ["--source-host", host]
+    argv += ["--pass-budget", str(config.skills.pass_budget)]
     models = {
         "--metadata-model": config.skills.metadata_model,
         "--embedding-model": config.skills.embedding_model,

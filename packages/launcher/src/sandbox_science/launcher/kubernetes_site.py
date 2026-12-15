@@ -334,6 +334,9 @@ def control_settings(site: Site, bundle: BundleConfig) -> dict[str, Any]:
         "checks": checks(TRUSTED_NODE, TRUSTED_MATH),
         "manager_listen": f"{POD_NETWORK}:{MANAGER_PORT}",
         "manager_token_sha256_file": f"{PRIVATE}/runtime-manager-token.sha256",
+        # With fetch sandboxes, the tokens a fetch's pass may take (MC-39): written only
+        # then, so that a site without them renders control's settings as before.
+        **({"fetch_pass_budget": site.skills.pass_budget} if bundle.fetches is not None else {}),
     }
 
 
