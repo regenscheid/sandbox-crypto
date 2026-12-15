@@ -6,10 +6,11 @@ The run service's records (docs/specs/run-service.md):
 - **Messages** (RS-4). The user writes a message to a session; it waits ``queued`` until
   a run delivers it, and is marked ``delivered`` with that run only after the run's
   record is saved (RS-9). A message ID makes a retried write safe. A run marks the
-  messages it offers, so what it saw is known without its events; a new message queues
-  the session's held messages again (RS-12). While the run that holds the session waits
-  for the user's answer to a question, the user's own message is that answer instead
-  (``say``; PD-23).
+  messages it offers, so what it saw is known without its events. A new message queues
+  the session's held messages again, except what a run of unfinished research work was
+  offered, which waits for the Resume of its tree (RS-12). While the run that holds the
+  session waits for the user's answer to a question, the user's own message is that
+  answer instead (``say``; PD-23).
 - **The run lease** (RS-5). One run of a session at a time, from the command line or the
   service. A lease whose holder stops renewing it for ``lease_seconds`` has expired.
 - **Run events** (RS-13, RS-14). What a run did, appended as it happens, numbered from 1
@@ -274,6 +275,17 @@ _MESSAGE_COLUMNS: Final = (
     "c.session_id = session_messages.session_id AND c.source = 'message' "
     "AND c.key = session_messages.message_id)"
 )
+_OFFERED_WORK: Final = (
+    "SELECT 1 FROM research_attempts a JOIN research_work w USING(project,session,work) "
+    "WHERE a.project=m.project_id AND a.session=m.session_id AND a.run=m.offered"
+)
+"""The research work the message ``m`` was last offered to, by that run's attempt."""
+_UNFINISHED: Final = f"{_OFFERED_WORK} AND w.state NOT IN ('completed','stopped')"
+"""Whether the message ``m`` was offered to research work that has not finished: it stays
+with that work, held, until an explicit Resume of its tree claims it, and only that
+claim queues it again (``WorkRecords.claim``; RS-9, RS-12). Queued by anything else, a
+run already working could take it at its next model call, before a look held it again:
+a paid replay of the work's input that no Resume asked for."""
 
 
 class RunState:
@@ -469,8 +481,9 @@ class RunState:
         self._set_state(project, session, ids, "refused", reason)
 
     def hold(self, project: str, session: str, ids: list[str], reason: str | None = None) -> None:
-        """Hold queued messages until the user resumes or writes again (RS-12), such as
-        those an interrupted run saw, or a failing session's."""
+        """Hold queued messages until the user resumes (RS-12), such as those an
+        interrupted run saw, or a failing session's. One that no unfinished research work
+        was offered also goes with the user's next message."""
         self._set_state(project, session, ids, "held", reason)
 
     def resume(
@@ -484,17 +497,27 @@ class RunState:
         """Queue the session's held messages again, or only those held for ``reason``;
         how many. Clear the old reason only when its prerequisite has changed.
 
-        This does not authorize continuing durable work: its original offered inputs
-        remain subject to reconciliation and an explicit research-tree Resume.
+        This does not authorize continuing durable work: what a run of unfinished research
+        work was offered stays held, for the explicit Resume of its tree, whose claim
+        queues it (RS-12). With ``clear_reason``, such a message is held for its work
+        alone from then on, with the reason reconciliation would give it.
         """
         now = self._now().isoformat()
         with self.control.write() as tx:
             _session(tx.sql, project, session)
+            if clear_reason:
+                tx.sql.execute(
+                    "UPDATE session_messages AS m SET updated_at=?,reason=CASE WHEN EXISTS "  # noqa: S608 - fixed fragments
+                    f"({_OFFERED_WORK} AND w.reason GLOB ?) THEN ? ELSE 'interrupted' END "
+                    "WHERE m.project_id=? AND m.session_id=? AND m.state='held' "
+                    f"AND (? IS NULL OR m.reason=?) AND EXISTS ({_UNFINISHED})",
+                    (now, f"{UNAVAILABLE}:*", UNAVAILABLE, project, session, reason, reason),
+                )
             return tx.sql.execute(
-                "UPDATE session_messages SET state = 'queued', updated_at = ?, "
-                "reason = CASE WHEN ? THEN NULL ELSE reason END "
-                "WHERE project_id = ? AND session_id = ? AND state = 'held' "
-                "AND (? IS NULL OR reason = ?)",
+                "UPDATE session_messages AS m SET state='queued',updated_at=?,"  # noqa: S608 - fixed fragments
+                "reason=CASE WHEN ? THEN NULL ELSE m.reason END "
+                "WHERE m.project_id=? AND m.session_id=? AND m.state='held' "
+                f"AND (? IS NULL OR m.reason=?) AND NOT EXISTS ({_UNFINISHED})",
                 (now, clear_reason, project, session, reason, reason),
             ).rowcount
 
@@ -523,19 +546,14 @@ class RunState:
             )
             # Held for the user's Resume, with why: the model service could not be
             # reached by the work the message was offered to (D100, 2026-12-15), or else
-            # its reason, or else its interruption; never a stale unavailability.
+            # its reason, or else its interruption; never a stale unavailability. Input a
+            # Resume of its tree queued, or a live run still holds, is theirs.
             tx.sql.execute(
-                "UPDATE session_messages AS m SET state='held',reason=CASE WHEN EXISTS "
-                "(SELECT 1 FROM research_attempts a JOIN research_work w "
-                "USING(project,session,work) WHERE a.project=m.project_id "
-                "AND a.session=m.session_id AND a.run=m.offered AND w.reason GLOB ?) "
-                "THEN ? WHEN m.reason=? THEN 'interrupted' "
-                "ELSE coalesce(m.reason,'interrupted') END,updated_at=? "
-                "WHERE m.project_id=? AND m.session_id=? AND m.state='queued' AND EXISTS "
-                "(SELECT 1 FROM research_attempts a JOIN research_work w "
-                "USING(project,session,work) WHERE a.project=m.project_id "
-                "AND a.session=m.session_id AND a.run=m.offered "
-                "AND w.state NOT IN ('completed','stopped') AND NOT EXISTS "
+                "UPDATE session_messages AS m SET state='held',reason=CASE WHEN EXISTS "  # noqa: S608 - fixed fragments
+                f"({_OFFERED_WORK} AND w.reason GLOB ?) THEN ? WHEN m.reason=? "
+                "THEN 'interrupted' ELSE coalesce(m.reason,'interrupted') END,updated_at=? "
+                "WHERE m.project_id=? AND m.session_id=? AND m.state='queued' "
+                f"AND EXISTS ({_UNFINISHED} AND NOT EXISTS "
                 "(SELECT 1 FROM research_resumes q WHERE q.project=w.project "
                 "AND q.session=w.session AND q.root=w.root "
                 "AND q.status IN ('queued','running'))) AND NOT EXISTS "
@@ -1263,11 +1281,15 @@ def _queue(
     except sqlite3.IntegrityError as error:
         raise ControlError(INVALID_REQUEST, f"the message is refused: {error}") from None
     pinned = _pin_chat(db, project, session, "message", message_id, text)
-    # Legacy held input can accompany fresh chat. Durable unfinished work is
-    # re-held by reconciliation unless a research-tree Resume authorized it.
+    # Fresh input is eligible on its own (RS-12). Held input goes with it only where no
+    # unfinished work waits for it: a hold from before durable work, or a stopped tree's,
+    # which nothing else would send. What unfinished work was offered stays held for the
+    # Resume of its tree, in this same write: queued, even until the service's next look,
+    # a run already working would take it at its next model call.
     db.execute(
-        "UPDATE session_messages SET state = 'queued', updated_at = ? "
-        "WHERE project_id = ? AND session_id = ? AND state = 'held'",
+        "UPDATE session_messages AS m SET state='queued',updated_at=? "  # noqa: S608 - fixed fragments
+        "WHERE m.project_id=? AND m.session_id=? AND m.state='held' "
+        f"AND NOT EXISTS ({_UNFINISHED})",
         (now, project, session),
     )
     return ChatMessage(

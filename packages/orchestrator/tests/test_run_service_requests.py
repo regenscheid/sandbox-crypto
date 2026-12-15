@@ -326,9 +326,11 @@ async def test_confined_disconnect_consumes_receipts_before_replacement_queue(
                 PROJECT, SESSION, original[0]
             )
             assert resume is not None
-            replacement.runs.resume(PROJECT, SESSION)
+            # A requeue of the session's held input leaves its unfinished work's alone:
+            # only that tree's Resume, as it claims the session, queues it.
+            assert replacement.runs.resume(PROJECT, SESSION) == 0
             await replacement.waiting_work()
-            assert states(harness)["runtime-input"] == "queued"
+            assert states(harness)["runtime-input"] == "held"
             assert await replacement.start_selected(PROJECT, SESSION, request=resume)
 
             async def ready() -> tuple[str, ...]:

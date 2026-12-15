@@ -7,8 +7,8 @@ validates runtime-selected admissions, and owns cancellation/final cleanup.
 Research code executes through scoped worker capabilities.
 
 Fresh chat and unoffered annotations can start new work within current budgets.
-Original offered input stays attached to unfinished work: neither restart nor a
-retry delay permits fresh paid replay. Explicit Resume reconciles the selected
+Original offered input stays attached to unfinished work: neither restart, a retry
+delay nor fresh chat permits fresh paid replay. Explicit Resume reconciles the selected
 work tree and reuses its original grants and effect identities.
 
 A research_state context stop retains a consolidation hold. Fresh input can ask
@@ -170,7 +170,8 @@ class RunService:
         the service ends for a loss (``lost``), even once a look let go of its task."""
         self.marks: dict[tuple[str, str], tuple[tuple[int, int], tuple[Decided, ...]]] = {}
         """When each session's messages were held for its research state: the ledger's
-        mark, and the session's current decisions, whose change queues them again."""
+        mark, and the session's current decisions, whose change queues again those that
+        no unfinished work waits for."""
 
     async def serve(self) -> None:
         """Run until cancelled. The runs in progress then end ``interrupted``.
@@ -659,8 +660,8 @@ class RunService:
             return
         self.marks.pop(key, None)
         self.held.pop(key, None)
-        # The changed prerequisite no longer calls for consolidation. Original
-        # durable work still needs explicit Resume and is re-held by reconciliation.
+        # The changed prerequisite no longer calls for consolidation. Original durable
+        # work still needs explicit Resume: what it was offered stays held, for it alone.
         count = await threaded(
             self.runs.resume, project, session, reason=RESEARCH_STATE, clear_reason=True
         )

@@ -611,6 +611,72 @@ async def test_a_failing_session_holds_original_input_for_explicit_resume(
     assert message.reason == "interrupted"
 
 
+OUTAGE = json.dumps(
+    {
+        "error": {
+            "message": "litellm.InternalServerError: OpenAIException - Cannot connect to host "
+            "codex-openai-adapter:8080 ssl:default [Connect call failed ('10.0.0.7', 8080)]"
+        }
+    }
+)
+"""The gateway's answer while the model service behind it is down (D100, 2026-12-15)."""
+
+
+async def test_writing_again_sends_no_held_input_to_a_fresh_run(harness: Harness) -> None:
+    """RS-9, RS-12 and the owner's decision of 2026-12-15: what a run that could not reach
+    the model service was offered stays held, with its unfinished work, until the user's
+    Resume. The user's later messages are fresh input, which a run answers alone: neither
+    one written while the session waits nor one written while a fresh run works sends the
+    held message to that run. Only the user's Resume sends it again, to its own work.
+
+    The test takes the service's looks itself, so no look comes between a message and the
+    fresh run's next model call to hold anything again: that call is offered what the
+    message's write left queued."""
+    post(harness, "m-1", "The original question.")
+    gate = Gate()
+    script = (
+        Reply(status=500, error=OUTAGE),  # the first run cannot reach the model service
+        Reply(calls=[call("plan_read")], before=gate),  # the fresh run's first call
+        Reply("Answered the fresh questions."),  # its second, after m-3 was written
+        Reply("Answered the original question."),  # the Resume's continuation
+    )
+    async with serving(harness, *script, serve=False) as service:
+        await service.tick()  # the first run, for m-1
+        first = service.active[PROJECT, SESSION].task
+        assert first is not None
+        await first
+        (held,) = runs(harness).messages(PROJECT, SESSION)
+        assert (held.state, held.reason) == ("held", "model_unavailable")
+        await service.tick()  # lets the failed run go
+        service.waiting_until.clear()  # its failure backoff passes
+        post(harness, "m-2", "A fresh question.")
+        await service.tick()  # a fresh run, for m-2 alone
+        await asyncio.wait_for(gate.entered.wait(), 20)
+        post(harness, "m-3", "And one more.")  # while the fresh run works
+        fresh = service.active[PROJECT, SESSION].task
+        assert fresh is not None
+        gate.release.set()
+        await fresh  # no look between: its next call is offered what is queued
+        assert states(harness) == {"m-1": "held", "m-2": "delivered", "m-3": "delivered"}
+        _, called, again = harness.gateway.main
+        said = [body(str(m["content"])) for m in again[len(called) :] if m["role"] == "user"]
+        assert said == ["And one more."]  # not the held message, nor a notice to answer it
+        # The user's Resume sends it again, to the work it was held for.
+        works = WorkRecords(service.stores.projects.control)
+        original = names(harness)[0]
+        assert works.request(PROJECT, SESSION) is not None
+
+        async def resumed() -> bool:
+            await service.tick()  # starts the Resume, then offers its ready branches
+            return not service.active and not works.queued()
+
+        await eventually(resumed, timeout=60)
+        root = works.get(PROJECT, SESSION, original)
+        (message,) = [m for m in runs(harness).messages(PROJECT, SESSION) if m.message_id == "m-1"]
+        assert (root.state, message.state, message.run) == ("completed", "delivered", root.current)
+        await service.close()
+
+
 async def test_sigterm_stops_serve_and_its_run_ends_interrupted(harness: Harness) -> None:
     token, key = harness.tmp / "worker.token", harness.tmp / "gateway.key"
     token.write_text(TOKEN)
@@ -767,6 +833,53 @@ def test_a_new_message_queues_the_held_ones_again(tmp_path: Path) -> None:
         "m-1": "queued",
         "m-2": "queued",
     }
+    projects.close()
+
+
+def test_held_input_of_unfinished_work_waits_for_its_trees_resume(tmp_path: Path) -> None:
+    """RS-9, RS-12: a new message, or a Resume that finds no tree to claim, queues held
+    input again only where no unfinished work waits for it: a hold from before durable
+    work, or a stopped tree's, which nothing else would send. What a run of unfinished
+    work was offered stays held: only the claim of its tree's Resume queues it."""
+    projects = ProjectStore(tmp_path)
+    projects.create("p", "minimal", "sha256:" + "a" * 64)
+    projects.open_session("p", "s", dedicated=False)
+    state, works = RunState(projects.control), WorkRecords(projects.control)
+    paused, stopped = "20261215T000000000000Z-paused", "20261215T000001000000Z-stopped"
+    held = ["m-legacy", "m-paused", "m-stopped"]
+    for message_id in held:
+        state.post("p", "s", message_id, f"Text of {message_id}.", author="user")
+
+    def offered(run: str, message_id: str) -> None:
+        works.admit("p", "s", run)
+        state.acquire("p", "s", run, f"holder-{run}")
+        state.offer("p", "s", [message_id], run)
+        state.release("p", "s", f"holder-{run}")
+
+    def by_state() -> dict[str, str]:
+        return {m.message_id: m.state for m in state.messages("p", "s")}
+
+    offered(paused, "m-paused")
+    works.interrupt_run("p", "s", paused)  # its process died: the work waits for Resume
+    offered(stopped, "m-stopped")
+    works.interrupt_run("p", "s", stopped, stopped=True)  # the user's Stop
+    state.hold("p", "s", held)
+    state.post("p", "s", "m-fresh", "A fresh question.", author="user")
+    assert by_state() == {
+        "m-legacy": "queued",
+        "m-paused": "held",
+        "m-stopped": "queued",
+        "m-fresh": "queued",
+    }
+    state.hold("p", "s", held)
+    assert state.resume("p", "s") == 2  # the workspace's Resume, with no tree to claim
+    assert by_state()["m-paused"] == "held"
+    request = works.request("p", "s")
+    assert request is not None
+    resumed = "20261215T000002000000Z-resumed"
+    state.acquire("p", "s", resumed, "holder-resumed")
+    works.claim("p", "s", request, lease_run=resumed)
+    assert by_state()["m-paused"] == "queued"  # its tree's Resume claimed it
     projects.close()
 
 
