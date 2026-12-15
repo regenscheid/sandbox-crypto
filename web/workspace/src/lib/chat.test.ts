@@ -9,6 +9,7 @@ import { ApiError } from './http';
 import {
   blockedText,
   CONTINUATION_AUTHOR,
+  heldWith,
   isContinuation,
   chatEntries,
   ChatFeed,
@@ -57,6 +58,7 @@ const message = (
   offered: state === 'refused' ? null : seen,
   reason: null,
   release: null,
+  root: null,
 });
 const event = (
   seq: number,
@@ -885,6 +887,7 @@ describe('the transcript of a run', () => {
       created_at: 1797356134,
       reason: 'user_stop',
       release: 'send_again' as const,
+      root: null,
     };
     expect(requestState(request)).toBe(
       'Held: you stopped its research before it answered it. Send it again, or discard it',
@@ -896,6 +899,36 @@ describe('the transcript of a run', () => {
     expect(settleable('stops_research')).toBe(true);
     expect(settleable('tree_resume')).toBe(false);
     expect(settleable(null)).toBe(false);
+  });
+
+  it('names the other items held for research that Send again or Discard stops', () => {
+    const older = { ...message(1, 'held', 'r1'), release: 'stops_research' as const, root: 'w1' };
+    const second = {
+      ...older,
+      ...message(2, 'held', 'r1'),
+      root: 'w1',
+      text: 'Also  for n = 10^6.',
+    };
+    const elsewhere = { ...older, ...message(3, 'held', 'r2'), root: 'w2' };
+    const request = {
+      request_id: 'req-1',
+      thread_id: 'thread-1',
+      document_id: 'doc-1',
+      text: 'Explain the bound in the second lemma, which the proof does not state.',
+      created_at: 1797356134,
+      reason: 'interrupted',
+      release: 'stops_research' as const,
+      root: 'w1',
+    };
+    const others = heldWith('w1', 'm1', [older, second, elsewhere], [request]);
+    expect(others).toEqual(['Also for n = 10^6.', 'Explain the bound in the second lemma, w…']);
+    expect(messageState(older, false, others)).toBe(
+      'Held: its run was cancelled or interrupted before answering it. Resume would not continue that research now: Send again stops that earlier research and sends it fresh; Discard stops it too. Either also leaves the 2 other items held for that research to you: “Also for n = 10^6.”, “Explain the bound in the second lemma, w…”',
+    );
+    expect(heldWith(null, 'm1', [older], [request])).toEqual([]);
+    expect(requestState({ ...request, release: null })).toBe(
+      'Answered: a response already took it in, and the service marks it delivered',
+    );
   });
 
   it('says in words that a Resume was refused for good', () => {

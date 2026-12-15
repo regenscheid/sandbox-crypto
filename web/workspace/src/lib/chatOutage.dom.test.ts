@@ -46,6 +46,7 @@ const held: ChatMessage = {
   offered: 'r3',
   pins: [],
   release: 'tree_resume',
+  root: 'r1',
 };
 
 it('shows a message once across the runs it was given to, with its held state', () => {
@@ -203,6 +204,7 @@ it('lists the held work requests, with Send again and Discard where no Resume se
     created_at: 1797356134,
     reason: 'user_stop',
     release,
+    root: release === 'send_again' ? null : 'r1',
   });
   const stopped = request('req-1', 'send_again');
   const resumed = { ...request('req-2', 'tree_resume'), reason: 'interrupted' };
@@ -267,6 +269,27 @@ it('says the model service is unavailable, what failed, and that nothing retries
   expect(buttons.map((button) => button.textContent)).toEqual(['Resume research']);
   buttons[0]!.click();
   expect(resume).toHaveBeenCalledOnce();
+});
+
+it('offers Stop, beside Resume, once the latest Resume of the research failed', async () => {
+  const resumes = [
+    {
+      request: 'req-1',
+      root: 'work-root',
+      created: 1,
+      status: 'blocked',
+      reason: 'ValueError: bad',
+    },
+  ] as StatusPage['resumes'];
+  const { target, stop } = await card(page({ resumes }));
+  expect(said(target)).toContain('The last resume did not start: ValueError: bad');
+  const buttons = [...target.querySelectorAll('button')];
+  expect(buttons.map((button) => button.textContent)).toEqual([
+    'Resume research',
+    'Stop this research',
+  ]);
+  buttons[1]!.click();
+  expect(stop).toHaveBeenCalledOnce();
 });
 
 it('offers Stop while an automatic retry waits for its next attempt', async () => {

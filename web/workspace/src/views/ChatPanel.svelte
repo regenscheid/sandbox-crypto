@@ -17,6 +17,7 @@
     ChatFeed,
     chatApi,
     forgetMessage,
+    heldWith,
     MAX_MESSAGE_BYTES,
     messageBytes,
     pendingMessages,
@@ -197,6 +198,9 @@
   /** The session's work requests held for the user, as its held messages are. */
   const requests = $derived(chat?.requests ?? []);
   const held = $derived(heldMessages.size > 0 || requests.length > 0);
+  /** The other items held for the same research as a held one (`heldWith`). */
+  const others = (root: string | null, id: string) =>
+    heldWith(root, id, chat?.messages ?? [], requests);
   /** The messages whose bubble in a transcript says how they wait: the held ones, and those
    * sent again and not yet answered. */
   const marked = $derived(
@@ -458,6 +462,7 @@
           held={marked}
           {settle}
           busy={asking.busy}
+          {others}
         />
       {/each}
       <ChatWaiting
@@ -467,8 +472,9 @@
         waitingForModel={modelUnavailable !== null}
         {settle}
         busy={asking.busy}
+        {others}
       />
-      <HeldRequests {requests} settle={settleRequest} busy={asking.busy} />
+      <HeldRequests {requests} settle={settleRequest} busy={asking.busy} {others} />
       <ChatRecovery {projectId} {sessionId} {held} busy={asking.busy} {closed} {resume} {stop} />
       {#if asking.error}<ErrorMessage error={asking.error} />{/if}
     {/if}

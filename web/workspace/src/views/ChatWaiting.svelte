@@ -27,6 +27,7 @@
     waitingForModel = false,
     settle = null,
     busy = false,
+    others = null,
   }: {
     messages: readonly ChatMessage[];
     starting?: string | null;
@@ -38,7 +39,12 @@
     settle?: ((message: ChatMessage, action: SettleAction) => void) | null;
     /** A request of the chat's is on its way: its buttons wait. */
     busy?: boolean;
+    /** The other items held for a held item's research, by its root and ID (`heldWith`):
+     * what a Send again or Discard that stops that research leaves to the user too. */
+    others?: ((root: string | null, id: string) => string[]) | null;
   } = $props();
+  const state = (message: ChatMessage) =>
+    messageState(message, waitingForModel, others?.(message.root, message.message_id) ?? []);
 </script>
 
 {#if starting}<p role="status" class="transcript-note">{starting}</p>{/if}
@@ -49,13 +55,13 @@
       {#if message.author === CONTINUATION_AUTHOR}
         <li class="continuation">
           <details>
-            <summary>{messageState(message, waitingForModel)} · Continuation</summary>
+            <summary>{state(message)} · Continuation</summary>
             <span class="text">{split.text}</span>
           </details>
         </li>
       {:else}
         <li class="bubble">
-          <span class="meta">{messageState(message, waitingForModel)}</span>
+          <span class="meta">{state(message)}</span>
           <span class="text">{split.text}</span>
           <FileChips files={split.files} />
           {#if settle && message.state === 'held' && settleable(message.release)}

@@ -3,12 +3,14 @@
   Unfinished research below the conversation, from the session's recovery status: an
   automatic retry it waits for, with Stop, which ends it (D100); a model service that could
   not be reached, which nothing retries, with what failed and Resume (the owner's decision
-  of 2026-12-15); or research that stopped, with Resume. Text from the server is shown as
+  of 2026-12-15); or research that stopped, with Resume, and Stop too when its latest
+  Resume failed, so that the user always has a way out. Text from the server is shown as
   text.
 -->
 <script lang="ts">
   import type { StatusPage } from '../lib/api-types';
   import { blockedText, retryText } from '../lib/chat';
+  import { resumeRefused } from '../lib/sessionStatus';
   import { get } from '../lib/http';
   import { initialPoll, Poller, type PollState } from '../lib/poller';
   import { visible } from '../lib/text';
@@ -36,13 +38,9 @@
   let state = $state<PollState<StatusPage>>(initialPoll());
   const recovery = $derived(state.data);
   const blocked = $derived(recovery?.works.filter((work) => work.state === 'blocked') ?? []);
-  /** The latest Resume of this research, when it did not start, with why. */
-  const refused = $derived.by(() => {
-    const latest = [...(recovery?.resumes ?? [])]
-      .filter((item) => item.root === recovery?.root)
-      .sort((a, b) => b.created - a.created)[0];
-    return latest?.status === 'blocked' && latest.reason ? latest.reason : null;
-  });
+  /** The latest Resume of this research, when it did not start, with why: Stop is offered
+   * then too, so that research a Resume cannot continue always has a way out. */
+  const refused = $derived(resumeRefused(recovery));
   /** The automatic retry the research waits for, between attempts. */
   const retry = $derived(recovery?.retry ?? null);
   /** What failed, when the model service could not be reached. */
@@ -115,6 +113,7 @@
     {/each}
     <div class="actions">
       <button class="primary-button" disabled={busy} onclick={resume}>Resume research</button>
+      {#if refused && stop}<button disabled={busy} onclick={stop}>Stop this research</button>{/if}
     </div>
   </section>
 {/if}

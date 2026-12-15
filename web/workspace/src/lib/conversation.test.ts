@@ -463,6 +463,26 @@ describe('the session status', () => {
       false,
     );
     expect(canStop({ ...idle, closed: true, running: true })).toBe(false);
+    // Research whose latest Resume failed, whatever the cause, can always be stopped; one
+    // the user's Stop ended, or with nothing unfinished, offers none.
+    const resume = (status: 'blocked' | 'finished', reason: string | null, created = 2) => ({
+      request: `req-${created}`,
+      root: 'work-root',
+      created,
+      status,
+      reason,
+    });
+    const failed = (resumes: ReturnType<typeof resume>[], unfinished = 1) => ({
+      ...idle,
+      recovery: { unfinished, active: false, root: 'work-root', resumes },
+    });
+    const old = resume('finished', null, 1);
+    expect(canStop(failed([old, resume('blocked', 'ValidationError: no blueprint')]))).toBe(true);
+    expect(canStop(failed([old, resume('blocked', 'user_stop')]))).toBe(false);
+    expect(canStop(failed([resume('blocked', 'interrupted', 1), resume('finished', null)]))).toBe(
+      false,
+    );
+    expect(canStop(failed([resume('blocked', 'interrupted')], 0))).toBe(false);
   });
   it('counts the delegated runs that run now', () => {
     const run = (role: 'main' | 'delegated', state: 'running' | 'ended') =>

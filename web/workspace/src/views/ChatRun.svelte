@@ -59,6 +59,7 @@
     held = new Map(),
     settle = null,
     busy = false,
+    others = null,
   }: {
     run: WatchedRun;
     projectId?: string | null;
@@ -95,6 +96,9 @@
     settle?: ((message: ChatMessage, action: SettleAction) => void) | null;
     /** A request of the chat's is on its way: its buttons wait. */
     busy?: boolean;
+    /** The other items held for a held item's research, by its root and ID (`heldWith`):
+     * what a Send again or Discard that stops that research leaves to the user too. */
+    others?: ((root: string | null, id: string) => string[]) | null;
   } = $props();
   const agents = $derived(agentDirectory(tree, run.run, role));
   const entries = $derived(
@@ -170,7 +174,9 @@
       {@const waits = holding.get(item.seq)}
       <li class="bubble user-message">
         <h3 class="sr-only">You</h3>
-        {#if waits}<p class="meta held" role="status">{messageState(waits)}</p>{/if}
+        {#if waits}<p class="meta held" role="status">
+            {messageState(waits, false, others?.(waits.root, waits.message_id) ?? [])}
+          </p>{/if}
         {#if waits && settle && waits.state === 'held' && settleable(waits.release)}
           <HeldActions act={(action) => settle?.(waits, action)} {busy} />
         {/if}

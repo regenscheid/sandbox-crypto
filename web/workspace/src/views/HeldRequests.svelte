@@ -14,12 +14,16 @@
     requests,
     settle = null,
     busy = false,
+    others = null,
   }: {
     requests: readonly HeldRequest[];
     /** Send a held request again, or discard it, where no Resume would send it now. */
     settle?: ((request: HeldRequest, action: SettleAction) => void) | null;
     /** A request of the chat's is on its way: its buttons wait. */
     busy?: boolean;
+    /** The other items held for a held item's research, by its root and ID (`heldWith`):
+     * what a Send again or Discard that stops that research leaves to the user too. */
+    others?: ((root: string | null, id: string) => string[]) | null;
   } = $props();
 </script>
 
@@ -27,7 +31,12 @@
   <ul class="waiting-messages" aria-label="Held work requests">
     {#each requests as request (request.request_id)}
       <li class="bubble">
-        <span class="meta">Work request on a document · {requestState(request)}</span>
+        <span class="meta"
+          >Work request on a document · {requestState(
+            request,
+            others?.(request.root, request.request_id) ?? [],
+          )}</span
+        >
         <span class="text">{request.text}</span>
         {#if settle && settleable(request.release)}
           <HeldActions
