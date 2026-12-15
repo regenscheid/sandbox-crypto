@@ -63,6 +63,8 @@ from .chat import session_lease
 from .cli_classify import add_parser as add_classify_parser
 from .cli_classify import classify_draft
 from .cli_documents import add_parsers, document, ledger, project, read_secret, session
+from .cli_managed import add_parser as add_managed_parser
+from .cli_managed import managed
 from .cli_skills import add_parser as add_skills_parser
 from .cli_skills import embedding_alias, skills
 from .cli_tool_mix import add_parser as add_tool_mix_parser
@@ -890,7 +892,10 @@ def main(argv: list[str] | None = None) -> int:
     add_skills_parser(commands)
     add_classify_parser(commands)
     add_tool_mix_parser(commands)
+    add_managed_parser(commands)
     args = parser.parse_args(argv)
+    if args.command == "managed":
+        return managed(args)
     if args.command == "classify-draft":
         return classify_draft(args)
     if args.command == "tool-mix":

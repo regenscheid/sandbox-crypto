@@ -5,6 +5,7 @@ the operator's CLI and a declarative file add, as records in the control store, 
 only through these operations. Nothing reads them to serve a run yet: the owners still
 take the deployment's configuration (lane M2)."""
 
+from .declared import ManagedFile, Plan, Step, apply, load, plan
 from .records import (
     INTERACTIVE,
     Actor,
@@ -26,9 +27,15 @@ __all__ = [
     "Behind",
     "Credential",
     "Event",
+    "ManagedFile",
     "ManagedRecords",
+    "Plan",
     "Project",
     "Record",
     "Server",
     "Source",
+    "Step",
+    "apply",
+    "load",
+    "plan",
 ]

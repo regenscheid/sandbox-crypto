@@ -1,0 +1,244 @@
+# SPDX-License-Identifier: MIT
+"""A declarative file of managed records, its dry run and its apply, and the three ways
+of making a change (docs/specs/managed-connectors-and-skills.md, MC-5, MC-8, MC-9, MC-11;
+fixtures F2 and F3)."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from pathlib import Path
+from typing import cast
+
+import pytest
+
+from sandbox_science.orchestrator import cli
+from sandbox_science.orchestrator.control import ControlError, ControlStore
+from sandbox_science.orchestrator.control.store import store_path
+from sandbox_science.orchestrator.managed import (
+    Actor,
+    ManagedRecords,
+    Plan,
+    Server,
+    Source,
+    apply,
+    load,
+    plan,
+)
+
+OPERATOR = Actor(way="cli", name="andy")
+ADMIN = Actor(way="app", name="alice", admin=True)
+ACCESS = """
+[servers.crypto-research-mcp]
+url = "https://research-mcp.example/mcp"
+revision = "2025-11-25"
+auth = "headers"
+headers.CF-Access-Client-Id = "CF_ACCESS_CLIENT_ID"
+headers.CF-Access-Client-Secret = "CF_ACCESS_CLIENT_SECRET"
+credential = "external"
+about = "Cryptography research servers"
+"""
+PAPERS = """
+[servers.papers]
+url = "https://papers.example/mcp"
+auth = "bearer"
+headers = { Authorization = "PAPERS_TOKEN" }
+scheme = "Bearer"
+"""
+PROJECT = """
+[projects.crypto]
+connectors = true
+servers = ["crypto-research-mcp"]
+
+[sources.crypto-analysis]
+git = "https://git.example/crypto-analysis-skills"
+ref = "main"
+"""
+
+
+@pytest.fixture
+def records(tmp_path: Path) -> Iterator[ManagedRecords]:
+    control = ControlStore(store_path(tmp_path / "state"))
+    yield ManagedRecords(control)
+    control.close()
+
+
+def _file(tmp_path: Path, *parts: str, label: str = "atlas-test") -> Path:
+    path = tmp_path / f"{label}.toml"
+    path.write_text(f'label = "{label}"\n' + "".join(parts))
+    return path
+
+
+def _apply(records: ManagedRecords, path: Path, adopt: frozenset[str] = frozenset()) -> Plan:
+    found, digest = load(path)
+    return apply(records, found, digest, by="cli:andy", adopt=adopt)
+
+
+def _actions(made: Plan) -> dict[str, str]:
+    return {f"{step.kind}/{step.name}": step.action for step in made.steps}
+
+
+def test_a_dry_run_changes_nothing_an_apply_adds_and_a_second_changes_nothing(tmp_path, records):
+    """F3: a file listing two servers, one applied already."""
+    _apply(records, _file(tmp_path, ACCESS))
+    path = _file(tmp_path, ACCESS, PAPERS)
+    found, digest = load(path)
+    before = records.events()
+    dry = plan(records, found, digest)
+    assert _actions(dry) == {
+        "server/crypto-research-mcp": "unchanged",
+        "credential/crypto-research-mcp": "unchanged",
+        "server/papers": "add",
+    }
+    assert records.events() == before
+    made = apply(records, found, digest, by="cli:andy", expected=dry.digest)
+    assert made.applied
+    assert _actions(made) == _actions(dry)
+    assert records.record("server", "papers").owner == "file:atlas-test"
+    again = _apply(records, path)
+    assert set(_actions(again).values()) == {"unchanged"}
+    assert [e.operation for e in records.events(limit=2)] == ["apply", "apply"]
+    assert [r.revision for r in records.records()] == [1, 1, 1]
+
+
+def test_a_record_the_file_drops_is_removed_and_never_an_interactive_one(tmp_path, records):
+    """F3, MC-8: dropping a server removes it at the next apply, shown first by the dry
+    run, with its credential and assignments; an interactive record is left alone."""
+    records.add(OPERATOR, "server", "mine", Server())
+    _apply(records, _file(tmp_path, ACCESS, PAPERS, PROJECT))
+    path = _file(tmp_path, PAPERS, "[projects.crypto]\nservers = []\n")
+    found, digest = load(path)
+    assert _actions(plan(records, found, digest)) == {
+        "server/papers": "unchanged",
+        "project/crypto": "unchanged",
+        "assignment/crypto/crypto-research-mcp": "remove",
+        "credential/crypto-research-mcp": "remove",
+        "server/crypto-research-mcp": "remove",
+        "source/crypto-analysis": "remove",
+    }
+    apply(records, found, digest, by="cli:andy")
+    assert [(r.kind, r.name) for r in records.records()] == [
+        ("project", "crypto"),
+        ("server", "mine"),
+        ("server", "papers"),
+    ]
+
+
+def test_an_apply_is_refused_when_the_records_changed_since_its_dry_run(tmp_path, records):
+    path = _file(tmp_path, ACCESS)
+    found, digest = load(path)
+    dry = plan(records, found, digest)
+    records.add(OPERATOR, "server", "other", Server())
+    _apply(records, _file(tmp_path, ACCESS, label="other-file"))
+    with pytest.raises(ControlError, match="changed since the dry run"):
+        apply(records, found, digest, by="cli:andy", expected=dry.digest)
+    refused = records.events(limit=1)[0]
+    assert (refused.operation, refused.outcome) == ("apply", "refused")
+
+
+def test_a_name_an_interactive_record_has_is_refused_unless_adopted(tmp_path, records):
+    """MC-8: refused naming it and --adopt, with nothing applied; adopted, it is the
+    file's."""
+    records.add(OPERATOR, "server", "papers", Server())
+    path = _file(tmp_path, ACCESS, PAPERS)
+    with pytest.raises(ControlError, match="--adopt papers"):
+        _apply(records, path)
+    assert records.records() == [records.record("server", "papers")]
+    made = _apply(records, path, adopt=frozenset({"papers"}))
+    assert _actions(made)["server/papers"] == "adopt"
+    adopted = records.record("server", "papers")
+    assert (adopted.owner, cast(Server, adopted.body).auth) == ("file:atlas-test", "bearer")
+
+
+def test_an_apply_never_changes_another_files_records(tmp_path, records):
+    _apply(records, _file(tmp_path, PAPERS, label="site"))
+    with pytest.raises(ControlError, match="owned by file:site"):
+        _apply(records, _file(tmp_path, PAPERS))
+    assert records.record("server", "papers").owner == "file:site"
+
+
+def test_a_detached_record_is_diverged_then_gone_and_adopt_takes_it_back(tmp_path, records):
+    """MC-8: a later apply reports the detached record as diverged and leaves it alone;
+    removed from the app, the apply reports it gone rather than making it again."""
+    path = _file(tmp_path, PAPERS)
+    _apply(records, path)
+    records.detach(ADMIN, "server", "papers", expected=1)
+    records.change(ADMIN, "server", "papers", Server(auth="none", about="mine now"), expected=2)
+    assert _actions(_apply(records, path)) == {"server/papers": "diverged"}
+    assert cast(Server, records.record("server", "papers").body).about == "mine now"
+    records.remove(ADMIN, "server", "papers", expected=3)
+    assert _actions(_apply(records, path)) == {"server/papers": "gone"}
+    assert records.records() == []
+    _apply(records, path, adopt=frozenset({"papers"}))
+    assert records.record("server", "papers").owner == "file:atlas-test"
+
+
+def test_a_file_holds_no_credential_value(tmp_path, records):
+    """MC-9: a key the form lacks, as a value would be, is refused; a credential file is
+    sealed on the operator's machine, which waits for the registrar's key (lane M3)."""
+    with pytest.raises(ControlError, match="Extra inputs"):
+        load(_file(tmp_path, PAPERS, 'value = "test-secret-1"\n'))
+    path = _file(tmp_path, PAPERS, 'credential_file = "secure/papers.env"\n')
+    found, digest = load(path)
+    (refused,) = [step for step in plan(records, found, digest).steps if step.action == "refused"]
+    assert (refused.kind, refused.name) == ("credential", "papers")
+    with pytest.raises(ControlError, match="registrar's public key"):
+        apply(records, found, digest, by="cli:andy")
+    assert records.records() == []
+
+
+def test_a_files_project_names_only_the_files_servers(tmp_path):
+    with pytest.raises(ControlError, match="names no server of the file"):
+        load(_file(tmp_path, PAPERS, '[projects.crypto]\nservers = ["papers", "other"]\n'))
+
+
+def test_a_files_pins_wait_for_fetched_revisions(tmp_path):
+    with pytest.raises(ControlError, match="fetched revisions"):
+        load(_file(tmp_path, '[projects.crypto]\npins = { crypto-analysis = "4089e99415f3" }\n'))
+
+
+def test_an_archive_is_named_against_the_files_directory(tmp_path, records):
+    _apply(records, _file(tmp_path, '[sources.local]\narchive = "packs/local.zip"\n'))
+    origin = cast(Source, records.record("source", "local").body).origin
+    assert origin == str(tmp_path.absolute() / "packs/local.zip")
+
+
+def test_the_three_ways_make_one_record_shape_with_the_same_events_but_the_way(tmp_path):
+    """F2: a server added by the app, the CLI and a file reads back the same, with the
+    same states and events but their way; the file's is owned by its label and is
+    read-only to the app and the CLI until detached."""
+    found: dict[str, tuple[object, ...]] = {}
+    for way in ("app", "cli", "file"):
+        state = tmp_path / way
+        if way == "app":
+            control = ControlStore(store_path(state))
+            ManagedRecords(control).add(
+                ADMIN, "server", "papers", Server(url="https://papers.example/mcp")
+            )
+            control.close()
+        elif way == "cli":
+            argv = ["managed", "server", "add", "papers", "--state-dir", str(state)]
+            assert cli.main([*argv, "--url", "https://papers.example/mcp"]) == 0
+        else:
+            path = _file(tmp_path, '[servers.papers]\nurl = "https://papers.example/mcp"\n')
+            control = ControlStore(store_path(state))
+            _apply(ManagedRecords(control), path)
+            control.close()
+        control = ControlStore(store_path(state))
+        records = ManagedRecords(control)
+        (record,) = records.records()
+        added = records.events(kind="server")[0]
+        found[way] = (
+            record.model_dump(exclude={"owner", "changed"}),
+            (added.operation, added.before, added.after, added.detail),
+            added.actor.way,
+        )
+        if way == "file":
+            assert record.owner == "file:atlas-test"
+            for actor in (ADMIN, Actor(way="cli", name="andy")):
+                with pytest.raises(ControlError, match="detach it first"):
+                    records.disable(actor, "papers", expected=1)
+            records.detach(ADMIN, "server", "papers", expected=1)
+            records.disable(ADMIN, "papers", expected=2)
+        control.close()
+    assert found["app"][:2] == found["cli"][:2] == found["file"][:2]
+    assert [found[way][2] for way in ("app", "cli", "file")] == ["app", "cli", "file"]
