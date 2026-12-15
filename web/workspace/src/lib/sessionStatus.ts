@@ -74,12 +74,15 @@ export function sessionStatus(input: StatusInput): SessionStatus {
 
 /**
  * Whether the header offers Stop: while a run holds the session, a Resume is queued or runs,
- * or an automatic retry waits for its next attempt. Stop always ends the retries (D100, the
- * owner's decision of 2026-12-15).
+ * an automatic retry waits for its next attempt, or the research waits for the model
+ * service, which holds back what the user writes meanwhile. Stop always ends the retries
+ * (D100, the owner's decision of 2026-12-15), and a stopped research's input waits for the
+ * user, so new messages are answered on their own.
  */
 export function canStop(input: Pick<StatusInput, 'closed' | 'running' | 'recovery'>): boolean {
+  const waits = input.recovery?.unavailable != null && input.recovery.unfinished > 0;
   return (
     !input.closed &&
-    (input.running || Boolean(input.recovery?.active) || Boolean(input.recovery?.retry))
+    (input.running || Boolean(input.recovery?.active) || Boolean(input.recovery?.retry) || waits)
   );
 }

@@ -24,7 +24,9 @@
     startedBy,
     sendMessage,
     startingText,
+    type ChatMessage,
     type ChatView,
+    type SettleAction,
     type WatchedRun,
   } from '../lib/chat';
   import { attachmentDrafts, attachmentMessage } from '../lib/uploads';
@@ -82,6 +84,7 @@
     showArtifact = null,
     tree = null,
     showAgent = null,
+    modelUnavailable = null,
   }: {
     projectId: string;
     sessionId: string;
@@ -96,6 +99,9 @@
     tree?: RunTree | null;
     /** Opens a delegation's card in the Agents panel. */
     showAgent?: ((delegation: string) => void) | null;
+    /** What failed, while the research its Resume continues waits for the model service:
+     * what the user writes meanwhile waits for that Resume (D100). */
+    modelUnavailable?: string | null;
   } = $props();
   let attach = $state<ReturnType<typeof ChatAttachments> | null>(null);
   let box = $state<HTMLTextAreaElement | null>(null);
@@ -187,6 +193,19 @@
     ),
   );
   const held = $derived(heldMessages.size > 0);
+  /** The messages whose bubble in a transcript says how they wait: the held ones, and those
+   * sent again and not yet answered. */
+  const marked = $derived(
+    new Map(
+      (chat?.messages ?? [])
+        .filter(
+          (message) =>
+            message.state === 'held' ||
+            (message.state === 'queued' && message.reason === 'sent_again'),
+        )
+        .map((message) => [message.message_id, message]),
+    ),
+  );
   const starting = $derived(chat ? startingText(chat, waiting) : null);
   const combined = $derived(attachmentMessage(draft.text, attachments));
   const bytes = $derived(messageBytes(combined));
@@ -341,7 +360,8 @@
     failed = sent ? null : { text, attachments: files };
     if (!sent) outgoing = null;
     if (sent) {
-      // Writing again also queues held messages: read them again, now.
+      // Writing again queues the held messages no research work was offered: read them
+      // again, now.
       feed?.recheck();
       feedPoller?.poke();
       if (draft.text === text) draft.text = '';
@@ -351,6 +371,15 @@
   async function resume() {
     if (await submit(asking, () => chatApi.resume(projectId, sessionId).then(() => undefined)))
       feed?.recheck();
+  }
+  /** Send a held message again, once, as fresh input, or discard it (RS-11, RS-12). */
+  async function settle(message: ChatMessage, action: SettleAction) {
+    const request = () =>
+      chatApi.settle(projectId, sessionId, message.message_id, action).then(() => undefined);
+    if (await submit(asking, request)) {
+      feed?.recheck();
+      feedPoller?.poke();
+    }
   }
   /** Stop the research, and with it any automatic retry, queued or waiting (D100). */
   async function stop() {
@@ -415,10 +444,19 @@
           {tree}
           {showAgent}
           repeated={transcripts?.repeated.get(run.run)}
-          held={heldMessages}
+          held={marked}
+          {settle}
+          busy={asking.busy}
         />
       {/each}
-      <ChatWaiting messages={after} {starting} sending={echo} />
+      <ChatWaiting
+        messages={after}
+        {starting}
+        sending={echo}
+        waitingForModel={modelUnavailable !== null}
+        {settle}
+        busy={asking.busy}
+      />
       <ChatRecovery {projectId} {sessionId} {held} busy={asking.busy} {closed} {resume} {stop} />
       {#if asking.error}<ErrorMessage error={asking.error} />{/if}
     {/if}

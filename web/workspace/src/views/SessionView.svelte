@@ -315,6 +315,7 @@
             focusAgent = delegation;
             show('agents');
           }}
+          modelUnavailable={recovery?.unavailable ?? null}
         />
       {/if}
     </div>

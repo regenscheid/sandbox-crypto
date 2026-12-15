@@ -90,8 +90,9 @@
       <strong>The model service is unavailable</strong>
       <p role="status">
         The research stopped because the model service could not be reached. Nothing retries it
-        automatically. Your message is held and shown once; Resume sends it once more when the
-        service is back.
+        automatically. Your message is held and shown once, and what you write meanwhile waits with
+        it: Resume sends them, in the order you wrote them, once the service is back. Stop ends this
+        research instead, and new messages are then answered on their own.
       </p>
       <p class="muted">What failed: {visible(unavailable)}</p>
     {:else}
@@ -103,7 +104,7 @@
             : `${recovery.unfinished} lines of research`} stopped before finishing. The plan, files and
           finished checks are kept; resuming picks up from the last saved step.
         {:else}
-          Your messages are held until you resume.
+          Your messages are held until you resume, or send one again or discard it where it shows.
         {/if}
       </p>
       {#if refused}<p class="muted">The last resume did not start: {refused}</p>{/if}

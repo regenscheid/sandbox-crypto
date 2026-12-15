@@ -53,6 +53,7 @@ const message = (
   run: state === 'delivered' ? seen : null,
   offered: state === 'refused' ? null : seen,
   reason: null,
+  release: null,
 });
 const event = (
   seq: number,
@@ -827,18 +828,31 @@ describe('the transcript of a run', () => {
     expect(messageState({ ...message(1, 'refused'), reason: 'budget' })).toBe(
       'Refused: the project reached its daily cost limit',
     );
-    expect(messageState(message(1, 'held', 'r1'))).toBe(
-      'Held: its run was cancelled or interrupted before answering it. Resume to queue it once more',
+    // What sends a held message again (RS-11, RS-12): the Resume that continues its
+    // research, or the user's Send again; never a new message.
+    const resumed = { ...message(1, 'held', 'r1'), release: 'tree_resume' as const };
+    const theirs = { ...message(1, 'held', 'r1'), release: 'send_again' as const };
+    expect(messageState(resumed)).toBe(
+      'Held: its run was cancelled or interrupted before answering it. Resume continues its research, which answers it',
     );
-    expect(messageState({ ...message(1, 'held', 'r1'), reason: 'model_unavailable' })).toBe(
-      'Held: the model service could not be reached, and nothing retries it. Resume to queue it once more',
+    expect(messageState({ ...resumed, reason: 'model_unavailable' })).toBe(
+      'Held: the model service could not be reached, and nothing retries it. Resume sends it once more when the service is back',
     );
-    expect(messageState({ ...message(1, 'held', 'r1'), reason: 'interrupted' })).toBe(
-      'Held: its run was interrupted before answering it. Resume to queue it once more',
+    expect(messageState({ ...resumed, reason: 'interrupted' })).toBe(
+      'Held: its run was interrupted before answering it. Resume continues its research, which answers it',
     );
-    expect(messageState({ ...message(1, 'held', 'r1'), reason: '5 runs failed in a row' })).toBe(
-      'Held: 5 runs failed in a row. Resume to queue it once more',
+    expect(messageState({ ...theirs, reason: 'user_stop' })).toBe(
+      'Held: you stopped its research before it answered it. Send it again, or discard it',
     );
+    expect(messageState({ ...theirs, reason: '5 runs failed in a row' })).toBe(
+      'Held: 5 runs failed in a row. Send it again, or discard it',
+    );
+    expect(messageState({ ...message(1, 'refused'), reason: 'discarded' })).toBe('Discarded');
+    // While the research waits for the model service, a message written meanwhile waits too.
+    expect(messageState(message(2, 'queued'), true)).toBe(
+      'Waiting for the model service: Resume answers it with the rest, in order',
+    );
+    expect(messageState(message(2, 'queued'))).toBe('Queued');
   });
 });
 

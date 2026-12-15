@@ -2,11 +2,13 @@
 // A model service that could not be reached (the owner's decision of 2026-12-15): the chat
 // shows the user's message once, however many runs it was given to, with its held state
 // where it shows; the recovery card says what failed and that nothing retries it; and an
-// automatic retry after a brief failure can always be stopped.
+// automatic retry after a brief failure can always be stopped. A held message no Resume
+// would send, as a Stop's, offers Send again and Discard where it shows (RS-11, RS-12).
 import { flushSync, mount, unmount } from 'svelte';
 import { afterEach, expect, it, vi } from 'vitest';
 import ChatRecovery from '../views/ChatRecovery.svelte';
 import ChatRun from '../views/ChatRun.svelte';
+import ChatWaiting from '../views/ChatWaiting.svelte';
 import type { ChatMessage, RunEvent, StatusPage } from './api-types';
 import { shownMessages } from './chat';
 
@@ -41,6 +43,7 @@ const held: ChatMessage = {
   reason: 'model_unavailable',
   offered: 'r3',
   pins: [],
+  release: 'tree_resume',
 };
 
 it('shows a message once across the runs it was given to, with its held state', () => {
@@ -82,11 +85,90 @@ it('shows a message once across the runs it was given to, with its held state', 
   expect(bubbles).toHaveLength(1);
   expect(bubbles[0]!.textContent).toContain('test');
   expect(bubbles[0]!.querySelector('[role="status"]')?.textContent).toBe(
-    'Held: the model service could not be reached, and nothing retries it. Resume to queue it once more',
+    'Held: the model service could not be reached, and nothing retries it. Resume sends it once more when the service is back',
   );
   const notes = [...target.querySelectorAll('.transcript-note.problem')].map((n) => n.textContent);
   expect(notes).toHaveLength(3);
   expect(notes[0]).toContain(`The model service is unavailable, so the run stopped: ${OUTAGE}.`);
+});
+
+const asked = (target: HTMLElement) =>
+  [...target.querySelectorAll<HTMLButtonElement>('button')].map((button) => button.textContent);
+
+it('offers Send again and Discard for a held message no Resume would send', () => {
+  const stopped: ChatMessage = { ...held, reason: 'user_stop', release: 'send_again' };
+  const run = {
+    run: 'r1',
+    state: 'ended' as const,
+    events: [event(1, 'user', { message_id: 'm1', text: 'test' })],
+  };
+  const settle = vi.fn();
+  const target = document.createElement('div');
+  document.body.append(target);
+  mounted.push(
+    mount(ChatRun, { target, props: { run, held: new Map([['m1', stopped]]), settle } }),
+  );
+  flushSync();
+  expect(target.querySelector('[role="status"]')?.textContent).toBe(
+    'Held: you stopped its research before it answered it. Send it again, or discard it',
+  );
+  expect(asked(target)).toEqual(['Send again', 'Discard']);
+  const [resend, discard] = target.querySelectorAll<HTMLButtonElement>('.held-actions button');
+  resend!.click();
+  discard!.click();
+  expect(settle.mock.calls).toEqual([
+    [stopped, 'resend'],
+    [stopped, 'discard'],
+  ]);
+});
+
+it('offers neither where the Resume of its research sends it', () => {
+  const run = {
+    run: 'r1',
+    state: 'ended' as const,
+    events: [event(1, 'user', { message_id: 'm1', text: 'test' })],
+  };
+  const target = document.createElement('div');
+  document.body.append(target);
+  const props = { run, held: new Map([['m1', held]]), settle: vi.fn() };
+  mounted.push(mount(ChatRun, { target, props }));
+  flushSync();
+  expect(asked(target)).toEqual([]);
+});
+
+it('lists what is written while the model service is down as waiting for it', () => {
+  const written: ChatMessage = {
+    ...held,
+    message_id: 'm2',
+    number: 2,
+    text: 'Are you there?',
+    state: 'queued',
+    reason: null,
+    offered: null,
+    release: null,
+  };
+  const legacy: ChatMessage = {
+    ...held,
+    message_id: 'm3',
+    number: 3,
+    reason: '5 runs failed in a row',
+    offered: null,
+    release: 'send_again',
+  };
+  const settle = vi.fn();
+  const target = document.createElement('div');
+  document.body.append(target);
+  const props = { messages: [written, legacy], waitingForModel: true, settle };
+  mounted.push(mount(ChatWaiting, { target, props }));
+  flushSync();
+  const states = [...target.querySelectorAll('.meta')].map((item) => item.textContent);
+  expect(states).toEqual([
+    'Waiting for the model service: Resume answers it with the rest, in order',
+    'Held: 5 runs failed in a row. Send it again, or discard it',
+  ]);
+  expect(asked(target)).toEqual(['Send again', 'Discard']);
+  target.querySelector<HTMLButtonElement>('.held-actions button')!.click();
+  expect(settle).toHaveBeenCalledWith(legacy, 'resend');
 });
 
 const page = (update: Partial<StatusPage>): StatusPage => ({

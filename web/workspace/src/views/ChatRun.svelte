@@ -3,7 +3,8 @@
      with the steps between them folded (conversation.ts), and the run's questions where it
      asked them. While the run is `live`, its latest steps show what runs now. A message an
      earlier entry showed (`repeated`, as when a resumed run restates its task) is left out,
-     so each shows once; a held one says so where it shows (`held`). -->
+     so each shows once; a held one says so where it shows (`held`), with Send again and
+     Discard where no Resume would send it now (`settle`). -->
 <script lang="ts" generics="Q extends { tool_call: string; question_id: string }">
   import { untrack, type Snippet } from 'svelte';
   import {
@@ -14,6 +15,7 @@
     placeQuestions,
     thinking,
     type ChatMessage,
+    type SettleAction,
     type WatchedRun,
   } from '../lib/chat';
   import { clock, foldTranscript, liveWork } from '../lib/conversation';
@@ -31,6 +33,7 @@
   import ArtifactStrip from './ArtifactStrip.svelte';
   import FindingRow from './FindingRow.svelte';
   import FileChips from './FileChips.svelte';
+  import HeldActions from './HeldActions.svelte';
   import HiddenBanner from './HiddenBanner.svelte';
   import Icon from './Icon.svelte';
   import WorkGroup from './WorkGroup.svelte';
@@ -53,6 +56,8 @@
     showAgent = null,
     repeated = new Set(),
     held = new Map(),
+    settle = null,
+    busy = false,
   }: {
     run: WatchedRun;
     projectId?: string | null;
@@ -82,8 +87,13 @@
     showAgent?: ((delegation: string) => void) | null;
     /** The `seq` of each user event that shows a message an earlier one showed. */
     repeated?: ReadonlySet<number>;
-    /** The session's held messages, by ID: their bubble says so. */
+    /** The session's held messages, and those sent again and not yet answered, by ID:
+     * their bubble says so. */
     held?: ReadonlyMap<string, ChatMessage>;
+    /** Send a held message again, or discard it, where no Resume would send it now. */
+    settle?: ((message: ChatMessage, action: SettleAction) => void) | null;
+    /** A request of the chat's is on its way: its buttons wait. */
+    busy?: boolean;
   } = $props();
   const agents = $derived(agentDirectory(tree, run.run, role));
   const entries = $derived(
@@ -160,6 +170,9 @@
       <li class="bubble user-message">
         <h3 class="sr-only">You</h3>
         {#if waits}<p class="meta held" role="status">{messageState(waits)}</p>{/if}
+        {#if waits && settle && waits.state === 'held' && waits.release === 'send_again'}
+          <HeldActions message={waits} {settle} {busy} />
+        {/if}
         {#if split.text.trim()}<Markdown source={split.text} pins={item.pins} {projectId} />{/if}
         <FileChips files={split.files} />
         <HiddenBanner text={item.text} links />

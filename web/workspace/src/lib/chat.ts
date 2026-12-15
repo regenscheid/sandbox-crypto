@@ -53,7 +53,14 @@ export const chatApi = {
     post<Requested>(`${at(project, session)}/runs/${part(run)}/cancel`, {}),
   /** Stop the session's research: its run, a queued Resume and any automatic retry. */
   stop: (project: string, session: string) => post<SessionStop>(`${at(project, session)}/stop`, {}),
+  /** Send a held message again, once, as fresh input; or discard it (RS-11, RS-12). Only
+   * for a message the session's Resume would not send now (`release` `send_again`). */
+  settle: (project: string, session: string, message: string, action: SettleAction) =>
+    post<MessageAnswer>(`${at(project, session)}/messages/${part(message)}/${action}`, {}),
 };
+
+/** What the user does with a held message no Resume would send now. */
+export type SettleAction = 'resend' | 'discard';
 
 /**
  * Send a message through the shared save pattern (mutation.ts): its operation ID is the
@@ -216,8 +223,8 @@ export class ChatFeed {
   #questions: Question[] = [];
   /** The open questions at the last whole read, by ID; null before the first. */
   #openSeen: string | null = null;
-  /** Read held messages again: a resume queues them, and a new message those that no
-   * unfinished work waits for (a stopped run's, say). */
+  /** Read held messages again: a resume queues them, as Send again queues one, and a new
+   * message those that no research work was offered. */
   #recheck = false;
   #polls = 0;
 
@@ -971,13 +978,23 @@ export function startingText(
 const HELD: Record<string, string> = {
   [MODEL_UNAVAILABLE]: 'the model service could not be reached, and nothing retries it',
   interrupted: 'its run was interrupted before answering it',
+  user_stop: 'you stopped its research before it answered it',
+  research_state: 'its research holds more current decisions than its view can show',
 };
 
-/** What a message's state says. */
-export function messageState(message: ChatMessage): string {
+/**
+ * What a message's state says. A held message says what sends it again (RS-11, RS-12): the
+ * session's Resume, which continues the research it was offered to and answers it there
+ * (`tree_resume`), or the user, who sends it again or discards it (`send_again`); a new
+ * message never does. A queued one, while the research it would join waits for the model
+ * service (`waitingForModel`), waits for the Resume that answers it with the rest.
+ */
+export function messageState(message: ChatMessage, waitingForModel = false): string {
   switch (message.state) {
     case 'queued':
-      return 'Queued';
+      return waitingForModel
+        ? 'Waiting for the model service: Resume answers it with the rest, in order'
+        : 'Queued';
     case 'delivered':
       return `Delivered to ${message.run ?? 'a run'}`;
     case 'held': {
@@ -986,12 +1003,13 @@ export function messageState(message: ChatMessage): string {
         message.reason === null
           ? 'its run was cancelled or interrupted before answering it'
           : (HELD[message.reason] ?? message.reason);
-      // Resume sends it once more. A new message is answered on its own, and takes a held
-      // one along only where no unfinished work waits for it (RS-12), so Resume alone is
-      // named.
-      return `Held: ${why}. Resume to queue it once more`;
+      if (message.release === 'send_again') return `Held: ${why}. Send it again, or discard it`;
+      return message.reason === MODEL_UNAVAILABLE
+        ? `Held: ${why}. Resume sends it once more when the service is back`
+        : `Held: ${why}. Resume continues its research, which answers it`;
     }
     case 'refused':
+      if (message.reason === 'discarded') return 'Discarded';
       return message.reason === 'budget'
         ? 'Refused: the project reached its daily cost limit'
         : `Refused${message.reason ? `: ${message.reason}` : ''}`;

@@ -441,7 +441,7 @@ describe('the session status', () => {
     expect(sessionStatus({ ...base, closed: true, service: false }).label).toBe('Closed');
     expect(sessionStatus(base).label).toBe('Idle');
   });
-  it('offers Stop whenever a run, a Resume or an automatic retry is pending', () => {
+  it('offers Stop whenever a run, a Resume, a retry or the model service is waited for', () => {
     // The owner, 2026-12-15: the automatic resumes made the loop hard to stop.
     const retry = { cause: 'network', attempts: 0, max_attempts: 10, at: 0 };
     const idle = { closed: false, running: false, recovery: null };
@@ -451,6 +451,15 @@ describe('the session status', () => {
     expect(canStop({ ...idle, recovery: { unfinished: 1, active: false, retry } })).toBe(true);
     // Paused work that nothing retries offers Resume instead.
     expect(canStop({ ...idle, recovery: { unfinished: 1, active: false, retry: null } })).toBe(
+      false,
+    );
+    // Research that waits for the model service holds back what the user writes: Stop ends
+    // it, and new messages are answered on their own.
+    const unavailable = 'the model gateway returned 503';
+    expect(canStop({ ...idle, recovery: { unfinished: 1, active: false, unavailable } })).toBe(
+      true,
+    );
+    expect(canStop({ ...idle, recovery: { unfinished: 0, active: false, unavailable } })).toBe(
       false,
     );
     expect(canStop({ ...idle, closed: true, running: true })).toBe(false);
