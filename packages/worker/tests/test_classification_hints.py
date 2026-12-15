@@ -83,18 +83,31 @@ class Api:
         return response.status, await response.json()
 
     async def report(
-        self, project: str = "p1", server: str = "papers", **scope: str
+        self,
+        project: str = "p1",
+        server: str = "papers",
+        *,
+        by: str | None = "connector",
+        under: str | None = None,
+        **scope: str,
     ) -> dict[str, Any]:
-        """The project's check or canary reports its listing of ``server`` (a run's with
-        ``scope``, its session and run): the search tool hinted read, the save tool hinted
+        """The project's check or canary reports its listing of ``server`` as control does:
+        listed by its connector (``by``; ``runtime`` for the direct path's client, None for
+        a control that names none) whose registration was made under the revision ``under``
+        (by default the project's in force; none for the runtime's), or a run's with
+        ``scope``, its session and run: the search tool hinted read, the save tool hinted
         write, and a tool whose name no classification holds."""
         hints = {SEARCH: "read", SAVE: "write", ODD: "read"}
         tools = [{"name": name, "digest": PINS[name], "hint": hint} for name, hint in hints.items()]
+        named: dict[str, object] = {} if by is None else {"reporter": by}
+        if by == "connector" and not scope:
+            named["policy"] = under or self.policies[project].digest
         body = {
             "project_id": project,
             "server": server,
             "tools": tools,
             "listing": pin_digest({tool["name"]: tool["digest"] for tool in tools}),
+            **named,
             **scope,
         }
         status, found = await self.post("/v1/mcp-listings", body, "harness")
@@ -305,6 +318,44 @@ async def test_a_hints_draft_is_made_from_a_checks_listing_under_the_policy_in_f
     await api.report()
     status, again = await api.post("/v1/classifications/papers/drafts", body)
     assert status == 201, again
+
+
+async def test_a_hints_draft_is_made_only_from_a_listing_a_connector_reported(api: Api) -> None:
+    """Review round 2, low 3: a hints draft is made only from a listing the project's
+    connector reported through control, never from the agent runtime's word (the direct
+    path's canaries and checks, which its client reports) nor from one a control that
+    names no reporter took."""
+    body = {"project": "p1", "source": "hints", "by": CAROL}
+    for by in ("runtime", None):
+        await api.report(by=by)
+        status, refused = await api.post("/v1/classifications/papers/drafts", body)
+        assert status == 409, refused
+        assert refused["error"]["kind"] == "conflict"
+        assert "not one the project's connector reported" in refused["error"]["message"]
+    await api.report()
+    status, draft = await api.post("/v1/classifications/papers/drafts", body)
+    assert status == 201, draft
+
+
+async def test_a_hints_draft_is_made_only_under_the_revision_its_connector_was_made_under(
+    api: Api,
+) -> None:
+    """Review round 2, note 3: a hints draft is made only from a listing by a connector
+    whose registration was made under the project's policy revision in force, whatever
+    revision the worker had in force when it took the report: a connector made under an
+    earlier revision may list after the worker took a new one."""
+    body = {"project": "p1", "source": "hints", "by": CAROL}
+    earlier = api.policies["p1"].digest
+    api.policies["p1"] = api.store.add_policy(POLICY + b"    # a later revision\n")
+    await api.report(under=earlier)
+    status, refused = await api.post("/v1/classifications/papers/drafts", body)
+    assert status == 409, refused
+    assert refused["error"]["kind"] == "conflict"
+    assert "policy revision in force" in refused["error"]["message"]
+    await api.report()
+    status, draft = await api.post("/v1/classifications/papers/drafts", body)
+    assert status == 201, draft
+    assert draft["listing"]["policy"] == api.policies["p1"].digest
 
 
 async def test_a_hints_draft_is_accepted_only_while_its_server_awaits_and_names_who(

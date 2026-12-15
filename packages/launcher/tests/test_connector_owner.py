@@ -1192,7 +1192,14 @@ class Checks:
         return False
 
     async def report(
-        self, value: ListingReportRequest, project: str, session: str | None, run: str | None
+        self,
+        value: ListingReportRequest,
+        project: str,
+        session: str | None,
+        run: str | None,
+        *,
+        reporter: str,
+        policy: str | None = None,
     ) -> ListingReportReply:
         self.reports.append((value.server, project))
         return ListingReportReply(drifted=False)
@@ -1907,6 +1914,10 @@ async def test_f9_a_hints_draft_an_admin_accepts_gives_the_projects_runs_its_too
             "papers_search": (hashlib.sha256(b"search").hexdigest(), "read"),
             "papers_save": (hashlib.sha256(b"save").hexdigest(), "unclassified"),
         }
+        # The connector's check, as control's hub reports it: its connector's, under the
+        # policy revision the owner registered it with, the one the worker has in force.
+        revision = site.registered("lattice")["policy"]
+        assert revision == loaded.digest
         report = ListingReport.model_validate(
             {
                 "project_id": "lattice",
@@ -1916,6 +1927,8 @@ async def test_f9_a_hints_draft_an_admin_accepts_gives_the_projects_runs_its_too
                     for name, (pin, hint) in tools.items()
                 ],
                 "listing": pin_digest({name: pin for name, (pin, _) in tools.items()}),
+                "reporter": "connector",
+                "policy": revision,
             }
         )
         desk.report_listing(report, "connector")

@@ -411,12 +411,26 @@ class ConnectorHub:
         if not link.ready:
             raise TransportError("denied", "connector handshake required")
         if kind is Capability.REPORT_MCP_LISTING and _named(value) is None:
-            # A canary's listing or a check's: the connection's own project and servers.
+            # A canary's listing or a check's: the connection's own project and servers,
+            # and the policy revision of the registration it holds the token of.
             if link.superseded:
                 raise TransportError("denied", "this connector connection is superseded")
             asked = typed(ListingReportRequest, value)
+            registration = self.registration(link.project)
+            policy = (
+                registration.policy
+                if registration is not None and registration.presented(link.token)
+                else None
+            )
             return payload(
-                await report(self.listings, asked, project=link.project, servers=link.servers)
+                await report(
+                    self.listings,
+                    asked,
+                    project=link.project,
+                    servers=link.servers,
+                    reporter="connector",
+                    policy=policy,
+                )
             )
         if kind not in (
             Capability.CONFIRM_REQUEST,
@@ -447,6 +461,7 @@ class ConnectorHub:
                 typed(ListingReportRequest, value),
                 project=owner.project,
                 servers=relay.servers,
+                reporter="connector",
                 session=owner.session,
                 run=owner.run,
             )

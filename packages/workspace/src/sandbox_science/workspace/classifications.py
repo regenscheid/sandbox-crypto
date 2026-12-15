@@ -14,9 +14,9 @@ Routes (``…`` is ``/api/v0/projects/{project}``):
 - ``GET …/mcp-services/{server}/classification``: one service's, with ``project``.
 - ``GET …/mcp-services/{server}/classification/drafts``: its drafts.
 - ``POST …/mcp-services/{server}/classification/drafts`` with ``{"source": "hints"}``: a
-  draft the worker makes from the latest listing the project's client reported, from its
-  hints alone, with no model call (docs/specs/managed-connectors-and-skills.md, MC-32),
-  listed and accepted as any draft is.
+  draft the worker makes from the latest listing the project's connector reported for its
+  check or a canary, from its hints alone, with no model call
+  (docs/specs/managed-connectors-and-skills.md, MC-32), listed and accepted as any draft is.
 - ``POST …/mcp-services/{server}/classification/drafts/{draft}/accept`` with
   ``{"yaml", "reason", "operation_id"}``: accept the (edited) draft.
 - ``POST …/mcp-services/{server}/drift/accept`` with ``{"reason", "operation_id",
@@ -275,8 +275,8 @@ async def drafts(request: web.Request) -> web.Response:
 
 async def make_draft(request: web.Request) -> web.Response:
     """A draft of the service's classification the worker makes from the latest listing
-    the project's client reported, from its hints alone (MC-32): no model is asked, and the
-    draft decides nothing until it is accepted."""
+    the project's connector reported for its check or a canary, from its hints alone
+    (MC-32): no model is asked, and the draft decides nothing until it is accepted."""
     require_admin(request, "drafting a classification")
     project, server = await _service(request)
     if request.query:

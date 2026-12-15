@@ -709,6 +709,7 @@ def create_app(settings: ControlSettings) -> web.Application:
                                 typed(ListingReportRequest, value),
                                 project=canaries.project,
                                 servers=canaries.servers,
+                                reporter="runtime",
                             )
                         )
                     return await loops.capability(kind, value)

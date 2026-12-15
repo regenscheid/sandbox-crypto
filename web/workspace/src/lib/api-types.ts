@@ -1089,7 +1089,7 @@ export interface DraftListing {
   drafts: ClassificationDraft[];
 }
 
-/** The listing a hints draft was made from (protocol 29): its digest, when the worker took it, whose it was (``check``: the user's check or a canary, never a run's), and the project's policy revision then, which is the one in force when the draft was made. */
+/** The listing a hints draft was made from (protocol 29): its digest, when the worker took it, whose it was (``check``: the user's check or a canary through the project's connector, never a run's, never the agent runtime's), and the policy revision of the registration of the connector that listed it, which is the one in force when the draft was made. */
 export interface DraftSource {
   listing: string;
   reported_at: string;

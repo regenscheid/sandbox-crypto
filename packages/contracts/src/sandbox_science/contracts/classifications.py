@@ -166,8 +166,10 @@ class DraftTool(ClassifiedTool):
 
 class DraftSource(Contract):
     """The listing a hints draft was made from (protocol 29): its digest, when the worker
-    took it, whose it was (``check``: the user's check or a canary, never a run's), and the
-    project's policy revision then, which is the one in force when the draft was made."""
+    took it, whose it was (``check``: the user's check or a canary through the project's
+    connector, never a run's, never the agent runtime's), and the policy revision of the
+    registration of the connector that listed it, which is the one in force when the draft
+    was made."""
 
     listing: Sha256
     reported_at: AwareDatetime
@@ -277,7 +279,9 @@ class ListingReport(Contract):
     for the worker to compare with the project's pin (D98, D103): the server's own tools,
     before the client removed the denied ones, and the listing's digest (``pin_digest`` of
     every tool's digest by name). The control service names the project, session and run of
-    the attempt that listed, or of its canaries; the runtime names none."""
+    the attempt that listed, or of its canaries; the runtime names none. Control also names
+    who listed it and, for a connector's check or canary, the policy revision the
+    connector's registration was made under (protocol 29)."""
 
     project_id: Identifier
     server: Identifier
@@ -287,6 +291,13 @@ class ListingReport(Contract):
     )
     tools: tuple[ReportedTool, ...] = Field(max_length=MAX_REPORTED_TOOLS)
     listing: Sha256
+    reporter: Literal["connector", "runtime"] | None = None
+    """Whose client listed it: a project's connector, through control's hub (CS-10), or the
+    agent runtime's on the direct path, whose word it then is; None from a control before
+    protocol 29."""
+    policy: PolicyRevision | None = None
+    """For a connector's check or canary, the policy revision of the registration whose
+    connector listed it: the revision its fence was made under. None for any other."""
 
 
 class ListingReported(Contract):

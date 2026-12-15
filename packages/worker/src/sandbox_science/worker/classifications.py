@@ -215,12 +215,15 @@ class ClassificationDesk:
         """Store a draft of the project's server made from the latest listing reported of
         it, from its hints alone (MC-32): each tool pinned by the digest the report gave it,
         ``read`` where its hint is, else ``unclassified``, never a model's word. The listing
-        must be a check's or a canary's, never a run's, taken under the project's policy
-        revision in force, and it is kept with the draft, with who asked (``by``). The
-        server must be one the project's policy classifies ``accepted``, a server added
-        through the managed records: one with a checked-in classification keeps the
-        catalog's word, and one with none would not take a revision. A tool outside its
-        tool prefix, or whose name no classification holds, is left out. Blocking."""
+        must be one the project's connector reported through control, never the agent
+        runtime's word (the direct path's listings, which its client reports); a check's or
+        a canary's, never a run's; and listed by a connector whose registration was made
+        under the project's policy revision in force. It is kept with the draft, with who
+        asked (``by``). The server must be one the project's policy classifies
+        ``accepted``, a server added through the managed records: one with a checked-in
+        classification keeps the catalog's word, and one with none would not take a
+        revision. A tool outside its tool prefix, or whose name no classification holds, is
+        left out. Blocking."""
         loaded, entry = self._server(project, server)
         if entry.classification != ACCEPTED:
             raise ClassificationReviewError(
@@ -236,15 +239,21 @@ class ClassificationDesk:
                 "the project's check first",
                 "missing",
             )
+        if kept.report.reporter != "connector":
+            raise ClassificationReviewError(
+                f"the latest listing of {server} is not one the project's connector reported: "
+                "a draft from hints is made only from a connector's listing, never from the "
+                "agent runtime's word (on the direct path, draft with the model instead)"
+            )
         if kept.report.session is not None or kept.report.run is not None:
             raise ClassificationReviewError(
                 f"the latest listing of {server} is a run's: list it with the project's check "
                 "first, and draft from that"
             )
-        if kept.policy != loaded.digest:
+        if kept.report.policy != loaded.digest:
             raise ClassificationReviewError(
-                f"the latest listing of {server} was not taken under the project's policy "
-                "revision in force: list it with the project's check again"
+                f"the latest listing of {server} was not listed by a connector made under the "
+                "project's policy revision in force: list it with the project's check again"
             )
         prefix = entry.tool_prefix or ""
         tools = [
@@ -491,7 +500,7 @@ class ClassificationDesk:
         hold, never end one: one whose listing the project accepted while another drift of
         the server holds it is refused. At most ``MAX_REPORTS`` a minute per caller, project
         and server, for runs and for checks apart. Blocking."""
-        loaded, entry = self._server(report.project_id, report.server)
+        _, entry = self._server(report.project_id, report.server)
         seen = {
             tool.name: ListedTool(tool.name, tool.digest, EffectClass(tool.hint))
             for tool in report.tools
@@ -534,7 +543,7 @@ class ClassificationDesk:
                 {**subject, "pin": pin, "listing": report.listing, "drifted": drift is not None},
                 kind=LISTING_REPORTED_RECORD,
             )
-            self.kept.put(report, drift is not None, self.clock.now(), loaded.digest)
+            self.kept.put(report, drift is not None, self.clock.now())
         return ListingReported(drifted=drift is not None, record=seq)
 
     def listings(self, project: str) -> list[ReportedListing]:

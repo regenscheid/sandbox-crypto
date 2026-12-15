@@ -1183,6 +1183,7 @@ class HostLoops:
                         typed(ListingReportRequest, value),
                         project=owner.project,
                         servers=self.mcp_servers,
+                        reporter="runtime",
                         session=owner.session,
                         run=owner.run,
                     )
@@ -1212,6 +1213,7 @@ class HostLoops:
                     typed(ListingReportRequest, value),
                     project=owner.project,
                     servers=connectors.servers if connectors is not None else (),
+                    reporter="runtime",
                     session=owner.session,
                     run=owner.run,
                 )

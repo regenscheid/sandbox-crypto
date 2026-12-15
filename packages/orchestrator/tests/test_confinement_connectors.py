@@ -130,14 +130,19 @@ CALLBACKS = (
 )
 
 
-def register(path: Path, token: str | None, servers: tuple[str, ...] = (SERVER,)) -> None:
+def register(
+    path: Path,
+    token: str | None,
+    servers: tuple[str, ...] = (SERVER,),
+    policy: str | None = None,
+) -> None:
     """The owner's registration of a project's connector, a private file holding the
-    token's SHA-256 (CS-10), replaced in one step as the owner replaces it."""
+    token's SHA-256 (CS-10), and the policy revision it was made under, replaced in one
+    step as the owner replaces it."""
     digest = hashlib.sha256(token.encode()).hexdigest() if token is not None else None
     written = path.with_name(f".{path.name}.tmp")
-    written.write_text(
-        json.dumps({"token_sha256": digest, "servers": list(servers) if token else []})
-    )
+    found = {"token_sha256": digest, "servers": list(servers) if token else [], "policy": policy}
+    written.write_text(json.dumps(found))
     written.chmod(0o600)
     written.replace(path)
 
@@ -155,15 +160,25 @@ class Checks:
     reports: list[tuple[str, str, str | None, str | None]] = field(
         default_factory=list[tuple[str, str, str | None, str | None]]
     )
+    sources: list[tuple[str, str | None]] = field(default_factory=list[tuple[str, str | None]])
+    """Whose client control named for each report, and the policy revision it named."""
 
     async def __call__(self, request: int, reason: str, call: HeldCall) -> bool:
         self.confirmed.append((request, call))
         return True
 
     async def report(
-        self, value: ListingReportRequest, project: str, session: str | None, run: str | None
+        self,
+        value: ListingReportRequest,
+        project: str,
+        session: str | None,
+        run: str | None,
+        *,
+        reporter: str,
+        policy: str | None = None,
     ) -> ListingReportReply:
         self.reports.append((value.server, project, session, run))
+        self.sources.append((reporter, policy))
         return ListingReportReply(drifted=False)
 
 
@@ -1334,11 +1349,31 @@ async def test_an_answer_that_is_not_one_is_a_lost_answer_for_a_call(
 
 async def test_a_connectors_own_listing_report_is_bound_to_its_project(control: Control) -> None:
     """A canary's or a check's listing names no relay: it is the connection's project's, of
-    a server registered for it only."""
+    a server registered for it only, listed by its connector, with the policy revision of
+    the registration whose token the connection holds (round 2, low 3 and note 3). A run's,
+    through a relay, is the connector's too and names no revision; nor does one from a
+    connection whose registration names another token now."""
+    revision = "sha256:" + "4" * 64
+    register(control.files["crypto"], TOKENS["crypto"], policy=revision)
     crypto = await control.connect("crypto")
     await crypto.call(Capability.REPORT_MCP_LISTING, listing(None))
     assert control.checks.reports == [(SERVER, "crypto", None, None)]
+    assert control.checks.sources == [("connector", revision)]
     assert await denied(crypto, Capability.REPORT_MCP_LISTING, listing(None, "papers")) == "denied"
+    crypto.hold.clear()
+    async with attempt(control.host, "crypto") as state:
+        calling(state, "call-8")
+        call = asyncio.create_task(relay(control.host, "crypto"))
+        await eventually(lambda: crypto.asked)
+        await crypto.call(Capability.REPORT_MCP_LISTING, listing(crypto.asked[0]["attempt"]))
+        crypto.hold.set()
+        await asyncio.wait_for(call, 10)
+    assert control.checks.reports[-1] == (SERVER, "crypto", "s-1", RUNS[0])
+    register(control.files["crypto"], "test-secret-crypto-connector-next", policy=revision)
+    await crypto.call(Capability.REPORT_MCP_LISTING, listing(None))
+    assert control.checks.sources == [
+        ("connector", revision), ("connector", None), ("connector", None)
+    ]  # fmt: skip
 
 
 async def test_a_control_restart_ends_every_relay_in_flight(

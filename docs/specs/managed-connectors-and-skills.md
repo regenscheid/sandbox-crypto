@@ -764,6 +764,14 @@ registrar (manager / launcher) ─ open in memory ─► openshell provider crea
     and its servers' `behind` reach every run of the projects given it, in the tool
     index, marked as the operator's: like a pinned pack's skill text, it grants nothing
     but can steer (T2).
+  - **A hints draft is a connector's word.** A listing's hints are the server's own word
+    as the project's connector listed it and reported it to control's hub (MC-32); a
+    listing the agent runtime reports is the runtime's word, which T8 does not trust, so
+    none drafts, and on the direct path, where the runtime's client lists for the canaries
+    and the check, no server drafts from hints. The worker takes whose listing it is, and
+    the revision, as its caller names them: any worker client the project allows may
+    report its listings, as before, and so name a connector; what it gains is a draft,
+    which grants nothing until an admin accepts it, class by class (A3).
   - **T8 is unchanged:** the agent runtime reaches no managed record, envelope, token,
     registrar, fetch or auth sandbox.
 
@@ -1328,25 +1336,33 @@ event, then mended after its adversarial review, under these limits.
   beside the owner's warning; the middleware refuses the server's calls, and listings,
   while the binding cannot be read.
 - **Drafts from hints** (MC-32): the worker's `POST /v1/classifications/{server}/drafts`
-  (`DraftRequest`, `{"project", "source": "hints", "by"}`, operator client) drafts from the
-  latest listing a check or a canary of the project reported, never a run's, and only one
-  taken under the project's policy revision in force, which the kept listing now records
-  (a row an earlier worker kept says none, and drafts nothing): each tool pinned by its
-  reported digest, `read` where the reported listing's hint is and `unclassified` for any
-  other hint, a `write` hint included; a tool outside the server's `tool_prefix`, or named
-  as no classification can hold, is left out; no model is asked
-  (`classify_draft.hints_draft`). It is stored as `classify-draft --project` stores a
-  draft, with no model named, at most 1,024 tools, with the listing it came from (its
-  digest, when it was taken, its scope and policy revision) and who asked beside it, which
-  the draft answers (`source: hints`, `listing`, `requested_by`). It is refused for a
-  server its policy does not classify `accepted`, one with the catalog's or none, for a
-  latest listing that is a run's or of another policy revision (`conflict`), and with no
-  listing reported (`not_found`). The workspace relays an admin's request (`POST
-  …/mcp-services/{server}/classification/drafts`, `{"source": "hints"}`, `require_admin`,
-  MC-42) and answers the draft with its project. Its widenings count from what is in force
-  while the server awaits, every call denied: every tool the draft lets pass unasked, or
-  whose escalation a session's or the project's grant may answer, is marked, whatever the
-  policy's `effects` make of `unclassified`.
+  (`DraftRequest`, `{"project", "source": "hints", "by"}`, operator client) drafts from
+  the latest listing a check or a canary of the project reported through its connector,
+  never a run's, and only one listed by a connector whose registration was made under the
+  project's policy revision in force. Control names both with each report
+  (`ListingReport.reporter` and `policy`, protocol 29): `connector` for a listing a
+  project's connector reported to its hub, with, for a check's or a canary's, the policy
+  revision of the registration whose token the connection holds; `runtime` for anything
+  the agent runtime reports, which is its word. On the direct path the runtime's client
+  lists for the canaries and the check too, so no listing there drafts from hints:
+  classify such a server with `classify-draft --project`. The kept listing keeps the
+  report as control named it; a row an earlier worker kept names neither, and drafts
+  nothing. The draft pins each tool by its reported digest, `read` where the reported
+  listing's hint is and `unclassified` for any other hint, a `write` hint included; a tool
+  outside the server's `tool_prefix`, or named as no classification can hold, is left out;
+  no model is asked (`classify_draft.hints_draft`). It is stored as
+  `classify-draft --project` stores a draft, with no model named, at most 1,024 tools,
+  with the listing it came from (its digest, when it was taken, its scope and policy
+  revision) and who asked beside it, which the draft answers (`source: hints`, `listing`,
+  `requested_by`). It is refused for a server its policy does not classify `accepted`, one
+  with the catalog's or none, for a latest listing that is the runtime's, a run's or
+  listed under another policy revision (`conflict`), and with no listing reported
+  (`not_found`). The workspace relays an admin's request
+  (`POST …/mcp-services/{server}/classification/drafts`, `{"source": "hints"}`,
+  `require_admin`, MC-42) and answers the draft with its project. Its widenings count from
+  what is in force while the server awaits, every call denied: every tool the draft lets
+  pass unasked, or whose escalation a session's or the project's grant may answer, is
+  marked, whatever the policy's `effects` make of `unclassified`.
 - **Acceptance per project** is CL-3's: the edited draft must name only the draft's tools
   with the draft's pins (with no classification in force and no drift, the server's tools
   are known from that listing alone), and each project's acceptance is its own revision,

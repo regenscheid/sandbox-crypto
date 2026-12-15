@@ -64,7 +64,14 @@ class Reports:
     )
 
     async def report(
-        self, value: ListingReportRequest, project: str, session: str | None, run: str | None
+        self,
+        value: ListingReportRequest,
+        project: str,
+        session: str | None,
+        run: str | None,
+        *,
+        reporter: str,
+        policy: str | None = None,
     ) -> ListingReportReply:
         self.taken.append((value.server, project, session, run))
         return ListingReportReply(drifted=False)
