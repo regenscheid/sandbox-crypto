@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: MIT -->
 # Managed connectors and skills: servers, sources, projects and pins from the app, a CLI or a file
 
-Status: Proposed design (2026-12-15), not decided. It answers the owner's request of
+Status: Decided by the owner on 2026-12-15 ("accept the defaults and build it"), with the open questions below as proposed; being built, lanes M1 to M8. It answers the owner's request of
 2026-12-14 and 2026-12-15 for "a coherent interface for adding connectors and skills,
 globally and per-project", where "the servers and sources [are] addable from the app, too".
 It carries four owner decisions of 2026-12-15, marked where they apply: the app adds and
@@ -858,7 +858,7 @@ own.
 
 ## Open questions
 
-Each is decided here as the safer option, to be confirmed:
+Each was decided here as the safer option; the owner confirmed them all on 2026-12-15:
 
 1. **Typed-in keys are sealed in the browser or the CLI** (MC-19). The workspace and control
    never see an API key or service token, at the cost of some encryption code in the page.
