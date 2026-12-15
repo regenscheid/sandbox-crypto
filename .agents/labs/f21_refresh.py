@@ -894,6 +894,7 @@ def up(lab: Lab) -> None:
         ),
     )
     lab.timeline(ev="refresh-configure")
+    configured = now()
     lab.command_record(
         "refresh-configure",
         lab.cli(
@@ -918,8 +919,10 @@ def up(lab: Lab) -> None:
             extra={REFRESH_ENV: SYNTHETIC + "refresh-0"},
         ),
     )
-    first = wait_for(lab.grants, 150, "the gateway's first mint after configure", interval=1)
-    print(f"first mint: grant {first[0]['n']} at {stamp(first[0]['t'])}", flush=True)
+    # With --credential-expires-at, 0.1.12 schedules the first mint at that expiry less
+    # refresh_before, not at once (seen in this lab), and mints at its next 60 s sweep;
+    # the sandbox is made meanwhile, after configure, whose new epoch would revoke the
+    # handles of a sandbox made before it.
     lab.snapshot("after-configure")
     owned = json.loads((lab.root / "owned-sandboxes.json").read_text())
     owned[lab.sandbox] = None
@@ -973,6 +976,11 @@ def up(lab: Lab) -> None:
     )
     lab.command_record("sandbox-get", lab.cli("sandbox", "get", lab.sandbox, "-o", "json"))
     lab.snapshot("ready")
+    due = configured + lab.timing["expires_in"] - lab.timing["refresh_before"] + 90
+    print(f"waiting until {stamp(due)} at most for the gateway's first mint", flush=True)
+    first = wait_for(lab.grants, max(due - now(), 0) + 5, "the gateway's first mint", 2)
+    print(f"first mint: grant {first[0]['n']} at {stamp(first[0]['t'])}", flush=True)
+    lab.snapshot("first-mint")
     lab.guest_probe("smoke")
 
 
