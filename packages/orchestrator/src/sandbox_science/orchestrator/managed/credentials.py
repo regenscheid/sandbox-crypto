@@ -137,10 +137,23 @@ def served_key(documents: DocumentStore) -> SealingKey:
 
 
 def set_by_app(
-    documents: DocumentStore, actor: Actor, server: str, envelope: Envelope, *, expected: int
+    documents: DocumentStore,
+    actor: Actor,
+    server: str,
+    envelope: Envelope,
+    *,
+    expected: int,
+    server_revision: int | None = None,
 ) -> Record:
     """An admin's sealed credential from the workspace (MC-18): ``set_sealed``."""
-    return set_sealed(ManagedRecords(documents.control), actor, server, envelope, expected=expected)
+    return set_sealed(
+        ManagedRecords(documents.control),
+        actor,
+        server,
+        envelope,
+        expected=expected,
+        server_revision=server_revision,
+    )
 
 
 def seal(records: ManagedRecords, server: str, values: Mapping[str, str]) -> Envelope:
@@ -181,18 +194,29 @@ def seal_for(key: SealingKey, name: str, server: Server, values: Mapping[str, st
 
 
 def set_sealed(
-    records: ManagedRecords, actor: Actor, server: str, envelope: Envelope, *, expected: int
+    records: ManagedRecords,
+    actor: Actor,
+    server: str,
+    envelope: Envelope,
+    *,
+    expected: int,
+    server_revision: int | None = None,
 ) -> Record:
     """Set ``server``'s credential to ``envelope``'s values (MC-18): a rotation when it has
     one (MC-23). The envelope is kept apart and its write ID taken once; the one pending
-    before it, if any, is cleared."""
+    before it, if any, is cleared. With ``server_revision``, the server's revision the
+    envelope was sealed for, a server changed since is a conflict that sets nothing: its
+    headers, scheme or provider may have moved, and the envelope would only fail at the
+    registrar."""
     folder = state_dir(records)
     return records.write(
         actor,
         "set",
         "credential",
         server,
-        lambda db: set_in(db, folder, actor, server, envelope, expected=expected),
+        lambda db: set_in(
+            db, folder, actor, server, envelope, expected=expected, server_revision=server_revision
+        ),
     )
 
 
@@ -205,12 +229,21 @@ def set_in(
     *,
     expected: int,
     adopt: bool = False,
+    server_revision: int | None = None,
 ) -> Record:
     """``set_sealed``'s change in the open change ``db``, as a file's apply makes it too,
     which ``adopt`` takes an interactive credential with."""
     target = row(db, "server", server)
     if target is None or target.status == "removed" or not isinstance(target.body, Server):
         raise ControlError(NOT_FOUND, f"there is no server {server}")
+    if server_revision is not None and target.revision != server_revision:
+        # The revision it is at, as a stale credential's conflict names its own.
+        raise ControlError(
+            CONFLICT,
+            f"server {server} is at revision {target.revision}, not {server_revision}, the one "
+            "the credential was sealed for: seal it again",
+            {"revision": target.revision},
+        )
     if target.body.auth not in STATIC:
         raise ControlError(
             INVALID_REQUEST,

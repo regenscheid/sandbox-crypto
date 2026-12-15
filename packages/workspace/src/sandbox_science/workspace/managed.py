@@ -101,6 +101,12 @@ _NUMBER: Final = re.compile(r"[1-9][0-9]{0,17}")
 _WAYS: Final = ("app", "cli", "file", "migration", "owner")
 _RECORD_FIELDS: Final = frozenset(Server.model_fields) | frozenset(Source.model_fields)
 """The words a body's error may name although the body gave them: a record's fields."""
+Scheme = Literal["https", "ssh"]
+SCHEMES: Final[tuple[Scheme, ...]] = ("https", "ssh")
+"""The origins a host's fetch owner fetches (``managed.owner``): https and SSH."""
+SOURCE_SCHEMES: Final = web.AppKey("managed_source_schemes", tuple)
+"""The origins this deployment's fetch owner fetches (serve's ``--source-schemes``): a
+host's, https and SSH; the runtime manager's fetch sandboxes in Kubernetes, https alone."""
 
 
 class ManagedMeta(Contract):
@@ -299,6 +305,10 @@ class ManagedOverview(Contract):
     """What they cost as the gateway reported it, where it did."""
     max: int | None = None
     """The operator's bound on connector projects, from control's status."""
+    source_schemes: list[Scheme] = Field(default_factory=lambda: list(SCHEMES))
+    """The origins this deployment's fetch owner fetches (MC-35): https and SSH on a host,
+    https alone in Kubernetes. A source's host is one of these origins' alone, so that the
+    operator is never asked to list a host whose source would never be fetched."""
     status_at: datetime | None = None
     status_unavailable: str | None = None
     """Why control's status, and so the owners' reasons, are not shown."""
@@ -444,16 +454,17 @@ async def overview(request: web.Request) -> web.Response:
         read = await config.checks.status()
     context = request.app[CONTEXT]
     group = request.app.get(ADMIN_GROUP)
+    schemes = cast(tuple[Scheme, ...], request.app.get(SOURCE_SCHEMES, SCHEMES))
     return await json_response(
-        request, lambda: _overview(context.documents, context.projects, read, group)
+        request, lambda: _overview(context.documents, context.projects, read, group, schemes)
     )
 
 
 async def events(request: web.Request) -> web.Response:
     """The events, newest first, a page at a time, filtered by record, way or actor; each
-    with whether the app's undo reverses it now."""
+    with whether the app's undo reverses it now, which needs no actor: any user reads them,
+    whatever their name."""
     asked = _events_query(request)
-    actor = _actor(request)
 
     def view() -> ManagedEvents:
         records = ManagedRecords.of(document_store(request))
@@ -470,7 +481,7 @@ async def events(request: web.Request) -> web.Response:
         current = {(r.kind, r.name): r for r in records.records(removed=True)}
         known = frozenset(request.app[CONTEXT].projects.project_ids())
         return ManagedEvents(
-            events=[_event(item, current, known, actor) for item in shown],
+            events=[_event(item, current, known) for item in shown],
             next_before=shown[-1].event if more and shown else None,
         )
 
@@ -866,7 +877,7 @@ def _events_query(request: web.Request) -> _EventsQuery:
 
 
 def _event(
-    item: Event, current: dict[tuple[str, str], Record], known: frozenset[str], actor: Actor
+    item: Event, current: dict[tuple[str, str], Record], known: frozenset[str]
 ) -> ManagedEvent:
     """An event as the activity shows it, with whether the app's undo reverses it now: the
     record's latest change, which has an inverse, of a record the app may change, which the
@@ -881,7 +892,7 @@ def _event(
         and record.revision == item.after
         and record.owner == INTERACTIVE
         and record.state != UNREADABLE
-        and undo_refusal(actor, item.operation, item.kind, item.detail, record) is None
+        and undo_refusal("app", item.operation, item.kind, item.detail, record) is None
         and (remade is None or remade in known)
     )
     return ManagedEvent(
@@ -932,7 +943,11 @@ def _host(url: str | None) -> str | None:
 
 
 def _overview(
-    documents: DocumentStore, projects: ProjectStore, read: StatusRead | None, group: str | None
+    documents: DocumentStore,
+    projects: ProjectStore,
+    read: StatusRead | None,
+    group: str | None,
+    schemes: tuple[Scheme, ...] = SCHEMES,
 ) -> ManagedOverview:
     records = ManagedRecords.of(documents)
     every = records.records(removed=True)
@@ -1014,7 +1029,7 @@ def _overview(
                 )
             )
     sources = [
-        _source(records, skills, item, held.get(item.name, []), applied)
+        _source(records, skills, item, held.get(item.name, []), applied, schemes)
         for item in sound
         if item.kind == "source" and isinstance(item.body, Source)
     ]
@@ -1044,6 +1059,7 @@ def _overview(
         pass_tokens=tokens,
         pass_cost=cost,
         max=status.max if status is not None else None,
+        source_schemes=list(schemes),
         status_at=read.at if read is not None else None,
         status_unavailable=unavailable,
     )
@@ -1109,6 +1125,7 @@ def _source(
     found: Record,
     held: list[ManagedPin],
     applied: dict[str, str | None],
+    schemes: tuple[Scheme, ...],
 ) -> ManagedSource:
     body = cast(Source, found.body)
     return ManagedSource(
@@ -1116,8 +1133,9 @@ def _source(
         meta=_meta(found, applied),
         kind=body.kind,
         origin=body.origin,
-        # The host a fetch owner fetches from: an https or SSH origin's alone (MC-35).
-        host=source_host(body.origin, ("https", "ssh")) if body.kind == "git" else None,
+        # The host this deployment's fetch owner fetches from: an origin of its kinds'
+        # alone (MC-35).
+        host=source_host(body.origin, schemes) if body.kind == "git" else None,
         ref=body.ref,
         path=body.path,
         model_pass=body.model_pass,

@@ -341,6 +341,11 @@ def test_workspace_loopback_only_and_health_does_not_require_runtime_token():
     assert "https://research-worker.research-test.svc:8100" in workspace["command"]
     assert "--allow-remote" not in workspace["command"]
     assert "--worker-ca-file" in workspace["command"]
+    # The runtime manager's fetch sandboxes reach https origins alone (review of M6): the
+    # workspace names a managed source's host only for those.
+    schemes = workspace["command"].index("--source-schemes")
+    assert workspace["command"][schemes + 1] == "https"
+    assert "ssh" not in workspace["command"]
 
 
 def test_default_deny_explicit_peers_and_no_wildcard_egress():

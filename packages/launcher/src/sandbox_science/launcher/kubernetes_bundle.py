@@ -794,6 +794,10 @@ def _command(config: BundleConfig, name: str) -> list[str]:
             f"{PRIVATE}/worker-token",
             "--worker-ca-file",
             f"{PRIVATE}/worker-ca.crt",
+            # The runtime manager's fetch sandboxes reach https origins alone (MC-35):
+            # the Connectors & skills page names a source's host only for those.
+            "--source-schemes",
+            "https",
             *config.models.workspace_arguments(),
             *_mcp_services(config),
         ]

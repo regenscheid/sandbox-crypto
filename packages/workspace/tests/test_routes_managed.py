@@ -37,7 +37,10 @@ from sandbox_science.orchestrator.managed import (
     pins,
 )
 from sandbox_science.orchestrator.managed.credentials import pending, record_key
+from sandbox_science.orchestrator.projects import ProjectStore
 from sandbox_science.orchestrator.skills import SkillStore, from_archive, snapshot
+from sandbox_science.workspace.app import SESSION_COOKIE, SESSIONS, create_app
+from sandbox_science.workspace.identity import Identity
 
 from .authentik_support import ADMINS, USERS, Authentik, as_user
 from .route_support import (
@@ -801,6 +804,92 @@ async def test_without_an_admin_group_the_login_link_alone_changes_the_records(
         "/api/v0/managed/servers/notes/credential/withdraw", json={"expected": 1}, headers=here
     )
     await error_of(withdrawn, 403, "policy_denied")
+
+
+async def test_the_events_read_for_any_session_whatever_its_name(
+    aiohttp_client: ClientFactory, state_dir: Path, static_dir: Path, records: ManagedRecords
+) -> None:
+    """Review of M6: whether undo is offered needs no actor of the reader's, so a session
+    named as no record could name an author (one opened before forward auth refused such
+    names) reads the events as every user does, never a 500."""
+    records.add(OPERATOR, "server", "papers", Server())
+    client = await workspace(
+        aiohttp_client, state_dir, static_dir, login=False, forward_auth=Authentik().verifier()
+    )
+    assert client.app is not None
+    unnamed = Identity("bob\u00a0jones", "forward", True, token=b"t", sub="sub-bob")
+    session = client.app[SESSIONS].open(unnamed)
+    cookie = {"Cookie": f"{SESSION_COOKIE}-{client.port}={session}"}
+    answer = await client.get("/api/v0/managed/events", headers=cookie)
+    assert answer.status == 200, await answer.text()
+    assert [item["name"] for item in (await answer.json())["events"]] == ["papers"]
+
+
+async def test_a_credential_sealed_for_a_server_changed_since_is_refused_at_once(
+    aiohttp_client: ClientFactory, state_dir: Path, static_dir: Path, records: ManagedRecords
+) -> None:
+    """Review of M6: the page sends the server's revision its envelope was sealed for; a
+    server changed meanwhile, its scheme here, is a 409 naming the revision it is at, and
+    nothing is pending for the registrar, rather than a setting that fails there."""
+    key = sealing.generate("research/atlas-test")
+    record_key(state_dir, sealing.public(key))
+    records.add(OPERATOR, "server", "notes", Server.model_validate(NOTES))
+    envelope = sealing.seal(sealing.public(key), bound(key), {"NOTES_TOKEN": VALUE})
+    moved = Server.model_validate({**NOTES, "scheme": "Token"})
+    records.change(OPERATOR, "server", "notes", moved, expected=1)
+    them = await users(aiohttp_client, state_dir, static_dir)
+    body = {"expected": 0, "envelope": envelope.model_dump(mode="json"), "server_revision": 1}
+    url = "/api/v0/managed/servers/notes/credential"
+    refused = await them.client.post(url, json=body, headers=them.admin)
+    error = await error_of(refused, 409, "conflict")
+    assert error["details"] == {"revision": 2}
+    assert VALUE not in error["message"]
+    assert pending(records).pending == ()
+    again = {**body, "envelope": _sealed_now(key, "Token").model_dump(mode="json")}
+    made = await them.client.post(url, json={**again, "server_revision": 2}, headers=them.admin)
+    assert made.status == 200, await made.text()
+
+
+def _sealed_now(key: sealing.RegistrarKey, scheme: str) -> sealing.Envelope:
+    found = bound(key).model_copy(update={"scheme": scheme, "write": sealing.new_write()})
+    return sealing.seal(sealing.public(key), found, {"NOTES_TOKEN": VALUE})
+
+
+async def test_the_overview_names_a_host_only_of_the_origins_the_deployment_fetches(
+    aiohttp_client: ClientFactory, state_dir: Path, static_dir: Path, records: ManagedRecords
+) -> None:
+    """Review of M6: in Kubernetes the runtime manager's fetch sandboxes fetch https
+    origins alone (serve's --source-schemes https), so an SSH origin's source has no host
+    there, and the page asks the operator to list none; a host fetches both."""
+    records.add(
+        OPERATOR, "source", "ssh-pack", Source(kind="git", origin="git@example.org:o/p.git")
+    )
+    records.add(OPERATOR, "source", "web-pack", Source(kind="git", origin="https://example.org/p"))
+    authentik = Authentik()
+    for schemes, hosts in (
+        (("https",), {"ssh-pack": None, "web-pack": "example.org"}),
+        (("https", "ssh"), {"ssh-pack": "example.org", "web-pack": "example.org"}),
+    ):
+        client = await aiohttp_client(
+            create_app(
+                ProjectStore(state_dir, readonly=True),
+                static_dir,
+                login_token="test-secret-login-token-0123456789abcdef",
+                source_schemes=schemes,
+                forward_auth=authentik.verifier(ADMINS),
+            )
+        )
+        here = {**as_user(authentik.token("bob")), **origin(client)}
+        found = await (await client.get("/api/v0/managed", headers=here)).json()
+        assert found["source_schemes"] == list(schemes)
+        assert {item["name"]: item["host"] for item in found["sources"]} == hosts
+    with pytest.raises(ValueError, match="https or SSH"):
+        create_app(
+            ProjectStore(state_dir, readonly=True),
+            static_dir,
+            login_token="test-secret-login-token-0123456789abcdef",
+            source_schemes=("git",),
+        )
 
 
 async def test_the_import_passes_usage_is_the_deployments(

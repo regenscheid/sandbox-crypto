@@ -38,6 +38,7 @@ export function managedOverview(): ManagedOverview {
     app_credentials: true,
     sealing_key: true,
     max: 8,
+    source_schemes: ['https', 'ssh'],
     status_at: '2026-12-15T10:00:00Z',
     status_unavailable: null,
     invalid: [],

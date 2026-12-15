@@ -9,12 +9,16 @@ sandbox-science-workspace serve --state-dir DIR --static DIR [--listen 127.0.0.1
       | --forward-auth-algorithm RS256 --forward-auth-jwks-url URL] \\
       --forward-auth-issuer URL --forward-auth-audience ID \\
       --forward-auth-user-group G [--forward-auth-admin-group G]]] \\
-    [--model-url http://127.0.0.1:4000 --reviewer-model reviewer --api-key-file key]
+    [--model-url http://127.0.0.1:4000 --reviewer-model reviewer --api-key-file key] \\
+    [--source-schemes https [ssh]]
 ```
 
 ``--state-dir`` is the harness's state directory, whose project and run records the
 workspace reads. With a worker connection it also serves live job status and cancellation.
-``--static`` is the web app's build (``web/workspace/dist``). The server
+``--static`` is the web app's build (``web/workspace/dist``). ``--source-schemes`` names
+the origins the deployment's fetch owner fetches managed skill sources from: a host's own,
+https and SSH, by default; the Kubernetes bundle's runtime manager fetches https alone, and
+the Connectors & skills page names a source's host only for those. The server
 listens on a loopback address unless ``--allow-remote`` allows another one; it speaks
 plain HTTP, so on another address the login URL and the session cookie cross the
 network unencrypted. Behind a TLS-terminating reverse proxy, ``--public-origin`` and
@@ -564,6 +568,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         "descriptions the skills page shows, as runs are given them (default: none)",
     )
     command.add_argument(
+        "--source-schemes",
+        nargs="+",
+        choices=("https", "ssh"),
+        default=["https", "ssh"],
+        help="the origins this deployment's fetch owner fetches managed skill sources from: "
+        "a host's https and SSH (the default); Kubernetes's fetch sandboxes, https alone",
+    )
+    command.add_argument(
         "--mcp-project",
         help="the direct path's one project, whose runs alone get the --mcp-service services; "
         "without it, control's status (--mcp-check) names each project's",
@@ -807,6 +819,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             job_state=job_state,
             preview=preview,
             skills_metadata=args.skills_metadata_model,
+            source_schemes=tuple(dict.fromkeys(args.source_schemes)),
             mcp_project=args.mcp_project,
             mcp_inventory=tuple(mcp_inventory),
             mcp_checks=checks,

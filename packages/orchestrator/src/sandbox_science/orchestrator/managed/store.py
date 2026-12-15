@@ -90,23 +90,24 @@ _OPERATORS: Final = frozenset({"provider", "behind"})
 
 
 def undo_refusal(
-    actor: Actor, operation: str, kind: str | None, detail: Mapping[str, Any], current: Record
+    way: str, operation: str, kind: str | None, detail: Mapping[str, Any], current: Record
 ) -> tuple[str, str] | None:
-    """Why ``actor``'s undo does not reverse a change of ``operation`` and ``kind`` whose
-    event holds ``detail``, of the record now ``current`` (its error kind and reason), or
-    None. A removal that went with another record's (``with``) has none for anyone: the
-    removal it went with may have none (a server's, MC-44), and another record may hold
-    that name by now, which the undo would take it into. And the app's undo makes nothing
-    its routes refuse it: no change of a server's adopted provider or of the servers behind
-    a portal, which are the operator's (MC-50), and no archive source, since the app adds
-    and changes git sources alone (MC-34)."""
+    """Why an undo made the way ``way`` (an actor's: ``app``, ``cli``…) does not reverse a
+    change of ``operation`` and ``kind`` whose event holds ``detail``, of the record now
+    ``current`` (its error kind and reason), or None: what a page asks to offer Undo, with
+    no actor of its own to name. A removal that went with another record's (``with``) has
+    none for anyone: the removal it went with may have none (a server's, MC-44), and
+    another record may hold that name by now, which the undo would take it into. And the
+    app's undo makes nothing its routes refuse it: no change of a server's adopted
+    provider or of the servers behind a portal, which are the operator's (MC-50), and no
+    archive source, since the app adds and changes git sources alone (MC-34)."""
     if "with" in detail:
         return (
             INVALID_REQUEST,
             f"it went with the removal of {detail['with']}: make it again, if it should be, "
             "as a new change",
         )
-    if actor.way != "app" or operation != "change":
+    if way != "app" or operation != "change":
         return None
     changes = detail.get("changes")
     before = cast(dict[str, list[Any]], changes) if isinstance(changes, dict) else {}
@@ -306,7 +307,7 @@ class ManagedRecords:
                     CONFLICT, f"event {event_id} is not {kind} {name}'s latest change"
                 )
             said = json.loads(detail)
-            refused = undo_refusal(actor, operation, kind, said, current)
+            refused = undo_refusal(actor.way, operation, kind, said, current)
             if refused is not None:
                 raise ControlError(refused[0], f"event {event_id} has no undo: {refused[1]}")
             note = {"undoes": event_id}

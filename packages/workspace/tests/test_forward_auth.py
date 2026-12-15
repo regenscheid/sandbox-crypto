@@ -285,6 +285,9 @@ def _other_rsa() -> rsa.RSAPrivateKey:
         (lambda a: a.token(preferred_username="eve\nadmin"), "username"),
         # Short enough for Authentik, too long in UTF-8 for its author in the records.
         (lambda a: a.token(preferred_username="é" * 60), "username"),
+        # A separator the records do not take in a name (review of M6).
+        (lambda a: a.token(preferred_username="eve\u00a0admin"), "no-break space"),
+        (lambda a: a.token(preferred_username="eve\u2028admin"), "no-break space"),
         (lambda a: a.token(sub=""), "subject (sub)"),
         (lambda a: a.token(sub="sub-eve\x00"), "subject (sub)"),
         (lambda a: a.token(sub="s" * (forward_auth.MAX_SUB + 1)), "subject (sub)"),
@@ -306,6 +309,8 @@ def _other_rsa() -> rsa.RSAPrivateKey:
         "empty-user",
         "control-char-user",
         "long-user",
+        "nbsp-user",
+        "line-separator-user",
         "empty-sub",
         "control-char-sub",
         "long-sub",

@@ -5,8 +5,11 @@ skills.md, MC-18, MC-19, MC-22, MC-42); the page that seals in the browser is la
 - ``GET /api/v0/managed/key``: the registrar's public key, which the browser seals a
   credential to with WebCrypto, as ``managed key`` prints it, with its ID: for every user.
 - ``POST /api/v0/managed/servers/{server}/credential``: an admin's sealed credential,
-  ``{"expected": <the credential's revision read, 0 for none>, "envelope": {…}}``,
-  stored through the same operation as the CLI's ``credential set``, attributed to the
+  ``{"expected": <the credential's revision read, 0 for none>, "envelope": {…},
+  "server_revision": <the server's revision it was sealed for>}``, the last optional: with
+  it, a server changed since is a conflict (409) that sets nothing, rather than a setting
+  the registrar fails to open (lane M6's page sends it). It is stored through the same
+  operation as the CLI's ``credential set``, attributed to the
   admin and their Authentik ``sub``; anyone else is refused (403), and so is everyone while
   no admin group is configured, when every user is an admin (D104): the operator's CLI
   sets it then, and M6's withdrawal route is to call ``require_credential_admin`` too.
@@ -43,6 +46,8 @@ MAX_BODY: Final = 64 * 1024
 class SealedCredential(Contract):
     expected: Annotated[int, Field(ge=0)] = 0
     envelope: Envelope
+    server_revision: Annotated[int, Field(ge=1)] | None = None
+    """The server's revision the envelope was sealed for: its headers, scheme and provider."""
 
 
 def add_routes(app: web.Application) -> None:
@@ -84,7 +89,8 @@ async def set_credential(request: web.Request) -> web.Response:
         # Never the validation's own text, which would repeat the envelope.
         raise ProjectError(
             ErrorKind.INVALID_REQUEST,
-            'expected {"expected": <revision>, "envelope": <a sealed envelope>}',
+            'expected {"expected": <revision>, "envelope": <a sealed envelope>, '
+            '"server_revision": <the server\'s revision it was sealed for, optional>}',
         ) from None
     found = identity(request)
     actor = Actor(way="app", name=operator(request), sub=found.sub or None, admin=found.admin)
@@ -92,5 +98,12 @@ async def set_credential(request: web.Request) -> web.Response:
     server = request.match_info["server"]
     return await json_response(
         request,
-        lambda: set_by_app(documents, actor, server, asked.envelope, expected=asked.expected),
+        lambda: set_by_app(
+            documents,
+            actor,
+            server,
+            asked.envelope,
+            expected=asked.expected,
+            server_revision=asked.server_revision,
+        ),
     )

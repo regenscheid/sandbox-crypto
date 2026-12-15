@@ -1965,6 +1965,7 @@ export interface ManagedOverview {
   pass_tokens: number;
   pass_cost: number | null;
   max: number | null;
+  source_schemes: ("https" | "ssh")[];
   status_at: string | null;
   status_unavailable: string | null;
 }

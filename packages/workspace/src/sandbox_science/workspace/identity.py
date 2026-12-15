@@ -25,9 +25,13 @@ connectors-and-skills.md, MC-42) calls ``require_managed_admin``, which is stric
 server, a connector project, an assignment, a skill source, a fetch, a pin or an unpin, a
 detach and an undo are an admin's, and without an admin group they are the operator's
 login link's alone, refused to every user Authentik admits (D104 as amended for MC-42), so
-that a deployment that names no admin group does not let every user rewire what agents
-reach. A server's credential is set and withdrawn through the app only with an admin
-group, the login link included (``managed_credentials.require_credential_admin``).
+that without one no such user changes the deployment's managed servers, connector
+projects, assignments, sources or pins. The other admin-only actions stay every user's
+without an admin group, as D104 has always had it: accepting or drafting a server's
+classification among them, which decides what a project's runs are offered of a server
+already assigned to it. A server's credential is set and withdrawn through the app only
+with an admin group, the login link included
+(``managed_credentials.require_credential_admin``).
 
 Where a write records an ``Author``, it is the session's (``author``): the operator's is
 ``USER``, as before, and an Authentik user's is ``authentik:<username>``, so that no
@@ -54,6 +58,8 @@ from sandbox_science.contracts.permission_requests import AnsweredBy
 from sandbox_science.orchestrator.documents import USER, Author
 from sandbox_science.orchestrator.projects import ProjectError
 
+from .forward_auth import AUTHOR
+
 _log = logging.getLogger(__name__)
 
 Login = Literal["token", "forward"]
@@ -75,8 +81,9 @@ class Identity:
 
 OPERATOR: Final = Identity(user=USER.user or "user", login="token", admin=True)
 """The login link's session: the operator's own login."""
-FORWARD_AUTHOR: Final = "authentik:"
-"""Prefixes an Authentik user's name as a record's author; the operator's is ``user``."""
+FORWARD_AUTHOR: Final = AUTHOR
+"""Prefixes an Authentik user's name as a record's author; the operator's is ``user``. A
+session is opened only for a username the records can name so (forward_auth.py)."""
 IDENTITY: Final = web.RequestKey("workspace_identity", Identity)
 ADMIN_GROUP: Final = web.AppKey("workspace_admin_group", str)
 """The Authentik group the admin-only actions need; absent, every user is an admin."""
