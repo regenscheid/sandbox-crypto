@@ -299,7 +299,9 @@ def refresh(rest: list[str]) -> None:
             print("error: the gateway refused the refresh configuration", file=sys.stderr)
             sys.exit(1)
         expires = pairs.get("--credential-expires-at")
-        epoch = int(configs.get(name, {}).get("epoch", 0)) + 1
+        # Each configure is a new authorization epoch, whether or not one was deleted.
+        epochs = state.setdefault("refresh_epochs", {})
+        epoch = epochs[name] = int(epochs.get(name, 0)) + 1
         configs[name] = {
             "key": key, "strategy": pairs.get("--strategy"), "material": material,
             "secrets": secrets_, "expires_at_ms": int(expires) if expires else None,

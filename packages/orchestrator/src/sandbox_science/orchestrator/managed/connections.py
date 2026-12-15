@@ -735,14 +735,18 @@ def _refreshed(
     changed = body.model_copy(update=update)
     if changed == body:
         return shown(db, server)
-    if (seen, state) == (body.refresh, body.state):
-        # The expiry moved, or a rotation was made: no event, as every mint moves it.
+    failing = said.recovery is not None and seen != body.refresh
+    if state == body.state and not failing:
+        # The expiry moved, a rotation was made or a sound status first read: no event, as
+        # every mint moves the expiry.
         db.execute(
             "UPDATE managed_connections SET revision=revision+1, body=?, changed=? WHERE server=?",
             (changed.model_dump_json(), now(), server),
         )
         return shown(db, server)
-    operation = "refresh_failed" if said.recovery is not None or state != "connected" else "refresh"
+    operation = (
+        "refresh_failed" if said.recovery is not None or state == "reconnect_needed" else "refresh"
+    )
     note = {"by": "registrar", "status": said.status, "recovery": said.recovery,
             "failure": said.failure, "state": state, "rotated": said.rotated}  # fmt: skip
     return _put(db, actor, operation, server, revision, changed, note)

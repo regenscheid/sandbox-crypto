@@ -26,6 +26,7 @@ import hashlib
 import json
 import logging
 import sqlite3
+import time
 from pathlib import Path
 from typing import Any
 
@@ -389,3 +390,148 @@ async def test_a_disconnect_deletes_the_refresh_then_the_provider_after_the_drai
     assert "disconnected" in operations
     with pytest.raises(ControlError, match="not connected"):
         managed.disconnect(site.records, ADMIN, "notes", expected=site.connection().revision)
+
+
+def expires_in(site: Deployment, seconds: float) -> None:
+    """The gateway's access token of ``notes`` expiring ``seconds`` from now."""
+    state = site.gateway()
+    state["refresh"]["ss-mcp-notes"]["expires_at_ms"] = int((time.time() + seconds) * 1000)
+    site.fake.write_text(json.dumps(state))
+
+
+def rotations(site: Deployment) -> int:
+    return site.journal.read_text().count("provider refresh rotate ss-mcp-notes")
+
+
+async def test_a_reconnect_configures_a_new_epoch_and_attaches_each_connector_again(
+    site: Deployment, tmp_path: Path
+) -> None:
+    """MC-58: a reconnect is a new flow and a new refresh configuration, whose epoch has the
+    owner attach each connector again; its access token replaces the old one."""
+    async with world(tmp_path / "oauth") as place:
+        registrar = site.registrar(place)
+        await site.connected(place, registrar)
+        assert site.reattached == []
+        first = site.gateway()["provider_values"]["ss-mcp-notes"][ACCESS_KEY]
+        made = managed.connect(
+            site.records, ADMIN, "notes", expected=site.connection().revision, callback=CALLBACK
+        )
+        assert made.url is not None
+        answered = await place.sign_in(made.url)
+        managed.callback(
+            site.records, ADMIN, answered["state"], code=answered["code"], iss=answered["iss"]
+        )
+        await registrar.once()
+    gateway = site.gateway()
+    assert site.reattached == ["ss-mcp-notes"]
+    assert gateway["refresh"]["ss-mcp-notes"]["epoch"] == 2
+    assert gateway["provider_values"]["ss-mcp-notes"][ACCESS_KEY] != first
+    assert site.connection().connection.state == "connected"
+    assert [e.operation for e in site.records.events(name="notes")].count("reconnect") == 1
+
+
+async def test_a_token_is_rotated_at_a_quiet_moment_in_its_window(
+    site: Deployment, tmp_path: Path
+) -> None:
+    """MC-57 with lab F21's corrections: new calls paused, none in flight, the rotation made,
+    the calls held past the sandboxes' settings poll, then resumed; no connector attached
+    again, and the new expiry reported."""
+    async with world(tmp_path / "oauth") as place:
+        await site.connected(place, site.registrar(place))
+        registrar = site.registrar(place, hold=0.2)
+        expires_in(site, 10 * 60)  # within the quiet window, before the forced point
+        site.paused.clear()
+        await registrar.once()
+    assert rotations(site) == 1
+    asked = [(server, call.pause is not None) for server, call in site.paused]
+    assert asked == [("notes", True), ("notes", False)]  # paused, then resumed
+    assert site.reattached == []
+    expiry = site.gateway()["refresh"]["ss-mcp-notes"]["expires_at_ms"]
+    assert site.connection().connection.expires_at == expiry
+    assert expiry > (time.time() + 30 * 60) * 1000
+    # A mint moves the provider's revision: nothing reads that as a change of the credential.
+    assert next(e.operation for e in site.records.events(name="notes")) == "exchanged"
+
+
+async def test_a_quiet_attempt_waits_for_calls_in_flight_and_tries_again_later(
+    site: Deployment, tmp_path: Path
+) -> None:
+    async with world(tmp_path / "oauth") as place:
+        await site.connected(place, site.registrar(place))
+        registrar = site.registrar(place, drain=0.5, hold=0.1)
+        expires_in(site, 10 * 60)
+        site.paused.clear()
+        site.in_flight = [1] * 50  # a call that does not end
+        await registrar.once()
+        assert rotations(site) == 0
+        assert site.paused[-1][1].resume  # its calls go on
+        assert any("stayed in flight" in said for said in site.said)
+        site.in_flight = []
+        await registrar.once()  # the next poll, quiet now
+        assert rotations(site) == 1
+
+
+async def test_at_the_windows_end_the_token_is_rotated_whatever_is_in_flight(
+    site: Deployment, tmp_path: Path
+) -> None:
+    async with world(tmp_path / "oauth") as place:
+        await site.connected(place, site.registrar(place))
+        registrar = site.registrar(place, drain=30, hold=0.1)
+        expires_in(site, 3.5 * 60)  # past the forced point, before the gateway's lead
+        site.in_flight = [3] * 50
+        started = time.monotonic()
+        await registrar.once()
+        assert rotations(site) == 1
+        assert time.monotonic() - started < 25  # no wait for what is in flight
+        assert site.paused[-1][1].resume
+
+
+@pytest.mark.parametrize("seconds", [30 * 60, 2 * 60])
+async def test_outside_the_window_the_registrar_leaves_the_refresh_alone(
+    site: Deployment, tmp_path: Path, seconds: float
+) -> None:
+    """Before the window opens, and within the gateway's own lead (its sweep may fire)."""
+    async with world(tmp_path / "oauth") as place:
+        await site.connected(place, site.registrar(place))
+        registrar = site.registrar(place, hold=0.1)
+        expires_in(site, seconds)
+        site.paused.clear()
+        await registrar.once()
+    assert rotations(site) == 0
+    assert site.paused == []
+
+
+async def test_a_short_lived_token_is_rotated_no_sooner_than_its_gap(
+    site: Deployment, tmp_path: Path
+) -> None:
+    async with world(tmp_path / "oauth") as place:
+        await site.connected(place, site.registrar(place))
+        state = site.gateway()
+        site.fake.write_text(json.dumps({**state, "refresh_lifetime": 10 * 60}))
+        registrar = site.registrar(place, hold=0.1)
+        expires_in(site, 10 * 60)
+        await registrar.once()
+        await registrar.once()  # its new token is in the window at once: still one
+    assert rotations(site) == 1
+
+
+async def test_a_401_has_the_token_rotated_once_and_a_failed_rotation_is_reconnect_needed(
+    site: Deployment, tmp_path: Path
+) -> None:
+    """MC-58: a call answered 401 has the registrar rotate once at its next poll, outside
+    any window; a rotation that then fails makes the connection ``reconnect_needed``."""
+    async with world(tmp_path / "oauth") as place:
+        await site.connected(place, site.registrar(place))
+        registrar = site.registrar(place, hold=0.1)
+        managed.trouble(site.control, "crypto", "notes", "unauthorized")
+        await registrar.once()
+        assert rotations(site) == 1
+        assert not site.connection().connection.rotate
+        assert site.connection().connection.state == "connected"
+        managed.trouble(site.control, "crypto", "notes", "unauthorized")
+        state = site.gateway()
+        site.fake.write_text(json.dumps({**state, "behaviour": "refresh-parks"}))
+        await registrar.once()
+    found = site.connection().connection
+    assert found.state == "reconnect_needed"
+    assert "reauthorize" in (found.reason or "")
