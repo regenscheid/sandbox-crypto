@@ -705,3 +705,29 @@ async def test_the_hosts_owner_takes_the_pass_budget_it_is_given(tmp_path, recor
 
     (done,) = await owner.own(records, frozenset({"git.example.test"}), runner, budget=10)
     assert "past a fetch's 10" in cast(dict[str, str], done.detail["pass"])["refused"]
+
+
+async def test_a_pass_its_budget_refuses_keeps_none_of_its_pack_first(
+    tmp_path, records, monkeypatch
+):
+    """Final check L-h: a pass's snapshot is kept before the import only for a pass that
+    runs, so a fetch cancelled after its budget refused the pass leaves no content."""
+    repo = _repo(tmp_path, PACK)
+    _source(records, repo, model_pass=True)
+    fetch = fetches.ask(records, ADMIN, "crypto").fetch
+    kept: list[Snapshot] = []
+    monkeypatch.setattr(SkillStore, "keep", lambda self, snap: kept.append(snap))
+
+    async def runner(skills: SkillStore, snap: Snapshot) -> dict[str, object]:
+        raise AssertionError("a pass past its budget is not run")
+
+    done = await fetches.complete(records, fetch, from_git(str(repo)), runner=runner, budget=1)
+    assert "past a fetch's 1" in cast(dict[str, str], done.detail["pass"])["refused"]
+    assert kept == []
+    fetch = fetches.ask(records, ADMIN, "crypto", ref="main").fetch
+
+    async def run(skills: SkillStore, snap: Snapshot) -> dict[str, object]:
+        return {"derived": {}}
+
+    await fetches.complete(records, fetch, from_git(str(repo)), runner=run)
+    assert len(kept) == 1

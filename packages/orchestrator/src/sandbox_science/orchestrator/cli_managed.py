@@ -142,6 +142,17 @@ def _shown(found: BaseModel | list[Any]) -> object:
     return found.model_dump(mode="json")
 
 
+def _pass_budget(value: str) -> int:
+    """A fetch's pass budget, bounded as the launcher's and control's settings bound it."""
+    try:
+        budget = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a number of tokens: {value!r}") from None
+    if not 1 <= budget <= 100_000_000:
+        raise argparse.ArgumentTypeError("a pass budget is 1 to 100,000,000 tokens")
+    return budget
+
+
 def _login() -> str:
     """The operator's login name, which every change of theirs names."""
     try:
@@ -286,7 +297,7 @@ def add_parser(commands: Any) -> None:
     owning.add_argument("--embedding-model")
     owning.add_argument(
         "--pass-budget",
-        type=int,
+        type=_pass_budget,
         default=fetches.PASS_TOKENS,
         help="tokens a fetch's pass may take by its estimate (MC-39)",
     )

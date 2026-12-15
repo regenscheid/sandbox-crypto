@@ -194,9 +194,6 @@ async def complete(
             raise ControlError(NOT_FOUND, f"source {found.source} was removed")
         snap = snapshot(fetched)
         if source.body.model_pass:
-            if runner is not None:
-                # The snapshot's files and skills, which its embeddings read: no import yet.
-                await asyncio.to_thread(skills.keep, snap)
             passed = await _pass(skills, snap, runner, budget)
         return await asyncio.to_thread(
             _imported, records, found, fetched, snap, signed, passed, skills
@@ -302,6 +299,9 @@ async def _pass(
             "kept without derived metadata",
             "estimated": tokens,
         }
+    # The snapshot's files and skills, which its embeddings read, with no import yet: kept
+    # only for a pass that runs, and kept as a cache if the fetch is cancelled meanwhile.
+    await asyncio.to_thread(skills.keep, snap)
     return {"estimated": tokens, **await runner(skills, snap)}
 
 

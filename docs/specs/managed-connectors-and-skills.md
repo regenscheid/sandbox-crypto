@@ -963,7 +963,8 @@ the limits.
   fetch still open. So a cancel, or the source's removal, at any time before that keeps
   no import, which no pin could then name: what stays is content no import names, the
   snapshot's files and skills, and what the pass derived and embedded for it, kept by
-  snapshot as a cache; what the pass cost is an event `pass` of the source, since the
+  snapshot as a cache, and only for a pass that ran (a pass its budget refuses keeps
+  nothing first); what the pass cost is an event `pass` of the source, since the
   fetch that ended keeps nothing more. A cancel after that finds no open fetch. The host's
   owner goes on with its other fetches. A fetch never moves a pin. The owner's
   reasons lose their control characters. The import is recorded as made by who asked the

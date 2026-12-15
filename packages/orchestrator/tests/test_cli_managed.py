@@ -241,3 +241,14 @@ def test_a_fifo_given_as_a_credential_file_is_refused_at_once(tmp_path, capsys):
     os.mkfifo(fifo, 0o600)
     status, _, err = _run(capsys, tmp_path, "credential", "set", "papers", "--from-file", str(fifo))
     assert (status, "not a regular file" in err) == (1, True)
+
+
+@pytest.mark.parametrize("budget", ["0", "-5", "100000001", "lots"])
+def test_the_fetch_owners_pass_budget_is_bounded_as_its_settings_are(tmp_path, capsys, budget):
+    """Final check L-i: the host owner's --pass-budget takes 1 to 100,000,000 tokens, as
+    the launcher's [skills] pass_budget and control's fetch_pass_budget do."""
+    state = tmp_path / "state"
+    with pytest.raises(SystemExit) as refused:
+        cli.main(["managed", "fetch-owner", "--pass-budget", budget, "--state-dir", str(state)])
+    assert refused.value.code == 2
+    assert "argument --pass-budget" in capsys.readouterr().err
