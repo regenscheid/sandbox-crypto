@@ -828,16 +828,16 @@ describe('the transcript of a run', () => {
       'Refused: the project reached its daily cost limit',
     );
     expect(messageState(message(1, 'held', 'r1'))).toBe(
-      'Held: its run was cancelled or interrupted before answering it. Resume, or write again, to queue it once more',
+      'Held: its run was cancelled or interrupted before answering it. Resume to queue it once more',
     );
     expect(messageState({ ...message(1, 'held', 'r1'), reason: 'model_unavailable' })).toBe(
-      'Held: the model service could not be reached, and nothing retries it. Resume, or write again, to queue it once more',
+      'Held: the model service could not be reached, and nothing retries it. Resume to queue it once more',
     );
     expect(messageState({ ...message(1, 'held', 'r1'), reason: 'interrupted' })).toBe(
-      'Held: its run was interrupted before answering it. Resume, or write again, to queue it once more',
+      'Held: its run was interrupted before answering it. Resume to queue it once more',
     );
     expect(messageState({ ...message(1, 'held', 'r1'), reason: '5 runs failed in a row' })).toBe(
-      'Held: 5 runs failed in a row. Resume, or write again, to queue it once more',
+      'Held: 5 runs failed in a row. Resume to queue it once more',
     );
   });
 });

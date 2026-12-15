@@ -82,7 +82,7 @@ it('shows a message once across the runs it was given to, with its held state', 
   expect(bubbles).toHaveLength(1);
   expect(bubbles[0]!.textContent).toContain('test');
   expect(bubbles[0]!.querySelector('[role="status"]')?.textContent).toBe(
-    'Held: the model service could not be reached, and nothing retries it. Resume, or write again, to queue it once more',
+    'Held: the model service could not be reached, and nothing retries it. Resume to queue it once more',
   );
   const notes = [...target.querySelectorAll('.transcript-note.problem')].map((n) => n.textContent);
   expect(notes).toHaveLength(3);

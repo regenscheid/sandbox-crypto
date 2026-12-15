@@ -216,7 +216,8 @@ export class ChatFeed {
   #questions: Question[] = [];
   /** The open questions at the last whole read, by ID; null before the first. */
   #openSeen: string | null = null;
-  /** Read held messages again: a resume, or a new message, queues them. */
+  /** Read held messages again: a resume queues them, and a new message those that no
+   * unfinished work waits for (a stopped run's, say). */
   #recheck = false;
   #polls = 0;
 
@@ -985,7 +986,10 @@ export function messageState(message: ChatMessage): string {
         message.reason === null
           ? 'its run was cancelled or interrupted before answering it'
           : (HELD[message.reason] ?? message.reason);
-      return `Held: ${why}. Resume, or write again, to queue it once more`;
+      // Resume sends it once more. A new message is answered on its own, and takes a held
+      // one along only where no unfinished work waits for it (RS-12), so Resume alone is
+      // named.
+      return `Held: ${why}. Resume to queue it once more`;
     }
     case 'refused':
       return message.reason === 'budget'
