@@ -4581,6 +4581,42 @@ BEGIN SELECT RAISE(ABORT, 'a managed record moves one revision at a time'); END"
     )
 
 
+def _managed_fetches(schema: Schema) -> None:
+    """Version 101: the fetches of the managed skill sources
+    (docs/specs/managed-connectors-and-skills.md, MC-36 to MC-40): one row a fetch, with its
+    source, the ref asked, its state, the commit it resolved and the import it made, who
+    asked it, and what it found (the owner's reason, the signatures, the pass and its
+    cost), never a value. A source has at most one fetch open at a time (MC-4), and a
+    fetch that ended is kept as it ended."""
+    for statement in (
+        """CREATE TABLE managed_fetches (
+    fetch_id INTEGER PRIMARY KEY,
+    source TEXT NOT NULL CHECK (length(source) BETWEEN 1 AND 64
+        AND source NOT GLOB '*[^a-z0-9-]*'),
+    ref TEXT CHECK (ref IS NULL OR length(ref) BETWEEN 1 AND 200),
+    state TEXT NOT NULL CHECK (state IN ('asked', 'running', 'awaiting_source_host', 'done',
+        'failed')),
+    commit_id TEXT CHECK (commit_id IS NULL OR (length(commit_id) IN (40, 64)
+        AND commit_id NOT GLOB '*[^0-9a-f]*')),
+    import_id INTEGER REFERENCES skill_imports(import_id),
+    actor TEXT NOT NULL CHECK (json_valid(actor) AND length(CAST(actor AS BLOB)) <= 4096),
+    asked TEXT NOT NULL CHECK (length(asked) BETWEEN 1 AND 64),
+    changed TEXT NOT NULL CHECK (length(changed) BETWEEN 1 AND 64),
+    detail TEXT NOT NULL CHECK (json_valid(detail) AND length(CAST(detail AS BLOB)) <= 65536),
+    CHECK ((state = 'done') = (import_id IS NOT NULL))
+) STRICT""",
+        "CREATE UNIQUE INDEX managed_fetches_open ON managed_fetches(source) "
+        "WHERE state IN ('asked', 'running', 'awaiting_source_host')",
+        """CREATE TRIGGER managed_fetches_ended BEFORE UPDATE ON managed_fetches
+WHEN OLD.state IN ('done', 'failed') OR NEW.fetch_id != OLD.fetch_id
+    OR NEW.source != OLD.source OR NEW.actor != OLD.actor
+BEGIN SELECT RAISE(ABORT, 'a managed fetch is kept as it ended'); END""",
+        """CREATE TRIGGER managed_fetches_kept BEFORE DELETE ON managed_fetches
+BEGIN SELECT RAISE(ABORT, 'a managed fetch is kept as it ended'); END""",
+    ):
+        schema.execute(statement)
+
+
 MIGRATIONS: Final[tuple[Migration, ...]] = (
     _baseline,
     _projects,
@@ -4681,6 +4717,7 @@ MIGRATIONS: Final[tuple[Migration, ...]] = (
     _mcp_canary_projects,
     _figure_findings,
     _managed_records,
+    _managed_fetches,
 )
 """``MIGRATIONS[0]`` creates the baseline in an empty database, and ``MIGRATIONS[i]``
 takes a database in version ``BASELINE + i - 1`` to ``BASELINE + i``."""

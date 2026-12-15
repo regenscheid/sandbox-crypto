@@ -47,6 +47,7 @@ from sandbox_science.orchestrator.harness import (
     Stores,
 )
 from sandbox_science.orchestrator.jobstate import JobState
+from sandbox_science.orchestrator.managed import ManagedRecords, listener
 from sandbox_science.orchestrator.managed.declared import apply_at_start
 from sandbox_science.orchestrator.mathcheck import MathChecker
 from sandbox_science.orchestrator.mcp_canaries import (
@@ -63,6 +64,7 @@ from sandbox_science.orchestrator.runstate import RunState
 from sandbox_science.orchestrator.service import RunService
 from sandbox_science.orchestrator.skills.derive import ANSWER_TOKENS
 from sandbox_science.orchestrator.skills.embeddings import SkillVectors
+from sandbox_science.orchestrator.skills.objects import MAX_RESULT
 from sandbox_science.orchestrator.skills.store import SkillStore
 from sandbox_science.orchestrator.slot_report import SlotReport
 from sandbox_science.orchestrator.worker_client import WorkerClient
@@ -416,13 +418,15 @@ def _manager_app(
     health: Callable[[web.Request], Awaitable[web.Response]],
     connectors: ConnectorCredentials | None = None,
     hub: ConnectorHub | None = None,
+    managed: ManagedRecords | None = None,
 ) -> web.Application:
     """The runtime manager's listener: health and credential issue, the runtime's and, on
-    connector sandboxes, each connector project's and its unregister (CS-10), nothing
-    else."""
-    # A connector's request names its project's servers, so the listener reads more with
-    # connector sandboxes; each route keeps its own bound.
+    connector sandboxes, each connector project's and its unregister (CS-10), and the
+    managed skill sources' fetches (MC-36), nothing else."""
+    # A connector's request names its project's servers, and a fetch's result is a pack,
+    # so the listener reads more with them; each route keeps its own bound.
     largest = MAX_CONNECTOR_REQUEST_BYTES if connectors is not None else MAX_REQUEST_BYTES
+    largest = max(largest, MAX_RESULT + 1) if managed is not None else largest
     app = web.Application(client_max_size=largest)
 
     def refused(status: int, kind: RefusalKind, message: str) -> web.Response:
@@ -515,6 +519,8 @@ def _manager_app(
     if connectors is not None:
         app.router.add_post("/connectors/credentials", issue_connector)
         app.router.add_post("/connectors/unregister", unregister_connector)
+    if managed is not None:
+        listener.add_routes(app, managed, body_of)
     return app
 
 
@@ -1010,8 +1016,11 @@ def create_app(settings: ControlSettings) -> web.Application:
             generation_file,
             placeholder=settings.generation,
         )
+        managed = ManagedRecords(ControlStore(control_path(settings.state_dir)))
         manager = web.AppRunner(
-            _manager_app(digest_file, lifecycle, credentials, health, connector_credentials, hub)
+            _manager_app(
+                digest_file, lifecycle, credentials, health, connector_credentials, hub, managed
+            )
         )
 
         async def start_manager(app: web.Application) -> None:
@@ -1025,6 +1034,7 @@ def create_app(settings: ControlSettings) -> web.Application:
 
         async def stop_manager(app: web.Application) -> None:
             await manager.cleanup()
+            managed.control.close()
 
         app.on_startup.append(start_manager)
         app.on_cleanup.append(stop_manager)

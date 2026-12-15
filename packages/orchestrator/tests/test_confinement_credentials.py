@@ -917,3 +917,22 @@ def test_issued_tokens_are_left_out_of_their_reprs() -> None:
     issued = ConnectorIssued(project="crypto", token=token)
     assert token not in repr(issued)
     assert token not in repr(Issued(generation="runtime-0123456789abcdef01234567", token=token))
+
+
+async def test_the_fetch_routes_need_the_managers_token_and_only_the_result_reads_a_pack(
+    tmp_path: Path, unused_tcp_port: int
+) -> None:
+    """MC-36: the managed fetches' routes answer the manager's token alone; a fetch's state
+    keeps a small bound, and only a result reads up to a pack's size."""
+    async with control(tmp_path, unused_tcp_port) as (_, client, manager):
+        async with client.get(manager + "/managed/fetches") as refused:
+            assert refused.status == 404
+        headers = {"Authorization": "Bearer " + MANAGER}
+        async with client.get(manager + "/managed/fetches", headers=headers) as listed:
+            assert (listed.status, await listed.json()) == (200, [])
+        state = manager + "/managed/fetches/1/state"
+        async with client.post(state, data="x" * 5000, headers=headers) as large:
+            assert large.status == 413
+        result = manager + "/managed/fetches/1/result"
+        async with client.post(result, data=b"x" * 2_000_000, headers=headers) as read:
+            assert (read.status, (await read.json())["message"]) == (409, "fetch 1 is not open")

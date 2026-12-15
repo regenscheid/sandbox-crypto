@@ -1,0 +1,391 @@
+# SPDX-License-Identifier: MIT
+"""The managed skill sources' fetches (docs/specs/managed-connectors-and-skills.md, MC-34
+to MC-40; fixture F11, and F10's state at control): asking one, its states and events,
+the check of a fetch sandbox's result against its commit, the import, the license line,
+the pass's budget, the routes of control's manager listener, and the host's fetch owner.
+Every repository is a local one made here."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import subprocess
+from collections.abc import Iterator
+from pathlib import Path
+from typing import cast
+
+import pytest
+from aiohttp import web
+
+from sandbox_science.orchestrator import cli
+from sandbox_science.orchestrator.control import ControlError, ControlStore
+from sandbox_science.orchestrator.control.store import store_path
+from sandbox_science.orchestrator.managed import Actor, ManagedRecords, Source, fetches, owner
+from sandbox_science.orchestrator.managed.listener import add_routes
+from sandbox_science.orchestrator.skills import SkillStore, Snapshot, from_git
+from sandbox_science.orchestrator.skills.objects import verified
+
+from .control_versions import at_version
+
+ADMIN = Actor(way="app", name="alice", sub="sub-alice", admin=True)
+MEMBER = Actor(way="app", name="bob", sub="sub-bob")
+OPERATOR = Actor(way="cli", name="andy")
+SKILL = "---\nname: {0}\ndescription: The {0} skill.\n---\nBody of {0}; see ../{0}/x.md.\n"
+GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@example.test", "-c", "commit.gpgsign=false"]
+GIT += ["-c", "tag.gpgsign=false"]
+
+
+@pytest.fixture
+def records(tmp_path: Path) -> Iterator[ManagedRecords]:
+    control = ControlStore(store_path(tmp_path / "state"))
+    yield ManagedRecords(control)
+    control.close()
+
+
+def _repo(tmp_path: Path, files: dict[str, str], name: str = "repo") -> Path:
+    repo = tmp_path / name
+    for path, text in files.items():
+        (repo / path).parent.mkdir(parents=True, exist_ok=True)
+        (repo / path).write_text(text)
+    subprocess.run([*GIT, "init", "-q", "-b", "main", str(repo)], check=True)
+    subprocess.run([*GIT, "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run([*GIT, "-C", str(repo), "commit", "-qm", "one"], check=True)
+    return repo
+
+
+PACK = {
+    "skills/alpha/SKILL.md": SKILL.format("alpha"),
+    "skills/beta/SKILL.md": SKILL.format("beta"),
+    "skills/beta/run.sh": "echo beta\n",
+    "docs/notes.md": "not the pack\n",
+    "LICENSE": "\n  Apache License 2.0\nmore\n",
+}
+
+
+def _git(repo: Path, *args: str, data: bytes | None = None) -> bytes:
+    done = subprocess.run(["git", "-C", str(repo), *args], input=data, capture_output=True)
+    assert done.returncode == 0, done.stderr
+    return done.stdout
+
+
+def _result(repo: Path, *, commit: str | None = None, objects: list[str] | None = None) -> bytes:
+    """A fetch sandbox's result for every object the commit reaches, or ``objects``: what
+    an honest fetch program sends for a pack at the top."""
+    commit = commit or _git(repo, "rev-parse", "HEAD").decode().strip()
+    if objects is None:
+        listed = _git(repo, "rev-list", "--objects", "--no-walk", commit, f"{commit}^{{tree}}")
+        objects = list(dict.fromkeys(line.split()[0].decode() for line in listed.splitlines()))
+        tree = _git(repo, "ls-tree", "-r", "-t", f"{commit}").decode().splitlines()
+        objects += [line.split()[2] for line in tree]
+    batch = _git(
+        repo, "cat-file", "--batch", data="\n".join(dict.fromkeys(objects)).encode() + b"\n"
+    )
+    header = {"version": 1, "format": "sha1", "commit": commit, "default_branch": "main"}
+    return json.dumps(header).encode() + b"\n" + batch
+
+
+def _object(kind: str, content: bytes) -> bytes:
+    oid = hashlib.sha1(f"{kind} {len(content)}\0".encode() + content).hexdigest()  # noqa: S324 - git's object ID
+    return f"{oid} {kind} {len(content)}\n".encode() + content + b"\n"
+
+
+def test_a_result_that_chains_to_its_commit_is_the_pack_with_its_license(tmp_path):
+    """MC-37, MC-40: every object's ID is computed and chains to the commit; the pack is
+    chosen as from git, with its files, and the license at the repository's top is named
+    with its first line that is not blank."""
+    repo = _repo(tmp_path, PACK)
+    fetched, signed = verified(_result(repo), origin=str(repo), ref=None, root=None)
+    assert fetched.root == "skills"
+    assert [f.path for f in fetched.files] == ["alpha/SKILL.md", "beta/SKILL.md", "beta/run.sh"]
+    assert fetched.commit == _git(repo, "rev-parse", "HEAD").decode().strip()
+    assert (fetched.default_branch, fetched.license, signed) == (
+        "main",
+        ("LICENSE", "Apache License 2.0"),
+        (),
+    )
+    # The same pack read with the user's git is the same snapshot.
+    from_user = from_git(str(repo))
+    assert [(f.path, f.content) for f in from_user.files] == [
+        (f.path, f.content) for f in fetched.files
+    ]
+    assert from_user.license == fetched.license
+
+
+def test_a_result_that_does_not_chain_to_its_commit_is_refused(tmp_path):
+    """F11: an object sent under another's ID, an object no tree of the commit names, a
+    tree of the pack left out, another commit than the full hash asked, and a header that
+    is not a result's are each refused, naming why and nothing of the content."""
+    repo = _repo(tmp_path, PACK)
+    honest = _result(repo)
+    alpha = _git(repo, "rev-parse", "HEAD:skills/alpha/SKILL.md").decode().strip()
+    # The blob's content changed, its ID kept.
+    good = _git(repo, "cat-file", "blob", alpha)
+    forged = honest.replace(good, good.replace(b"Body", b"Evil"))
+    with pytest.raises(ControlError, match="sent under another ID"):
+        verified(forged, origin=str(repo), ref=None, root=None)
+    # A blob of its own ID, which no tree of the commit names.
+    with pytest.raises(ControlError, match="do not chain to the commit"):
+        verified(honest + _object("blob", b"planted"), origin=str(repo), ref=None, root=None)
+    # The pack's directory's tree left out.
+    skills = _git(repo, "rev-parse", "HEAD:skills/alpha").decode().strip()
+    tree = _git(repo, "cat-file", "tree", skills)
+    cut = honest.replace(f"{skills} tree {len(tree)}\n".encode() + tree + b"\n", b"")
+    cut = cut.replace(f"{alpha} blob {len(good)}\n".encode() + good + b"\n", b"")
+    with pytest.raises(ControlError, match="lacks a tree"):
+        verified(cut, origin=str(repo), ref=None, root=None)
+    with pytest.raises(ControlError, match=r"not 0+, which was asked"):
+        verified(honest, origin=str(repo), ref="0" * 40, root=None)
+    with pytest.raises(ControlError, match="header"):
+        verified(b'{"version": 2}\n', origin=str(repo), ref=None, root=None)
+    with pytest.raises(ControlError, match="cut short"):
+        verified(honest[:-5], origin=str(repo), ref=None, root=None)
+
+
+def test_a_signature_and_a_tag_are_recorded_and_a_blob_left_out_is_too_large(tmp_path):
+    """MC-37: a commit that carries a signature and an annotated tag that names the commit
+    are recorded, never required; a blob the result leaves out is a file over 1 MiB."""
+    repo = _repo(tmp_path, {"one/SKILL.md": SKILL.format("one"), "one/big.bin": "x"})
+    tree = _git(repo, "rev-parse", "HEAD^{tree}").decode().strip()
+    text = (
+        f"tree {tree}\nauthor t <t@example.test> 0 +0000\ncommitter t <t@example.test> 0 +0000\n"
+        "gpgsig -----BEGIN SSH SIGNATURE-----\n U1NIU0lH\n -----END SSH SIGNATURE-----\n\nsigned\n"
+    )
+    commit = _git(repo, "hash-object", "-t", "commit", "-w", "--stdin", data=text.encode())
+    commit_id = commit.decode().strip()
+    tag = f"object {commit_id}\ntype commit\ntag v1\ntagger t <t@example.test> 0 +0000\n\nv1\n"
+    tag_id = _git(repo, "hash-object", "-t", "tag", "-w", "--stdin", data=tag.encode())
+    big = _git(repo, "rev-parse", "HEAD:one/big.bin").decode().strip()
+    listed = _git(repo, "ls-tree", "-r", "-t", commit_id).decode().splitlines()
+    objects = [commit_id, tag_id.decode().strip(), tree, *[line.split()[2] for line in listed]]
+    result = _result(repo, commit=commit_id, objects=[o for o in objects if o != big])
+    result = result.replace(
+        b'"default_branch": "main"', b'"default_branch": null, "tag": "%s"' % tag_id.strip()
+    )
+    fetched, signed = verified(result, origin=str(repo), ref=None, root=None)
+    assert signed == ("commit",)
+    assert fetched.skipped == ({"path": "one/big.bin", "reason": "larger than 1 MiB"},)
+
+
+def _source(records: ManagedRecords, repo: Path, *, model_pass: bool = False) -> None:
+    body = Source(kind="git", origin=str(repo), model_pass=model_pass)
+    records.add(ADMIN, "source", "crypto", body)
+
+
+def test_a_fetch_is_asked_by_an_admin_once_at_a_time_and_each_ask_is_an_event(tmp_path, records):
+    """MC-38, MC-42, MC-43, MC-4: an admin or the operator asks a fetch of a git source;
+    a member, an archive source, a source there is not, a bad ref and a second open fetch
+    are refused, each refusal an event."""
+    repo = _repo(tmp_path, PACK)
+    _source(records, repo)
+    asked = fetches.ask(records, ADMIN, "crypto", "main")
+    assert (asked.state, asked.ref, asked.actor) == ("asked", "main", ADMIN)
+    with pytest.raises(ControlError, match="admins"):
+        fetches.ask(records, MEMBER, "crypto")
+    with pytest.raises(ControlError, match="still open"):
+        fetches.ask(records, OPERATOR, "crypto")
+    with pytest.raises(ControlError, match="no source"):
+        fetches.ask(records, OPERATOR, "other")
+    with pytest.raises(ControlError, match="a branch, a tag"):
+        fetches.ask(records, OPERATOR, "crypto", "../main")
+    records.add(ADMIN, "source", "packed", Source(kind="archive", origin="/srv/pack.zip"))
+    with pytest.raises(ControlError, match="archive"):
+        fetches.ask(records, ADMIN, "packed")
+    events = records.events(kind="source", name="crypto")
+    assert [(e.operation, e.outcome) for e in events][:5] == [
+        ("fetch", "refused"), ("fetch", "refused"), ("fetch", "refused"), ("fetch", "done"),
+        ("add", "done"),
+    ]  # fmt: skip
+    (pending,) = fetches.pending(records)
+    assert (pending.origin, pending.ref, pending.path) == (str(repo), "main", None)
+
+
+async def test_a_fetch_waits_for_its_host_then_ends_with_its_import(tmp_path, records):
+    """F10 at control, MC-36, MC-38: a fetch waits as ``awaiting_source_host``, said once;
+    the owner's pack is imported as a skill import is, ``done`` with its commit and license;
+    a fetch of the same commit adds nothing; a fetch never moves a pin."""
+    repo = _repo(tmp_path, PACK)
+    _source(records, repo)
+    fetch = fetches.ask(records, ADMIN, "crypto").fetch
+    fetches.report(records, fetch, "awaiting_source_host", "not listed")
+    waits = fetches.report(records, fetch, "awaiting_source_host", "not listed")
+    assert waits.state == "awaiting_source_host"
+    said = [e for e in records.events(kind="source") if e.operation == "fetched"]
+    assert len(said) == 1
+    fetches.report(records, fetch, "running")
+    done = await fetches.complete(records, fetch, from_git(str(repo)))
+    assert (done.state, done.commit, done.detail["unchanged"]) == (
+        "done",
+        _git(repo, "rev-parse", "HEAD").decode().strip(),
+        False,
+    )
+    assert done.detail["license"] == {"file": "LICENSE", "line": "Apache License 2.0"}
+    (imported,) = SkillStore(records.control).imports("crypto")
+    assert imported.import_id == done.import_id
+    with pytest.raises(ControlError, match="ended done"):
+        fetches.report(records, fetch, "failed", "too late")
+    again = fetches.ask(records, OPERATOR, "crypto").fetch
+    unchanged = await fetches.complete(records, again, from_git(str(repo)))
+    assert unchanged.detail["unchanged"] is True
+    assert len(SkillStore(records.control).imports("crypto")) == 1
+
+
+async def test_a_pack_the_import_refuses_fails_its_fetch_and_keeps_nothing(tmp_path, records):
+    repo = _repo(tmp_path, {"skills/HEAD": "x", "skills/a/SKILL.md": SKILL.format("a")})
+    _source(records, repo)
+    fetch = fetches.ask(records, ADMIN, "crypto").fetch
+    with pytest.raises(ControlError, match="git's own files"):
+        from_git(str(repo))
+    result = _result(repo)
+    with pytest.raises(ControlError, match="git's own files"):
+        verified(result, origin=str(repo), ref=None, root=None)
+    failed = fetches.report(records, fetch, "failed", "git's own files")
+    assert failed.state == "failed"
+    assert SkillStore(records.control).imports() == []
+
+
+async def test_the_pass_runs_within_its_budget_and_is_refused_past_it(tmp_path, records):
+    """MC-39: a source with the pass on has it run by its owner's runner, within the
+    budget; past it, or without a runner, the import is kept without derived metadata."""
+    repo = _repo(tmp_path, PACK)
+    _source(records, repo, model_pass=True)
+    ran: list[str] = []
+
+    async def runner(skills: SkillStore, snap: Snapshot) -> dict[str, object]:
+        ran.append(snap.sha256)
+        return {"derived": {"alias": "main"}, "cost": 0.25}
+
+    fetch = fetches.ask(records, ADMIN, "crypto").fetch
+    done = await fetches.complete(records, fetch, from_git(str(repo)), runner=runner)
+    estimated = cast(dict[str, int], done.detail["pass"])["estimated"]
+    assert ran
+    assert done.detail["pass"] == {
+        "estimated": estimated,
+        "derived": {"alias": "main"},
+        "cost": 0.25,
+    }
+    fetch = fetches.ask(records, ADMIN, "crypto").fetch
+    refused = await fetches.complete(
+        records, fetch, from_git(str(repo)), runner=runner, budget=estimated - 1
+    )
+    assert "past a fetch's" in cast(dict[str, str], refused.detail["pass"])["refused"]
+    assert len(ran) == 1
+    fetch = fetches.ask(records, ADMIN, "crypto").fetch
+    skipped = await fetches.complete(records, fetch, from_git(str(repo)))
+    assert "no model connection" in cast(dict[str, str], skipped.detail["pass"])["skipped"]
+
+
+def test_removing_a_source_fails_its_open_fetch(tmp_path, records):
+    """MC-45: a removed source's fetches stop."""
+    _source(records, _repo(tmp_path, PACK))
+    fetch = fetches.ask(records, ADMIN, "crypto").fetch
+    records.remove(ADMIN, "source", "crypto", expected=1)
+    (found,) = fetches.fetches(records)
+    assert (found.fetch, found.state, found.detail) == (
+        fetch, "failed", {"reason": "its source was removed"},
+    )  # fmt: skip
+    assert fetches.pending(records) == []
+
+
+def _listener(records: ManagedRecords) -> web.Application:
+    app = web.Application(client_max_size=64 * 1024 * 1024)
+
+    async def body_of(request: web.Request, bound: int) -> bytes | web.Response:
+        body = await request.read()
+        return body if len(body) <= bound else web.json_response({}, status=413)
+
+    add_routes(app, records, body_of)
+    return app
+
+
+async def test_the_manager_listener_gives_fetches_and_takes_their_results(
+    tmp_path, records, aiohttp_client
+):
+    """MC-36, MC-37, F11: the manager reads the open fetches, says one runs, and hands its
+    result: one that chains is imported, one that does not fails the fetch and keeps
+    nothing."""
+    repo = _repo(tmp_path, PACK)
+    _source(records, repo)
+    client = await aiohttp_client(_listener(records))
+    fetch = fetches.ask(records, ADMIN, "crypto").fetch
+    listed = await (await client.get("/managed/fetches")).json()
+    assert listed == [
+        {"fetch": fetch, "source": "crypto", "origin": str(repo), "ref": None, "path": None}
+    ]
+    said = await client.post(f"/managed/fetches/{fetch}/state", json={"state": "running"})
+    assert (said.status, (await said.json())["state"]) == (200, "running")
+    planted = _result(repo) + _object("blob", b"planted")
+    answer = await (await client.post(f"/managed/fetches/{fetch}/result", data=planted)).json()
+    assert (answer["state"], "do not chain" in answer["reason"]) == ("failed", True)
+    assert SkillStore(records.control).imports() == []
+    again = await client.post(f"/managed/fetches/{fetch}/result", data=_result(repo))
+    assert again.status == 409
+    fetch = fetches.ask(records, ADMIN, "crypto").fetch
+    answer = await (
+        await client.post(f"/managed/fetches/{fetch}/result", data=_result(repo))
+    ).json()
+    assert answer == {"fetch": fetch, "state": "done", "reason": None}
+    assert len(SkillStore(records.control).imports("crypto")) == 1
+    wrong = await client.post(f"/managed/fetches/{fetch}/state", json={"state": "done"})
+    assert wrong.status == 400
+
+
+async def test_the_hosts_fetch_owner_fetches_only_from_listed_hosts(tmp_path, records, monkeypatch):
+    """MC-35, MC-36 on a host: a source on a host ``source_hosts`` lists is fetched with
+    the user's git; one on another host, or a local path, waits for its host."""
+    repo = _repo(tmp_path, PACK)
+    # The user's git maps the URL to the local repository: no network.
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", f"url.{repo.as_uri()}.insteadOf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "https://git.example.test/pack")
+    records.add(
+        ADMIN, "source", "crypto", Source(kind="git", origin="https://git.example.test/pack")
+    )
+    records.add(ADMIN, "source", "local", Source(kind="git", origin=str(repo)))
+    for source in ("crypto", "local"):
+        fetches.ask(records, ADMIN, source)
+    made = await owner.own(records, frozenset({"git.example.test"}))
+    states = {found.source: (found.state, found.detail.get("reason")) for found in made}
+    assert states == {
+        "crypto": ("done", None),
+        "local": (
+            "awaiting_source_host",
+            "a local path is not among the launcher's [skills] source_hosts",
+        ),
+    }
+    waiting = await owner.own(records, frozenset())
+    assert [found.state for found in waiting] == ["awaiting_source_host"]
+    assert owner.source_host("git@github.com:o/r.git", ("ssh",)) == "github.com"
+    assert owner.source_host("https://user@github.com/o/r") == "github.com"
+    assert owner.source_host("ssh://github.com/o/r") is None
+
+
+def test_the_cli_asks_a_fetch_and_lists_the_fetches(tmp_path, capsys):
+    repo = _repo(tmp_path, PACK)
+    state = ["--state-dir", str(tmp_path / "state")]
+    assert cli.main(["managed", "source", "add", "crypto", "--git", str(repo), *state]) == 0
+    assert cli.main(["managed", "fetch", "crypto", "--ref", "main", *state]) == 0
+    assert cli.main(["managed", "fetch", "crypto", *state]) == 1
+    capsys.readouterr()
+    assert cli.main(["managed", "fetches", *state]) == 0
+    (listed,) = json.loads(capsys.readouterr().out)
+    assert (listed["state"], listed["ref"], listed["actor"]["way"]) == ("asked", "main", "cli")
+
+
+def test_a_store_from_version_100_gains_the_fetches(tmp_path):
+    """Version 101: an older store gains the table; a fetch that ended is kept as it
+    ended, and no fetch is deleted."""
+    path = store_path(tmp_path)
+    with at_version(100):
+        ControlStore(path).close()
+    control = ControlStore(path)
+    records = ManagedRecords(control)
+    try:
+        _source(records, _repo(tmp_path, PACK))
+        fetch = fetches.ask(records, ADMIN, "crypto").fetch
+        fetches.report(records, fetch, "failed", "no")
+        with control.write() as tx, pytest.raises(Exception, match="kept as it ended"):
+            tx.sql.execute("UPDATE managed_fetches SET state='asked' WHERE fetch_id=?", (fetch,))
+        with control.write() as tx, pytest.raises(Exception, match="kept as it ended"):
+            tx.sql.execute("DELETE FROM managed_fetches")
+    finally:
+        control.close()

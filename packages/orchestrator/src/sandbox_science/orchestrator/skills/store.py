@@ -203,6 +203,10 @@ class SkillStore:
             }
             if got.default_branch is not None:
                 report["default_branch"] = got.default_branch
+            if got.kind != BUILTIN:
+                # Named, never a gate: packs stay in platform storage (MC-40, D30).
+                named = dict(zip(("file", "line"), got.license or (None, None), strict=True))
+                report["license"] = named
             if links := broken_links(got.files):
                 # Relative links that name no file of the snapshot (SK-32).
                 report["broken_links"] = _capped(links)
@@ -267,76 +271,15 @@ class SkillStore:
         """Pin ``source``'s latest import in ``project``, or its import whose commit,
         archive or snapshot starts with ``revision`` (at least 12 hexadecimal digits); a
         prefix that names imports of different snapshots is refused."""
-        _source(source)
-        if revision is not None and not re.fullmatch(r"[0-9a-f]{12,64}", revision):
-            raise ControlError(INVALID_REQUEST, "name a revision by at least 12 hex digits")
         with self.control.write() as tx:
-            db = tx.sql
-            if not db.execute("SELECT 1 FROM projects WHERE project_id=?", (project,)).fetchone():
-                raise ControlError(NOT_FOUND, f"there is no project {project!r}")
-            matches = [
-                found
-                for found in _imports(db, source)
-                # The built-in source pins built-in imports only (a pack of that name
-                # imported before version 42 was renamed by it).
-                if (found.kind == BUILTIN) == (source == BUILTIN)
-                and (
-                    revision is None
-                    or any(
-                        name and name.startswith(revision)
-                        for name in (found.commit, found.archive_sha256, found.snapshot)
-                    )
-                )
-            ]
-            if not matches:
-                raise ControlError(NOT_FOUND, f"no import of {source} at {revision or 'all'}")
-            if revision is not None and len({found.snapshot for found in matches}) > 1:
-                raise ControlError(
-                    CONFLICT, f"{revision} names more than one import of {source}: give more digits"
-                )
-            chosen = matches[0]
-            names = set(_names(db, chosen.snapshot))
-            settings = _settings(db, project)
-            excluded = set(settings.excluded)
-            for other, snapshot in db.execute(
-                "SELECT p.source,i.snapshot FROM project_skill_pins p JOIN skill_imports i "
-                "USING(import_id) WHERE p.project=? AND p.source!=?",
-                (project, source),
-            ).fetchall():
-                taken = sorted(names & set(_names(db, snapshot)))
-                if source == BUILTIN:
-                    continue  # a built-in skill gives way to a pinned pack's (SK-4)
-                if other == BUILTIN:
-                    taken = [name for name in taken if f"{BUILTIN}/{name}" not in excluded]
-                    if taken:
-                        hint = " ".join(f"--exclude {BUILTIN}/{name}" for name in taken)
-                        then = sorted(excluded | {f"{BUILTIN}/{name}" for name in taken})
-                        raise ControlError(
-                            CONFLICT,
-                            f"{', '.join(taken)} already defined by the built-in skills: "
-                            f"exclude them first: skills settings --project {project} "
-                            f"--expected {settings.revision} {hint} (the project then "
-                            f"excludes {', '.join(then)})",
-                            {"source": BUILTIN, "names": taken},
-                        )
-                if taken:
-                    raise ControlError(
-                        CONFLICT,
-                        f"{', '.join(taken)} already defined by {other}, which the project pins",
-                        {"source": other, "names": taken},
-                    )
-            before = next(iter(_pins(db, project, source)), None)
-            db.execute(
-                "INSERT INTO project_skill_pins VALUES(?,?,?,1,?,?) ON CONFLICT(project,source) "
-                "DO UPDATE SET import_id=excluded.import_id,revision=revision+1,"
-                "author=excluded.author,pinned=excluded.pinned WHERE import_id!=excluded.import_id",
-                (project, source, chosen.import_id, author.model_dump_json(), _now()),
-            )
-            pinned = _pins(db, project, source)[0]
-            if before is None or before.pinned.import_id == chosen.import_id:
-                return pinned
-            moved = _compare(db, before.pinned.snapshot, chosen.snapshot)
-            return replace(pinned, changes={"since": _revision(before.pinned), **moved})
+            return pin_in(tx.sql, project, source, author, revision)
+
+    def unpin(self, project: str, source: str) -> Pin:
+        """Take ``source`` out of ``project``'s set for runs started afterwards (MC-41): its
+        pin goes, and the project's overrides of its skills stay for a later pin (SK-33).
+        The pin it was is answered, with the skills it took out as ``changes``."""
+        with self.control.write() as tx:
+            return unpin_in(tx.sql, project, source)
 
     def effective(
         self,
@@ -773,6 +716,96 @@ class SkillStore:
             return []
         with self.control.read() as tx:
             return _pins(tx.sql, project)
+
+
+def pin_in(
+    db: sqlite3.Connection, project: str, source: str, author: Author, revision: str | None = None
+) -> Pin:
+    """``SkillStore.pin`` in the open change ``db``, as the managed records' pin makes it
+    with its event (MC-41)."""
+    _source(source)
+    if revision is not None and not re.fullmatch(r"[0-9a-f]{12,64}", revision):
+        raise ControlError(INVALID_REQUEST, "name a revision by at least 12 hex digits")
+    if not db.execute("SELECT 1 FROM projects WHERE project_id=?", (project,)).fetchone():
+        raise ControlError(NOT_FOUND, f"there is no project {project!r}")
+    matches = [
+        found
+        for found in _imports(db, source)
+        # The built-in source pins built-in imports only (a pack of that name
+        # imported before version 42 was renamed by it).
+        if (found.kind == BUILTIN) == (source == BUILTIN)
+        and (
+            revision is None
+            or any(
+                name and name.startswith(revision)
+                for name in (found.commit, found.archive_sha256, found.snapshot)
+            )
+        )
+    ]
+    if not matches:
+        raise ControlError(NOT_FOUND, f"no import of {source} at {revision or 'all'}")
+    if revision is not None and len({found.snapshot for found in matches}) > 1:
+        raise ControlError(
+            CONFLICT, f"{revision} names more than one import of {source}: give more digits"
+        )
+    chosen = matches[0]
+    names = set(_names(db, chosen.snapshot))
+    settings = _settings(db, project)
+    excluded = set(settings.excluded)
+    for other, theirs in db.execute(
+        "SELECT p.source,i.snapshot FROM project_skill_pins p JOIN skill_imports i "
+        "USING(import_id) WHERE p.project=? AND p.source!=?",
+        (project, source),
+    ).fetchall():
+        taken = sorted(names & set(_names(db, theirs)))
+        if source == BUILTIN:
+            continue  # a built-in skill gives way to a pinned pack's (SK-4)
+        if other == BUILTIN:
+            taken = [name for name in taken if f"{BUILTIN}/{name}" not in excluded]
+            if taken:
+                hint = " ".join(f"--exclude {BUILTIN}/{name}" for name in taken)
+                then = sorted(excluded | {f"{BUILTIN}/{name}" for name in taken})
+                raise ControlError(
+                    CONFLICT,
+                    f"{', '.join(taken)} already defined by the built-in skills: "
+                    f"exclude them first: skills settings --project {project} "
+                    f"--expected {settings.revision} {hint} (the project then "
+                    f"excludes {', '.join(then)})",
+                    {"source": BUILTIN, "names": taken},
+                )
+        if taken:
+            raise ControlError(
+                CONFLICT,
+                f"{', '.join(taken)} already defined by {other}, which the project pins",
+                {"source": other, "names": taken},
+            )
+    before = next(iter(_pins(db, project, source)), None)
+    db.execute(
+        "INSERT INTO project_skill_pins VALUES(?,?,?,1,?,?) ON CONFLICT(project,source) "
+        "DO UPDATE SET import_id=excluded.import_id,revision=revision+1,"
+        "author=excluded.author,pinned=excluded.pinned WHERE import_id!=excluded.import_id",
+        (project, source, chosen.import_id, author.model_dump_json(), _now()),
+    )
+    pinned = _pins(db, project, source)[0]
+    if before is None or before.pinned.import_id == chosen.import_id:
+        return pinned
+    moved = _compare(db, before.pinned.snapshot, chosen.snapshot)
+    return replace(pinned, changes={"since": _revision(before.pinned), **moved})
+
+
+def unpin_in(db: sqlite3.Connection, project: str, source: str) -> Pin:
+    """``SkillStore.unpin`` in the open change ``db``."""
+    _source(source)
+    if source == BUILTIN:
+        raise ControlError(
+            INVALID_REQUEST, "exclude a built-in skill in the settings instead of unpinning"
+        )
+    found = next(iter(_pins(db, project, source)), None)
+    if found is None:
+        raise ControlError(NOT_FOUND, f"project {project!r} does not pin {source}")
+    db.execute("DELETE FROM project_skill_pins WHERE project=? AND source=?", (project, source))
+    removed = {"added": [], "removed": list(found.skills), "changed": []}
+    return replace(found, changes={"since": _revision(found.pinned), **removed})
 
 
 def _derived(db: sqlite3.Connection, snapshot: str, pass_: tuple[str, str]) -> dict[str, Any]:

@@ -97,7 +97,7 @@ def _import(store: SkillStore, args: argparse.Namespace) -> dict[str, Any]:
     )
     snap = snapshot(fetched)
     alias = cast(str | None, args.metadata_model)
-    derived = asyncio.run(_derive(store, args, key, snap)) if alias is not None else None
+    derived = asyncio.run(derive_pass(store, args, key, snap)) if alias is not None else None
     report = derived.report(alias) if isinstance(derived, Derived) and alias else None
     found, same = store.add(args.name, snap, USER, derived=report)
     if isinstance(derived, Derived) and alias and not derived.cached and derived.derived:
@@ -122,11 +122,11 @@ def _import(store: SkillStore, args: argparse.Namespace) -> dict[str, Any]:
     elif report is not None:
         shown["derived"] = report
     if args.embedding_model is not None:
-        shown["embeddings"] = asyncio.run(_embed(store, args, key, found.snapshot))
+        shown["embeddings"] = asyncio.run(embed_pass(store, args, key, found.snapshot))
     return shown
 
 
-async def _embed(
+async def embed_pass(
     store: SkillStore, args: argparse.Namespace, key: str, snapshot: str
 ) -> dict[str, Any]:
     """Embed the snapshot's skills that have no vector in the model's space (SK-29). A
@@ -155,7 +155,7 @@ async def _embed(
     }
 
 
-async def _derive(
+async def derive_pass(
     store: SkillStore, args: argparse.Namespace, key: str, snap: Snapshot
 ) -> Derived | PassError:
     """What the pass derives from ``snap``'s catalog, kept from an earlier import of it by

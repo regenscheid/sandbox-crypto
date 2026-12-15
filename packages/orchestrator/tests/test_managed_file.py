@@ -203,9 +203,13 @@ def test_a_files_project_names_only_the_files_servers(tmp_path):
         load(_file(tmp_path, PAPERS, '[projects.crypto]\nservers = ["papers", "other"]\n'))
 
 
-def test_a_files_pins_wait_for_fetched_revisions(tmp_path):
-    with pytest.raises(ControlError, match="fetched revisions"):
-        load(_file(tmp_path, '[projects.crypto]\npins = { crypto-analysis = "4089e99415f3" }\n'))
+def test_a_files_pins_name_a_fetched_revision_by_hex_digits(tmp_path):
+    """MC-11: a pin is 12 or more hex digits of a fetched revision (MC-41's tests apply
+    them), never the built-in skills'."""
+    with pytest.raises(ControlError, match="pins"):
+        load(_file(tmp_path, '[projects.crypto]\npins = { crypto-analysis = "main" }\n'))
+    with pytest.raises(ControlError, match="built-in"):
+        load(_file(tmp_path, '[projects.crypto]\npins = { builtin = "4089e99415f3" }\n'))
 
 
 def test_an_archive_is_named_against_the_files_directory(tmp_path, records):
