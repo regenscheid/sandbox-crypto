@@ -752,6 +752,10 @@ registrar (manager / launcher) ─ open in memory ─► openshell provider crea
     write the skill and connector settings now; what any record can do is bounded by the
     policy, the floor and the ceiling the owners compile under, which Z2 cannot change.
     The events are not hash-chained (as the event store's residual).
+  - **A server's purpose is the admin's text in the agents' context.** A server's `about`
+    and its servers' `behind` reach every run of the projects given it, in the tool
+    index, marked as the operator's: like a pinned pack's skill text, it grants nothing
+    but can steer (T2).
   - **T8 is unchanged:** the agent runtime reaches no managed record, envelope, token,
     registrar, fetch or auth sandbox.
 
@@ -942,12 +946,19 @@ F8, with the fake OpenShell CLI, under these limits.
   token; the host launcher on control's own listener with its fence token, not from the
   store as MC-25 says, since the launcher imports no orchestrator code (the members' rule):
   the answer is the same. Each owner reads it at most every half poll, bounded at 1 MiB and
-  checked; a read that fails changes nothing, the last read standing. A project's servers
+  checked; a read that fails changes nothing, the last read standing, and so does an answer
+  at an earlier revision than the one the owner follows (after a restore of control's
+  store to an earlier state, the owners are restarted). Control answers 503, never an
+  empty set, until its first good read of the records since its start; one stored record
+  that cannot be read fails the whole read, said at error, rather than dropping what it
+  gives. A project's servers
   and their settings are part of what its connector is made from, so an assignment, an
   unassignment or a change of a server fences and replaces the connector as a new revision
   does (CS-28, CS-29). A project the records no longer make a connector project is fenced at
   the next poll, its connector retired and every sandbox of its deleted by its ID, not at the
-  next start as a project dropped from the settings is.
+  next start as a project dropped from the settings is; so is a connector project the
+  records give no server (its last assignment removed, or each server held back), the
+  worker not asked for fence inputs naming none.
 - **Control** (MC-26; `confinement/connector_access.py`, `confinement/server.py`):
   `control.json`'s `connectors` keeps the listener, the canaries and `max`, and names the
   directory of each project's registration (`<directory>/<project>/registration.json`,
@@ -955,7 +966,9 @@ F8, with the fake OpenShell CLI, under these limits.
   and the connector projects are read from the records at each run's start, each status and
   each token issue, at most once a second, a read that fails keeping the last. A run is
   offered the servers its project's registration serves that the records still assign, so an
-  unassignment applies to the next run before the owner has replaced the connector. A token
+  unassignment applies to the next run before the owner has replaced the connector, and
+  the canaries and the user's check list only those; before control's first read, none
+  (`{"offered": false, "reason": "records_unread"}`). A token
   issue that names a server, served or left out, the records do not assign to the project
   is refused. The workspace reads the servers and their purposes from the store, the
   launcher's `--mcp-service` naming only those the records lack.
@@ -982,8 +995,13 @@ F8, with the fake OpenShell CLI, under these limits.
   each server it leaves out its reason: `awaiting_policy` (not declared, at another URL,
   its headers bound to a provider not the server's: its adopted one, else `ss-mcp-<name>`
   or one the owner's configuration names, or a credential header of the record's that the
-  policy's `auth` does not name with the same key), `awaiting_ceiling` (the pool ceiling's
-  `mcp_servers` or hosts), `refused_floor` (the compile's hard floor), and `not_in_policy`
+  policy's `auth` does not name with the same key; a `bearer` entry now names its `header`,
+  by default `Authorization`, and `key`, which a record must send exactly, and one that
+  names no `key` approves no record's, so an operator adds `key` to a bearer server's
+  entry before a managed record serves it), `awaiting_ceiling` (the pool ceiling's
+  `mcp_servers` or hosts), `refused_floor` (the compile's hard floor), `awaiting_credential`
+  for one whose provider the owner's configuration does not list (`[mcp_direct] providers`,
+  the site's `provider`; both owners attach no other), and `not_in_policy`
   for one whose rules admit no tool, which M4 will tell as `awaiting_classification`. The
   owner registers them with the policy revision it compared (`left_out`, `policy`), on a host
   in its registration file and in Kubernetes in its token request. Control's status keeps
@@ -996,12 +1014,24 @@ F8, with the fake OpenShell CLI, under these limits.
   revision compared and the command from `control.json`'s `approval_commands`, which the
   site generator and the launcher write; for the ceiling and the slots, what to change.
   The status adds `max`.
-- **The observed approval** (MC-43) is a log line, `managed change: observed
-  PROJECT/SERVER served under the policy revision …`, at control's first read of the
-  owner's registration that serves a server it left out before; not an event in the store,
-  since `managed_events` admits only the ways `app`, `cli`, `file` and `migration`, and an
-  event of control's needs a migration that widens it, left for a later lane. A control
-  restart between the two registrations says nothing.
+- **The observed approval** (MC-43) is a log line of its own kind, `managed approval
+  observed: PROJECT/SERVER served under the policy revision …`, at control's first read of
+  the owner's registration that serves a server it left out awaiting its policy or the
+  ceiling, and of no other reason; not an event in the store, since `managed_events` admits
+  only the ways `app`, `cli`, `file` and `migration`, and an event of control's needs a
+  migration that widens it, left for a later lane, which plugs in at the hub's `approved`
+  seam. A control restart between the two registrations says nothing.
+- **The records take only what the policy does** (MC-16): a server's name of at most 56
+  characters, so that `ss-mcp-<name>` is a provider's; credential headers of letters,
+  digits and `-`; provider keys of capitals, digits and `_`, led by a capital. A record
+  outside them is refused when written, rather than waiting for an approval the policy
+  could not take.
+- **Upgrading.** Control's and the manager's settings of M1 are refused: render the site,
+  or run `up`, again. The first M2 start then follows the records alone: if the site's or
+  the launcher's file is refused then (logged at error by control, printed by `up`), the
+  records name none of the connector projects the configuration does, and every existing
+  connector is retired at the owners' first poll. Look at the apply's line before relying
+  on the connectors.
 - **Fixtures**: F6 with the fake CLI, the owner's side on both owners
   (`test_runtime_manager_managed.py`, `test_connector_owner.py`) and control's status with
   the entry and the command and its observation (`test_connector_sandbox_runs.py`,
@@ -1014,8 +1044,9 @@ F8, with the fake OpenShell CLI, under these limits.
   (M3), so a `headers` or `bearer` server added from the app waits as
   `awaiting_credential` and no owner is given it; listings for a server awaiting its
   classification (M4); the pages that show the reasons (M6). Neither owner has run this on
-  real OpenShell or a cluster (M8). The lane's product code came to about 940 lines net,
-  past the L estimate, most of it the two owners' polls and the manager's slots.
+  real OpenShell or a cluster (M8). The lane's product code came to about 1,150 lines net
+  with the review's fixes, past the L estimate, most of it the two owners' polls and the
+  manager's slots.
 
 ## Open questions
 

@@ -202,10 +202,16 @@ owners and control follow them, in place of `[mcp_direct]`, which is the first f
   (`<state_dir>/launcher-managed.toml`) and applies it (`sandbox-science-harness managed
   apply`): each server with credential headers names the config's one provider and has an
   `external` credential, the one `provider_env_file` or the operator registers. A refusal
-  is said, and `up` goes on with the records as they were.
+  is printed as an error, and `up` goes on with the records as they were: the connectors
+  follow them, so a connector project the config names and the records do not gets no
+  connector. At the first `up` of this version, a refusal leaves the records naming none
+  of the config's connector projects, and every connector goes at the first poll.
 - **Which projects and servers.** A connector project is one of the deployment's projects
   (`[[projects]]`, control's `projects`); a record naming another is left out, and control
-  logs it (MC-27). Its servers are those assigned to it, active and not held back by the
+  logs it (MC-27). Until control has read the records since its start it gives none: the
+  owners' route answers 503 and runs are offered no connector (`records_unread`); a read
+  that fails later, a stored record that cannot be read included, keeps the last one, and
+  says so in control's log at error. Its servers are those assigned to it, active and not held back by the
   records: a disabled server is unassigned from every project, and a `headers` or `bearer`
   server with no credential applied or the operator's, or an `oauth` one not connected, is
   given to no owner. Control reads the records at each run's start, each status and each
@@ -218,8 +224,11 @@ owners and control follow them, in place of `[mcp_direct]`, which is the first f
   A project's servers, with their URLs, headers and providers, are part of what its
   connector is made from, so an assignment or a change of a server fences and replaces the
   connector as a new revision does (CS-28, CS-29); a project made a connector project gets
-  one within a poll, and one no longer a connector project is fenced, its connector retired
-  and its sandboxes deleted. At most `max_connectors` projects hold a connector on a host;
+  one within a poll, and one no longer a connector project, or given no server, is fenced,
+  its connector retired and its sandboxes deleted, the worker not asked for its fence
+  inputs. An owner follows no answer at an earlier revision than the one it follows; after a
+  restore of control's store to an earlier state, restart the owners. Canaries and the
+  user's check list only the servers the records still give the project. At most `max_connectors` projects hold a connector on a host;
   in Kubernetes each holds one of `[connectors] max` anchor slots
   ([bundle](KUBERNETES-BUNDLE.md#connector-sandboxes-opt-in)). Another waits, its servers
   `awaiting_slot`, its runs told so (`{"offered": false, "reason": "awaiting_slot"}`).
@@ -227,9 +236,12 @@ owners and control follow them, in place of `[mcp_direct]`, which is the first f
   provider: its adopted one, or else `ss-mcp-<name>` or one the owner's configuration names
   (`[mcp_direct] providers`, the site's `provider`); a policy that binds another leaves the
   server out, `awaiting_policy`, and so does one whose `auth` does not name each credential
-  header the record sends with the same provider key, so that a record never puts a
-  placeholder in a header the operator did not approve. The connector is attached the
-  providers its endpoints bind, all of them so checked.
+  header the record sends with the same provider key (a `bearer` entry its `header` and
+  `key`, one that names no `key` approving none), so that a record never puts a placeholder
+  in a header, or a key in one, the operator did not approve. Either owner attaches only
+  providers its operator's configuration names (`[mcp_direct] providers`, the site's
+  `provider`): a server whose policy binds another is left out, `awaiting_credential`, never
+  shown served without its provider.
 - **Reasons.** The owner registers, beside the servers its connector serves, why it left
   out each other server the records assign (`left_out`) and the policy revision it compiled
   against: `awaiting_policy` (not declared, at another URL, bound to another provider),
@@ -240,8 +252,8 @@ owners and control follow them, in place of `[mcp_direct]`, which is the first f
   `awaiting_policy`, `approval`: the entry `mcp.servers.<name>` the policy needs, the
   revision compared and the operator's command from `control.json`'s `approval_commands`;
   for the ceiling and the slots, what to change. It adds `max`, the operator's bound. When
-  a registration serves a server it left out before, control logs `managed change:
-  observed …` with the revision.
+  a registration serves a server it left out awaiting its policy or the ceiling, control
+  logs `managed approval observed: …` with the revision.
 - `sandbox-science-harness managed … --state-dir <state_dir>/control` lists, shows and
   changes the records, each change at the revision read (`--expected`) and attributed to
   `cli:<login name>`; `managed events` lists them. A record a file owns is read-only to the
@@ -315,7 +327,7 @@ Each server entry declares one mode:
 | Mode | Use | How credentials reach the request |
 | --- | --- | --- |
 | `oauth` (primary) | Servers that follow MCP authorization | The access token is stored as an OpenShell provider credential with `auth_style: bearer`. The client sends `Authorization: Bearer <placeholder>`, and the OpenShell proxy substitutes the real token on every request (the spec requires the header on every request and forbids tokens in query strings) |
-| `bearer` | Static API tokens | Provider credential; `Authorization: Bearer <placeholder>` |
+| `bearer` | Static API tokens | Provider credential; `Authorization: Bearer <placeholder>`. The entry's `header` (by default `Authorization`) and `key`, the provider's key that holds the token, are what a server added through the managed records must send: one whose policy names no `key` is not served ([managed records](#managed-records-lanes-m1-and-m2)) |
 | `headers` | Custom header schemes (`X-Api-Key`, `Authorization: Basic …`, several headers), such as crypto-research-mcp's Cloudflare Access service token | One provider credential per secret value, all in one provider (OpenShell binds one provider per endpoint). Header values in the server entry reference them, and the agent runtime's client places the placeholders (`[mcp_direct.servers.NAME] credentials`). OpenShell (0.1.8 and later) resolves a placeholder only in the header its credential's profile declares (`auth_style: header` with `header_name`); a credential that declares none resolves only in `Authorization`, as `Bearer`, `token` or Basic. So each header the entry names needs that declaration in the provider's profile, as `cloudflare-access.yaml` has for `cf-access-client-id` and `cf-access-client-secret`. A profile the gateway already holds keeps the placement it was imported with; editing its YAML changes nothing until it is imported again |
 | `none` | Public servers | No credential |
 
@@ -461,6 +473,15 @@ mcp:
         headers:
           X-Api-Key: "${provider:example-header-server.API_KEY}"
           X-Account: "research"           # non-secret literal
+
+    example-bearer-server:
+      url: https://…/mcp
+      revision: "2025-11-25"
+      auth:
+        mode: bearer
+        provider: ss-mcp-example-bearer-server
+        header: Authorization            # the default
+        key: API_TOKEN                   # the provider's key that holds the token
 ```
 
 `${provider:NAME.KEY}` references resolve to OpenShell placeholders, never to secret values. A literal secret in a header value is rejected by the policy compiler.

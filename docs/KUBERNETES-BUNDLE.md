@@ -673,9 +673,13 @@ sandboxes at the manager's next start, and at `request stop --delete`, deleted b
 tried again with backoff, and unbound; `kubectl apply` prunes nothing, so delete its anchor
 claims then: `kubectl -n <sandbox namespace> delete pvc -l
 sandbox-science.io/connector-project=<project>,sandbox-science.io/connector-namespace=<namespace>`.
-A project the records no longer make a connector project is fenced at the manager's next
-poll, its connector retired and its sandboxes deleted, and its slot freed once none is
-left. The first start with anchor slots replaces each connector, which holds no state; the
+A project the records no longer make a connector project, or give no server, is fenced
+at the manager's next poll, its connector retired and its sandboxes deleted, and its slot
+freed once none is left. **Upgrading to the managed records:** the earlier `control.json`
+and `runtime-manager.json` are refused, so run `site` again and deploy; and if control
+cannot apply the site's `managed.toml` at that first start (logged at error), the records
+name none of `mcp_direct.projects`, and the manager retires every connector at its first
+poll: read control's log for the apply's line. The first start with anchor slots replaces each connector, which holds no state; the
 earlier per-project claims are left to delete by hand with the same command, naming
 `sandbox-science.io/connector-project` without a value.
 
