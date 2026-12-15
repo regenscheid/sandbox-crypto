@@ -11,23 +11,35 @@ assignment, each when its state there changes:
   out awaiting the project's policy or the pool ceiling (``APPROVED``), again under each new
   policy revision while it waits;
 - once a later registration holds the server, served or for listings only (MC-31):
-  ``approved`` when the operator's side changed, else ``held``. The pool ceiling decides by
-  the policy's name and host of the server, which no record changes, so a server held after
-  awaiting the ceiling was approved; one held after awaiting its policy was approved only
-  under another policy revision than the one it last awaited under, since a record's change
-  (its URL or headers made those the policy names, or the server or its assignment made
-  again) ends that wait too;
+  ``approved`` when the operator's side changed, else ``held``. A record's change ends a
+  wait too (its URL or headers made those the policy names, the server or its assignment
+  made again), and the observations cannot tell which change a registration shows, so a
+  server whose record or assignment changed after the wait compared, by anyone but control,
+  is ``held``, whatever else changed meanwhile. Otherwise, the pool ceiling decides by the
+  policy's name and host of the server, so a server held after awaiting the ceiling was
+  approved; and one held after awaiting its policy was approved only under another policy
+  revision than the one it last awaited under;
 - ``listed`` when the server is first held for listings only otherwise, and ``served`` when
   a server last held so is served: the knowledge, kept across restarts, of which servers no
   run may be offered while their project's registration is missing (``View.listed``).
 
 The latest observation of the assignment decides what is due, so polls and restarts write
 nothing again, and an approval made while control was down is recorded at its first read.
-At most ``PER_HOUR`` observations of one assignment are written an hour: the last is
-``paused``, with the state then, after which nothing is written until the hour has passed,
-and no approval is derived across it. Observations change no record, so they are not
-``managed change:`` lines: an approval is said as ``managed approval observed: …``, which
-is said even when its event cannot be written.
+At most ``PER_HOUR`` other observations than approvals of one assignment are written an
+hour: the last is ``paused``, with the state then, after which only an approval is written
+until the hour has passed. A pause that saw the server waiting is that wait (``Seen.wait``),
+which an approval ends as an ``awaiting`` would, so none is lost to the pause; and since no
+``awaiting`` is written while paused, an approval cannot be written more than once a pause.
+Observations change no record, so they are not ``managed change:`` lines: an approval is
+said as ``managed approval observed: …``, which is said even when its event cannot be
+written.
+
+What a registration shows is what its owner made of the records when it read them, which
+control sees only once the owner registers it: a record change made between that read and
+control's first read of the registration, before any event of the wait it shows was written,
+is not seen as one. Such a race credits an approval only for a wait on the policy (no record
+moves a server past the ceiling), and only if the project's policy revision also changed
+before the owner read the records again.
 """
 
 from __future__ import annotations
@@ -57,9 +69,11 @@ worker."""
 OBSERVER: Final = Actor(way="owner", name="control")
 """Who records an observation: control, reading an owner's registration."""
 PER_HOUR: Final = 8
-"""Observations of one assignment written in an hour, at most: an owner whose registrations
-flap cannot grow the events without bound. A server's life takes four (awaiting, approved,
-then served once classified), each hours or days apart."""
+"""Observations of one assignment written in an hour, at most, approvals aside: an owner
+whose registrations flap cannot grow the events without bound. An approval ends a wait
+written before it, an ``awaiting`` or a ``paused``, so there are no more of them than of
+those. A server's life takes four (awaiting, approved, then served once classified), each
+hours or days apart."""
 WINDOW: Final = timedelta(hours=1)
 
 
@@ -88,10 +102,22 @@ def said_approved(found: Approved) -> None:
 
 @dataclass(frozen=True)
 class Seen:
-    """An assignment's latest observation: its operation and detail."""
+    """An assignment's latest observation: its operation and detail, and ``event``, the
+    latest event of the store when it was written (its own)."""
 
     operation: str
     detail: Mapping[str, object]
+    event: int = 0
+
+    @property
+    def wait(self) -> tuple[object, object] | None:
+        """The wait it saw, as the reason and the policy revision: an ``awaiting``, or a
+        ``paused`` that saw the server waiting; None for any other."""
+        if self.operation == "awaiting":
+            return self.detail.get("reason"), self.detail.get("policy")
+        if self.operation == "paused" and self.detail.get("state") in APPROVED:
+            return self.detail.get("state"), self.detail.get("policy")
+        return None
 
     @property
     def listed(self) -> bool:
@@ -114,22 +140,21 @@ def state(server: str, servers: Collection[str], left_out: Mapping[str, str]) ->
 
 
 def change(
-    seen: Seen | None, shown: str, policy: str | None
+    seen: Seen | None, shown: str, policy: str | None, *, changed: bool = False
 ) -> tuple[str, dict[str, object]] | None:
     """The observation due when a registration under the policy revision ``policy`` shows
-    ``shown`` (``state``) after ``seen``; None when it says nothing new."""
+    ``shown`` (``state``) after ``seen``; ``changed`` when a change of the server's record or
+    its assignment was recorded since (``records_changed``). None when it says nothing new."""
+    wait = seen.wait if seen is not None else None
     if shown in APPROVED:
-        if (
-            seen is not None
-            and seen.operation == "awaiting"
-            and (seen.detail.get("reason"), seen.detail.get("policy")) == (shown, policy)
-        ):
-            return None
-        return "awaiting", {"reason": shown, "policy": policy}
-    if seen is not None and seen.operation == "awaiting":
-        before, since = seen.detail.get("reason"), seen.detail.get("policy")
-        operator = before == "awaiting_ceiling" or (
-            before == "awaiting_policy" and None not in (policy, since) and policy != since
+        return (
+            None if wait == (shown, policy) else ("awaiting", {"reason": shown, "policy": policy})
+        )
+    if wait is not None:
+        before, since = wait
+        operator = not changed and (
+            before == "awaiting_ceiling"
+            or (before == "awaiting_policy" and None not in (policy, since) and policy != since)
         )
         detail = {"before": before, "since": since, "policy": policy, "held": shown}
         return ("approved" if operator else "held"), detail
@@ -170,22 +195,30 @@ def observe(
                 ).fetchone()
                 if shown is None or assigned is None:
                     continue  # nothing it follows, or no assignment of the records' now
-                due = change(latest(tx.sql, name), shown, policy)
+                seen = latest(tx.sql, name)
+                moved = (
+                    seen is not None
+                    and seen.wait is not None
+                    and records_changed(tx.sql, project, server, seen.event)
+                )
+                due = change(seen, shown, policy, changed=moved)
                 if due is None:
                     continue
-                (recent,) = tx.sql.execute(
-                    "SELECT count(*) FROM managed_events WHERE kind='assignment' AND name=? "
-                    "AND way='owner' AND at>=?",
-                    (name, cutoff),
-                ).fetchone()
-                if due[0] == "approved":
-                    detail = due[1]
+                operation, detail = due
+                if operation == "approved":
+                    # Written whatever the pause: it ends a wait written before it.
                     found.append(
                         Approved(project, server, policy, str(detail["before"]), str(shown))
                     )
+                    planned.append((name, int(assigned[0]), operation, detail))
+                    continue
+                (recent,) = tx.sql.execute(
+                    "SELECT count(*) FROM managed_events WHERE kind='assignment' AND name=? "
+                    "AND way='owner' AND operation!='approved' AND at>=?",
+                    (name, cutoff),
+                ).fetchone()
                 if recent >= PER_HOUR:
                     continue  # paused until the hour has passed
-                operation, detail = due
                 if recent == PER_HOUR - 1:
                     operation, detail = "paused", dict[str, object](state=shown, policy=policy)
                     _log.warning(
@@ -207,11 +240,30 @@ def observe(
 def latest(db: sqlite3.Connection, name: str) -> Seen | None:
     """The latest observation of the assignment ``name``."""
     row = db.execute(
-        "SELECT operation, detail FROM managed_events WHERE kind='assignment' AND name=? "
-        "AND way='owner' AND outcome='done' ORDER BY event_id DESC LIMIT 1",
+        "SELECT operation, detail, event_id FROM managed_events WHERE kind='assignment' "
+        "AND name=? AND way='owner' AND outcome='done' ORDER BY event_id DESC LIMIT 1",
         (name,),
     ).fetchone()
-    return Seen(str(row[0]), json.loads(row[1])) if row is not None else None
+    return Seen(str(row[0]), json.loads(row[1]), int(row[2])) if row is not None else None
+
+
+def records_changed(db: sqlite3.Connection, project: str, server: str, since: int) -> bool:
+    """Whether a change of the record of ``server``, or of its assignment to ``project``,
+    was recorded after the event ``since``: any but control's own observations."""
+    return (
+        db.execute(
+            "SELECT 1 FROM managed_events WHERE event_id>? AND way!='owner' AND outcome='done' "
+            "AND ((kind='server' AND name=?) OR (kind='assignment' AND name=?)) LIMIT 1",
+            (since, server, f"{project}/{server}"),
+        ).fetchone()
+        is not None
+    )
+
+
+def mark(db: sqlite3.Connection) -> int:
+    """The store's latest event: what a record change is recorded after."""
+    (found,) = db.execute("SELECT coalesce(max(event_id), 0) FROM managed_events").fetchone()
+    return int(found)
 
 
 def listed(db: sqlite3.Connection) -> dict[str, frozenset[str]]:
@@ -230,21 +282,30 @@ def listed(db: sqlite3.Connection) -> dict[str, frozenset[str]]:
 
 def said_only(
     memory: dict[str, Seen],
+    db: sqlite3.Connection,
     project: str,
     servers: Collection[str],
     left_out: Mapping[str, str],
     policy: str | None,
 ) -> list[Approved]:
     """``observe``'s approvals, kept in ``memory`` alone, as M2 said them, for a store that
-    refuses the observations' events: each approval is said, and nothing is recorded."""
+    refuses the observations' events but keeps the records' (``db``): each approval is
+    said, and nothing is recorded."""
     found: list[Approved] = []
+    at = mark(db)
     for server in sorted({*servers, *left_out}):
         shown = state(server, servers, left_out)
         name = f"{project}/{server}"
-        due = change(memory.get(name), shown, policy) if shown is not None else None
+        seen = memory.get(name)
+        moved = (
+            seen is not None
+            and seen.wait is not None
+            and records_changed(db, project, server, seen.event)
+        )
+        due = change(seen, shown, policy, changed=moved) if shown is not None else None
         if due is None:
             continue
-        memory[name] = Seen(*due)
+        memory[name] = Seen(*due, event=at)
         if due[0] == "approved":
             found.append(Approved(project, server, policy, str(due[1]["before"]), str(shown)))
     for approval in found:
@@ -286,19 +347,23 @@ class Observations:
         left_out: Mapping[str, str],
         policy: str | None,
     ) -> list[Approved]:
-        if self._memory is not None:
-            return said_only(self._memory, project, servers, left_out, policy)
         try:
-            return observe(self.control, project, servers, left_out, policy, clock=self.clock)
-        except sqlite3.IntegrityError as exc:
-            # The store's events refuse these: say them from memory from now on.
-            _log.error(
-                "the control store refuses control's observations (%s): from now on they are "
-                "kept in memory until control restarts, each approval only said",
-                exc,
-            )
-            self._memory = {}
-            return said_only(self._memory, project, servers, left_out, policy)
+            if self._memory is None:
+                try:
+                    return observe(
+                        self.control, project, servers, left_out, policy, clock=self.clock
+                    )
+                except sqlite3.IntegrityError as exc:
+                    # The store's events refuse these: say them from memory from now on.
+                    _log.error(
+                        "the control store refuses control's observations (%s): from now on "
+                        "they are kept in memory until control restarts, each approval only "
+                        "said",
+                        exc,
+                    )
+                    self._memory = {}
+            with self.control.read() as tx:
+                return said_only(self._memory, tx.sql, project, servers, left_out, policy)
         except (ControlError, sqlite3.Error) as exc:
             _log.error(
                 "what %s's connector registration shows could not be recorded: %s", project, exc

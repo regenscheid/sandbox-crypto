@@ -58,6 +58,7 @@ ACCESS = Server(
     behind={"e-print-mcp": Behind(about="IACR ePrint", index=True)},
 )
 LAUNCHER = "test-secret-launcher-fence-capability-0123456789"
+ADMIN = Actor(way="app", name="alice", sub="sub-alice", admin=True)
 
 
 def records_of(state: Path) -> ManagedRecords:
@@ -509,7 +510,8 @@ def test_an_approval_whose_event_cannot_be_written_is_said_all_the_same(
     """Review note 2: a store that refuses the observations' events, as one made at version
     100 before the way ``owner`` was admitted does, loses the events, not the approvals'
     lines: the one whose event failed is said, control says it keeps the rest in memory
-    until it restarts, and an approval it then sees is said from there, as M2 said it."""
+    until it restarts, and an approval it then sees is said from there, as M2 said it, but
+    for a wait a record change may have ended (round 2, low 1)."""
     state = tmp_path / "state"
     assign(state, {"crypto": ("web", "wiki")})
     control = ControlStore(store_path(state))
@@ -535,6 +537,10 @@ def test_an_approval_whose_event_cannot_be_written_is_said_all_the_same(
     ]
     assert any("kept in memory until control restarts" in message for message in messages)
     assert [o for o, name, _ in observations_of(control) if name == "crypto/wiki"] == []
+    # From memory as from the store: a wait a record change may have ended is no approval.
+    observations.record("crypto", ("web",), {"wiki": "awaiting_policy"}, X)
+    ManagedRecords(control).change(ADMIN, "server", "wiki", Server(about="Wiki"), expected=1)
+    assert observations.record("crypto", ("web", "wiki"), {}, Y) == []
     control.close()
 
 
@@ -545,8 +551,8 @@ def observations_of(control: ControlStore) -> list[tuple[str, str, dict[str, obj
 def test_observations_of_a_flapping_registration_pause_for_an_hour(tmp_path: Path) -> None:
     """Review note 3: an owner whose registrations flap writes at most ``PER_HOUR``
     observations of one assignment an hour, the last ``paused`` with the state it saw;
-    after the hour they go on, and no approval is derived across the pause, since what
-    changed meanwhile was not seen. Another assignment is not held back."""
+    after the hour they go on. A pause that saw the server held ends no wait: the approval
+    after it ends the wait seen after the hour. Another assignment is not held back."""
     state = tmp_path / "state"
     assign(state, {"crypto": ("web", "wiki")})
     control = ControlStore(store_path(state))
@@ -568,6 +574,92 @@ def test_observations_of_a_flapping_registration_pause_for_an_hour(tmp_path: Pat
         "awaiting",
         "approved",
     ]
+    control.close()
+
+
+def test_a_wait_a_record_change_may_have_ended_is_no_approval(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Review round 2, low 1: a server whose record or assignment changed after the wait
+    compared, by anyone but control, is ``held`` when next held, under whatever policy
+    revision: hidden while the operator makes an unrelated revision, then made to match the
+    policy and assigned again; or changed within one poll of a new revision; or waiting on
+    the ceiling. Another server's record, or another assignment, is not this server's."""
+    state = tmp_path / "state"
+    assign(state, {"crypto": ("docs", "papers", "web", "wiki")})
+    control = ControlStore(store_path(state))
+    records = ManagedRecords(control)
+    caplog.set_level(logging.INFO)
+    waiting = {"web": "awaiting_policy", "wiki": "awaiting_policy", "papers": "awaiting_policy"}
+    observe(control, "crypto", (), {**waiting, "docs": "awaiting_ceiling"}, X)
+    # web: hidden across the operator's unrelated revision Y, then fixed and assigned again.
+    records.remove(ADMIN, "assignment", "crypto/web", expected=1)
+    observe(control, "crypto", (), {}, Y)  # the owner's registration under Y names no wait
+    url = "https://web.example.invalid/mcp"
+    records.change(ADMIN, "server", "web", Server(url=url), expected=1)
+    records.add(ADMIN, "assignment", "crypto/web", Assignment(), expected=2)
+    # wiki and docs: their records changed within the poll that brings Y; papers is the
+    # operator's alone, though another server's record and assignment changed.
+    records.change(ADMIN, "server", "wiki", Server(about="Wiki"), expected=1)
+    records.change(ADMIN, "server", "docs", Server(about="Docs"), expected=1)
+    found = observe(control, "crypto", ("docs", "papers", "web", "wiki"), {}, Y)
+    assert [(a.server, a.before) for a in found] == [("papers", "awaiting_policy")]
+    last = {name: (o, d) for o, name, d in observations(records)}
+    assert last["crypto/web"] == (
+        "held", {"before": "awaiting_policy", "since": X, "policy": Y, "held": "served"}
+    )  # fmt: skip
+    assert last["crypto/wiki"][0] == last["crypto/docs"][0] == "held"
+    assert last["crypto/papers"][0] == "approved"
+    said = [r.getMessage() for r in caplog.records if "approval observed" in r.getMessage()]
+    assert said == [
+        f"managed approval observed: crypto/papers served under the policy revision {Y}, "
+        "awaiting_policy before"
+    ]
+    control.close()
+
+
+def test_a_pause_that_saw_a_wait_loses_no_approval(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Review round 2, low 2: a pause that saw the server waiting is that wait, which the
+    operator's approval ends as an ``awaiting`` would, written and said though the hour has
+    not passed; a record change after the pause makes it ``held`` as after an ``awaiting``,
+    which waits for the hour. No second approval is written within the pause, since no
+    wait is."""
+    state = tmp_path / "state"
+    assign(state, {"crypto": ("web", "wiki")})
+    control = ControlStore(store_path(state))
+    records = ManagedRecords(control)
+    listed = {"web": "awaiting_classification", "wiki": "awaiting_classification"}
+    for flip in range(PER_HOUR):
+        if flip % 2:
+            observe(control, "crypto", (), {"web": "awaiting_policy", "wiki": "awaiting_policy"}, X)
+        else:
+            observe(control, "crypto", ("web", "wiki"), listed, X)
+    paused = ("paused", {"state": "awaiting_policy", "policy": X})
+    last = {name: (o, d) for o, name, d in observations(records)}
+    assert last["crypto/web"] == last["crypto/wiki"] == paused
+    records.change(ADMIN, "server", "wiki", Server(about="Wiki"), expected=1)
+    caplog.set_level(logging.INFO)
+    found = observe(control, "crypto", ("web", "wiki"), listed, Y)
+    assert [(a.server, a.before, a.held) for a in found] == [("web", "awaiting_policy", "listed")]
+    last = {name: (o, d) for o, name, d in observations(records)}
+    assert last["crypto/web"] == (
+        "approved", {"before": "awaiting_policy", "since": X, "policy": Y, "held": "listed"}
+    )  # fmt: skip
+    assert last["crypto/wiki"] == paused  # held, written once the hour has passed
+    # The rest of the hour: no wait is written, so no approval either.
+    observe(control, "crypto", (), {"web": "awaiting_policy"}, Y)
+    assert observe(control, "crypto", ("web",), {}, "sha256:" + "c" * 64) == []
+    assert len([n for _, n, _ in observations(records) if n == "crypto/web"]) == PER_HOUR + 1
+    said = [r.getMessage() for r in caplog.records if "approval observed" in r.getMessage()]
+    assert said == [
+        f"managed approval observed: crypto/web held for listings only under the policy "
+        f"revision {Y}, awaiting_policy before"
+    ]
+    later = FakeClock(datetime.now(UTC) + timedelta(hours=2))
+    assert observe(control, "crypto", ("web", "wiki"), listed, Y, clock=later) == []
+    assert [o for o, n, _ in observations(records) if n == "crypto/wiki"][-1] == "held"
     control.close()
 
 

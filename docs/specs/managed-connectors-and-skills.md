@@ -1374,35 +1374,46 @@ event, then mended after its adversarial review, under these limits.
   - `awaiting`, with the reason and the policy revision compared, when the server is left
     out awaiting its policy or the ceiling, again under each new revision while it waits;
   - once a later registration holds it, served or for listings only, `approved` when the
-    operator's side changed, else the neutral `held`. The ceiling decides by the policy's
-    name and host of the server, which no record changes, so a server held after awaiting
-    the ceiling was approved; one held after awaiting its policy was approved only under
-    another policy revision than the one it last awaited under, since an admin's record
-    change ends that wait too (its URL or headers made those the policy names, or the
-    server or assignment made again). A policy approved into `awaiting_classification` is
-    the operator's approval; an admin's acceptance after it is not, and is the worker's
+    operator's side changed, else the neutral `held`. A record change ends a wait too (its
+    URL or headers made those the policy names, or the server or assignment made again),
+    and control cannot tell which change a registration shows, so a server whose record
+    or assignment changed after the wait compared, by anyone but control (any way but
+    `owner`), is `held`, under whatever policy revision: hidden across an unrelated
+    revision and then made to match the policy, or changed within the poll that brings a
+    new revision. Otherwise the ceiling decides by the policy's name and host of the
+    server, so a server held after awaiting the ceiling was approved; one held after
+    awaiting its policy was approved only under another policy revision than the one it
+    last awaited under. A policy approved into `awaiting_classification` is the operator's
+    approval; an admin's acceptance after it is not, and is the worker's
     `mcp-classification-accepted`;
   - `listed` when the server is first held for listings only otherwise, and `served` when
     one last held so is served: what the offer uses while a registration is missing.
 
   The latest observation of the assignment decides what is due, so polls and control's
-  restarts write nothing again, and an approval made while control was down is recorded
-  at its first read. An approval within a policy revision's poll that also saw a record
-  change is taken as the operator's, the event naming both revisions; one made while a
-  record change also took the server through another wait may go unrecorded, never the
-  reverse. At most eight observations of one assignment are written an hour: the eighth
-  is `paused`, with the state it saw, after which none is written until the hour has
-  passed and no approval is derived across it, so a flapping owner grows the events by
-  at most eight an hour per assignment. Each approval is also the log line `managed
-  approval observed: …` ("served", or "held for listings only"), said even when its event
-  cannot be written; no observation is a `managed change:` line, and none moves the
-  records' revision the owners follow. No operation may be made as the way `owner`
-  (`policy_denied`), and none has an undo. **Version 100's own definition** now admits
-  `owner` in `managed_events.way`, since versions 100 and 101 are unreleased: there is no
-  migration of the lane's own. A store made at version 100 before this change keeps the
-  old check and refuses these events: control logs that at error and keeps what it
-  observes in memory until it restarts, each approval still said in its line, as M2 said
-  them, and nothing recorded.
+  restarts write nothing again, and an approval made while control was down is recorded at
+  its first read. An approval of the operator's made while a record change also took the
+  server through its wait, or out of it, is recorded `held`: the observations err towards
+  missing an approval, never towards crediting one. One race remains: a registration shows
+  the records as its owner read them, so a record change made between that read and
+  control's first read of the registration, before any event of the wait it shows was
+  written, is not seen as one; it credits an approval only for a wait on the policy, and
+  only if the project's policy revision also changed before the owner's next read. At most
+  eight observations of one assignment are written an hour, approvals aside: the eighth is
+  `paused`, with the state it saw, after which only an approval is written until the hour
+  has passed. A pause that saw the server waiting is that wait, which an approval ends as
+  it would an `awaiting`, so the cap loses no approval; and since no wait is written while
+  paused, at most one approval is. A flapping owner grows the events by at most eight an
+  hour per assignment, and the approvals by no more than the waits they end. Each approval
+  is also the log line `managed approval observed: …` ("served", or "held for listings
+  only"), said even when its event cannot be written; no observation is a
+  `managed change:` line, and none moves the records' revision the owners follow. No
+  operation may be made as the way `owner` (`policy_denied`), and none has an undo.
+  **Version 100's own definition** now admits `owner` in `managed_events.way`, since
+  versions 100 and 101 are unreleased: there is no migration of the lane's own. A store
+  made at version 100 before this change keeps the old check and refuses these events:
+  control logs that at error and keeps what it observes in memory until it restarts, each
+  approval still said in its line, as M2 said them (but for a wait a record change may
+  have ended), and nothing recorded.
 - **Not built:** a draft by the drafting model from the app (MC-32's second way). Control
   makes model calls only within a run's attempt (`HostLoops.model_capability`), as lane M5
   found for a fetch's pass, and the tools' descriptions and schemas a model drafts from
