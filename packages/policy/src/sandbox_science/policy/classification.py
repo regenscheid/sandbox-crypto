@@ -354,9 +354,13 @@ def widening_reasons(
     ``hints`` (the latest listing's), else ``unclassified``; a tool ``proposed`` leaves out
     takes its hints' most permissive class, ``read``. The policy's ``classify`` entries win
     over both, as at decision time; its tool lists are not consulted, so a tool they decide
-    may be reported though its calls would not change (never the reverse).
+    may be reported though its calls would not change (never the reverse). While the server
+    awaits its classification (``current`` None for an ``accepted`` server) every call is
+    denied, so every call the proposal lets pass, or lets a session's or the project's
+    grant answer, widens.
     """
     entry = policy.mcp.servers[server]
+    listings_only = awaiting_classification(entry, current)
     rank = restrictiveness(policy, server)
     names = set(proposed.tools) | set(current.tools if current is not None else {})
     widened: dict[str, list[str]] = {}
@@ -380,7 +384,7 @@ def widening_reasons(
                 now = resolve(
                     entry, name, arguments, rank, hint=EffectClass.READ, project=proposed
                 ).effect
-                for reason in _wider(policy, server, was, now):
+                for reason in _wider(policy, server, was, now, listings_only=listings_only):
                     if reason not in reasons:
                         reasons.append(reason)
         if reasons:
@@ -388,9 +392,27 @@ def widening_reasons(
     return widened
 
 
-def _wider(policy: ProjectPolicy, server: str, was: EffectClass, now: EffectClass) -> list[str]:
-    """How a call's treatment widens from class ``was`` to ``now``, in words."""
-    before, after = class_action(policy, server, was), class_action(policy, server, now)
+def _wider(
+    policy: ProjectPolicy,
+    server: str,
+    was: EffectClass,
+    now: EffectClass,
+    *,
+    listings_only: bool = False,
+) -> list[str]:
+    """How a call's treatment widens from class ``was`` to ``now``, in words; from no call
+    at all with ``listings_only``, while the server awaits its classification."""
+    after = class_action(policy, server, now)
+    grants = list(MaxGrant)
+    if listings_only:
+        if after.action in _PASSES:
+            return [f"{now} passes without asking, where the server serves listings only"]
+        if after.action is Action.ESCALATE and grants.index(after.max_grant) >= grants.index(
+            MaxGrant.SESSION
+        ):
+            return [f"any grant of {now} on {server} (up to {after.max_grant}) would cover it"]
+        return []
+    before = class_action(policy, server, was)
     if after.action in _PASSES:
         if before.action not in _PASSES:
             return [f"{now} passes without asking, where {was} is {before.action}"]
@@ -398,7 +420,6 @@ def _wider(policy: ProjectPolicy, server: str, was: EffectClass, now: EffectClas
     if after.action is not Action.ESCALATE or before.action is not Action.ESCALATE:
         return []
     reasons: list[str] = []
-    grants = list(MaxGrant)
     if grants.index(after.max_grant) > grants.index(before.max_grant):
         reasons.append(f"grant ceiling {before.max_grant} -> {after.max_grant} ({was} -> {now})")
     if now != was and grants.index(after.max_grant) >= grants.index(MaxGrant.SESSION):

@@ -183,7 +183,7 @@ async def test_a_hints_draft_is_made_from_the_latest_listing_and_accepted_per_pr
     assert tools[SEARCH]["widening"]
     assert not tools[SAVE]["widening"]
     assert draft["model"] is None
-    assert "DRAFT from the server's own hints" in draft["yaml"]
+    assert "DRAFT from the reported listing's hints" in draft["yaml"]
     status, listed = await api.get("/v1/classifications/papers/drafts?project=p1")
     assert (status, [found["draft"] for found in listed]) == (200, [draft["draft"]])
     status, accepted = await api.accept(draft["draft"], draft["yaml"])

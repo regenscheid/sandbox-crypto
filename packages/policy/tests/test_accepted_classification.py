@@ -19,10 +19,11 @@ from sandbox_science.policy.classification import (
     catalog_names,
     revision_classification,
     server_classification,
+    widening_reasons,
 )
 from sandbox_science.policy.classify_draft import hints_draft
 from sandbox_science.policy.effects import ACCEPTED, EffectClass
-from sandbox_science.policy.evaluate import evaluate_mcp_message
+from sandbox_science.policy.evaluate import LISTING_METHODS, evaluate_mcp_message
 from sandbox_science.policy.mcp_answers import callable_tools
 from sandbox_science.policy.openshell import AgentMcpTarget, compile_agent_mcp, tool_admission
 
@@ -173,7 +174,9 @@ def test_a_hints_draft_proposes_read_only_where_a_hint_says_so() -> None:
         SEARCH: (EffectClass.READ, pin),
         SAVE: (EffectClass.UNCLASSIFIED, other),
     }
-    assert text.startswith("# SPDX-License-Identifier: MIT\n# DRAFT from the server's own hints")
+    assert text.startswith(
+        "# SPDX-License-Identifier: MIT\n# DRAFT from the reported listing's hints"
+    )
 
 
 def test_what_a_class_may_do_stays_the_policys() -> None:
@@ -198,3 +201,81 @@ def test_what_a_class_may_do_stays_the_policys() -> None:
     )
     with pytest.raises(PolicyLoadError):
         revision_classification(granted.encode(), "papers")
+
+
+CONTENT = (
+    ("prompts/get", {"name": "x"}),
+    ("resources/read", {"uri": "file:///x"}),
+    ("resources/subscribe", {"uri": "file:///x"}),
+    ("resources/unsubscribe", {"uri": "file:///x"}),
+    ("completion/complete", {"ref": {"type": "ref/prompt", "name": "x"}, "argument": {}}),
+    ("logging/setLevel", {"level": "info"}),
+)
+"""The methods that read or ask for content, which a server awaiting its classification
+admits none of."""
+
+
+def test_listings_only_admits_a_sessions_methods_and_the_listings_alone() -> None:
+    """MC-31, review L-3: while the server awaits its classification its endpoint admits
+    a session's methods and the listings, and the middleware decides the same, so that no
+    prompt, resource or completion of the server's, which a call would read, passes before
+    an admin accepts a classification; once one is in force, the protocol's methods pass as
+    for any server."""
+    loaded = parse_policy(policy())
+    compiled = compile_agent_mcp(loaded, TARGET, ceiling=OPEN)
+    (endpoint,) = compiled.policy.network_policies["mcp-papers"].endpoints
+    assert {rule.allow.method for rule in endpoint.rules or ()} == set(LISTING_METHODS)
+    accepted = revision_classification(revision({SEARCH: "read"}), "papers")
+    for method, params in CONTENT:
+        message = {"jsonrpc": "2.0", "id": 3, "method": method, "params": params}
+        denied = evaluate_mcp_message("papers", message, loaded, ceiling=OPEN)
+        assert denied.action is Action.DENY, method
+        passed = evaluate_mcp_message(
+            "papers", message, loaded, ceiling=OPEN, classification=accepted
+        )
+        assert passed.action is Action.ALLOW, method
+    for method in sorted(LISTING_METHODS - {"initialize"}):
+        message = {"jsonrpc": "2.0", "method": method, "params": {}}
+        if not method.startswith("notifications/"):
+            message["id"] = 4
+        assert evaluate_mcp_message("papers", message, loaded, ceiling=OPEN).action is (
+            Action.ALLOW
+        ), method
+
+
+@pytest.mark.parametrize(
+    "effects",
+    [
+        "",
+        "  effects:\n    unclassified: {action: alert}\n",
+        "  effects:\n    unclassified: {action: allow}\n",
+    ],
+)
+def test_a_draft_widens_whatever_it_lets_through_a_listings_only_server(effects: str) -> None:
+    """Review L-1: the widenings of a draft for a server awaiting its classification are
+    counted from what is in force, every call denied, not from no classification at all:
+    whatever the policy's ``effects`` make of ``unclassified``, a tool the draft lets pass
+    unasked is a widening, and so is one whose escalation a session's or the project's grant
+    may answer; one that asks once, or stays denied, is not."""
+    loaded = parse_policy(policy(effects=effects))
+    text, _ = hints_draft(
+        "papers",
+        [
+            (SEARCH, hashlib.sha256(b"search").hexdigest(), "read"),
+            (SAVE, hashlib.sha256(b"save").hexdigest(), "unclassified"),
+        ],
+    )
+    proposed = revision_classification(text.encode(), "papers")
+    found = widening_reasons(loaded.policy, "papers", None, proposed, {})
+    assert found[SEARCH] == ["read passes without asking, where the server serves listings only"]
+    if "allow" in effects or "alert" in effects:
+        assert found[SAVE] == [
+            "unclassified passes without asking, where the server serves listings only"
+        ]
+    else:
+        assert SAVE not in found  # it asks, once each call: no grant answers it
+    granted = revision_classification(
+        revision({SEARCH: "read", SAVE: "write"}), "papers"
+    )  # a write's grant may reach the project
+    wider = widening_reasons(loaded.policy, "papers", None, granted, {})
+    assert wider[SAVE] == ["any grant of write on papers (up to project) would cover it"]
