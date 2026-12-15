@@ -279,12 +279,16 @@ owners and control follow them, in place of `[mcp_direct]`, which is the first f
   for the ceiling, the slots and an unattached provider, what to change. It adds `max`, the operator's bound. The
   entry names `classification: accepted`. A server awaiting its classification is
   `not_in_policy` there with its reason and its canary, and the workspace's check lists it.
-  When a registration holds a server it left out awaiting its policy or the ceiling,
-  served or for listings only, control records the operator's approval it observed as
-  an event `approved` of the way `owner` on the assignment, with the policy revision, once,
-  after an event `awaiting` when it first saw the server wait, and logs `managed approval
-  observed: …`; the latest of them decides, so polls and restarts write nothing again, and
-  an approval made while control was down is recorded at its first read.
+  Control records what it sees of each assigned server as events of the way `owner` on
+  the assignment: `awaiting` (its policy or the ceiling), then `approved` when a later
+  registration holds it, served or for listings only, after the operator's change (the
+  ceiling's, or another policy revision than the one it awaited under), else `held`; and
+  `listed` and `served` as it starts and stops being held for listings only, which keep
+  it from runs while its project's registration is missing. Each approval is logged
+  `managed approval observed: …`; the latest observation decides, so polls and restarts
+  write nothing again, an approval made while control was down is recorded at its first
+  read, and at most eight observations of one assignment are written an hour
+  ([M4 as built](specs/managed-connectors-and-skills.md#m4-as-built)).
 - `sandbox-science-harness managed … --state-dir <state_dir>/control` lists, shows and
   changes the records, each change at the revision read (`--expected`) and attributed to
   `cli:<login name>`; `managed events` lists them. A record a file owns is read-only to the
@@ -335,15 +339,21 @@ tools:
 - **A server added through the managed records** has no checked-in file: its policy entry
   says `classification: accepted` ([managed connectors](specs/managed-connectors-and-skills.md),
   MC-31 to MC-33), so only the project's accepted revision classifies it. While the
-  project has none it serves listings only: its fence admits the listing methods and no
-  tool name, whatever its tool rules say; the middleware denies every call of it and
-  passes its listings whole; its connector lists it for the canaries and the user's check
-  and reports the listing to the worker (`report_mcp_listing`), and no run is offered it
-  (`awaiting_classification`). An admin then has the worker draft a classification from
-  that listing's hints alone (`POST /v1/classifications/{server}/drafts`, through the
-  workspace's admin route; each tool pinned by its reported digest, `read` where its hint
-  is, else `unclassified`, no model asked), edits it and accepts it for the project as any
-  draft; each project's acceptance is its own. OpenShell 0.1.12's `policy lint` takes a
+  project has none it serves listings only: its fence admits a session's methods and the
+  listings (`initialize`, `ping`, `notifications/*`, `tools/list`, `resources/list`,
+  `resources/templates/list`, `prompts/list`) and no tool name, whatever its tool rules
+  say, and the middleware denies every other method, `tools/call`, `prompts/get`,
+  `resources/read` and `completion/complete` among them, and passes its listings whole;
+  its connector lists it for the canaries and the user's check and reports the listing to
+  the worker (`report_mcp_listing`); no run is offered it, the hub relays no run's request
+  for it and its client makes none (`awaiting_classification`). An admin then has the
+  worker draft a classification from the hints of the latest listing a check or a canary
+  reported under the project's policy revision in force (`POST
+  /v1/classifications/{server}/drafts`, through the workspace's admin route; each tool
+  pinned by its reported digest, `read` where its hint is, else `unclassified`, no model
+  asked; the draft names that listing and who asked), edits it and accepts it for the
+  project as any draft, while the policy still classifies the server `accepted`; each
+  project's acceptance is its own, and names its user. OpenShell 0.1.12's `policy lint` takes a
   `protocol: mcp` endpoint that admits no tool name (checked offline on 2026-12-15); the
   proxy's behaviour with one is lane M8's lab. A draft by a model from the app is not
   built: `classify-draft` below remains the model's way.
