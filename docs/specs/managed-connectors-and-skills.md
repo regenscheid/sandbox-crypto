@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: MIT -->
 # Managed connectors and skills: servers, sources, projects and pins from the app, a CLI or a file
 
-Status: Decided by the owner on 2026-12-15 ("accept the defaults and build it"), with the open questions below as proposed; being built, lanes M1 to M8. Lane M1 is built ([as built](#m1-as-built)): the records, their operations, events and states, the harness CLI with `apply`, and the migration from the configurations; nothing reads the records to serve a run until M2. Lane M5 is built ([as built](#m5-as-built)): the helper policy, fetches and fetch sandboxes, the check of a fetch's result, the pass's budget, the license line, pin and unpin; a Kubernetes site does not render the fetch sandboxes' settings yet. It answers the owner's request of
+Status: Decided by the owner on 2026-12-15 ("accept the defaults and build it"), with the open questions below as proposed; being built, lanes M1 to M8. Lane M1 is built ([as built](#m1-as-built)): the records, their operations, events and states, the harness CLI with `apply`, and the migration from the configurations; nothing reads the records to serve a run until M2. Lane M5 is built ([as built](#m5-as-built)): the helper policy, fetches and fetch sandboxes, rendered by a site's `[fetches]`, the check of a fetch's result, the pass's budget, the license line, pin and unpin; the fetch sandboxes have not run on a cluster (M8). It answers the owner's request of
 2026-12-14 and 2026-12-15 for "a coherent interface for adding connectors and skills,
 globally and per-project", where "the servers and sources [are] addable from the app, too".
 It carries four owner decisions of 2026-12-15, marked where they apply: the app adds and
@@ -975,13 +975,21 @@ the limits.
   the result is posted to control (`POST /managed/fetches/{id}/result`). A record whose
   deletion is not confirmed stays, and every poll deletes recorded sandboxes before it makes
   another, so fetches wait behind one. Fetches are made one at a time. An unrecorded
-  `ss-fetch-` sandbox is not swept, since the record is written before the create. **Not
-  built:** the site generator renders no `fetches` settings, no fetches' claim, no
-  `ss-helpers` in the manager's worker client's projects, and no first helper policy from
-  `[skills] source_hosts`, so a Kubernetes deployment's fetches stay asked until a later
-  change does; that OpenShell admits the labels, the claim and the narrowed policy, and that
-  the middleware decides a fetch sandbox's upload-pack by its `ss-helpers` binding, are
-  lab checks (F15).
+  `ss-fetch-` sandbox is not swept, since the record is written before the create. That
+  OpenShell admits the labels, the claim and the narrowed policy under Kata, that the
+  profile's image runs the fetch program, and that the middleware decides a fetch sandbox's
+  upload-pack by its `ss-helpers` binding, are lab checks (F15).
+- **A site** ([bundle](../KUBERNETES-BUNDLE.md#fetch-sandboxes-opt-in)): the bundle's
+  `[fetches]` (a site profile, whose image needs git and Python, and optional requests and
+  limits) needs `[connectors]`, beside which the manager's worker client binds no runtime
+  sandbox. The bundle renders one fetch claim, `<name>-fetch-<10 hex>`, in the sandbox
+  namespace with the anchors' size, class and workspace labels; `site` gives the manager its
+  `fetches` (the profile's image, Kata class and node labels with the fetches' sizes, the
+  claim, the ceiling and targets its Secret holds with connectors), puts `ss-helpers` in its
+  worker client's projects, and writes `bootstrap/helpers.yaml` from `[skills]
+  source_hosts` (git upload-pack to those hosts on 443; no rule without hosts, which a
+  notice says), with the README's `policy add --helpers` command that stores it. `[mcp_direct]
+  auth_hosts` (M7) is not read yet. A site without `[fetches]` renders as before.
 - **The check** (`orchestrator/skills/objects.py`, MC-37): the result is a JSON header
   (version, object format, commit, default branch, tag) and objects in `cat-file --batch`
   form. Every object's ID is computed (SHA-1 or SHA-256) and must be the ID it is sent
