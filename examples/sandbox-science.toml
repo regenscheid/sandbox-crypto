@@ -101,6 +101,7 @@ static = "../web/workspace/dist"
 # [skills]
 # embedding_model = "sandbox-embedding"
 # metadata_model = "sandbox-orchestrator"
+# source_hosts = ["github.com"]   # hosts managed skill sources are fetched from
 #
 # [skills.packs.crypto]
 # git = "https://github.com/regenscheid/crypto-analysis-skills"

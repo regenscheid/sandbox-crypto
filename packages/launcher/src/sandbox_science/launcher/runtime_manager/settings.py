@@ -303,6 +303,40 @@ def connector_driver_config(connectors: ManagerConnectors, project: str, claim: 
     return json.dumps(document, sort_keys=True, separators=(",", ":"))
 
 
+class ManagerFetches(Contract):
+    """Fetch sandboxes for the managed skill sources (docs/specs/managed-connectors-and-
+    skills.md, MC-36): the image git runs in and its Python, their Kata placement, the
+    claim each mounts read-only under ``/sandbox`` so that OpenShell makes it no workspace
+    claim of its own, and the pool ceiling and targets the helper policy is compiled
+    under (MC-35)."""
+
+    image: str = Field(pattern=r"^[^\s@]{1,400}@sha256:[0-9a-f]{64}$")
+    python: str = Field(default="/opt/sandbox-science/bin/python", min_length=1, max_length=4096)
+    placement: KubernetesProfile
+    claim: str = Field(pattern=r"^[a-z0-9](?:[a-z0-9-]{0,251}[a-z0-9])?$")
+    ceiling_file: Path
+    targets_file: Path
+
+    @field_validator("placement")
+    @classmethod
+    def _kata(cls, profile: KubernetesProfile) -> KubernetesProfile:
+        if profile.runtime_class_name is None or not _KATA.fullmatch(profile.runtime_class_name):
+            raise ValueError("fetch sandboxes run only under a Kata RuntimeClass (tier 3)")
+        return profile
+
+    def driver_config(self) -> str:
+        """Every fetch sandbox's driver config: the Kata placement, and the claim mounted
+        read-only at ``ANCHOR_PATH``, as a connector's anchor is."""
+        document = json.loads(self.placement.driver_json(Resources()))
+        kubernetes = document["kubernetes"]
+        kubernetes["containers"]["agent"]["volume_mounts"] = [
+            {"name": ANCHOR_VOLUME, "mount_path": ANCHOR_PATH, "read_only": True}
+        ]
+        claim = {"claim_name": self.claim, "read_only": True}
+        kubernetes["volumes"] = [{"name": ANCHOR_VOLUME, "persistent_volume_claim": claim}]
+        return json.dumps(document, sort_keys=True, separators=(",", ":"))
+
+
 class ControlModels(BaseModel):
     """The non-secret model part of ``control.json``; its other keys are ignored, so the
     copy may be the whole file."""
@@ -390,6 +424,9 @@ class RuntimeManagerSettings(Contract):
     """Connector sandboxes, one for each project that gets connectors, in place of ``mcp``:
     the runtime's sandbox then has no MCP egress, provider, project label or binding (CS-8).
     Needs ``worker``, which binds each connector sandbox and reads its fence inputs."""
+    fetches: ManagerFetches | None = None
+    """Fetch sandboxes for the managed skill sources (MC-36): needs ``worker``, which binds
+    each to the helper policy."""
     volumes: ManagerVolumes | None = None
     """When given, the manager deletes its runtime's old workspace volumes and checks room
     before each create (``volumes``); without it, it uses no Kubernetes API."""
@@ -421,6 +458,8 @@ class RuntimeManagerSettings(Contract):
             raise ValueError("connector sandboxes need the worker link that binds them")
         if self.connectors is not None and self.mcp is not None:
             raise ValueError("connector sandboxes replace the direct path: name one")
+        if self.fetches is not None and self.worker is None:
+            raise ValueError("fetch sandboxes need the worker link that binds them")
         return self
 
     @model_validator(mode="after")

@@ -25,6 +25,7 @@ static = "web/workspace/dist"
 [skills]
 embedding_model = "embed"   # optional: the gateway's embedding alias
 metadata_model = "main"     # optional: the alias of the import's pass over the catalog
+source_hosts = ["github.com"]   # optional: hosts managed skill sources are fetched from
 
 [skills.packs.crypto]
 git = "https://github.com/OWNER/REPO"   # or archive = "pack.tar.gz"
@@ -371,6 +372,13 @@ class SkillsConfig(_Strict):
     pass_env: tuple[Variable, ...] = ()
     """Environment variables the import's git gets besides the usual few and the run
     service's ``pass_env``, such as ``SSH_AUTH_SOCK`` for an ssh URL."""
+    source_hosts: tuple[
+        Annotated[str, StringConstraints(pattern=r"^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$")],
+        ...,
+    ] = Field(default=(), max_length=64)
+    """The hosts a managed skill source may be fetched from, with the user's git: the
+    host's helper policy (docs/specs/managed-connectors-and-skills.md, MC-35); ``up`` is
+    its approval. None by default: every managed source waits for its host."""
 
     @field_validator("packs")
     @classmethod

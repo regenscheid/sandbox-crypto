@@ -50,6 +50,7 @@ from sandbox_science.contracts.clock import wait_or_sleep
 
 from . import (
     connectors,
+    fetches,
     instance,
     managed_file,
     mcp,
@@ -343,12 +344,14 @@ async def _watch(
         if owner is not None
         else None
     )
+    fetching = asyncio.ensure_future(fetches.keep(config, layout, supervisor))
     try:
         return await _supervised(config, layout, supervisor, replacing)
     finally:
-        if keeping is not None:
-            keeping.cancel()
-            await asyncio.gather(keeping, return_exceptions=True)
+        for task in (keeping, fetching):
+            if task is not None:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
 
 
 async def _kept(
