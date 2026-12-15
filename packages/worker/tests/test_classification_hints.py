@@ -15,6 +15,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
+import pytest
 import pytest_asyncio
 from aiohttp.test_utils import TestClient
 
@@ -179,7 +180,8 @@ async def test_a_hints_draft_is_made_from_the_latest_listing_and_accepted_per_pr
     assert set(tools) == {SEARCH, SAVE}
     assert (tools[SEARCH]["effect"], tools[SEARCH]["sha256"]) == ("read", PINS[SEARCH])
     assert (tools[SAVE]["effect"], tools[SAVE]["sha256"]) == ("unclassified", PINS[SAVE])
-    assert tools[SEARCH]["widening"] and not tools[SAVE]["widening"]
+    assert tools[SEARCH]["widening"]
+    assert not tools[SAVE]["widening"]
     assert draft["model"] is None
     assert "DRAFT from the server's own hints" in draft["yaml"]
     status, listed = await api.get("/v1/classifications/papers/drafts?project=p1")
@@ -254,9 +256,6 @@ async def test_the_workspaces_worker_client_asks_for_a_hints_draft(api: Api) -> 
         draft = await worker.make_classification_draft("p1", "papers")
         assert {tool.name for tool in draft.tools} == {SEARCH, SAVE}
     async with WorkerClient(url, TOKENS["harness"]) as other:
-        try:
+        with pytest.raises(WorkerAPIError) as refused:
             await other.make_classification_draft("p1", "papers")
-        except WorkerAPIError as refused:
-            assert refused.status == 403
-        else:
-            raise AssertionError("a client that is no operator drafted")
+    assert refused.value.status == 403
