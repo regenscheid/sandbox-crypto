@@ -777,6 +777,57 @@ async def test_an_outage_whose_resume_is_refused_for_good_leaves_its_input_to_th
         await service.close()
 
 
+@pytest.mark.parametrize("action", ["send_again", "discard"])
+async def test_a_message_settled_from_research_resume_leaves_is_not_asked_again(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch, action: str
+) -> None:
+    """H1 of the review, end to end: m-1's research is not what the session's Resume
+    continues next, since a newer tree failed too, so m-1 offers Send again and Discard,
+    either of which stops that research. Sent again, a fresh run answers it once; the
+    newer tree's Resume answers m-2; and no research is left whose Resume would give m-1
+    to the model again."""
+
+    async def nothing(self: RunService) -> None:
+        return None
+
+    # The user's steps alone: automatic recovery would take the newest tree by itself.
+    monkeypatch.setattr(RunService, "auto_recovery_tick", nothing)
+    post(harness, "m-1", "The original question.")
+    script = [Reply(status=500), Reply(status=500)]  # m-1's run fails, then m-2's
+    if action == "send_again":
+        script.append(Reply("Answered the original question."))
+    script.append(Reply("Answered the second question."))  # the newer tree's Resume
+    async with serving(harness, *script, serve=False) as service:
+        for message_id, text in (("m-1", None), ("m-2", "A second question.")):
+            if text is not None:
+                post(harness, message_id, text)
+            await ran(service)
+            await service.tick()  # lets the failed run go, and holds what it was offered
+            service.waiting_until.clear()  # its failure backoff passes
+        older, newer = names(harness)
+        releases = {m.message_id: m.release for m in runs(harness).messages(PROJECT, SESSION)}
+        assert releases == {"m-1": "stops_research", "m-2": "tree_resume"}
+        getattr(runs(harness), action)(PROJECT, SESSION, "m-1")
+        works = WorkRecords(service.stores.projects.control)
+        assert works.get(PROJECT, SESSION, older).state == "stopped"
+        if action == "send_again":
+            await ran(service)  # a fresh run, for m-1 alone
+            assert states(harness) == {"m-1": "delivered", "m-2": "held"}
+        assert works.request(PROJECT, SESSION) is not None  # the newer tree's Resume
+
+        async def resumed() -> bool:
+            await service.tick()
+            return not service.active and not works.queued()
+
+        await eventually(resumed, timeout=60)
+        assert works.get(PROJECT, SESSION, newer).state == "completed"
+        assert works.request(PROJECT, SESSION) is None  # nothing left to resume
+        expected = {"send_again": "delivered", "discard": "refused"}[action]
+        assert states(harness) == {"m-1": expected, "m-2": "delivered"}
+        assert len(harness.gateway.main) == len(script)
+        await service.close()
+
+
 async def stopped_first_run(service: RunService, gate: Gate) -> None:
     """The first run waits in its model call, and the user's Stop ends it there."""
     await service.tick()
