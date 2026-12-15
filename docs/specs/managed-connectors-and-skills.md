@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: MIT -->
 # Managed connectors and skills: servers, sources, projects and pins from the app, a CLI or a file
 
-Status: Decided by the owner on 2026-12-15 ("accept the defaults and build it"), with the open questions below as proposed; being built, lanes M1 to M8. Lane M1 is built ([as built](#m1-as-built)): the records, their operations, events and states, the harness CLI with `apply`, and the migration from the configurations. Lane M2 is built ([as built](#m2-as-built)): control and the owners of connector sandboxes follow the records, within the deployment's projects, with the reasons in control's status and anchor slots. Lane M5 is built ([as built](#m5-as-built)): the helper policy, fetches and fetch sandboxes, rendered by a site's `[fetches]`, the check of a fetch's result, the pass's budget, the license line, pin and unpin; the fetch sandboxes have not run on a cluster (M8). It answers the owner's request of
+Status: Decided by the owner on 2026-12-15 ("accept the defaults and build it"), with the open questions below as proposed; being built, lanes M1 to M8. Lane M1 is built ([as built](#m1-as-built)): the records, their operations, events and states, the harness CLI with `apply`, and the migration from the configurations. Lane M2 is built ([as built](#m2-as-built)): control and the owners of connector sandboxes follow the records, within the deployment's projects, with the reasons in control's status and anchor slots. Lane M5 is built ([as built](#m5-as-built)): the helper policy, fetches and fetch sandboxes, rendered by a site's `[fetches]`, the check of a fetch's result, the pass's budget, the license line, pin and unpin; the fetch sandboxes have not run on a cluster (M8). Lane M4 is built ([as built](#m4-as-built)): `classification: accepted`, servers awaiting their classification held for listings only, drafts from a listing's hints and their acceptance per project, and the operator's approvals control observes as events; a draft by a model from the app is not built. It answers the owner's request of
 2026-12-14 and 2026-12-15 for "a coherent interface for adding connectors and skills,
 globally and per-project", where "the servers and sources [are] addable from the app, too".
 It carries four owner decisions of 2026-12-15, marked where they apply: the app adds and
@@ -1040,7 +1040,8 @@ F8, with the fake OpenShell CLI, under these limits.
   ceiling, and of no other reason; not an event in the store, since `managed_events` admits
   only the ways `app`, `cli`, `file` and `migration`, and an event of control's needs a
   migration that widens it, left for a later lane, which plugs in at the hub's `approved`
-  seam. A control restart between the two registrations says nothing.
+  seam. A control restart between the two registrations says nothing. (Lane M4 made it an
+  event of the way `owner`, kept across restarts: [M4 as built](#m4-as-built).)
 - **The records take only what the policy does** (MC-16): a server's name of at most 56
   characters, so that `ss-mcp-<name>` is a provider's; credential headers of letters,
   digits and `-`, never two that differ only in case (one name to HTTP, which a connector
@@ -1264,6 +1265,100 @@ the limits.
   source cannot be unpinned.
 - **The CLI**: `managed fetch SOURCE [--ref REF | --cancel]`, `fetches [--source S]`, `pin
   PROJECT SOURCE [REVISION]`, `unpin PROJECT SOURCE`, and the host's `fetch-owner`.
+
+### M4 as built
+
+Built on 2026-12-15: MC-31 to MC-33, fixture F9, and the observed approval of MC-43 as an
+event, under these limits.
+
+- **`classification: accepted`** (MC-32; `policy/effects.py`, `policy/classification.py`):
+  a policy entry may name `accepted` in place of a checked-in classification, a name no
+  catalog directory takes. Only the project's accepted revision classifies such a server;
+  while the project has none, it **awaits its classification** (`awaiting_classification`)
+  and serves listings only (MC-31), in three places: the fence compiles its endpoint with
+  the discovery methods and no tool name, whatever its tool rules say
+  (`policy/openshell.py`); the policy middleware's decision denies every `tools/call` of
+  it before its tool rules, `classify` entries or hints are read (`policy/evaluate.py`),
+  so a read hint passes nothing; and the middleware's rewrite passes its listing pages
+  whole (`policy/mcp_answers.py`), so that its client reports every tool for the draft,
+  while the client shows none, its fence admitting none. MC-16's entry
+  (`managed/connectors.entry`) now names `classification: accepted`; a server whose entry
+  names a checked-in classification is unchanged.
+- **The check MC-31 asks for:** OpenShell 0.1.12's `openshell policy lint` takes, offline,
+  a compiled policy whose `protocol: mcp` endpoint admits the discovery methods and no
+  tool name, as it takes one that admits a tool, and refuses an unknown field in the same
+  rules; so the server is held, not left out. Whether the proxy, the middleware's listing
+  read and a real server behave so with it is lane M8's lab, as is everything on real
+  OpenShell.
+- **Held for listings only** (`launcher/direct_mcp.py`; both owners otherwise unchanged):
+  the compile keeps a server awaiting its classification among a connector's servers,
+  with an empty tool admission, and gives it the reason `awaiting_classification` beside,
+  where a server whose rules admit no tool is still `not_in_policy`. Both owners register
+  it as they register any server they hold, so a registration names it both among the
+  servers and as left out, which the hub's registration and control's token issue take
+  for that reason alone (`contracts.managed_connectors.listed_apart`) and refuse for any
+  other. Control's canaries and the user's check (`POST /mcp-check`) list it through the
+  project's connector, and the listing is reported to the worker as any is
+  (`report_mcp_listing`); no run is offered it (`ConnectorRegistration.served`), its runs
+  told `{"offered": false, "reason": "awaiting_classification"}` when no other server is
+  served. Control's status keeps it `not_in_policy`, with the reason, its canary and no
+  approval, since the next step is an admin's; the workspace's check and canary view take
+  that reason (`ServerState.listed`). On the direct path (one project, without connector
+  sandboxes) the server is offered with no tool, its fence admitting none. A revision in
+  force that cannot be read, or does not compile, leaves the fence admitting none as well
+  (there is no checked-in file to fall back on), and the status says
+  `awaiting_classification` beside the owner's warning; the middleware refuses the
+  server's calls, and listings, while the binding cannot be read.
+- **Drafts from hints** (MC-32): the worker's `POST /v1/classifications/{server}/drafts`
+  (`DraftRequest`, `{"project", "source": "hints"}`, operator client) drafts from the
+  latest listing the project's client reported (`listing_reports`): each tool pinned by
+  its reported digest, `read` where its hint is and `unclassified` for any other hint, a
+  `write` hint included; a tool outside the server's `tool_prefix`, or named as no
+  classification can hold, is left out; no model is asked (`classify_draft.hints_draft`).
+  It is stored as `classify-draft --project` stores a draft, with no model named, at most
+  1,024 tools, and refused for a server its policy does not classify `accepted`, one with
+  the catalog's or none (`conflict`), or with no listing reported (`not_found`). The workspace relays an admin's request
+  (`POST …/mcp-services/{server}/classification/drafts`, `{"source": "hints"}`,
+  `require_admin`, MC-42) and answers the draft with its project. Its widenings are
+  computed with no hint for the current state, so every tool the draft lets pass
+  unasked, or gives a wider grant ceiling, is marked.
+- **Acceptance per project** is CL-3's, unchanged: the edited draft must name only the
+  draft's tools with the draft's pins (with no classification in force and no drift, the
+  server's tools are known from that listing alone), and each project's acceptance is its
+  own revision, with its own widenings. Once it is in force, the owner's next poll
+  replaces the connector, whose fence admits the classified tools, and its registration
+  serves the server. "Accept for every project the server is assigned to" is one such
+  acceptance per project, which the app's page (M6) makes; no route takes several
+  projects at once.
+- **What a class may do stays the operator's** (MC-33): a revision names classes only (the
+  strict dialect refuses any other key), and the policy's `effects`, grant ceilings,
+  `browser_automation` and `lockdown.mcp` decide each class, as for any server.
+- **The observed approval** (MC-43; `managed/approvals.py`): control's hub hands each
+  changed registration it reads to `Observations`, which records, on a thread of its own,
+  events of the way `owner` (actor `control`) on the assignment: `awaiting`, with the
+  reason and the policy revision compared, when it first sees the server left out
+  awaiting its policy or the ceiling; and `approved`, with the reason before and the
+  policy revision, when a later registration holds it, served or for listings only. A
+  policy approved into `awaiting_classification` is the operator's approval; an admin's
+  acceptance after it is not, and is the worker's `mcp-classification-accepted`. The
+  latest observation of the assignment decides, so polls and control's restarts write
+  nothing again, and an approval made while control was down is recorded at its first
+  read. Each approval is also the log line `managed approval observed: …`; neither is a
+  `managed change:` line, and neither moves the records' revision the owners follow. No
+  operation may be made as the way `owner` (`policy_denied`), and none has an undo.
+  **Version 100's own definition** now admits `owner` in `managed_events.way`, since
+  versions 100 and 101 are unreleased: there is no migration of the lane's own. A store
+  made at version 100 before this change keeps the old check and refuses these events,
+  which control logs at error, going on.
+- **Not built:** a draft by the drafting model from the app (MC-32's second way). Control
+  makes model calls only within a run's attempt (`HostLoops.model_capability`), as lane M5
+  found for a fetch's pass, and the tools' descriptions and schemas a model drafts from
+  reach no trusted component (a reported listing carries names, digests and hints); the
+  two are a lane of their own. `sandbox-science-harness classify-draft --project` remains
+  the model's way, from a listing the operator takes. The app's pages (Classify, the
+  reason shown) are M6's: until then the workspace's service list shows such a server
+  `not_in_policy`. Nothing here has run on real OpenShell or a cluster (M8). The lane's
+  product code came to about 560 lines added and 100 removed.
 
 ## Open questions
 
