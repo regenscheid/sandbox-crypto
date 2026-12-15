@@ -931,3 +931,46 @@ def test_an_owner_attaches_the_registrars_provider_of_each_server_and_no_other(
     assert unattached.left_out == {"keys": "provider_not_attached"}
     another = compiled("ss-mcp-adopted", ("ss-mcp-adopted", *attachable(managed, "lattice", ())))
     assert another.left_out == {"keys": "awaiting_policy"}
+
+
+OAUTH = """apiVersion: sandbox-science/v0alpha1
+kind: ProjectPolicy
+metadata: {name: lattice}
+mcp:
+  servers:
+    keys:
+      url: https://keys.example.invalid/mcp
+      revision: "2025-11-25"
+      auth: {mode: oauth, registration: dcr, refresh: gateway, provider: ss-mcp-keys}
+      tools: {allow: ["*"]}
+"""
+
+
+def test_an_oauth_entry_approves_the_access_token_in_authorization_alone(tmp_path: Path) -> None:
+    """MC-16, MC-56: a connected oauth server's record sends its provider's access token as
+    a bearer token in ``Authorization``; its policy entry, ``mode: oauth`` with the server's
+    own provider, approves that and nothing else."""
+    from sandbox_science.policy import parse_policy
+
+    site = direct_files(tmp_path)
+
+    def compiled(credentials: dict[str, str]) -> direct_mcp.DirectEgress:
+        return direct_mcp.compile_connector_egress(
+            policy=parse_policy(OAUTH),
+            ceiling=site / "pool-ceiling.yaml",
+            targets=site / "targets.yaml",
+            project="lattice",
+            servers={"keys": McpDirectServer(credentials=credentials, scheme="Bearer")},
+            python="/opt/sandbox-science/bin/python",
+            providers={"keys": {"ss-mcp-keys"}},
+            attachable=("ss-mcp-keys",),
+        )
+
+    served = compiled({"Authorization": "OAUTH_ACCESS_TOKEN"})
+    assert (list(served.servers), served.left_out, served.providers) == (
+        ["keys"], {}, ("ss-mcp-keys",),
+    )  # fmt: skip
+    assert served.servers["keys"]["scheme"] == "Bearer"
+    for credentials in ({"Authorization": "OTHER_KEY"}, {"X-Token": "OAUTH_ACCESS_TOKEN"}):
+        moved = compiled(credentials)
+        assert (moved.servers, moved.left_out) == ({}, {"keys": "awaiting_policy"}), credentials

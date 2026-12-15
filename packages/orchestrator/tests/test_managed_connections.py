@@ -99,7 +99,7 @@ class Store:
         (job,) = managed.jobs(self.records).exchange  # as the registrar asks it
         attempt = made.shown.connection.attempt
         assert job.attempt == attempt
-        said = Exchanged(attempt=attempt, outcome="connected", scopes=scopes, expires_at=10**13)
+        said = Exchanged(attempt=job.attempt, outcome="connected", scopes=scopes, expires_at=10**13)
         return managed.report(self.records, "notes", said)
 
     def rows(self, table: str) -> list[sqlite3.Row]:

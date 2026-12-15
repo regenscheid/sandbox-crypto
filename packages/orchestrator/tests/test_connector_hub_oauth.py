@@ -10,7 +10,6 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import dataclass, field
-from functools import partial
 from pathlib import Path
 from typing import Any, cast
 from urllib.parse import parse_qs, urlsplit
@@ -30,6 +29,7 @@ from sandbox_science.orchestrator.confinement.connector_hub import CONNECTOR_CAL
 from sandbox_science.orchestrator.confinement.wire import McpAnswer, McpFailure, payload
 from sandbox_science.orchestrator.connectors import ConnectorError, Connectors
 from sandbox_science.orchestrator.managed import Actor, Server, connections
+from sandbox_science.orchestrator.mcp_direct import DirectClient
 from sandbox_science.policy.openshell import ToolAdmission
 from sandbox_science.testing import eventually
 
@@ -220,7 +220,11 @@ async def test_a_call_refused_for_a_scope_is_scope_needed_until_a_reconnect_gran
     server = TestServer(app, host="127.0.0.1")
     await server.start_server()
     store = connected_store(tmp_path)
-    control.hub.trouble = partial(connections.trouble, store.control)
+
+    def trouble(project: str, server: str, kind: str, scopes: tuple[str, ...]) -> None:
+        connections.trouble(store.control, project, server, cast(Any, kind), scopes)
+
+    control.hub.trouble = trouble
     crypto = await control.connect("crypto")
     settings = DirectSettings(
         project="crypto",
@@ -310,3 +314,65 @@ def connected_store(tmp_path: Path) -> Any:
     _, query = store.attempt()
     store.called_back(query, ("notes:read",))
     return store
+
+
+@pytest.mark.parametrize(
+    ("status", "headers", "body", "kind"),
+    [
+        (401, {"WWW-Authenticate": 'Bearer error="invalid_token"'}, {}, "unauthorized"),
+        (
+            403,
+            {"WWW-Authenticate": 'Bearer error="insufficient_scope", scope="a b"'},
+            {},
+            "insufficient_scope",
+        ),
+        # OpenShell's own refusal names no challenge: it is the platform's word, as before.
+        (403, {}, {"error": "policy_denied", "detail": "x"}, "policy_denied"),
+    ],
+)
+async def test_a_refused_token_fails_the_call_once_as_the_servers_word(
+    monkeypatch: pytest.MonkeyPatch,
+    status: int,
+    headers: dict[str, str],
+    body: dict[str, str],
+    kind: str,
+) -> None:
+    """MC-58: a 401, or a 403 whose challenge says ``insufficient_scope``, is the server's
+    refusal of the token, which made no call: not retried, and not an unknown effect."""
+    monkeypatch.setenv(ACCESS_KEY, f"openshell:resolve:env:v1:{ACCESS_KEY}")
+    seen: list[str] = []
+
+    async def handle(request: web.Request) -> web.Response:
+        message = json.loads(await request.text())
+        if message.get("method") == "initialize":
+            result = {"protocolVersion": "2025-11-25", "capabilities": {}}
+            return web.json_response({"jsonrpc": "2.0", "id": message["id"], "result": result})
+        if "id" not in message:
+            return web.Response(status=202)
+        seen.append(message["method"])
+        return web.json_response(body, status=status, headers=headers)
+
+    app = web.Application()
+    app.router.add_post("/mcp", handle)
+    server = TestServer(app, host="127.0.0.1")
+    await server.start_server()
+    servers = {
+        SERVER: DirectServerSettings(
+            url=str(server.make_url("/mcp")),
+            credentials={"Authorization": ACCESS_KEY},
+            scheme="Bearer",
+        ).server()
+    }
+    client = DirectClient(servers, project="crypto")
+    try:
+        with pytest.raises(ConnectorError) as refused:
+            await client.request(
+                SERVER, "tools/call", {"name": "write_note", "arguments": {}}, session="s-1"
+            )
+    finally:
+        await client.close()
+        await server.close()
+    assert refused.value.kind == kind
+    assert seen == ["tools/call"]
+    if kind == "insufficient_scope":
+        assert refused.value.data == {"scopes": ["a", "b"]}

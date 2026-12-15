@@ -21,11 +21,13 @@ server through a test proxy, and the fake OpenShell CLI for the gateway:
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import json
 import logging
 import sqlite3
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -37,6 +39,8 @@ from sandbox_science.contracts.sealing import CredentialReport
 from sandbox_science.launcher.mcp import OpenShell
 from sandbox_science.launcher.oauth_registrar import OAuthRegistrar
 from sandbox_science.launcher.registrar import Registrar, make_key
+from sandbox_science.launcher.runtime_manager.auth import AuthSandboxes
+from sandbox_science.launcher.runtime_manager.settings import RuntimeManagerSettings
 from sandbox_science.launcher.state import private_dir
 from sandbox_science.orchestrator.control import ControlError, ControlStore
 from sandbox_science.orchestrator.control.store import store_path
@@ -55,6 +59,8 @@ from sandbox_science.testing.oauth import (
 )
 
 from .conftest import openshell_stand_in
+from .manager_support import KATA, settings_document
+from .test_runtime_manager_fetches import TARGETS, Worker, _reader
 
 pytestmark = pytest.mark.slow
 
@@ -93,8 +99,8 @@ class Deployment:
     def connections(self) -> Any:
         return managed.jobs(self.records)
 
-    def connection_report(self, server: str, said: Any) -> None:
-        managed.report(self.records, server, said)
+    def connection_report(self, server: str, report: Any) -> None:
+        managed.report(self.records, server, report)
 
     def calls(self, server: str, asked: CallsAsked) -> CallsAnswer:
         self.paused.append((server, asked))
@@ -535,3 +541,104 @@ async def test_a_401_has_the_token_rotated_once_and_a_failed_rotation_is_reconne
     found = site.connection().connection
     assert found.state == "reconnect_needed"
     assert "reauthorize" in (found.reason or "")
+
+
+AUTH_HELPERS = """apiVersion: sandbox-science/v0alpha1
+kind: ProjectPolicy
+metadata: {name: helpers}
+defaults: {action: deny}
+network:
+  rules:
+  - name: auth-endpoints
+    operation: http
+    action: allow
+    match: {hosts: [auth.example.test, mcp.example.test], methods: [GET, POST], ports: [443]}
+  - name: skill-sources
+    operation: git
+    action: allow
+    match: {hosts: [git.example.test], git_service: upload-pack}
+"""
+
+
+def auth_sandboxes(site: Deployment, text: str | None) -> tuple[AuthSandboxes, Worker]:
+    """The runtime manager's auth sandboxes on the fake gateway, its helper policy ``text``."""
+    tmp_path = site.tmp_path
+    ceiling = tmp_path / "ceiling.yaml"
+    ceiling.write_text("apiVersion: sandbox-science/v0alpha1\nkind: PoolCeiling\n")
+    ca = tmp_path / "ca.pem"
+    ca.write_text("unused\n")
+    document = settings_document(
+        tmp_path, manager_url="https://localhost:8444", ca=ca, cli=site.cli
+    )
+    document["worker"] = {
+        "url": "https://worker.example.test:8100",
+        "token_file": str(tmp_path / "secret" / "manager.token"),
+        "ca_file": str(ca),
+        "project": "crypto",
+    }
+    document["fetches"] = {
+        "image": "registry.example.test/minimal@sha256:" + "1" * 64,
+        "python": sys.executable,
+        "placement": KATA,
+        "claim": "sandbox-science-fetch-anchor",
+        "ceiling_file": str(ceiling),
+        "targets_file": str(TARGETS),
+    }
+    settings = RuntimeManagerSettings.model_validate(document)
+    worker = Worker()
+    made = AuthSandboxes(
+        settings,
+        cli=OpenShell.at(str(site.cli), {}),
+        api=worker,
+        read=_reader(text),
+        lock=asyncio.Lock(),
+        say=site.said.append,
+    )
+    return made, worker
+
+
+async def test_in_kubernetes_each_auth_job_runs_in_an_auth_sandbox_of_its_own(
+    site: Deployment, tmp_path: Path
+) -> None:
+    """MC-52: the runtime manager's own process makes no request: a discovery and an
+    exchange each run in an auth sandbox made from the helper policy's auth rules narrowed to
+    their hosts on 443, labelled for the helpers and the job, bound to the helper policy's
+    revision, and deleted and unbound after."""
+    helpers, worker = auth_sandboxes(site, AUTH_HELPERS)
+    async with world(tmp_path / "oauth") as place:
+        registrar = site.registrar(place, helpers=helpers, sandboxed=True, hosts=frozenset())
+        await site.connected(place, registrar)
+    assert site.connection().connection.state == "connected"
+    state = site.gateway()
+    made = [c for c in state["created"] if c["name"].startswith("ss-auth-")]
+    assert len(made) == 2  # the discovery's and the exchange's
+    assert all(c["labels"]["sandbox-science.io/project"] == "ss-helpers" for c in made)
+    jobs = [c["labels"]["sandbox-science.io/auth"] for c in made]
+    assert jobs[0] == site.connection().connection.discovery
+    with sqlite3.connect(store_path(site.state)) as db:
+        (attempt,) = db.execute("SELECT attempt FROM managed_attempts").fetchone()
+    assert jobs[1] == attempt
+    assert not any(name.startswith("ss-auth-") for name in state["sandboxes"])
+    assert len(worker.bound) == 2
+    assert len(worker.unbound) == 2
+    assert {policy for _, _, policy in worker.bound} == {
+        "sha256:" + hashlib.sha256(AUTH_HELPERS.encode()).hexdigest()
+    }
+    assert site.journal.read_text().count("exec ss-auth-") == 2
+
+
+async def test_in_kubernetes_a_connection_waits_for_the_helper_policy_or_fails_without_fetches(
+    site: Deployment, tmp_path: Path
+) -> None:
+    helpers, _ = auth_sandboxes(site, None)
+    async with world(tmp_path / "oauth") as place:
+        managed.connect(site.records, ADMIN, "notes", expected=0, callback=CALLBACK)
+        await site.registrar(place, helpers=helpers, sandboxed=True).once()
+        found = site.connection().connection
+        assert (found.step, found.host) == ("awaiting_auth_hosts", SERVER_HOST)
+        assert "no helper policy" in (found.reason or "")
+        assert site.gateway().get("created", []) == []
+        await site.registrar(place, sandboxed=True).once()
+    found = site.connection().connection
+    assert (found.state, found.step) == ("awaiting_connection", None)
+    assert "[fetches]" in (found.reason or "")

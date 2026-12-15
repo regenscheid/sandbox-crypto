@@ -247,8 +247,16 @@ class OAuthRegistrar:
                 job.server, Discovered(write=job.write, outcome="failed", reason=why)
             )
             return
-        hosts = await self._hosts()
         host = (urlsplit(job.url).hostname or "").lower()
+        try:
+            hosts = await self._hosts()
+        except LauncherError as exc:
+            # No helper policy yet, or one that does not read: the operator's to store.
+            said = Discovered(
+                write=job.write, outcome="awaiting_auth_hosts", host=host, reason=error_text(exc)
+            )
+            await self._report(job.server, said)
+            return
         if host not in hosts:
             # No process, no sandbox: the operator lists the host first (MC-13).
             said = Discovered(
