@@ -287,9 +287,14 @@ owners and control follow them, in place of `[mcp_direct]`, which is the first f
   away, an adopted provider not registered, a create or update that failed and is tried
   again, three times at most); control clears the envelope at `applied` or `failed`. It
   applies no envelope of a server sealed no later than the newest one it took for that
-  server, which it remembers on its own storage, so that a restored store of control's
-  puts no old value back; if that memory is lost, it takes nothing sealed before it began
-  it again, and those credentials are set again. A provider update closes every attached
+  server, which it remembers on its own storage (`<state_dir>/sealing/written.json` on a
+  host) once the envelope opened, so that a restored store of control's puts no old value
+  back; if that memory is lost, it takes nothing sealed before it began it again (its log
+  says `registrar memory begun at`), and those credentials are set again. A refusal for an
+  envelope's time names the sealer's clock and the registrar's; if the registrar's clock
+  ran ahead when its memory was begun, it refuses what is sealed after the clock is put
+  right, saying so: delete that file, whose loss the running registrar notices at its next
+  poll, then set those credentials again. A provider update closes every attached
   sandbox's connections (CS-31), so the registrar has the owner attach again each
   connector that attaches the provider, whichever server it serves. Setting a credential
   again is a rotation: the server stays served meanwhile, and a running sandbox may keep
@@ -299,16 +304,18 @@ owners and control follow them, in place of `[mcp_direct]`, which is the first f
   registrar deletes the server's `ss-mcp-<name>` once it holds no value the server takes
   and no connector sandbox attaches it, even when control never heard it was written; it
   deletes no other provider, whatever control names, nor one whose profile the gateway's
-  listing does not name, and an adopted provider is the operator's to delete. In
-  Kubernetes `site` makes the key pair in the site's `sealing_key` file at its first
-  render and reads it there at each later one (without it, a new pair at each render fails
-  what is pending under the old), its private half `sealing-key.json` in the manager's
-  Secret alone; on a host the launcher makes it once under `<state_dir>/sealing/`, mode
-  600, and itself reads only the public half beside it. Control has the public half
-  (`control.json`'s `sealing`), which `managed key` prints. On a host control and the
-  workspace run as the launcher's user and can read the private half, so there sealing
-  keeps values out of the store, its backups and its logs, not out of a compromised
-  control's reach. A bearer server's `scheme` is sent as `<scheme> <placeholder>`.
+  listing does not name, and an adopted provider is the operator's to delete. An
+  `external` credential is one of a server that adopts a provider; one of a server that
+  adopts none is refused. In Kubernetes `site` makes the key pair in the site's
+  `sealing_key` file at its first render and reads it there at each later one (without it,
+  a new pair at each render fails what is pending under the old), its private half
+  `sealing-key.json` in the manager's Secret alone; on a host the launcher makes it once
+  under `<state_dir>/sealing/`, mode 600, and itself reads only the public half beside it.
+  Control has the public half (`control.json`'s `sealing`), which `managed key` prints. On
+  a host control and the workspace run as the launcher's user and can read the private
+  half, so there sealing keeps values out of the store, its backups and its logs, not out
+  of a compromised control's reach. A bearer server's `scheme` is sent as `<scheme>
+  <placeholder>`.
 - **Reasons.** The owner registers, beside the servers its connector serves, why it left
   out each other server the records assign (`left_out`) and the policy revision it compiled
   against: `awaiting_policy` (not declared, at another URL, bound to another provider),

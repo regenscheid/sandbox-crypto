@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: MIT -->
 # Managed connectors and skills: servers, sources, projects and pins from the app, a CLI or a file
 
-Status: Decided by the owner on 2026-12-15 ("accept the defaults and build it"), with the open questions below as proposed; being built, lanes M1 to M8. Lane M1 is built ([as built](#m1-as-built)): the records, their operations, events and states, the harness CLI with `apply`, and the migration from the configurations. Lane M2 is built ([as built](#m2-as-built)): control and the owners of connector sandboxes follow the records, within the deployment's projects, with the reasons in control's status and anchor slots. Lane M3 is built ([as built](#m3-as-built)), with its review's and re-check's fixes: the sealing key, envelopes, the registrar on both owners, generated profiles, rotation and removal; the registrar has not run on real OpenShell (M8). Lane M5 is built ([as built](#m5-as-built)): the helper policy, fetches and fetch sandboxes, rendered by a site's `[fetches]`, the check of a fetch's result, the pass's budget, the license line, pin and unpin; the fetch sandboxes have not run on a cluster (M8). It answers the owner's request of
+Status: Decided by the owner on 2026-12-15 ("accept the defaults and build it"), with the open questions below as proposed; being built, lanes M1 to M8. Lane M1 is built ([as built](#m1-as-built)): the records, their operations, events and states, the harness CLI with `apply`, and the migration from the configurations. Lane M2 is built ([as built](#m2-as-built)): control and the owners of connector sandboxes follow the records, within the deployment's projects, with the reasons in control's status and anchor slots. Lane M3 is built ([as built](#m3-as-built)), with its three reviews' fixes: the sealing key, envelopes, the registrar on both owners, generated profiles, rotation and removal; the registrar has not run on real OpenShell (M8). Lane M5 is built ([as built](#m5-as-built)): the helper policy, fetches and fetch sandboxes, rendered by a site's `[fetches]`, the check of a fetch's result, the pass's budget, the license line, pin and unpin; the fetch sandboxes have not run on a cluster (M8). It answers the owner's request of
 2026-12-14 and 2026-12-15 for "a coherent interface for adding connectors and skills,
 globally and per-project", where "the servers and sources [are] addable from the app, too".
 It carries four owner decisions of 2026-12-15, marked where they apply: the app adds and
@@ -1099,9 +1099,9 @@ F8, with the fake OpenShell CLI, under these limits.
 Built on 2026-12-15: MC-18 to MC-24, MC-45's credentials and providers, and fixtures F4, F5
 and F13, with the fake OpenShell CLI; the page and the browser's sealing are M6's, and a
 rotation and a removal on real OpenShell M8's. The lane's review found one high, five
-medium and seven low findings and some notes, and its re-check six low findings and more
-notes; each is fixed as described here, with a test that fails without it. These are the
-limits.
+medium and seven low findings and some notes, its re-check six low findings and more
+notes, and its final check five low findings and notes; each is fixed as described here,
+with a test that fails without it. These are the limits.
 
 - **Sealing** (`contracts/sealing.py`, MC-19): ECDH on P-256 with a key made for the
   envelope alone, HKDF-SHA-256 (salt the envelope's then the registrar's uncompressed
@@ -1115,23 +1115,26 @@ limits.
   too), the provider, each header with its key, and the scheme: more than MC-19's list,
   since the registrar takes the provider and the headers from control's answer, which only
   the envelope can vouch for, and orders a server's writes by `sealed_at`, which control
-  can therefore neither change nor reorder. The plaintext is the JSON object of each of
-  the headers' keys and its value, 1 to 8,192 printable characters, with no spaces, as
+  can therefore neither change nor reorder; it is parsed as an integer and nothing else,
+  no string, number with a fraction or boolean. The plaintext is the JSON object of each
+  of the headers' keys and its value, 1 to 8,192 printable characters, with no spaces, as
   JavaScript's `JSON.stringify` makes it, and at most 32 KiB together as UTF-8
   (`MAX_PLAINTEXT`, a `SealingError` past it, so that whatever is sealed fits the
   envelope's own bound, and the registrar, which counts again, opens what the browser
   bounded). The write ID is 128 random bits the sealer chooses; control takes each once.
   The module documents the form for M6's WebCrypto, and a test pins its bytes: the
   associated data's keys in that sorted order, `"scheme": null` for a server with none
-  (never left out), `sealed_at` as `Date.now()`, an integer, the headers sorted by code
-  unit (JavaScript's default `sort()`, never `localeCompare`), and the sealing key's ID
-  computed from the point served, never taken from the `id` served with it. A value is
-  printable as Python's `str.isprintable` has it, which the registrar checks again: no
-  character of Unicode's categories C (controls, formats such as ZWJ U+200D, unassigned
-  ones) or Z (separators, such as NBSP U+00A0) but the space, by Python's own Unicode
-  database, which may lack characters the browser's has; the browser applies the same rule
-  (`/^(?:[^\p{C}\p{Z}]| )+$/u`), and a value with a character Python's database lacks is
-  refused by the registrar, naming its key.
+  (never left out), `sealed_at` as `Date.now()`, an integer, kept later than the page's
+  last (`max(Date.now(), last + 1)`, as `sealed_now` does, since `Date.now()` can repeat
+  within a millisecond), the headers sorted by code unit (JavaScript's default `sort()`,
+  never `localeCompare`), and the sealing key's ID computed from the point served, never
+  taken from the `id` served with it. A value is printable as Python's `str.isprintable`
+  has it, which the registrar checks again: no character of Unicode's categories C
+  (controls, formats such as ZWJ U+200D, unassigned ones) or Z (separators, such as NBSP
+  U+00A0) but the space, by Python's own Unicode database, which may lack characters the
+  browser's has; the browser applies the same rule (`/^(?:[^\p{C}\p{Z}]| )+$/u`), and a
+  value with a character Python's database lacks is refused by the registrar, naming its
+  key.
 - **The key** (MC-19): in Kubernetes `site` makes the pair, for the deployment
   `<namespace>/<name>`, in the file the site's `sealing_key` names, mode 600, at its first
   render, and reads it there at each later one, refusing one open to other users or
@@ -1163,23 +1166,26 @@ limits.
   no write ID is taken twice, and one is pending a server at most, which a trigger keeps
   against an `INSERT OR REPLACE` as well. It is cleared under SQLite's `secure_delete`, so
   that its ciphertext is left in no free page of the store's file; once the change
-  commits, control checkpoints the write-ahead log, whose frames held it, and truncates it
-  (a reader holding the log then leaves that owed, and the registrar's next poll makes
-  it). It opens only with the registrar's key. And `managed_providers`, the registrar's
-  providers that may hold a value: `ss-mcp-<server>` is recorded when an envelope for it
-  is handed to the registrar, before the registrar can write it, and forgotten only once
-  the registrar reports it deleted. The credential's record, whose body the events diff,
-  holds its key names and state, the write ID, the key's ID, the envelope's digest, who
-  set it and when, when the registrar last applied a value, the provider and its revision,
-  and why it failed or waits; never the envelope. `set_sealed` (the CLI's `credential
-  set`, the workspace's `POST /api/v0/managed/servers/{server}/credential` for M6's form,
-  an admin's) refuses a server that is not `headers` or `bearer`, an envelope sealed to
-  another key than the one recorded, a write ID taken before, and the app's for a server
-  that adopts a provider; a new setting clears the one pending, as does making the
-  credential `external` again. `managed_events`' ways are unchanged: the registrar's
-  outcomes are events `applied`, `failed`, `waiting` and `deleted`, attributed to who set
-  or removed the credential, as M5 attributes a fetch's end, their detail naming the
-  registrar (`by: registrar`), and so is a report control refuses.
+  commits, the process that made it, control's, the CLI's or the workspace's, checkpoints
+  the write-ahead log, whose frames held it, and truncates it. A reader holding the log
+  then leaves that owed, in the store itself (`managed_wal_debt`: the changes that cleared
+  one, against those the log was truncated after), so that control's next poll for the
+  registrar makes it, whichever process cleared the envelope. It opens only with the
+  registrar's key. And `managed_providers`, the registrar's providers that may hold a
+  value: `ss-mcp-<server>` is recorded when an envelope for it is handed to the registrar,
+  before the registrar can write it, and forgotten only once the registrar reports it
+  deleted. The credential's record, whose body the events diff, holds its key names and
+  state, the write ID, the key's ID, the envelope's digest, who set it and when, when the
+  registrar last applied a value, the provider and its revision, and why it failed or
+  waits; never the envelope. `set_sealed` (the CLI's `credential set`, the workspace's
+  `POST /api/v0/managed/servers/{server}/credential` for M6's form, an admin's) refuses a
+  server that is not `headers` or `bearer`, an envelope sealed to another key than the one
+  recorded, a write ID taken before, and the app's for a server that adopts a provider; a
+  new setting clears the one pending, as does making the credential `external` again.
+  `managed_events`' ways are unchanged: the registrar's outcomes are events `applied`,
+  `failed`, `waiting` and `deleted`, attributed to who set or removed the credential, as
+  M5 attributes a fetch's end, their detail naming the registrar (`by: registrar`), and so
+  is a report control refuses.
 - **Adopted providers** (MC-8, MC-50): an adopted provider is the operator's, and the
   registrar writes into it, so only the CLI and a file name one. The app may not give a
   server a `provider`, change it or drop it (a server it adds gets `ss-mcp-<name>`), nor
@@ -1190,7 +1196,9 @@ limits.
   adopts; several servers of one owner may still share one. No provider the operator names
   (`[mcp_direct] providers` on a host, the site's `provider`) and no adopted one may be
   named `ss-mcp-…`, the registrar's own, so that no server's credential is written into
-  one of the operator's providers by its name.
+  one of the operator's providers by its name. An `external` credential, the operator's
+  value, is one of a server that adopts a provider: one of a server that adopts none is
+  refused, since its own provider, `ss-mcp-<name>`, is the registrar's alone to make.
 - **States** (MC-15, MC-23): a server is `awaiting_credential` until its provider holds a
   value: the registrar's, in the provider it applied it to (the credential's `provider`),
   or the operator's (`external`); a setting pending or failed after one keeps it served, a
@@ -1218,15 +1226,17 @@ limits.
   (`contracts/managed_connectors.py`: `RESERVED_KEYS` such as `PATH`, `SSLKEYLOGFILE`,
   `TERMINFO`, `SHELLOPTS` and `GOTRACEBACK`, `RESERVED_KEY_PREFIXES` such as `LD_`,
   `SSH_`, `NODE_`, `PERL`, `RUBY`, `JAVA_`, `OTEL_` and `MIMALLOC_`, and
-  `RESERVED_KEY_SUFFIXES`, `_PROXY` and `_CA_BUNDLE`: a denylist, since an allowed shape
-  would refuse keys in use). An adopted provider that does not exist waits for the
-  operator to register it; one that does is updated with `--wait` whatever its profile,
-  and `ss-mcp-<server>` only if the gateway's listing names its profile, this shape's,
-  else the credential fails, naming the way out (withdraw, wait for the deletion, set
-  again). One that does not exist is created from a profile generated for the server,
-  `ss-mcp-<24 hex>` of the server and its shape: each key a required credential,
-  `auth_style: header` with its header, or `bearer` in `Authorization`, and no endpoint,
-  linted and imported once. The provider's revision is what `provider list -o json` names
+  `RESERVED_KEY_SUFFIXES`, any `…PROXY` or `…PROXY_URL` and `…_CA_BUNDLE`: a denylist,
+  since an allowed shape would refuse keys in use). An adopted provider that does not
+  exist waits for the operator to register it; one that does is updated with `--wait`
+  whatever its profile, and `ss-mcp-<server>` only if the gateway's listing names its
+  profile, this shape's, else the credential fails, naming the way out (withdraw, wait for
+  the deletion, set again). One that does not exist is created from a profile generated
+  for the server, `ss-mcp-<24 hex>` of the server and its shape: each key a required
+  credential, `auth_style: header` with its header, or `bearer` in `Authorization`, and no
+  endpoint, linted and imported once. Before the create or update, the process says it
+  opened the envelope and waits for the registrar's leave, given once the write is
+  remembered (below). The provider's revision is what `provider list -o json` names
   (`revision`, `resource_version`, `generation` or `version`), or none. A create or update
   whose command fails is checked against the gateway's listing: a create whose provider
   now exists, or an update whose revision moved (an `update --wait` one stuck sandbox
@@ -1254,21 +1264,30 @@ limits.
   that kept an envelope back puts an old value back. It keeps, in a file of its own
   (`registrar-writes.json` on the manager's volume, `<state_dir>/sealing/written.json` on
   a host, made with the key), each server's newest write it took, its time and its
-  provider, saved before it applies it: while that cannot be saved it applies nothing and
-  the record says why. A report that was lost is made again from it, the provider left
-  alone, if the server's provider is still the one the value went to; a server moved since
-  gets its envelope tried, which does not open for the other provider and fails. When the
-  file is missing or cannot be read, the registrar begins it anew at its time, says so,
-  and takes no envelope sealed before then: what it forgot is refused, `failed` ("before
-  the registrar's memory was begun anew"), never replayed, and the operator sets each such
-  credential again. In Kubernetes that is also the manager's first poll on a new volume,
-  so a credential is set once the app's Pod runs. An envelope sealed more than `AHEAD` (10
-  minutes) ahead of the registrar's clock is refused, so that no clock running ahead puts
-  a server's order past the credentials set after it. The order is the sealers' clocks': a
-  clock behind gets a credential refused, to be set again from a machine with a correct
-  one, and one that ran ahead by a margin when an envelope was sealed lets that envelope
-  be put back over one sealed less than that margin later, which clocks kept by NTP make a
-  fraction of a second.
+  provider. It takes a write only once the envelope opened, which alone vouches for its
+  time, and before any command gets its values: its process says it opened the envelope
+  and waits for the registrar's leave, which the registrar gives once the write is saved,
+  so that an envelope that does not open moves no server's order, and while the memory
+  cannot be saved nothing is applied and the record says why. A report that was lost is
+  made again from it, the provider left alone, if the server's provider is still the one
+  the value went to; a server moved since gets its envelope tried, which does not open for
+  the other provider and fails. When the file is missing or cannot be read, the registrar
+  begins it anew at the time it first found that, says so in its log (`registrar memory
+  begun at …`), and takes no envelope sealed then or before: what it forgot is refused,
+  `failed` ("not after the registrar's memory was begun anew"), never replayed, and the
+  operator sets each such credential again. In Kubernetes that is also the manager's first
+  poll on a new volume, so a credential is set once the runtime manager runs, after its
+  log says `registrar memory begun at`. An envelope sealed more than `AHEAD` (2 minutes)
+  ahead of the registrar's clock is refused, so that a clock running ahead holds a
+  server's rotations back two minutes at most. The order is the sealers' clocks', and a
+  refusal for an envelope's time names the sealer's clock and the registrar's, blaming
+  neither alone: a clock behind gets a credential refused, to be set again from a machine
+  whose clock is right; one that ran ahead by a margin when an envelope was sealed lets
+  that envelope be put back over one sealed less than that margin later, which clocks kept
+  by NTP make a fraction of a second. A memory begun while the registrar's own clock ran
+  ahead refuses what is sealed after the clock is put right, saying so: delete the
+  memory's file, which the running registrar notices at its next poll and begins anew,
+  then set those credentials again.
 - **Removal** (MC-45): removing a server, or withdrawing its credential, clears what is
   pending, and control lists `ss-mcp-<server>` for deletion while it holds no value the
   server takes now (its credential withdrawn or removed, its server removed or moved to an
@@ -1328,8 +1347,8 @@ limits.
   provider, and the update's disconnect. The registrar's providers' names,
   `ss-mcp-<server>`, are not qualified by the deployment: two deployments on one gateway
   would share, and delete, each other's provider of a server they both name. The lane's
-  product code came to about 1,950 lines of code net, 580 of them its two reviews' fixes
-  (2,850 lines with docstrings and comments), past the M estimate, most of it the
+  product code came to about 2,050 lines of code net, 680 of them its three reviews' fixes
+  (3,000 lines with docstrings and comments), past the M estimate, most of it the
   registrar and its process, the store's operations and the CLI's two ways to seal.
 
 ### M5 as built

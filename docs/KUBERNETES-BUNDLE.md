@@ -676,13 +676,19 @@ connector sandbox attaches it, and never another provider. Only the CLI and a fi
 provider for a server, or set the credential of a server that adopts one: the app's admins
 cannot write the operator's providers, and `[mcp_direct] provider` may not be named
 `ss-mcp-…`, the registrar's own. The manager remembers, on its volume
-(`registrar-writes.json`), the newest credential it took for each server, and applies none
-sealed earlier, so that a restored control store puts no old value back; on a new volume, or
-with that file lost, it takes nothing sealed before its first poll, so set credentials once
-the app's Pod runs, and set again any it says it refused. A file's `credential_file` is for
-a host, since in the cluster it would put the value in the control container. To set a
-credential, a file's server's too, without its value entering the control container, seal it
-on your own machine and pass the envelope in:
+(`/var/lib/sandbox-science/runtime/registrar-writes.json`), the newest credential it took
+for each server, and applies none sealed earlier, so that a restored control store puts no
+old value back. On a new volume, or with that file lost, it takes nothing sealed before its
+first poll: set credentials once the runtime manager runs, after its log says so (`kubectl
+-n <namespace> logs deploy/<name>-runtime-manager | grep 'registrar memory begun at'`), and
+set again any it refuses. A refusal for an envelope's time names the sealer's clock and the
+manager's; if the manager's clock ran ahead when its memory was begun, it refuses what is
+sealed after its clock is put right and says so: delete the file (`kubectl -n <namespace>
+exec deploy/<name>-runtime-manager -- rm
+/var/lib/sandbox-science/runtime/registrar-writes.json`), then set those credentials again.
+A file's `credential_file` is for a host, since in the cluster it would put the value in the
+control container. To set a credential, a file's server's too, without its value entering
+the control container, seal it on your own machine and pass the envelope in:
 
 ```bash
 kubectl -n <namespace> exec deploy/<name>-app -c control -- sandbox-science-harness managed key \
