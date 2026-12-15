@@ -1310,6 +1310,15 @@ h2 {
   font-size: 13px;
   font-weight: 600;
 }
+/* A transcript or finding opened in the pane: back to the tab, and its own page. */
+.pane-heading > .icon-button:first-child {
+  margin-right: 6px;
+}
+.pane-page-link {
+  margin-right: 10px;
+  font-size: 13px;
+  white-space: nowrap;
+}
 .pane-expand {
   border: 0;
   background: transparent;

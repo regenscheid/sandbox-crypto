@@ -2,13 +2,12 @@
 <!-- The session's agents from its run tree: those working now, then the returned tasks
      that await their parent's review (PD-46), then those that finished, each by name with
      its state, in words (what it was asked, how it ended) rather than its
-     record, and who delegated it when that was not the research agent. "View activity"
-     shows a run's events, "Its transcript" the run view, "Its delegation card" the whole
-     delegation (open when a link or a chat block names it, `focus`), "Context management"
-     what its model was given; the full run tree has every field. -->
+     record, and who delegated it when that was not the research agent. "Transcript" opens
+     the run's conversation in the pane (the owner's decision of 2026-12-15: one way to see
+     what an agent did; the raw events stay in the Activity log), "Its delegation card" the
+     whole delegation (open when a link or a chat block names it, `focus`), "Context
+     management" what its model was given; the full run tree has every field. -->
 <script lang="ts">
-  import { untrack } from 'svelte';
-  import { browserState } from '../lib/browserState';
   import type { Delegation, RunTree, TreeRun } from '../lib/api-types';
   import { clock, firstLine } from '../lib/conversation';
   import {
@@ -22,7 +21,6 @@
   } from '../lib/runTree';
   import { runHref, treeHref } from '../lib/router';
   import { visible } from '../lib/text';
-  import AgentActivity from './AgentActivity.svelte';
   import DelegationCard from './DelegationCard.svelte';
   import SavedContext from './SavedContext.svelte';
   let {
@@ -37,12 +35,6 @@
     /** A delegation whose card to open and bring into view. */
     focus?: string | null;
   } = $props();
-  const scope = untrack(() => `agents:${projectId}:${sessionId}`);
-  const kept = untrack(() => browserState.load(scope).draft ?? {});
-  let selected = $state<string | null>(kept.selected || null);
-  $effect(() => {
-    browserState.save(scope, { selected: selected ?? '' });
-  });
   const delegation = (run: TreeRun) =>
     tree?.delegations.find((item) => item.delegation_id === run.delegation) ?? null;
   const runs = $derived([...(tree?.runs ?? [])].reverse());
@@ -100,7 +92,7 @@
   <article
     class="agent-card"
     class:finished={!live}
-    class:agent-selected={selected === run.name || (focus !== null && run.delegation === focus)}
+    class:agent-selected={focus !== null && run.delegation === focus}
     data-delegation={run.delegation ?? undefined}
   >
     <div class="agent-heading">
@@ -131,16 +123,7 @@
             ? 'independent check'
             : 'subagent'}</span
       >
-      <button
-        type="button"
-        class="link-button"
-        aria-expanded={selected === run.name}
-        onclick={() => {
-          selected = selected === run.name ? null : run.name;
-        }}>{selected === run.name ? 'Hide activity' : 'View activity'}</button
-      >
-      {#if run.role !== 'main'}<a href={runHref(projectId, sessionId, run.name)}>Its transcript</a
-        >{/if}
+      <a href={runHref(projectId, sessionId, run.name)}>Transcript</a>
       <!-- What the agent's model was given, and how its context was folded. -->
       <SavedContext
         project={projectId}
@@ -188,8 +171,5 @@
   {:else}
     <p class="muted">Reading the session's agents…</p>
   {/if}
-  {#if selected}{#key selected}<div class="agent-activity">
-        <AgentActivity {projectId} {sessionId} run={selected} />
-      </div>{/key}{/if}
   <a class="back-link" href={treeHref(projectId, sessionId)}>Open the full run tree ↗</a>
 </section>
