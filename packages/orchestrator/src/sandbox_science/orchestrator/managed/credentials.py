@@ -67,6 +67,7 @@ from .store import (
     now,
     put,
     row,
+    settle,
     tolerant,
 )
 
@@ -284,8 +285,8 @@ def pending(records: ManagedRecords) -> ManagedCredentials:
     an adopted provider then still lists it until the registrar reports it deleted."""
     if records.control.missing:
         return ManagedCredentials()
-    # A truncation of the write-ahead log a reader kept from finishing (``clear_envelopes``).
-    records.control.truncate_log(owed=True)
+    # A truncation of the write-ahead log a reader kept from finishing, in any process.
+    settle(records.control)
     waiting: list[PendingCredential] = []
     removed: list[RemovedProvider] = []
     with records.control.read() as tx, tolerant():

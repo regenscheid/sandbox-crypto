@@ -336,7 +336,12 @@ def put(
     detached = None if adopt else found.detached_from
     keep = found.status if live else "active"
     stored = _store(db, actor, operation, found, actor.owner, keep, body, detached, note)
-    if isinstance(body, Server) and live and isinstance(found.body, Server):
+    if (
+        isinstance(body, Server)
+        and live
+        and found.state != UNREADABLE  # a record mended: what it named is not known
+        and isinstance(found.body, Server)
+    ):
         before = found.body.provider or f"ss-mcp-{name}"
         if (body.provider or f"ss-mcp-{name}") != before:
             _moved(db, actor, name, before)
@@ -519,8 +524,13 @@ def clear_envelopes(db: sqlite3.Connection, server: str) -> None:
         )
     finally:
         db.execute(f"PRAGMA secure_delete={_SECURE_DELETE.get(int(was), 'OFF')}")
-    if done.rowcount and (cleared := _CLEARED.get()) is not None:
-        cleared.append(server)
+    if done.rowcount:
+        db.execute(
+            "INSERT INTO managed_wal_debt VALUES(1, 1, 0) "
+            "ON CONFLICT(id) DO UPDATE SET cleared=cleared+1"
+        )
+        if (cleared := _CLEARED.get()) is not None:
+            cleared.append(server)
 
 
 def row(db: sqlite3.Connection, kind: str, name: str) -> Record | None:
@@ -586,10 +596,26 @@ def held() -> Generator[list[tuple[object, ...]]]:
 def truncated(control: ControlStore) -> None:
     """After a change ``held`` that cleared an envelope has committed: the store's
     write-ahead log checkpointed and truncated, so that the pages that held the envelope
-    are left in neither file; owed, and made at the registrar's next poll, if a reader
-    holds the log now (``ControlStore.truncate_log``)."""
+    are left in neither file (``settle``)."""
     if _CLEARED.get():
-        control.truncate_log()
+        settle(control)
+
+
+def settle(control: ControlStore) -> None:
+    """The store's write-ahead log checkpointed and truncated if a change cleared an
+    envelope since it last was, whichever process made it (``managed_wal_debt``): one a
+    reader kept from finishing then, in the CLI's or the workspace's process, is made at
+    control's next poll for the registrar (``credentials.pending``)."""
+    with control.read() as tx:
+        found = tx.sql.execute(
+            "SELECT cleared, truncated FROM managed_wal_debt WHERE id=1"
+        ).fetchone()
+    if found is None or found[0] <= found[1] or not control.truncate_log():
+        return
+    with control.write() as tx:
+        tx.sql.execute(
+            "UPDATE managed_wal_debt SET truncated=max(truncated, ?) WHERE id=1", (found[0],)
+        )
 
 
 def emit(lines: list[tuple[object, ...]]) -> None:
@@ -672,6 +698,14 @@ def _check(db: sqlite3.Connection, kind: str, name: str, body: Body, *, sealed: 
             raise ControlError(
                 INVALID_REQUEST,
                 "a credential is set with its sealed envelope (credential set), or is external",
+            )
+        if body.state == "external" and server.body.provider is None:
+            # Its own provider, ss-mcp-<name>, is the registrar's alone to make (MC-50).
+            raise ControlError(
+                INVALID_REQUEST,
+                f"server {name} adopts no provider: an external credential is in the "
+                "operator's provider the server adopts (provider); its own, ss-mcp-<name>, "
+                "takes a sealed one (credential set)",
             )
     if isinstance(body, Assignment):
         project, server = name.split("/")

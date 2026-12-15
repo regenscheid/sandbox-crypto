@@ -228,6 +228,8 @@ def test_a_rotation_keeps_the_server_served_and_a_failure_keeps_the_last_value(
     assert isinstance(failed.body, Credential)
     assert (failed.state, failed.body.reason) == ("failed", "the gateway refused it")
     assert records.record("server", "notes").state != "awaiting_credential"
+    adopted = ACCESS.model_copy(update={"provider": "research-access"})
+    records.change(OPERATOR, "server", "research", adopted, expected=1)
     external = Credential(keys=ACCESS.keys(), state="external")
     records.add(OPERATOR, "credential", "research", external)
     envelope = seal(records, "research", {"CLIENT_ID": "id", "CLIENT_SECRET": VALUE})
@@ -640,9 +642,11 @@ def test_waiting_reasons_make_a_few_events_a_write_at_most(records: ManagedRecor
 def test_a_cleared_envelope_is_left_in_no_write_ahead_log(
     tmp_path: Path, records: ManagedRecords
 ) -> None:
-    """L6 of the re-check of M3: once a change clears an envelope, control checkpoints and
-    truncates the store's write-ahead log, whose frames held it; a reader that holds the
-    log then leaves the truncation owed, which the registrar's next poll makes."""
+    """L6 of the re-check of M3, and L5 of its final check: once a change clears an
+    envelope, its process checkpoints and truncates the store's write-ahead log, whose
+    frames held it; a reader that holds the log then leaves the truncation owed, in the
+    store itself, so that control's next poll for the registrar makes it, though another
+    process, such as the CLI's or the workspace's, made the change."""
     wal = Path(f"{store_path(tmp_path)}-wal")
 
     def held(marker: bytes) -> bool:
@@ -660,15 +664,20 @@ def test_a_cleared_envelope_is_left_in_no_write_ahead_log(
     envelope = seal(records, "research", values)
     set_sealed(records, ADMIN, "research", envelope, expected=0)
     marker = envelope.sealed[100:164].encode()
+    control = ManagedRecords(ControlStore(store_path(tmp_path)))  # control's own process
+    assert [job.server for job in pending(control).pending] == ["research"]  # handed out
     reader = sqlite3.connect(store_path(tmp_path))
     try:
         reader.execute("BEGIN")
         reader.execute("SELECT count(*) FROM managed_records").fetchone()
-        applied(records, "research")
+        records.remove(OPERATOR, "credential", "research", expected=1)  # the CLI's, clearing
         assert held(marker)  # the reader holds the log: owed
     finally:
         reader.close()
-    pending(records)
+    try:
+        pending(control)
+    finally:
+        control.control.close()
     assert not held(marker)
 
 
@@ -677,3 +686,20 @@ def test_no_server_adopts_a_provider_named_as_the_registrars(records: ManagedRec
     a provider of that name, so that no server's credential is written into another's."""
     with pytest.raises(ValueError, match="registrar's own"):
         Server.model_validate({**NOTES.model_dump(), "provider": "ss-mcp-research"})
+
+
+def test_an_external_credential_is_one_of_a_server_that_adopts_a_provider(
+    records: ManagedRecords,
+) -> None:
+    """L4 of the final check of M3: an ``external`` credential is in the operator's provider
+    the server adopts; a server that adopts none would be shown served from ss-mcp-<name>,
+    which only the registrar makes, and that provider then listed to delete."""
+    external = Credential(keys=NOTES.keys(), state="external")
+    with pytest.raises(ControlError, match="adopts no provider"):
+        records.add(OPERATOR, "credential", "notes", external)
+    assert records.record("server", "notes").state == "awaiting_credential"
+    adopted = NOTES.model_copy(update={"provider": "operator-p"})
+    records.change(OPERATOR, "server", "notes", adopted, expected=1)
+    records.add(OPERATOR, "credential", "notes", external)
+    assert records.record("server", "notes").state != "awaiting_credential"
+    assert pending(records).removed == ()

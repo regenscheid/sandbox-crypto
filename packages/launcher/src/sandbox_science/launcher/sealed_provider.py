@@ -29,13 +29,17 @@ Its standard input is one ``PendingCredential`` as control gave it to the regist
 6. refuses a provider key that names a variable of its own environment or one that
    changes how a program runs (``refused_key``), since each value reaches the provider's
    command as a variable of that name;
-7. creates ``ss-mcp-<server>`` from a profile it generates for the server (``profile``:
+7. tells the registrar it opened the envelope (``OPENED`` on its standard output) and
+   waits for its answer (``go`` on its standard input), so that the registrar remembers
+   the write, and when it was sealed, which only an envelope that opened vouches for,
+   before any command gets its values; any other answer ends it, ``WAIT``;
+8. creates ``ss-mcp-<server>`` from a profile it generates for the server (``profile``:
    each key ``auth_style: header`` with its header, or ``bearer`` in ``Authorization``; no
    endpoints, D57), imported after ``lint`` when the gateway lacks it; or updates the
    provider that exists with ``--wait``. One that fails may have taken all the same (an
    update whose wait times out on one stuck sandbox): the gateway's listing tells, by the
    provider made or its revision moved;
-8. prints what it did and the provider's revision, as JSON: unknown, with a warning, when
+9. prints what it did and the provider's revision, as JSON: unknown, with a warning, when
    the listing after a create or update that took does not answer.
 
 It exits ``REFUSED`` when the credential itself cannot be applied (``RefusedError``: steps
@@ -59,7 +63,7 @@ import os
 import stat
 import sys
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Final, cast
 
@@ -100,6 +104,8 @@ COMMANDS: Final = 7
 """The OpenShell commands one credential takes at most, each within its own bound: the
 listing, the profiles', the lint, the import, the create or update, and two listings."""
 _KEY_BYTES: Final = 16 * 1024
+OPENED: Final = "opened"
+"""The line it writes once the envelope opened, before any command gets its values."""
 
 
 class TriedError(RegistrationError):
@@ -248,7 +254,12 @@ def type_of(listing: object, provider: str) -> str | None:
 
 
 def register(
-    job: PendingCredential, key_file: Path, *, cli: str, attachable: Sequence[str]
+    job: PendingCredential,
+    key_file: Path,
+    *,
+    cli: str,
+    attachable: Sequence[str],
+    consent: Callable[[], None] = lambda: None,
 ) -> dict[str, object]:
     """Put ``job``'s values into its provider; what was done. Nothing is opened while the
     gateway does not answer, or for a provider the operator has not registered."""
@@ -310,6 +321,7 @@ def register(
         command = ["provider", "create", "--name", job.provider, "--type", wanted, *credentials]
         action = "created"
     warning = None
+    consent()  # the registrar remembers the write first, or nothing gets the values
     try:
         openshell.registered(command, values)
     except RegistrationError as error:
@@ -339,6 +351,15 @@ def register(
     return {"action": action, "provider": job.provider, "revision": revision, "warning": warning}
 
 
+def _consent() -> None:
+    """The registrar's leave to give the values to a command, once the envelope opened: it
+    answers ``go`` once it has remembered the write."""
+    sys.stdout.write(f"{OPENED}\n")
+    sys.stdout.flush()
+    if sys.stdin.buffer.readline(16).strip() != b"go":
+        raise RegistrationError("the registrar could not remember the write: nothing applied")
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -I -m sandbox_science.launcher.sealed_provider",
@@ -350,14 +371,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         harden()
-        raw = sys.stdin.buffer.read(_STDIN_BYTES + 1)
+        raw = sys.stdin.buffer.readline(_STDIN_BYTES + 1)
         if len(raw) > _STDIN_BYTES:
             raise RegistrationError("the credential is over its byte bound")
         try:
             job = PendingCredential.model_validate_json(raw)
         except ValueError:
             raise RefusedError("the credential is not one control gives") from None
-        done = register(job, args.key, cli=args.openshell, attachable=args.attachable)
+        done = register(
+            job, args.key, cli=args.openshell, attachable=args.attachable, consent=_consent
+        )
     except RefusedError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return REFUSED

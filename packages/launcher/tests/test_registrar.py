@@ -22,6 +22,8 @@ credentials the operator's CLI path seals:
 
 from __future__ import annotations
 
+import asyncio
+import datetime
 import hashlib
 import json
 import os
@@ -470,6 +472,150 @@ async def test_the_registrars_bound_covers_every_command_one_credential_runs(
     assert TIMEOUT > sealed_provider.COMMANDS * access_provider.TIMEOUT
 
 
+class Skewed:
+    """The registrar's clock, the system's shifted by ``ahead`` milliseconds."""
+
+    def __init__(self, ahead: int) -> None:
+        self.ahead = ahead
+
+    def now(self) -> datetime.datetime:
+        return datetime.datetime.now(datetime.UTC) + datetime.timedelta(milliseconds=self.ahead)
+
+    def monotonic(self) -> float:
+        return time.monotonic()
+
+    async def sleep(self, seconds: float) -> None:
+        await asyncio.sleep(seconds)
+
+
+def sealed_at(site: Site, at: int, values: dict[str, str], *, opens: bool = True) -> None:
+    """``values`` set for notes, sealed as if at ``at`` by its sealer's clock; with ``opens``
+    False, an envelope of that time that does not open (its sealed bytes another's)."""
+    bound = sealing.Bound(
+        deployment=site.public.deployment, server="notes", write=sealing.new_write(),
+        sealed_at=at, provider="ss-mcp-notes", headers=NOTES.headers, scheme=NOTES.scheme,
+    )  # fmt: skip
+    envelope = sealing.seal(site.public, bound, values)
+    if not opens:
+        envelope = envelope.model_copy(update={"sealed": sealing.encoded(b"\x00" * 64)})
+    held = site.records.record("credential", "notes") if site.has("notes") else None
+    set_sealed(site.records, ADMIN, "notes", envelope, expected=held.revision if held else 0)
+
+
+async def test_an_envelope_that_does_not_open_moves_no_servers_order(site: Site) -> None:
+    """L1 of the final check of M3: the registrar remembers a write, and when it was sealed,
+    only once its envelope opened, which alone vouches for that time, and before any command
+    gets its values; one that does not open, its time however near ahead, moves no
+    server's order, and the next rotation, sealed by a clock that is right, is applied."""
+    sealed_at(site, sealing.sealed_now(), {"NOTES_TOKEN": VALUE})
+    await site.registrar().once()
+    sealed_at(site, sealing.sealed_now() + AHEAD // 2, {"NOTES_TOKEN": OTHER}, opens=False)
+    await site.registrar().once()
+    assert site.records.record("credential", "notes").state == "failed"
+    sealed_at(site, sealing.sealed_now(), {"NOTES_TOKEN": "test-secret-rotated-again"})
+    await site.registrar().once()
+    assert site.records.record("credential", "notes").state == "applied"
+    held = site.gateway()["provider_values"]["ss-mcp-notes"]
+    assert held == {"NOTES_TOKEN": digest("test-secret-rotated-again")}
+
+
+async def test_a_refusal_for_its_time_names_both_clocks(site: Site) -> None:
+    """L2 of the final check of M3: a refusal for an envelope's time names the sealer's
+    clock and the registrar's, and blames neither alone: one sealed three minutes ahead is
+    refused (``AHEAD`` is two), and one no later than a last write sealed ahead of the
+    registrar's clock says to set it again once that clock is past it."""
+    sealed_at(site, sealing.sealed_now() + 3 * 60_000, {"NOTES_TOKEN": VALUE})
+    await site.registrar().once()
+    reason = site.credential("notes").reason or ""
+    assert site.records.record("credential", "notes").state == "failed"
+    assert "by its sealer's clock, the registrar's reading" in reason
+    assert "the sealer's clock runs ahead, or the registrar's behind" in reason
+    sealed_at(site, sealing.sealed_now() + AHEAD // 2, {"NOTES_TOKEN": VALUE})
+    await site.registrar().once()
+    assert site.records.record("credential", "notes").state == "applied"
+    sealed_at(site, sealing.sealed_now(), {"NOTES_TOKEN": OTHER})
+    await site.registrar().once()
+    reason = site.credential("notes").reason or ""
+    assert "which is ahead of the registrar's clock" in reason
+    assert "once the registrar's clock is past it" in reason
+
+
+async def test_a_memory_begun_ahead_of_the_clock_says_to_delete_it(site: Site) -> None:
+    """L2 of the final check of M3: a memory begun anew while the registrar's clock ran
+    ahead refuses what is sealed after the clock is put right; the refusal says the way
+    out, which works: delete the memory's file, then set the credential again."""
+    written = site.key_file.with_name("written.json")
+    written.unlink()
+    registrar = site.registrar()
+    registrar.clock = Skewed(60 * 60_000)
+    await registrar.once()
+    registrar.clock = Skewed(0)  # put right, the registrar running on
+    sealed_at(site, sealing.sealed_now(), {"NOTES_TOKEN": VALUE})
+    await registrar.once()
+    assert site.records.record("credential", "notes").state == "failed"
+    assert f"delete {written}" in (site.credential("notes").reason or "")
+    written.unlink()
+    await registrar.once()  # begun anew, its clock right, without a restart
+    time.sleep(0.005)  # past the millisecond it was begun in, which it takes nothing of
+    sealed_at(site, sealing.sealed_now(), {"NOTES_TOKEN": VALUE})
+    await registrar.once()
+    assert site.records.record("credential", "notes").state == "applied"
+
+
+async def test_a_memory_that_could_not_be_saved_is_begun_when_its_loss_was_found(
+    site: Site,
+) -> None:
+    """A note of the final check of M3: a memory found missing, which cannot be saved for a
+    while, is begun at the time its loss was first found, not when it could first be
+    saved, so that what was set meanwhile is taken: it was sealed after the loss. It is
+    held only once saved, and said then, as a new volume's first poll says it."""
+    written = site.key_file.with_name("written.json")
+    written.unlink()
+    folder = site.key_file.parent
+    registrar = site.registrar()
+    folder.chmod(0o500)
+    try:
+        await registrar.once()  # its loss found; nothing can be saved
+        time.sleep(0.01)
+        site.set("notes", {"NOTES_TOKEN": VALUE})  # set during the outage
+        await registrar.once()
+        assert site.records.record("credential", "notes").state == "pending"
+        assert not [line for line in site.said if line.startswith("registrar memory begun")]
+    finally:
+        folder.chmod(0o700)
+    await registrar.once()
+    assert site.records.record("credential", "notes").state == "applied"
+    assert [line for line in site.said if line.startswith("registrar memory begun at")]
+
+
+async def test_a_memory_begun_anew_takes_nothing_sealed_in_its_millisecond(site: Site) -> None:
+    """The final check of M3's probe: a memory begun anew takes no envelope sealed then or
+    before, the very millisecond it was begun included, which no clock tells apart from a
+    moment before it."""
+    site.key_file.with_name("written.json").unlink()
+    registrar = site.registrar()
+    at = sealing.sealed_now() + 1000
+    registrar.clock = Fixed(at)
+    await registrar.once()  # begun at ``at``
+    sealed_at(site, at, {"NOTES_TOKEN": VALUE})
+    await registrar.once()
+    assert site.records.record("credential", "notes").state == "failed"
+    assert "not after the registrar's memory was begun anew" in (
+        site.credential("notes").reason or ""
+    )
+
+
+class Fixed(Skewed):
+    """The registrar's clock, stopped at ``at`` milliseconds since the Unix epoch."""
+
+    def __init__(self, at: int) -> None:
+        super().__init__(0)
+        self.at = at
+
+    def now(self) -> datetime.datetime:
+        return datetime.datetime.fromtimestamp(self.at / 1000, datetime.UTC)
+
+
 def _running(pid: int) -> bool:
     status = Path(f"/proc/{pid}/status")
     try:
@@ -501,9 +647,9 @@ async def test_an_envelope_sealed_before_the_last_one_taken_is_refused_seen_or_n
         again = site.registrar(read=lambda old=old: ManagedCredentials(pending=(old,)))
         again.report = lambda server, said, reported=reported: reported.append(said)
         await again.once()
-        assert [(said.state, "no later than the write" in said.reason) for said in reported] == [
-            ("failed", True)
-        ]
+        assert [
+            (said.state, "no later than the last write" in said.reason) for said in reported
+        ] == [("failed", True)]
     assert site.gateway()["provider_values"]["ss-mcp-notes"] == {"NOTES_TOKEN": digest(OTHER)}
     # The last write's report lost: made again, without updating the provider again.
     site.set("notes", {"NOTES_TOKEN": VALUE})
@@ -543,8 +689,9 @@ async def test_a_memory_lost_takes_nothing_sealed_before_it_is_begun_again(
     forgetful.report = lambda server, said: reported.append(said)
     await forgetful.once()
     assert [(said.state, "begun anew" in said.reason) for said in reported] == [("failed", True)]
-    assert any("begun anew" in line and "set those pending again" in line for line in site.said)
+    assert any(line.startswith("registrar memory begun at") for line in site.said)
     assert site.gateway()["provider_values"]["ss-mcp-notes"] == {"NOTES_TOKEN": digest(OTHER)}
+    time.sleep(0.005)  # past the millisecond it was begun in, which it takes nothing of
     site.set("notes", {"NOTES_TOKEN": "test-secret-set-again"})
     await site.registrar().once()
     assert site.records.record("credential", "notes").state == "applied"
@@ -583,7 +730,7 @@ async def test_an_envelope_sealed_far_ahead_of_the_registrars_clock_fails(site: 
     set_sealed(site.records, ADMIN, "notes", envelope, expected=0)
     await site.registrar().once()
     assert site.records.record("credential", "notes").state == "failed"
-    assert "ahead of the registrar's clock" in (site.credential("notes").reason or "")
+    assert "minutes ahead of it" in (site.credential("notes").reason or "")
     assert "ss-mcp-notes" not in site.gateway()["providers"]
 
 

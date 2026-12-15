@@ -174,7 +174,8 @@ def test_a_provider_key_that_changes_how_a_program_runs_is_no_key(key):
                  "DYLD_INSERT_LIBRARIES", "GIT_SSH_COMMAND", "GCONV_PATH", "LOCPATH", "NLSPATH",
                  "HOSTALIASES", "RES_OPTIONS", "LOCALDOMAIN", "TZDIR", "CURL_CA_BUNDLE",
                  "GRPC_PROXY", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "HOME", "IFS", "PS4",
-                 "MALLOC_ARENA_MAX", "GLIBC_TUNABLES", "SOCKS_PROXY", "AWS_CA_BUNDLE"):  # fmt: skip
+                 "MALLOC_ARENA_MAX", "GLIBC_TUNABLES", "SOCKS_PROXY", "AWS_CA_BUNDLE", "PROXY",
+                 "HTTPPROXY", "WSS_PROXY_URL", "MY_PROXY_URL"):  # fmt: skip
         with pytest.raises(ValidationError, match="changes how a program runs"):
             bound(headers={"X-Key": name})
     for name in ("CF_ACCESS_CLIENT_ID", "LANGFUSE_SECRET_KEY", "PATHWAY_TOKEN", "USER_TOKEN",
@@ -188,3 +189,14 @@ def test_the_sealings_of_one_process_keep_their_order():
     their order."""
     times = [sealing.sealed_now() for _ in range(2000)]
     assert times == sorted(set(times))
+
+
+def test_an_envelopes_time_is_an_integer_and_nothing_else(key):
+    """A note of the final check of M3: ``sealed_at`` is parsed strictly, as the associated
+    data binds the integer itself: no string, number with a fraction or boolean is taken for
+    one, as a lax parse would, sealing one time and opening another's."""
+    raw = json.loads(sealed(key).model_dump_json())
+    assert Envelope.model_validate_json(json.dumps(raw)).sealed_at == SEALED_AT
+    for wrong in (str(SEALED_AT), float(SEALED_AT), True, SEALED_AT + 0.5):
+        with pytest.raises(ValidationError):
+            Envelope.model_validate_json(json.dumps(raw | {"sealed_at": wrong}))

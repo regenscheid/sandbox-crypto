@@ -46,6 +46,7 @@ revision = "2025-11-25"
 auth = "headers"
 headers.CF-Access-Client-Id = "CF_ACCESS_CLIENT_ID"
 headers.CF-Access-Client-Secret = "CF_ACCESS_CLIENT_SECRET"
+provider = "crypto-research-mcp"
 credential = "external"
 about = "Cryptography research servers"
 """
@@ -359,7 +360,10 @@ def test_the_dry_run_refuses_what_the_apply_would_and_changes_nothing(tmp_path, 
     """The dry run makes the steps in a transaction it rolls back, so the operations'
     checks refuse there as in the apply: a credential whose keys no longer match its
     detached server, and a dropped server whose assignment another owner holds."""
-    first = '[servers.papers]\nauth = "headers"\ncredential = "external"\nheaders.X-A = "A"\n'
+    first = (
+        '[servers.papers]\nauth = "headers"\nprovider = "papers-access"\n'
+        'credential = "external"\nheaders.X-A = "A"\n'
+    )
     _apply(records, _file(tmp_path, first, PAPERS.replace("papers", "notes")))
     records.detach(OPERATOR, "server", "papers", expected=1)
     records.add(OPERATOR, "project", "crypto", Project())

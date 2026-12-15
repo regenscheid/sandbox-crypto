@@ -59,8 +59,12 @@ def records(tmp_path: Path) -> Iterator[ManagedRecords]:
     control.close()
 
 
-def _assigned(records: ManagedRecords, actor: Actor = ADMIN) -> None:
-    records.add(actor, "server", "papers", ACCESS)
+ADOPTED = ACCESS.model_copy(update={"provider": "research-access"})
+"""``ACCESS`` adopting the operator's provider, whose credential the operator registers."""
+
+
+def _assigned(records: ManagedRecords, actor: Actor = ADMIN, server: Server = ACCESS) -> None:
+    records.add(actor, "server", "papers", server)
     records.add(actor, "project", "crypto", Project())
     records.add(actor, "assignment", "crypto/papers", Assignment())
 
@@ -217,7 +221,7 @@ def test_undo_makes_the_inverse_of_a_records_latest_change(records):
 def test_disable_keeps_the_assignments_and_restore_gives_them_back(records):
     """MC-45: a disabled server is unassigned from every project as each assignment's
     state; its records stay, and restore assigns it again."""
-    _assigned(records)
+    _assigned(records, OPERATOR, ADOPTED)
     records.add(SITE, "credential", "papers", Credential(keys=ACCESS.keys(), state="external"))
     records.disable(ADMIN, "papers", expected=1)
     assert records.record("assignment", "crypto/papers").state == "disabled"
@@ -226,7 +230,7 @@ def test_disable_keeps_the_assignments_and_restore_gives_them_back(records):
 
 
 def test_removing_a_server_removes_its_assignments_and_credential_with_it(records):
-    _assigned(records, OPERATOR)
+    _assigned(records, OPERATOR, ADOPTED)
     records.add(OPERATOR, "credential", "papers", Credential(keys=ACCESS.keys(), state="external"))
     records.remove(OPERATOR, "server", "papers", expected=1)
     assert records.records() == [records.record("project", "crypto")]
@@ -267,7 +271,9 @@ def test_states_say_what_the_records_alone_tell(records):
     _assigned(records)
     assert records.record("server", "papers").state == "awaiting_credential"
     assert records.record("assignment", "crypto/papers").state == "awaiting_credential"
-    records.add(ADMIN, "credential", "papers", Credential(keys=ACCESS.keys(), state="external"))
+    # The operator's provider, adopted, holds the operator's value (external).
+    records.change(OPERATOR, "server", "papers", ADOPTED, expected=1)
+    records.add(OPERATOR, "credential", "papers", Credential(keys=ACCESS.keys(), state="external"))
     assert records.record("assignment", "crypto/papers").state == "unknown"
     records.add(ADMIN, "server", "portal", Server(auth="oauth"))
     assert records.record("server", "portal").state == "awaiting_connection"
@@ -322,7 +328,7 @@ def test_the_stored_rows_hold_exactly_their_columns_and_a_credential_its_key_nam
     """MC-1, MC-22: no column but the record's own and the event's, and a credential's body
     is its key names, its state and its sealed write's metadata, the envelope kept apart
     (``managed_envelopes``, version 102)."""
-    records.add(OPERATOR, "server", "papers", ACCESS)
+    records.add(OPERATOR, "server", "papers", ADOPTED)
     records.add(OPERATOR, "credential", "papers", Credential(keys=ACCESS.keys(), state="external"))
     with records.control.read() as tx:
         columns = {

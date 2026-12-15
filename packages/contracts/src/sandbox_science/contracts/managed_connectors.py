@@ -75,15 +75,16 @@ RESERVED_KEY_PREFIXES: Final = (
     "XDG_", "KUBE", "DOCKER_", "HTTP_", "HTTPS_", "FTP_", "GRPC_", "CURL_", "GIT_", "BASH_",
     "OTEL_", "TOKIO_", "SYSTEMD_", "DBUS_",
 )  # fmt: skip
-RESERVED_KEY_SUFFIXES: Final = ("_PROXY", "_CA_BUNDLE")
+RESERVED_KEY_SUFFIXES: Final = ("PROXY", "PROXY_URL", "_CA_BUNDLE")
 """Provider keys no record takes: the registrar gives each value to ``openshell provider
 create`` or ``update`` as a variable of its key's name, and these are variables that change
 how a program runs, what it loads, where it connects or what it writes (``LD_PRELOAD``,
 ``NODE_OPTIONS``, ``SSLKEYLOGFILE``, ``HTTPS_PROXY``, ``GOTRACEBACK``, ``SSH_ASKPASS``,
 ``OTEL_EXPORTER_OTLP_ENDPOINT``), by name (``RESERVED_KEYS``), by prefix
-(``RESERVED_KEY_PREFIXES``) or by suffix (``RESERVED_KEY_SUFFIXES``). A denylist, since an
-allowed shape would refuse keys in use, such as ``CF_ACCESS_CLIENT_ID``: the registrar also
-refuses a key that names a variable of its own environment."""
+(``RESERVED_KEY_PREFIXES``) or by suffix (``RESERVED_KEY_SUFFIXES``: any ``…PROXY``, such
+as ``PROXY`` and ``HTTPPROXY``, and ``…PROXY_URL``, such as ``WSS_PROXY_URL``). A
+denylist, since an allowed shape would refuse keys in use, such as ``CF_ACCESS_CLIENT_ID``:
+the registrar also refuses a key that names a variable of its own environment."""
 
 
 def reserved_key(key: str) -> bool:

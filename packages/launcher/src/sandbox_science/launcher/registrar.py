@@ -92,8 +92,10 @@ _ERROR_BYTES: Final = 4096
 _CONTROL: Final = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 GENERATED: Final = re.compile(r"ss-mcp-[0-9a-f]{24}")
 """The profiles the registrar generates (``sealed_provider.provider_type``)."""
-AHEAD: Final = 10 * 60 * 1000
-"""How far ahead of the registrar's clock an envelope's sealing may be, in milliseconds."""
+AHEAD: Final = 2 * 60 * 1000
+"""How far ahead of the registrar's clock an envelope's sealing may be, in milliseconds:
+generous for clocks kept by NTP, and the most a clock running ahead holds a server's
+rotations back."""
 MEMORY: Final = "written.json"
 """The registrar's memory beside its key file on a host (``memory_file``)."""
 
@@ -264,6 +266,9 @@ class Registrar:
         self.tries: dict[str, int] = {}
         """The failed tries of each write's create or update (``TRIES``)."""
         self.memory: Memory | None = None
+        self.begun_at: int | None = None
+        """When it first found its memory missing or unreadable, which a memory begun anew
+        takes no envelope sealed before, however long it takes to save it."""
 
     async def keep(self, stopping: asyncio.Event) -> None:
         """Do what control asks at each poll until ``stopping``; trouble is said and tried
@@ -280,7 +285,11 @@ class Registrar:
     async def once(self) -> None:
         """One poll: every envelope pending applied, every provider of the registrar's that
         no server uses deleted once nothing attaches it; each apart from the others. The
-        memory is read, or begun anew, first, before anything sealed after it is asked."""
+        memory is read, or begun anew, first, before anything sealed after it is asked;
+        begun anew again if its file was deleted, the way out of one begun while the clock
+        ran ahead."""
+        if self.memory is not None and not self.memory_file.exists():
+            self.memory = None
         with contextlib.suppress(OSError):  # each credential waits for it, and says why
             self._memory()
         answer = await asyncio.to_thread(self.read)
@@ -330,18 +339,16 @@ class Registrar:
                 await asyncio.to_thread(self.report, job.server, said)
                 self.say(f"server {job.server}'s credential failed: {refused}")
                 return
-            taken = Written(
-                write=job.write, sealed_at=job.envelope.sealed_at, provider=job.provider
-            )
-            try:
-                # Saved before it is applied: never a value the registrar would forget.
-                self._save(
-                    memory.model_copy(update={"servers": {**memory.servers, job.server: taken}})
-                )
-            except OSError as exc:
-                await self._waits(job, self._unsaved(exc))
-                return
-        outcome = await self.apply(job)
+        taken = Written(write=job.write, sealed_at=job.envelope.sealed_at, provider=job.provider)
+        kept = memory.model_copy(update={"servers": {**memory.servers, job.server: taken}})
+
+        def taking() -> None:
+            # Once the envelope opened, which vouches for when it was sealed, and before any
+            # command gets its values: never a value the registrar would forget, and never a
+            # server's order moved by an envelope that does not open.
+            self._save(kept)
+
+        outcome = await self.apply(job, taking)
         if outcome.report is None:
             await self._waits(job, outcome.waiting or "it waits")
             return
@@ -384,29 +391,51 @@ class Registrar:
     def _older(self, memory: Memory, written: Written | None, job: PendingCredential) -> str | None:
         """Why ``job``, a write the registrar has not taken, is refused for its time, if it
         is: sealed before its memory was begun anew, no later than the last write of its
-        server it took, or too far ahead of the registrar's clock."""
-        sealed_at = job.envelope.sealed_at
-        if sealed_at < memory.since:
+        server it took, or too far ahead of the registrar's clock. Both clocks are named:
+        which is wrong, neither can tell."""
+        sealed_at, now = job.envelope.sealed_at, self._now()
+        clocks = (
+            f"it was sealed at {_at(sealed_at)} by its sealer's clock, the registrar's "
+            f"reading {_at(now)}"
+        )
+        if sealed_at <= memory.since:  # in the very millisecond it was begun, too
+            ahead = (
+                f"; that is ahead of the registrar's clock now, which ran ahead when it was "
+                f"begun: delete {self.memory_file}, then set the credentials again"
+                if memory.since > now
+                else ""
+            )
             return (
-                f"it was sealed at {_at(sealed_at)}, before the registrar's memory was begun "
-                f"anew at {_at(memory.since)}, its file missing or unreadable: set the "
-                "credential again"
+                f"{clocks}: not after the registrar's memory was begun anew at "
+                f"{_at(memory.since)} by its clock, its file missing or unreadable then; set the "
+                f"credential again{ahead}"
             )
         if written is not None and sealed_at <= written.sealed_at:
-            return (
-                f"it was sealed at {_at(sealed_at)}, no later than the write the registrar "
-                f"last took for the server, sealed at {_at(written.sealed_at)}: control gives "
-                "an older one (its store restored to an earlier state?); set the credential "
-                "again"
+            last = (
+                "the last write the registrar took for the server, sealed at "
+                f"{_at(written.sealed_at)}"
             )
-        now = int(self.clock.now().timestamp() * 1000)
+            if written.sealed_at > now:
+                return (
+                    f"{clocks}: no later than {last}, which is ahead of the registrar's clock: "
+                    "the clock that sealed that one ran ahead, or the registrar's runs behind; "
+                    "set the credential again once the registrar's clock is past it"
+                )
+            return (
+                f"{clocks}: no later than {last}: an older envelope given again (control's "
+                "store restored to an earlier state), or a clock running behind where this one "
+                "was sealed; set the credential again from a machine whose clock is right"
+            )
         if sealed_at > now + AHEAD:
             return (
-                f"it was sealed at {_at(sealed_at)}, more than {AHEAD // 60000} minutes ahead "
-                "of the registrar's clock: check the clock where it was sealed, and set the "
-                "credential again"
+                f"{clocks}: more than {AHEAD // 60000} minutes ahead of it; the sealer's clock "
+                "runs ahead, or the registrar's behind: check both, and set the credential again"
             )
         return None
+
+    def _now(self) -> int:
+        """The registrar's clock, in milliseconds since the Unix epoch."""
+        return int(self.clock.now().timestamp() * 1000)
 
     def _unsaved(self, exc: OSError) -> str:
         return (
@@ -425,10 +454,14 @@ class Registrar:
             )
             await asyncio.to_thread(self.report, job.server, said)
 
-    async def apply(self, job: PendingCredential) -> _Outcome:
+    async def apply(
+        self, job: PendingCredential, taking: Callable[[], None] = lambda: None
+    ) -> _Outcome:
         """``job`` put into its provider by ``sealed_provider`` in a process of its own: the
         report it comes to, and whether an existing provider was updated; or none, and why
-        it waits, for trouble that is not the credential's."""
+        it waits, for trouble that is not the credential's. Once the envelope opened, and
+        before any command gets its values, ``taking`` remembers the write; if it cannot,
+        nothing is applied."""
         argv = [
             self.python, "-I", "-m", sealed_provider.__name__, "--key", str(self.key_file),
             "--openshell", absolute(self.cli.cli, self.cli.env),
@@ -438,9 +471,10 @@ class Registrar:
             *argv, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE, env=dict(self.cli.env), start_new_session=True,
         )  # fmt: skip
+        unsaved: list[str] = []
         try:
             output, errors = await asyncio.wait_for(
-                process.communicate(job.model_dump_json().encode()), self.timeout
+                self._exchange(process, job, taking, unsaved), self.timeout
             )
         except TimeoutError:
             await _ended(process)
@@ -448,6 +482,8 @@ class Registrar:
         except BaseException:
             await _ended(process)
             raise
+        if unsaved:
+            return _Outcome(None, waiting=unsaved[0])
         raw = errors[-_ERROR_BYTES:].decode("utf-8", "replace")
         said = _CONTROL.sub(" ", raw).strip().removeprefix("error: ")[-1000:]
         # Why it waits, as the same trouble says it at each poll: its first line.
@@ -472,6 +508,41 @@ class Registrar:
         except (ValueError, AttributeError):
             return self._tried(job, "its process answered no outcome")
         return _Outcome(made, updated=done.get("action") == "updated")
+
+    async def _exchange(
+        self,
+        process: asyncio.subprocess.Process,
+        job: PendingCredential,
+        taking: Callable[[], None],
+        unsaved: list[str],
+    ) -> tuple[bytes, bytes]:
+        """Give ``job`` to its process and, once it says the envelope opened, its leave to
+        give the values to a command (``go``), after ``taking`` remembered the write; else
+        ``stop``, and why in ``unsaved``. Its output and its errors, once it ended."""
+        stdin = cast(asyncio.StreamWriter, process.stdin)
+        stdout = cast(asyncio.StreamReader, process.stdout)
+        errors = asyncio.ensure_future(cast(asyncio.StreamReader, process.stderr).read())
+        output = b""
+        try:
+            stdin.write(job.model_dump_json().encode() + b"\n")
+            await stdin.drain()
+            first = await stdout.readline()
+            if first.strip() == sealed_provider.OPENED.encode():
+                try:
+                    taking()
+                except OSError as exc:
+                    unsaved.append(self._unsaved(exc))
+                stdin.write(b"stop\n" if unsaved else b"go\n")
+                await stdin.drain()
+            else:
+                output = first
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # it ended first: what it said tells why
+        finally:
+            stdin.close()
+        output += await stdout.read()
+        await process.wait()
+        return output, await errors
 
     def _tried(self, job: PendingCredential, reason: str) -> _Outcome:
         """A try that may have put the values in a command's environment: waiting until
@@ -499,14 +570,16 @@ class Registrar:
         try:
             found = Memory.model_validate_json(self.memory_file.read_bytes())
         except (OSError, ValidationError) as exc:
-            begun = Memory(since=int(self.clock.now().timestamp() * 1000))
+            if self.begun_at is None:
+                self.begun_at = self._now()  # its loss first noticed
+            begun = Memory(since=self.begun_at)
             missing = isinstance(exc, FileNotFoundError)
-            self._save(begun)  # raises, and nothing is applied, if it cannot be saved
+            self._save(begun)  # raises, and nothing is applied, until it can be saved
+            self.begun_at = None
             self.say(
-                f"the registrar's memory {self.memory_file} "
-                + ("is missing" if missing else f"cannot be read ({error_text(exc)})")
-                + f": begun anew at {_at(begun.since)}, it takes no credential sealed "
-                "before then; set those pending again"
+                f"registrar memory begun at {_at(begun.since)} ({self.memory_file} "
+                + ("is missing" if missing else f"cannot be read: {error_text(exc)}")
+                + "): it takes no credential sealed before then; set again any it refuses"
             )
             return begun
         self.memory = found

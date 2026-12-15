@@ -28,7 +28,10 @@ which WebCrypto offers as well as the ``cryptography`` package:
 For the browser's WebCrypto (lane M6), which must make the same bytes (a test pins them):
 the associated data's keys in exactly this sorted order, ``"scheme": null`` when there is
 none (never left out), ``sealed_at`` as ``Date.now()``, an integer that ``JSON.stringify``
-writes as its digits, the headers sorted by code unit (JavaScript's default ``sort()``,
+writes as its digits, kept later than the page's last (``max(Date.now(), last + 1)``, as
+``sealed_now`` does), since ``Date.now()`` can repeat within a millisecond and a server's
+two settings sealed at one time keep no order, the headers sorted by code unit
+(JavaScript's default ``sort()``,
 never ``localeCompare``; header names are ASCII), and the sealing key's ID computed as the
 SHA-256 of the decoded point, never taken from the ``id`` the workspace serves with it. A
 value must be printable as Python's ``str.isprintable`` has it, which the registrar checks
@@ -91,10 +94,11 @@ KeyId = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
 """A sealing key's ID: the SHA-256 of its uncompressed point."""
 WriteId = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{32}$")]
 """A credential's write ID, 128 random bits the sealer chooses: control takes each once."""
-SealedAt = Annotated[int, Field(ge=0, lt=2**53)]
+SealedAt = Annotated[int, Field(strict=True, ge=0, lt=2**53)]
 """When an envelope was sealed, by the sealer's clock: milliseconds since the Unix epoch, an
-integer JavaScript holds exactly. The registrar applies no envelope of a server sealed no
-later than the last one it took for that server (``registrar.Written``)."""
+integer JavaScript holds exactly, and nothing else (no string, number with a fraction or
+boolean). The registrar applies no envelope of a server sealed no later than the last one
+it took for that server (``registrar.Written``)."""
 Deployment = Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9.:/-]{0,126}$")]
 """A deployment's name, as its key pair was made for it: ``<namespace>/<name>`` for a
 Kubernetes site, ``host-<16 hex>`` on a host."""
