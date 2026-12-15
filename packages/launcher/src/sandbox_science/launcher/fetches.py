@@ -53,7 +53,7 @@ async def keep(
     seen: tuple[int, ...] | None = None
     env = {**passed(config.run_service.pass_env), **passed(config.skills.pass_env)}
     while not await wait_or_sleep(supervisor.clock, supervisor.stop_requested, poll):
-        if _stamp(layout.control) == seen:
+        if (before := _stamp(layout.control)) == seen:
             continue
         try:
             status, text = await supervisor.outcome(
@@ -63,7 +63,8 @@ async def keep(
             return
         except (OSError, LauncherError) as exc:
             status, text = 1, str(exc)
-        seen = _stamp(layout.control) if status == 0 else None
+        # As the store was before the pass: a fetch asked during it is a change still to see.
+        seen = before if status == 0 else None
         if status != 0:
             said = text.strip().splitlines()[-1:] or ["no output"]
             print(f"managed fetches: the fetch owner failed: {said[0]}", flush=True)

@@ -713,8 +713,8 @@ def manager_connectors(site: Site, bundle: BundleConfig, url: str) -> ManagerCon
 def manager_fetches(site: Site, bundle: BundleConfig) -> ManagerFetches:
     """``runtime-manager.json``'s ``fetches`` (MC-36): the image of the site's profile
     ``[fetches] profile``, its Kata class and node labels with the fetches' requests and
-    limits, the fetches' claim, and the pool ceiling and targets the helper policy is
-    compiled under, which the manager's Secret holds beside connector sandboxes."""
+    limits, the fetches' claim, and the pool ceiling, targets and floor the helper policy is
+    compiled under, the first two from the manager's Secret beside connector sandboxes."""
     fetches = bundle.fetches
     assert fetches is not None  # noqa: S101 - with [fetches]
     profile = site.profiles.get(fetches.profile)
@@ -733,6 +733,9 @@ def manager_fetches(site: Site, bundle: BundleConfig) -> ManagerFetches:
         claim=fetch_claim(bundle),
         ceiling_file=Path(PRIVATE, "agent-mcp-ceiling.yaml"),
         targets_file=Path(PRIVATE, "agent-mcp-targets.yaml"),
+        # The floor the worker compiles under, so the manager's compile refuses as it does.
+        admin_hosts=tuple(_admin_hosts(site, bundle)),
+        owner_addresses=tuple(bundle.network.owner_addresses),
     )
 
 

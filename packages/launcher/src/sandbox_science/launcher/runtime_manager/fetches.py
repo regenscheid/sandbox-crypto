@@ -26,6 +26,7 @@ of it.
 from __future__ import annotations
 
 import asyncio
+import re
 from collections.abc import Callable
 from pathlib import Path
 from typing import Final
@@ -42,7 +43,13 @@ from sandbox_science.launcher.runtime_owner import (
     delete_recorded,
 )
 from sandbox_science.launcher.state import private_dir, write_private
-from sandbox_science.policy import LoadedPolicy, PolicyLoadError, load_ceiling, parse_policy
+from sandbox_science.policy import (
+    HardFloor,
+    LoadedPolicy,
+    PolicyLoadError,
+    load_ceiling,
+    parse_policy,
+)
 from sandbox_science.policy.helpers import HELPERS, helper_hosts
 from sandbox_science.policy.openshell import (
     CompileError,
@@ -64,6 +71,7 @@ FETCH_SECONDS: Final = 600.0
 """How long the fetch program may run in its sandbox."""
 _ERROR_BYTES: Final = 4096
 _EGRESS: Final = "sandbox-science-egress"
+_CONTROL: Final = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 
 
 def https_host(origin: str) -> str | None:
@@ -92,6 +100,7 @@ class FetchSandboxes:
         poll: float = 30.0,
         say: Callable[[str], None] = print,
         result_bytes: int = RESULT_BYTES,
+        fetch_seconds: float = FETCH_SECONDS,
     ) -> None:
         if settings.fetches is None:
             raise LauncherError("the runtime manager has no fetch sandboxes to own")
@@ -100,6 +109,7 @@ class FetchSandboxes:
         self.cli, self.control, self.api, self.read = cli, control, api, read
         self.clock, self.poll, self.say = clock, poll, say
         self.timeout, self.result_bytes = settings.start_timeout, result_bytes
+        self.fetch_seconds = fetch_seconds
 
     async def keep(self, stopping: asyncio.Event) -> None:
         """Make the open fetches at each poll until ``stopping``; a fetch's trouble is said
@@ -178,16 +188,26 @@ class FetchSandboxes:
             except LauncherError as exc:
                 self.say(f"fetch {pending.fetch}'s sandbox is not deleted yet: {error_text(exc)}")
         if result is not None:
-            state = await asyncio.to_thread(self.control.fetched, pending.fetch, result)
+            try:
+                state = await asyncio.to_thread(self.control.fetched, pending.fetch, result)
+            except LauncherError as exc:
+                # Control did not take the result, or did not answer in time: the fetch
+                # fails rather than being made again at every poll, each time holding one
+                # more of control's threads on what it was sent (asked again, it is new).
+                await self._state(pending, "failed", f"control did not take the result: {exc}")
+                return
             self.say(f"fetch {pending.fetch} of {pending.source}: {state}")
 
     def _compiled(self, loaded: LoadedPolicy, host: str) -> str:
         """The helper policy compiled for a sandbox, then narrowed to ``host`` on port 443:
         no other source's host, no package cache, no platform service."""
+        fetches = self.fetches
         compiled = compile_sandbox(
             loaded,
-            load_targets(self.fetches.targets_file).sandbox,
-            ceiling=load_ceiling(self.fetches.ceiling_file),
+            load_targets(fetches.targets_file).sandbox,
+            ceiling=load_ceiling(fetches.ceiling_file),
+            # The deployment's floor, as the worker compiles under it (policy add).
+            floor=HardFloor(frozenset(fetches.admin_hosts), frozenset(fetches.owner_addresses)),
             kubernetes_placement=True,
         ).policy
         egress = compiled.network_policies.get(_EGRESS)
@@ -215,20 +235,28 @@ class FetchSandboxes:
         stdout, stderr = process.stdout, process.stderr
         if stdout is None or stderr is None:  # pragma: no cover - both are piped above
             raise LauncherError("the fetch program's output is not piped")
-        try:
-            out, err = await asyncio.wait_for(
-                asyncio.gather(_bounded(stdout, self.result_bytes), _bounded(stderr, _ERROR_BYTES)),
-                FETCH_SECONDS,
+
+        async def ended() -> tuple[bytes, bytes, int]:
+            out, err = await asyncio.gather(
+                _bounded(stdout, self.result_bytes), _bounded(stderr, _ERROR_BYTES)
             )
-            code = await process.wait()
+            return out, err, await process.wait()
+
+        try:
+            # One deadline for its output and its exit: a program that closes its output and
+            # goes on, or a CLI that stalls after it, is stopped as one that writes on.
+            out, err, code = await asyncio.wait_for(ended(), self.fetch_seconds)
         except BaseException:
             if process.returncode is None:
                 process.kill()
                 await process.wait()
             raise
         if code != 0:
-            said = err.decode(errors="replace").strip().splitlines() or [f"exit {code}"]
-            raise LauncherError(f"the fetch program failed: {said[-1][:300]}")
+            # The sandbox's words, shown in the manager's log and control's record: no
+            # control or escape character of them.
+            said = err.decode(errors="replace").strip().splitlines() or [""]
+            last = " ".join(_CONTROL.sub(" ", said[-1]).split()) or f"exit {code}"
+            raise LauncherError(f"the fetch program failed: {last[:300]}")
         return out
 
     async def _delete(self, store: FileOwnership, fetch: str) -> None:

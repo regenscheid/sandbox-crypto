@@ -8,6 +8,7 @@ against local repositories made here."""
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import subprocess
@@ -20,7 +21,9 @@ import yaml
 
 from sandbox_science.contracts.classifications import RuntimeClassifications, RuntimePolicy
 from sandbox_science.launcher.mcp import OpenShell
+from sandbox_science.launcher.runtime_manager import fetch_program
 from sandbox_science.launcher.runtime_manager.control import ControlClient, PendingFetch
+from sandbox_science.launcher.runtime_manager.control import ControlError as ControlClientError
 from sandbox_science.launcher.runtime_manager.fetches import FetchSandboxes, https_host
 from sandbox_science.launcher.runtime_manager.settings import RuntimeManagerSettings
 from sandbox_science.orchestrator.control import ControlError
@@ -320,3 +323,93 @@ async def test_a_host_the_ceiling_denies_waits_and_gets_no_sandbox(
         4, "awaiting_source_host", True,
     )  # fmt: skip
     assert _state(tmp_path).get("created", []) == []
+
+
+class Refusing(Control):
+    """Control that takes no result: unreachable, or past its answer's wait."""
+
+    def fetched(self, fetch: int, result: bytes) -> str:
+        raise ControlClientError("control's manager listener is unreachable: timed out")
+
+
+async def test_a_result_control_does_not_take_fails_its_fetch(
+    tmp_path: Path, fake_openshell: Path
+) -> None:
+    """Review H1: a result control does not take, or does not answer for in time, fails the
+    fetch, rather than having it made again at every poll."""
+    _set_state(tmp_path, fetch_repos={URL: str(_repo(tmp_path))})
+    control = Refusing()
+    await _owner(tmp_path, fake_openshell, control, Worker(), HELPERS).fetch(_pending(6))
+    assert [(f, s) for f, s, _ in control.states] == [(6, "running"), (6, "failed")]
+    assert "control did not take the result" in control.states[-1][2]
+    assert _state(tmp_path)["sandboxes"] == {}
+
+
+async def test_a_program_that_closes_its_output_and_runs_on_is_stopped_in_time(
+    tmp_path: Path, fake_openshell: Path
+) -> None:
+    """Review M1: one deadline covers the program's output and its exit, so one that closes
+    its output and goes on is killed, the fetch fails and its sandbox is deleted."""
+    _set_state(tmp_path, fetch_hang=True)
+    control, worker = Control(), Worker()
+    owner = _owner(tmp_path, fake_openshell, control, worker, HELPERS, fetch_seconds=1.0)
+    await asyncio.wait_for(owner.fetch(_pending(8)), 30)
+    assert [(f, s) for f, s, _ in control.states] == [(8, "running"), (8, "failed")]
+    assert _state(tmp_path)["sandboxes"] == {}
+    assert len(worker.unbound) == 1
+
+
+async def test_what_the_program_says_is_logged_without_control_characters(
+    tmp_path: Path, fake_openshell: Path
+) -> None:
+    """A failing program's last line reaches the manager's log and control's record with no
+    control or escape character of the sandbox's."""
+    _set_state(tmp_path, fetch_error="git fetch: \x1b[31mremote\x07 says no\x1b[0m\r\n")
+    control = Control()
+    await _owner(tmp_path, fake_openshell, control, Worker(), HELPERS).fetch(_pending(9))
+    (_, state, why) = control.states[-1]
+    assert state == "failed"
+    assert why == "the fetch program failed: git fetch: [31mremote says no [0m"
+
+
+async def test_the_deployments_floor_refuses_a_host_the_helper_policy_lists(
+    tmp_path: Path, fake_openshell: Path
+) -> None:
+    """Review L8: the helper policy is compiled under the deployment's floor, as the
+    worker's policy add compiled it: a listed host the floor holds waits, with no sandbox."""
+    control = Control()
+    owner = _owner(tmp_path, fake_openshell, control, Worker(), HELPERS)
+    owner.fetches = owner.fetches.model_copy(update={"admin_hosts": ("git.example.test",)})
+    await owner.fetch(_pending(10))
+    ((_, state, why),) = control.states
+    assert (state, "compiles no endpoint" in why) == ("awaiting_source_host", True)
+    assert _state(tmp_path).get("created", []) == []
+
+
+def test_a_large_repository_with_a_small_pack_is_fetched(tmp_path: Path) -> None:
+    """Review M2: the license files are read from the top's own entries, so a repository
+    whose files outside the pack pass the listing's bound is fetched all the same."""
+    repo = tmp_path / "big"
+    subprocess.run([*GIT, "init", "-q", "-b", "main", str(repo)], check=True)
+
+    def git(*args: str, data: bytes | None = None) -> str:
+        done = subprocess.run(
+            ["git", "-C", str(repo), *args], input=data, capture_output=True, check=True
+        )
+        return done.stdout.decode().strip()
+
+    blob = git("hash-object", "-w", "--stdin", data=b"x\n")
+    many = "".join(f"100644 blob {blob}\tf{i}\n" for i in range(17000))
+    bulk = git("mktree", data=many.encode())
+    skill = git("hash-object", "-w", "--stdin", data=SKILL.format("alpha").encode())
+    alpha = git("mktree", data=f"100644 blob {skill}\tSKILL.md\n".encode())
+    skills = git("mktree", data=f"040000 tree {alpha}\talpha\n".encode())
+    top = git("mktree", data=f"040000 tree {bulk}\tbulk\n040000 tree {skills}\tskills\n".encode())
+    commit = git(
+        "-c", "user.name=t", "-c", "user.email=t@example.test", "commit-tree", top, "-m", "big"
+    )
+    git("update-ref", "refs/heads/main", commit)
+    git("symbolic-ref", "HEAD", "refs/heads/main")
+    result = fetch_program.fetch(str(repo), "", "", "file")
+    fetched, _ = verified(result, origin=str(repo), ref=None, root=None)
+    assert [f.path for f in fetched.files] == ["alpha/SKILL.md"]

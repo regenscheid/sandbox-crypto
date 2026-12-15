@@ -1720,6 +1720,12 @@ def test_fetches_give_the_manager_its_fetch_sandboxes_and_the_helper_policy_to_s
     digest = hashlib.sha256(f"{NAMESPACE}\ndefault\n.fetches".encode()).hexdigest()[:10]
     assert fetches.claim == f"{NAME}-fetch-{digest}"
     worker = load_worker(secrets / "worker/worker.toml")
+    # The floor the worker compiles under is the manager's too (review L8).
+    environments = worker.openshell.environments if worker.openshell else None
+    assert environments is not None
+    assert set(fetches.admin_hosts) == set(environments.admin_hosts)
+    assert f"{NAME}-control.{NAMESPACE}.svc" in fetches.admin_hosts
+    assert fetches.owner_addresses == tuple(environments.owner_addresses)
     (client,) = [client for client in worker.clients if client.name == "manager"]
     assert client.binding_only
     assert client.projects == ("crypto", "ss-helpers")

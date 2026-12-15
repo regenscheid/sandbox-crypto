@@ -96,8 +96,17 @@ def fetch(origin: str, ref: str, path: str, protocols: str) -> bytes:
             entries = listed(repo, protocols, commit, "skills")
             if not any(SKILL.fullmatch(entry[3].decode(errors="replace")) for entry in entries):
                 entries = listed(repo, protocols, commit, None)
-        tops = [e for e in listed(repo, protocols, commit, None) if b"/" not in e[3]]
-        tops = [e for e in tops if LICENSE.fullmatch(e[3].decode(errors="replace"))]
+        # The top's own entries only, never the whole repository's: a large repository
+        # with a small pack is fetched as from_git fetches it.
+        top = git(repo, protocols, "ls-tree", "-z", "--full-tree", commit).split(b"\0")
+        entries_at_top = [
+            [*meta.split(), name] for meta, _, name in (r.partition(b"\t") for r in top if r)
+        ]
+        tops = [
+            e
+            for e in entries_at_top
+            if e[1] == b"blob" and LICENSE.fullmatch(e[3].decode(errors="replace"))
+        ]
         tree = git(repo, protocols, "rev-parse", f"{commit}^{{tree}}").strip()
         wanted = [commit.encode(), *([head.encode()] if tag else []), tree]
         wanted += [e[2] for e in [*entries, *tops] if e[1] == b"tree" or e[0] in BLOBS]

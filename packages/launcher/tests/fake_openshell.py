@@ -43,7 +43,9 @@ file.
 
 A fetch sandbox's exec (``ss-fetch-``) runs the fetch program here, the state's
 ``fetch_repos`` mapping each URL to a local repository it reaches over ``file``, or writes
-the file the state's ``fetch_output`` names, as a sandbox that answers what it likes.
+the file the state's ``fetch_output`` names, as a sandbox that answers what it likes; with
+``fetch_error`` it writes that to stderr and fails, and with ``fetch_hang`` it closes its
+output and runs on.
 
 Connector sandboxes (``ss-conn-``) have stand-ins of their own, from the state:
 ``fail_connector_create``, ``fail_connector_upload`` and ``fail_connector_exec`` fail that
@@ -206,6 +208,15 @@ def fetch(name: str, command: list[str]) -> None:
         sys.exit(1)
     if output := state.get("fetch_output"):
         sys.stdout.buffer.write(Path(output).read_bytes())
+        sys.exit(0)
+    if said := state.get("fetch_error"):
+        sys.stderr.write(said)
+        sys.exit(1)
+    if state.get("fetch_hang"):
+        # Its output closed, and running on: only a kill ends it.
+        os.close(1)
+        os.close(2)
+        time.sleep(60)
         sys.exit(0)
     _, isolated, flag, program, origin, ref, path, _ = command
     local = state.get("fetch_repos", {}).get(origin, origin)

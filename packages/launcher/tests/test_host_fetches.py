@@ -30,16 +30,22 @@ pytestmark = [
 
 
 class Counting(Supervisor):
-    """The supervisor, counting the commands it runs to their end."""
+    """The supervisor, counting the commands it runs to their end; ``during`` runs once
+    within the next pass, as a fetch asked while the owner works."""
 
     ran: int = 0
+    during: list[str] | None = None
 
     async def outcome(
         self, name: str, argv: list[str], cwd: Path, timeout: float,
         env: Mapping[str, str] | None = None,
     ) -> tuple[int, str]:  # fmt: skip
         self.ran += 1
-        return await super().outcome(name, argv, cwd, timeout, env)
+        said = await super().outcome(name, argv, cwd, timeout, env)
+        if self.during is not None:
+            asked, self.during = self.during, None
+            await asyncio.to_thread(_harness, *asked)
+        return said
 
 
 def _harness(*args: str) -> Any:
@@ -83,11 +89,31 @@ async def test_the_owner_runs_after_the_store_changes_and_not_while_it_is_idle(
             return fetch["state"] == "awaiting_source_host"
 
         await eventually(waiting, timeout=60, describe="the fetch to wait for its host")
-        ran = supervisor.ran
+        # A pass's own writes are a change the next poll sees: a pass after it writes
+        # nothing, and then the store is idle.
+        ran = await _settled(supervisor)
         await asyncio.sleep(0.5)  # polls on an idle store
         assert supervisor.ran == ran
         _harness("source", "add", "other", "--git", str(tmp_path / "other"), *state)
         await eventually(lambda: supervisor.ran > ran, timeout=60, describe="another pass")
+        # A fetch asked while a pass runs is seen at the next poll (review L9).
+        _harness("source", "add", "third", "--git", str(tmp_path / "third"), *state)
+        supervisor.during = ["fetch", "third", *state]
+        await eventually(lambda: supervisor.during is None, timeout=60, describe="a pass")
+
+        def made() -> bool:
+            return all(f["state"] == "awaiting_source_host" for f in _harness("fetches", *state))
+
+        await eventually(made, timeout=60, describe="the fetch asked during the pass")
     finally:
         supervisor.stop_requested.set()
         await asyncio.wait_for(keeping, 30)
+
+
+async def _settled(supervisor: Counting) -> int:
+    """How many passes ran once no pass has started for longer than one takes."""
+    while True:
+        ran = supervisor.ran
+        await asyncio.sleep(3)
+        if supervisor.ran == ran:
+            return ran

@@ -307,7 +307,7 @@ class ManagerFetches(Contract):
     """Fetch sandboxes for the managed skill sources (docs/specs/managed-connectors-and-
     skills.md, MC-36): the image git runs in and its Python, their Kata placement, the
     claim each mounts read-only under ``/sandbox`` so that OpenShell makes it no workspace
-    claim of its own, and the pool ceiling and targets the helper policy is compiled
+    claim of its own, and the pool ceiling, targets and floor the helper policy is compiled
     under (MC-35)."""
 
     image: str = Field(pattern=r"^[^\s@]{1,400}@sha256:[0-9a-f]{64}$")
@@ -316,6 +316,10 @@ class ManagerFetches(Contract):
     claim: str = Field(pattern=r"^[a-z0-9](?:[a-z0-9-]{0,251}[a-z0-9])?$")
     ceiling_file: Path
     targets_file: Path
+    admin_hosts: tuple[str, ...] = Field(default=(), max_length=256)
+    owner_addresses: tuple[str, ...] = Field(default=(), max_length=256)
+    """The deployment's floor beside the built-in one, as the worker's settings give it:
+    the helper policy is compiled under it as ``policy add`` compiled it."""
 
     @field_validator("placement")
     @classmethod
