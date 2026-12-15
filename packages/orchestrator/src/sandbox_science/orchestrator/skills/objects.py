@@ -52,6 +52,12 @@ MAX_RESULT: Final = 48 * 1024 * 1024
 MAX_OBJECTS: Final = 4 * MAX_FILES + 2
 WITHHELD: Final = "left out by the fetch: over 1 MiB, or withheld by its sandbox"
 """Why a file the commit's tree names is not in the pack when its blob is not sent."""
+_MODE_BYTES: Final = 7
+"""A tree entry's mode, at most: git writes six octal digits, ``40000`` five."""
+_NAME_BYTES: Final = 255
+_PATH_CHARS: Final = 16 * 1024 * 1024
+"""Characters of the paths a walk builds, at most: 4,096 files' paths of 1,024 bytes each,
+four times over, and far beyond any pack's."""
 MAX_DEPTH: Final = 64
 """Folders deep a pack's tree may be: deeper ones refuse the result."""
 _HEADER_BYTES: Final = 4096
@@ -85,7 +91,19 @@ def verified(
     """The pack in a fetch sandbox's ``result``, once every object chains to its commit,
     and the objects that carry a signature (``commit``, ``tag``), which are recorded and
     never required. Raises ControlError (``invalid_request``) for a result that does not
-    check, naming why and nothing of its content."""
+    check, naming why and nothing of its content; any other failure in reading it is
+    such a refusal too, never an error of control's."""
+    try:
+        return _verified(result, origin=origin, ref=ref, root=root)
+    except ControlError:
+        raise
+    except Exception as error:  # untrusted input: whatever fails, refuses it
+        raise _refused(f"it cannot be read ({type(error).__name__})") from None
+
+
+def _verified(
+    result: bytes, *, origin: str, ref: str | None, root: str | None
+) -> tuple[Fetched, tuple[str, ...]]:
     if len(result) > MAX_RESULT:
         raise _refused(f"the result is over {MAX_RESULT} bytes")
     line, _, rest = result.partition(b"\n")
@@ -183,6 +201,7 @@ class _Walk:
         self.missing: list[str] = []
         self.absent: set[str] = set()
         self.visited = 0
+        self.path_chars = 0
 
     def walk(self, tree: str, prefix: str = "", depth: int = 0) -> None:
         if depth > MAX_DEPTH:
@@ -196,8 +215,15 @@ class _Walk:
             return
         at, width = 0, self.width
         while at < len(content):
-            space, nul = content.find(b" ", at), content.find(b"\0", at)
-            if space < 0 or nul < space or nul + 1 + width > len(content):
+            # Within bounds before anything is sliced or decoded: a mode of git's at most 7
+            # bytes, and a name of at most 255, as a path's part may be (``_plain``).
+            space = content.find(b" ", at, at + _MODE_BYTES + 1)
+            nul = content.find(b"\0", space + 1, space + 2 + _NAME_BYTES) if space >= 0 else -1
+            if space < 0:
+                raise _refused(f"a tree's entry has a mode over {_MODE_BYTES} bytes")
+            if nul < 0:
+                raise _refused(f"a tree's entry has a name over {_NAME_BYTES} bytes")
+            if nul + 1 + width > len(content):
                 raise _refused("a tree's entry cannot be read")
             mode, name = content[at:space], content[space + 1 : nul].decode(errors="replace")
             oid = content[nul + 1 : nul + 1 + width].hex()
@@ -208,6 +234,10 @@ class _Walk:
             if self.visited > 4 * MAX_FILES:
                 raise _refused("the pack's tree is too large to list")
             path = prefix + name
+            # Every path below a folder repeats its name: a budget of what the walk builds.
+            self.path_chars += len(path) + 1
+            if self.path_chars > _PATH_CHARS:
+                raise _refused("its paths are too long to list")
             kind = _kind(mode)
             if kind == "tree":
                 self.walk(oid, f"{path}/", depth + 1)

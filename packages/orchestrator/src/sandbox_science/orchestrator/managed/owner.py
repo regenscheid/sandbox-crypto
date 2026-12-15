@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import logging
 import re
 from typing import Final
 from urllib.parse import urlsplit
@@ -26,6 +27,7 @@ from . import fetches
 from .records import Origin
 from .store import ManagedRecords
 
+_log = logging.getLogger(__name__)
 _SCP: Final = re.compile(r"[A-Za-z0-9._-]+@([A-Za-z0-9.-]+):(?!//)")
 
 
@@ -50,19 +52,30 @@ async def own(
     fetches that ended, and those that wait for their host."""
     made: list[fetches.Fetch] = []
     for pending in fetches.pending(records):
-        host = source_host(pending.origin, ("https", "ssh"))
-        if host is None or host not in hosts:
-            why = f"{host or 'a local path'} is not among the launcher's [skills] source_hosts"
-            made.append(fetches.report(records, pending.fetch, "awaiting_source_host", why))
-            continue
-        fetches.report(records, pending.fetch, "running")
         try:
-            fetched = await asyncio.to_thread(from_git, pending.origin, pending.ref, pending.path)
+            made.append(await _made(records, pending, hosts, runner))
         except ControlError as error:
-            made.append(fetches.report(records, pending.fetch, "failed", error.message))
-            continue
-        made.append(await fetches.complete(records, pending.fetch, fetched, runner=runner))
+            # Cancelled, or its source removed, while it was made: the others go on.
+            _log.warning("fetch %d of %s: %s", pending.fetch, pending.source, error.message)
     return made
+
+
+async def _made(
+    records: ManagedRecords,
+    pending: fetches.Pending,
+    hosts: frozenset[str],
+    runner: fetches.PassRunner | None,
+) -> fetches.Fetch:
+    host = source_host(pending.origin, ("https", "ssh"))
+    if host is None or host not in hosts:
+        why = f"{host or 'a local path'} is not among the launcher's [skills] source_hosts"
+        return fetches.report(records, pending.fetch, "awaiting_source_host", why)
+    fetches.report(records, pending.fetch, "running")
+    try:
+        fetched = await asyncio.to_thread(from_git, pending.origin, pending.ref, pending.path)
+    except ControlError as error:
+        return fetches.report(records, pending.fetch, "failed", error.message)
+    return await fetches.complete(records, pending.fetch, fetched, runner=runner)
 
 
 def runner(args: argparse.Namespace) -> fetches.PassRunner | None:

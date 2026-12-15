@@ -22,7 +22,14 @@ from sandbox_science.orchestrator.control import ControlError, ControlStore
 from sandbox_science.orchestrator.control.store import store_path
 from sandbox_science.orchestrator.managed import Actor, ManagedRecords, Source, fetches, owner
 from sandbox_science.orchestrator.managed.listener import add_routes
-from sandbox_science.orchestrator.skills import SkillStore, Snapshot, from_git, snapshot
+from sandbox_science.orchestrator.skills import (
+    Fetched,
+    SkillStore,
+    Snapshot,
+    from_git,
+    objects,
+    snapshot,
+)
 from sandbox_science.orchestrator.skills.objects import WITHHELD, verified
 
 from .control_versions import at_version
@@ -538,13 +545,15 @@ async def test_an_import_is_the_askers_and_a_withheld_file_is_counted(tmp_path, 
 
 
 def test_the_estimate_counts_bytes_so_other_scripts_weigh_what_they_cost(tmp_path):
-    """Review L4: a pack's text in another script than Latin is estimated by its UTF-8
-    bytes, at its weight, not at a quarter of it."""
+    """Reviews L4 and L-c: ASCII counts at four bytes a token, and every byte of another
+    character as a token, so text no tokenizer has seen cannot pass the budget at a
+    fraction of what it costs."""
     latin = _repo(tmp_path, {"skills/a/SKILL.md": SKILL.format("a") + "x" * 3000}, "latin")
     other = _repo(tmp_path, {"skills/a/SKILL.md": SKILL.format("a") + "格" * 3000}, "other")
     small, large = (fetches.estimate(snapshot(from_git(str(repo)))) for repo in (latin, other))
-    # About 1,500 characters of each body are embedded, each two bytes more in the second.
-    assert large - small > 1400 * 2 // 4
+    # About 1,500 characters of each body are embedded: a quarter token each in the first,
+    # three tokens each (three bytes of UTF-8) in the second.
+    assert large - small > 1400 * 3 - 1500 // 4
 
 
 def test_a_reason_keeps_no_control_character(tmp_path, records):
@@ -552,3 +561,88 @@ def test_a_reason_keeps_no_control_character(tmp_path, records):
     fetch = fetches.ask(records, ADMIN, "crypto").fetch
     failed = fetches.report(records, fetch, "failed", "git: \x1b[31mno\x07\r\n")
     assert failed.detail["reason"] == "git:  [31mno   "
+
+
+def test_a_tree_entrys_mode_and_name_are_bounded_before_they_are_read():
+    """Re-review HIGH: a mode of more than git's 7 bytes, zero-padded to stay a tree's, and
+    a name of more than 255 bytes, refuse the result before either is sliced or decoded."""
+    skill = SKILL.format("a").encode()
+    blob = bytes.fromhex(_id("blob", skill))
+    padded = b"0000000040000 a\0" + bytes.fromhex(_id("tree", b"100644 SKILL.md\0" + blob))
+    named = b"100644 " + b"n" * 256 + b"\0" + blob
+    for tree, why in ((padded, "mode over 7 bytes"), (named, "name over 255 bytes")):
+        with pytest.raises(ControlError, match=why):
+            verified(
+                _crafted(("blob", skill), ("tree", tree), commit_tree=_id("tree", tree)),
+                origin="https://git.example.test/pack", ref=None, root=None,
+            )  # fmt: skip
+
+
+def test_the_paths_a_walk_builds_are_bounded():
+    """Re-review HIGH: every path below a folder repeats its name, so a deep chain of long
+    names over many entries builds far more than it was sent: past a budget, it is refused,
+    though each path alone would only be left out of the pack."""
+    skill = SKILL.format("a").encode()
+    blob = bytes.fromhex(_id("blob", skill))
+    leaf = b"".join(
+        b"100644 " + f"{i:04d}".encode() + b"x" * 251 + b"\0" + blob for i in range(1100)
+    )
+    trees: list[tuple[str, bytes]] = [("blob", skill), ("tree", leaf)]
+    inner = leaf
+    for _ in range(60):
+        inner = b"40000 " + b"d" * 255 + b"\0" + bytes.fromhex(_id("tree", inner))
+        trees.append(("tree", inner))
+    own = b"100644 SKILL.md\0" + blob
+    skills = b"40000 a\0" + bytes.fromhex(_id("tree", own)) + b"40000 z\0"
+    skills += bytes.fromhex(_id("tree", inner))
+    top = b"40000 skills\0" + bytes.fromhex(_id("tree", skills))
+    trees += [("tree", own), ("tree", skills), ("tree", top)]
+    with pytest.raises(ControlError, match="paths are too long to list"):
+        verified(
+            _crafted(*trees, commit_tree=_id("tree", top)),
+            origin="https://git.example.test/pack", ref=None, root=None,
+        )  # fmt: skip
+
+
+def test_any_failure_in_reading_a_result_refuses_it(tmp_path, monkeypatch):
+    """Re-review HIGH: whatever fails in reading an untrusted result refuses it, so its
+    fetch fails, rather than being an error of control's listener."""
+    repo = _repo(tmp_path, PACK)
+
+    def failing(*args: object) -> None:
+        raise ValueError("something nobody foresaw")
+
+    monkeypatch.setattr(objects, "select", failing)
+    with pytest.raises(ControlError, match=r"cannot be read \(ValueError\)"):
+        verified(_result(repo), origin=str(repo), ref=None, root=None)
+
+
+async def test_a_fetch_cancelled_while_its_pack_is_imported_keeps_nothing(
+    tmp_path, records, monkeypatch
+):
+    """Re-review L-b: the import checks in its own transaction that its fetch is still
+    open, so a cancel that lands while the pack is read keeps no import; and the host's
+    owner goes on with its other fetches."""
+    for source in ("crypto", "other"):
+        _repo(tmp_path, PACK, source)
+    # The user's git maps the host to the local repositories: no network.
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", f"url.{tmp_path.as_uri()}/.insteadOf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "https://git.example.test/")
+    for source in ("crypto", "other"):
+        body = Source(kind="git", origin=f"https://git.example.test/{source}")
+        records.add(ADMIN, "source", source, body)
+        fetches.ask(records, ADMIN, source)
+    real = snapshot
+
+    def cancelling(fetched: Fetched) -> Snapshot:
+        if fetches.fetches(records, "crypto")[0].state != "failed":
+            fetches.cancel(records, OPERATOR, "crypto")  # as an admin does, meanwhile
+        return real(fetched)
+
+    monkeypatch.setattr(fetches, "snapshot", cancelling)
+    made = await owner.own(records, frozenset({"git.example.test"}))
+    assert [found.source for found in made] == ["other"]
+    (crypto,) = fetches.fetches(records, "crypto")
+    assert (crypto.state, crypto.import_id) == ("failed", None)
+    assert [found.source for found in SkillStore(records.control).imports()] == ["other"]

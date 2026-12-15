@@ -23,6 +23,7 @@ import json
 import re
 import sqlite3
 from collections.abc import Awaitable, Callable
+from functools import partial
 from typing import Final, Literal, cast
 
 from sandbox_science.contracts.model import Contract
@@ -193,7 +194,11 @@ async def complete(
         snap = snapshot(fetched)
         # The import is the asker's, as a skill import is its user's (SK-2).
         author = Author(kind="user", user=found.actor.shown)
-        imported, same = await asyncio.to_thread(skills.add, found.source, snap, author)
+        imported, same = await asyncio.to_thread(
+            partial(skills.add, found.source, snap, author, before=partial(_still_open, fetch))
+        )
+    except _EndedError:
+        raise  # cancelled, or its source removed, meanwhile: nothing was kept
     except ControlError as error:
         return await asyncio.to_thread(_ended, records, fetch, "failed", {"reason": error.message})
     detail: dict[str, object] = {
@@ -228,16 +233,17 @@ def fetches(
 def estimate(snap: Snapshot) -> int:
     """The tokens a pass over ``snap`` takes, at most about: its catalog's messages and its
     whole answer, sent once (the pass is not tried again within a fetch), and the texts its
-    skills' embeddings read, at four bytes of UTF-8 a token, which counts text in other
-    scripts than Latin at its weight rather than a quarter of it."""
-    asked = sum(len(str(message["content"]).encode()) for message in messages(snap))
+    skills' embeddings read. ASCII counts at four bytes a token; every byte of any other
+    character counts as a token, since text no tokenizer has seen, such as rare characters,
+    can cost a token a byte. The owner's crypto packs come to about 93,000 this way."""
+    texts = [str(message["content"]) for message in messages(snap)]
     files = {f.path: f.content for f in snap.fetched.files}
-    texts = 0
     for skill in snap.skills:
         content = files.get(f"{skill.name}/SKILL.md", b"").decode(errors="replace")
-        texts += len(f"{skill.name}\n{skill.description}\n".encode())
-        texts += len(body(content)[:EMBEDDED_BODY].encode())
-    return (asked + texts) // 4 + ANSWER_TOKENS
+        texts.append(f"{skill.name}\n{skill.description}\n{body(content)[:EMBEDDED_BODY]}")
+    data = "".join(texts).encode()
+    plain = len(data.decode("ascii", errors="ignore"))
+    return plain // 4 + (len(data) - plain) + ANSWER_TOKENS
 
 
 async def _pass(
@@ -255,6 +261,17 @@ async def _pass(
             "estimated": tokens,
         }
     return {"estimated": tokens, **await runner(skills, snap)}
+
+
+class _EndedError(ControlError):
+    """The fetch ended while its pack was being imported, which keeps nothing then."""
+
+
+def _still_open(fetch: int, db: sqlite3.Connection) -> None:
+    """In the import's own transaction: refuse it when the fetch ended meanwhile."""
+    found = _fetch(db, fetch)
+    if found.state not in OPEN:
+        raise _EndedError(CONFLICT, f"fetch {fetch} ended {found.state}: its import is not kept")
 
 
 def _open(db: sqlite3.Connection, source: str) -> int | None:

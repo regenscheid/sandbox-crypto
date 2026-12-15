@@ -16,7 +16,7 @@ import json
 import re
 import sqlite3
 import struct
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Final, cast
@@ -179,16 +179,21 @@ class SkillStore:
         author: Author,
         *,
         derived: dict[str, Any] | None = None,
+        before: Callable[[sqlite3.Connection], None] | None = None,
     ) -> tuple[Imported, bool]:
         """Keep an import of ``source``; ``True`` when its latest import is already this
         one, from the same place at the same revision, and nothing was added. ``derived``
-        is what the import's model pass derived, for the report (SK-32)."""
+        is what the import's model pass derived, for the report (SK-32). ``before`` is a
+        check made first in the import's own transaction, which keeps nothing if it fails,
+        as a managed fetch's that its fetch is still open."""
         _source(source)
         got = snapshot.fetched
         if (source == BUILTIN) != (got.kind == BUILTIN):
             raise ControlError(INVALID_REQUEST, f"{BUILTIN!r} names the built-in skills only")
         with self.control.write() as tx:
             db = tx.sql
+            if before is not None:
+                before(db)
             latest = next(iter(_imports(db, source)), None)
             here = (snapshot.sha256, got.kind, got.origin, got.ref, got.commit)
             if latest is not None and here == (
