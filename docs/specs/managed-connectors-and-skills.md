@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: MIT -->
 # Managed connectors and skills: servers, sources, projects and pins from the app, a CLI or a file
 
-Status: Decided by the owner on 2026-12-15 ("accept the defaults and build it"), with the open questions below as proposed; being built, lanes M1 to M8. It answers the owner's request of
+Status: Decided by the owner on 2026-12-15 ("accept the defaults and build it"), with the open questions below as proposed; being built, lanes M1 to M8. Lane M1 is built ([as built](#m1-as-built)): the records, their operations, events and states, the harness CLI with `apply`, and the migration from the configurations; nothing reads the records to serve a run until M2. It answers the owner's request of
 2026-12-14 and 2026-12-15 for "a coherent interface for adding connectors and skills,
 globally and per-project", where "the servers and sources [are] addable from the app, too".
 It carries four owner decisions of 2026-12-15, marked where they apply: the app adds and
@@ -855,6 +855,61 @@ registrar and sealing it uses, and after F21 has run on babbage, which decides w
 builds quiet-moment rotation; M6 grows with each, its first part (read-only page) after M1;
 the rest of M8 last. Until M2 the records change nothing a run sees, so M1 can merge on its
 own.
+
+### M1 as built
+
+Built on 2026-12-15: MC-1 to MC-11, MC-43, MC-44 and MC-50, and fixtures F1's API part,
+F2, F3 and F14, under these limits.
+
+- **Records** (`orchestrator/managed/records.py`, `store.py`; control store version 100):
+  one table, `managed_records`, keyed by kind and name, for servers, credentials (named by
+  their server), connector projects, assignments (`PROJECT/SERVER`) and skill sources, each
+  with its revision, owner, status (`active`, `disabled` for a server, `removed` for a
+  tombstone, which the store never deletes) and body; and `managed_events`, which the
+  store refuses to update or delete. A server's `url` may be left out, as `[mcp_direct]`
+  leaves it today: the project policy's. Its servers behind a portal (`behind`) keep what
+  `about` and `index` say of `SERVER/BEHIND`. Connections (MC-51) and fetches (MC-38) have
+  no records yet.
+- **Operations** (`ManagedRecords`): `add`, `change`, `disable`, `restore`, `remove`,
+  `detach` and `undo`, and `apply`'s steps, each one transaction with its event; every
+  check's refusal is an event of its own, and every change a log line `managed change: …`.
+  An actor of the way `app` who is not an admin is refused (`policy_denied`, the
+  workspace's 403); the workspace's routes are M6's. The bounds are MC-4's, with the hard
+  32 connector projects: the operator's `max_connectors` is the owners' to apply
+  (`awaiting_slot`, M2), as whether a connector project is one of control's `projects`
+  (MC-27) is. Removing a server takes its assignments and credential with it, and is
+  refused when another owner holds one of them; removing a source a project pins is
+  refused, naming the projects. Undo reverses an assign, an unassign, a connector
+  project's add or removal, a disable, a restore and a change of fields.
+- **States** (MC-15): the records alone tell `awaiting_credential`, `awaiting_connection`
+  (every `oauth` server, until M7), `disabled` and `removed`, and a credential's own
+  state; what needs the owners' report is `unknown` until M2.
+- **Credentials** (MC-9): `credential set` reads a file of `KEY=VALUE` lines that is the
+  operator's own, mode 600 and not a link, or named environment variables, never an
+  argument, and then needs sealing (MC-19), lane M3's: until then it refuses and stores
+  nothing, and a file's `credential_file` is refused the same way. The one credential M1
+  stores is `external`, a provider the operator registers.
+- **The file** (`orchestrator/managed/declared.py`): MC-11's form, with `credential =
+  "external"` and a server's `provider` for an adopted one. A project's `pins` are refused
+  until fetched revisions exist (M5). An apply refuses a plan with a refusal, so it
+  applies all of a file or none of it.
+- **The CLI** (`sandbox-science-harness managed`, `orchestrator/cli_managed.py`): `list`,
+  `show`, `events`, `server add|change|disable|restore|remove`, `credential set|withdraw`,
+  `project add|remove`, `assign`, `unassign`, `source add|change|remove`, `detach`, `undo`
+  and `apply [--dry-run] [--plan DIGEST] [--adopt NAME]`. `fetch`, `pin`, `unpin`, `key` and
+  `connect` are M5's, M3's and M7's; `sandbox-science managed` and `sandbox-science-kubernetes
+  managed` are not built, so the operator runs the harness's command with `--state-dir`
+  (in Kubernetes through `kubectl exec` into the control container).
+- **Migration** (MC-50): version 100 makes each source the control store has imports of an
+  interactive source record from its latest import. `up` writes the host config's
+  `[mcp_direct]` and `[skills.packs]` as the file `launcher` and applies it; a refusal is
+  said and `up` goes on. With `[connectors]`, the site generator writes the site's
+  `[mcp_direct]` and `[skills.packs]` as the file `site` into control's Secret
+  (`managed.toml`, `control.json`'s `managed_file`), which control applies at each start,
+  logging a refusal and starting all the same; without `[connectors]` the Secrets stay as
+  they were. Each server with credential headers adopts the configuration's provider (on a
+  host, the one of `providers` when it names one) and its credential is `external`; packs
+  are not pinned by the file.
 
 ## Open questions
 

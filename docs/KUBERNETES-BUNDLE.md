@@ -155,7 +155,7 @@ corresponding cluster authority; this is not a replacement for cluster Secret po
 
 | Secret setting | Required keys copied to `/private/<key>` |
 | --- | --- |
-| `secrets.control` | `control.json`, `runtime-manager-token.sha256`, `worker-token`, `control.crt`, `control.key`, `worker-ca.crt`; with `[mcp_direct]` also `mcp-check-token.sha256` |
+| `secrets.control` | `control.json`, `runtime-manager-token.sha256`, `worker-token`, `control.crt`, `control.key`, `worker-ca.crt`; with `[mcp_direct]` also `mcp-check-token.sha256`, and with `[connectors]` too `managed.toml` |
 | `secrets.workspace` | `worker-token`, `worker-ca.crt`; with `[mcp_direct]` also `mcp-check-token`, which no other Secret may project |
 | `secrets.worker` | `worker.toml`, `worker.crt`, `worker.key` |
 | `secrets.middleware` | `middleware.toml`, `middleware.crt`, `middleware.key` |
@@ -626,6 +626,15 @@ openshell_workspace = "default"           # the instance's OpenShell workspace
 # size = "64Mi"
 # mode = "pairs"                          # the one layout built
 ```
+
+With `[connectors]`, `site` also writes `[mcp_direct]` and the site's `[skills.packs]` as
+the managed file `site` (`managed.toml` in control's Secret, `control.json`'s
+`managed_file`), which control applies as records at each start: the same projects,
+servers and provider, owned by the file, each credential `external`, read-only to the
+`sandbox-science-harness managed` commands (run in the control container with
+`--state-dir /var/lib/sandbox-science/control`) until detached. Nothing reads the records
+to serve a run yet, so a file control cannot apply is logged and control starts all the
+same ([M1 as built](specs/managed-connectors-and-skills.md#m1-as-built)).
 
 An older `[mcp_direct] project = "<p>"` is read as `projects = ["<p>"]`, and `site` and
 `check --site` say so in a notice: write `projects`. Without `[connectors]`, `projects` and a
