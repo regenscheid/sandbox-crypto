@@ -225,12 +225,13 @@ jobs:
   # Nightly: the slow tier four times, to measure how often its tests flake. One repetition
   # of the whole tier takes about 25 minutes on the runner, so the tier is divided into seven
   # shards by test module, each a job that runs its tests four times (2026-12-16: with five,
-  # two shards passed their 36-minute bound). Each job's summary gives the flake rate it
-  # observed; add the seven for the night's rate.
+  # two shards passed their 36-minute bound; with seven, the connector sandboxes' shard took
+  # 36 minutes, so each job has 45). Each job's summary gives the flake rate it observed; add
+  # the seven for the night's rate.
   repeat:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 55
     strategy:
       fail-fast: false
       matrix:
@@ -247,7 +248,7 @@ jobs:
           enable-cache: true
       - run: uv sync --locked
       - run: >-
-          scripts/ci_pytest.sh 2400 slow --shard=${{ matrix.shard }}/7 -n auto --count 4
+          scripts/ci_pytest.sh 3000 slow --shard=${{ matrix.shard }}/7 -n auto --count 4
           -o tmp_path_retention_policy=failed --timeout=300 --timeout-method=thread
           -o faulthandler_timeout=280
           --ignore=packages/orchestrator/tests/test_skills_staging.py
