@@ -111,7 +111,8 @@ async def test_an_admins_connect_answers_the_url_and_only_its_session_completes_
     assert (await client.post(url, json={"expected": 0}, headers=member)).status == 403
     first = await client.post(url, json={"expected": 0}, headers=admin)
     assert first.status == 200
-    (earlier,) = (c for n, c in first.cookies.items() if n.startswith(managed_routes.BINDING))
+    # A Connect that only starts a discovery begins no sign-in, so it binds nothing.
+    assert not [n for n in first.cookies if n.startswith(managed_routes.BINDING)]
     made = await first.json()
     assert (made["connection"]["step"], made["authorization_url"]) == ("discovering", None)
     deployment.discovered()
@@ -119,9 +120,13 @@ async def test_an_admins_connect_answers_the_url_and_only_its_session_completes_
     ((found),) = shown["connections"]
     assert found["connection"]["step"] == "ready"
     # A binding the browser sends is never adopted: each Connect makes its own (note 1).
-    second = await client.post(url, json={"expected": found["revision"]}, headers=admin)
+    planted = "test-planted-binding-value"
+    names = (managed_routes.BINDING, f"{managed_routes.BINDING}-{client.server.port}")
+    sent = {**admin, "Cookie": "; ".join(f"{name}={planted}" for name in names)}
+    second = await client.post(url, json={"expected": found["revision"]}, headers=sent)
     (binding,) = (c for n, c in second.cookies.items() if n.startswith(managed_routes.BINDING))
-    assert binding.value != earlier.value  # the browser sent the first: not adopted
+    assert binding.key in names  # the name the browser sent it under
+    assert binding.value != planted  # and not adopted
     # Plain HTTP here, as on a host's loopback: no __Host- prefix, which needs Secure.
     assert (binding["httponly"], binding["samesite"], binding["path"]) == (True, "Lax", "/")
     attempt = await second.json()

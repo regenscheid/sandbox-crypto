@@ -374,12 +374,14 @@ async def connect(request: web.Request) -> web.Response:
     # A new value at each Connect: one the browser sent, which another page of the origin
     # could have set, binds nothing (review note 1).
     binding = secrets.token_urlsafe(32)
+    attempted: list[bool] = []
 
     def made() -> dict[str, object]:
         found = managed.connect_by_app(
             documents, actor, server, expected=asked.expected, scopes=asked.scopes,
             binding=binding,
         )  # fmt: skip
+        attempted.append(found.url is not None)
         return {
             **found.shown.model_dump(mode="json"),
             "authorization_url": found.url,
@@ -387,7 +389,9 @@ async def connect(request: web.Request) -> web.Response:
         }
 
     response = await json_response(request, made)
-    if response.status == 200:
+    # Only a Connect that began a sign-in binds the browser: one that only starts a
+    # discovery leaves the binding of a sign-in this browser has open as it was.
+    if response.status == 200 and any(attempted):
         response.set_cookie(
             _binding(request),
             binding,

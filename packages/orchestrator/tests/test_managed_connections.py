@@ -866,6 +866,17 @@ def test_a_revocation_not_made_is_said_never_silent(
     assert event.detail["revocation"] == said.outcome
 
 
+def test_a_connection_only_discovered_is_not_disconnected(store: Store) -> None:
+    """A discovery that found its registration (``ready``) began no sign-in and holds no
+    grant: a disconnect of it is refused as of a connection that is not connected."""
+    store.registered()
+    found = store.connection()
+    assert found.connection.step == "ready"
+    with pytest.raises(ControlError, match="not connected"):
+        managed.disconnect(store.records, ADMIN, "notes", expected=found.revision)
+    assert store.connection().connection.step == "ready"
+
+
 def test_a_second_disconnect_leaves_the_first_ones_revocation_to_be_made(store: Store) -> None:
     """MC-59: a disconnect asked again while the first one's revocation waits is refused, so
     that the grant is still revoked before its provider goes, not left live upstream."""

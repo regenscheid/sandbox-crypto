@@ -147,12 +147,13 @@
 
   /** A connect's answer: a discovery to follow, or a sign-in to open now, in the click. */
   function answered(answer: ConnectAnswer, scopes: string[]) {
-    beganSignIn(server.name, answer.authorization_expires);
     const url = answer.authorization_url;
     if (url === null) {
+      // A discovery begins no sign-in, and the browser's binding is left as it was.
       flow = { kind: 'discovering', revision: answer.revision, scopes, since: Date.now() };
       return;
     }
+    beganSignIn(server.name, answer.authorization_expires);
     flow = {
       kind: 'signing_in',
       revision: answer.revision,

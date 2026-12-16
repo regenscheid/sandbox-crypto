@@ -536,6 +536,38 @@ describe('an admin’s Connect', () => {
   });
 });
 
+describe('a Connect that only starts a discovery', () => {
+  it('leaves no sign-in open for another server’s Connect to warn of', async () => {
+    setViewer(ADMIN);
+    vi.spyOn(window, 'open').mockImplementation(() => null);
+    const world = {
+      found: shown(3),
+      others: [{ ...shown(1), server: 'other' }],
+    };
+    serve(
+      world,
+      {
+        connect: () => ({
+          ...shown(4, { state: 'connecting', step: 'discovering' }),
+          authorization_url: null,
+          authorization_expires: null,
+        }),
+      },
+      twoServers(),
+    );
+    const target = place(ManagedPage);
+    await settle();
+    button(card(target), 'Connect').click();
+    flushSync();
+    button(card(target), 'Connect it').click();
+    await settle();
+    button(card(target, 'other'), 'Connect').click();
+    flushSync();
+    expect(text(card(target, 'other'))).not.toContain('is still open');
+    expect(window.open).not.toHaveBeenCalled();
+  });
+});
+
 describe('an admin’s Reconnect', () => {
   it('offers the scopes a call was refused for, unticked, and asks only those ticked', async () => {
     setViewer(ADMIN);

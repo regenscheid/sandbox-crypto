@@ -648,7 +648,8 @@ def disconnect(records: ManagedRecords, actor: Actor, server: str, *, expected: 
         revision, body, _ = stored(db, server)
         if revision != expected:
             raise _moved(server, revision, expected)
-        if not body.live and body.step is None:
+        if not body.live and body.step in (None, "ready"):
+            # A discovery that found its registration begins no sign-in: nothing to end.
             raise ControlError(CONFLICT, f"server {server} is not connected")
         if body.step == "disconnecting":
             # A second disconnect would end the pending revocation, leaving the grant live at

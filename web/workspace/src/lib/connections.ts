@@ -269,8 +269,8 @@ export function openSignIn(url: string): boolean {
  * leaves that sign-in unable to complete here. */
 let began: { server: string; until: number } | null = null;
 
-/** This page asked a Connect of `server`, whose sign-in, if one was begun, is open until
- * `expires`. */
+/** This page began a sign-in of `server`, open until `expires`: a Connect that only
+ * started a discovery begins none, and sets no binding. */
 export function beganSignIn(server: string, expires: string | null): void {
   const until = expires === null ? Number.NaN : Date.parse(expires);
   began = { server, until: Number.isFinite(until) ? until : Date.now() + 10 * 60_000 };
