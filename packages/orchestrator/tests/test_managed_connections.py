@@ -190,6 +190,34 @@ def test_a_first_connect_asks_a_discovery_and_only_an_admin_or_the_operator_may(
     assert {e.actor.name for e in refused} == {"bob", "andy"}
 
 
+def test_a_change_of_a_connection_read_before_it_moved_names_its_revision(
+    store: Store,
+) -> None:
+    """MC-3, as lane M6's pages tell it: a connect or a disconnect naming a revision the
+    connection is no longer at is a conflict whose details name the revision it is at; a
+    conflict of any other kind names none, so a page reads only the first as "it changed"
+    (a live connection whose registration no longer fits says to disconnect it first)."""
+    store.registered()
+    store.exchanged()
+    at = store.connection().revision
+    for change in (
+        lambda: managed.connect(
+            store.records, ADMIN, "notes", expected=at - 1, origin=ORIGIN, binding=BINDING
+        ),
+        lambda: managed.disconnect(store.records, ADMIN, "notes", expected=at - 1),
+    ):
+        with pytest.raises(ControlError, match="read it again") as refused:
+            change()
+        assert (refused.value.kind, refused.value.details) == ("conflict", {"revision": at})
+    assert store.connection().revision == at  # nothing changed
+    with pytest.raises(ControlError, match="disconnect it first") as unfit:
+        managed.connect(
+            store.records, ADMIN, "notes", expected=at, origin="http://127.0.0.1:8200",
+            binding=BINDING,
+        )  # fmt: skip
+    assert (unfit.value.kind, unfit.value.details) == ("conflict", {})
+
+
 @pytest.mark.parametrize(
     ("server", "match"),
     [
@@ -836,6 +864,31 @@ def test_a_revocation_not_made_is_said_never_silent(
     assert shown in (found.revocation or "")
     (event,) = [e for e in store.records.events(name="notes") if e.operation == "disconnected"]
     assert event.detail["revocation"] == said.outcome
+
+
+def test_a_connection_only_discovered_is_not_disconnected(store: Store) -> None:
+    """A discovery that found its registration (``ready``) began no sign-in and holds no
+    grant: a disconnect of it is refused as of a connection that is not connected."""
+    store.registered()
+    found = store.connection()
+    assert found.connection.step == "ready"
+    with pytest.raises(ControlError, match="not connected"):
+        managed.disconnect(store.records, ADMIN, "notes", expected=found.revision)
+    assert store.connection().connection.step == "ready"
+
+
+def test_a_second_disconnect_leaves_the_first_ones_revocation_to_be_made(store: Store) -> None:
+    """MC-59: a disconnect asked again while the first one's revocation waits is refused, so
+    that the grant is still revoked before its provider goes, not left live upstream."""
+    store.registered()
+    store.exchanged()
+    managed.disconnect(store.records, ADMIN, "notes", expected=store.connection().revision)
+    with pytest.raises(ControlError, match="being disconnected"):
+        managed.disconnect(store.records, ADMIN, "notes", expected=store.connection().revision)
+    found = store.connection().connection
+    assert (found.state, found.step) == ("awaiting_connection", "disconnecting")
+    (job,) = managed.jobs(store.records).revoke
+    assert job.provider == "ss-mcp-notes"
 
 
 def test_a_removed_servers_connection_is_disconnected(store: Store) -> None:

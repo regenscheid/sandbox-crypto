@@ -67,6 +67,7 @@ import type {
   SessionDetail,
   SessionUsageView,
   SessionView,
+  Shown,
   SkillImportView,
   SkillSettingsChange,
   SkillSettingsView,
@@ -428,6 +429,22 @@ export interface SourceBody {
   path: string | null;
   model_pass: boolean;
 }
+
+/** Every managed `oauth` server's connection (MC-51 to MC-60), as the workspace answers it. */
+export interface ManagedConnections {
+  connections: Shown[];
+}
+
+/** An admin's Connect or Reconnect (MC-54): the connection, `discovering` until the
+ * registrar's discovery stands, else with the attempt's authorization URL, which holds its
+ * state and is in this answer alone, and until when its callback is taken. */
+export type ConnectAnswer = Shown & {
+  authorization_url: string | null;
+  authorization_expires: string | null;
+};
+
+/** An admin's Disconnect (MC-59): the connection, and what becomes of its grant upstream. */
+export type DisconnectAnswer = Shown & { upstream: string };
 
 /** The events' filters: a record's kind and name, the way, the actor as shown, a page. */
 export interface ManagedEventFilter {
@@ -995,6 +1012,21 @@ export const api = {
     }),
   unpinSource: (project: string, source: string) =>
     post<ManagedPinChange>(`/managed/projects/${part(project)}/sources/${part(source)}/unpin`, {}),
+  /** Every managed `oauth` server's connection (MC-51 to MC-60): every user's to read. */
+  managedConnections: (signal?: AbortSignal) =>
+    get<ManagedConnections>('/managed/connections', { signal }),
+  /** One server's connection, as the listing shows it. */
+  connection: (server: string, signal?: AbortSignal) =>
+    get<Shown>(`/managed/servers/${part(server)}/connection`, { signal }),
+  /** An admin's Connect, or Reconnect while it is live, naming the connection's revision
+   * read and the scopes the admin ticked (MC-54, MC-58). Its answer sets this browser's
+   * binding cookie (HttpOnly, never the page's to read), which ties the attempt to this
+   * browser session: only it completes the sign-in, and a later Connect replaces it. */
+  connect: (server: string, expected: number, scopes: string[]) =>
+    post<ConnectAnswer>(`/managed/servers/${part(server)}/connect`, { expected, scopes }),
+  /** An admin's Disconnect, naming the connection's revision read (MC-59). */
+  disconnect: (server: string, expected: number) =>
+    post<DisconnectAnswer>(`/managed/servers/${part(server)}/disconnect`, { expected }),
   /** Make a file's record the app's and the CLI's (MC-8). */
   detach: (kind: string, name: string, expected: number) =>
     post<ManagedChange>('/managed/detach', { kind, name, expected }),

@@ -8,6 +8,7 @@ import {
   historyHref,
   issuesHref,
   ledgerEntryHref,
+  managedHref,
   ledgerHref,
   memoryHref,
   parseRoute,
@@ -93,6 +94,9 @@ describe('routes', () => {
     ['#/projects/p1/mcp', { view: 'mcp', project: 'p1' }],
     ['#/projects/p1/mcp/notes', { view: 'mcp', project: 'p1', server: 'notes' }],
     ['#/settings/connectors', { view: 'managed' }],
+    ['#/settings/connectors/servers/oauth-server', { view: 'managed', server: 'oauth-server' }],
+    ['#/settings/connectors/sources/pack', { view: 'missing' }],
+    ['#/settings/connectors/servers/%E0', { view: 'missing' }],
     ['#/settings/other', { view: 'missing' }],
     ['#/projects/p1/memory/', { view: 'memory', project: 'p1' }],
     ['#/projects/p1/memory/mem-1', { view: 'missing' }],
@@ -139,6 +143,8 @@ describe('routes', () => {
       session: 's#1',
     });
     expect(parseRoute(usageHref('p 1'))).toEqual({ view: 'usage', project: 'p 1' });
+    expect(parseRoute(managedHref())).toEqual({ view: 'managed' });
+    expect(parseRoute(managedHref('a/b'))).toEqual({ view: 'managed', server: 'a/b' });
     expect(parseRoute(documentHref('p1', 'notes.md', 2))).toEqual({
       view: 'document',
       project: 'p1',

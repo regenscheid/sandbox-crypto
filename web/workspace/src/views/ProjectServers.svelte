@@ -4,12 +4,16 @@
      operator must approve, and for admins Assign (a picker of the deployment's servers,
      each in its own state) and Unassign, each asking first, naming the project; and the
      way to Settings → Connectors & skills. It reads what that page reads, so a server's
-     state is worded alike on both. -->
+     state is worded alike on both; an `oauth` server's connection, one for the whole
+     deployment, shows as on its card there (`ConnectionFacts`), where it is connected,
+     reconnected and disconnected. -->
 <script lang="ts">
   import { api } from '../lib/api';
-  import type { ManagedOverview } from '../lib/api-types';
+  import type { ManagedOverview, Shown } from '../lib/api-types';
+  import { readConnections } from '../lib/connections';
   import {
     assignmentState,
+    CONNECTION_STATES,
     expectedOf,
     fileBlock,
     readOverview,
@@ -21,6 +25,7 @@
   import { managedBlock } from '../lib/viewer.svelte';
   import ApprovalEntry from './ApprovalEntry.svelte';
   import ConfirmAction from './ConfirmAction.svelte';
+  import ConnectionFacts from './ConnectionFacts.svelte';
   import ErrorMessage from './ErrorMessage.svelte';
   import Popover from './Popover.svelte';
 
@@ -34,6 +39,8 @@
   let picking = $state(false);
   let assigning = $state<string | null>(null);
   let assignError = $state<unknown>(null);
+  let connections = $state<Map<string, Shown> | null>(null);
+  let connectionsFailure = $state<unknown>(null);
 
   async function load() {
     try {
@@ -41,6 +48,15 @@
       failure = null;
     } catch (caught) {
       failure = caught;
+    }
+    // The connections only of an `oauth` server assigned here: none read otherwise.
+    if (!assigned.some(({ server }) => server.auth === 'oauth')) return;
+    try {
+      connections = readConnections(await api.managedConnections());
+      connectionsFailure =
+        connections === null ? new Error("the workspace's answer lists no connections") : null;
+    } catch (caught) {
+      connectionsFailure = caught;
     }
   }
   void load();
@@ -155,7 +171,22 @@
                   </p>
                 </ConfirmAction>
               </div>
-              {#if words.key !== 'served' && words.detail}<p class="muted">{words.detail}</p>{/if}
+              {#if words.key !== 'served' && words.detail && !(server.auth === 'oauth' && CONNECTION_STATES.has(words.key))}<p
+                  class="muted"
+                >
+                  {words.detail}
+                </p>{/if}
+              {#if server.auth === 'oauth'}
+                <dl class="facts connection">
+                  <ConnectionFacts
+                    found={connections?.get(server.name) ?? null}
+                    failure={connectionsFailure}
+                  />
+                </dl>
+                <a href={managedHref(server.name)}
+                  >Its connection in Settings → Connectors &amp; skills</a
+                >
+              {/if}
               {#if found.control?.approval}<ApprovalEntry
                   entry={found.control.approval.entry}
                   compared={found.control.approval.compared}
@@ -222,6 +253,10 @@
   }
   .assigned p {
     margin: 2px 0;
+  }
+  .connection {
+    margin: 4px 0;
+    font-size: 13px;
   }
   .picker li {
     display: flex;

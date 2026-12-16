@@ -676,6 +676,30 @@ export interface ConflictAuthor {
   author: DocumentAuthor;
 }
 
+/** A connection as an answer shows it: who began what, and who connected it, by name alone (``Actor.shown``). */
+export interface ConnectionShown {
+  state: State;
+  step: Step | null;
+  reason: string | null;
+  host: string | null;
+  discovery: string | null;
+  redirect_uri: string | null;
+  by: string | null;
+  registration: Registration | null;
+  attempt: string | null;
+  refused_client: boolean;
+  scopes: string[];
+  wanted: string[];
+  expires_at: number | null;
+  connected_by: string | null;
+  connected_at: string | null;
+  refreshed_at: string | null;
+  refresh_failure: string | null;
+  revocation: string | null;
+  revoking: number;
+  made_for: string | null;
+}
+
 export interface ConnectorSettings {
   project: string;
   revision: number;
@@ -2779,6 +2803,22 @@ export interface Refusal {
   cost_source: "gateway" | "model_info" | null;
 }
 
+/** What discovery found of a server and the client it registered (MC-53): never a secret. ``secret`` names the registration whose sealed client secret control keeps, for a confidential client. */
+export interface Registration {
+  issuer: string;
+  authorization_endpoint: string;
+  token_endpoint: string;
+  revocation_endpoint: string | null;
+  resource: string;
+  scopes: string[];
+  supported: string[] | null;
+  iss_required: boolean;
+  auth_method: "none" | "client_secret_basic" | "client_secret_post";
+  client_id: string;
+  redirect_uri: string;
+  secret: string | null;
+}
+
 export interface RemovedBlock {
   id: string;
   kind: string;
@@ -3097,6 +3137,16 @@ export interface SessionView {
   closed_at: string | null;
 }
 
+/** A connection as the routes and the CLI answer it: never a secret or a URL with a state in it. */
+export interface Shown {
+  server: string;
+  revision: number;
+  changed: string;
+  connection: ConnectionShown;
+  attempt: Record<string, unknown> | null;
+  revocation_endpoint: string | null;
+}
+
 /** An import of a pack: where it came from, and its report. */
 export interface SkillImportView {
   import_id: number;
@@ -3194,6 +3244,8 @@ export interface Standing {
   by: string | null;
 }
 
+export type State = "awaiting_connection" | "connecting" | "connected" | "scope_needed" | "reconnect_needed";
+
 export interface StatusPage {
   root: string | null;
   unfinished: number;
@@ -3207,6 +3259,8 @@ export interface StatusPage {
   pending_kernel_restore_work: string | null;
   pending_kernel_restore_identity: string | null;
 }
+
+export type Step = "discovering" | "awaiting_auth_hosts" | "ready" | "signing_in" | "exchanging" | "disconnecting";
 
 export interface TimelineAnswer {
   ordinal: number;

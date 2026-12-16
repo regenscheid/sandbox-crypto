@@ -4,13 +4,17 @@
      with each one's state and, where the operator approves it, the change to approve; its
      owner, and the admin's actions: Edit, Set credential, Classify, Disable or Restore,
      Remove, Detach and Withdraw. A file's server is read-only until detached (MC-8); a
-     member sees every action disabled with the reason. Connecting an OAuth server is lane
-     M7's: its state shows, and its button waits there. -->
+     member sees every action disabled with the reason. An OAuth server shows its
+     connection (`ConnectionFacts`) and offers Connect, Reconnect and Disconnect
+     (`ConnectionActions`), which a file's server takes too: an apply never connects it
+     (MC-55). -->
 <script lang="ts">
   import { api } from '../lib/api';
-  import type { ManagedOverview, ManagedServer } from '../lib/api-types';
+  import type { ManagedOverview, ManagedServer, Shown } from '../lib/api-types';
+  import { connectionWords } from '../lib/connections';
   import {
     assignmentState,
+    CONNECTION_STATES,
     credentialLine,
     fileBlock,
     fileLabel,
@@ -21,6 +25,8 @@
   import { managedBlock } from '../lib/viewer.svelte';
   import ApprovalEntry from './ApprovalEntry.svelte';
   import ConfirmAction from './ConfirmAction.svelte';
+  import ConnectionActions from './ConnectionActions.svelte';
+  import ConnectionFacts from './ConnectionFacts.svelte';
   import CredentialForm from './CredentialForm.svelte';
   import Popover from './Popover.svelte';
   import ServerForm from './ServerForm.svelte';
@@ -29,11 +35,26 @@
     server,
     overview,
     changed,
-  }: { server: ManagedServer; overview: ManagedOverview; changed: () => Promise<void> } = $props();
+    connection = null,
+    connectionFailure = null,
+  }: {
+    server: ManagedServer;
+    overview: ManagedOverview;
+    changed: () => Promise<void>;
+    /** An `oauth` server's connection, as `GET /api/v0/managed/connections` answers it. */
+    connection?: Shown | null;
+    /** Why the connections could not be read. */
+    connectionFailure?: unknown;
+  } = $props();
   const blocked = $derived(managedBlock());
   const owned = $derived(fileBlock(server.meta));
   const label = $derived(fileLabel(server.meta));
-  const standing = $derived(serverState(server));
+  const oauth = $derived(server.auth === 'oauth');
+  const standing = $derived(
+    oauth && connection && server.meta.status === 'active'
+      ? connectionWords(connection)
+      : serverState(server),
+  );
   const credential = $derived(server.credential);
   const live = $derived(credential !== null && credential.meta.status !== 'removed');
   /** Why this user may not set or withdraw the credential here; null when they may. */
@@ -95,8 +116,12 @@
             : ''}</span
         >{/if}
     </dd>
-    <dt>{server.auth === 'oauth' ? 'Connection' : 'Credential'}</dt>
-    <dd>{credentialLine(server)}</dd>
+    {#if oauth}
+      <ConnectionFacts found={connection} failure={connectionFailure} />
+    {:else}
+      <dt>Credential</dt>
+      <dd>{credentialLine(server)}</dd>
+    {/if}
     <dt>Tool index</dt>
     <dd>{server.index ? 'Lists its tools one by one' : 'Names the server, not each tool'}</dd>
     {#if Object.keys(server.behind).length}
@@ -119,7 +144,9 @@
           {#if fileLabel(assigned.meta)}<span class="muted"
               >assigned by the file {visible(fileLabel(assigned.meta)!)}</span
             >{/if}
-          {#if words.detail && words.key !== 'served'}<p class="muted">
+          {#if words.detail && words.key !== 'served' && !(oauth && CONNECTION_STATES.has(words.key))}<p
+              class="muted"
+            >
               {words.detail}
             </p>{/if}
           {#if assigned.control?.approval}
@@ -136,6 +163,9 @@
       Assigned to no project. Assign it in the Projects table, or from a project's Connectors page.
     </p>{/if}
   <div class="card-actions">
+    {#if oauth}
+      <ConnectionActions {server} found={connection} {overview} {changed} />
+    {/if}
     {#if label}
       <ConfirmAction
         label="Detach"
@@ -210,13 +240,6 @@
           </p>
         </ConfirmAction>
       {/if}
-    {:else if server.auth === 'oauth'}
-      <button
-        type="button"
-        disabled
-        title="Connecting an OAuth server comes with the connector auth service (lane M7)"
-        >Connect</button
-      >
     {/if}
     {#each awaitingClassification as assigned (assigned.project)}
       <a class="classify" href={mcpHref(assigned.project, server.name)}
@@ -265,7 +288,11 @@
       refresh={changed}
       action={(read) => write(api.serverStatus(server.name, 'remove', read))}
     >
-      <p>Remove <code>{visible(server.name)}</code> with its assignments and credential?</p>
+      <p>
+        Remove <code>{visible(server.name)}</code> with its assignments and {oauth
+          ? 'connection'
+          : 'credential'}?
+      </p>
       {#if projects.length}
         <ul>
           {#each projects as item (item.project)}
@@ -277,11 +304,16 @@
           {/each}
         </ul>
       {:else}<p class="muted">It is assigned to no project.</p>{/if}
-      <p class="muted">
-        This cannot be undone: its stored credential is deleted, and a value must be entered again.
-        It is not a revocation: revoke the credential upstream if it must stop working. Its policy
-        entries are the operator's to remove. Disable is the reversible choice.
-      </p>
+      {#if oauth}<p class="muted">
+          This cannot be undone: its connection ends as a disconnect's, its grant revoked at the
+          authorization server where it names a revocation endpoint, and its registration is
+          dropped. Its policy entries are the operator's to remove. Disable is the reversible
+          choice.
+        </p>{:else}<p class="muted">
+          This cannot be undone: its stored credential is deleted, and a value must be entered
+          again. It is not a revocation: revoke the credential upstream if it must stop working. Its
+          policy entries are the operator's to remove. Disable is the reversible choice.
+        </p>{/if}
     </ConfirmAction>
   </div>
 </article>

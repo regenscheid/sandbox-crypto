@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: MIT
 """The server side of the app's connections of ``oauth`` servers
-(docs/specs/managed-connectors-and-skills.md, MC-42, MC-52 to MC-55, MC-59); the page's
-Connect, Reconnect and Disconnect buttons are lane M6's.
+(docs/specs/managed-connectors-and-skills.md, MC-42, MC-52 to MC-55, MC-59), whose
+Connect, Reconnect and Disconnect the Settings page's server cards offer
+(``ConnectionActions.svelte``).
 
 - ``GET /api/v0/managed/connections`` and ``GET /api/v0/managed/servers/{server}/connection``:
   each ``oauth`` server's connection, for every user: its state, what is under way and why
@@ -28,13 +29,15 @@ Connect, Reconnect and Disconnect buttons are lane M6's.
   once the admin confirms it (``claim``: the first answer without one names the attempt for
   the page to ask). The code is sealed to the registrar's key at once
   (``managed.connections.callback``).
-- ``GET /oauth/callback/{server}/{segment}``, each server's redirect URI, and ``GET
-  /oauth/callback.js``: the page the authorization server sends the browser to. A
-  cross-site redirect carries no ``SameSite=Strict`` session cookie, so the page is outside
-  ``/api/`` and needs none: it echoes nothing, takes the parameters out of the address bar
-  and history at once, and posts them to the callback route above, a same-origin request
-  that carries the session. When the workspace does not take them, it shows the address it
-  was sent back to, for the operator to paste into ``managed connect --wait``.
+- ``GET /oauth/callback/{server}/{segment}``, each server's redirect URI, with ``GET
+  /oauth/callback.js`` and ``GET /oauth/callback.css``: the page the authorization server
+  sends the browser to, in the app's look. A cross-site redirect carries no
+  ``SameSite=Strict`` session cookie, so the page is outside ``/api/`` and needs none: it
+  echoes nothing, takes the parameters out of the address bar and history at once, and
+  posts them to the callback route above, a same-origin request that carries the session,
+  then tells the admin to return to the workspace's tab or close this one. When the
+  workspace does not take them, it shows the address it was sent back to, for the
+  operator to paste into ``managed connect --wait``.
 
 Connect, Reconnect, Disconnect and the callback decide as which account every project's
 calls go, as a credential does, so the app refuses them while no admin group is configured,
@@ -80,13 +83,21 @@ PAGE: Final = """<!-- SPDX-License-Identifier: MIT -->
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
-<title>Sandbox Science: completing a connection</title>
+<title>Cryptography Atlas: completing a connection</title>
+<link rel="stylesheet" href="/oauth/callback.css">
 </head>
 <body>
 <main>
+<p class="brand"><svg width="26" height="26" viewBox="0 0 64 64" aria-hidden="true">\
+<path d="M6 17 22 12v35L6 52Z" fill="#173448"/><path d="m25 12 14 5v35l-14-5Z" fill="#2E6FA7"/>\
+<path d="m42 17 16-5v35l-16 5Z" fill="#173448"/><path d="m14 38 17-7 18-7" fill="none" \
+stroke="#FFFFFF" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>\
+<circle cx="14" cy="38" r="2.5" fill="#FFFFFF"/><circle cx="31" cy="31" r="2.5" fill="#FFFFFF"/>\
+<circle cx="49" cy="24" r="4" fill="#D4A056"/></svg>Cryptography Atlas</p>
 <h1>Completing a connection</h1>
-<p id="said">The sign-in is being handed to the workspace…</p>
+<p id="said" role="status">The sign-in is being handed to the workspace…</p>
 <p id="confirm" hidden><button id="claim" type="button">Complete the connection</button></p>
+<p id="next" class="muted" hidden></p>
 <section id="cli" hidden>
 <p>If the operator began this connection with <code>managed connect --wait</code>, paste this
 address there. It completes the connection once: share it with no one else.</p>
@@ -97,7 +108,8 @@ address there. It completes the connection once: share it with no one else.</p>
 </body>
 </html>
 """
-"""The callback page: it says nothing the address holds."""
+"""The callback page, in the app's look (``STYLE``): it says nothing the address holds,
+and tells the admin to return to the workspace's tab or close this one once done."""
 SCRIPT: Final = """// SPDX-License-Identifier: MIT
 (() => {
   const params = new URLSearchParams(window.location.search);
@@ -106,6 +118,16 @@ SCRIPT: Final = """// SPDX-License-Identifier: MIT
   // The code and the state leave the address bar and the history at once.
   window.history.replaceState(null, "", window.location.pathname);
   const said = document.getElementById("said");
+  const next = document.getElementById("next");
+  // What the admin does once this page has said its piece: the workspace is in its own tab.
+  const onward = (text) => {
+    next.textContent = text;
+    next.hidden = false;
+  };
+  const when = (moment) => {
+    const time = new Date(moment);
+    return Number.isNaN(time.getTime()) ? moment : time.toLocaleString();
+  };
   const body = { server: server, segment: segment, claim: false };
   for (const name of ["state", "code", "iss", "error"]) {
     const value = params.get(name);
@@ -113,6 +135,7 @@ SCRIPT: Final = """// SPDX-License-Identifier: MIT
   }
   if (!body.state) {
     said.textContent = "This page completes a connection's sign-in, and was opened without one.";
+    onward("Return to the workspace's tab, or close this one.");
     return;
   }
   const send = () =>
@@ -128,7 +151,7 @@ SCRIPT: Final = """// SPDX-License-Identifier: MIT
           // An attempt the operator's CLI began: completed only once this admin says so.
           said.textContent =
             "The operator's CLI began this connection of " + answer.claim.server + " (" +
-            answer.claim.by + "), open until " + answer.claim.expires +
+            answer.claim.by + "), open until " + when(answer.claim.expires) +
             ". Complete it with the account you signed in with?";
           document.getElementById("confirm").hidden = false;
           const button = document.getElementById("claim");
@@ -142,22 +165,149 @@ SCRIPT: Final = """// SPDX-License-Identifier: MIT
         if (response.ok) {
           document.getElementById("confirm").hidden = true;
           said.textContent =
-            "The connection of " + answer.server + " is being completed: you may close this tab.";
+            "The workspace took the sign-in: the registrar now completes the connection of " +
+            answer.server + ".";
+          onward(
+            "Return to the workspace's tab, where the server's card shows it connected once " +
+              "that is done. You can close this tab.",
+          );
           window.close();
           return;
         }
         const why = (answer.error && answer.error.message) || "HTTP " + response.status;
         said.textContent = "The workspace did not take the sign-in: " + why;
+        said.className = "problem";
         document.getElementById("confirm").hidden = true;
+        onward("Return to the workspace's tab to connect again, or close this tab.");
         document.getElementById("address").textContent = address;
         document.getElementById("cli").hidden = false;
       })
       .catch(() => {
         said.textContent = "The workspace could not be reached.";
+        said.className = "problem";
+        onward("Return to the workspace's tab to connect again, or close this tab.");
       });
   send();
 })();
 """
+STYLE: Final = """/* SPDX-License-Identifier: MIT */
+/* The callback page in the app's look (web/workspace/src/app.css): its tokens, light and
+   dark, and a card. The Content-Security-Policy admits styles from this origin alone. */
+:root {
+  color-scheme: light dark;
+  --background: #f4f6f8;
+  --surface: #ffffff;
+  --text: #173448;
+  --body-text: #374151;
+  --muted: #6b7280;
+  --border: #e5e7eb;
+  --code: #f3f4f6;
+  --primary: #173448;
+  --on-primary: #ffffff;
+  --accent: #2e6fa7;
+  --failed: #b91c1c;
+  --shadow: 0 12px 32px rgb(23 52 72 / 12%);
+  font-family: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  font-size: 14px;
+  line-height: 1.55;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --background: #0f1720;
+    --surface: #111a24;
+    --text: #e3eaf1;
+    --body-text: #c8d1db;
+    --muted: #96a1ae;
+    --border: #243140;
+    --code: #1a2532;
+    --primary: #3b7fc0;
+    --accent: #82b6e6;
+    --failed: #f87171;
+    --shadow: 0 12px 32px rgb(0 0 0 / 40%);
+  }
+}
+* {
+  box-sizing: border-box;
+}
+[hidden] {
+  display: none !important;
+}
+body {
+  margin: 0;
+  background: var(--background);
+  color: var(--body-text);
+}
+main {
+  width: min(36rem, calc(100vw - 32px));
+  margin: 12vh auto 2rem;
+  padding: 20px 24px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  box-shadow: var(--shadow);
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 16px;
+  color: var(--text);
+  font-weight: 600;
+}
+h1 {
+  margin: 0 0 8px;
+  font-size: 1.25rem;
+  letter-spacing: -0.01em;
+  color: var(--text);
+}
+p {
+  margin: 8px 0;
+}
+.muted {
+  color: var(--muted);
+}
+.problem {
+  color: var(--failed);
+}
+button {
+  font: inherit;
+  min-height: 32px;
+  padding: 0 12px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: var(--primary);
+  color: var(--on-primary);
+  font-weight: 500;
+  cursor: pointer;
+}
+button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+code,
+pre {
+  font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  font-size: 12px;
+}
+code {
+  padding: 0.05rem 0.3rem;
+  border-radius: 3px;
+  background: var(--code);
+}
+pre {
+  margin: 4px 0 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--code);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+"""
+"""The callback page's stylesheet: the app's own is a build's, under hashed names."""
 _HEADERS: Final = {hdrs.CACHE_CONTROL: "no-store"}
 
 
@@ -194,6 +344,7 @@ def add_routes(app: web.Application) -> None:
     app.router.add_post("/api/v0/managed/oauth/callback", callback)
     app.router.add_get("/oauth/callback/{server}/{segment}", page)
     app.router.add_get("/oauth/callback.js", script)
+    app.router.add_get("/oauth/callback.css", style)
 
 
 async def listed(request: web.Request) -> web.Response:
@@ -214,7 +365,7 @@ async def one(request: web.Request) -> web.Response:
 
 async def connect(request: web.Request) -> web.Response:
     """An admin's Connect or Reconnect: the authorization URL is in this answer alone."""
-    require_credential_admin(request, "connecting a server")
+    require_credential_admin(request, "connecting a server", "managed connect")
     raw = await json_body(request, "connect JSON", limit=MAX_BODY)
     asked = _parsed(Asked, raw, '{"expected": <revision>, "scopes": [...]}')
     actor = _actor(request)
@@ -223,12 +374,14 @@ async def connect(request: web.Request) -> web.Response:
     # A new value at each Connect: one the browser sent, which another page of the origin
     # could have set, binds nothing (review note 1).
     binding = secrets.token_urlsafe(32)
+    attempted: list[bool] = []
 
     def made() -> dict[str, object]:
         found = managed.connect_by_app(
             documents, actor, server, expected=asked.expected, scopes=asked.scopes,
             binding=binding,
         )  # fmt: skip
+        attempted.append(found.url is not None)
         return {
             **found.shown.model_dump(mode="json"),
             "authorization_url": found.url,
@@ -236,7 +389,9 @@ async def connect(request: web.Request) -> web.Response:
         }
 
     response = await json_response(request, made)
-    if response.status == 200:
+    # Only a Connect that began a sign-in binds the browser: one that only starts a
+    # discovery leaves the binding of a sign-in this browser has open as it was.
+    if response.status == 200 and any(attempted):
         response.set_cookie(
             _binding(request),
             binding,
@@ -249,7 +404,7 @@ async def connect(request: web.Request) -> web.Response:
 
 
 async def disconnect(request: web.Request) -> web.Response:
-    require_credential_admin(request, "disconnecting a server")
+    require_credential_admin(request, "disconnecting a server", "managed disconnect")
     raw = await json_body(request, "disconnect JSON", limit=MAX_BODY)
     asked = _parsed(Disconnecting, raw, '{"expected": <revision>}')
     actor = _actor(request)
@@ -270,7 +425,9 @@ async def callback(request: web.Request) -> web.Response:
     session, the operations refusing anyone else (403) and keeping the refusal as an event
     (MC-43). An attempt the CLI began is first named, for the admin to confirm (``claim``)."""
     if not request.app.get(ADMIN_GROUP):
-        require_credential_admin(request, "completing a server's connection")
+        require_credential_admin(
+            request, "completing a server's connection", "managed connect --wait"
+        )
     log_action(request, "the callback of a server's connection")
     raw = await json_body(request, "callback JSON", limit=MAX_BODY)
     asked = _parsed(
@@ -303,6 +460,10 @@ async def script(request: web.Request) -> web.Response:
     return web.Response(
         text=SCRIPT, content_type="text/javascript", charset="utf-8", headers=_HEADERS
     )
+
+
+async def style(request: web.Request) -> web.Response:
+    return web.Response(text=STYLE, content_type="text/css", charset="utf-8", headers=_HEADERS)
 
 
 def _binding(request: web.Request) -> str:

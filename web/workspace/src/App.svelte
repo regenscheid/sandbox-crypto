@@ -243,7 +243,7 @@
             <McpServices projectId={routeProject} server={route.server ?? null} />
           {/key}
         {:else if route.view === 'managed'}
-          <ManagedPage />
+          <ManagedPage server={route.server ?? null} />
         {:else if route.view === 'monitor'}
           {#key route.project}
             <MonitorPage projectId={routeProject} />

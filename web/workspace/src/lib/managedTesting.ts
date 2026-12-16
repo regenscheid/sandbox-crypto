@@ -5,9 +5,16 @@
  * with the entry and command; a file's `headers` server served there, its provider the
  * operator's; an OAuth server awaiting its connection; a connector project `p1` and a
  * project `p2`; a git source fetched and pinned in `p1`, and a file's source waiting for
- * its host.
+ * its host. `shown` makes an `oauth` server's connection as `GET /api/v0/managed/connections`
+ * answers it, in any state.
  */
-import type { ManagedMeta, ManagedOverview } from './api-types';
+import type {
+  ConnectionShown,
+  ManagedMeta,
+  ManagedOverview,
+  Registration,
+  Shown,
+} from './api-types';
 
 export const ENTRY = {
   'mcp.servers.notes': {
@@ -229,4 +236,76 @@ export function managedOverview(): ManagedOverview {
       },
     ],
   };
+}
+
+/** What the registrar's discovery found of the OAuth server: an issuer, its endpoints on
+ * its own host, and the client it registered for this workspace's callback. */
+export const REGISTRATION: Registration = {
+  issuer: 'https://auth.example.test',
+  authorization_endpoint: 'https://auth.example.test/authorize',
+  token_endpoint: 'https://auth.example.test/token',
+  revocation_endpoint: 'https://auth.example.test/revoke',
+  resource: 'https://oauth.example.test/mcp',
+  scopes: ['read'],
+  supported: ['read', 'write', 'admin'],
+  iss_required: true,
+  auth_method: 'none',
+  client_id: 'client-1',
+  redirect_uri: 'http://127.0.0.1:8200/oauth/callback/oauth-server/ssssssssssssssssssssss',
+  secret: null,
+};
+
+/** The OAuth server's connection at `revision`: not connected unless `connection` says
+ * otherwise, with no open attempt unless `attempt` names one. */
+export function shown(
+  revision: number,
+  connection: Partial<ConnectionShown> = {},
+  more: Partial<Omit<Shown, 'connection'>> = {},
+): Shown {
+  return {
+    server: 'oauth-server',
+    revision,
+    changed: '2026-12-15T10:00:00+00:00',
+    attempt: null,
+    revocation_endpoint: connection.registration?.revocation_endpoint ?? null,
+    ...more,
+    connection: {
+      state: 'awaiting_connection',
+      step: null,
+      reason: null,
+      host: null,
+      discovery: null,
+      redirect_uri: null,
+      by: null,
+      registration: null,
+      attempt: null,
+      refused_client: false,
+      scopes: [],
+      wanted: [],
+      expires_at: null,
+      connected_by: null,
+      connected_at: null,
+      refreshed_at: null,
+      refresh_failure: null,
+      revocation: null,
+      revoking: 0,
+      made_for: null,
+      ...connection,
+    },
+  };
+}
+
+/** A live connection: connected by carol, granted `read`, its token expiring in an hour. */
+export function connected(revision: number, connection: Partial<ConnectionShown> = {}): Shown {
+  return shown(revision, {
+    state: 'connected',
+    registration: REGISTRATION,
+    scopes: ['read'],
+    expires_at: Date.now() + 3_600_000,
+    connected_by: 'authentik:carol',
+    connected_at: '2026-12-15T09:00:00+00:00',
+    refreshed_at: '2026-12-15T09:50:00+00:00',
+    made_for: 'https://oauth.example.test/mcp',
+    ...connection,
+  });
 }

@@ -6,7 +6,8 @@
  * app), the summary line's counts, every pending approval with its change, a policy entry
  * as YAML to copy, and who may change a record. The Settings page and the projects' pages
  * read the same answer (`GET /api/v0/managed`) through these, so that a server's state
- * reads alike wherever it is shown.
+ * reads alike wherever it is shown; an `oauth` server's connection (`connections.ts`) joins
+ * the summary and the approvals where it waits.
  */
 import type {
   JsonValue,
@@ -18,6 +19,7 @@ import type {
   ManagedRevision,
   ManagedServer,
   ManagedSource,
+  Shown,
 } from './api-types';
 import { formatCost, formatTime } from './format';
 import { ApiError } from './http';
@@ -41,7 +43,7 @@ export interface StateWords {
   /** The state's key, such as `awaiting_policy`: what the summary counts by. */
   key: string;
   label: string;
-  tone: 'ok' | 'warn' | 'failed' | '';
+  tone: 'ok' | 'warn' | 'failed' | 'info' | '';
   mover: Mover;
   /** What it means and what ends it. */
   detail: string;
@@ -81,7 +83,14 @@ const REASONS: Record<string, Omit<StateWords, 'key'>> = {
     tone: 'warn',
     mover: 'admin',
     detail:
-      'An OAuth server serves once an admin connects it, which the connector auth service (lane M7) will offer here.',
+      'An OAuth server serves once an admin connects it: Connect, on its card in Settings → Connectors & skills, signs in at its authorization server.',
+  },
+  awaiting_auth_hosts: {
+    label: 'Awaiting the auth host',
+    tone: 'warn',
+    mover: 'operator',
+    detail:
+      "Its connection's sign-in reaches a host the helper policy does not list: the operator lists it (Awaiting approval), and the registrar's discovery goes on at its next poll.",
   },
   awaiting_slot: {
     label: 'Awaiting a connector slot',
@@ -138,6 +147,33 @@ const STATES: Record<string, Omit<StateWords, 'key'>> = {
       'Turned off for every project; its records are kept, and restoring it assigns it again.',
   },
   removed: { label: 'Removed', tone: '', mover: null, detail: 'Removed: kept as a tombstone.' },
+  connecting: {
+    label: 'Connecting',
+    tone: 'info',
+    mover: null,
+    detail: 'A connection is under way: it serves no project until it is made.',
+  },
+  connected: {
+    label: 'Connected',
+    tone: 'ok',
+    mover: null,
+    detail:
+      'It holds a grant, one connection for the whole deployment, whose access token the registrar refreshes at quiet moments.',
+  },
+  scope_needed: {
+    label: 'Scope needed',
+    tone: 'warn',
+    mover: 'admin',
+    detail:
+      'A call was refused for scopes its grant lacks: an admin reconnects it, ticking the scopes to ask. Its calls go on with the scopes granted.',
+  },
+  reconnect_needed: {
+    label: 'Reconnect needed',
+    tone: 'failed',
+    mover: 'admin',
+    detail:
+      'Its grant or client was refused, or its provider is gone: an admin reconnects it. Its calls fail once its access token expires.',
+  },
   unknown: {
     label: 'State unknown',
     tone: '',
@@ -201,7 +237,7 @@ export function serverState(server: ManagedServer): StateWords {
 export function credentialLine(server: ManagedServer): string {
   if (server.auth === 'none') return 'No credential: the server takes none.';
   if (server.auth === 'oauth')
-    return 'Connected by signing in, which the connector auth service (lane M7) will offer here.';
+    return 'Connected by an admin’s sign-in at its authorization server.';
   const held = server.credential;
   if (held === null || held.meta.status === 'removed') return 'Awaiting credential.';
   const by = held.set_by ? ` by ${visible(held.set_by)}` : '';
@@ -217,6 +253,15 @@ export function credentialLine(server: ManagedServer): string {
       return `Set${at}${by}; waiting for the registrar${held.reason ? `: ${visible(held.reason)}` : ''}.${held.applied_at || held.inherited ? ' The value in force serves until then.' : ''}`;
   }
 }
+
+/** The states of an `oauth` server's connection, which its connection's facts say: a
+ * project's line names them without repeating what they mean. */
+export const CONNECTION_STATES: ReadonlySet<string> = new Set([
+  'awaiting_connection',
+  'connected',
+  'scope_needed',
+  'reconnect_needed',
+]);
 
 /** The label of the file that owns a record, which the app may not change until it is
  * detached (MC-8); null for the app's and the CLI's own. */
@@ -297,11 +342,32 @@ export interface Approval {
 }
 
 /** Every change that waits for the operator (MC-13): a server's per project, with its
- * entry and command, and a source's host the helper policy does not list. */
-export function approvals(overview: ManagedOverview): Approval[] {
+ * entry and command, an `oauth` server's sign-in at a host the helper policy does not list
+ * (MC-53), and a source's host the helper policy does not list. */
+export function approvals(
+  overview: ManagedOverview,
+  connections: ReadonlyMap<string, Shown> | null = null,
+): Approval[] {
   const found: Approval[] = [];
   for (const server of overview.servers) {
     if (server.meta.status !== 'active') continue;
+    const held = server.auth === 'oauth' ? connections?.get(server.name)?.connection : undefined;
+    if (held?.step === 'awaiting_auth_hosts' && held.host) {
+      const host = visible(held.host);
+      found.push({
+        anchor: `server:${server.name}`,
+        // The page shows a title through visible(), as each server's.
+        title: `${server.name}'s sign-in at ${held.host}`,
+        words: {
+          ...stateWords('awaiting_auth_hosts'),
+          detail: `Its connection's discovery reached ${host}, which the helper policy does not list: the operator adds it to the helper policy's auth-endpoints rule and stores it with \`sandbox-science-worker policy add --helpers\` (on a host, [mcp_direct] auth_hosts and up). The registrar goes on at its next poll.`,
+        },
+        project: null,
+        entry: null,
+        compared: null,
+        command: null,
+      });
+    }
     for (const assigned of server.assignments) {
       const words = assignmentState(assigned);
       if (words.mover !== 'operator' && words.mover !== 'none') continue;
@@ -379,8 +445,13 @@ export interface Count {
   anchor: string;
 }
 
-/** The summary line (MC-46): counts by state, each linking to its first row. */
-export function summary(overview: ManagedOverview): Count[] {
+/** The summary line (MC-46): counts by state, each linking to its first row. An `oauth`
+ * server's connection counts where it waits for the operator's auth host, or, assigned to
+ * projects that it serves meanwhile, for an admin's reconnect. */
+export function summary(
+  overview: ManagedOverview,
+  connections: ReadonlyMap<string, Shown> | null = null,
+): Count[] {
   const counts = new Map<string, Count>();
   const add = (words: { key: string; label: string }, anchor: string) => {
     const found = counts.get(words.key);
@@ -393,6 +464,16 @@ export function summary(overview: ManagedOverview): Count[] {
     else if (server.assignments.length === 0) add(serverState(server), anchor);
     for (const assigned of server.assignments)
       if (server.meta.status === 'active') add(assignmentState(assigned), anchor);
+    if (server.auth !== 'oauth' || server.meta.status !== 'active') continue;
+    const held = connections?.get(server.name)?.connection;
+    const counted = server.assignments.map((assigned) => assignmentState(assigned).key);
+    if (held?.step === 'awaiting_auth_hosts') add(stateWords('awaiting_auth_hosts'), anchor);
+    else if (
+      server.assignments.length &&
+      (held?.state === 'scope_needed' || held?.state === 'reconnect_needed') &&
+      !counted.includes(held.state)
+    )
+      add(stateWords(held.state), anchor);
   }
   for (const source of overview.sources) {
     const latest = source.fetches[0];
@@ -501,6 +582,12 @@ export function eventDetail(event: ManagedEvent): string {
     ['fetch', 'fetch'],
     ['state', ''],
     ['with', 'with'],
+    // A connection's (MC-60): what is under way, a host to list, an outcome, an OAuth error.
+    ['step', 'step'],
+    ['host', 'host'],
+    ['outcome', ''],
+    ['revocation', 'revocation'],
+    ['error', 'error'],
     ['reason', ''],
   ];
   for (const [key, word] of named) {
