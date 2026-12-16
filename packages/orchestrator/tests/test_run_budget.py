@@ -24,7 +24,13 @@ from .loop_harness import PROJECT, SESSION, Harness, Reply, call
 from .loop_harness import gateway as gateway
 from .loop_harness import harness as harness
 from .loop_harness import worker as worker
-from .test_run_service import ended, names, post, refusal, runs, serving, states
+from .test_run_service import ended, names, post, reconciled, refusal, runs, serving, states
+
+BUDGET_SPENT = (
+    '{"error":{"message":"Budget has been exceeded! Current cost: 5.1, Max budget: 5.0",'
+    '"type":"budget_exceeded","param":null,"code":"400"}}'
+)
+"""The gateway's refusal of a call for its key's spent budget, as LiteLLM words it."""
 
 
 async def test_without_a_limit_nothing_stops_a_run_for_its_cost(harness: Harness) -> None:
@@ -76,20 +82,48 @@ async def test_a_gateway_that_refuses_for_its_budget_ends_the_run_and_the_sessio
     """RS-6d: the gateway's own budget, as LiteLLM keeps it for the key. The refused call
     is not tried again, the run ends there, and the message waits, no run starting for it
     until the session's wait is over."""
-    refusal = '{"error":{"message":"Budget has been exceeded! Current cost: 5.1, Max budget: 5.0","type":"budget_exceeded","param":null,"code":"400"}}'  # noqa: E501
     post(harness, "m-1", "Are you there?")
-    replies = (Reply(status=400, error=refusal), Reply("Never sent."))
+    replies = (Reply(status=400, error=BUDGET_SPENT), Reply("Never sent."))
     async with serving(harness, *replies) as service:
         (record,) = await ended(harness)
         await eventually(lambda: (PROJECT, SESSION) in service.waiting_until)
         waited = service.waiting_until[PROJECT, SESSION] - service.clock.monotonic()
         assert waited > service_module.MAX_WAIT - 60
+        await reconciled(harness, {"m-1": "held"})  # by the look after the run's end
         assert len(names(harness)) == 1  # no other run starts for the waiting message
     assert (record.stopped, record.failure, record.final_text) == ("gateway_budget", None, None)
     assert len(harness.gateway.main) == 1
     assert states(harness) == {"m-1": "held"}  # original work needs explicit Resume
     stopped = runs(harness).events(PROJECT, SESSION, names(harness)[0])[-1]
     assert stopped.data["stopped"] == "gateway_budget"
+
+
+async def test_a_replacement_service_holds_the_message_a_stopped_one_left_queued(
+    harness: Harness,
+) -> None:
+    """RS-6d, RS-9: the look after the refused run's end holds what the run was offered,
+    in its reconciliation, after it has let go of the ended run. A service stopped between
+    the two leaves the message queued, and the session's wait, which only its memory kept,
+    ends with it; the replacement's first look holds the message before anything is
+    admitted, so no fresh root pays for it."""
+    post(harness, "m-1", "Are you there?")
+    async with serving(harness, Reply(status=400, error=BUDGET_SPENT), serve=False) as service:
+        await service.tick()  # starts the run, which the gateway refuses
+        task = service.active[PROJECT, SESSION].task
+        assert task is not None
+        await task
+        await service.maintenance_tick()  # the next look lets go of the ended run first
+        assert service.active == {}
+        await service.close()  # and the service stops before that look reconciles
+    assert states(harness) == {"m-1": "queued"}
+    async with serving(harness, Reply("Never sent."), serve=False) as replacement:
+        await replacement.tick()
+        assert states(harness) == {"m-1": "held"}  # original work needs explicit Resume
+        assert replacement.active == {}
+        assert not await replacement.start_selected(PROJECT, SESSION)
+        await replacement.close()
+    assert len(names(harness)) == 1
+    assert len(harness.gateway.main) == 1
 
 
 async def test_what_arrives_after_the_limit_is_reached_waits(harness: Harness) -> None:
