@@ -66,7 +66,9 @@ CLAIMS = {
     project: (f"research-anchor-{project}-a", f"research-anchor-{project}-b")
     for project in PROJECTS
 }
-"""Each project's two anchor claims, as the site generator names them in its settings."""
+"""The two anchor claims of each project's slot (MC-28): the manager gave crypto slot 0 and
+lattice slot 1 before these tests' managers start (``slotted``)."""
+SLOTS = [list(CLAIMS[project]) for project in PROJECTS]
 PROJECT_LABEL = "sandbox-science.io/project"
 
 
@@ -133,13 +135,40 @@ def every_connector_mounts_an_idle_anchor_claim(tmp_path: Path) -> Iterator[None
     assert claim_violations(tmp_path) == []
 
 
+def managed(projects: dict[str, list[str]] | None = None) -> dict[str, Any]:
+    """The managed connectors control answers: crypto and lattice each assigned the server,
+    with its credential header and adopted provider, and papers, unless ``projects`` says
+    otherwise."""
+    credentials = {"CF-Access-Client-Id": "CF_ACCESS_CLIENT_ID"}
+    return {
+        "revision": 1,
+        "servers": {SERVER: {"headers": credentials, "provider": SERVER}, PAPERS: {}},
+        "projects": projects if projects is not None else {p: [SERVER, PAPERS] for p in PROJECTS},
+    }
+
+
+def slotted(site: Site, *projects: str) -> None:
+    """Each of ``projects`` holding the slot of its index, as a manager gave them."""
+    for slot, project in enumerate(projects):
+        directory = site.root / "connectors" / project
+        directory.mkdir(parents=True, exist_ok=True)
+        for made in (site.root, site.root / "connectors", directory):
+            made.chmod(0o700)
+        found = directory / "slot.json"
+        found.write_text(json.dumps({"slot": slot}))
+        found.chmod(0o600)
+
+
 def connector_settings(site: Site, *, anchor: bool = True) -> dict[str, Any]:
     """Connector sandboxes for crypto (the example policy's server) and lattice (its papers
-    server, the other left out by its policy), as the site generator writes them."""
+    server, the other left out by its policy), as the site generator writes them, and the
+    managed records control answers, each project holding its slot."""
     files = direct_files(site.tmp_path)
     token = site.tmp_path / "secret" / "manager-worker.token"
     token.write_text("test-secret-manager-worker")
-    credentials = {"CF-Access-Client-Id": "CF_ACCESS_CLIENT_ID"}
+    if site.control.managed is None:
+        site.control.managed = managed()
+        slotted(site, *PROJECTS)
     return {
         "worker": {
             "url": "https://worker.example.test:8100",
@@ -149,8 +178,7 @@ def connector_settings(site: Site, *, anchor: bool = True) -> dict[str, Any]:
         },
         "connectors": {
             "url": "https://control.example.test:8445",
-            "projects": {"crypto": [SERVER, PAPERS], "lattice": [SERVER, PAPERS]},
-            "servers": {SERVER: {"credentials": credentials}, PAPERS: {}},
+            "projects": list(PROJECTS),
             "ceiling_file": str(files / "pool-ceiling.yaml"),
             "targets_file": str(files / "targets.yaml"),
             "providers": [SERVER],
@@ -163,7 +191,7 @@ def connector_settings(site: Site, *, anchor: bool = True) -> dict[str, Any]:
                 },
                 "limits": {"cpu_millicores": 1000, "memory_mib": 768, "ephemeral_storage_mib": 512},
             },
-            **({"anchor": {"claims": {p: list(CLAIMS[p]) for p in PROJECTS}}} if anchor else {}),
+            **({"anchor": {"slots": SLOTS}} if anchor else {}),
         },
     }
 
@@ -358,9 +386,10 @@ def test_every_connector_driver_config_mounts_one_of_its_projects_anchor_claims(
     tmp_path: Path,
 ) -> None:
     """The one place a connector's driver config is made mounts the claim asked for,
-    read-only, when it is one of the project's two; it refuses another project's, and any
-    without the anchor claims. The settings name each connector project's two claims, each
-    claim one project's, in the one layout built."""
+    read-only, when it is one of an anchor slot's two (MC-28); it refuses a claim of no
+    slot's, a pair no slot has, and any without the anchor claims. The settings name each
+    slot's two claims, each claim one slot's, in the one layout built, and the deployment's
+    projects once each."""
     placement = {
         **KATA,
         "requests": {"cpu_millicores": 100, "memory_mib": 256, "ephemeral_storage_mib": 256},
@@ -368,32 +397,36 @@ def test_every_connector_driver_config_mounts_one_of_its_projects_anchor_claims(
     }
     base: dict[str, Any] = {
         "url": "https://control.example.test:8445",
-        "projects": {"crypto": [SERVER], "lattice": [SERVER]},
-        "servers": {SERVER: {}},
+        "projects": list(PROJECTS),
         "ceiling_file": str(tmp_path / "ceiling.yaml"),
         "targets_file": str(tmp_path / "targets.yaml"),
         "placement": placement,
     }
-    claims = {project: list(CLAIMS[project]) for project in PROJECTS}
-    paired = ManagerConnectors.model_validate(base | {"anchor": {"claims": claims}})
-    for claim in CLAIMS["crypto"]:
-        assert mounted(connector_driver_config(paired, "crypto", claim)) == claim
+    paired = ManagerConnectors.model_validate(base | {"anchor": {"slots": SLOTS}})
+    crypto = CLAIMS["crypto"]
+    for claim in crypto:
+        assert mounted(connector_driver_config(paired, crypto, claim)) == claim
     unanchored = ManagerConnectors.model_validate(base)
-    for connectors, claim in ((paired, CLAIMS["lattice"][0]), (unanchored, CLAIMS["crypto"][0])):
+    for connectors, pair, claim in (
+        (paired, crypto, CLAIMS["lattice"][0]),
+        (paired, ("research-anchor-other-a", "research-anchor-other-b"), "research-anchor-other-a"),
+        (unanchored, crypto, crypto[0]),
+    ):
         with pytest.raises(LauncherError, match="no connector is made"):
-            connector_driver_config(connectors, "crypto", claim)
+            connector_driver_config(connectors, pair, claim)
     for placement_change in ({"runtime_class_name": "runc"}, {"node_selector": {}}):
         with pytest.raises(ValidationError, match=r"Kata|amd64"):
             ManagerConnectors.model_validate(base | {"placement": placement | placement_change})
-    (first, second) = CLAIMS["crypto"]
-    for anchor in (
-        {"claims": {"crypto": [first, second]}},
-        {"claims": {"crypto": [first, first], "lattice": list(CLAIMS["lattice"])}},
-        {"claims": {"crypto": [first, second], "lattice": [second, first]}},
-        {"claims": claims, "mode": "shared"},
+    (first, second) = crypto
+    for changes in (
+        {"anchor": {"slots": [[first, first]]}},
+        {"anchor": {"slots": [[first, second], [second, first]]}},
+        {"anchor": {"slots": SLOTS, "mode": "shared"}},
+        {"anchor": {"slots": []}},
+        {"projects": ["crypto", "crypto"]},
     ):
         with pytest.raises(ValidationError):
-            ManagerConnectors.model_validate(base | {"anchor": anchor})
+            ManagerConnectors.model_validate(base | changes)
 
 
 @pytest.mark.parametrize(

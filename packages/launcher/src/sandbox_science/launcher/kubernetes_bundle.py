@@ -71,11 +71,14 @@ CONNECTOR_PORT = 8445
 (docs/specs/connector-sandboxes.md, CS-9)."""
 ANCHOR = "anchor"
 """The infix of the connector sandboxes' anchor claims in the sandbox namespace."""
-ANCHOR_PROJECT = "sandbox-science.io/connector-project"
-"""The label naming the connector project an anchor claim is for, for the operator."""
+FETCH = "fetch"
+"""The infix of the fetch sandboxes' claim in the sandbox namespace (MC-36)."""
+ANCHOR_SLOT = "sandbox-science.io/connector-slot"
+"""The label naming the anchor slot a claim is of (MC-28): the runtime manager gives each
+connector project a slot as it needs one."""
 ANCHOR_NAMESPACE = "sandbox-science.io/connector-namespace"
 """The label naming the bundle's namespace an anchor claim is of: two instances may share a
-sandbox namespace, and the operator deletes a project's claims by both labels."""
+sandbox namespace, and the operator deletes a slot's claims by both labels."""
 ATTACHABLE = "openshell.ai/sandbox-attachable"
 ATTACHABLE_WORKSPACE = "openshell.ai/sandbox-attachable-workspace"
 """The labels OpenShell's resource admission requires of a claim a sandbox's driver config
@@ -611,34 +614,78 @@ def _register_provider(config: BundleConfig, image: str) -> dict[str, object]:
     }
 
 
-def _anchor_suffixes(config: BundleConfig, project: str) -> tuple[str, str]:
-    # Project names may hold capitals, dots and underscores, which a claim's name may not.
+def _anchor_suffixes(config: BundleConfig, slot: int) -> tuple[str, str]:
     connectors = config.connectors
     anchor = connectors.anchor if connectors is not None else None
     workspace = anchor.openshell_workspace if anchor is not None else ""
-    digest = anchor_digest(config.namespace, workspace, project)
-    return (f"{ANCHOR}-{digest}-a", f"{ANCHOR}-{digest}-b")
+    digest = anchor_digest(config.namespace, workspace, slot)
+    return (f"{ANCHOR}-{digest}-{slot}-a", f"{ANCHOR}-{digest}-{slot}-b")
 
 
-def anchor_claims(config: BundleConfig) -> dict[str, tuple[str, str]]:
-    """Each connector project's two anchor claims' names, in the sandbox namespace."""
-    return {
-        project: cast(
-            tuple[str, str],
-            tuple(f"{config.name}-{suffix}" for suffix in _anchor_suffixes(config, project)),
-        )
-        for project in config.connector_projects()
+def fetch_claim(config: BundleConfig) -> str:
+    """The fetch sandboxes' claim's name in the sandbox namespace, named as anchor claims are,
+    by the bundle's namespace and OpenShell workspace (MC-36)."""
+    connectors = config.connectors
+    anchor = connectors.anchor if connectors is not None else None
+    workspace = anchor.openshell_workspace if anchor is not None else ""
+    # ".fetches" is no project's name: a project's starts with a letter or a digit.
+    return f"{config.name}-{FETCH}-{anchor_digest(config.namespace, workspace, '.fetches')}"
+
+
+def _fetch_claim(config: BundleConfig) -> list[dict[str, object]]:
+    """With ``[fetches]``, the claim every fetch sandbox mounts read-only under ``/sandbox``,
+    so that OpenShell gives none a workspace claim of its own: one, since fetches are made one
+    at a time and a sandbox's deletion is confirmed before the next is made; in the sandbox
+    namespace, the anchors' size and class, labelled attachable for the instance's OpenShell
+    workspace. The runtime manager never creates or deletes it."""
+    connectors, sandboxes = config.connectors, config.sandboxes
+    anchor = connectors.anchor if connectors is not None else None
+    if config.fetches is None or anchor is None or sandboxes is None:
+        return []
+    spec: dict[str, object] = {
+        "accessModes": ["ReadWriteOnce"],
+        "volumeMode": "Filesystem",
+        "resources": {"requests": {"storage": anchor.size}},
     }
+    if anchor.storage_class is not None:
+        spec["storageClassName"] = anchor.storage_class
+    suffix = fetch_claim(config).removeprefix(f"{config.name}-")
+    claim = _object(
+        config, "PersistentVolumeClaim", suffix, namespace=sandboxes.namespace, spec=spec
+    )
+    metadata = cast(dict[str, object], claim["metadata"])
+    metadata["labels"] = {
+        **cast(dict[str, str], metadata["labels"]),
+        ANCHOR_NAMESPACE: config.namespace,
+        ATTACHABLE: "true",
+        ATTACHABLE_WORKSPACE: anchor.openshell_workspace,
+    }
+    return [claim]
+
+
+def anchor_claims(config: BundleConfig) -> tuple[tuple[str, str], ...]:
+    """Each anchor slot's two claims' names, in the sandbox namespace: ``[connectors] max``
+    slots (MC-28)."""
+    connectors = config.connectors
+    return tuple(
+        cast(
+            tuple[str, str],
+            tuple(f"{config.name}-{suffix}" for suffix in _anchor_suffixes(config, slot)),
+        )
+        for slot in range(connectors.max if connectors is not None else 0)
+    )
 
 
 def _anchor_claims(config: BundleConfig) -> list[dict[str, object]]:
     """With ``[connectors]``, the ready-made claims connector sandboxes mount read-only
     under ``/sandbox``, so that OpenShell gives none a workspace claim of its own: two for
-    each connector project, which its connectors mount in turn, in the sandbox namespace,
-    small, read-write-once, in the configured class (by default the cluster's), and
-    labelled attachable for the instance's OpenShell workspace, as OpenShell's resource
-    admission requires of a claim a sandbox names (docs/specs/connector-sandboxes.md,
-    CS-39). The runtime manager never creates or deletes them."""
+    each of ``[connectors] max`` slots, which the runtime manager gives connector projects
+    and a project's connectors mount in turn, in the sandbox namespace, small,
+    read-write-once, in the configured class (by default the cluster's), and labelled with
+    their slot and attachable for the instance's OpenShell workspace, as OpenShell's
+    resource admission requires of a claim a sandbox names
+    (docs/specs/connector-sandboxes.md, CS-39, as MC-28 amends it). The runtime manager
+    never creates or deletes them."""
     connectors, sandboxes = config.connectors, config.sandboxes
     if connectors is None or connectors.anchor is None or sandboxes is None:
         return []
@@ -651,8 +698,8 @@ def _anchor_claims(config: BundleConfig) -> list[dict[str, object]]:
     if anchor.storage_class is not None:
         spec["storageClassName"] = anchor.storage_class
     claims: list[dict[str, object]] = []
-    for project in config.connector_projects():
-        for suffix in _anchor_suffixes(config, project):
+    for slot in range(connectors.max):
+        for suffix in _anchor_suffixes(config, slot):
             claim = _object(
                 config,
                 "PersistentVolumeClaim",
@@ -663,7 +710,7 @@ def _anchor_claims(config: BundleConfig) -> list[dict[str, object]]:
             metadata = cast(dict[str, object], claim["metadata"])
             metadata["labels"] = {
                 **cast(dict[str, str], metadata["labels"]),
-                ANCHOR_PROJECT: project,
+                ANCHOR_SLOT: str(slot),
                 ANCHOR_NAMESPACE: config.namespace,
                 ATTACHABLE: "true",
                 ATTACHABLE_WORKSPACE: anchor.openshell_workspace,
@@ -747,6 +794,7 @@ def _command(config: BundleConfig, name: str) -> list[str]:
             f"{PRIVATE}/worker-token",
             "--worker-ca-file",
             f"{PRIVATE}/worker-ca.crt",
+            *_source_schemes(config),
             *config.models.workspace_arguments(),
             *_mcp_services(config),
         ]
@@ -754,6 +802,14 @@ def _command(config: BundleConfig, name: str) -> list[str]:
     # each so that each keeps its own credentials, limits and probes; ``--only`` picks the
     # container's service from the file all three share (docs/UNIT.md).
     return [UNIT, "serve", "--config", f"{UNIT_DIR}/unit.toml", "--only", name]
+
+
+def _source_schemes(config: BundleConfig) -> list[str]:
+    """With ``[connectors]``, beside which ``[fetches]`` may run the managed skill sources'
+    fetch sandboxes, the origins they reach: https alone (MC-35), which the workspace's
+    Connectors & skills page names a source's host by. Without them the render stays as it
+    was before connector sandboxes."""
+    return ["--source-schemes", "https"] if config.connectors is not None else []
 
 
 def _mcp_services(config: BundleConfig) -> list[str]:
@@ -1515,6 +1571,7 @@ def render(config: BundleConfig) -> dict[str, object]:
             *((("connector", CONNECTOR_PORT),) if config.connectors is not None else ()),
         ),
         *_anchor_claims(config),
+        *_fetch_claim(config),
         _service(config, "pool", "worker", ("worker", 8100)),
         _service(config, "pool", "middleware", ("middleware", 50051)),
     ]

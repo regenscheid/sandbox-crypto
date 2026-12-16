@@ -2527,3 +2527,176 @@ a.button-link:hover {
   padding-left: 8px;
   border-left: 3px solid var(--warn-line);
 }
+
+/* A settings page: its sections' links beside its sections, the project's Settings and
+   Settings → Connectors & skills alike. */
+.settings-layout {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 32px;
+}
+.settings-nav {
+  flex: 1 1 160px;
+  max-width: 190px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-top: 64px;
+  position: sticky;
+  top: 0;
+  align-self: flex-start;
+}
+.settings-nav a {
+  display: flex;
+  align-items: center;
+  min-height: 34px;
+  padding: 0 10px;
+  border-radius: 8px;
+  color: var(--body-text);
+}
+.settings-nav a:hover {
+  background: var(--subtle);
+  text-decoration: none;
+}
+.settings-body {
+  flex: 999 1 520px;
+  min-width: 0;
+  max-width: 860px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.settings-body > section {
+  padding: 16px 0 24px;
+  border-bottom: 1px solid var(--subtle);
+  scroll-margin-top: 16px;
+}
+.settings-body > section > h2,
+.settings-body > section .section-head h2 {
+  font-size: 15px;
+  font-weight: 600;
+  margin: 0 0 4px;
+}
+.settings-body > section > p.muted {
+  margin: 0 0 12px;
+}
+@media (max-width: 760px) {
+  .settings-nav {
+    display: none;
+  }
+}
+
+/* A small dialog beside the button that opens it (Popover.svelte): a form or a
+   confirmation where its action is, never a side panel. */
+.popover-anchor {
+  position: relative;
+  display: inline-block;
+}
+.action-popover {
+  position: absolute;
+  z-index: 8;
+  top: calc(100% + 6px);
+  left: 0;
+  width: min(28rem, calc(100vw - 32px));
+  max-height: 70vh;
+  overflow: auto;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  box-shadow: var(--shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  text-align: left;
+  font-weight: 400;
+}
+.action-popover.right {
+  left: auto;
+  right: 0;
+}
+.action-popover h4,
+.action-popover p {
+  margin: 0;
+}
+.action-popover label {
+  display: grid;
+  gap: 4px;
+  font-size: 13px;
+}
+.action-popover .buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* The managed connectors and skills (Settings → Connectors & skills): a card a server or
+   a source, its actions at its foot. */
+.managed-card {
+  min-width: 0;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  scroll-margin-top: 16px;
+}
+.managed-card + .managed-card {
+  margin-top: 12px;
+}
+.managed-card > header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+}
+.managed-card h3 {
+  margin: 0;
+  font-size: 15px;
+  text-transform: none;
+  letter-spacing: normal;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.managed-card .facts {
+  margin: 8px 0;
+}
+.card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+.section-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.copyable {
+  position: relative;
+  margin: 4px 0;
+}
+.copyable pre {
+  margin: 0;
+  padding: 8px 10px;
+  padding-right: 64px;
+  border-radius: 8px;
+  background: var(--code);
+  overflow-x: auto;
+  font-size: 12px;
+}
+.copyable button {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  min-height: 26px;
+  font-size: 12px;
+}
+/* A credential value's field (SecretField.svelte): masked as it is typed, no password
+   field, which a password manager would offer to keep. */
+.secret-field {
+  -webkit-text-security: disc;
+  letter-spacing: 0.05em;
+}

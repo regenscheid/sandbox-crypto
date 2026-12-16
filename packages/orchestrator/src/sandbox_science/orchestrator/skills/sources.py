@@ -36,7 +36,7 @@ import tempfile
 import time
 import zipfile
 import zlib
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
@@ -93,10 +93,15 @@ class Fetched:
     """The repository's default branch, fetched when no ref was given."""
     archive_sha256: str | None = None
     warnings: tuple[str, ...] = ()
+    license: tuple[str, str] | None = None
+    """The pack's license file, in its directory or at its top, and its first line
+    (MC-40): reported, never a gate."""
 
 
 @dataclass(frozen=True)
-class _Entry:
+class TreeEntry:
+    """An entry of a pack's tree, git's or an archive's, before the selection."""
+
     path: str
     kind: str
     """``file``, ``executable``, or what else the entry is (``symbolic link``...)."""
@@ -157,14 +162,15 @@ def from_git(origin: str, ref: str | None = None, root: str | None = None) -> Fe
             root = _root(root)
             entries = _tree(repo, commit, root or None)
         entries = _sized(repo, entries)
-        chosen, skipped, top, warnings = _select(entries, root)
+        chosen, skipped, top, warnings = select(entries, root)
         blobs = _blobs(repo, [entry.read() for entry in chosen])
-    files = tuple(
-        PackFile(e.path, content, e.kind == "executable")
-        for e, content in zip(chosen, blobs, strict=True)
-    )
+        files = tuple(
+            PackFile(e.path, content, e.kind == "executable")
+            for e, content in zip(chosen, blobs, strict=True)
+        )
+        found = license_line(files, _licenses(repo, commit) if top else ())
     shown = shown_origin(origin)
-    return Fetched("git", shown, top, files, skipped, ref, commit, default, None, warnings)
+    return Fetched("git", shown, top, files, skipped, ref, commit, default, None, warnings, found)
 
 
 def from_archive(path: Path, root: str | None = None) -> Fetched:
@@ -178,19 +184,62 @@ def from_archive(path: Path, root: str | None = None) -> Fetched:
             entries = _zipped(data)
         else:
             entries = _tarred(_unpacked(data, deadline), deadline)
-        chosen, skipped, top, warnings = _select(_unwrapped(entries), root)
+        unwrapped = _unwrapped(entries)
+        chosen, skipped, top, warnings = select(unwrapped, root)
         files: list[PackFile] = []
         for entry in chosen:
             _in_time(deadline)
             files.append(PackFile(entry.path, entry.read(), entry.kind == "executable"))
+        tops = [
+            e
+            for e in unwrapped
+            if top and e.kind == "file" and _LICENSE.fullmatch(e.path) and e.size <= _LICENSE_BYTES
+        ]
+        found = license_line(tuple(files), [(e.path, e.read()) for e in tops])
     except (tarfile.TarError, zipfile.BadZipFile, zlib.error, lzma.LZMAError, EOFError) as error:
         raise ControlError(INVALID_REQUEST, f"the archive cannot be read: {error}"[:300]) from None
     except (OSError, RuntimeError, NotImplementedError, ValueError) as error:
         raise ControlError(INVALID_REQUEST, f"the archive cannot be read: {error}"[:300]) from None
     digest = hashlib.sha256(data).hexdigest()
     return Fetched(
-        "archive", path.name, top, tuple(files), skipped, archive_sha256=digest, warnings=warnings
-    )
+        "archive", path.name, top, tuple(files), skipped, archive_sha256=digest,
+        warnings=warnings, license=found,
+    )  # fmt: skip
+
+
+_LICENSE: Final = re.compile(r"(?i)(?:licen[cs]e|copying)(?:[._-][^/]*)?")
+"""A license file's name, at a pack's top or in its directory (MC-40)."""
+_LICENSE_BYTES: Final = 64 * 1024
+
+
+def license_line(
+    files: tuple[PackFile, ...], tops: Iterable[tuple[str, bytes]] = ()
+) -> tuple[str, str] | None:
+    """The pack's license file, in its directory first, else at the repository's or the
+    archive's top (``tops``), and its first line that is not blank, as plain text cut at
+    200 characters; ``None`` when it has none (MC-40)."""
+    found = sorted((f.path, f.content) for f in files if _LICENSE.fullmatch(f.path))
+    for path, content in [*found, *sorted(t for t in tops if _LICENSE.fullmatch(t[0]))]:
+        text = content[:_LICENSE_BYTES].decode(errors="replace")
+        line = next((line for line in text.splitlines() if line.strip()), "")
+        cleaned = " ".join(_CONTROL.sub(" ", line).split())
+        return path[:200], "".join(c for c in cleaned if not hidden_characters(c))[:200]
+    return None
+
+
+def _licenses(repo: str, commit: str) -> list[tuple[str, bytes]]:
+    """The license files at the repository's top, for a pack in a directory of it."""
+    listed = _git(repo, "ls-tree", "-z", "--long", commit).split(b"\0")
+    named: list[tuple[str, bytes]] = []
+    for record in listed:
+        meta, _, name = record.partition(b"\t")
+        parts = meta.split()
+        path = name.decode(errors="replace")
+        small = len(parts) == 4 and parts[3].isdigit() and int(parts[3]) <= _LICENSE_BYTES
+        if small and parts[0] == b"100644" and _LICENSE.fullmatch(path):
+            named.append((path, parts[2]))
+    blobs = _blobs(repo, [oid for _, oid in named])
+    return [(path, blob) for (path, _), blob in zip(named, blobs, strict=True)]
 
 
 def _budget() -> int:
@@ -243,13 +292,13 @@ def _git(repo: str, *args: str, data: bytes | None = None, limit: int | None = N
     return done.stdout
 
 
-def _tree(repo: str, commit: str, path: str | None) -> list[_Entry]:
+def _tree(repo: str, commit: str, path: str | None) -> list[TreeEntry]:
     """``ls-tree -r`` under ``path``, read as a stream and stopped past four times
     ``MAX_FILES`` entries; each entry's ``read`` gives its object ID."""
     kinds = {"100644": "file", "100755": "executable", "120000": "symbolic link"}
     command = ["git", f"--git-dir={repo}", "ls-tree", "-r", "-z", "--full-tree", commit]
     command += ["--", path] if path else []
-    entries: list[_Entry] = []
+    entries: list[TreeEntry] = []
     deadline = time.monotonic() + GIT_SECONDS
     with subprocess.Popen(  # noqa: S603 - the user's own git
         command,
@@ -266,7 +315,7 @@ def _tree(repo: str, commit: str, path: str | None) -> list[_Entry]:
                 meta, _, name = record.partition(b"\t")
                 mode, _, oid = meta.decode().split()
                 kind = kinds.get(mode, "submodule" if mode == "160000" else "special file")
-                entries.append(_Entry(name.decode(errors="replace"), kind, 0, oid.encode))
+                entries.append(TreeEntry(name.decode(errors="replace"), kind, 0, oid.encode))
             if len(entries) > 4 * MAX_FILES or time.monotonic() > deadline:
                 listing.kill()
                 raise ControlError(INVALID_REQUEST, "the pack's tree is too large to list")
@@ -275,7 +324,7 @@ def _tree(repo: str, commit: str, path: str | None) -> list[_Entry]:
     return entries
 
 
-def _sized(repo: str, entries: list[_Entry]) -> list[_Entry]:
+def _sized(repo: str, entries: list[TreeEntry]) -> list[TreeEntry]:
     """The entries with their blobs' sizes; a blob the server left out (over 1 MiB) is
     sized past ``MAX_FILE_BYTES``."""
     files = [entry for entry in entries if entry.kind in ("file", "executable")]
@@ -329,9 +378,9 @@ def _unpacked(data: bytes, deadline: float) -> bytes:
     return bytes(out)
 
 
-def _tarred(data: bytes, deadline: float) -> list[_Entry]:
+def _tarred(data: bytes, deadline: float) -> list[TreeEntry]:
     tar = tarfile.open(fileobj=io.BytesIO(data), mode="r:")  # noqa: SIM115 - in memory
-    entries: list[_Entry] = []
+    entries: list[TreeEntry] = []
     for count, member in enumerate(tar, 1):
         if count > 4 * MAX_FILES:
             raise ControlError(INVALID_REQUEST, "the archive has too many entries")
@@ -347,7 +396,7 @@ def _tarred(data: bytes, deadline: float) -> list[_Entry]:
             if member.islnk()
             else "special file"
         )
-        entries.append(_Entry(member.name, kind, member.size, partial(_member, tar, member)))
+        entries.append(TreeEntry(member.name, kind, member.size, partial(_member, tar, member)))
     return entries
 
 
@@ -356,19 +405,19 @@ def _member(tar: tarfile.TarFile, member: tarfile.TarInfo) -> bytes:
     return stream.read() if stream is not None else b""
 
 
-def _zipped(data: bytes) -> list[_Entry]:
+def _zipped(data: bytes) -> list[TreeEntry]:
     at = data.rfind(b"PK\x05\x06")
     count = int.from_bytes(data[at + 10 : at + 12], "little") if at >= 0 else 0
     if count >= min(0xFFFF, 4 * MAX_FILES):
         raise ControlError(INVALID_REQUEST, "the archive has too many entries")
     archive = zipfile.ZipFile(io.BytesIO(data))
-    entries: list[_Entry] = []
+    entries: list[TreeEntry] = []
     for info in archive.infolist():
         mode = info.external_attr >> 16
         kind = "symbolic link" if stat.S_ISLNK(mode) else _regular(mode)
         if not info.is_dir():
             entries.append(
-                _Entry(info.filename, kind, info.file_size, partial(_inflated, archive, info))
+                TreeEntry(info.filename, kind, info.file_size, partial(_inflated, archive, info))
             )
     return entries
 
@@ -385,7 +434,7 @@ def _regular(mode: int) -> str:
     return "executable" if mode & 0o111 else "file"
 
 
-def _unwrapped(entries: list[_Entry]) -> list[_Entry]:
+def _unwrapped(entries: list[TreeEntry]) -> list[TreeEntry]:
     """Without the single top directory every entry is in, if there is one and it is not
     a skill's own directory."""
     paths = [entry.path.removeprefix("./") for entry in entries]
@@ -433,16 +482,16 @@ def _root(root: str) -> str:
     return root
 
 
-def _select(
-    entries: list[_Entry], root: str | None
-) -> tuple[list[_Entry], tuple[Skipped, ...], str, tuple[str, ...]]:
+def select(
+    entries: list[TreeEntry], root: str | None
+) -> tuple[list[TreeEntry], tuple[Skipped, ...], str, tuple[str, ...]]:
     """The entries to keep, under the skills' directory with paths relative to it; those
     left out; the directory; and warnings about paths that differ only by case."""
     if root is None:
         root = "skills" if any(_SKILLS.fullmatch(entry.path) for entry in entries) else ""
     root = _root(root)
     prefix = f"{root}/" if root else ""
-    chosen: list[_Entry] = []
+    chosen: list[TreeEntry] = []
     skipped: list[Skipped] = []
     seen: set[str] = set()
     folded: dict[str, str] = {}

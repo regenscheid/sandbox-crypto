@@ -160,11 +160,20 @@ class Sink:
     asked: list[tuple[ListingReportRequest, str, str | None, str | None]] = field(
         default_factory=list[tuple[ListingReportRequest, str, str | None, str | None]]
     )
+    sources: list[tuple[str, str | None]] = field(default_factory=list[tuple[str, str | None]])
 
     async def report(
-        self, value: ListingReportRequest, project: str, session: str | None, run: str | None
+        self,
+        value: ListingReportRequest,
+        project: str,
+        session: str | None,
+        run: str | None,
+        *,
+        reporter: str,
+        policy: str | None = None,
     ) -> ListingReportReply:
         self.asked.append((value, project, session, run))
+        self.sources.append((reporter, policy))
         return ListingReportReply(drifted=True)
 
 
@@ -213,6 +222,8 @@ async def test_the_host_binds_the_attempts_project_session_and_run(
         "s-1",
         "main-1",
     )
+    # The runtime's word, never a connector's (round 2, low 3), with no revision.
+    assert sink.sources == [("runtime", None)]
 
 
 async def test_a_server_attempt_or_host_the_report_is_not_bound_to_is_refused(

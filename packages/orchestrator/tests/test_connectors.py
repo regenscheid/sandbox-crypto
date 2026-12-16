@@ -12,6 +12,7 @@ refusal is confirmed by a check that trusts the gateway; the production check is
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import logging
@@ -1459,3 +1460,29 @@ async def test_a_listings_own_word_on_a_class_is_never_taken() -> None:
     _, posted = await connectors.call("post", {})
     assert "effect_class" not in found
     assert "effect_class" not in posted
+
+
+async def test_a_bearer_servers_scheme_goes_before_its_placeholder() -> None:
+    """MC-24: a bearer server's scheme, such as ``Bearer``, is sent before the placeholder,
+    which OpenShell then substitutes; without one the placeholder goes alone."""
+    seen: list[str | None] = []
+
+    async def handler(request: web.Request) -> web.Response:
+        seen.append(request.headers.get("Authorization"))
+        return web.json_response({"jsonrpc": "2.0", "id": 1, "result": {}})
+
+    server, url = await plain(handler)
+    try:
+        for scheme in ("Bearer", None):
+            declared = DirectServer(url, {"Authorization": "PAPERS_TOKEN"}, scheme=scheme)
+            client = DirectClient(
+                {"papers": declared}, project=PROJECT, check=trusting,
+                environ={"PAPERS_TOKEN": PLACEHOLDER},
+            )  # fmt: skip
+            with contextlib.suppress(ConnectorError):
+                await client.request("papers", "initialize", {}, session="s-1")
+            await client.close()
+    finally:
+        await server.close()
+    assert seen[:1] == [f"Bearer {PLACEHOLDER}"]
+    assert seen[-1] == PLACEHOLDER

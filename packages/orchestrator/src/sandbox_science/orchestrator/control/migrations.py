@@ -4493,6 +4493,281 @@ def _figure_findings(schema: Schema) -> None:
         schema.execute(statement)
 
 
+_MANAGED_KINDS: Final = "('server', 'credential', 'project', 'assignment', 'source')"
+_MANAGED_OWNER: Final = (
+    "({0} = 'interactive' OR ({0} GLOB 'file:[a-z0-9]*' AND length({0}) <= 68 "
+    "AND substr({0}, 6) NOT GLOB '*[^a-z0-9-]*'))"
+)
+
+
+def _managed_records(schema: Schema) -> None:
+    """Version 100: the managed records (docs/specs/managed-connectors-and-skills.md, MC-1
+    to MC-3, MC-43): one row per server, credential, connector project, assignment and
+    skill source, each with its revision, which moves one at a time, its owner
+    (``interactive`` or ``file:<label>``) and its status, a removed one kept as a tombstone;
+    and their events, written once: an update, a deletion, and an insert that would
+    replace a row, of either table are refused but as the operations make them. No row
+    holds a secret value. An event's way is ``owner`` for control's observation of an
+    owner's registration (``managed.approvals``), which changes no record (lane M4, while
+    this version was unreleased). Each source the control
+    store has imports of, but the built-in skills, becomes an interactive source record
+    from its latest import (MC-50, "CLI-pinned packs"), with its event."""
+    for statement in (
+        f"""CREATE TABLE managed_records (
+    kind TEXT NOT NULL CHECK (kind IN {_MANAGED_KINDS}),
+    name TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND 128
+        AND name NOT GLOB '*[^A-Za-z0-9._/-]*'),
+    revision INTEGER NOT NULL CHECK (revision BETWEEN 1 AND 999999999),
+    owner TEXT NOT NULL CHECK {_MANAGED_OWNER.format("owner")},
+    status TEXT NOT NULL CHECK (status IN ('active', 'disabled', 'removed')
+        AND (status != 'disabled' OR kind = 'server')),
+    body TEXT NOT NULL CHECK (json_valid(body) AND length(CAST(body AS BLOB)) <= 65536),
+    detached_from TEXT CHECK (detached_from IS NULL OR (length(detached_from) BETWEEN 1 AND 63
+        AND detached_from NOT GLOB '*[^a-z0-9-]*')),
+    changed TEXT NOT NULL CHECK (length(changed) BETWEEN 1 AND 64),
+    PRIMARY KEY (kind, name)
+) STRICT""",
+        """CREATE TRIGGER managed_records_forward BEFORE UPDATE ON managed_records
+WHEN NEW.kind != OLD.kind OR NEW.name != OLD.name OR NEW.revision != OLD.revision + 1
+BEGIN SELECT RAISE(ABORT, 'a managed record moves one revision at a time'); END""",
+        """CREATE TRIGGER managed_records_kept BEFORE DELETE ON managed_records
+BEGIN SELECT RAISE(ABORT, 'a removed managed record is kept as a tombstone'); END""",
+        # An INSERT OR REPLACE deletes the row it replaces without the delete trigger
+        # (recursive triggers are off): the insert's own trigger holds the same rule.
+        """CREATE TRIGGER managed_records_replaced BEFORE INSERT ON managed_records
+WHEN EXISTS (SELECT 1 FROM managed_records WHERE kind = NEW.kind AND name = NEW.name
+    AND NEW.revision != revision + 1)
+BEGIN SELECT RAISE(ABORT, 'a managed record moves one revision at a time'); END""",
+        f"""CREATE TABLE managed_events (
+    event_id INTEGER PRIMARY KEY,
+    at TEXT NOT NULL CHECK (length(at) BETWEEN 1 AND 64),
+    actor TEXT NOT NULL CHECK (json_valid(actor) AND length(CAST(actor AS BLOB)) <= 4096),
+    way TEXT NOT NULL CHECK (way IN ('app', 'cli', 'file', 'migration', 'owner')),
+    operation TEXT NOT NULL CHECK (length(operation) BETWEEN 1 AND 32),
+    kind TEXT CHECK (kind IS NULL OR kind IN {_MANAGED_KINDS}),
+    name TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND 200),
+    before INTEGER NOT NULL CHECK (before >= 0),
+    after INTEGER NOT NULL CHECK (after >= 0),
+    outcome TEXT NOT NULL CHECK (outcome IN ('done', 'refused')),
+    detail TEXT NOT NULL CHECK (json_valid(detail) AND length(CAST(detail AS BLOB)) <= 262144)
+) STRICT""",
+        "CREATE INDEX managed_events_record ON managed_events(kind, name, event_id)",
+    ):
+        schema.execute(statement)
+    for action, when in (
+        ("UPDATE", ""),
+        ("DELETE", ""),
+        ("INSERT", "WHEN EXISTS (SELECT 1 FROM managed_events WHERE event_id = NEW.event_id) "),
+    ):
+        schema.execute(
+            f"CREATE TRIGGER managed_events_no_{action.lower()} BEFORE {action} ON managed_events "
+            f"{when}BEGIN SELECT RAISE(ABORT, 'a managed event is kept as written'); END"
+        )
+    now = datetime.now(UTC).isoformat(timespec="seconds")
+    schema.execute(
+        "INSERT INTO managed_records SELECT 'source', i.source, 1, 'interactive', 'active', "
+        "json_object('kind', i.kind, 'origin', i.origin, 'ref', i.ref, "
+        "'path', NULLIF(i.root, ''), 'model_pass', "
+        "json(CASE WHEN json_type(i.report, '$.derived') IS NULL THEN 'false' ELSE 'true' END)), "
+        "NULL, ? FROM skill_imports i WHERE i.source != 'builtin' AND i.kind != 'builtin' "
+        "AND i.import_id = (SELECT max(import_id) FROM skill_imports WHERE source = i.source)",
+        (now,),
+    )
+    schema.execute(
+        "INSERT INTO managed_events(at, actor, way, operation, kind, name, before, after, "
+        "outcome, detail) SELECT ?, json_object('way', 'migration', 'name', 'control store "
+        "version 100'), 'migration', 'add', 'source', name, 0, 1, 'done', "
+        "json_object('changes', json_object('origin', json_array(NULL, json_extract(body, "
+        "'$.origin')))) FROM managed_records ORDER BY name",
+        (now,),
+    )
+
+
+def _managed_fetches(schema: Schema) -> None:
+    """Version 101: the fetches of the managed skill sources
+    (docs/specs/managed-connectors-and-skills.md, MC-36 to MC-40): one row a fetch, with its
+    source, the origin, ref and path it fetches, fixed when it is asked, its state, the
+    commit it resolved and the import it made, who asked it, and what it found (the
+    owner's reason, the signatures, the pass and its cost), never a value. A source has at
+    most one fetch open at a time (MC-4), and a fetch that ended is kept as it ended."""
+    for statement in (
+        """CREATE TABLE managed_fetches (
+    fetch_id INTEGER PRIMARY KEY,
+    source TEXT NOT NULL CHECK (length(source) BETWEEN 1 AND 64
+        AND source NOT GLOB '*[^a-z0-9-]*'),
+    origin TEXT NOT NULL CHECK (length(origin) BETWEEN 1 AND 4096),
+    ref TEXT CHECK (ref IS NULL OR length(ref) BETWEEN 1 AND 200),
+    path TEXT CHECK (path IS NULL OR length(path) BETWEEN 1 AND 1024),
+    state TEXT NOT NULL CHECK (state IN ('asked', 'running', 'awaiting_source_host', 'done',
+        'failed')),
+    commit_id TEXT CHECK (commit_id IS NULL OR (length(commit_id) IN (40, 64)
+        AND commit_id NOT GLOB '*[^0-9a-f]*')),
+    import_id INTEGER REFERENCES skill_imports(import_id),
+    actor TEXT NOT NULL CHECK (json_valid(actor) AND length(CAST(actor AS BLOB)) <= 4096),
+    asked TEXT NOT NULL CHECK (length(asked) BETWEEN 1 AND 64),
+    changed TEXT NOT NULL CHECK (length(changed) BETWEEN 1 AND 64),
+    detail TEXT NOT NULL CHECK (json_valid(detail) AND length(CAST(detail AS BLOB)) <= 65536),
+    CHECK ((state = 'done') = (import_id IS NOT NULL))
+) STRICT""",
+        "CREATE UNIQUE INDEX managed_fetches_open ON managed_fetches(source) "
+        "WHERE state IN ('asked', 'running', 'awaiting_source_host')",
+        """CREATE TRIGGER managed_fetches_ended BEFORE UPDATE ON managed_fetches
+WHEN OLD.state IN ('done', 'failed') OR NEW.fetch_id != OLD.fetch_id
+    OR NEW.source != OLD.source OR NEW.actor != OLD.actor OR NEW.origin != OLD.origin
+    OR NEW.ref IS NOT OLD.ref OR NEW.path IS NOT OLD.path
+BEGIN SELECT RAISE(ABORT, 'a managed fetch is kept as it ended'); END""",
+        """CREATE TRIGGER managed_fetches_kept BEFORE DELETE ON managed_fetches
+BEGIN SELECT RAISE(ABORT, 'a managed fetch is kept as it ended'); END""",
+    ):
+        schema.execute(statement)
+
+
+def _managed_envelopes(schema: Schema) -> None:
+    """Version 102: the sealed credentials of the managed servers
+    (docs/specs/managed-connectors-and-skills.md, MC-18 to MC-22, MC-45): one row for each
+    write of a credential, its write ID taken once, with its server, the sealing key's ID,
+    the envelope's SHA-256 and the envelope itself while it is pending, which the registrar
+    alone can open; once the registrar reports on it, or the credential is set again,
+    withdrawn or removed, the envelope is cleared and the row kept, so that its write ID is
+    never taken again. A server has at most one envelope pending. And the registrar's
+    providers, ``ss-mcp-<server>``, that may hold a value: one is recorded when an envelope
+    for it is handed to the registrar, before the registrar can write it, and forgotten only
+    once the registrar reports it deleted (``managed_providers``). And how many changes
+    cleared an envelope, against how many the write-ahead log was truncated after, whichever
+    process made them (``managed_wal_debt``), so that control's poll truncates it when the
+    CLI or the workspace could not. No row holds a value."""
+    for statement in (
+        """CREATE TABLE managed_envelopes (
+    write_id TEXT PRIMARY KEY CHECK (length(write_id) = 32 AND write_id NOT GLOB '*[^0-9a-f]*'),
+    server TEXT NOT NULL CHECK (length(server) BETWEEN 1 AND 56
+        AND server NOT GLOB '*[^a-z0-9-]*'),
+    key_id TEXT NOT NULL CHECK (length(key_id) = 64 AND key_id NOT GLOB '*[^0-9a-f]*'),
+    digest TEXT NOT NULL CHECK (length(digest) = 64 AND digest NOT GLOB '*[^0-9a-f]*'),
+    envelope TEXT CHECK (envelope IS NULL OR (json_valid(envelope)
+        AND length(CAST(envelope AS BLOB)) <= 65536)),
+    created TEXT NOT NULL CHECK (length(created) BETWEEN 1 AND 64)
+) STRICT""",
+        "CREATE UNIQUE INDEX managed_envelopes_pending ON managed_envelopes(server) "
+        "WHERE envelope IS NOT NULL",
+        """CREATE TRIGGER managed_envelopes_cleared BEFORE UPDATE ON managed_envelopes
+WHEN NEW.write_id != OLD.write_id OR NEW.server != OLD.server OR NEW.key_id != OLD.key_id
+    OR NEW.digest != OLD.digest OR NEW.created != OLD.created OR NEW.envelope IS NOT NULL
+BEGIN SELECT RAISE(ABORT, 'a managed envelope is only ever cleared'); END""",
+        """CREATE TRIGGER managed_envelopes_kept BEFORE DELETE ON managed_envelopes
+BEGIN SELECT RAISE(ABORT, 'a managed write ID is kept, so that none is taken twice'); END""",
+        # An INSERT OR REPLACE deletes the row it replaces without the delete trigger, on
+        # the write ID or on the one envelope pending a server alike.
+        """CREATE TRIGGER managed_envelopes_once BEFORE INSERT ON managed_envelopes
+WHEN EXISTS (SELECT 1 FROM managed_envelopes WHERE write_id = NEW.write_id)
+    OR (NEW.envelope IS NOT NULL AND EXISTS (SELECT 1 FROM managed_envelopes
+        WHERE server = NEW.server AND envelope IS NOT NULL))
+BEGIN
+    SELECT RAISE(ABORT, 'a managed write ID is taken once, one envelope pending a server');
+END""",
+        """CREATE TABLE managed_providers (
+    server TEXT PRIMARY KEY CHECK (length(server) BETWEEN 1 AND 56
+        AND server NOT GLOB '*[^a-z0-9-]*'),
+    provider TEXT NOT NULL CHECK (provider = 'ss-mcp-' || server),
+    since TEXT NOT NULL CHECK (length(since) BETWEEN 1 AND 64)
+) STRICT""",
+        """CREATE TABLE managed_wal_debt (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    cleared INTEGER NOT NULL CHECK (cleared >= 0),
+    truncated INTEGER NOT NULL CHECK (truncated >= 0)
+) STRICT""",
+    ):
+        schema.execute(statement)
+
+
+def _managed_connections(schema: Schema) -> None:
+    """Version 103: the connections of the managed ``oauth`` servers
+    (docs/specs/managed-connectors-and-skills.md, MC-51 to MC-60). One row a server, its
+    revision moving one at a time and never deleted, with its connection's state and what
+    discovery found (``body``, never a token), the client secret registration issued,
+    sealed to the registrar's key, while that registration stands (``secret``), and the
+    grant's refresh token, sealed to the registrar's key, while the grant stands
+    (``refresh``, the owner's decision of 2026-12-15); and the
+    connection attempts, one row each, kept: the SHA-256 of its ``state``, never the value,
+    taken once; its PKCE verifier and, once its callback came, its authorization code,
+    each sealed to the registrar's key and only ever cleared, once the exchange is over or
+    the attempt is not; who began it and who completed it. An attempt moves only forward
+    (open, called back, done or failed), and a server has one open at most. And the grants
+    a connection no longer holds, until each is revoked or its revocation reported failed
+    (``managed_revocations``): a reconnect's old grant, or one an exchange got that control
+    could not take as the connection's, its refresh token and the client secret it was
+    issued with sealed, with the registration it was issued under; deleted once settled."""
+    hex32 = "length({0}) = 32 AND {0} NOT GLOB '*[^0-9a-f]*'"
+    server = "length(server) BETWEEN 1 AND 56 AND server NOT GLOB '*[^a-z0-9-]*'"
+    sealed = "{0} IS NULL OR (json_valid({0}) AND length(CAST({0} AS BLOB)) <= 16384)"
+    for statement in (
+        f"""CREATE TABLE managed_connections (
+    server TEXT PRIMARY KEY CHECK ({server}),
+    revision INTEGER NOT NULL CHECK (revision BETWEEN 1 AND 999999999),
+    body TEXT NOT NULL CHECK (json_valid(body) AND length(CAST(body AS BLOB)) <= 65536),
+    secret TEXT CHECK ({sealed.format("secret")}),
+    refresh TEXT CHECK ({sealed.format("refresh")}),
+    changed TEXT NOT NULL CHECK (length(changed) BETWEEN 1 AND 64)
+) STRICT""",
+        """CREATE TRIGGER managed_connections_forward BEFORE UPDATE ON managed_connections
+WHEN NEW.server != OLD.server OR NEW.revision != OLD.revision + 1
+BEGIN SELECT RAISE(ABORT, 'a managed connection moves one revision at a time'); END""",
+        """CREATE TRIGGER managed_connections_kept BEFORE DELETE ON managed_connections
+BEGIN SELECT RAISE(ABORT, 'a managed connection is kept'); END""",
+        """CREATE TRIGGER managed_connections_replaced BEFORE INSERT ON managed_connections
+WHEN EXISTS (SELECT 1 FROM managed_connections WHERE server = NEW.server)
+BEGIN SELECT RAISE(ABORT, 'a managed connection moves one revision at a time'); END""",
+        f"""CREATE TABLE managed_attempts (
+    attempt TEXT PRIMARY KEY CHECK ({hex32.format("attempt")}),
+    server TEXT NOT NULL CHECK ({server}),
+    state_sha256 TEXT NOT NULL UNIQUE CHECK (length(state_sha256) = 64
+        AND state_sha256 NOT GLOB '*[^0-9a-f]*'),
+    outcome TEXT NOT NULL CHECK (outcome IN ('open', 'called_back', 'done', 'failed')),
+    verifier TEXT CHECK ({sealed.format("verifier")}),
+    code TEXT CHECK ({sealed.format("code")}),
+    actor TEXT NOT NULL CHECK (json_valid(actor) AND length(CAST(actor AS BLOB)) <= 4096),
+    completed_by TEXT CHECK (completed_by IS NULL OR (json_valid(completed_by)
+        AND length(CAST(completed_by AS BLOB)) <= 4096)),
+    created TEXT NOT NULL CHECK (length(created) BETWEEN 1 AND 64),
+    expires TEXT NOT NULL CHECK (length(expires) BETWEEN 1 AND 64),
+    detail TEXT NOT NULL CHECK (json_valid(detail) AND length(CAST(detail AS BLOB)) <= 65536),
+    CHECK (outcome != 'open' OR (verifier IS NOT NULL AND code IS NULL)),
+    CHECK (outcome != 'called_back' OR code IS NOT NULL)
+) STRICT""",
+        "CREATE UNIQUE INDEX managed_attempts_open ON managed_attempts(server) "
+        "WHERE outcome IN ('open', 'called_back')",
+        f"""CREATE TABLE managed_revocations (
+    grant_id TEXT PRIMARY KEY CHECK ({hex32.format("grant_id")}),
+    server TEXT NOT NULL CHECK ({server}),
+    why TEXT NOT NULL CHECK (why IN ('replaced', 'unclaimed')),
+    registration TEXT NOT NULL CHECK (json_valid(registration)
+        AND length(CAST(registration AS BLOB)) <= 65536),
+    refresh TEXT NOT NULL CHECK ({sealed.format("refresh")}),
+    secret TEXT CHECK ({sealed.format("secret")}),
+    since TEXT NOT NULL CHECK (length(since) BETWEEN 1 AND 64)
+) STRICT""",
+        """CREATE TRIGGER managed_attempts_forward BEFORE UPDATE ON managed_attempts
+WHEN NEW.attempt != OLD.attempt OR NEW.server != OLD.server
+    OR NEW.state_sha256 != OLD.state_sha256 OR NEW.actor != OLD.actor
+    OR NEW.created != OLD.created OR NEW.expires != OLD.expires
+    OR OLD.outcome IN ('done', 'failed')
+    OR (OLD.outcome = 'called_back' AND NEW.outcome NOT IN ('called_back', 'done', 'failed'))
+    OR (NEW.verifier IS NOT NULL AND NEW.verifier IS NOT OLD.verifier)
+    OR (NEW.code IS NOT NULL AND NEW.code IS NOT OLD.code
+        AND NOT (OLD.code IS NULL AND OLD.outcome = 'open' AND NEW.outcome = 'called_back'))
+    OR (OLD.completed_by IS NOT NULL AND NEW.completed_by IS NOT OLD.completed_by)
+BEGIN SELECT RAISE(ABORT, 'a managed attempt moves only forward'); END""",
+        """CREATE TRIGGER managed_attempts_kept BEFORE DELETE ON managed_attempts
+BEGIN SELECT RAISE(ABORT, 'a managed attempt is kept, so that no state is taken twice'); END""",
+        """CREATE TRIGGER managed_attempts_once BEFORE INSERT ON managed_attempts
+WHEN EXISTS (SELECT 1 FROM managed_attempts WHERE attempt = NEW.attempt
+    OR state_sha256 = NEW.state_sha256)
+    OR (NEW.outcome IN ('open', 'called_back') AND EXISTS (SELECT 1 FROM managed_attempts
+        WHERE server = NEW.server AND outcome IN ('open', 'called_back')))
+BEGIN SELECT RAISE(ABORT, 'a managed attempt and its state are taken once'); END""",
+    ):
+        schema.execute(statement)
+
+
 MIGRATIONS: Final[tuple[Migration, ...]] = (
     _baseline,
     _projects,
@@ -4592,6 +4867,10 @@ MIGRATIONS: Final[tuple[Migration, ...]] = (
     _handovers,
     _mcp_canary_projects,
     _figure_findings,
+    _managed_records,
+    _managed_fetches,
+    _managed_envelopes,  # version 102, lane M3's
+    _managed_connections,  # version 103, lane M7's
 )
 """``MIGRATIONS[0]`` creates the baseline in an empty database, and ``MIGRATIONS[i]``
 takes a database in version ``BASELINE + i - 1`` to ``BASELINE + i``."""

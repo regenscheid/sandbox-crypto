@@ -21,21 +21,27 @@
   import ClassificationTab from './ClassificationTab.svelte';
   import ErrorMessage from './ErrorMessage.svelte';
   import { adminBlock } from '../lib/viewer.svelte';
+  import { stateWords } from '../lib/managed';
   import GrantsPanel from './GrantsPanel.svelte';
   import PaneResizer from './PaneResizer.svelte';
+  import ProjectServers from './ProjectServers.svelte';
 
-  let { projectId }: { projectId: string } = $props();
+  let { projectId, server = null }: { projectId: string; server?: string | null } = $props();
   /** Why this user may not take the admin-only action here (D104); null when they may. */
   const blocked = $derived(adminBlock());
   let shown = $state<McpInventory | null>(null);
   let error = $state<unknown>(null);
   const scope = untrack(() => `mcp:${projectId}`);
   const kept = untrack(() => browserState.load(scope).draft ?? {});
-  let selected = $state<string | null>(kept.selected || null);
+  /** A server the address names opens with its classification shown. */
+  const opened = untrack(() => server);
+  let selected = $state<string | null>(opened ?? (kept.selected || null));
   let search = $state(kept.search ?? '');
   let filter = $state(kept.filter ?? 'all');
   // The Policy tab went with the MCP proxy, whose policy summary it showed (D98).
-  let tab = $state(kept.tab && kept.tab !== 'policy' ? kept.tab : 'overview');
+  let tab = $state(
+    opened ? 'classification' : kept.tab && kept.tab !== 'policy' ? kept.tab : 'overview',
+  );
   let width = $state(
     Math.min(Number(kept.width) || 460, Math.max(320, Math.floor(window.innerWidth / 2))),
   );
@@ -120,7 +126,8 @@
    *  observation from a run. */
   function stateText(service: McpServiceView): string {
     if (service.state === 'served') return 'Served';
-    if (service.state === 'not_in_policy') return 'Not in policy';
+    if (service.state === 'not_in_policy')
+      return stateWords(service.reason ?? 'not_in_policy').label;
     if (service.state === 'connector_unavailable') return 'Connector unavailable';
     if (service.observation?.status === 'listed') return 'Listed before';
     return service.observation?.status === 'unavailable' ? 'Listing failed' : 'Unobserved';
@@ -196,6 +203,13 @@
     ? "Each service's state is control's, as its status gave it at the time shown. Use Check availability for one bounded listing through this project's connector sandbox."
     : "Use Check availability for one bounded listing through the agent runtime's own client."}
 </p>
+<ProjectServers
+  {projectId}
+  onclassify={(name) => {
+    selected = name;
+    tab = 'classification';
+  }}
+/>
 <GrantsPanel {projectId} />
 <ClassificationList
   {projectId}
@@ -343,7 +357,9 @@
             State: {current.state === 'served'
               ? `served by this project's connector${current.since ? `, connected since ${formatTime(current.since)}` : ''}`
               : current.state === 'not_in_policy'
-                ? "not in this project's policy: its policy revision in force does not declare it, or the floor or the pool ceiling rules it out, so its connector does not serve it"
+                ? current.reason && current.reason !== 'not_in_policy'
+                  ? `${stateWords(current.reason).label.toLowerCase()}: ${stateWords(current.reason).detail}`
+                  : "not in this project's policy: its policy revision in force does not declare it, or the floor or the pool ceiling rules it out, so its connector does not serve it"
                 : `connector unavailable${current.since ? ` since ${formatTime(current.since)}` : ''}: this project's connector is down`}
             · control's status at {formatTime(shown.status_at)}.
           </p>

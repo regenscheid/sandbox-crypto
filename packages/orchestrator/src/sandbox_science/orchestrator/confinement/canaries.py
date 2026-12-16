@@ -58,6 +58,11 @@ class DirectServerSettings(Contract):
     tools: ToolAdmission = Field(default_factory=ToolAdmission)
     """The tool names the server's compiled endpoint admits (``tool_admission``): the only
     tools a listing shows. None by default: a server whose rules are not given shows none."""
+    listed: bool = False
+    """Held for listings only, awaiting its classification (MC-31): the canaries and the
+    user's check list it, and the client makes no run's request of it."""
+    scheme: str | None = Field(default=None, pattern=r"^[A-Za-z][A-Za-z0-9-]{0,31}$")
+    """A bearer server's scheme, sent before its placeholder (MC-24)."""
 
     @field_validator("credentials")
     @classmethod
@@ -68,7 +73,7 @@ class DirectServerSettings(Contract):
         return value
 
     def server(self) -> DirectServer:
-        return DirectServer(self.url, dict(self.credentials), self.tools)
+        return DirectServer(self.url, dict(self.credentials), self.tools, self.scheme)
 
 
 class DirectSettings(Contract):
@@ -76,6 +81,11 @@ class DirectSettings(Contract):
 
     project: Identifier
     servers: dict[Identifier, DirectServerSettings] = Field(min_length=1, max_length=64)
+
+    @property
+    def listed(self) -> tuple[str, ...]:
+        """The servers held for listings only, awaiting their classification (MC-31)."""
+        return tuple(sorted(name for name, spec in self.servers.items() if spec.listed))
 
     def client(self, reporter: ListingReporter | None) -> DirectClient:
         """A client for one canary listing or availability check: no request check, since a

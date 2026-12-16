@@ -60,7 +60,6 @@ from sandbox_science.orchestrator.confinement.host import HostLoops
 from sandbox_science.orchestrator.confinement.listings import WorkerListings
 from sandbox_science.orchestrator.confinement.server import (
     ConnectorAccessSettings,
-    ConnectorProject,
     ControlSettings,
     DirectAccessSettings,
     create_app,
@@ -109,6 +108,7 @@ from sandbox_science.policy_middleware.mcp import ToolListings
 from sandbox_science.policy_middleware.store import PolicyStore
 from sandbox_science.testing import FakeClock, eventually
 
+from .managed_support import assign, managed
 from .test_mcp_direct import PLACEHOLDER, ROOT, WITHHELD, Gateway, mcp_server
 from .test_mcp_direct import READ_TOOL as READ_TOOL
 from .test_mcp_direct import SERVER as SERVER
@@ -130,14 +130,19 @@ CALLBACKS = (
 )
 
 
-def register(path: Path, token: str | None, servers: tuple[str, ...] = (SERVER,)) -> None:
+def register(
+    path: Path,
+    token: str | None,
+    servers: tuple[str, ...] = (SERVER,),
+    policy: str | None = None,
+) -> None:
     """The owner's registration of a project's connector, a private file holding the
-    token's SHA-256 (CS-10), replaced in one step as the owner replaces it."""
+    token's SHA-256 (CS-10), and the policy revision it was made under, replaced in one
+    step as the owner replaces it."""
     digest = hashlib.sha256(token.encode()).hexdigest() if token is not None else None
     written = path.with_name(f".{path.name}.tmp")
-    written.write_text(
-        json.dumps({"token_sha256": digest, "servers": list(servers) if token else []})
-    )
+    found = {"token_sha256": digest, "servers": list(servers) if token else [], "policy": policy}
+    written.write_text(json.dumps(found))
     written.chmod(0o600)
     written.replace(path)
 
@@ -155,15 +160,25 @@ class Checks:
     reports: list[tuple[str, str, str | None, str | None]] = field(
         default_factory=list[tuple[str, str, str | None, str | None]]
     )
+    sources: list[tuple[str, str | None]] = field(default_factory=list[tuple[str, str | None]])
+    """Whose client control named for each report, and the policy revision it named."""
 
     async def __call__(self, request: int, reason: str, call: HeldCall) -> bool:
         self.confirmed.append((request, call))
         return True
 
     async def report(
-        self, value: ListingReportRequest, project: str, session: str | None, run: str | None
+        self,
+        value: ListingReportRequest,
+        project: str,
+        session: str | None,
+        run: str | None,
+        *,
+        reporter: str,
+        policy: str | None = None,
     ) -> ListingReportReply:
         self.reports.append((value.server, project, session, run))
+        self.sources.append((reporter, policy))
         return ListingReportReply(drifted=False)
 
 
@@ -1334,11 +1349,31 @@ async def test_an_answer_that_is_not_one_is_a_lost_answer_for_a_call(
 
 async def test_a_connectors_own_listing_report_is_bound_to_its_project(control: Control) -> None:
     """A canary's or a check's listing names no relay: it is the connection's project's, of
-    a server registered for it only."""
+    a server registered for it only, listed by its connector, with the policy revision of
+    the registration whose token the connection holds (round 2, low 3 and note 3). A run's,
+    through a relay, is the connector's too and names no revision; nor does one from a
+    connection whose registration names another token now."""
+    revision = "sha256:" + "4" * 64
+    register(control.files["crypto"], TOKENS["crypto"], policy=revision)
     crypto = await control.connect("crypto")
     await crypto.call(Capability.REPORT_MCP_LISTING, listing(None))
     assert control.checks.reports == [(SERVER, "crypto", None, None)]
+    assert control.checks.sources == [("connector", revision)]
     assert await denied(crypto, Capability.REPORT_MCP_LISTING, listing(None, "papers")) == "denied"
+    crypto.hold.clear()
+    async with attempt(control.host, "crypto") as state:
+        calling(state, "call-8")
+        call = asyncio.create_task(relay(control.host, "crypto"))
+        await eventually(lambda: crypto.asked)
+        await crypto.call(Capability.REPORT_MCP_LISTING, listing(crypto.asked[0]["attempt"]))
+        crypto.hold.set()
+        await asyncio.wait_for(call, 10)
+    assert control.checks.reports[-1] == (SERVER, "crypto", "s-1", RUNS[0])
+    register(control.files["crypto"], "test-secret-crypto-connector-next", policy=revision)
+    await crypto.call(Capability.REPORT_MCP_LISTING, listing(None))
+    assert control.checks.sources == [
+        ("connector", revision), ("connector", None), ("connector", None)
+    ]  # fmt: skip
 
 
 async def test_a_control_restart_ends_every_relay_in_flight(
@@ -1396,7 +1431,7 @@ async def test_each_project_is_offered_the_servers_registered_for_its_connector(
         "none": (),
     }
     access = ConnectorAccess(
-        cast(HostLoops, None), hub, ("papers", SERVER, "patents"), configured=configured
+        cast(HostLoops, None), hub, managed(("papers", SERVER, "patents"), configured)
     )
     assert access.served("crypto") == ("papers", SERVER)
     offer = access.offer("crypto")
@@ -1441,24 +1476,16 @@ def control_settings(tmp_path: Path, **options: Any) -> ControlSettings:
 
 
 def connector_settings(tmp_path: Path, listen: str = "127.0.0.1:8203") -> dict[str, Any]:
-    projects = {}
+    """Each project registered with the server, which the managed records in control's
+    store assign to it (MC-26)."""
+    directory = tmp_path / "connectors"
     for project in PROJECTS:
-        path = tmp_path / f"{project}.connector.json"
+        path = directory / project / "registration.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
         register(path, TOKENS[project])
-        projects[project] = ConnectorProject(registration_file=path, servers=(SERVER,))
-    return {
-        "connectors": ConnectorAccessSettings(listen=listen, servers=(SERVER,), projects=projects)
-    }
-
-
-def elsewhere(tmp_path: Path) -> dict[str, Any]:
-    """Connector settings whose crypto names a server the deployment does not."""
-    found = connector_settings(tmp_path)["connectors"]
-    projects = dict(found.projects)
-    projects["crypto"] = ConnectorProject(
-        registration_file=projects["crypto"].registration_file, servers=(SERVER, "elsewhere")
-    )
-    return {"connectors": {**found.model_dump(), "projects": projects}}
+    if not (tmp_path / "state").exists():
+        assign(tmp_path / "state", dict.fromkeys(PROJECTS, (SERVER,)))
+    return {"connectors": ConnectorAccessSettings(listen=listen, directory=directory)}
 
 
 def test_control_takes_the_direct_path_or_connectors_never_both(tmp_path: Path) -> None:
@@ -1469,16 +1496,14 @@ def test_control_takes_the_direct_path_or_connectors_never_both(tmp_path: Path) 
     connectors = connector_settings(tmp_path)
     found = control_settings(tmp_path, **connectors).connectors
     assert found is not None
-    assert set(found.projects) == set(PROJECTS)
+    assert found.directory == tmp_path / "connectors"
     canaries = {"servers": [SERVER], "project": "crypto", "interval": 300}
     for options, says in (
         ({**connectors, "direct": direct}, "one path"),
         ({**connectors, "canaries": canaries}, "one path"),
-        ({**connectors, "projects": ("crypto",)}, "control's projects"),
         (connector_settings(tmp_path, "127.0.0.1:8202"), "port of its own"),
         (connector_settings(tmp_path, "127.0.0.1:8444"), "port of its own"),
         (connector_settings(tmp_path, "10.0.0.1:8445"), "requires TLS"),
-        (elsewhere(tmp_path), "the deployment does not name"),
     ):
         with pytest.raises(ValidationError, match=says):
             control_settings(tmp_path, **options)
@@ -1589,8 +1614,7 @@ async def test_the_host_launchers_fence_closes_a_torn_down_projects_quiet_connec
             **connectors,
         )
         files = {
-            project: entry.registration_file
-            for project, entry in connectors["connectors"].projects.items()
+            project: tmp_path / "connectors" / project / "registration.json" for project in PROJECTS
         }
         async with TestClient(TestServer(create_app(settings))) as client:
             session = aiohttp.ClientSession()
@@ -1925,3 +1949,39 @@ def test_a_connector_whose_control_connection_ends_says_so_in_one_line(
     said = capsys.readouterr().err
     assert f"connector stopped: {error}" in said
     assert "Traceback" not in said
+
+
+async def test_the_hub_relays_no_runs_request_for_a_server_held_for_listings_only(
+    control: Control,
+) -> None:
+    """Review M-2 (MC-31): a run offered a server while its project's registration was
+    missing (CS-34), which the registration then holds for listings only, gets no relay of
+    it, a listing or a call: the hub refuses it before anything is sent, saying why, as it
+    refuses a server the connector does not hold. The canaries and the user's check list it
+    as before."""
+    path = control.files["crypto"]
+    digest = hashlib.sha256(TOKENS["crypto"].encode()).hexdigest()
+    path.write_text(
+        json.dumps(
+            {
+                "token_sha256": digest,
+                "servers": [SERVER],
+                "left_out": {SERVER: "awaiting_classification"},
+            }
+        )
+    )
+    path.chmod(0o600)
+    crypto = await control.connect("crypto")
+    for method, params in (
+        ("tools/list", {}),
+        ("tools/call", {"name": READ_TOOL, "arguments": {"query": "x"}}),
+    ):
+        with pytest.raises(ConnectorError) as refused:
+            await control.hub.request(
+                "crypto", "cap-" + "1" * 48, owner("crypto"), lambda: None, server=SERVER,
+                method=method, params=params, session="s-1", run=None, call=None,
+            )  # fmt: skip
+        assert refused.value.kind == "awaiting_classification"
+    assert crypto.asked == []
+    listed = await control.hub.list_tools("crypto", SERVER)
+    assert listed.status == "listed"

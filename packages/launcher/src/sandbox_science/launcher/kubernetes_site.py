@@ -39,12 +39,14 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 from sandbox_science.contracts.openshell_version import OPENSHELL_VERSION
-from sandbox_science.policy import load_ceiling, load_policy
+from sandbox_science.contracts.sealing import RegistrarKey, SealingError, generate, public
+from sandbox_science.policy import load_ceiling, load_policy, parse_policy
 from sandbox_science.policy.errors import PolicyLoadError
+from sandbox_science.policy.helpers import HELPERS, helper_hosts
 from sandbox_science.policy.openshell import load_targets
 
 from . import direct_mcp, toml
-from .config import LauncherError, McpDirectServer, RunServiceConfig
+from .config import LauncherError, McpDirectServer, RunServiceConfig, error_text
 from .kubernetes_bundle import (
     CONNECTOR_PORT,
     CONTROL_PORT,
@@ -56,6 +58,7 @@ from .kubernetes_bundle import (
     RUNTIME_CREDENTIALS,
     anchor_claims,
     data_claim,
+    fetch_claim,
     volume_objects,
 )
 from .kubernetes_checkpoint import storage_settings
@@ -66,17 +69,21 @@ from .kubernetes_config import (
     CHECKPOINT_UPLOAD_KEYS,
     FORWARD_AUTH_SECRET,
     GATEWAY_PROFILE,
+    MANAGED_FILE,
+    SEALING_KEY,
     BundleConfig,
     BundleError,
     Secret,
     projected_files,
 )
 from .kubernetes_site_config import Identity, Site
+from .managed_file import site_document
 from .orchestrator import checks, control_models, run_settings, runtime_target
 from .parts import worker_client
 from .runtime_manager.settings import (
     ManagerAnchor,
     ManagerConnectors,
+    ManagerFetches,
     ManagerMcp,
     ManagerVolumes,
     RuntimeManagerSettings,
@@ -272,25 +279,36 @@ def _tls(role: str) -> dict[str, str]:
 
 def _control_connectors(bundle: BundleConfig) -> dict[str, Any]:
     """``control.json``'s ``connectors`` (docs/specs/connector-sandboxes.md, CS-23): the
-    deployment's servers, the connector listener on the Pod network (8445, with control's
-    TLS), and each connector project, whose token control issues to the runtime manager and
-    keeps with its registration in its memory volume, beside the runtime's token."""
-    direct = bundle.mcp_direct
-    assert direct is not None  # noqa: S101 - rendered only with [mcp_direct]
+    connector listener on the Pod network (8445, with control's TLS), and the directory of
+    its memory volume where control keeps each connector project's token, which it issues
+    to the runtime manager, with its registration, beside the runtime's token. The servers
+    and the connector projects are the managed records' (MC-26), which the site's managed
+    file makes at control's start."""
+    direct, connectors = bundle.mcp_direct, bundle.connectors
+    assert direct is not None  # noqa: S101 - with [connectors], which needs [mcp_direct]
+    assert connectors is not None  # noqa: S101 - rendered only with [connectors]
     return {
         "listen": f"{POD_NETWORK}:{CONNECTOR_PORT}",
-        "servers": list(direct.servers),
-        "about": dict(direct.about),
-        "index": list(direct.index) if direct.index is not None else None,
-        "projects": {
-            project: {
-                "registration_file": f"{RUNTIME_CREDENTIALS}/connector-{project}.json",
-                "token_file": f"{RUNTIME_CREDENTIALS}/connector-{project}.token",
-                "servers": list(bundle.connector_servers(project)),
-            }
-            for project in bundle.connector_projects()
-        },
+        "directory": f"{RUNTIME_CREDENTIALS}/connectors",
+        "issued": True,
+        "max": connectors.max,
         **({"canaries": {"interval": direct.canaries.interval}} if direct.canaries.enabled else {}),
+    }
+
+
+def approval_commands(bundle: BundleConfig) -> dict[str, str]:
+    """``control.json``'s ``approval_commands`` (MC-16): the operator's command that stores
+    and grants a project's new policy revision, and what moves the pool ceiling and the
+    anchor slots, in this deployment's words."""
+    pool = f"kubectl -n {bundle.namespace} exec -i deploy/{bundle.name}-pool -c worker --"
+    return {
+        "policy": f"{pool} sandbox-science-worker policy add --settings {PRIVATE}/worker.toml "
+        "--project {project} /dev/stdin < {project}.yaml",
+        "ceiling": "the site's pool ceiling, then site and a deploy of the new Secrets, and a "
+        "restart of the pool, the middleware and the runtime manager",
+        "max": "[connectors] max in the site file, then site and a deploy",
+        "provider": "the site's [mcp_direct] provider, the one the connectors attach, then "
+        "site and a deploy",
     }
 
 
@@ -305,6 +323,9 @@ def control_settings(site: Site, bundle: BundleConfig) -> dict[str, Any]:
             # The workspace's token for the user's availability check and control's
             # status, which names each project's services (CS-20).
             "check_token_sha256_file": f"{PRIVATE}/{CHECK_DIGEST}",
+            # The servers, projects and packs as records, which control applies (MC-50).
+            "managed_file": f"{PRIVATE}/{MANAGED_FILE}",
+            "approval_commands": approval_commands(bundle),
         }
     else:
         connectors = _direct_settings(bundle)
@@ -327,6 +348,9 @@ def control_settings(site: Site, bundle: BundleConfig) -> dict[str, Any]:
         "checks": checks(TRUSTED_NODE, TRUSTED_MATH),
         "manager_listen": f"{POD_NETWORK}:{MANAGER_PORT}",
         "manager_token_sha256_file": f"{PRIVATE}/runtime-manager-token.sha256",
+        # With fetch sandboxes, the tokens a fetch's pass may take (MC-39): written only
+        # then, so that a site without them renders control's settings as before.
+        **({"fetch_pass_budget": site.skills.pass_budget} if bundle.fetches is not None else {}),
     }
 
 
@@ -428,9 +452,13 @@ def worker_settings(site: Site, bundle: BundleConfig, digests: dict[str, str]) -
             worker_client(
                 name,
                 digests[name],
-                # The manager's binds and reads for the direct path's one project, or each
-                # connector project.
-                list(_manager_projects(bundle))
+                # The manager's binds and reads for the direct path's one project, or every
+                # project, any of which the records may make a connector project (MC-27),
+                # and the helper sandboxes' project with fetches.
+                [
+                    *_manager_projects(site, bundle),
+                    *((HELPERS,) if bundle.fetches is not None else ()),
+                ]
                 if name == MANAGER_CLIENT and bundle.mcp_direct is not None
                 else projects,
                 # The manager only binds the runtime's sandbox: it makes no environment.
@@ -441,13 +469,17 @@ def worker_settings(site: Site, bundle: BundleConfig, digests: dict[str, str]) -
     }
 
 
-def _manager_projects(bundle: BundleConfig) -> tuple[str, ...]:
-    """The projects the manager's worker client acts for: each connector project with
-    ``[connectors]``, else the direct path's one."""
+def _manager_projects(site: Site, bundle: BundleConfig) -> tuple[str, ...]:
+    """The projects the manager's worker client acts for: with ``[connectors]`` every project
+    of the deployment, the site's connector projects first, since the managed records may
+    make any a connector project without a new render (MC-27); else the direct path's one."""
     direct = bundle.mcp_direct
     if direct is None:
         return ()
-    return bundle.connector_projects() if bundle.connectors is not None else direct.named()
+    if bundle.connectors is None:
+        return direct.named()
+    named = bundle.connector_projects()
+    return (*named, *(project.id for project in site.projects if project.id not in named))
 
 
 def middleware_settings(site: Site, bundle: BundleConfig) -> dict[str, Any]:
@@ -573,7 +605,7 @@ def manager_settings(site: Site, bundle: BundleConfig) -> RuntimeManagerSettings
     ``[connectors]`` too, each connector project's connector sandbox in their place."""
     control = f"https://{_qualified(site, bundle, 'control')}"
     direct = bundle.mcp_direct
-    projects = _manager_projects(bundle)
+    projects = _manager_projects(site, bundle)
     link = (
         WorkerLink(
             url=f"https://{_host(bundle, 'worker')}:{WORKER_PORT}",
@@ -620,6 +652,7 @@ def manager_settings(site: Site, bundle: BundleConfig) -> RuntimeManagerSettings
         worker=link,
         mcp=mcp,
         connectors=connectors,
+        fetches=manager_fetches(site, bundle) if bundle.fetches is not None else None,
         volumes=volumes,
         control_url=f"{control}:{CONTROL_PORT}",
         manager_url=f"{control}:{MANAGER_PORT}",
@@ -647,15 +680,18 @@ def manager_settings(site: Site, bundle: BundleConfig) -> RuntimeManagerSettings
 
 
 def _manager_document(settings: RuntimeManagerSettings) -> dict[str, Any]:
-    """``runtime-manager.json`` as written: without ``[connectors]`` none of their keys, so
-    that the direct path's file is the one an earlier manager reads too."""
+    """``runtime-manager.json`` as written: without ``[connectors]`` none of their keys, and
+    without fetch sandboxes, which no site renders yet, no ``fetches``, so that the direct
+    path's file is the one an earlier manager reads too."""
     document = settings.model_dump(mode="json")
-    if document.get("connectors") is None:
-        document.pop("connectors", None)
+    for key in ("connectors", "fetches"):
+        if document.get(key) is None:
+            document.pop(key, None)
     mcp = document.get("mcp")
     for server in cast(dict[str, dict[str, Any]], mcp["servers"] if mcp else {}).values():
-        if server.get("projects") is None:
-            server.pop("projects", None)
+        for key in ("projects", "scheme"):
+            if server.get(key) is None:
+                server.pop(key, None)
     return document
 
 
@@ -664,7 +700,9 @@ def manager_connectors(site: Site, bundle: BundleConfig, url: str) -> ManagerCon
     reaches it, each connector project's servers, the files each fence is compiled with
     beside the project's revisions in force, the provider, the connectors' Kata placement
     (the runtime's class and node labels unless ``[connectors]`` names its own) and sizes,
-    and each connector project's two anchor claims, which its connectors mount in turn."""
+    and the anchor slots, two claims each, which the manager gives connector projects and
+    a project's connectors mount in turn (MC-28). The connector projects and their servers
+    are the managed records', which the manager reads from control (MC-25)."""
     configured, direct = bundle.connectors, bundle.mcp_direct
     assert configured is not None  # noqa: S101 - with [connectors]
     assert direct is not None  # noqa: S101 - which needs [mcp_direct]
@@ -688,16 +726,102 @@ def manager_connectors(site: Site, bundle: BundleConfig, url: str) -> ManagerCon
         raise BundleError(f"the connector sandboxes' placement is invalid: {exc}") from None
     return ManagerConnectors(
         url=url,
-        projects={
-            project: bundle.connector_servers(project) for project in bundle.connector_projects()
-        },
-        servers=_direct_servers(bundle),
+        projects=_manager_projects(site, bundle),
         ceiling_file=Path(PRIVATE, "agent-mcp-ceiling.yaml"),
         targets_file=Path(PRIVATE, "agent-mcp-targets.yaml"),
         providers=(direct.provider,),
         placement=checked,
-        anchor=ManagerAnchor(claims=anchor_claims(bundle)),
+        anchor=ManagerAnchor(slots=anchor_claims(bundle)),
+        sealing_key_file=Path(PRIVATE, SEALING_KEY),
     )
+
+
+def manager_fetches(site: Site, bundle: BundleConfig) -> ManagerFetches:
+    """``runtime-manager.json``'s ``fetches`` (MC-36): the image of the site's profile
+    ``[fetches] profile``, its Kata class and node labels with the fetches' requests and
+    limits, the fetches' claim, and the pool ceiling, targets and floor the helper policy is
+    compiled under, the first two from the manager's Secret beside connector sandboxes."""
+    fetches = bundle.fetches
+    assert fetches is not None  # noqa: S101 - with [fetches]
+    profile = site.profiles.get(fetches.profile)
+    if profile is None:
+        raise BundleError(f"fetches.profile {fetches.profile} is not one of the site's profiles")
+    placement = profile.profile().model_copy(
+        update={"requests": fetches.requests, "limits": fetches.limits}
+    )
+    try:
+        checked = type(placement).model_validate(placement.model_dump())
+    except ValueError as exc:
+        raise BundleError(f"the fetch sandboxes' placement is invalid: {exc}") from None
+    try:
+        return ManagerFetches(
+            image=profile.image,
+            placement=checked,
+            claim=fetch_claim(bundle),
+            ceiling_file=Path(PRIVATE, "agent-mcp-ceiling.yaml"),
+            targets_file=Path(PRIVATE, "agent-mcp-targets.yaml"),
+            # The floor the worker compiles under, so the manager's compile refuses as it does.
+            admin_hosts=tuple(_admin_hosts(site, bundle)),
+            owner_addresses=tuple(bundle.network.owner_addresses),
+        )
+    except ValueError as exc:
+        raise BundleError(f"[fetches] cannot make the manager's fetch sandboxes: {exc}") from None
+
+
+def helper_policy(site: Site, bundle: BundleConfig) -> bytes:
+    """``bootstrap/helpers.yaml``: the deployment's first helper policy (MC-35), from the
+    site's ``[skills] source_hosts`` and ``[mcp_direct] auth_hosts``: denying by default,
+    git upload-pack to the first and HTTPS ``GET`` and ``POST`` to the second, on 443
+    alone. The operator stores it with ``policy add --helpers``, which is the approval
+    (MC-13); a later revision is the operator's file. Checked as ``policy add`` checks it."""
+    hosts = site.skills.source_hosts
+    auth = bundle.mcp_direct.auth_hosts if bundle.mcp_direct is not None else ()
+    lines = [
+        "# SPDX-License-Identifier: MIT",
+        "# The helper policy: the hosts fetch sandboxes may reach for skill sources, and",
+        "# auth sandboxes for the managed oauth servers' connections",
+        "# (docs/specs/managed-connectors-and-skills.md, MC-35), from the site's [skills]",
+        "# source_hosts and [mcp_direct] auth_hosts. Store it with policy add --helpers",
+        "# (README, step 3).",
+        "apiVersion: sandbox-science/v0alpha1",
+        "kind: ProjectPolicy",
+        "metadata:",
+        "  name: helpers",
+        "defaults:",
+        "  action: deny",
+    ]
+    if hosts or auth:
+        lines += ["network:", "  rules:"]
+    if hosts:
+        lines += [
+            "    - name: skill-sources",
+            "      operation: git",
+            "      action: allow",
+            "      match:",
+            f"        hosts: [{', '.join(hosts)}]",
+            "        git_service: upload-pack",
+            "        ports: [443]",
+        ]
+    if auth:
+        lines += [
+            "    - name: auth-endpoints",
+            "      operation: http",
+            "      action: allow",
+            "      match:",
+            f"        hosts: [{', '.join(auth)}]",
+            "        methods: [GET, POST]",
+            "        ports: [443]",
+        ]
+    text = "\n".join(lines) + "\n"
+    try:
+        found = helper_hosts(parse_policy(text.encode(), source="bootstrap/helpers.yaml"))
+    except PolicyLoadError as exc:
+        raise BundleError(
+            f"[skills] source_hosts and [mcp_direct] auth_hosts make no helper policy: {exc}"
+        ) from None
+    if found.sources != frozenset(hosts) or found.auth != frozenset(auth):
+        raise BundleError("bootstrap/helpers.yaml is not the helper policy its hosts make")
+    return text.encode()
 
 
 def _check_inputs(site: Site, bundle: BundleConfig) -> dict[str, bytes]:
@@ -761,6 +885,37 @@ def _forward_auth_secret(site: Site, bundle: BundleConfig) -> dict[str, bytes]:
     return {FORWARD_AUTH_SECRET: value}
 
 
+def sealing_key(site: Site, bundle: BundleConfig) -> RegistrarKey | None:
+    """The registrar's key pair, with ``[connectors]``: the site's ``sealing_key`` file's,
+    made there once when it is missing, mode 600; else a new pair at each render, which
+    fails the envelopes still pending under the last one, to be entered again."""
+    deployment = f"{bundle.namespace}/{bundle.name}"
+    path = site.sealing_key
+    if bundle.connectors is None:
+        if path is not None:
+            raise BundleError("sealing_key is for a bundle with [connectors] only")
+        return None
+    if path is None:
+        return generate(deployment)
+    if not path.exists():
+        made = generate(deployment)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+        try:
+            with os.fdopen(os.open(path, flags, 0o600), "w", encoding="utf-8") as stream:
+                stream.write(made.model_dump_json() + "\n")
+        except OSError as exc:
+            raise BundleError(f"cannot write the sealing key {path}: {exc.strerror}") from None
+        return made
+    try:
+        found = RegistrarKey.model_validate_json(_read(path, private=True))
+        public(found)  # a P-256 key
+    except (ValueError, SealingError):  # a ValidationError is a ValueError
+        raise BundleError(f"{path} is not the registrar's key that site makes") from None
+    if found.deployment != deployment:
+        raise BundleError(f"{path} is the key of {found.deployment}, not of {deployment}")
+    return found
+
+
 def site_notices(site: Site, bundle: BundleConfig) -> tuple[str, ...]:
     """What a valid site gives some projects and not others, in plain words: with
     ``[mcp_direct]``, the connectors reach the runs of its one project alone, since the
@@ -805,6 +960,22 @@ def _connector_notices(site: Site, bundle: BundleConfig) -> tuple[str, ...]:
             f"the runs of {', '.join(others)} have no connector tools: mcp_direct.projects does "
             "not name them (docs/KUBERNETES-BUNDLE.md#connector-sandboxes-opt-in)"
         )
+    if bundle.fetches is not None:
+        hosts = site.skills.source_hosts
+        found.append(
+            f"[fetches] fetches managed skill sources in sandboxes of the profile "
+            f"{bundle.fetches.profile}, from {', '.join(hosts)}, once bootstrap/helpers.yaml is "
+            "stored (README, step 3)"
+            if hosts
+            else "[fetches] without [skills] source_hosts: the helper policy lists no host, so "
+            "every managed skill source's fetch waits for its host"
+        )
+    if site.sealing_key is None:
+        found.append(
+            "[connectors] without sealing_key: each render makes a new sealing key, which fails "
+            "the credentials still pending under the last one; set sealing_key = "
+            '"secure/sealing-key.json" in the site file to keep one'
+        )
     if bundle.runtime_manager.volumes is None:
         found.append(
             "[connectors] without [runtime_manager.volumes]: nothing would notice an OpenShell "
@@ -840,12 +1011,24 @@ def plan(site: Site, bundle: BundleConfig) -> dict[str, bytes]:
             "control": {CHECK_DIGEST: _digest(token).encode()},
             "workspace": {CHECK_TOKEN: token.encode()},
         }
+    if bundle.mcp_direct is not None and bundle.connectors is not None:
+        try:
+            check["control"][MANAGED_FILE] = site_document(site, bundle).encode()
+        except LauncherError as exc:  # a server the records could not take: never rendered
+            raise BundleError(error_text(exc)) from None
+    helpers = helper_policy(site, bundle) if bundle.fetches is not None else None
     models = control_models(site.model, site.skills, site.runtime.revision)
+    # The registrar's key pair (MC-19): its private half for the manager's Secret alone,
+    # its public half in control's settings.
+    registrar = sealing_key(site, bundle)
+    control = control_settings(site, bundle)
+    if registrar is not None:
+        control["sealing"] = public(registrar).model_dump(mode="json")
     gateway = bundle.runtime_manager.openshell_gateway
     profile = _cli_tree(gateway, site.openshell.endpoint, manager_identity)
     content: dict[str, dict[str, bytes]] = {
         "control": {
-            "control.json": _json(control_settings(site, bundle)),
+            "control.json": _json(control),
             "runtime-manager-token.sha256": _digest(tokens["manager"]).encode(),
             "worker-token": tokens["harness"].encode(),
             "control.crt": certificates["control"][0],
@@ -886,6 +1069,9 @@ def plan(site: Site, bundle: BundleConfig) -> dict[str, bytes]:
                 }
                 if bundle.mcp_direct is not None
                 else {}
+            ),
+            **(
+                {SEALING_KEY: registrar.model_dump_json().encode()} if registrar is not None else {}
             ),
         },
     }
@@ -938,6 +1124,8 @@ def plan(site: Site, bundle: BundleConfig) -> dict[str, bytes]:
     files["gateway/middleware-ca.crt"] = authority.pem
     files[GATEWAY_VALUES] = _gateway_values(site, bundle).encode()
     files["bootstrap/policy.yaml"] = _read(site.worker_policy)
+    if helpers is not None:
+        files["bootstrap/helpers.yaml"] = helpers
     files.update({f"secrets/checkpoint-upload/{key}": value for key, value in upload.items()})
     files.update({f"secrets/checkpoint-restore/{key}": value for key, value in restore.items()})
     files.update(keeper_files(site, bundle))
@@ -1134,6 +1322,17 @@ def _readme(site: Site, bundle: BundleConfig) -> str:
         for project in site.projects
     )
     granted = " ".join(f"--project {project.id}" for project in site.projects)
+    helper_file, helper_step = (
+        (
+            "- `bootstrap/helpers.yaml`: the helper policy, the hosts fetch sandboxes may reach\n"
+            "  for skill sources (`[skills] source_hosts`), stored with `--helpers` below.\n",
+            f"kubectl -n {ns} exec -i deploy/{name}-pool -c worker -- sandbox-science-worker "
+            f"policy add \\\n  --settings {PRIVATE}/worker.toml --helpers /dev/stdin < "
+            "bootstrap/helpers.yaml\n",
+        )
+        if bundle.fetches is not None
+        else ("", "")
+    )
     fence = "```"
     plain = (
         f"- The model gateway is `{site.model.url}`: over `http` the manager's model key\n"
@@ -1166,17 +1365,18 @@ def _readme(site: Site, bundle: BundleConfig) -> str:
     direct = bundle.mcp_direct
     sandbox_namespace = bundle.sandboxes.namespace if bundle.sandboxes is not None else ""
     where = (
-        "Each project of `mcp_direct.projects` gets a connector sandbox of its own\n"
-        "  (`[connectors]`), which the runtime manager makes with one of the project's\n"
-        "  two anchor claims mounted (`<name>-anchor-<10 hex>-a` and `-b`, labelled\n"
-        "  `sandbox-science.io/connector-project`), which the bundle renders: apply it\n"
-        "  before the manager starts. At its first start with connectors the manager\n"
-        "  replaces a runtime sandbox the direct path made, which holds its provider and\n"
-        "  MCP endpoints. A project dropped from `mcp_direct.projects` loses its connector\n"
-        "  sandboxes at the manager's next start, but not its claims, which `kubectl\n"
+        "Each connector project of the managed records (`mcp_direct.projects` makes\n"
+        "  the first, as the file `site`) gets a connector sandbox of its own\n"
+        "  (`[connectors]`), which the runtime manager makes with one of the two anchor\n"
+        "  claims of a slot it gives the project mounted (`<name>-anchor-<10 hex>-<slot>-a`\n"
+        "  and `-b`, labelled `sandbox-science.io/connector-slot`), `[connectors] max`\n"
+        "  slots, which the bundle renders: apply it before the manager starts. At its\n"
+        "  first start with connectors the manager replaces a runtime sandbox the direct\n"
+        "  path made, which holds its provider and MCP endpoints, and at its first start\n"
+        "  with slots each connector, whose earlier claims, named by project, `kubectl\n"
         "  apply` never prunes: delete them then with\n"
         f"  `kubectl -n {sandbox_namespace} delete pvc -l "
-        "sandbox-science.io/connector-project=<project>,"
+        "sandbox-science.io/connector-project,"
         f"sandbox-science.io/connector-namespace={bundle.namespace}`.\n"
         "  The agent's connector calls go through them"
         if bundle.connectors is not None
@@ -1232,12 +1432,20 @@ def _readme(site: Site, bundle: BundleConfig) -> str:
         if ingress is not None and forward is not None and forward.enabled
         else ""
     )
+    sealing = (
+        "\n\nWith connector sandboxes, `secrets/runtime-manager/sealing-key.json` is the\n"
+        "registrar's private key, which opens every credential sealed to this deployment:\n"
+        "delete it with the rest of this directory once the Secrets exist, and keep the\n"
+        "site's `sealing_key` file, if any, as private as this directory."
+        if bundle.connectors is not None
+        else ""
+    )
     return f"""# Secrets for {name} in {ns}
 
 Generated by `sandbox-science-kubernetes site`. Every file here is private (mode 600,
 directories 700); keep this directory off shared storage and delete it once the Secrets
 exist. The private CA's key was never written: to renew a certificate or rotate a
-token, generate a new directory, replace every Secret and recreate the Pods.
+token, generate a new directory, replace every Secret and recreate the Pods.{sealing}
 
 - `secrets/<service>/`: one directory per Secret, exactly the keys the bundle projects.
 - `secrets.sh`: `kubectl create secret generic` for each, from these files only.
@@ -1245,7 +1453,7 @@ token, generate a new directory, replace every Secret and recreate the Pods.
 - `gateway/`: the CA the gateway must trust for the middleware, and the OpenShell
   chart's values that mount it and register the middleware.
 - `bootstrap/policy.yaml`: the project policy, granted to every project below.
-{checkpoints}
+{helper_file}{checkpoints}
 ## Steps
 
 1. `sh secrets.sh`, then render and apply the bundle (docs/KUBERNETES-PREP.md step 8).
@@ -1276,7 +1484,7 @@ kubectl -n {ns} rollout restart deploy/{name}-pool
 {fence}sh
 kubectl -n {ns} exec -i deploy/{name}-pool -c worker -- sandbox-science-worker policy add \\
   --settings {PRIVATE}/worker.toml {granted} /dev/stdin < bootstrap/policy.yaml
-{projects}{fence}
+{helper_step}{projects}{fence}
 
 ## TODO(operator)
 

@@ -13,6 +13,10 @@ Routes (``…`` is ``/api/v0/projects/{project}``):
 - ``GET …/classifications``: each of the project's services' classification in force.
 - ``GET …/mcp-services/{server}/classification``: one service's, with ``project``.
 - ``GET …/mcp-services/{server}/classification/drafts``: its drafts.
+- ``POST …/mcp-services/{server}/classification/drafts`` with ``{"source": "hints"}``: a
+  draft the worker makes from the latest listing the project's connector reported for its
+  check or a canary, from its hints alone, with no model call
+  (docs/specs/managed-connectors-and-skills.md, MC-32), listed and accepted as any draft is.
 - ``POST …/mcp-services/{server}/classification/drafts/{draft}/accept`` with
   ``{"yaml", "reason", "operation_id"}``: accept the (edited) draft.
 - ``POST …/mcp-services/{server}/drift/accept`` with ``{"reason", "operation_id",
@@ -22,7 +26,8 @@ Routes (``…`` is ``/api/v0/projects/{project}``):
   project's accepted revision, its YAML exactly as the worker stored it, with the
   worker's ``X-Classification-*`` headers, to check in.
 
-Accepting a draft and re-accepting after drift are admin-only actions (identity.py, D104):
+Drafting from hints, accepting a draft and re-accepting after drift are admin-only actions
+(identity.py, D104, MC-42):
 with an admin group configured, only its members may take them. While control cannot be
 asked which services the project gets, every route answers that it cannot (503), as the
 check and the settings do, rather than that the project has none.
@@ -37,7 +42,7 @@ from __future__ import annotations
 import asyncio
 import re
 from collections.abc import Awaitable
-from typing import Final, Protocol, cast
+from typing import Final, Literal, Protocol, cast
 
 from aiohttp import web
 from pydantic import BaseModel, Field, ValidationError
@@ -51,11 +56,12 @@ from sandbox_science.contracts.classifications import (
     DriftAcceptance,
 )
 from sandbox_science.contracts.model import Sha256
+from sandbox_science.contracts.permission_requests import AnsweredBy
 from sandbox_science.orchestrator.projects import ProjectError
 from sandbox_science.orchestrator.worker_client import ClassificationExport, WorkerClient
 
 from .context import CONTEXT, identifier, json_answer, json_body, no_query
-from .identity import require_admin
+from .identity import answered_by, require_admin
 from .mcp_services import UNKNOWN, project_services
 from .requests import dumps
 
@@ -70,6 +76,7 @@ _REVISION: Final = _DRAFT
 _METHODS: Final = (
     "classifications",
     "classification_drafts",
+    "make_classification_draft",
     "accept_classification_draft",
     "accept_classification_drift",
     "export_classification",
@@ -107,6 +114,10 @@ class ClassificationSource(Protocol):
 
     async def classification_drafts(self, project_id: str, server: str) -> object: ...
 
+    async def make_classification_draft(
+        self, project_id: str, server: str, by: AnsweredBy | None = None
+    ) -> object: ...
+
     async def accept_classification_draft(
         self, server: str, draft: str, acceptance: ClassificationAcceptance
     ) -> object: ...
@@ -139,6 +150,7 @@ def add_routes(app: web.Application) -> None:
     app.router.add_get(PROJECT + "/classifications", project_classifications)
     app.router.add_get(SERVICE + "/classification", in_force)
     app.router.add_get(SERVICE + "/classification/drafts", drafts)
+    app.router.add_post(SERVICE + "/classification/drafts", make_draft)
     app.router.add_post(SERVICE + "/classification/drafts/{draft}/accept", accept_draft)
     app.router.add_post(SERVICE + "/drift/accept", accept_drift)
     app.router.add_get(SERVICE + "/classification/revisions/{revision}/export", export)
@@ -148,6 +160,10 @@ class _DraftAcceptance(Contract):
     yaml: str = Field(min_length=1, max_length=MAX_YAML_BYTES)
     reason: str = Field(min_length=1, max_length=MAX_REASON)
     operation_id: str = Field(pattern=_OPERATION)
+
+
+class _DraftAsked(Contract):
+    source: Literal["hints"]
 
 
 class _DriftAcceptance(Contract):
@@ -257,6 +273,27 @@ async def drafts(request: web.Request) -> web.Response:
     return json_answer(dumps({"project": project, "server": server, "drafts": found}))
 
 
+async def make_draft(request: web.Request) -> web.Response:
+    """A draft of the service's classification the worker makes from the latest listing
+    the project's connector reported for its check or a canary, from its hints alone
+    (MC-32): no model is asked, and the draft decides nothing until it is accepted."""
+    require_admin(request, "drafting a classification")
+    project, server = await _service(request)
+    if request.query:
+        raise ProjectError(ErrorKind.INVALID_REQUEST, "a draft takes no query")
+    try:
+        _DraftAsked.model_validate(await json_body(request, "classification draft"), strict=True)
+    except ValidationError:
+        raise ProjectError(
+            ErrorKind.INVALID_REQUEST, 'a draft is {"source": "hints"}: from the listing\'s hints'
+        ) from None
+    answer = await _source(request).make_classification_draft(project, server, answered_by(request))
+    found = _record(answer, "draft")
+    if found.get("server") != server:
+        raise ProjectError(ErrorKind.UNAVAILABLE, "the worker answered badly (draft)")
+    return json_answer(dumps({"project": project, **found}))
+
+
 async def accept_draft(request: web.Request) -> web.Response:
     """Accept a draft, edited or not, as the project's classification of the service."""
     require_admin(request, "accepting a classification")
@@ -277,7 +314,11 @@ async def accept_draft(request: web.Request) -> web.Response:
     if len(body.yaml.encode()) > MAX_YAML_BYTES:
         raise ProjectError(ErrorKind.INVALID_REQUEST, "the classification YAML is too large")
     acceptance = ClassificationAcceptance(
-        project=project, operation_id=body.operation_id, yaml=body.yaml, reason=body.reason
+        project=project,
+        operation_id=body.operation_id,
+        yaml=body.yaml,
+        reason=body.reason,
+        by=answered_by(request),
     )
     answer = await _source(request).accept_classification_draft(server, draft, acceptance)
     return json_answer(dumps(_record(answer, "acceptance")))
@@ -305,6 +346,7 @@ async def accept_drift(request: web.Request) -> web.Response:
         operation_id=body.operation_id,
         reason=body.reason,
         listings=body.listings,
+        by=answered_by(request),
     )
     answer = await _source(request).accept_classification_drift(server, acceptance)
     return json_answer(dumps(_record(answer, "re-acceptance")))

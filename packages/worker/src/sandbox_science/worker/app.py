@@ -84,6 +84,7 @@ from sandbox_science.contracts.classifications import (
     ClassificationAcceptance,
     ClassificationDrafts,
     ClassificationsInForce,
+    DraftRequest,
     DriftAcceptance,
     ListingReport,
     ReportedListings,
@@ -929,9 +930,10 @@ async def runtime_classifications_in_force(request: web.Request) -> web.Response
         raise WorkerError(ErrorKind.INVALID_REQUEST, "name one project and its servers")
     project = _identifier(request.query["project"], "project")
     servers = request.query.getall("server", [])
-    if not 1 <= len(servers) <= MAX_RUNTIME_SERVERS or len(set(servers)) != len(servers):
+    # No server reads the policy alone: a helper sandbox's owner compiles from it (MC-35).
+    if len(servers) > MAX_RUNTIME_SERVERS or len(set(servers)) != len(servers):
         raise WorkerError(
-            ErrorKind.INVALID_REQUEST, f"name 1 to {MAX_RUNTIME_SERVERS} distinct servers"
+            ErrorKind.INVALID_REQUEST, f"name at most {MAX_RUNTIME_SERVERS} distinct servers"
         )
     for server in servers:
         if not _SERVER_RE.fullmatch(server):
@@ -1453,6 +1455,18 @@ async def classification_drafts(request: web.Request) -> web.Response:
     return _json(ClassificationDrafts(found))
 
 
+async def make_classification_draft(request: web.Request) -> web.Response:
+    """A draft of a project's server's classification from the latest listing its client
+    reported, from its hints alone (MC-32), for an admin to review and accept; the
+    workspace relays an admin's request for one."""
+    _classifications(request)
+    body = DraftRequest.model_validate_json(await _body(request))
+    desk = _classifications(request, body.project)
+    server = _server_name(request)
+    drafted = await _reviewed(lambda: desk.draft_from_hints(body.project, server, body.by))
+    return _json(drafted, status=201)
+
+
 async def accept_classification_draft(request: web.Request) -> web.Response:
     """The user's acceptance of a draft, edited or not, relayed by the workspace (CL-3)."""
     _classifications(request)
@@ -1464,7 +1478,7 @@ async def accept_classification_draft(request: web.Request) -> web.Response:
         raise WorkerError(ErrorKind.INVALID_REQUEST, "invalid draft")
     accepted = await _reviewed(
         lambda: desk.accept_draft(
-            body.project, server, draft, body.yaml, body.reason, body.operation_id
+            body.project, server, draft, body.yaml, body.reason, body.operation_id, body.by
         )
     )
     return _json(accepted, status=201)
@@ -1478,7 +1492,7 @@ async def accept_classification_drift(request: web.Request) -> web.Response:
     server = _server_name(request)
     accepted = await _reviewed(
         lambda: desk.accept_drift(
-            body.project, server, body.reason, body.operation_id, body.listings
+            body.project, server, body.reason, body.operation_id, body.listings, body.by
         )
     )
     return _json(accepted, status=201)
@@ -1625,6 +1639,7 @@ CHILD_ROUTES: Final = (
 CLASSIFICATION_ROUTES: Final = (
     web.get("/v1/classifications", classifications_in_force),
     web.get("/v1/classifications/{server}/drafts", classification_drafts),
+    web.post("/v1/classifications/{server}/drafts", make_classification_draft),
     web.post("/v1/classifications/{server}/drafts/{draft}/accept", accept_classification_draft),
     web.post("/v1/classifications/{server}/drift/accept", accept_classification_drift),
     web.post("/v1/mcp-listings", report_mcp_listing),

@@ -25,6 +25,12 @@ from pydantic import (
 from pydantic_core import ErrorDetails, PydanticCustomError
 
 from sandbox_science.contracts import project_id_label_problem
+from sandbox_science.contracts.managed_connectors import (
+    HEADER_NAME,
+    PROVIDER_KEY,
+    OperatorProviderName,
+    ServerName,
+)
 from sandbox_science.policy.floor import MAX_OWNER_ADDRESSES
 from sandbox_science.policy.hosts import IPNetwork, parse_network
 from sandbox_science.policy.kubernetes import KubernetesResources
@@ -100,8 +106,15 @@ DIRECT_CHECK_FILES: dict[str, tuple[str, ...]] = {
 """With ``[mcp_direct]``, the workspace's token for the user's availability check
 (``POST /mcp-check``, D98) and, with ``[connectors]``, for control's status (``GET
 /mcp-status``), and its SHA-256, which control keeps; no other Secret holds the token."""
+SEALING_KEY = "sealing-key.json"
+"""With ``[connectors]``, the registrar's private key, a key of the manager's Secret alone
+(docs/specs/managed-connectors-and-skills.md, MC-19): the manager puts the managed
+servers' sealed credentials into their providers with it; control has its public half."""
+MANAGED_FILE = "managed.toml"
+"""With ``[connectors]``, the site's managed file (label ``site``), a key of control's Secret
+that control applies at each start (docs/specs/managed-connectors-and-skills.md, MC-50)."""
 MANAGER_ONLY = frozenset(
-    (*GATEWAY_PROFILE, "manager-control.token", "model.key", *DIRECT_MANAGER_FILES)
+    (*GATEWAY_PROFILE, "manager-control.token", "model.key", *DIRECT_MANAGER_FILES, SEALING_KEY)
 )
 """Keys no other service's projection may name: the gateway credential stays in the
 manager's Pod (KRB-1)."""
@@ -821,8 +834,10 @@ class Checkpoint(Model):
         return self
 
 
-_HEADER = r"^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,128}$"
-_VARIABLE = r"^[A-Za-z_][A-Za-z0-9_]{0,127}$"
+_HEADER = rf"^{HEADER_NAME}$"
+"""A credential header's name, as the managed records and the policy take it (MC-16)."""
+_VARIABLE = rf"^{PROVIDER_KEY}$"
+"""A provider's key, as the managed records and the policy's placeholders take it."""
 _SERVER = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 _PROJECT = r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
 DEFAULT_CONNECTORS = 8
@@ -889,9 +904,8 @@ class McpDirect(Model):
     ) = None
     """With ``[connectors]``, the projects that get connector sandboxes, each a site project
     (docs/specs/connector-sandboxes.md, CS-21)."""
-    servers: dict[Annotated[str, StringConstraints(pattern=_PROJECT)], McpDirectServer] = Field(
-        min_length=1, max_length=64
-    )
+    servers: dict[ServerName, McpDirectServer] = Field(min_length=1, max_length=64)
+    """Each server, by a name the managed records take (``contracts.managed_connectors``)."""
     about: dict[
         Annotated[str, StringConstraints(pattern=rf"^{_SERVER}(?:/{_SERVER})?$")],
         Annotated[str, StringConstraints(max_length=200)],
@@ -899,12 +913,21 @@ class McpDirect(Model):
     index: (
         tuple[Annotated[str, StringConstraints(pattern=rf"^{_SERVER}(?:/{_SERVER})?$")], ...] | None
     ) = None
-    provider: Name = "crypto-research-mcp"
-    """The OpenShell provider with the servers' credentials."""
+    provider: OperatorProviderName = "crypto-research-mcp"
+    """The OpenShell provider with the servers' credentials, the operator's: never named
+    ``ss-mcp-…``, the registrar's own."""
     canaries: McpCanaries = Field(default_factory=McpCanaries)
     provider_secret: Name
     """The Secret with the provider's ``CF_ACCESS_CLIENT_ID`` and ``CF_ACCESS_CLIENT_SECRET``,
     which only the manager Pod's registering init container reads, as its environment."""
+    auth_hosts: tuple[
+        Annotated[str, StringConstraints(pattern=r"^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$")],
+        ...,
+    ] = Field(default=(), max_length=64)
+    """The hosts the auth sandboxes of the managed ``oauth`` servers may reach, over HTTPS
+    with ``GET`` and ``POST`` on port 443 (docs/specs/managed-connectors-and-skills.md,
+    MC-35, MC-52): the first helper policy's ``auth`` rules, which ``policy add --helpers``
+    approves; a host is a skill source's or an auth host, never both."""
 
     @model_validator(mode="after")
     def indexed(self) -> Self:
@@ -1014,11 +1037,41 @@ class Connectors(Model):
         return self
 
 
-def anchor_digest(namespace: str, workspace: str, project: str) -> str:
-    """The 10 hex digits that name a connector project's anchor claims: of the bundle's
-    namespace, the OpenShell workspace and the project together, so that two instances
+FETCH_REQUESTS = KubernetesResources(cpu_millicores=100, memory_mib=256, ephemeral_storage_mib=256)
+"""A fetch sandbox's requests by default (docs/specs/managed-connectors-and-skills.md, MC-36)."""
+FETCH_LIMITS = KubernetesResources(cpu_millicores=1000, memory_mib=1024, ephemeral_storage_mib=512)
+"""A fetch sandbox's limits by default: git writes at most 64 MiB of a pack's one commit."""
+
+
+class Fetches(Model):
+    """Fetch sandboxes for the managed skill sources (opt-in,
+    docs/specs/managed-connectors-and-skills.md, MC-36): the runtime manager makes one for
+    each fetch from the image of the site's profile ``profile``, which must have git and
+    Python at ``/opt/sandbox-science/bin/python`` (``crypto-base`` has both, ``minimal`` no
+    git), under that profile's Kata class and node labels with these requests and limits,
+    mounting the fetches' claim, which the bundle renders beside the connectors' anchor
+    claims for the same OpenShell workspace. Needs ``[connectors]``: beside connector
+    sandboxes the manager binds no runtime sandbox, so its worker client may act for the
+    helper sandboxes' project too."""
+
+    profile: Annotated[str, StringConstraints(pattern=_PROJECT)]
+    requests: KubernetesResources = FETCH_REQUESTS
+    limits: KubernetesResources = FETCH_LIMITS
+
+    @model_validator(mode="after")
+    def bounded(self) -> Self:
+        for field in KubernetesResources.model_fields:
+            if getattr(self.requests, field) > getattr(self.limits, field):
+                raise _rule(f"fetches.requests.{field} exceeds its limit")
+        return self
+
+
+def anchor_digest(namespace: str, workspace: str, slot: int | str) -> str:
+    """The 10 hex digits that name an anchor slot's claims (MC-28), or with ``".fetches"``,
+    which no slot's number is, the fetch sandboxes' claim (MC-36): of the bundle's
+    namespace, the OpenShell workspace and the slot together, so that two instances
     sharing a sandbox namespace never name the same claim."""
-    return hashlib.sha256(f"{namespace}\n{workspace}\n{project}".encode()).hexdigest()[:10]
+    return hashlib.sha256(f"{namespace}\n{workspace}\n{slot}".encode()).hexdigest()[:10]
 
 
 class BundleConfig(Model):
@@ -1047,6 +1100,9 @@ class BundleConfig(Model):
     """Absent, the agent runtime makes no MCP request."""
     connectors: Connectors | None = None
     """Absent, ``[mcp_direct]`` serves its one project on the direct path."""
+    fetches: Fetches | None = None
+    """Absent, the managed skill sources' fetches wait as asked: nothing in the cluster
+    makes them."""
     checkpoint: Checkpoint | None = None
     """Absent, no checkpoint Job can be rendered and the pool does not reach the store."""
     image_pull_secret: Name = "ghcr-pull"  # noqa: S105 - a Secret's name, not a value
@@ -1126,14 +1182,6 @@ class BundleConfig(Model):
             raise _rule("mcp_direct names more connector projects than connectors.max allows")
         anchor = self.connectors.anchor
         if anchor is not None:
-            digests = [
-                anchor_digest(self.namespace, anchor.openshell_workspace, project)
-                for project in direct.named()
-            ]
-            if len(set(digests)) != len(digests):
-                raise _rule(
-                    "two connector projects' anchor claims would have the same name: rename one"
-                )
             volumes = self.runtime_manager.volumes
             workspace = volumes.openshell_workspace if volumes is not None else None
             if workspace is not None and workspace != anchor.openshell_workspace:
@@ -1142,6 +1190,20 @@ class BundleConfig(Model):
                     "runtime_manager.volumes.openshell_workspace name the instance's one "
                     "OpenShell workspace"
                 )
+        return self
+
+    @model_validator(mode="after")
+    def fetches_beside_connectors(self) -> Self:
+        if self.fetches is not None and self.connectors is None:
+            raise _rule(
+                "[fetches] needs [connectors]: without them the manager's worker client binds "
+                "the runtime's sandbox, and the fetches' claim is the anchors' kind"
+            )
+        if self.mcp_direct is not None and self.mcp_direct.auth_hosts and self.fetches is None:
+            raise _rule(
+                "[mcp_direct] auth_hosts needs [fetches]: the oauth servers' auth jobs run in "
+                "helper sandboxes of the fetches' image and claim (MC-52)"
+            )
         return self
 
     def connector_projects(self) -> tuple[str, ...]:
@@ -1238,8 +1300,8 @@ def skipped_checks(config: BundleConfig) -> tuple[str, ...]:
 def projected_files(config: BundleConfig, role: str) -> tuple[str, ...]:
     """The keys ``role``'s Secret must hold: ``REQUIRED_FILES``'s, and with ``[mcp_direct]``
     the runtime manager's direct MCP ones and the availability check's token (the
-    workspace's) and its digest (control's); with a package cache, the attribution key the
-    middleware and the cache share."""
+    workspace's) and its digest (control's), and with ``[connectors]`` too control's managed
+    file; with a package cache, the attribution key the middleware and the cache share."""
     files = REQUIRED_FILES[role]
     if config.checkpoint is not None and role == "worker":
         files = (*files, *CHECKPOINT_WORKER_FILES)
@@ -1247,6 +1309,10 @@ def projected_files(config: BundleConfig, role: str) -> tuple[str, ...]:
         if role == "runtime-manager":
             files = (*files, *DIRECT_MANAGER_FILES)
         files = (*files, *DIRECT_CHECK_FILES.get(role, ()))
+        if role == "control" and config.connectors is not None:
+            files = (*files, MANAGED_FILE)
+        if role == "runtime-manager" and config.connectors is not None:
+            files = (*files, SEALING_KEY)
     ingress = config.ingress
     forward = ingress.forward_auth if ingress is not None else None
     if role == "workspace" and forward is not None and forward.shared_secret:

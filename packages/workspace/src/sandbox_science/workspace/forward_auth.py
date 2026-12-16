@@ -29,8 +29,11 @@ user, a JWT. The settings pin how it is signed (``algorithm``), exactly one of:
 - ``sub`` is a non-empty name without control characters, at most ``MAX_SUB``
   characters: the user's stable identifier, which names them whatever their username;
 - ``preferred_username`` is a non-empty name without control characters whose author,
-  ``authentik:<username>``, fits the records' names (``MAX_USER_BYTES``), and ``groups``
-  is a list of names that contains the configured user group.
+  ``authentik:<username>``, is a name the records keep (``contracts.model.UserName``:
+  printable as Python has it, so no separator but the space, such as a no-break space or
+  a line separator, and at most 128 bytes, ``MAX_USER_BYTES`` for the username): a
+  session is never opened for a user the records could not name as an author, and
+  ``groups`` is a list of names that contains the configured user group.
 
 The admin group, when configured, decides ``admin``; without one every admitted user is
 an admin, as every logged-in user was before (app.py). Anything else is a refusal, with a
@@ -62,6 +65,9 @@ from urllib.parse import urlsplit
 import aiohttp
 import jwt
 from jwt import PyJWK
+from pydantic import TypeAdapter, ValidationError
+
+from sandbox_science.contracts.model import UserName
 
 _log = logging.getLogger(__name__)
 
@@ -80,6 +86,9 @@ MAX_USER: Final = 150
 MAX_USER_BYTES: Final = 118
 """The longest username, in UTF-8, whose author ``authentik:<username>`` fits the 128 bytes
 the control store's records give a user's name."""
+AUTHOR: Final = "authentik:"
+"""Prefixes an Authentik user's name as a record's author (``identity.FORWARD_AUTHOR``)."""
+_AUTHOR_NAME: Final = TypeAdapter(UserName)
 MAX_SUB: Final = 255
 """The longest ``sub`` believed: Authentik's are a hash, an ID, a username or an email."""
 MAX_GROUPS: Final = 512
@@ -222,6 +231,17 @@ def _name(value: object, limit: int = MAX_USER) -> bool:
         and value == value.strip()
         and not any(unicodedata.category(char).startswith("C") for char in value)
     )
+
+
+def _recorded(user: str) -> bool:
+    """Whether the records can name ``user``'s author, ``authentik:<user>``, as they name
+    every author (``UserName``): the same rule, so that no session is opened for a user
+    whose changes the records could not attribute."""
+    try:
+        _AUTHOR_NAME.validate_python(AUTHOR + user)
+    except ValidationError:
+        return False
+    return True
 
 
 async def fetch_url(url: str) -> bytes:
@@ -396,6 +416,13 @@ class Verifier:
         user = claims.get("preferred_username")
         if not _name(user) or len(cast(str, user).encode()) > MAX_USER_BYTES:
             raise TokenRefusedError("the token names no usable username")
+        if not _recorded(cast(str, user)):
+            raise TokenRefusedError(
+                "the token's username has a character the workspace's records do not take "
+                "in a name: a separator other than the space, such as a no-break space or a "
+                "line separator, or another one that is not printable; rename the user in "
+                "Authentik"
+            )
         groups = claims.get("groups")
         if not isinstance(groups, list):
             raise TokenRefusedError("the token lists no groups")

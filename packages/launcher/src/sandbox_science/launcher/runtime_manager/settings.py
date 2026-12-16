@@ -12,10 +12,12 @@ The model part of ``control.json`` (aliases, APIs, efforts, embedding and the im
 revision) comes from a copy of it, ``control_models_file``, so the runtime's settings
 are derived from what control itself runs with (KRB-19).
 
-With ``connectors``, the manager also owns a connector sandbox for each project named
-there (docs/specs/connector-sandboxes.md, CS-25): its Kata placement, the anchor claim
-each one mounts, and what its fence is compiled from beside the project's revisions in
-force, which the worker answers.
+With ``connectors``, the manager also owns a connector sandbox for each connector project
+(docs/specs/connector-sandboxes.md, CS-25): its Kata placement, the anchor slots whose
+claims they mount, and what its fence is compiled from beside the project's revisions in
+force, which the worker answers. Which of the deployment's projects are connector projects,
+and their servers, are the managed records', which the manager reads from control at each
+poll (docs/specs/managed-connectors-and-skills.md, MC-25).
 """
 
 from __future__ import annotations
@@ -39,6 +41,7 @@ from pydantic import (
 from sandbox_science.contracts.model import Contract
 from sandbox_science.launcher.config import LauncherError, McpDirectServer, ThinkingReplayConfig
 from sandbox_science.launcher.runtime_owner import agent_settings
+from sandbox_science.policy import HardFloor
 from sandbox_science.policy.kubernetes import KubernetesProfile
 from sandbox_science.policy.model import Resources
 from sandbox_science.policy.openshell import OrchestratorTarget
@@ -52,6 +55,8 @@ ANCHOR_VOLUME: Final = "connector-anchor"
 reserved ``workspace``)."""
 MAX_CONNECTORS: Final = 32
 """Projects one deployment gives connector sandboxes (docs/specs/connector-sandboxes.md, CS-1)."""
+MAX_PROJECTS: Final = 128
+"""The deployment's projects, control's own bound."""
 DEFAULT_XDG_CONFIG_HOME = "/private/xdg"
 """Where the bundle mounts the CLI's gateway profile (``kubernetes_bundle.XDG``)."""
 _SETTINGS_BYTES = 64 * 1024
@@ -189,51 +194,52 @@ ConnectorProject = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-
 
 class ManagerAnchor(Contract):
     """The ready-made claims connector sandboxes mount read-only at ``ANCHOR_PATH``, so that
-    OpenShell makes no workspace claim for them (docs/specs/connector-sandboxes.md, CS-39):
-    ``pairs``, two read-write-once claims for each connector project, which its connectors
-    mount in turn, since a read-write-once claim a sandbox holds on one node cannot be
-    attached on another. The bundle renders them; the manager never creates or deletes
-    them."""
+    OpenShell makes no workspace claim for them (docs/specs/connector-sandboxes.md, CS-39, as
+    MC-28 amends it): ``pairs``, two read-write-once claims for each of ``[connectors] max``
+    slots, which the manager gives connector projects as they need one and a project's
+    connectors mount in turn, since a read-write-once claim a sandbox holds on one node
+    cannot be attached on another. The bundle renders them; the manager never creates or
+    deletes them."""
 
     mode: Literal["pairs"] = "pairs"
     """The claims' layout, one setting: ``pairs`` is the one built."""
-    claims: dict[ConnectorProject, tuple[Subdomain, Subdomain]] = Field(
-        min_length=1, max_length=MAX_CONNECTORS
-    )
-    """Each connector project's two claims, in the sandbox namespace, labelled attachable
-    for the instance's OpenShell workspace."""
+    slots: tuple[tuple[Subdomain, Subdomain], ...] = Field(min_length=1, max_length=MAX_CONNECTORS)
+    """Each slot's two claims, in the sandbox namespace, labelled with their slot and
+    attachable for the instance's OpenShell workspace."""
 
     @model_validator(mode="after")
     def _distinct(self) -> Self:
-        names = [claim for pair in self.claims.values() for claim in pair]
+        names = [claim for pair in self.slots for claim in pair]
         if len(set(names)) != len(names):
-            raise ValueError("each anchor claim is one project's, the other of its pair another")
+            raise ValueError("each anchor claim is one slot's, the other of its pair another")
         return self
 
 
 class ManagerConnectors(Contract):
-    """A connector sandbox for each project of ``projects`` (docs/specs/connector-
-    sandboxes.md, CS-25): its fence compiled at each creation from the project's policy
-    revision in force and its classification revisions in force, read through the worker,
-    the pool ceiling and targets, its servers' credential headers and the providers it
-    binds; its Kata placement and sizes; and its anchor claim, without which no connector
-    sandbox is made."""
+    """A connector sandbox for each connector project of the managed records, among
+    ``projects`` (docs/specs/connector-sandboxes.md, CS-25; MC-25, MC-27): its fence compiled
+    at each creation from the project's policy revision in force and its classification
+    revisions in force, read through the worker, the pool ceiling and targets, its servers'
+    credential headers and the providers it binds; its Kata placement and sizes; and an
+    anchor slot's claim, without which no connector sandbox is made."""
 
     url: Origin
     """Control's connector listener (8445) on the control Service, as a connector reaches it."""
-    projects: dict[ConnectorProject, tuple[str, ...]] = Field(
-        min_length=1, max_length=MAX_CONNECTORS
-    )
-    """Each connector project and the servers the deployment's config names for it, before
-    its policy leaves any out (CS-22)."""
-    servers: dict[str, McpDirectServer] = Field(min_length=1, max_length=64)
+    projects: tuple[ConnectorProject, ...] = Field(min_length=1, max_length=MAX_PROJECTS)
+    """The deployment's projects, any of which the managed records may make a connector
+    project without a new render (MC-27)."""
     ceiling_file: Path
     targets_file: Path
     providers: tuple[str, ...] = Field(default=(), max_length=16)
+    """The operator's providers, which a server whose record adopts none may bind (MC-13)."""
     placement: KubernetesProfile
     """The connector sandboxes' Kata placement, requests and limits."""
     anchor: ManagerAnchor | None = None
     """None only in a settings file no site would write: then no connector sandbox is made."""
+    sealing_key_file: Path | None = None
+    """The registrar's private key (docs/specs/managed-connectors-and-skills.md, MC-19), a
+    key of the manager's Secret alone: with it the manager is the registrar, which puts
+    each managed server's sealed credential into its provider (MC-20)."""
 
     @field_validator("url")
     @classmethod
@@ -255,40 +261,35 @@ class ManagerConnectors(Contract):
         return profile
 
     @model_validator(mode="after")
-    def _servers(self) -> Self:
-        for project, servers in self.projects.items():
-            unknown = sorted(set(servers) - set(self.servers))
-            if unknown or len(set(servers)) != len(servers):
-                raise ValueError(f"project {project}'s connector names servers of servers, once")
-        if self.anchor is not None and set(self.anchor.claims) != set(self.projects):
-            raise ValueError("connectors.anchor.claims names the two claims of each project")
+    def _projects(self) -> Self:
+        if len(set(self.projects)) != len(self.projects):
+            raise ValueError("connectors.projects names each of the deployment's projects once")
         return self
 
 
-def anchor_claims(connectors: ManagerConnectors, project: str) -> tuple[str, str]:
-    """``project``'s two anchor claims, which its connector sandboxes mount in turn. Raises
-    LauncherError without them, so that no connector ever gets a workspace claim of
-    OpenShell's own."""
+def anchor_slots(connectors: ManagerConnectors) -> tuple[tuple[str, str], ...]:
+    """The anchor slots' claim pairs. Raises LauncherError without them, so that no
+    connector ever gets a workspace claim of OpenShell's own."""
     anchor = connectors.anchor
-    if anchor is None or project not in anchor.claims:
+    if anchor is None:
         raise LauncherError(
             "connector sandboxes need their anchor claims (connectors.anchor): without them "
             "OpenShell would give each its own workspace claim; no connector is made"
         )
-    return anchor.claims[project]
+    return anchor.slots
 
 
-def connector_driver_config(connectors: ManagerConnectors, project: str, claim: str) -> str:
+def connector_driver_config(
+    connectors: ManagerConnectors, pair: tuple[str, str], claim: str
+) -> str:
     """The driver config of every connector sandbox the manager makes, and the only place it
-    is made: the connectors' Kata placement and sizes, and ``claim``, one of ``project``'s
-    two anchor claims, mounted read-only at ``ANCHOR_PATH``, which keeps OpenShell from
-    giving the sandbox a workspace claim of its own, the gateway's default size in its
-    class. Refused without the anchor claims, or for a claim not the project's, so that no
-    connector ever gets such a claim."""
-    if claim not in anchor_claims(connectors, project):
-        raise LauncherError(
-            f"{claim} is not one of project {project}'s anchor claims; no connector is made"
-        )
+    is made: the connectors' Kata placement and sizes, and ``claim``, one of the slot
+    ``pair``'s two anchor claims, mounted read-only at ``ANCHOR_PATH``, which keeps
+    OpenShell from giving the sandbox a workspace claim of its own, the gateway's default
+    size in its class. Refused without the anchor claims, or for a claim not of a slot of
+    theirs, so that no connector ever gets such a claim."""
+    if pair not in anchor_slots(connectors) or claim not in pair:
+        raise LauncherError(f"{claim} is not one of an anchor slot's claims; no connector is made")
     document = json.loads(connectors.placement.driver_json(Resources()))
     kubernetes = document["kubernetes"]
     kubernetes["containers"]["agent"]["volume_mounts"] = [
@@ -301,6 +302,54 @@ def connector_driver_config(connectors: ManagerConnectors, project: str, claim: 
         }
     ]
     return json.dumps(document, sort_keys=True, separators=(",", ":"))
+
+
+class ManagerFetches(Contract):
+    """Fetch sandboxes for the managed skill sources (docs/specs/managed-connectors-and-
+    skills.md, MC-36): the image git runs in and its Python, their Kata placement, the
+    claim each mounts read-only under ``/sandbox`` so that OpenShell makes it no workspace
+    claim of its own, and the pool ceiling, targets and floor the helper policy is compiled
+    under (MC-35)."""
+
+    image: str = Field(pattern=r"^[^\s@]{1,400}@sha256:[0-9a-f]{64}$")
+    python: str = Field(default="/opt/sandbox-science/bin/python", min_length=1, max_length=4096)
+    placement: KubernetesProfile
+    claim: str = Field(pattern=r"^[a-z0-9](?:[a-z0-9-]{0,251}[a-z0-9])?$")
+    ceiling_file: Path
+    targets_file: Path
+    admin_hosts: tuple[str, ...] = Field(default=(), max_length=256)
+    owner_addresses: tuple[str, ...] = Field(default=(), max_length=256)
+    """The deployment's floor beside the built-in one, as the worker's settings give it:
+    the helper policy is compiled under it as ``policy add`` compiled it."""
+
+    @field_validator("placement")
+    @classmethod
+    def _kata(cls, profile: KubernetesProfile) -> KubernetesProfile:
+        if profile.runtime_class_name is None or not _KATA.fullmatch(profile.runtime_class_name):
+            raise ValueError("fetch sandboxes run only under a Kata RuntimeClass (tier 3)")
+        return profile
+
+    @model_validator(mode="after")
+    def _floor(self) -> Self:
+        # Read now, as the worker reads its own, not at the first fetch's compile.
+        self.floor()
+        return self
+
+    def floor(self) -> HardFloor:
+        """The deployment's floor, beside the built-in one, as ``policy add`` used it."""
+        return HardFloor(frozenset(self.admin_hosts), frozenset(self.owner_addresses))
+
+    def driver_config(self) -> str:
+        """Every fetch sandbox's driver config: the Kata placement, and the claim mounted
+        read-only at ``ANCHOR_PATH``, as a connector's anchor is."""
+        document = json.loads(self.placement.driver_json(Resources()))
+        kubernetes = document["kubernetes"]
+        kubernetes["containers"]["agent"]["volume_mounts"] = [
+            {"name": ANCHOR_VOLUME, "mount_path": ANCHOR_PATH, "read_only": True}
+        ]
+        claim = {"claim_name": self.claim, "read_only": True}
+        kubernetes["volumes"] = [{"name": ANCHOR_VOLUME, "persistent_volume_claim": claim}]
+        return json.dumps(document, sort_keys=True, separators=(",", ":"))
 
 
 class ControlModels(BaseModel):
@@ -390,6 +439,9 @@ class RuntimeManagerSettings(Contract):
     """Connector sandboxes, one for each project that gets connectors, in place of ``mcp``:
     the runtime's sandbox then has no MCP egress, provider, project label or binding (CS-8).
     Needs ``worker``, which binds each connector sandbox and reads its fence inputs."""
+    fetches: ManagerFetches | None = None
+    """Fetch sandboxes for the managed skill sources (MC-36): needs ``worker``, which binds
+    each to the helper policy."""
     volumes: ManagerVolumes | None = None
     """When given, the manager deletes its runtime's old workspace volumes and checks room
     before each create (``volumes``); without it, it uses no Kubernetes API."""
@@ -421,6 +473,8 @@ class RuntimeManagerSettings(Contract):
             raise ValueError("connector sandboxes need the worker link that binds them")
         if self.connectors is not None and self.mcp is not None:
             raise ValueError("connector sandboxes replace the direct path: name one")
+        if self.fetches is not None and self.worker is None:
+            raise ValueError("fetch sandboxes need the worker link that binds them")
         return self
 
     @model_validator(mode="after")

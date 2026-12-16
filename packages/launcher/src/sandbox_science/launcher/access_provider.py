@@ -318,15 +318,15 @@ def provider_names(listing: object) -> set[str]:
     }
 
 
-def _has_profile(listing: object, profile: str) -> bool:
+def has_profile(listing: object, profile: str) -> bool:
     """Whether ``openshell provider profile list -o json`` names ``profile`` anywhere."""
     if isinstance(listing, dict):
         found = cast(dict[str, object], listing)
         if profile in (found.get("id"), found.get("name")):
             return True
-        return any(_has_profile(item, profile) for item in found.values())
+        return any(has_profile(item, profile) for item in found.values())
     if isinstance(listing, list):
-        return any(_has_profile(item, profile) for item in cast(list[object], listing))
+        return any(has_profile(item, profile) for item in cast(list[object], listing))
     return False
 
 
@@ -429,7 +429,7 @@ def register(
     openshell = OpenShell(check_cli(cli))
     values = parse(read(env_file)) if env_file is not None else from_environment(os.environ)
     source = str(env_file) if env_file is not None else "the environment"
-    if not _has_profile(openshell.json("provider", "profile", "list"), TYPE):
+    if not has_profile(openshell.json("provider", "profile", "list"), TYPE):
         if profile is None:
             raise RegistrationError(
                 f"the gateway has no {TYPE} provider profile: import it once with "

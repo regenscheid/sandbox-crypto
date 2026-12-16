@@ -8,6 +8,7 @@ project lists every configured service."""
 from __future__ import annotations
 
 import hashlib
+import json
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -797,11 +798,19 @@ async def test_a_project_its_owner_fences_reads_down_on_its_page_never_no_connec
     server out has it, p1's page says it has no connector."""
     from sandbox_science.orchestrator.confinement.server import (
         ConnectorAccessSettings,
-        ConnectorProject,
         ControlSettings,
     )
     from sandbox_science.orchestrator.confinement.server import (
         create_app as control_app,
+    )
+    from sandbox_science.orchestrator.control import ControlStore
+    from sandbox_science.orchestrator.control.store import store_path
+    from sandbox_science.orchestrator.managed import (
+        Actor,
+        Assignment,
+        ManagedRecords,
+        Project,
+        Server,
     )
 
     memory = tmp_path / "control-memory"
@@ -828,18 +837,20 @@ async def test_a_project_its_owner_fences_reads_down_on_its_page_never_no_connec
                 tmp_path / "check.sha256", hashlib.sha256(CHECK_TOKEN.encode()).hexdigest()
             ),
             "connectors": ConnectorAccessSettings(
-                listen=f"127.0.0.1:{unused_port()}",
-                servers=("papers", "web"),
-                projects={
-                    "p1": ConnectorProject(
-                        registration_file=memory / "connector-p1.json",
-                        token_file=memory / "connector-p1.token",
-                        servers=("papers", "web"),
-                    )
-                },
+                listen=f"127.0.0.1:{unused_port()}", directory=memory, issued=True
             ),
         }
     )
+    # The managed records give p1 both servers (MC-26), in the store control and the
+    # workspace share, here two stores of the same records.
+    operator = Actor(way="cli", name="operator")
+    for state in (tmp_path / "control-state", state_dir):
+        records = ManagedRecords(ControlStore(store_path(state)))
+        records.add(operator, "project", "p1", Project())
+        for server in ("papers", "web"):
+            records.add(operator, "server", server, Server(about=f"{server}, as the records say"))
+            records.add(operator, "assignment", f"p1/{server}", Assignment())
+        records.control.close()
     try:
         async with TestServer(control_app(settings)) as control, aiohttp.ClientSession() as http:
             manager = f"http://{settings.manager_listen}"
@@ -867,6 +878,11 @@ async def test_a_project_its_owner_fences_reads_down_on_its_page_never_no_connec
                 ("web", "connector_unavailable"),
             ]
             assert all(item.since is not None for item in fenced.services)
+            # The services' purposes are the records', in place of --mcp-service's (MC-26).
+            assert [item.purpose for item in fenced.services] == [
+                "papers, as the records say",
+                "web, as the records say",
+            ]
             checked = await client.post(
                 "/api/v0/projects/p1/mcp-services/papers/check", json={}, headers=origin(client)
             )
@@ -990,3 +1006,32 @@ async def test_one_projects_unreadable_entry_leaves_the_others_pages_alone(
     assert (p2_found.path, p2_found.services) == ("unknown", [])
     assert p2_found.status_unavailable == UNREADABLE
     assert "served" not in text
+
+
+async def test_a_service_awaiting_its_classification_is_checked_and_shows_its_canary(
+    aiohttp_client: ClientFactory, aiohttp_server: ServerFactory, state_dir: Path, static_dir: Path
+) -> None:
+    """F9 in the workspace (MC-31): control's status says p1's web is left out awaiting
+    its classification, which p1's connector holds for listings only. The user's check of
+    it asks control, which lists it through p1's connector, and its canary is shown; a
+    service left out for any other reason is still refused unasked."""
+    other_projects(state_dir)
+    status: dict[str, Any] = json.loads(json.dumps(CONNECTOR_STATUS))
+    servers = status["projects"]["p1"]["servers"]
+    servers["web"] = {"state": "not_in_policy", "reason": "awaiting_classification"}
+    control, checks = await fake_control(aiohttp_server, status)
+    client = await workspace(
+        aiohttp_client, state_dir, static_dir, mcp_inventory=DEPLOYMENT, mcp_checks=checks
+    )
+
+    async def check() -> Any:
+        return await client.post(
+            "/api/v0/projects/p1/mcp-services/web/check", json={}, headers=origin(client)
+        )
+
+    response = await check()
+    assert response.status == 200, await response.text()
+    assert control.checked == [("p1", "web")]
+    servers["web"] = {"state": "not_in_policy", "reason": "awaiting_policy"}
+    await error_of(await check(), 404, "not_found")
+    assert control.checked == [("p1", "web")]

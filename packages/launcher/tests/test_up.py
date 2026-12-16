@@ -38,6 +38,7 @@ STARTED = [
     "sandbox-science-harness project create crypto",
     "sandbox-science-harness project revise crypto",
     "sandbox-science-harness session open crypto main",
+    "sandbox-science-harness managed apply launcher",
     "sandbox-science-control start",
     "sandbox-science-workspace start",
 ]
@@ -78,7 +79,10 @@ def test_up_imports_and_pins_the_skill_packs_before_the_run_service(
         "sandbox-science-harness skills import ss",
         "sandbox-science-harness skills pin crypto ss",
     ]
-    assert steps[opened + 5] == "sandbox-science-control start"
+    assert steps[opened + 5 : opened + 7] == [
+        "sandbox-science-harness managed apply launcher",
+        "sandbox-science-control start",
+    ]
     settings = json.loads(
         (load_config(launcher.config).state_dir / "orchestrator/control.json").read_text()
     )

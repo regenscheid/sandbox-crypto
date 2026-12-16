@@ -90,7 +90,10 @@ def test_up_starts_no_mcp_proxy(mcp: dict[str, Any]) -> None:
     host = json.loads((layout.root / "orchestrator" / "control.json").read_text())
     assert "proxy" not in host
     assert "direct" not in host
-    assert host["connectors"]["servers"] == ["crypto-research-mcp"]
+    assert host["connectors"]["directory"] == str(layout.root / "connectors")
+    # The servers and connector projects are the records the file launcher makes (MC-26).
+    records = json.loads(Path(f"{mcp['journal']}.managed.json").read_text())
+    assert list(records["servers"]) == ["crypto-research-mcp"]
     assert "MCP proxy" not in launcher.command("status").stdout
     launcher.process.send_signal(signal.SIGINT)
     assert launcher.finish() == 0

@@ -2,9 +2,10 @@
 """A bounded, project-scoped view of the MCP services named for each project, their states
 and past listings (docs/specs/connector-sandboxes.md, CS-20).
 
-Only safe service identity and operator-written purpose enter this process from the
-launcher: the deployment's services. Which of them a project gets depends on the path its
-calls take (``path`` in the inventory):
+Only safe service identity and the purpose an admin or the operator wrote enter this
+process: the deployment's services, on connector sandboxes the managed records' servers
+(docs/specs/managed-connectors-and-skills.md, MC-26), else the launcher's. Which of them
+a project gets depends on the path its calls take (``path`` in the inventory):
 
 - ``connectors``: control's status (``GET /mcp-status``, read through ``mcp_metadata``)
   names the services the deployment names for each project with a connector sandbox, each
@@ -68,6 +69,7 @@ from sandbox_science.contracts import Contract, ErrorKind, Identifier
 from sandbox_science.contracts.classifications import ReportedListing
 from sandbox_science.orchestrator.connector_settings import ProjectConnectors
 from sandbox_science.orchestrator.documents import DocumentStore
+from sandbox_science.orchestrator.managed.connectors import purposes
 from sandbox_science.orchestrator.mcp_canaries import CanaryResult, CanaryStore
 from sandbox_science.orchestrator.projects import ProjectError, ProjectStore
 from sandbox_science.orchestrator.worker_client import WorkerAPIError
@@ -146,9 +148,11 @@ class ProjectServices:
         return self.status.servers.get(name) if self.status is not None else None
 
     def out_of_policy(self, name: str) -> bool:
-        """Whether control says the project's policy leaves the service ``name`` out."""
+        """Whether control says the project's policy leaves the service ``name`` out, its
+        connector not holding it even for listings (one awaiting its classification it
+        holds, MC-31: it is checked and has canaries)."""
         found = self.state(name)
-        return found is not None and found.state == "not_in_policy"
+        return found is not None and found.state == "not_in_policy" and not found.listed
 
     @property
     def no_connector(self) -> bool:
@@ -171,8 +175,6 @@ async def project_services(request: web.Request, project: str) -> ProjectService
     control's status names for it (CS-20), on the direct path every configured service, for
     its one project alone."""
     config = request.app.get(CONFIGURATION, Configuration())
-    if not config.services:
-        return ProjectServices("none")
     if config.project is not None:
         named = config.services if config.project == project else ()
         return ProjectServices("direct" if named else "none", named)
@@ -186,12 +188,26 @@ async def project_services(request: web.Request, project: str) -> ProjectService
     found = read.status.projects.get(project)
     if found is None:
         return ProjectServices("none", read=read)
-    given = tuple(item for item in config.services if item.name in found.servers)
-    unlisted = sorted(set(found.servers) - {item.name for item in config.services})
+    services = await _services(request, config)
+    given = tuple(item for item in services if item.name in found.servers)
+    unlisted = sorted(set(found.servers) - {item.name for item in services})
     named = given + tuple(ServiceConfig(name=name, purpose="") for name in unlisted)
     if not named:
         return ProjectServices("none", read=read)
     return ProjectServices("connectors", named, found, read, frozenset(unlisted))
+
+
+async def _services(request: web.Request, config: Configuration) -> tuple[ServiceConfig, ...]:
+    """The deployment's services on connector sandboxes: the managed records' servers with
+    their purposes, read from the store (docs/specs/managed-connectors-and-skills.md,
+    MC-26), and any the launcher named that the records lack. A store that cannot be read
+    leaves the launcher's alone."""
+    found = await asyncio.to_thread(purposes, request.app[CONTEXT].documents)
+    managed = tuple(
+        ServiceConfig(name=name, purpose=purpose) for name, purpose in (found or {}).items()
+    )
+    named = {item.name for item in managed}
+    return managed + tuple(item for item in config.services if item.name not in named)
 
 
 async def service_names(request: web.Request, project: str) -> tuple[str, ...]:
@@ -259,6 +275,11 @@ class McpServiceView(Contract):
     the direct path, where control gives no state."""
     since: datetime | None = None
     """With ``state``: since when the project's connector has been connected, or none has."""
+    reason: str | None = None
+    """With ``not_in_policy``, why control's status says the project's connector leaves the
+    service out (docs/specs/managed-connectors-and-skills.md, MC-15): such as
+    ``awaiting_policy``, ``awaiting_credential`` or ``awaiting_classification``, which its
+    connector holds for listings only."""
     unlisted: bool = False
     """Control's status names the service for the project, but the workspace was not given
     it, so no purpose is known: a configuration older than control's."""
@@ -421,6 +442,7 @@ def _inventory(
                 canary=canary_view(canaries.get(item.name)),
                 state=status.servers[item.name].state if status is not None else None,
                 since=status.servers[item.name].since if status is not None else None,
+                reason=status.servers[item.name].reason if status is not None else None,
                 unlisted=item.name in found.unlisted,
             )
             for item in found.services

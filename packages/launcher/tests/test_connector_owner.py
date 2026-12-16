@@ -31,6 +31,7 @@ import json
 import subprocess
 import sys
 import time
+import tomllib
 from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -47,8 +48,9 @@ from aiohttp.test_utils import TestServer
 from pydantic import ValidationError
 
 from sandbox_science.contracts.classifications import RuntimeClassifications
+from sandbox_science.contracts.managed_connectors import ManagedConnectors
 from sandbox_science.event_store import EventStore, StoreReader
-from sandbox_science.launcher import connectors, orchestrator, parts
+from sandbox_science.launcher import connectors, managed_file, orchestrator, parts
 from sandbox_science.launcher.config import LauncherConfig, LauncherError, load_config
 from sandbox_science.launcher.infrastructure import RecoveryState
 from sandbox_science.launcher.sandboxes import WorkerUnreachableError
@@ -63,6 +65,8 @@ from sandbox_science.orchestrator.confinement.wire import (
     McpAnswer,
 )
 from sandbox_science.orchestrator.continuity.records import Ownership
+from sandbox_science.orchestrator.managed import Server
+from sandbox_science.orchestrator.managed.connectors import View
 from sandbox_science.orchestrator.mcp_direct import HeldCall
 from sandbox_science.policy import HardFloor, PoolCeiling
 from sandbox_science.policy_middleware.cli import _read_records
@@ -187,6 +191,32 @@ class Worker:
         return True
 
 
+def managed_of(config: LauncherConfig) -> ManagedConnectors:
+    """The managed connectors the file ``launcher`` makes of ``config``'s ``[mcp_direct]``
+    (MC-50), as control answers them (MC-25)."""
+    found = tomllib.loads(managed_file.host_document(config))
+    return ManagedConnectors.model_validate(
+        {
+            "revision": 1,
+            "servers": {
+                name: {
+                    "url": server.get("url"),
+                    "headers": server.get("headers") or {},
+                    "provider": server.get("provider"),
+                }
+                for name, server in found["servers"].items()
+            },
+            "projects": {project: entry["servers"] for project, entry in found["projects"].items()},
+        }
+    )
+
+
+def view_of(managed: ManagedConnectors) -> View:
+    """Control's view of records that give the owners ``managed``."""
+    servers = {name: Server(url=found.url) for name, found in managed.servers.items()}
+    return View(managed, assigned=dict(managed.projects), servers=servers)
+
+
 @dataclass
 class Site:
     config: LauncherConfig
@@ -197,6 +227,9 @@ class Site:
     state: Path
     journal: Path
     cli: Path
+    managed: ManagedConnectors
+    """The managed connectors control answers (``GET /managed/connectors``), which a test
+    changes as an admin's change of the records."""
     said: list[str] = field(default_factory=list[str])
     fenced: list[tuple[str, dict[str, Any]]] = field(
         default_factory=list[tuple[str, dict[str, Any]]]
@@ -218,6 +251,10 @@ class Site:
         temporary.write_text(json.dumps(found | values))
         temporary.replace(self.state)
 
+    async def records(self) -> ManagedConnectors:
+        """Control's managed connectors, as the owner reads them (``read_managed``)."""
+        return self.managed
+
     def owner(self, **options: Any) -> connectors.ConnectorOwner:
         return connectors.ConnectorOwner(
             self.config,
@@ -226,7 +263,7 @@ class Site:
             read=self.worker.read,
             api=self.worker,
             say=self.said.append,
-            **{"fence": self.fence, **options},
+            **{"fence": self.fence, "records": self.records, **options},
         )
 
     def registered(self, project: str) -> dict[str, Any]:
@@ -241,8 +278,8 @@ class Site:
         policy leaves every server out."""
         path = self.layout.root / "connectors" / project / "registration.json"
         hub = ConnectorHub({project: path}, image_revision=REVISION)
-        named = tuple(self.config.connector_servers(project))
-        access = ConnectorAccess(cast(Any, None), hub, named, configured={project: named})
+        found = view_of(self.managed)
+        access = ConnectorAccess(cast(Any, None), hub, lambda: found)
         return access.withheld(project)
 
 
@@ -299,9 +336,15 @@ async def sites(
         real = connectors.register
         real_unregister = connectors.unregister
 
-        def register(path: Path, token: str | None, servers: Sequence[str] = ()) -> None:
+        def register(
+            path: Path,
+            token: str | None,
+            servers: Sequence[str] = (),
+            left_out: Any = None,
+            policy: str | None = None,
+        ) -> None:
             worker.events.append(("register", path.parent.name, token or ""))
-            real(path, token, servers)
+            real(path, token, servers, left_out, policy)
 
         def unregister(path: Path) -> None:
             worker.events.append(("unregister", path.parent.name, ""))
@@ -312,7 +355,7 @@ async def sites(
         stop = asyncio.Event()
         supervisor = Supervisor(layout, stop, stop_timeout=5)
         site = Site(config, layout, worker, supervisor, stop, state, tmp_path / "journal",
-                    fake_openshell)  # fmt: skip
+                    fake_openshell, managed_of(config))  # fmt: skip
         made.append(site)
         return site
 
@@ -409,6 +452,7 @@ async def test_a_connector_being_replaced_or_given_none_is_not_the_recoverys(
     one the owner is replacing, or a project whose policy gives it none, counts as running,
     so that no attempt of the bound is spent on it."""
     owner = sites().owner()
+    owner.wanted.update(PROJECTS)  # the records' connector projects, as its start reads them
     assert owner._alive("crypto") is False  # wanted, and never started
     owner.busy.add("crypto")
     assert owner._alive("crypto") is True
@@ -463,10 +507,8 @@ async def test_a_connector_that_never_started_is_made_again_within_the_bound(
             await asyncio.sleep(0.1)
         assert made() == 33
         assert blocked("lattice")  # lattice's bound is its own
-    made_again = [line for line in site.said if "its connector is made again" in line]
-    assert made_again == [
-        "project crypto's revisions in force changed: its connector is made again"
-    ]
+    made_again = [line for line in site.said if "made from its new inputs" in line]
+    assert made_again == ["project crypto's connector is made from its new inputs"]
 
 
 async def test_a_connector_attached_again_is_said_to_run_at_once(sites: Sites) -> None:
@@ -1150,7 +1192,14 @@ class Checks:
         return False
 
     async def report(
-        self, value: ListingReportRequest, project: str, session: str | None, run: str | None
+        self,
+        value: ListingReportRequest,
+        project: str,
+        session: str | None,
+        run: str | None,
+        *,
+        reporter: str,
+        policy: str | None = None,
     ) -> ListingReportReply:
         self.reports.append((value.server, project))
         return ListingReportReply(drifted=False)
@@ -1209,7 +1258,7 @@ async def test_a_classification_that_takes_tools_away_fences_its_connector_first
         narrower = {SERVER: classification({READ_TOOL: "read"})}
         site.worker.classifications["crypto"] = narrower
         answer = await site.worker.read("crypto", [SERVER])
-        after = connectors.compile_fence(site.config, "crypto", answer)
+        after = connectors.compile_fence(site.config, "crypto", answer, site.managed)
         assert set(after.egress.servers[SERVER]["tools"]["allow"]) < before  # it narrows
         del site.worker.classifications["crypto"]
         site.change(behaviour="create-fails")
@@ -1585,3 +1634,372 @@ async def test_a_torn_down_projects_quiet_connector_ends_at_once_with_nothing_as
                 assert told == ["crypto"]
                 assert owner.held["lattice"].owned == other
                 assert connected.hub.available("lattice")
+
+
+# The managed records (docs/specs/managed-connectors-and-skills.md, MC-25, MC-27, MC-28).
+
+
+async def test_an_assigned_server_gives_its_project_a_connector_within_a_poll(
+    sites: Sites,
+) -> None:
+    """F8 on a host: crypto alone is a connector project at ``up``; once the records assign
+    lattice papers, which its policy declares, the poll gives lattice a connector, crypto's
+    untouched, with nothing restarted; once they no longer make lattice a connector
+    project, it is fenced, control told at once, and its connector retired."""
+    site = sites()
+    site.managed = site.managed.model_copy(update={"projects": {"crypto": (SERVER,)}})
+    owner = site.owner(poll=0.05, drain=0.3)
+    await owner.start()
+    crypto = owner.held["crypto"].owned
+    assert "lattice" not in owner.held
+    assert not (site.layout.root / "connectors" / "lattice").exists()
+    async with keeping(site, owner):
+        site.managed = site.managed.model_copy(
+            update={"projects": {"crypto": (SERVER,), "lattice": ("papers",)}, "revision": 2}
+        )
+        await eventually(lambda: "lattice" in owner.held, timeout=60, describe="lattice's")
+        assert site.registered("lattice")["servers"] == ["papers"]
+        assert site.registered("lattice")["left_out"] == {}
+        assert owner.held["crypto"].owned == crypto
+        lattice = owner.held["lattice"].owned.name
+        site.managed = site.managed.model_copy(
+            update={"projects": {"crypto": (SERVER,)}, "revision": 3}
+        )
+        await eventually(lambda: lattice not in site.sandboxes(), timeout=60)
+        assert "lattice" not in owner.held
+        assert site.registered("lattice") == {}
+        assert ("lattice", {}) in site.fenced
+        assert connectors.states(site.config, site.layout)["lattice"] == (
+            f"no connector: {connectors.NO_PROJECT}"
+        )
+        assert owner.held["crypto"].owned == crypto
+
+
+async def test_a_server_its_policy_does_not_declare_waits_for_the_operators_revision(
+    sites: Sites,
+) -> None:
+    """F6 on a host, the owner's side: the records assign lattice the server, which its
+    policy does not declare, and papers, which it does; its registration serves papers and
+    names the server left out, ``awaiting_policy``, with the revision compared; once the
+    operator's revision declares it, the next poll serves both."""
+    site = sites()
+    owner = site.owner(poll=0.05, drain=0.3)
+    await owner.start()
+    found = site.registered("lattice")
+    assert (found["servers"], found["left_out"]) == (["papers"], {SERVER: "awaiting_policy"})
+    assert found["policy"] == digest(site.worker.policies["lattice"])
+    async with keeping(site, owner):
+        site.worker.policies["lattice"] = (
+            bound_to(SERVER)
+            .replace(
+                "mcp:\n  servers:\n",
+                "mcp:\n  servers:\n    papers:\n      url: https://papers.example.invalid/mcp\n"
+                '      revision: "2025-11-25"\n      auth: {mode: none}\n'
+                '      tools: {allow: ["papers_*"]}\n',
+            )
+            .encode()
+        )
+        await eventually(
+            lambda: site.registered("lattice").get("servers") == [SERVER, "papers"], timeout=60
+        )
+        assert site.registered("lattice")["left_out"] == {}
+
+
+async def test_past_its_bound_a_connector_project_waits_for_a_place(sites: Sites) -> None:
+    """MC-28 on a host, ``[mcp_direct] max_connectors``: with one place, one project holds
+    a connector and the other registers its servers ``awaiting_slot``, its runs told so;
+    once the first is no connector project, the other's is made."""
+    site = sites()
+    owner = site.owner(poll=0.05, drain=0.3)
+    owner.max = 1
+    site.worker.policies["lattice"] = bound_to(SERVER).encode()
+    await owner.start()
+    (first,) = owner.held
+    (other,) = [project for project in PROJECTS if project != first]
+    found = site.registered(other)
+    assert found["servers"] == []
+    assert set(found["left_out"].values()) == {"awaiting_slot"}
+    assert site.told(other) == {"offered": False, "reason": "awaiting_slot"}
+    async with keeping(site, owner):
+        site.managed = site.managed.model_copy(
+            update={"projects": {other: site.managed.projects[other]}, "revision": 2}
+        )
+        await eventually(lambda: other in owner.held, timeout=60, describe="the other's")
+        assert site.registered(other)["servers"]
+        assert first not in owner.held
+
+
+async def test_an_older_answer_or_a_failed_read_of_the_records_changes_nothing(
+    sites: Sites,
+) -> None:
+    """Review of M2, finding 2: control's answer at an earlier revision than the owner
+    follows, such as an empty one before control's first read of the records, and a read
+    that fails, change nothing; a newer answer that names no connector project retires
+    them all."""
+    site = sites()
+    owner = site.owner(poll=0.05, drain=0.3)
+    await owner.start()
+    held = {project: owner.held[project].owned.name for project in owner.held}
+    assert set(held) == set(PROJECTS)
+    async with keeping(site, owner):
+        site.managed = ManagedConnectors(revision=0, servers={}, projects={})
+        await eventually(lambda: any("before 1, which the owner follows" in line
+                                     for line in site.said), timeout=30)  # fmt: skip
+        failing = site.records
+
+        async def unread() -> ManagedConnectors:
+            raise LauncherError("control did not answer the managed connectors: refused")
+
+        owner.read_records = unread
+        await eventually(lambda: any("refused; the last read stands" in line
+                                     for line in site.said), timeout=30)  # fmt: skip
+        await asyncio.sleep(0.5)  # ten more polls
+        assert {project: owner.held[project].owned.name for project in owner.held} == held
+        assert all(name in site.sandboxes() for name in held.values())
+        owner.read_records = failing
+        site.managed = ManagedConnectors(revision=2, servers={}, projects={})
+        await eventually(lambda: not owner.held, timeout=60)
+        await eventually(lambda: all(n not in site.sandboxes() for n in held.values()), timeout=60)
+
+
+async def test_a_connector_project_left_with_no_server_loses_its_connector(
+    sites: Sites,
+) -> None:
+    """Review of M2, finding 3: once the records give crypto no server (its last assignment
+    removed, or its server held back), the worker is not asked for fence inputs naming
+    none, which it refuses; crypto's connector is fenced and retired, so that nothing calls
+    the server through it, and its runs are told no server is named. Given one again, it is
+    made again."""
+    site = sites()
+    asked: list[tuple[str, tuple[str, ...]]] = []
+    real = site.worker.read
+
+    async def worker_read(project: str, servers: Sequence[str]) -> RuntimeClassifications:
+        asked.append((project, tuple(servers)))
+        if not servers:  # as the worker's route refuses it
+            raise LauncherError("the worker refused GET /v1/runtime-classifications: 400")
+        return await real(project, servers)
+
+    site.worker.read = worker_read
+    owner = site.owner(poll=0.05, drain=0.3)
+    await owner.start()
+    first = owner.held["crypto"].owned.name
+    async with keeping(site, owner):
+        projects = {**site.managed.projects, "crypto": ()}
+        site.managed = site.managed.model_copy(update={"projects": projects, "revision": 2})
+        await eventually(lambda: first not in site.sandboxes(), timeout=60)
+        assert "crypto" not in owner.held
+        assert site.registered("crypto") == {}
+        assert ("crypto", {}) in site.fenced
+        assert site.told("crypto") == {"offered": False, "reason": "not_configured"}
+        assert connectors.states(site.config, site.layout)["crypto"] == (
+            f"no connector: {connectors.NO_SERVER}"
+        )
+        assert ("crypto", ()) not in asked
+        site.managed = site.managed.model_copy(
+            update={"projects": {**projects, "crypto": (SERVER,)}, "revision": 3}
+        )
+        await eventually(lambda: "crypto" in owner.held, timeout=60)
+        assert owner.held["crypto"].owned.name != first
+
+
+async def test_a_revision_that_does_not_compile_holds_no_place(sites: Sites) -> None:
+    """Review of M2, L3: with one place, crypto holds it and lattice waits; once crypto's
+    revision does not compile, crypto holds no connector and so no place, and lattice's
+    connector is made."""
+    site = sites()
+    owner = site.owner(poll=0.05, drain=0.3)
+    owner.max = 1
+    site.worker.policies["lattice"] = bound_to(SERVER).encode()
+    site.managed = site.managed.model_copy(
+        update={"projects": {"crypto": (SERVER,), "lattice": (SERVER,)}}
+    )
+    await owner.start()
+    (first,) = owner.held
+    (other,) = [project for project in PROJECTS if project != first]
+    async with keeping(site, owner):
+        site.worker.policies[first] = NO_COMPILE
+        await eventually(lambda: other in owner.held, timeout=60, describe="the other's")
+        assert first not in owner.placed
+
+
+async def test_a_server_awaiting_its_classification_is_listed_until_an_admin_accepts_one(
+    sites: Sites,
+) -> None:
+    """F9 on a host, the owner's side (MC-31): lattice's policy approves papers, added
+    through the records, with ``classification: accepted`` and no revision of lattice's in
+    force. Its connector is made and holds papers for listings only, admitting none of its
+    tools; the registration names it among the servers and as ``awaiting_classification``,
+    and lattice's runs are told so, offered nothing. Once an admin's acceptance is in
+    force, the next poll serves papers, with the tools the revision admits, and lattice's
+    runs are offered it."""
+    site = sites(
+        lattice=LATTICE.replace('tools: {allow: ["papers_*"]}', "classification: accepted")
+    )
+    owner = site.owner(poll=0.05, drain=0.3)
+    await owner.start()
+    found = site.registered("lattice")
+    assert (found["servers"], found["left_out"]) == (
+        ["papers"],
+        {SERVER: "awaiting_policy", "papers": "awaiting_classification"},
+    )
+    assert "lattice" in owner.held  # its connector runs, to list papers
+    held = owner.held["lattice"].compiled.egress.servers["papers"]
+    assert held["tools"] == {"allow": [], "deny": []}
+    assert site.told("lattice") == {"offered": False, "reason": "awaiting_classification"}
+    async with keeping(site, owner):
+        accepted = (
+            "apiVersion: sandbox-science/v0alpha1\nkind: ToolClassification\nserver: papers\n"
+            'tools:\n  papers_search:\n    class: read\n    reason: "Reviewed."\n'
+        )
+        site.worker.classifications["lattice"] = {"papers": accepted}
+        await eventually(
+            lambda: site.registered("lattice").get("left_out") == {SERVER: "awaiting_policy"},
+            timeout=60,
+        )
+        assert site.registered("lattice")["servers"] == ["papers"]
+        assert site.told("lattice") is None
+
+        def admitted() -> list[str]:
+            made = owner.held.get("lattice")
+            return made.compiled.egress.servers["papers"]["tools"]["allow"] if made else []
+
+        await eventually(lambda: admitted() == ["papers_search"], timeout=60)
+
+
+async def test_f9_a_hints_draft_an_admin_accepts_gives_the_projects_runs_its_tools(
+    sites: Sites, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F9 end to end on a host, with the worker's own review: papers, approved with
+    ``classification: accepted``, is held by lattice's connector for listings only, and
+    lattice's runs are offered nothing. The listing its connector reports reaches the
+    worker; an admin's draft from its hints, accepted for lattice, is the revision the
+    worker answers the owner, whose next poll serves papers's classified tools, and
+    lattice's runs are offered them. crypto, which accepted nothing, is untouched."""
+    from sandbox_science.contracts.classifications import ListingReport
+    from sandbox_science.event_store import EventStore
+    from sandbox_science.policy.detection import pin_digest
+    from sandbox_science.policy.store import PolicyStore as WorkerPolicyStore
+    from sandbox_science.testing import FakeClock
+    from sandbox_science.worker.classifications import ClassificationDesk, runtime_classifications
+    from sandbox_science.worker.permissions import Permissions
+    from sandbox_science.worker.store import Store
+
+    policy = LATTICE.replace('tools: {allow: ["papers_*"]}', "classification: accepted")
+    site = sites(lattice=policy)
+    store = WorkerPolicyStore(tmp_path / "policy-store")
+    loaded = store.add_policy(policy.encode())
+    events = EventStore(tmp_path / "policy-store" / "events.db", timeout=5)
+    permissions = Permissions(tmp_path / "policy-store" / "events.db")
+    worker = Store(tmp_path / "worker.sqlite3")
+    desk = ClassificationDesk(
+        store, permissions, {"lattice": loaded}.get, worker.classification_receipts,
+        FakeClock(), listings=worker.listing_reports,
+    )  # fmt: skip
+    fixed = site.worker.read
+
+    async def read(project: str, servers: Sequence[str]) -> RuntimeClassifications:
+        found = await fixed(project, servers)
+        if project != "lattice":
+            return found
+        accepted = runtime_classifications(store, project, servers)
+        return found.model_copy(update={"servers": accepted.servers})
+
+    monkeypatch.setattr(site.worker, "read", read)
+    owner = site.owner(poll=0.05, drain=0.3)
+    await owner.start()
+    try:
+        assert site.told("lattice") == {"offered": False, "reason": "awaiting_classification"}
+        tools = {
+            "papers_search": (hashlib.sha256(b"search").hexdigest(), "read"),
+            "papers_save": (hashlib.sha256(b"save").hexdigest(), "unclassified"),
+        }
+        # The connector's check, as control's hub reports it: its connector's, under the
+        # policy revision the owner registered it with, the one the worker has in force.
+        revision = site.registered("lattice")["policy"]
+        assert revision == loaded.digest
+        report = ListingReport.model_validate(
+            {
+                "project_id": "lattice",
+                "server": "papers",
+                "tools": [
+                    {"name": name, "digest": pin, "hint": hint}
+                    for name, (pin, hint) in tools.items()
+                ],
+                "listing": pin_digest({name: pin for name, (pin, _) in tools.items()}),
+                "reporter": "connector",
+                "policy": revision,
+            }
+        )
+        desk.report_listing(report, "connector")
+        draft = desk.draft_from_hints("lattice", "papers")
+        accepted = desk.accept_draft("lattice", "papers", draft.draft, draft.yaml, "Read.", "op-1")
+        assert accepted.widenings == ["papers_search"]
+        async with keeping(site, owner):
+
+            def admitted() -> set[str]:
+                made = owner.held.get("lattice")
+                egress = made.compiled.egress if made is not None else None
+                if egress is None or "papers" in egress.left_out:
+                    return set()
+                return set(egress.servers["papers"]["tools"]["allow"])
+
+            await eventually(lambda: admitted() == {"papers_search", "papers_save"}, timeout=60)
+            await eventually(lambda: site.told("lattice") is None, timeout=60)
+            assert site.registered("lattice")["left_out"] == {SERVER: "awaiting_policy"}
+            assert site.told("crypto") is None
+    finally:
+        permissions.close()
+        events.close()
+
+
+async def test_the_hosts_registrar_waits_for_the_connectors_made_with_a_server(
+    sites: Sites,
+) -> None:
+    """MC-20 and MC-45 on a host: after its provider's update, each connector that attaches
+    the provider is attached again in its sandbox with a new token, and no other; once the
+    records give no project the server, the owner says no connector sandbox attaches its
+    provider only after the old sandbox is deleted."""
+    site = sites()
+    owner = site.owner(poll=0.05, drain=0.3)
+    await owner.start()
+    crypto = owner.held["crypto"].owned.name
+    tokens = {project: site.registered(project)["token_sha256"] for project in PROJECTS}
+    assert owner.attaching(SERVER)
+    assert not owner.attaching("notes")
+    await owner.reattach(SERVER)
+    assert owner.held["crypto"].owned.name == crypto
+    assert site.registered("crypto")["token_sha256"] != tokens["crypto"]
+    assert site.registered("lattice")["token_sha256"] == tokens["lattice"]
+    async with keeping(site, owner):
+        site.managed = ManagedConnectors(
+            revision=site.managed.revision + 1,
+            servers={"papers": site.managed.servers["papers"]},
+            projects={"lattice": ("papers",)},
+        )
+        await eventually(lambda: not owner.attaching(SERVER), timeout=60)
+        assert crypto not in site.sandboxes()
+
+
+async def test_the_hosts_registrar_goes_by_the_provider_a_connector_attaches(
+    sites: Sites,
+) -> None:
+    """MC-50 and CS-31 on a host: both projects serve the server, lattice through a provider
+    of its own. Only lattice's sandbox attaches that provider, and its update attaches
+    lattice's connector again, not crypto's; the shared provider's update attaches crypto's
+    again, not lattice's."""
+    site = sites(
+        lattice=bound_to(OWN), providers=sorted({SERVER, OWN}), servers=dict(DIRECT["servers"])
+    )
+    owner = site.owner(poll=0.05, drain=0.3)
+    await owner.start()
+    assert set(owner.held) == set(PROJECTS)
+    tokens = {project: site.registered(project)["token_sha256"] for project in PROJECTS}
+    assert owner.attaching(OWN)
+    await owner.reattach(OWN)
+    assert site.registered("lattice")["token_sha256"] != tokens["lattice"]
+    assert site.registered("crypto")["token_sha256"] == tokens["crypto"]
+    tokens["lattice"] = site.registered("lattice")["token_sha256"]
+    await owner.reattach(SERVER)
+    assert site.registered("crypto")["token_sha256"] != tokens["crypto"]
+    assert site.registered("lattice")["token_sha256"] == tokens["lattice"]

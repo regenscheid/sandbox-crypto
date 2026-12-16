@@ -1192,6 +1192,54 @@ async def test_policy_add_stores_revisions_for_environments(
     assert "  warning: resources.workspace_disk: not applied" in output
 
 
+async def test_policy_add_helpers_takes_only_a_helper_policy_for_the_helpers_project(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """MC-35: ``--helpers`` stores a helper policy and grants it to the helper sandboxes'
+    project, which no ``--project`` names; a project policy is refused as one."""
+    (tmp_path / "pool-ceiling.yaml").write_text(
+        "apiVersion: sandbox-science/v0alpha1\nkind: PoolCeiling\n"
+    )
+    settings = tmp_path / "worker.toml"
+    settings.write_text(
+        'token_file = "worker.token"\nstate_dir = "state"\n\n[openshell]\nisolation_tier = 3\n\n'
+        "[openshell.environments]\n"
+        f'policy_store = "middleware"\ntargets = "{TARGETS}"\nceiling = "pool-ceiling.yaml"\n'
+        f'profiles = {{minimal = "{IMAGE}"}}\n'
+    )
+    helpers = tmp_path / "helpers.yaml"
+    helpers.write_text(
+        "apiVersion: sandbox-science/v0alpha1\nkind: ProjectPolicy\nmetadata: {name: helpers}\n"
+        "defaults: {action: deny}\nnetwork:\n  rules:\n  - name: source-github\n"
+        "    operation: git\n    action: allow\n"
+        "    match: {hosts: [github.com], git_service: upload-pack}\n"
+    )
+    add = ["policy", "add", "--settings", str(settings)]
+    assert main([*add, "--helpers", str(EXAMPLE)]) == 1
+    assert "not a helper policy" in capsys.readouterr().err
+    assert main([*add, "--project", "ss-helpers", str(helpers)]) == 1
+    assert "give --helpers" in capsys.readouterr().err
+    # A helper policy is granted to the helper sandboxes alone, never to a project too.
+    assert main([*add, "--helpers", "--project", "p1", str(helpers)]) == 1
+    assert "no --project" in capsys.readouterr().err
+    # What is checked is what is stored: the file is read once.
+    real = Path.read_bytes
+    reads: list[Path] = []
+
+    def switching(path: Path) -> bytes:
+        if path == helpers:
+            reads.append(path)  # a second read of it finds another file there
+        return real(EXAMPLE if path == helpers and len(reads) > 1 else path)
+
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setattr(Path, "read_bytes", switching)
+        assert main([*add, "--helpers", str(helpers)]) == 0
+    said = capsys.readouterr().out
+    assert "skill sources ['github.com'], auth []" in said
+    assert "granted to project ss-helpers" in said
+    assert f"as sha256:{hashlib.sha256(helpers.read_bytes()).hexdigest()}" in said
+
+
 async def test_policy_check_reports_a_stored_revision_a_fresh_add_refuses(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -2653,10 +2701,11 @@ async def test_a_binding_only_client_reads_its_projects_classifications_in_force
         first = reply["servers"][0]
         assert (first["revision"], first["error_kind"]) == (None, "revision")
         assert "/" not in first["error"]
-        # Its own project only, and named servers only; an execution client reads none.
+        # Its own project only, and named servers only (or none, for the policy alone); an
+        # execution client reads none.
         other = "/v1/runtime-classifications?project=p2&server=papers"
         assert await api.refused("GET", other, BINDER_TOKEN) == (403, "policy_denied")
-        for bad in ("?project=p1", "?project=p1&server=Bad_Name", "?project=p1&server=a&x=1"):
+        for bad in ("?server=a", "?project=p1&server=Bad_Name", "?project=p1&server=a&x=1"):
             refused = await api.refused("GET", "/v1/runtime-classifications" + bad, BINDER_TOKEN)
             assert refused == (400, "invalid_request")
         assert (await api.refused("GET", path, A_TOKEN))[0] == 403
@@ -2717,6 +2766,11 @@ async def test_the_fence_inputs_name_the_projects_policy_revision_with_its_file(
             "GET", "/v1/runtime-classifications?project=p3&server=papers", BINDER_TOKEN
         )
         assert refused == (403, "policy_denied")
+        # No server: the policy in force alone, as a helper sandbox's owner reads it.
+        status, reply = await api.call(
+            "GET", "/v1/runtime-classifications?project=p2", BINDER_TOKEN
+        )
+        assert (status, reply["servers"], reply["policy"]["revision"]) == (200, [], None)
     finally:
         await manager.close()
         manager.store.close()

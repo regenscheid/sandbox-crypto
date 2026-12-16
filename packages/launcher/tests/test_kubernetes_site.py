@@ -22,7 +22,7 @@ from cryptography.hazmat.primitives.asymmetric import ec, ed25519
 from cryptography.x509.oid import NameOID
 
 from sandbox_science.contracts.openshell_version import OPENSHELL_VERSION
-from sandbox_science.launcher import toml
+from sandbox_science.launcher import kubernetes_site, toml
 from sandbox_science.launcher.kubernetes_bundle import render
 from sandbox_science.launcher.kubernetes_cli import main
 from sandbox_science.launcher.kubernetes_config import (
@@ -32,13 +32,15 @@ from sandbox_science.launcher.kubernetes_config import (
     projected_files,
 )
 from sandbox_science.launcher.kubernetes_config import load as load_bundle
-from sandbox_science.launcher.kubernetes_site import plan, write
+from sandbox_science.launcher.kubernetes_site import plan, site_notices, write
 from sandbox_science.launcher.kubernetes_site_config import CACHE_ECOSYSTEMS, load
 from sandbox_science.launcher.runtime_manager import settings as manager_settings
 from sandbox_science.launcher.runtime_manager.fence import compile_egress
 from sandbox_science.orchestrator.confinement.server import ControlSettings
 from sandbox_science.package_cache.settings import Settings as CacheSettings
 from sandbox_science.package_cache.settings import load_settings as load_cache
+from sandbox_science.policy import parse_policy
+from sandbox_science.policy.helpers import HelperHosts, helper_hosts
 from sandbox_science.policy.openshell import compile_orchestrator
 from sandbox_science.policy_middleware.settings import load_settings as load_middleware
 from sandbox_science.worker.settings import load_settings as load_worker
@@ -1485,21 +1487,32 @@ def test_connectors_give_control_each_projects_registration_and_the_manager_its_
     connectors = control.connectors
     assert connectors is not None
     assert connectors.listen == "0.0.0.0:8445"
-    assert connectors.servers == (server,)
-    (crypto,) = connectors.projects.values()
-    assert set(connectors.projects) == {"crypto"}
     # Control mints each project's token and keeps it, with its registration, in its memory
-    # volume, beside the runtime's.
-    memory = "/run/sandbox-science/runtime-credentials"
-    assert str(crypto.registration_file) == f"{memory}/connector-crypto.json"
-    assert str(crypto.token_file) == f"{memory}/connector-crypto.token"
-    assert crypto.servers == (server,)
+    # volume, beside the runtime's, by project; the servers and the connector projects are
+    # the managed records', the site's file making the first (MC-26).
+    assert str(connectors.directory) == "/run/sandbox-science/runtime-credentials/connectors"
+    assert connectors.issued
+    assert connectors.max == 8
     assert connectors.canaries is not None
     assert connectors.canaries.interval == 900
+    managed = tomllib.loads((secrets / "control/managed.toml").read_text())
+    assert managed["projects"] == {"crypto": {"servers": [server]}}
+    assert control.approval_commands["policy"] == (
+        f"kubectl -n {NAMESPACE} exec -i deploy/{NAME}-pool -c worker -- sandbox-science-worker "
+        "policy add --settings /private/worker.toml --project {project} /dev/stdin < "
+        "{project}.yaml"
+    )
+    # Re-check of M2, L-c: what attaches a provider is the site's own setting.
+    assert set(control.approval_commands) == {"policy", "ceiling", "max", "provider"}
+    assert "the site's [mcp_direct] provider" in control.approval_commands["provider"]
+    # Every project of the site, any of which the records may make a connector project
+    # without a render (MC-27), the site's connector projects first.
+    projects = control.projects
     worker = load_worker(secrets / "worker/worker.toml")
     (client,) = [client for client in worker.clients if client.name == "manager"]
     assert client.binding_only
-    assert client.projects == ("crypto",)
+    assert set(client.projects) == set(projects)
+    assert client.projects[0] == "crypto"
     manager = manager_settings.load(secrets / "runtime-manager/runtime-manager.json")
     assert manager.mcp is None  # the runtime's sandbox has no MCP egress
     assert manager.worker is not None
@@ -1507,13 +1520,13 @@ def test_connectors_give_control_each_projects_registration_and_the_manager_its_
     found = manager.connectors
     assert found is not None
     assert found.url == f"https://{NAME}-control.{NAMESPACE}.svc.cluster.local:8445"
-    assert found.projects == {"crypto": (server,)}
+    assert found.projects == client.projects
     assert found.providers == ("crypto-research-mcp",)
     assert found.anchor is not None
-    digest = hashlib.sha256(f"{NAMESPACE}\ndefault\ncrypto".encode()).hexdigest()[:10]
-    assert found.anchor.claims == {
-        "crypto": (f"{NAME}-anchor-{digest}-a", f"{NAME}-anchor-{digest}-b")
-    }
+    # [connectors] max slots of two claims each, named by slot (MC-28).
+    assert len(found.anchor.slots) == 8
+    digest = hashlib.sha256(f"{NAMESPACE}\ndefault\n0".encode()).hexdigest()[:10]
+    assert found.anchor.slots[0] == (f"{NAME}-anchor-{digest}-0-a", f"{NAME}-anchor-{digest}-0-b")
     assert found.anchor.mode == "pairs"
     # The runtime's Kata class and node labels, and the connectors' own sizes (CS-32).
     placement = found.placement
@@ -1539,7 +1552,7 @@ def test_connectors_give_control_each_projects_registration_and_the_manager_its_
         for item in cast(list[dict[str, Any]], items)
         if item["kind"] == "PersistentVolumeClaim"
     ]
-    assert set(found.anchor.claims["crypto"]) <= set(claims)
+    assert {claim for pair in found.anchor.slots for claim in pair} <= set(claims)
 
 
 def test_with_connectors_research_sandboxes_may_not_name_control_and_the_check_token_is_made(
@@ -1585,7 +1598,7 @@ def test_with_connectors_research_sandboxes_may_not_name_control_and_the_check_t
     assert not any("-control." in host for host in openshell.environments.admin_hosts)
     assert (plain / "secrets/workspace/mcp-check-token").exists()
     readme = (output / "README.md").read_text()
-    assert "replaces a runtime sandbox the direct path made" in readme
+    assert "replaces a runtime sandbox the direct path made" in " ".join(readme.split())
     assert "sandbox-science.io/connector-namespace=research-test" in readme
 
 
@@ -1646,7 +1659,8 @@ def test_a_one_project_site_moves_to_connectors_with_its_project_read_as_project
         (output / "secrets/control/control.json").read_text()
     )
     assert control.connectors is not None
-    assert set(control.connectors.projects) == {"survey-2031"}
+    managed = tomllib.loads((output / "secrets/control/managed.toml").read_text())
+    assert set(managed["projects"]) == {"survey-2031"}
     # Without [connectors] the same section keeps its one project on the direct path.
     del document["connectors"]
     bundle.write_text(toml.dumps(document))
@@ -1666,3 +1680,256 @@ def test_connectors_for_a_project_the_site_lacks_are_refused(tmp_path):
     bundle.write_text(toml.dumps(document))
     with pytest.raises(BundleError, match="connector projects not of the site"):
         plan(*load(site_file(tmp_path, values)))
+
+
+# Fetch sandboxes (opt-in, docs/specs/managed-connectors-and-skills.md, MC-35, MC-36)
+
+
+def _fetching(
+    tmp_path: Path, hosts: tuple[str, ...] = ("github.com",), image: str | None = None,
+    **fetches: Any,
+) -> Path:  # fmt: skip
+    """A site with connectors, ``[fetches]`` in its bundle, and ``hosts`` as its
+    ``[skills] source_hosts``; ``image``, the fetches' profile's image."""
+    values = site_values(tmp_path, connectors=CONNECTORS)
+    if image is not None:
+        values["profiles"]["crypto-base"]["image"] = image
+    bundle = {
+        **bundle_values(connectors=CONNECTORS),
+        "fetches": {"profile": "crypto-base", **fetches},
+    }
+    (tmp_path / "inputs" / "bundle.toml").write_text(toml.dumps(bundle))
+    values["skills"] = {**values["skills"], "source_hosts": list(hosts), "pass_budget": 120000}
+    return site_file(tmp_path, values)
+
+
+def test_fetches_give_the_manager_its_fetch_sandboxes_and_the_helper_policy_to_store(tmp_path):
+    """MC-35, MC-36: the manager gets the profile's image, its Kata class and node labels
+    with the fetches' sizes, the fetches' claim the bundle renders, and the ceiling and
+    targets; its worker client acts for the helper sandboxes' project too; and the site
+    writes the first helper policy from ``source_hosts``, with the command that stores it."""
+    output = tmp_path / "out"
+    write(output, plan(*load(_fetching(tmp_path, ("github.com", "codeberg.org")))))
+    secrets = output / "secrets"
+    manager = manager_settings.load(secrets / "runtime-manager/runtime-manager.json")
+    fetches = manager.fetches
+    assert fetches is not None
+    assert fetches.image == _image("crypto-base")
+    assert fetches.python == "/opt/sandbox-science/bin/python"
+    assert fetches.placement.runtime_class_name == "kata"
+    assert fetches.placement.node_selector == {
+        "test.example/compute-tier": "high",
+        "kubernetes.io/arch": "amd64",
+    }
+    assert fetches.placement.requests.model_dump() == {
+        "cpu_millicores": 100, "memory_mib": 256, "ephemeral_storage_mib": 256,
+    }  # fmt: skip
+    assert fetches.placement.limits.model_dump() == {
+        "cpu_millicores": 1000, "memory_mib": 1024, "ephemeral_storage_mib": 512,
+    }  # fmt: skip
+    assert (str(fetches.ceiling_file), str(fetches.targets_file)) == (
+        "/private/agent-mcp-ceiling.yaml",
+        "/private/agent-mcp-targets.yaml",
+    )
+    assert {"agent-mcp-ceiling.yaml", "agent-mcp-targets.yaml", "manager-worker.token"} <= {
+        path.name for path in (secrets / "runtime-manager").iterdir()
+    }
+    digest = hashlib.sha256(f"{NAMESPACE}\ndefault\n.fetches".encode()).hexdigest()[:10]
+    assert fetches.claim == f"{NAME}-fetch-{digest}"
+    # The pass's budget is the site's setting, in control's settings (MC-39).
+    control = ControlSettings.model_validate_json((secrets / "control/control.json").read_text())
+    assert control.fetch_pass_budget == 120000
+    worker = load_worker(secrets / "worker/worker.toml")
+    # The floor the worker compiles under is the manager's too (review L8).
+    environments = worker.openshell.environments if worker.openshell else None
+    assert environments is not None
+    assert set(fetches.admin_hosts) == set(environments.admin_hosts)
+    assert f"{NAME}-control.{NAMESPACE}.svc" in fetches.admin_hosts
+    assert fetches.owner_addresses == tuple(environments.owner_addresses)
+    (client,) = [client for client in worker.clients if client.name == "manager"]
+    assert client.binding_only
+    # Every site project, any of which the records may make a connector project (MC-27),
+    # and the helper sandboxes' project.
+    assert client.projects == ("crypto", "notes", "ss-helpers")
+    # The bundle renders the one claim every fetch sandbox mounts, attachable for the
+    # instance's OpenShell workspace, beside the anchor claims.
+    items = cast(
+        list[dict[str, Any]], render(load_bundle(tmp_path / "inputs/bundle.toml"))["items"]
+    )
+    (claim,) = [item for item in items if item["metadata"]["name"] == fetches.claim]
+    assert claim["kind"] == "PersistentVolumeClaim"
+    assert claim["metadata"]["namespace"] == "openshell-sandboxes"
+    assert claim["metadata"]["labels"]["openshell.ai/sandbox-attachable"] == "true"
+    assert claim["metadata"]["labels"]["openshell.ai/sandbox-attachable-workspace"] == "default"
+    assert claim["spec"]["accessModes"] == ["ReadWriteOnce"]
+    # The helper policy is one policy add --helpers takes, and the README stores it.
+    text = (output / "bootstrap/helpers.yaml").read_bytes()
+    found = helper_hosts(parse_policy(text, source="helpers.yaml"))
+    assert (found.sources, found.auth) == (frozenset({"github.com", "codeberg.org"}), frozenset())
+    readme = (output / "README.md").read_text()
+    assert "--settings /private/worker.toml --helpers /dev/stdin < bootstrap/helpers.yaml" in readme
+    assert "`bootstrap/helpers.yaml`: the helper policy" in readme
+
+
+def test_a_site_with_fetches_and_no_source_host_says_every_fetch_waits(tmp_path):
+    site, bundle = load(_fetching(tmp_path, ()))
+    notices = site_notices(site, bundle)
+    assert any("every managed skill source's fetch waits" in notice for notice in notices)
+    output = tmp_path / "out"
+    write(output, plan(site, bundle))
+    found = helper_hosts(parse_policy((output / "bootstrap/helpers.yaml").read_bytes()))
+    assert found.sources == frozenset()
+
+
+def test_fetches_need_connectors_and_one_of_the_sites_profiles(tmp_path):
+    """Without connectors the manager's worker client would bind the runtime's sandbox, so
+    ``[fetches]`` needs them; its profile is one of the site's; and a site without
+    ``[fetches]`` writes no helper policy and gives the manager no fetches."""
+    bundle = {**bundle_values(direct=True), "fetches": {"profile": "crypto-base"}}
+    path = tmp_path / "bundle.toml"
+    path.write_text(toml.dumps(bundle))
+    with pytest.raises(BundleError, match=r"\[fetches\] needs \[connectors\]"):
+        load_bundle(path)
+    for directory in ("unknown", "plain"):
+        (tmp_path / directory).mkdir()
+    with pytest.raises(BundleError, match="not one of the site's profiles"):
+        plan(*load(_fetching(tmp_path / "unknown", profile="gpu")))
+    output = generate(tmp_path / "plain", connectors=CONNECTORS)
+    assert not (output / "bootstrap/helpers.yaml").exists()
+    manager = json.loads((output / "secrets/runtime-manager/runtime-manager.json").read_text())
+    assert "fetches" not in manager
+    control = json.loads((output / "secrets/control/control.json").read_text())
+    assert "fetch_pass_budget" not in control
+
+
+def test_fetch_settings_the_manager_refuses_are_the_sites_refusal(tmp_path):
+    """Re-review notes: a profile the site takes that the manager's fetch settings refuse,
+    such as an image name past their bound, is a BundleError naming [fetches], never a
+    model's error."""
+    image = "ghcr.io/" + "a" * 420 + "@sha256:" + "1" * 64
+    with pytest.raises(BundleError, match=r"\[fetches\] cannot make the manager's fetch"):
+        plan(*load(_fetching(tmp_path, image=image)))
+
+
+def test_the_helper_policy_is_checked_without_an_assert(tmp_path, monkeypatch):
+    """Re-review notes: the site checks the helper policy it writes with an explicit check,
+    which ``python -O`` keeps, not an assert."""
+    site, bundle = load(_fetching(tmp_path))
+    monkeypatch.setattr(
+        kubernetes_site, "helper_hosts", lambda _: HelperHosts(frozenset(), frozenset())
+    )
+    with pytest.raises(BundleError, match="not the helper policy its hosts make"):
+        plan(site, bundle)
+
+
+def test_connectors_give_the_manager_the_registrars_key_and_control_its_public_half(tmp_path):
+    """MC-19: with ``[connectors]`` the site makes the registrar's key pair at each render:
+    its private half is a key of the manager's Secret and no other, its public half
+    control's settings; another render makes another pair."""
+    from sandbox_science.contracts import sealing
+    from sandbox_science.launcher.runtime_manager.settings import RuntimeManagerSettings
+
+    output = generate(tmp_path, connectors=CONNECTORS)
+    secrets = output / "secrets"
+    private = sealing.RegistrarKey.model_validate_json(
+        (secrets / "runtime-manager/sealing-key.json").read_text()
+    )
+    control = ControlSettings.model_validate_json((secrets / "control/control.json").read_text())
+    assert control.sealing is not None
+    assert control.sealing == sealing.public(private)
+    assert control.sealing.deployment == private.deployment
+    manager = RuntimeManagerSettings.model_validate_json(
+        (secrets / "runtime-manager/runtime-manager.json").read_text()
+    )
+    assert manager.connectors is not None
+    assert str(manager.connectors.sealing_key_file) == "/private/sealing-key.json"
+    holders = [
+        path.relative_to(secrets).as_posix()
+        for path in secrets.rglob("*")
+        if path.is_file()
+        and "PRIVATE KEY" in path.read_text(errors="replace")
+        and "-----BEGIN PRIVATE KEY-----" in path.read_text(errors="replace")
+        and private.private_key.splitlines()[1] in path.read_text(errors="replace")
+    ]
+    assert holders == ["runtime-manager/sealing-key.json"]
+    (tmp_path / "again").mkdir()
+    again = generate(tmp_path / "again", connectors=CONNECTORS) / "secrets/control/control.json"
+    other = ControlSettings.model_validate_json(again.read_text())
+    assert other.sealing is not None
+    assert other.sealing.id != control.sealing.id
+
+
+def test_a_sites_sealing_key_is_made_once_and_kept_across_renders(tmp_path):
+    """MC-19: with ``sealing_key`` the first render makes the registrar's key pair in that
+    file, mode 600, and later renders reuse it, so what is sealed to it stays good; without
+    it the site says each render makes a new pair. A key open to other users, another
+    deployment's, and the field without ``[connectors]`` are refused."""
+    from sandbox_science.contracts import sealing
+
+    key = tmp_path / "sealing-key.json"
+    values = site_values(tmp_path, connectors=CONNECTORS)
+    site = site_file(tmp_path, {**values, "sealing_key": str(key)})
+
+    def rendered(output: Path) -> sealing.SealingKey:
+        write(output, plan(*load(site)))
+        control = output / "secrets/control/control.json"
+        found = ControlSettings.model_validate_json(control.read_text()).sealing
+        assert found is not None
+        return found
+
+    first = rendered(tmp_path / "first")
+    assert stat.S_IMODE(key.stat().st_mode) == 0o600
+    made = sealing.RegistrarKey.model_validate_json(key.read_text())
+    assert first == sealing.public(made)
+    assert rendered(tmp_path / "second") == first
+    held = tmp_path / "second/secrets/runtime-manager/sealing-key.json"
+    assert sealing.RegistrarKey.model_validate_json(held.read_text()) == made
+    readme = " ".join((tmp_path / "second/README.md").read_text().split())
+    assert "`secrets/runtime-manager/sealing-key.json` is the registrar's private key" in readme
+    assert "delete it with the rest of this directory once the Secrets exist" in readme
+    assert not [notice for notice in site_notices(*load(site)) if "sealing_key" in notice]
+    unkept = tmp_path / "unkept.toml"
+    unkept.write_text(toml.dumps(values))
+    assert [notice for notice in site_notices(*load(unkept)) if "without sealing_key" in notice]
+
+    key.chmod(0o640)
+    with pytest.raises(BundleError, match="open to other users"):
+        plan(*load(site))
+    key.chmod(0o600)
+    key.write_text(sealing.generate("elsewhere/other").model_dump_json())
+    with pytest.raises(BundleError, match="the key of elsewhere/other, not of"):
+        plan(*load(site))
+    key.write_text('{"deployment": "test-not-a-key"}')
+    with pytest.raises(BundleError, match="not the registrar's key"):
+        plan(*load(site))
+    (tmp_path / "plain").mkdir()
+    plain = site_values(tmp_path / "plain")
+    with pytest.raises(BundleError, match=r"for a bundle with \[connectors\] only"):
+        plan(*load(site_file(tmp_path / "plain", {**plain, "sealing_key": str(key)})))
+
+
+def test_auth_hosts_are_the_helper_policys_auth_rules_and_need_fetches(tmp_path):
+    """MC-35, MC-52: ``[mcp_direct] auth_hosts`` writes the first helper policy's HTTPS
+    ``GET`` and ``POST`` rules for the auth sandboxes beside the skill sources' git rules;
+    a host is one kind's; and auth hosts need ``[fetches]``, whose helper sandboxes the auth
+    jobs run in."""
+    path = _fetching(tmp_path, ("github.com",))
+    bundle = tomllib.loads((tmp_path / "inputs" / "bundle.toml").read_text())
+    bundle["mcp_direct"] = {**bundle["mcp_direct"], "auth_hosts": ["auth.example.org"]}
+    (tmp_path / "inputs" / "bundle.toml").write_text(toml.dumps(bundle))
+    output = tmp_path / "out"
+    write(output, plan(*load(path)))
+    found = helper_hosts(parse_policy((output / "bootstrap/helpers.yaml").read_bytes()))
+    assert (found.sources, found.auth) == (
+        frozenset({"github.com"}), frozenset({"auth.example.org"}),
+    )  # fmt: skip
+    both = {**bundle["mcp_direct"], "auth_hosts": ["github.com"]}
+    (tmp_path / "inputs" / "bundle.toml").write_text(toml.dumps({**bundle, "mcp_direct": both}))
+    with pytest.raises(BundleError, match="skill source and an auth host"):
+        plan(*load(path))
+    alone = {**bundle_values(connectors=CONNECTORS)}
+    alone["mcp_direct"] = {**alone["mcp_direct"], "auth_hosts": ["auth.example.org"]}
+    single = tmp_path / "alone.toml"
+    single.write_text(toml.dumps(alone))
+    with pytest.raises(BundleError, match=r"auth_hosts needs \[fetches\]"):
+        load_bundle(single)

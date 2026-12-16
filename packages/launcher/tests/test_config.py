@@ -298,6 +298,7 @@ def test_the_examples_skills_work_uncommented(home: Path, tmp_path: Path) -> Non
         "https://github.com/regenscheid/crypto-analysis-skills"
     )
     assert config.skills.embedding_model == "sandbox-embedding"
+    assert config.skills.source_hosts == ("github.com",)
 
 
 PROXY = {"image": "sandbox-science/mcp-proxy:abc1234", "providers": ["p"], "servers": ["s"]}
@@ -437,6 +438,8 @@ def test_the_canaries_list_through_each_connector_and_are_off_by_default(
             "mcp_direct.providers must name",
         ),
         ({"mcp_direct": {**DIRECT, "about": {"other": "x"}}}, "mcp_direct.about and index"),
+        # The registrar's own provider names (a note of the re-check of M3).
+        ({"mcp_direct": {**DIRECT, "providers": ["ss-mcp-crypto"]}}, "registrar's own"),
         ({"mcp_direct": {**DIRECT, "project": "other"}}, "not a project of [[projects]]"),
         ({"mcp_direct": {**DIRECT, "projects": ["other"]}}, "not a project of [[projects]]"),
         (
@@ -573,3 +576,39 @@ def test_canaries_that_cannot_work_are_refused(
     with pytest.raises(LauncherError) as error:
         load_config(make_config(changes))
     assert message in str(error.value)
+
+
+@pytest.mark.parametrize(
+    ("hosts", "private", "match"),
+    [
+        (("localhost",), (), "floor denies"),
+        (("metadata.google.internal",), (), "floor denies"),
+        (("kubernetes.default.svc",), (), "floor denies"),
+        (("169.254.169.254",), (), "not an IP address"),
+        (("10.0.0.1",), (), "not an IP address"),
+        (("auth.example.test",), ("other.example.test",), "auth_hosts does not"),
+    ],
+)
+def test_auth_hosts_are_names_the_floor_admits(
+    hosts: tuple[str, ...], private: tuple[str, ...], match: str
+) -> None:
+    """Review N2: on a host, where the registrar's job makes its requests itself, an auth
+    host is a name, none the floor denies; one that may resolve to an address that is not
+    public is listed apart, and is one of them."""
+    from pydantic import ValidationError
+
+    from sandbox_science.launcher.config import McpDirectConfig
+
+    server = {"keys": {"url": "https://keys.example.test/mcp"}}
+    with pytest.raises(ValidationError, match=match):
+        McpDirectConfig.model_validate(
+            {"servers": server, "auth_hosts": hosts, "auth_private_hosts": private}
+        )
+    found = McpDirectConfig.model_validate(
+        {
+            "servers": server,
+            "auth_hosts": ("auth.example.test", "sso.example.test"),
+            "auth_private_hosts": ("sso.example.test",),
+        }
+    )
+    assert found.auth_private_hosts == ("sso.example.test",)

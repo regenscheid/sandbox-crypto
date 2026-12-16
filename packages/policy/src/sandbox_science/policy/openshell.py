@@ -60,6 +60,7 @@ from pydantic import (
 from .ceiling import PoolCeiling, effective_resources
 from .classification import (
     ServerClassification,
+    awaiting_classification,
     class_action,
     classified_names,
     possible_classes,
@@ -68,6 +69,7 @@ from .decision import Action
 from .effects import EffectClass
 from .evaluate import (
     DEFAULT_FLOOR,
+    LISTING_METHODS,
     MCP_PROTOCOL_METHODS,
     evaluate_request,
     host_reach,
@@ -1799,13 +1801,30 @@ def _mcp_server_policies(
                     f"port {port} is a control-plane port that OpenShell blocks; calls will fail",
                 )
             )
+        revision = (classifications or {}).get(name)
+        methods = MCP_PROTOCOL_METHODS
+        if awaiting_classification(server, revision):
+            # Listings only (MC-31): a session's methods and the listings, and no tool name
+            # whatever the policy's tool rules say, until the project's classification is
+            # accepted; no method that reads or asks for content.
+            effective, methods = server.model_copy(update={"tools": ToolRules()}), LISTING_METHODS
+            findings.append(
+                Finding(
+                    Severity.INFO,
+                    f"{subject}.classification",
+                    "the server awaits the project's accepted classification: its endpoint "
+                    "admits a session's methods and the listings, and no tool, until an admin "
+                    "accepts one",
+                )
+            )
+        else:
+            effective = _effective_tools(project, name, server, subject, findings, revision)
         rules, deny_rules = _tool_rules(
-            _effective_tools(
-                project, name, server, subject, findings, (classifications or {}).get(name)
-            ),
+            effective,
             class_action(project, name, EffectClass.UNCLASSIFIED).action,
             subject,
             findings,
+            methods=methods,
         )
         binding = _credential_binding(server, subject, findings)
         bindings_by_host.setdefault((server.host, port), set()).add(
@@ -2026,6 +2045,8 @@ def _tool_rules(
     default: Action,
     subject: str,
     findings: list[Finding],
+    *,
+    methods: frozenset[str] = MCP_PROTOCOL_METHODS,
 ) -> tuple[tuple[Rule, ...], tuple[DenyEntry, ...]]:
     """Translate tool lists into OpenShell rules that are never looser than the project's,
     but for the tools it escalates.
@@ -2040,13 +2061,17 @@ def _tool_rules(
     """
     prefix = server.tool_prefix or ""
     tools = server.tools
-    held = _CompiledTools.of(prefix, tools.allow, (*tools.escalate, *tools.deny), subject)
+    held = _CompiledTools.of(
+        prefix, tools.allow, (*tools.escalate, *tools.deny), subject, methods=methods
+    )
     chosen = held
     patterns_held = False
     if tools.escalate:
         exact_escalated = tuple(pattern for pattern in tools.escalate if "*" not in pattern)
         escalated_globs = tuple(pattern for pattern in tools.escalate if "*" in pattern)
-        chosen = _CompiledTools.of(prefix, (*tools.allow, *tools.escalate), tools.deny, subject)
+        chosen = _CompiledTools.of(
+            prefix, (*tools.allow, *tools.escalate), tools.deny, subject, methods=methods
+        )
         allowed = [prefix + pattern for pattern in tools.allow if "*" not in pattern]
         newly_denied = sorted(set(chosen.denied(allowed)) - set(held.denied(allowed)))
         if newly_denied:
@@ -2056,6 +2081,7 @@ def _tool_rules(
                 (*tools.allow, *exact_escalated),
                 (*escalated_globs, *tools.deny),
                 subject,
+                methods=methods,
             )
             findings.append(
                 Finding(
@@ -2128,8 +2154,11 @@ class _CompiledTools:
         admitted: Iterable[str],
         blocked: Iterable[str],
         subject: str,
+        *,
+        methods: frozenset[str] = MCP_PROTOCOL_METHODS,
     ) -> _CompiledTools:
-        """Rules admitting ``admitted`` and never a name ``blocked`` matches."""
+        """Rules admitting ``methods`` and the tools ``admitted`` names, never a name
+        ``blocked`` matches."""
         admitted = tuple(admitted)
         findings: list[Finding] = []
         blocking = sorted({_collapse(pattern) for pattern in blocked})
@@ -2172,7 +2201,7 @@ class _CompiledTools:
                         "(stricter)",
                     )
                 )
-        rules = [Rule(allow=AllowEntry(method=method)) for method in sorted(MCP_PROTOCOL_METHODS)]
+        rules = [Rule(allow=AllowEntry(method=method)) for method in sorted(methods)]
         # A lone '*' without a prefix may admit every name ('**') only when no deny pattern
         # exists; '**' then subsumes every other allow entry, which OpenShell would reject
         # beside it.

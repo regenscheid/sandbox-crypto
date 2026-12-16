@@ -1,0 +1,208 @@
+{
+  "about": "Test vectors of the managed credentials' sealing (docs/specs/managed-connectors-and-skills.md, MC-19): what contracts/sealing.py seals with each case's key and nonce, which sealing.ts must make byte for byte and the registrar opens. Every key is derived from its seed, sha256(seed) mod (n - 1) + 1, and every value is synthetic.",
+  "deployment": "research/atlas-test",
+  "registrar": {
+    "seed": "test-secret-registrar-vector-m6",
+    "key": {
+      "deployment": "research/atlas-test",
+      "key": "BGRwd_DyqY794-l_EUAgKGRCv7Kn6rnYvqg8C6kDB0ird7Gv7dltf6cwPCMSQMoxENGqzcTgehRMtR5dIyMCLg0",
+      "id": "921b60c79bd8c871ef89b897650dd32e492b0b89a548768da22fc9ab370b3935"
+    },
+    "jwk": {
+      "kty": "EC",
+      "crv": "P-256",
+      "d": "QD33NQpG_EnVndRe76k5QXwdbsUdPLpc55aJKDS7cYU",
+      "x": "ZHB38PKpjv3j6X8RQCAoZEK_sqfqudi-qDwLqQMHSKs",
+      "y": "d7Gv7dltf6cwPCMSQMoxENGqzcTgehRMtR5dIyMCLg0"
+    }
+  },
+  "cases": [
+    {
+      "name": "Cloudflare Access's two headers, no scheme",
+      "seed": "test-secret-ephemeral-vector-m6-1",
+      "ephemeral": {
+        "kty": "EC",
+        "crv": "P-256",
+        "d": "4Ek0B84kNQCSuKgca-jB6zYRprYfZbGYUyl22xamiOw",
+        "x": "aAwgWBh02j1i7rCZ30v-DEpwP6o6LzmZCzSrPbejFNE",
+        "y": "pQyduCTyTkgLUpVrtbZ9WPR1gNIOGVooz4uwXQWVe5E"
+      },
+      "nonce": "vaYOZMYBihfu-aAi",
+      "bound": {
+        "deployment": "research/atlas-test",
+        "server": "crypto-research-mcp",
+        "write": "0123456789abcdef0123456789abcdef",
+        "sealed_at": 1765790000000,
+        "provider": "ss-mcp-crypto-research-mcp",
+        "headers": {
+          "CF-Access-Client-Id": "CF_ACCESS_CLIENT_ID",
+          "CF-Access-Client-Secret": "CF_ACCESS_CLIENT_SECRET"
+        },
+        "scheme": null
+      },
+      "values": {
+        "CF_ACCESS_CLIENT_ID": "test-secret-client-id.access",
+        "CF_ACCESS_CLIENT_SECRET": "test-secret-client-secret-0123456789abcdef"
+      },
+      "associated_data": "{\"deployment\":\"research/atlas-test\",\"headers\":[[\"CF-Access-Client-Id\",\"CF_ACCESS_CLIENT_ID\"],[\"CF-Access-Client-Secret\",\"CF_ACCESS_CLIENT_SECRET\"]],\"key\":\"921b60c79bd8c871ef89b897650dd32e492b0b89a548768da22fc9ab370b3935\",\"provider\":\"ss-mcp-crypto-research-mcp\",\"scheme\":null,\"sealed_at\":1765790000000,\"server\":\"crypto-research-mcp\",\"version\":1,\"write\":\"0123456789abcdef0123456789abcdef\"}",
+      "plaintext": "{\"CF_ACCESS_CLIENT_ID\":\"test-secret-client-id.access\",\"CF_ACCESS_CLIENT_SECRET\":\"test-secret-client-secret-0123456789abcdef\"}",
+      "envelope": {
+        "version": 1,
+        "key": "921b60c79bd8c871ef89b897650dd32e492b0b89a548768da22fc9ab370b3935",
+        "write": "0123456789abcdef0123456789abcdef",
+        "sealed_at": 1765790000000,
+        "ephemeral": "BGgMIFgYdNo9Yu6wmd9L_gxKcD-qOi85mQs0qz23oxTRpQyduCTyTkgLUpVrtbZ9WPR1gNIOGVooz4uwXQWVe5E",
+        "nonce": "vaYOZMYBihfu-aAi",
+        "sealed": "wfoAG1joWJTS1uKSd2U-E27sF-JXIDdU2tVA04AcYbzTVk_l__rXmGBSywfmj0HH9pOnSKBGRlut_B1qKvrUXD-Np8xhGKsRYX810K4rcYMyRIQ-QkdeXKGWkijfHeTf2tPebXhlag3wIdpRclL0OqXPq1i0RUg_pGyEZ7qcos2ih6ySduXtfP345WSA"
+      }
+    },
+    {
+      "name": "a bearer token with its scheme, a space and characters outside ASCII",
+      "seed": "test-secret-ephemeral-vector-m6-2",
+      "ephemeral": {
+        "kty": "EC",
+        "crv": "P-256",
+        "d": "wixYk6DRDX5itrerBPflPJwjSKXSYRjWWUSqPovXtcg",
+        "x": "ey3XyBUOgyoZTa6Pq4w4_gj39gfLHfAl9a1wVa3CqUo",
+        "y": "ag9_-j1A6Uh_Y8PGclUi2KFpyI11xalvUP--qTgMJXI"
+      },
+      "nonce": "RzzjcgkDNaO0OsD-",
+      "bound": {
+        "deployment": "research/atlas-test",
+        "server": "notes",
+        "write": "fedcba9876543210fedcba9876543210",
+        "sealed_at": 1765790000001,
+        "provider": "ss-mcp-notes",
+        "headers": {
+          "Authorization": "NOTES_TOKEN"
+        },
+        "scheme": "Bearer"
+      },
+      "values": {
+        "NOTES_TOKEN": "test-secret-bearer \u00e9\u00e8 \ud83d\udd11 0123"
+      },
+      "associated_data": "{\"deployment\":\"research/atlas-test\",\"headers\":[[\"Authorization\",\"NOTES_TOKEN\"]],\"key\":\"921b60c79bd8c871ef89b897650dd32e492b0b89a548768da22fc9ab370b3935\",\"provider\":\"ss-mcp-notes\",\"scheme\":\"Bearer\",\"sealed_at\":1765790000001,\"server\":\"notes\",\"version\":1,\"write\":\"fedcba9876543210fedcba9876543210\"}",
+      "plaintext": "{\"NOTES_TOKEN\":\"test-secret-bearer \u00e9\u00e8 \ud83d\udd11 0123\"}",
+      "envelope": {
+        "version": 1,
+        "key": "921b60c79bd8c871ef89b897650dd32e492b0b89a548768da22fc9ab370b3935",
+        "write": "fedcba9876543210fedcba9876543210",
+        "sealed_at": 1765790000001,
+        "ephemeral": "BHst18gVDoMqGU2uj6uMOP4I9_YHyx3wJfWtcFWtwqlKag9_-j1A6Uh_Y8PGclUi2KFpyI11xalvUP--qTgMJXI",
+        "nonce": "RzzjcgkDNaO0OsD-",
+        "sealed": "Ujyletj4PHpwpx11MssTF8dekjL1MbGsVCHY-ROjMTy4GYx0-i3oHQjV_budtvwfYXB-jiG7SLfG64XMA4Wvgz7GQQ"
+      }
+    },
+    {
+      "name": "headers in code-unit order, never the locale's",
+      "seed": "test-secret-ephemeral-vector-m6-3",
+      "ephemeral": {
+        "kty": "EC",
+        "crv": "P-256",
+        "d": "pdBHF3BgbGS7U-VGcJB8M5HvOLLfoya4mDMSePxH4lU",
+        "x": "90igaP40o92BnW6gwYGzFznFkDY6YzdRk1IpgcM05PY",
+        "y": "f8uxB_-SdfDr9RQlpLYeQEQX_AFL7AD_bdA4uEqXgYo"
+      },
+      "nonce": "UZU8yIK7rZKeTRu2",
+      "bound": {
+        "deployment": "research/atlas-test",
+        "server": "mixed-case",
+        "write": "00000000000000000000000000000003",
+        "sealed_at": 1765790000002,
+        "provider": "ss-mcp-mixed-case",
+        "headers": {
+          "x-lower": "LOWER_KEY",
+          "X-Upper": "UPPER_KEY"
+        },
+        "scheme": null
+      },
+      "values": {
+        "UPPER_KEY": "test-secret-upper",
+        "LOWER_KEY": "test-secret-lower"
+      },
+      "associated_data": "{\"deployment\":\"research/atlas-test\",\"headers\":[[\"X-Upper\",\"UPPER_KEY\"],[\"x-lower\",\"LOWER_KEY\"]],\"key\":\"921b60c79bd8c871ef89b897650dd32e492b0b89a548768da22fc9ab370b3935\",\"provider\":\"ss-mcp-mixed-case\",\"scheme\":null,\"sealed_at\":1765790000002,\"server\":\"mixed-case\",\"version\":1,\"write\":\"00000000000000000000000000000003\"}",
+      "plaintext": "{\"LOWER_KEY\":\"test-secret-lower\",\"UPPER_KEY\":\"test-secret-upper\"}",
+      "envelope": {
+        "version": 1,
+        "key": "921b60c79bd8c871ef89b897650dd32e492b0b89a548768da22fc9ab370b3935",
+        "write": "00000000000000000000000000000003",
+        "sealed_at": 1765790000002,
+        "ephemeral": "BPdIoGj-NKPdgZ1uoMGBsxc5xZA2OmM3UZNSKYHDNOT2f8uxB_-SdfDr9RQlpLYeQEQX_AFL7AD_bdA4uEqXgYo",
+        "nonce": "UZU8yIK7rZKeTRu2",
+        "sealed": "jwndhqhIvs3laGuhIlvH5C0SQlTaAcsiT6JM7ATInJXlUPeQ8Xskrksjv28iVftS1v8v_eM2ICp9b_aOmoxiYQ620rLNCWh7CRxG82arhlsJ"
+      }
+    }
+  ],
+  "printable": [
+    {
+      "name": "letters, digits and punctuation",
+      "text": "test-secret_0.9~!",
+      "printable": true
+    },
+    {
+      "name": "the space",
+      "text": "a b",
+      "printable": true
+    },
+    {
+      "name": "letters outside ASCII and a key",
+      "text": "\u00e9\u4e2d\ud83d\udd11",
+      "printable": true
+    },
+    {
+      "name": "NBSP, a separator",
+      "text": "a\u00a0b",
+      "printable": false
+    },
+    {
+      "name": "ZWJ, a format character",
+      "text": "a\u200db",
+      "printable": false
+    },
+    {
+      "name": "a tab, a control",
+      "text": "a\tb",
+      "printable": false
+    },
+    {
+      "name": "a line break",
+      "text": "a\nb",
+      "printable": false
+    },
+    {
+      "name": "the line separator",
+      "text": "a\u2028b",
+      "printable": false
+    },
+    {
+      "name": "DEL",
+      "text": "a\u007fb",
+      "printable": false
+    },
+    {
+      "name": "a C1 control",
+      "text": "a\u0085b",
+      "printable": false
+    },
+    {
+      "name": "an unassigned character",
+      "text": "a\u0378b",
+      "printable": false
+    },
+    {
+      "name": "a private-use character",
+      "text": "a\ue000b",
+      "printable": false
+    },
+    {
+      "name": "the ideographic space",
+      "text": "a\u3000b",
+      "printable": false
+    },
+    {
+      "name": "a byte-order mark",
+      "text": "\ufeffab",
+      "printable": false
+    }
+  ]
+}

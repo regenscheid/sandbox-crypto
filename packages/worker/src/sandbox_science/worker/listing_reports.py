@@ -46,8 +46,10 @@ def create_schema(db: sqlite3.Connection) -> None:
 
 @dataclass(frozen=True, slots=True)
 class KeptListing:
-    """A kept report: what the runtime reported, when the worker took it, and whether it
-    drifted from the project's pin then."""
+    """A kept report: what was reported, with whose client listed it and, for a connector's
+    check, the revision its registration was made under (protocol 29: a report kept by an
+    earlier worker names neither), when the worker took it, and whether it drifted from the
+    project's pin then."""
 
     report: ListingReport
     reported_at: datetime

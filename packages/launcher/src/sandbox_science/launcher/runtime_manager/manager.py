@@ -72,12 +72,16 @@ from sandbox_science.launcher.config import LauncherError, error_text
 from sandbox_science.launcher.direct_mcp import DirectEgress, merged
 from sandbox_science.launcher.infrastructure import InfrastructureRecovery, RecoveryState
 from sandbox_science.launcher.mcp import DEAD_PHASES, OpenShell, SandboxMissingError
+from sandbox_science.launcher.oauth_registrar import MEMORY as OAUTH_MEMORY
+from sandbox_science.launcher.oauth_registrar import OAuthRegistrar
+from sandbox_science.launcher.registrar import Registrar
 from sandbox_science.launcher.runtime_binding import BindingApi, WorkerBinding
 from sandbox_science.launcher.runtime_owner import CreateRolledBackError, Owned
 from sandbox_science.launcher.sandboxes import WorkerApi
 from sandbox_science.launcher.state import private_dir, write_private
 from sandbox_science.policy.openshell import compile_orchestrator
 
+from .auth import AuthSandboxes
 from .cluster import MAX_ITEMS, PAGE, Cluster, KubernetesApi
 from .connectors import (
     DELETE_BOUND,
@@ -90,6 +94,7 @@ from .connectors import (
 )
 from .control import ControlClient, ControlError, Issued, OccupiedError, SupersededError
 from .fence import Reader, compile_egress, worker_reader
+from .fetches import FetchSandboxes
 from .lines import LINE_BYTES, Lines, relay
 from .records import (
     PROVIDER_DIRECTORY,
@@ -345,6 +350,60 @@ class RuntimeManager:
             else None
         )
         """Each connector project's connector sandbox, with ``connectors`` (``connectors``)."""
+        helpers = asyncio.Lock()
+        """Held while a helper sandbox lives: fetch and auth sandboxes share one claim."""
+        self.fetches = (
+            FetchSandboxes(
+                settings, cli=self.cli, control=self.control, api=api, read=read,
+                clock=clock, poll=connector_poll, say=say, lock=helpers,
+            )
+            if settings.fetches is not None and api is not None and read is not None
+            else None
+        )  # fmt: skip
+        """The managed skill sources' fetch sandboxes, with ``fetches`` (``fetches``)."""
+        key = settings.connectors.sealing_key_file if settings.connectors is not None else None
+        self.registrar = (
+            Registrar(
+                key_file=key,
+                cli=self.cli,
+                attachable=settings.connectors.providers,
+                read=self.control.credentials,
+                report=self.control.credential_report,
+                attaching=self.connectors.attaching,
+                reattach=self.connectors.reattach,
+                memory=self.root / "registrar-writes.json",
+                say=say,
+                clock=clock,
+                poll=connector_poll,
+            )
+            if key is not None and self.connectors is not None and settings.connectors
+            else None
+        )
+        """The registrar of the managed servers' credentials, with the sealing key (MC-20)."""
+        auth = (
+            AuthSandboxes(
+                settings, cli=self.cli, api=api, read=read, lock=helpers, clock=clock, say=say
+            )
+            if settings.fetches is not None and api is not None and read is not None
+            else None
+        )
+        self.oauth = (
+            OAuthRegistrar(
+                key_file=key,
+                cli=self.cli,
+                control=self.control,
+                memory=self.root / OAUTH_MEMORY,
+                helpers=auth,
+                sandboxed=True,
+                say=say,
+                clock=clock,
+                poll=connector_poll,
+            )
+            if key is not None and self.connectors is not None and settings.connectors
+            else None
+        )
+        """The registrar of the managed oauth servers' connections, its auth jobs in auth
+        sandboxes (MC-52), with the sealing key and the fetches' helper sandboxes."""
         self.connector_delete_delays = connector_delete_delays
         self.connector_delete_bound = connector_delete_bound
         self._pruning: asyncio.Task[None] | None = None
@@ -495,6 +554,12 @@ class RuntimeManager:
                     )
                 )
             )
+        if self.fetches is not None:
+            tasks.append(asyncio.create_task(self.fetches.keep(self.stopping)))
+        if self.registrar is not None:
+            tasks.append(asyncio.create_task(self.registrar.keep(self.stopping)))
+        if self.oauth is not None:
+            tasks.append(asyncio.create_task(self.oauth.keep(self.stopping)))
         # Beside the serve loop, never its end when it is done; a teardown takes it over.
         self._pruning = (
             asyncio.create_task(self._prune()) if (self.root / "connectors").is_dir() else None

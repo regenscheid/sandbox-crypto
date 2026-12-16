@@ -50,12 +50,16 @@ from sandbox_science.contracts.clock import wait_or_sleep
 
 from . import (
     connectors,
+    fetches,
     instance,
+    managed_file,
     mcp,
     migrate_mcp,
+    oauth_registrar,
     openshell_version,
     orchestrator,
     parts,
+    registrar,
     replacement,
     sandboxes,
     skills,
@@ -342,12 +346,69 @@ async def _watch(
         if owner is not None
         else None
     )
+    fetching = asyncio.ensure_future(fetches.keep(config, layout, supervisor))
+    registering = (
+        asyncio.ensure_future(_registrar(config, layout, owner).keep(supervisor.stop_requested))
+        if owner is not None
+        else None
+    )
+    connecting = (
+        asyncio.ensure_future(_connections(config, layout, owner).keep(supervisor.stop_requested))
+        if owner is not None
+        else None
+    )
     try:
         return await _supervised(config, layout, supervisor, replacing)
     finally:
-        if keeping is not None:
-            keeping.cancel()
-            await asyncio.gather(keeping, return_exceptions=True)
+        for task in (keeping, fetching, registering, connecting):
+            if task is not None:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+
+def _registrar(
+    config: LauncherConfig, layout: Layout, owner: connectors.ConnectorOwner
+) -> registrar.Registrar:
+    """The host's registrar (MC-20): the sealed credentials control holds, put into their
+    providers with the key ``prepare`` made, beside the connectors it owns."""
+    control = registrar.HostControl(
+        f"http://{orchestrator.configured(config).control_listen}",
+        layout.token(parts.FENCE_CALLER),
+    )
+    return registrar.Registrar(
+        key_file=orchestrator.sealing_key_file(layout),
+        cli=mcp.OpenShell(config),
+        attachable=config.mcp_direct.providers if config.mcp_direct is not None else (),
+        read=control.credentials,
+        report=control.report,
+        attaching=owner.attaching,
+        reattach=owner.reattach,
+        memory=registrar.memory_file(orchestrator.sealing_key_file(layout)),
+        say=owner.say,
+    )
+
+
+def _connections(
+    config: LauncherConfig, layout: Layout, owner: connectors.ConnectorOwner
+) -> oauth_registrar.OAuthRegistrar:
+    """The host's registrar of the managed oauth servers' connections (MC-52): its auth
+    jobs' requests made from a process of its own, to ``[mcp_direct] auth_hosts``."""
+    control = registrar.HostControl(
+        f"http://{orchestrator.configured(config).control_listen}",
+        layout.token(parts.FENCE_CALLER),
+    )
+    key = orchestrator.sealing_key_file(layout)
+    return oauth_registrar.OAuthRegistrar(
+        key_file=key,
+        cli=mcp.OpenShell(config),
+        control=control,
+        memory=oauth_registrar.memory_file(key.parent),
+        hosts=frozenset(config.mcp_direct.auth_hosts if config.mcp_direct is not None else ()),
+        private=frozenset(
+            config.mcp_direct.auth_private_hosts if config.mcp_direct is not None else ()
+        ),
+        say=owner.say,
+    )
 
 
 async def _kept(
@@ -466,6 +527,8 @@ async def _start(
     lines, _ = await skills.keep(config, layout, supervisor, update=update, models=False)
     for line in lines:  # a pack that failed is said here, and the rest starts without it
         print(line, flush=True)
+    for line in await managed_file.apply(config, layout, supervisor, harness_env):
+        print(line, flush=True)  # the connectors follow the records as they stand (MC-25)
     made = mcp.recorded(layout)
     if made is not None and await mcp.delete_recorded(config, layout):
         print(f"deleted the retired MCP proxy's sandbox {made[0]} an earlier launcher made")

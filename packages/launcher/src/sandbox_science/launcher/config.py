@@ -25,6 +25,7 @@ static = "web/workspace/dist"
 [skills]
 embedding_model = "embed"   # optional: the gateway's embedding alias
 metadata_model = "main"     # optional: the alias of the import's pass over the catalog
+source_hosts = ["github.com"]   # optional: hosts managed skill sources are fetched from
 
 [skills.packs.crypto]
 git = "https://github.com/OWNER/REPO"   # or archive = "pack.tar.gz"
@@ -78,6 +79,14 @@ from pydantic import (
 )
 
 from sandbox_science.contracts import project_id_label_problem
+from sandbox_science.contracts.managed_connectors import (
+    HeaderName,
+    OperatorProviderName,
+    ProviderKey,
+    Scheme,
+    ServerName,
+)
+from sandbox_science.policy.evaluate import DEFAULT_FLOOR
 
 from .access_provider import PROVIDER
 
@@ -104,6 +113,10 @@ gateway may be an http Service name, ``.svc`` or ``.svc.<domain>``."""
 
 class LauncherError(Exception):
     """What the launcher refuses, with a message for the user."""
+
+
+class ReportRefusedError(LauncherError):
+    """Control refused a report (409): it will not take it however often it is told."""
 
 
 def error_text(exc: BaseException, limit: int = 512) -> str:
@@ -371,6 +384,17 @@ class SkillsConfig(_Strict):
     pass_env: tuple[Variable, ...] = ()
     """Environment variables the import's git gets besides the usual few and the run
     service's ``pass_env``, such as ``SSH_AUTH_SOCK`` for an ssh URL."""
+    source_hosts: tuple[
+        Annotated[str, StringConstraints(pattern=r"^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$")],
+        ...,
+    ] = Field(default=(), max_length=64)
+    """The hosts a managed skill source may be fetched from, with the user's git: the
+    host's helper policy (docs/specs/managed-connectors-and-skills.md, MC-35); ``up`` is
+    its approval. None by default: every managed source waits for its host."""
+    pass_budget: Annotated[int, Field(strict=True, ge=1, le=100_000_000)] = 100_000
+    """Tokens a managed fetch's import pass may take by its estimate (MC-39): the owner
+    accepted 100,000, near which its own crypto packs sit (about 93,000); a pack past it is
+    imported without derived metadata."""
 
     @field_validator("packs")
     @classmethod
@@ -553,18 +577,37 @@ RETIRED_PROXY = (
 """Why a config with ``[mcp_proxy]`` is refused, and what replaces it."""
 
 
+def _auth_host(host: str) -> str:
+    """An auth host as the floor admits it: a name, not an IP address, and none the floor
+    denies (loopback, metadata, the platform's own names, MC-13)."""
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        raise ValueError(f"{host}: an auth host is a name, not an IP address")
+    if (why := DEFAULT_FLOOR.check_host(host)) is not None:
+        raise ValueError(f"{host}: the floor denies it ({why})")
+    return host
+
+
 class McpDirectServer(_Strict):
     """A server the projects' connector sandboxes reach (D98,
     docs/specs/connector-sandboxes.md)."""
 
     url: str | None = Field(default=None, pattern=r"^https?://[\x21-\x7e]{1,2040}$")
     """Its URL: by default the project policy's, which it must equal when given."""
-    credentials: dict[
-        Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9!#$%&'*+.^_`|~-]{1,128}$")],
-        Annotated[str, StringConstraints(pattern=r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")],
-    ] = Field(default_factory=dict[str, str], max_length=16)
+    credentials: dict[HeaderName, ProviderKey] = Field(
+        default_factory=dict[str, str], max_length=16
+    )
     """Each credential header, and the environment variable in a connector sandbox that
-    holds its OpenShell placeholder: the provider's, never a value."""
+    holds its OpenShell placeholder: the provider's, never a value. Both as the managed
+    records and the policy take them (``contracts.managed_connectors``), since ``up`` makes
+    records of them."""
+    scheme: Scheme | None = None
+    """A bearer server's scheme, which its connector sends before the placeholder, as
+    ``<scheme> <placeholder>`` (docs/specs/managed-connectors-and-skills.md, MC-24): a
+    managed record's, which the owners take."""
     projects: tuple[Identifier, ...] | None = Field(default=None, min_length=1)
     """The connector projects this server is for, a narrowing of ``[mcp_direct] projects``;
     by default every one."""
@@ -580,7 +623,7 @@ class McpDirectConfig(_Strict):
     it to that revision. Needs ``[orchestrator]``.
     """
 
-    servers: dict[Identifier, McpDirectServer] = Field(min_length=1, max_length=64)
+    servers: dict[ServerName, McpDirectServer] = Field(min_length=1, max_length=64)
     """The MCP servers whose tools the agents get, each project's under its own policy."""
     projects: tuple[Identifier, ...] | None = Field(default=None, min_length=1)
     """The projects that get connector sandboxes, each a project of ``[[projects]]``."""
@@ -588,10 +631,11 @@ class McpDirectConfig(_Strict):
     """The one project of an older configuration, read as ``projects = [project]``."""
     max_connectors: int = Field(default=DEFAULT_CONNECTORS, ge=1, le=MAX_CONNECTORS)
     """At most this many projects get connector sandboxes (CS-1)."""
-    providers: tuple[Identifier, ...] = Field(default=(), max_length=16)
+    providers: tuple[OperatorProviderName, ...] = Field(default=(), max_length=16)
     """The OpenShell providers with the servers' credentials, each attached to the connector
     sandboxes whose endpoints bind it: their processes hold its placeholders, never the
-    values."""
+    values. None is named ``ss-mcp-…``, the registrar's own, so that no server's credential
+    is written into one of these by its name."""
     about: dict[
         IndexKey, Annotated[str, StringConstraints(max_length=200), AfterValidator(_said)]
     ] = Field(default_factory=dict[str, str])
@@ -609,11 +653,31 @@ class McpDirectConfig(_Strict):
     provider_profile: ConfigPath | None = None
     """The provider's OpenShell profile, ``examples/openshell/profiles/cloudflare-access
     .yaml``, imported when the gateway has none yet; needed with ``provider_env_file``."""
+    auth_hosts: tuple[
+        Annotated[
+            str,
+            StringConstraints(pattern=r"^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$"),
+            AfterValidator(_auth_host),
+        ],
+        ...,
+    ] = Field(default=(), max_length=64)
+    """The hosts a managed ``oauth`` server's discovery, registration, token and revocation
+    requests may reach, over HTTPS on port 443, from the launcher's own process: the host's
+    helper policy for them (docs/specs/managed-connectors-and-skills.md, MC-35, MC-52);
+    ``up`` is its approval. None by default: every connection waits for its hosts. Each is
+    a name the floor admits (no IP address, owner or platform name), and its addresses are
+    checked at each request: one that resolves to an address that is not public is refused
+    unless ``auth_private_hosts`` lists it."""
+    auth_private_hosts: tuple[str, ...] = Field(default=(), max_length=64)
+    """The auth hosts that may resolve to addresses that are not public (an authorization
+    server on the operator's own network): each one of ``auth_hosts``. None by default."""
 
     @model_validator(mode="after")
     def _registered(self) -> Self:
         if self.project is not None and self.projects is not None:
             raise ValueError("mcp_direct names its projects in projects: leave project out")
+        if stray := sorted(set(self.auth_private_hosts) - set(self.auth_hosts)):
+            raise ValueError(f"auth_private_hosts names hosts auth_hosts does not: {stray}")
         if self.projects is not None and len(set(self.projects)) != len(self.projects):
             raise ValueError("mcp_direct.projects lists a project once")
         for name, server in self.servers.items():

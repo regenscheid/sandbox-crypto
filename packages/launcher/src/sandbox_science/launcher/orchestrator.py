@@ -23,7 +23,7 @@ from sandbox_science.policy.openshell import (
     compile_orchestrator,
 )
 
-from . import mcp, parts, runtime_owner, sandboxes
+from . import mcp, parts, registrar, runtime_owner, sandboxes
 from .config import (
     LauncherConfig,
     LauncherError,
@@ -183,35 +183,44 @@ def checks(node: str, build: Path) -> dict[str, str]:
 
 
 def connector_access(config: LauncherConfig, layout: Layout) -> dict[str, Any] | None:
-    """``control.json``'s ``connectors`` (CS-23): the deployment's servers and what the
-    index says of them, control's connector listener, each connector project's
-    registration file, which the connector owner writes, and its own servers, which its
-    runs are offered while its connector is not registered (CS-34), and the canaries'
-    interval."""
+    """``control.json``'s ``connectors`` (CS-23): control's connector listener, the directory
+    of each project's registration, which the connector owner writes, the operator's bound
+    on connector projects and the canaries' interval. The servers, what the index says of
+    them and the connector projects are the managed records' (MC-26), which ``up`` writes
+    from ``[mcp_direct]`` as the file ``launcher``."""
     spec = config.mcp_direct
     if spec is None:
         return None
     access: dict[str, Any] = {
         "listen": configured(config).connector_listen,
-        "servers": list(spec.servers),
-        "about": spec.about,
-        "index": spec.index,
-        "projects": {
-            project: {
-                "registration_file": str(
-                    layout.root / "connectors" / project / "registration.json"
-                ),
-                "servers": [
-                    name for name in spec.servers if name in config.connector_servers(project)
-                ],
-            }
-            for project in config.connector_projects()
-        },
+        "directory": str(layout.root / "connectors"),
+        "max": spec.max_connectors,
     }
     if config.canaries.enabled:
         # Each project's canaries, through its own connector (CS-19).
         access["canaries"] = {"interval": config.canaries.interval}
     return access
+
+
+def sealing_key_file(layout: Layout) -> Path:
+    """The registrar's private key on a host (MC-19): the launcher's alone, mode 600 in a
+    directory of mode 700 under its state directory."""
+    return private_dir(layout.root / "sealing") / "registrar.json"
+
+
+def approval_commands(config: LauncherConfig, layout: Layout) -> dict[str, str]:
+    """``control.json``'s ``approval_commands`` (MC-16): how the operator approves a policy
+    entry on this host, and where the pool ceiling and the bound on connector projects are."""
+    worker = parts.commands(config) / parts.WORKER
+    environments = config.openshell.environments
+    return {
+        "policy": f"{worker} policy add --settings {layout.worker_settings} --project "
+        "{project} {project}.yaml",
+        "ceiling": f"the pool ceiling, {environments.ceiling}, then sandbox-science up",
+        "max": "[mcp_direct] max_connectors in the launcher's config, then sandbox-science up",
+        "provider": "[mcp_direct] providers in the launcher's config, the providers the "
+        "connectors may attach, then sandbox-science up",
+    }
 
 
 def prepare(config: LauncherConfig, layout: Layout) -> tuple[Path, Path]:
@@ -262,6 +271,11 @@ def prepare(config: LauncherConfig, layout: Layout) -> tuple[Path, Path]:
         fence = directory / "launcher-fence.sha256"
         write_private(fence, ensure_token(layout.token(parts.FENCE_CALLER)) + "\n")
         host["fence_token_sha256_file"] = str(fence)
+        host["approval_commands"] = approval_commands(config, layout)
+        # The registrar's key pair, made once (MC-19): control gets its public half, the
+        # only half this process reads.
+        made = registrar.make_key(sealing_key_file(layout), f"host-{secrets.token_hex(8)}")
+        host["sealing"] = made.model_dump(mode="json")
     aliases = tuple(
         dict.fromkeys(
             alias

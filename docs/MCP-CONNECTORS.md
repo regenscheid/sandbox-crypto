@@ -1,6 +1,6 @@
 # MCP connectors and authentication
 
-Confirmed: D64, D66 and D98, which retired D67's MCP proxy on 2026-10-26 (the owner). **The agent's MCP calls are made by the agent runtime's own client, from its sandbox, and decided by OpenShell's native `protocol: mcp` rules and the policy middleware** ([the direct path](#the-direct-path), [prototype](specs/mcp-middleware-prototype.md)). The babbage lab against the owner's portal, with the production wiring, passed proofs 1 to 4 live; proof 5 (binary results) is covered by tests, since none of the portal's servers returns an inline binary. Research code has no MCP access. The MCP proxy, its package and its image are deleted; `[mcp_proxy]` is refused, and `sandbox-science migrate-mcp-config` rewrites it ([migrating](#migrating-from-mcp_proxy)). What the proxy alone did is kept or listed as a loss ([below](#what-the-proxy-did-that-the-direct-path-does-not)). Tools are classified by effect, with hints for unmentioned tools and a drift test (D96, built: [classification files](#classification-files)); grants are per class, server and project under admin ceilings (D97); and MCP lockdown is `declared` or `locked` per project (D95, built). See the [decisions](DECISIONS.md). The connector auth service is not built, and the OAuth design below predates the retirement: it was written for the proxy. The text below describes the connectors as built in Kubernetes, which serve one project; a proposed amendment of D98, not decided, gives every project its connectors through a connector sandbox of its own ([connectors for every project](#connectors-for-every-project-proposed)), which the host launcher builds (lane C4): on a host, each project's calls leave from its own connector sandbox, and the agent runtime's sandbox makes none. The Kubernetes runtime manager builds them too, off by default ([`[connectors]`](KUBERNETES-BUNDLE.md#connector-sandboxes-opt-in)), not yet run on a cluster.
+Confirmed: D64, D66 and D98, which retired D67's MCP proxy on 2026-10-26 (the owner). **The agent's MCP calls are made by the agent runtime's own client, from its sandbox, and decided by OpenShell's native `protocol: mcp` rules and the policy middleware** ([the direct path](#the-direct-path), [prototype](specs/mcp-middleware-prototype.md)). The babbage lab against the owner's portal, with the production wiring, passed proofs 1 to 4 live; proof 5 (binary results) is covered by tests, since none of the portal's servers returns an inline binary. Research code has no MCP access. The MCP proxy, its package and its image are deleted; `[mcp_proxy]` is refused, and `sandbox-science migrate-mcp-config` rewrites it ([migrating](#migrating-from-mcp_proxy)). What the proxy alone did is kept or listed as a loss ([below](#what-the-proxy-did-that-the-direct-path-does-not)). Tools are classified by effect, with hints for unmentioned tools and a drift test (D96, built: [classification files](#classification-files)); grants are per class, server and project under admin ceilings (D97); and MCP lockdown is `declared` or `locked` per project (D95, built). See the [decisions](DECISIONS.md). The connector auth service is built for managed `oauth` servers on connector sandboxes ([managed connectors, M7](specs/managed-connectors-and-skills.md#m7-as-built)), the registrar refreshing with the refresh token sealed in control and revoking the grant at a disconnect; the OAuth design below predates the retirement, was written for the proxy, and is superseded by MC-51 to MC-60. The text below describes the connectors as built in Kubernetes, which serve one project; a proposed amendment of D98, not decided, gives every project its connectors through a connector sandbox of its own ([connectors for every project](#connectors-for-every-project-proposed)), which the host launcher builds (lane C4): on a host, each project's calls leave from its own connector sandbox, and the agent runtime's sandbox makes none. The Kubernetes runtime manager builds them too, off by default ([`[connectors]`](KUBERNETES-BUNDLE.md#connector-sandboxes-opt-in)), not yet run on a cluster.
 
 - crypto-research-mcp is the phase 1 connector; others are added later.
 - MCP services authenticate mainly with OAuth.
@@ -9,7 +9,7 @@ Confirmed: D64, D66 and D98, which retired D67's MCP proxy on 2026-10-26 (the ow
 
 **crypto-research-mcp uses a Cloudflare Access service token, not OAuth** (agreed by the owner, 2026-10-14). It is a `headers` server: its two header values reference two credentials of one OpenShell provider, which the owner creates. No secret passes through an agent, the harness or this repository ([below](#crypto-research-mcp-a-cloudflare-access-service-token)). The server is at `https://research-mcp-api.npages.org/mcp`, and the service token alone is enough: no OAuth bearer is needed behind Access ([checked on 2026-10-14](#what-the-server-offers)). The connector auth service and the OAuth flow stay the design for later OAuth servers, off M2's path.
 
-Sources: the [MCP authorization specification, 2025-11-25](https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/docs/specification/2025-11-25/basic/authorization.mdx) and the OpenShell v0.1.12 [providers](https://github.com/ai-openshell/openshell/blob/v0.1.12/docs/how-it-works/providers/overview.mdx) and [profiles](https://github.com/ai-openshell/openshell/blob/v0.1.12/docs/how-it-works/providers/profiles.mdx) documentation. The direct path was run on babbage against the owner's portal on 2026-10-26 ([prototype](specs/mcp-middleware-prototype.md#recommendation)); the MCP proxy before it in labs 2, 13, 15, 17 and 39 ([lab 39](../.agents/docs/agent-reports/babbage-openshell-lab-39-2026-10-15.md)). The connector auth service, the OAuth flow and the checks for the spike below are not built or tested.
+Sources: the [MCP authorization specification, 2025-11-25](https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/docs/specification/2025-11-25/basic/authorization.mdx) and the OpenShell v0.1.12 [providers](https://github.com/ai-openshell/openshell/blob/v0.1.12/docs/how-it-works/providers/overview.mdx) and [profiles](https://github.com/ai-openshell/openshell/blob/v0.1.12/docs/how-it-works/providers/profiles.mdx) documentation. The direct path was run on babbage against the owner's portal on 2026-10-26 ([prototype](specs/mcp-middleware-prototype.md#recommendation)); the MCP proxy before it in labs 2, 13, 15, 17 and 39 ([lab 39](../.agents/docs/agent-reports/babbage-openshell-lab-39-2026-10-15.md)). The connector auth service and its OAuth flow are built and tested against fakes (lane M7), not yet against a real authorization server or OpenShell (lane M8).
 
 ## Goals
 
@@ -76,7 +76,7 @@ The policy middleware's settings need `mcp_listings = true`. `scripts/personal_u
 
 ### The harness's client
 
-Agents use connectors through the harness (`orchestrator/connectors.py`, D-08): the confined runtime's host keeps a run's connectors (the index, the loads, the gates, the waits and the records), and the agent runtime's own client makes every request ([the direct path](#the-direct-path)). Main and delegated runs get them alike, through one client per harness (DA-3): a child's tools are listed, indexed and loaded as its root's, under the same policy, and a delegated check is offered only the tools classed `read`, by the classes the host gives each listed tool (below). A task's brief may narrow its connectors to some of its parent's (`connectors`: servers, servers behind a portal, tools or name patterns), never more: the child lists only the servers it names and is offered only the tools every narrowing above it admits, and loading another is `not_permitted_for_role` ([DA-6](specs/delegated-agents.md)). The control service takes them from `control.json`'s `direct` (the project, the servers, `about` and `index`), which a Kubernetes site writes from `[mcp_direct]`, or on a host from its `connectors` (the servers, `about`, `index` and each connector project's registration file), which the launcher writes, and each request then goes to the attempt's project's connector sandbox; the host-side `sandbox-science-harness run` and `serve` have no connectors since the MCP proxy, which they called, retired.
+Agents use connectors through the harness (`orchestrator/connectors.py`, D-08): the confined runtime's host keeps a run's connectors (the index, the loads, the gates, the waits and the records), and the agent runtime's own client makes every request ([the direct path](#the-direct-path)). Main and delegated runs get them alike, through one client per harness (DA-3): a child's tools are listed, indexed and loaded as its root's, under the same policy, and a delegated check is offered only the tools classed `read`, by the classes the host gives each listed tool (below). A task's brief may narrow its connectors to some of its parent's (`connectors`: servers, servers behind a portal, tools or name patterns), never more: the child lists only the servers it names and is offered only the tools every narrowing above it admits, and loading another is `not_permitted_for_role` ([DA-6](specs/delegated-agents.md)). The control service takes them from `control.json`'s `direct` (the project, the servers, `about` and `index`), which a Kubernetes site writes from `[mcp_direct]`, or, on connector sandboxes, from the managed records in its store (the servers, what the index says of them and each connector project's servers, [managed records](#managed-records-lanes-m1-to-m3)), with each project's registration under `control.json`'s `connectors.directory`, and each request then goes to the attempt's project's connector sandbox; the host-side `sandbox-science-harness run` and `serve` have no connectors since the MCP proxy, which they called, retired.
 
 - **One project.** The policy middleware applies one project's policy and approvals to the runtime sandbox's calls (its binding), so only runs of that project get the servers' tools. A run of another project is offered no `mcp_tools`, and says so where a skill would otherwise send it to a tool it lacks (`harness.withheld`): its system message has a section after the project memory, `sandbox-no-connectors-1` for a main run and `sandbox-delegated-no-connectors-1` for a delegated one, which its record pins, saying the project has no connector tools and to tell the user (a delegated run: its parent) before using another route to a paper or a source; its `started` event and its record's `summaries.connectors` say `{"offered": false, "reason": "other_project"}`; and the operator's log names the project the connectors serve, which neither the model nor the run's records do. A `delegate` brief there that names `connectors` is refused (`invalid_request`, `no_connectors`), saying the project has no connector tools, without naming the deployment's servers. The workspace's connectors view for such a project lists no service and says that none is configured for it, so its runs are offered none, without naming the project the connectors serve. A deployment with no connectors at all adds none of this: the literature-search skill says connectors come only when the project configures them. A [proposed design](#connectors-for-every-project-proposed) lifts the limit: every project's runs get the servers' tools, each project's through a connector sandbox of its own. It is built on a host, where a run of a project `[mcp_direct] projects` does not name says `not_configured` instead, and one whose policy leaves every server out says `policy`, with the same notices.
 - **Listing.** At a run's start, the harness lists each server's tools through the runtime's client, within 15 s a server, under the names the server lists. crypto-research-mcp lists 72 tools by bare names, such as `e-print-mcp_search_eprint` (lab 39, 2026-10-15). It shows only the tools the compiled native rules admit. A name a run's records cannot hold (a letter or digit, then letters, digits, `_` and `-`, at most 64), or one the harness gives a tool of its own, whether the run has it or not (`python`, `restart_kernel`, `admit_hosts`, `document_reply`, `plan_read`, …), is left out and logged, and takes no place in the server's count. A name two configured servers list is neither's, whichever was listed first, so one server cannot stand in for another's tool; the run's record names it. A server that offers no tools is logged as offering none, "none listed, or the policy denies all (check tool_prefix)", since a wrong `tool_prefix` leaves every tool denied. A server offers at most 128 tools, and a run at most 256, with at most 512 KiB of descriptions and schemas. A listing that fails at once is tried again twice, a second and then two seconds later; one with no answer in 15 s is not. A server whose listing still failed is unavailable, not empty (lab 41, B4: one failed listing left a run without connectors, and nothing said so): `mcp_tools` is offered all the same, its index names the server as unavailable with the reason, and the first `mcp_tools` call, with or without arguments, lists it once more, so that its tools join the index from the next turn and can be loaded by name at once; while it stays unavailable, the call's answer says so (`unavailable`), and that its tools are unavailable in this run, not missing. The run's record keeps the servers that stayed unavailable (`summaries.connectors.unavailable`, with the reason) and those a later listing reached (`relisted`), and the run's `started` event names the unavailable ones, which the chat shows. The run goes on either way.
@@ -110,7 +110,7 @@ credentials = { "CF-Access-Client-Id" = "CF_ACCESS_CLIENT_ID", "CF-Access-Client
 "crypto-research-mcp/e-print-mcp" = "IACR ePrint papers: search, records, full text and PDFs"
 ```
 
-A server's `url` may be left out: it is the project policy's, and a given one must equal it. The policy middleware's settings need `mcp_listings = true`. On `up`, the launcher registers the provider from `provider_env_file` by its path when the gateway lacks it, or with `--refresh-provider` ([below](#crypto-research-mcp-a-cloudflare-access-service-token)), before it makes any sandbox, and refuses to start without each of `providers`. Then, on a host, it gives each project its [connector sandbox](#as-built-on-a-host), control the connectors' access (`control.json`'s `connectors`: the servers, `about`, `index` and each project's registration file) and the digest of the workspace's token for the availability check and control's status, and the workspace the servers' names and purposes and the control service's address with that token, but no project: control's status says which servers each project gets ([as built on a host](#as-built-on-a-host)). The direct path, which the launcher took until lane C4 and a Kubernetes deployment's runtime manager takes for its one project without `[connectors]` ([bundle](KUBERNETES-BUNDLE.md#the-direct-mcp-path-opt-in)), gives the agent runtime's own sandbox the egress instead. The owner of the runtime's sandbox:
+A server's `url` may be left out: it is the project policy's, and a given one must equal it. The policy middleware's settings need `mcp_listings = true`. On `up`, the launcher registers the provider from `provider_env_file` by its path when the gateway lacks it, or with `--refresh-provider` ([below](#crypto-research-mcp-a-cloudflare-access-service-token)), before it makes any sandbox, and refuses to start without each of `providers`. Then, on a host, it gives each connector project of the managed records its [connector sandbox](#as-built-on-a-host), control the connectors' access (`control.json`'s `connectors`: the listener, the directory of each project's registration and `max`; the servers and projects are the [managed records](#managed-records-lanes-m1-to-m3) `up` applies) and the digest of the workspace's token for the availability check and control's status, and the workspace the servers' names and purposes and the control service's address with that token, but no project: control's status says which servers each project gets ([as built on a host](#as-built-on-a-host)). The direct path, which the launcher took until lane C4 and a Kubernetes deployment's runtime manager takes for its one project without `[connectors]` ([bundle](KUBERNETES-BUNDLE.md#the-direct-mcp-path-opt-in)), gives the agent runtime's own sandbox the egress instead. The owner of the runtime's sandbox:
 
 1. has the provider registered, as above;
 2. compiles the agent runtime sandbox's egress for the project's policy, pool ceiling and targets (`launcher.direct_mcp`, `compile_agent_mcp`): one inspected `protocol: mcp` endpoint per configured server, whose native rules allow and deny its tools by name, bound to its provider's credentials and admitting only the runtime's interpreter, and the policy middleware (the targets file's registration) for those hosts, with the project and the caller `agent-runtime`; it merges them beside the sandbox's platform services, and refuses a server the policy does not declare, the floor or ceiling rule out, or whose URL differs;
@@ -140,7 +140,7 @@ In a Kubernetes deployment the site generator writes control's canaries (`[mcp_d
 
 ### Not built yet
 
-- The connector auth service: OAuth with DCR, refresh, the upstream-worker swap for external refresh, and `403 insufficient_scope` as an escalation. Until then an `oauth` server works only with a token put into its provider by hand, and the direct path's `credentials` name a header whose variable holds the placeholder alone, so a `Bearer <placeholder>` header needs a provider that injects it. crypto-research-mcp does not need it.
+- OAuth with pre-registered clients or client ID metadata documents, and connections per person or per project: the connector auth service connects a managed `oauth` server with dynamic client registration only, one connection for the deployment ([M7 as built](specs/managed-connectors-and-skills.md#m7-as-built)). The direct path's `credentials` name a header whose variable holds the placeholder alone; a managed `bearer` server with a `scheme` sends `<scheme> <placeholder>` (M3), and a connected `oauth` one `Bearer <placeholder>` (M7). crypto-research-mcp needs neither.
 - Rate limits per project and server. Cost control belongs to the MCP services; a project-side control is a low-priority backlog item.
 - MCP 2026-07-28, which the policy library knows: it has no sessions, carries metadata in every request, mirrors names in `Mcp-Method` and `Mcp-Name` headers and embeds server requests in results.
 - Passing server notifications (progress, logging, list changes) to callers, and resuming interrupted event streams.
@@ -155,7 +155,7 @@ Every project of a deployment gets the deployment's MCP servers, each project un
 - **A connector sandbox** runs the MCP client side only: the direct client (`mcp_direct.DirectClient`), one for each relayed attempt, and the canaries' and checks' listings. Its policy is compiled for its project at each creation: an inspected `protocol: mcp` endpoint for each server, with the native rules of the project's policy revision in force and its classification revisions in force; the policy middleware for those hosts, with the project and the caller `agent-runtime` in its config; control's connector listener; nothing else. It is labelled with its project, bound to the project's revision through the worker (the bind names the revision its fence was compiled from), and holds the providers its endpoints bind: their placeholders live there and nowhere else. Its settings, its token and, in Kubernetes, control's CA are uploaded into its sandbox at every attach; in Kubernetes they live in `/tmp/connector` (mode 700) in the container, which does not outlive it, since the sandbox mounts one of its project's two ready-made anchor claims read-only at `/sandbox/.anchor`, so OpenShell makes it no workspace claim of its own and `/sandbox` stays the image's, which the sandbox's user cannot write ([bundle](KUBERNETES-BUNDLE.md#connector-sandboxes-opt-in)). The runtime's sandbox has no MCP endpoint, middleware, provider, project label or binding.
 - **How a call reaches its project's sandbox.** The host's toolbox admits a call as now. Control, which holds each attempt's durable record, sends the request (`mcp_request`) on the channel of the attempt's project's connector, which connected to control's connector listener with that project's token. The runtime never names a project, cannot reach a connector sandbox (it listens nowhere) or the connector listener (the runtime's policy does not admit it), and holds no connector token or placeholder. A connector's callbacks (`confirm_request`, `report_mcp_listing`, `publish_mcp_binary`) name a relay the host gave it, and are taken only for that relay's attempt. So a call of project A is decided under A's policy, with A's placeholders, and recorded as A's, whatever a compromised runtime does ([trust](specs/connector-sandboxes.md#trust)).
 - **Per project, as now:** native rules, the middleware's holds and approvals (keyed by project, caller and call, so a replaced connector keeps them), listings without denied tools, classification revisions, drift pins, grants and the servers a user turned off. Canaries run per project and server, each through its project's connector (`mcp_canaries` gains `project`). The workspace shows each project its own services, each served, not in its policy, or with its connector unavailable, with its connector's connection, and the user's check names the project and lists through its connector.
-- **Configuration.** Each project `[mcp_direct] projects` names gets every `[mcp_direct.servers]` server its policy declares, and `[mcp_direct.servers.NAME] projects` narrows a server to some of them; a server a project's policy does not declare, or whose fence would admit no tool, is left out for that project alone, with a warning; a project left with none has no connector sandbox, and its runs get the no-connectors notice. Nothing widens silently: `[mcp_direct] project` is read as `projects = [project]`, and a configuration naming neither keeps its one project, or is refused with several, naming `projects`. At most `max_connectors` projects (8 by default) get connector sandboxes:
+- **Configuration.** Each project `[mcp_direct] projects` names gets every `[mcp_direct.servers]` server its policy declares, and `[mcp_direct.servers.NAME] projects` narrows a server to some of them; a server a project's policy does not declare, or whose fence would admit no tool, is left out for that project alone, with a warning; a project left with none has no connector sandbox, and its runs get the no-connectors notice. Nothing widens silently: `[mcp_direct] project` is read as `projects = [project]`, and a configuration naming neither keeps its one project, or is refused with several, naming `projects`. At most `max_connectors` projects (8 by default) get connector sandboxes. With the managed records these keys are the records the file `launcher` (or `site`) makes, and the app, the CLI or another file may add to them ([managed records](#managed-records-lanes-m1-to-m3)):
 
   ```toml
   [mcp_direct]
@@ -186,7 +186,191 @@ With `[mcp_direct]`, `sandbox-science up` gives each project of `[mcp_direct] pr
 - **Its recovery.** A connector whose process ends is attached again while its sandbox is Ready and it is current, with a new token, and one whose sandbox is gone, or that was made from inputs no longer wanted, is replaced, fenced first, ten attempts at most until it has run for a minute, whatever `recover_infrastructure` says, since it holds no state; the journal is `connectors/<project>/infrastructure-recovery.json`, and each `up`, and each new set of inputs, starts the bound anew. Each attempt reads the project's fence inputs first: while the worker, or the gateway, does not answer, nothing is attached under inputs nothing confirmed, no attempt is spent, and the log says so once. A recovery that gives up says so, in a line saying its replacement stopped after 10 attempts, and why. One that never started ("did not start" at `up`) is made again by its recovery, and by the poll only once for each new set of revisions, which may mend it; until it runs, control takes it as a connector that is down, whether or not its start got as far as registering its token (a project with no registration is one whose connector is down): the project's runs are offered its own servers, which `control.json` names for each project as the config does, wait for it, see those servers `connector_unavailable`, and list them once it connects. A failure of one project's connector, an unexpected one included, is said, and leaves another project's connector, its poll and recovery, the runtime and `up` alone; so does a record of one project that cannot be confirmed (an ID missing, or another sandbox under its name): that project's connector is blocked, `up` says so and why, and the others start.
 - **Its end.** The stop of `up` stops each connector's process, deletes its sandbox by its identity and unbinds it, and removes its registration and token. `status` shows each project's connector: `running in ss-conn-…`, `recovering in ss-conn-…, attempt n/10: why` (while an attempt is under way or the last one failed; one that succeeded shows as running, though the bound counts it until the connector has run a minute), `waiting: why` (while its recovery waits, spending no attempt, for the worker or the gateway to answer, or for a policy revision in force, as for a project named before its policy has one), `blocked: why` or `blocked after 10 attempts: why`, `not running`, `no connector: its policy revision does not compile: why`, or `no connector: its policy leaves every server out`; after a launcher that was killed it says which sandboxes may be left and which are blocked. `down` then deletes them, keeping a blocked project's sandbox until its record can be confirmed, and `up` deletes what an earlier launcher left before it makes its own.
 - **The upgrade** from the direct path: the next `up` deletes and unbinds the recorded runtime sandbox, which held the provider and the MCP egress, as at any start, and makes the connectors; an older `[mcp_direct] project` is read as `projects = [project]`, and `up` says so.
-- **The workspace** is given every `[mcp_direct.servers]` server with its purpose and control's address with the workspace's check token (`--mcp-service`, `--mcp-check`), and no project. Each project's Connectors page lists the servers control's status names for it (`GET /mcp-status`), each served, not in its policy (its revision in force, the floor or the pool ceiling leaves it out) or with its connector unavailable since when, the time control said so, and the project's connector: connected since when, or not, and the superseded connections still draining, with their requests in flight; its canaries are its own, and its check lists through its connector, naming the project. A project the status names no server for has no connector and lists none, and one whose policy leaves every server out has none either, its servers listed out of its policy; a project whose connector is down, not connected or not registered at control (as while its owner fences it), lists its servers unavailable since when, and its check goes to control, which answers for it. While control cannot be asked, the page lists no server and says why; it reads control's status again every 30 s while shown, and marks it stale when it could not ([workspace](WORKSPACE.md), [spec](specs/connector-sandboxes.md), CS-20). The connector sandboxes reach `main`, and so the owner's instance, only after the lab on real OpenShell passes ([spec](specs/connector-sandboxes.md#delivery-and-tests)).
+- **The workspace** is given every `[mcp_direct.servers]` server with its purpose and control's address with the workspace's check token (`--mcp-service`, `--mcp-check`), and no project; on connector sandboxes it reads the servers and their purposes from the managed records in the store, the launcher's naming only those the records lack (MC-26). Each project's Connectors page lists the servers control's status names for it (`GET /mcp-status`), each served, not in its policy (its revision in force, the floor or the pool ceiling leaves it out, or the records hold it back: control's status gives the reason, [below](#managed-records-lanes-m1-to-m3), which the page does not show yet) or with its connector unavailable since when, the time control said so, and the project's connector: connected since when, or not, and the superseded connections still draining, with their requests in flight; its canaries are its own, and its check lists through its connector, naming the project. A project the status names no server for has no connector and lists none, and one whose policy leaves every server out has none either, its servers listed out of its policy; a project whose connector is down, not connected or not registered at control (as while its owner fences it), lists its servers unavailable since when, and its check goes to control, which answers for it. While control cannot be asked, the page lists no server and says why; it reads control's status again every 30 s while shown, and marks it stale when it could not ([workspace](WORKSPACE.md), [spec](specs/connector-sandboxes.md), CS-20). The connector sandboxes reach `main`, and so the owner's instance, only after the lab on real OpenShell passes ([spec](specs/connector-sandboxes.md#delivery-and-tests)).
+
+### Managed records (lanes M1 to M3)
+
+The servers, the connector projects with their servers, the servers' credentials and the
+skill sources are **managed records** in the control store, which the app, the operator's
+CLI and a declarative file change alike ([managed connectors and
+skills](specs/managed-connectors-and-skills.md), [M1 as
+built](specs/managed-connectors-and-skills.md#m1-as-built), [M2 as
+built](specs/managed-connectors-and-skills.md#m2-as-built), [M3 as
+built](specs/managed-connectors-and-skills.md#m3-as-built)). On connector sandboxes the
+owners and control follow them, in place of `[mcp_direct]`, which is the first file's:
+
+- `up` writes the config's `[mcp_direct]` and `[skills.packs]` as the file `launcher`
+  (`<state_dir>/launcher-managed.toml`) and applies it (`sandbox-science-harness managed
+  apply`): each server with credential headers names the config's one provider and has an
+  `external` credential, the one `provider_env_file` or the operator registers; one whose
+  entry in the worker's policy (`[worker] policy`) is a `bearer` one, with one credential
+  header, is a `bearer` record, the others `headers` ones. A refusal is printed as an
+  error, and `up` goes on with the records as they were: the connectors follow them, so a
+  connector project the config names and the records do not gets no connector. At the
+  first `up` of this version, a refusal leaves the records naming none of the config's
+  connector projects, and every connector goes at the first poll. The file is checked as
+  it is made against what the records take (`contracts.managed_connectors`, the one place
+  their patterns are kept, which the config's schema takes too): a server they could not
+  take, such as one with two credential headers that differ only in case, is named with
+  the rule it breaks, and `up` writes and applies no file, says so, and starts; `site`
+  renders nothing.
+- **Which projects and servers.** A connector project is one of the deployment's projects
+  (`[[projects]]`, control's `projects`); a record naming another is left out, and control
+  logs it (MC-27). Until control has read the records since its start it gives none: the
+  owners' route answers 503 and runs are offered no connector (`records_unread`); a read
+  that fails later keeps the last one, and says so in control's log at error. A stored
+  record that no longer reads as its kind (a body or a name an earlier version's looser
+  checks let in) is held back alone: `managed list` and `show` give it in the state
+  `unreadable`, control logs it at error with its kind and name, its status says
+  `invalid_record` for the server in each project it is assigned to (an assignment that
+  no longer reads, for its own project alone), and every other server is served. The
+  operator repairs it: `managed show`, `server disable`, `restore`
+  and `remove`, `unassign`, `credential withdraw` and `detach` act on it by its stored
+  name, a `server change` writes a sound body over one whose name still reads, and a
+  file's next apply writes its own record over it. Its servers are those assigned to it, active and not held back by the
+  records: a disabled server is unassigned from every project, and a `headers` or `bearer`
+  server with no credential applied or the operator's, or an `oauth` one not connected, is
+  given to no owner. Control reads the records at each run's start, each status and each
+  token issue (`ConnectorAccess`, `ManagedSource`, at most once a second); a run is offered
+  the servers its project's registration serves that the records still assign. The index's
+  purposes and one-by-one listings are the servers' `about`, `index` and `behind`.
+- **The owners' poll.** The host launcher reads the records from control at each
+  `FENCE_POLL` (`GET /managed/connectors`, with its fence token) and the Kubernetes runtime
+  manager on control's manager listener with its token; a read that fails changes nothing.
+  A project's servers, with their URLs, headers and providers, are part of what its
+  connector is made from, so an assignment or a change of a server fences and replaces the
+  connector as a new revision does (CS-28, CS-29); a project made a connector project gets
+  one within a poll, and one no longer a connector project, or given no server, is fenced,
+  its connector retired and its sandboxes deleted, the worker not asked for its fence
+  inputs. An owner follows no answer at an earlier revision than the one it follows; after a
+  restore of control's store to an earlier state, restart the owners. Canaries and the
+  user's check list only the servers the records still give the project. At most `max_connectors` projects hold a connector on a host;
+  in Kubernetes each holds one of `[connectors] max` anchor slots
+  ([bundle](KUBERNETES-BUNDLE.md#connector-sandboxes-opt-in)). Another waits, its servers
+  `awaiting_slot`, its runs told so (`{"offered": false, "reason": "awaiting_slot"}`).
+- **Providers.** A server's headers must be bound by its project's policy to the server's
+  provider: its adopted one, or else `ss-mcp-<name>` or one the owner's configuration names
+  (`[mcp_direct] providers`, the site's `provider`); a policy that binds another leaves the
+  server out, `awaiting_policy`, and so does one whose `auth` does not name each credential
+  header the record sends with the same provider key (a `bearer` entry its `header` and
+  `key`, one that names no `key` approving none), or whose headers it binds to more than
+  one provider, so that a record never puts a placeholder in a header, or a key in one,
+  the operator did not approve. Header names are compared as HTTP does, whatever their
+  case, each of the record's with the one entry of the policy's that names it, never
+  folded together: a record or an answer with two names that differ only in case is
+  refused, and a policy that names one twice approves neither. Either owner attaches only
+  providers its operator's configuration names (`[mcp_direct] providers`, the site's
+  `provider`): a server whose policy binds another is left out, `provider_not_attached`,
+  never shown served without its provider, and the status's `approval` names that
+  setting. Beside those, each owner attaches the registrar's `ss-mcp-<name>` of each server
+  the records give the project that adopts no provider: the server's own, never another's.
+- **Credentials** ([M3 as built](specs/managed-connectors-and-skills.md#m3-as-built)). A
+  `headers` or `bearer` server's credential is entered once and stored only as an envelope
+  sealed to the **registrar**'s public key (ECDH P-256, HKDF-SHA-256, AES-256-GCM), for
+  that server, write, provider and headers, and with the time it was sealed: the CLI seals
+  in the operator's own process (`managed credential set SERVER --from-file F` or
+  `--from-env KEY=VARIABLE`, never an argument; on a host a file's `credential_file` at
+  `apply`), the web app in the browser with WebCrypto, which makes the same envelopes byte for
+  byte ([M6 as built](specs/managed-connectors-and-skills.md#m6-as-built); Settings →
+  Connectors & skills, with `GET /api/v0/managed/key` and `POST
+  /api/v0/managed/servers/{server}/credential`, an admin's, refused to everyone while the
+  workspace has no admin group). An adopted provider is the operator's: only the CLI and a
+  file give a server one, change it or drop it, or set the credential of a server that
+  adopts one, and a server the app adds gets `ss-mcp-<name>`; no provider the operator
+  names, and none a server adopts, is named `ss-mcp-…`. Control keeps the envelope apart
+  from the record and cannot open it; the record shows the key names, the state, who set
+  it and when, and why it failed or waits, never a value or an envelope. The registrar,
+  the runtime manager in Kubernetes and the launcher on a host, reads the envelopes
+  pending at each poll (`GET /managed/credentials`), opens each in a hardened process of
+  its own (`sealed_provider`, as `access_provider` is), creates the provider
+  `ss-mcp-<name>` from a profile it generates for the server (each key in its header, no
+  endpoint), or updates the existing one, and reports `applied` with the provider's
+  revision, `failed` with why, or `waiting` with why it is not applied yet (the gateway
+  away, an adopted provider not registered, a create or update that failed and is tried
+  again, three times at most); control clears the envelope at `applied` or `failed`. It
+  applies no envelope of a server sealed no later than the newest one it took for that
+  server, which it remembers on its own storage (`<state_dir>/sealing/written.json` on a
+  host) once the envelope opened, so that a restored store of control's puts no old value
+  back; if that memory is lost, it takes nothing sealed before it began it again (its log
+  says `registrar memory begun at`), and those credentials are set again. A refusal for an
+  envelope's time names the sealer's clock and the registrar's; if the registrar's clock
+  ran ahead when its memory was begun, it refuses what is sealed after the clock is put
+  right, saying so: delete that file, whose loss the running registrar notices at its next
+  poll, then set those credentials again. A provider update closes every attached
+  sandbox's connections (CS-31), so the registrar has the owner attach again each
+  connector that attaches the provider, whichever server it serves. Setting a credential
+  again is a rotation: the server stays served meanwhile, and a running sandbox may keep
+  using the old value (rotation is not revocation: revoke upstream a value that must stop
+  working). A server the operator moves to another provider waits for its credential
+  there. Removing a server, or withdrawing its credential, clears what is pending, and the
+  registrar deletes the server's `ss-mcp-<name>` once it holds no value the server takes
+  and no connector sandbox attaches it, even when control never heard it was written; it
+  deletes no other provider, whatever control names, nor one whose profile the gateway's
+  listing does not name, and an adopted provider is the operator's to delete. An
+  `external` credential is one of a server that adopts a provider; one of a server that
+  adopts none is refused. In Kubernetes `site` makes the key pair in the site's
+  `sealing_key` file at its first render and reads it there at each later one (without it,
+  a new pair at each render fails what is pending under the old), its private half
+  `sealing-key.json` in the manager's Secret alone; on a host the launcher makes it once
+  under `<state_dir>/sealing/`, mode 600, and itself reads only the public half beside it.
+  Control has the public half (`control.json`'s `sealing`), which `managed key` prints. On
+  a host control and the workspace run as the launcher's user and can read the private
+  half, so there sealing keeps values out of the store, its backups and its logs, not out
+  of a compromised control's reach. A bearer server's `scheme` is sent as `<scheme>
+  <placeholder>`.
+- **Reasons.** The owner registers, beside the servers its connector serves, why it left
+  out each other server the records assign (`left_out`) and the policy revision it compiled
+  against: `awaiting_policy` (not declared, at another URL, bound to another provider),
+  `awaiting_ceiling` (the pool ceiling's `mcp_servers` or hosts), `refused_floor`,
+  `provider_not_attached`, `awaiting_slot`, `awaiting_classification` (its policy
+  approves it with `classification: accepted` and the project has no accepted revision of
+  it: its connector holds it for listings only, so it is named among the servers too, and
+  no run is offered it, [classification files](#classification-files)), or
+  `not_in_policy` (its rules admit no tool); control adds `invalid_record` for a server
+  whose stored record no longer reads. Control's status (`GET
+  /mcp-status`) keeps `state` as it was, `not_in_policy` for each of these and the records'
+  own `awaiting_credential` and `awaiting_connection`, and adds `reason` and, for
+  `awaiting_policy`, `approval`: the entry `mcp.servers.<name>` the policy needs, the
+  revision compared and the operator's command from `control.json`'s `approval_commands`;
+  for the ceiling, the slots and an unattached provider, what to change. It adds `max`, the operator's bound. The
+  entry names `classification: accepted`. A server awaiting its classification is
+  `not_in_policy` there with its reason and its canary, and the workspace's check lists it.
+  Control records what it sees of each assigned server as events of the way `owner` on
+  the assignment: `awaiting` (its policy or the ceiling), then `approved` when a later
+  registration holds it, served or for listings only, after the operator's change (the
+  ceiling's, or another policy revision than the one it awaited under), else `held`; and
+  `listed` and `served` as it starts and stops being held for listings only, which keep
+  it from runs while its project's registration is missing. Each approval is logged
+  `managed approval observed: …`; the latest observation decides, so polls and restarts
+  write nothing again, an approval made while control was down is recorded at its first
+  read, and at most eight observations of one assignment are written an hour
+  ([M4 as built](specs/managed-connectors-and-skills.md#m4-as-built)).
+- `sandbox-science-harness managed … --state-dir <state_dir>/control` lists, shows and
+  changes the records, each change at the revision read (`--expected`) and attributed to
+  `cli:<login name>`; `managed events` lists them. A record a file owns is read-only to the
+  CLI until `managed detach`; `managed apply FILE --dry-run` prints what an apply would
+  change and its plan digest, which `apply --plan` then requires (and `apply --rotate
+  SERVER` seals a server's `credential_file` again, which an apply otherwise leaves as it
+  stands). `managed credential set` reads a credential from a private file or named
+  variables, never an argument, seals it and stores the envelope; in Kubernetes, so that
+  no value enters control's container, `managed seal SERVER --key key.json --server
+  server.json --from-file F` seals on the operator's machine, from what `managed key` and
+  `managed show server SERVER` printed, and `managed credential set SERVER --envelope -`
+  in the control container takes the envelope on its standard input.
+- **Upgrading a `bearer` server.** A server the policy sends a bearer token to is served
+  through the records only once its entry names the provider's `key` that holds the token
+  (and its `header`, when not `Authorization`): add `key: <the config's variable for it>`
+  to `mcp.servers.<name>.auth` in each project's policy, and grant it. The file makes such
+  a server a `bearer` record from the deployment's own policy, so the status's `approval`
+  is that entry with `key` added. The mode follows the deployment's policy alone: a
+  project policy whose entry uses the other mode is proposed an entry in the
+  deployment's, and is matched as it stands, so what is served is unaffected. Until then the server is left out,
+  `awaiting_policy`.
+- **What the config takes.** `[mcp_direct]`'s server names (a-z, 0-9 and `-`, at most
+  56), credential headers (A-Z, a-z, 0-9 and `-`), their variables (A-Z, 0-9 and `_`, led
+  by a capital) and `providers` (a-z, 0-9 and `-`) are now refused at load outside what
+  the records take, on a host and in the site's bundle alike; a config with one Cloudflare
+  Access server, as atlas-test's, is unchanged.
 
 ## Classification files
 
@@ -213,6 +397,27 @@ tools:
 - **crypto-research-mcp** has a file for each of `attack-catalog`, `e-print`, `firecrawl`, `library`, `nist-csrc`, `paper-search`, `patent-search` and `web-fetch`, and one for the portal's own tools, from the pinned schemas and the 2026-10-23 audit's H1. The retired `nist-mcp` server (2026-11-06) has none, so a tool of its name is unclassified and asks first, or under `mcp: locked` is denied. Firecrawl `scrape`, `crawl` and `search` are reads whose page `actions` are `browse`, whose `profile.saveChanges: true` is `write`, and whose `webhook` (crawl) is `communicate`; `agent`, `interact` and `interact_stop` are `browse`; monitors that notify later (`monitor_create`, `monitor_update`) are `communicate`, and `monitor_run` and `monitor_delete` are `write`; both feedback tools are `write`; the ePrint and NIST corpus refreshes and the portal's toggles are `admin`. Every other tool is a `read`, including the billed searches (cost is the services' to control) and the fetches that fill a server's cache (D95). The library (`library-mcp_`), the first place the agent finds, fetches and reads papers, is read for all but one tool: finding, reading and searching a paper record usage events, register what they find in the library's shared catalogue, may queue a budgeted conversion on a paper's first read and query outside indexes the service pays for, which are the cache-filling kind of side effect D95 calls reads, and their cost is the service's to control. `fetch_paper` acquires a catalogued paper's PDF by every route the library has, paid ones included, which fills the server's cache as the other reads do: it is a `read`, and a `write` with `url` set (`{argument: url, present: true, class: write}`), since then the agent chooses what the server fetches and keeps for the paper in a store other projects read; its `identifier` and `url` are significant. Its `project`, which `find_papers` and `read_paper` take too, is a free-text attribution the service counts its budgets by, and has no rule.
 - **Pins and drift.** A pin is the SHA-256 of a tool's name, description and input schema as sorted compact JSON (`mcp_wire.tool_digest`), the description with its whitespace collapsed (each run of spaces, tabs and newlines one space, none leading or trailing); annotations and `outputSchema` are not pinned. The collapse is there because clients show the same server text differently: the pins of 2026-10-24 were made from a claude.ai connector's view of the portal, which shows a docstring's newlines as spaces (and lacked `firecrawl_monitor_delete`, which the raw listing has), while the agent runtime's client and the middleware digest the raw `tools/list`, so the lab of 2026-10-26 saw 58 of 71 tools "changed" with no word changed (the 59th was the lab's deliberate wrong pin). A change to the name, the input schema or any word or punctuation of the description still changes the pin; a change only to the description's spacing does not. The pinned listings are test fixtures (`packages/policy/tests/fixtures/mcp-tools/<server>/<group>.json`), each a raw `tools/list` cut to name, description and input schema, and `test_classification.py` fails, with a diff, when a file's pins differ from them, and when a rule or significant argument names an argument the pinned schema lacks. A tool classified from an earlier listing that the pinned one lacks has no `sha256` and is not pinned. At run time the policy middleware, with `mcp_listings = true` in its settings, reads the JSON answers to the `tools/list` requests of sandboxes that call servers directly (an event stream OpenShell does not offer it whole passes unread; the agent runtime's client reports that listing and the worker compares it, with the same code and record, source `runtime`: [prototype](specs/mcp-middleware-prototype.md#where-the-client-runs-binaries-and-canaries)), keeps their tools' hints, and records a `tool_list_drift` finding (an `mcp-tools-drift` record naming the tools added, removed and changed) when a complete listing differs from the pins of the classification in force for the project (a [project revision](#project-revisions) or the catalog's), or from the operator's `mcp_tool_pins`, which names tools only and wins where it names a server. The record also gives each added and changed tool's digest (`digests`) and each added tool's hint class (`hints`), for the same tools its name lists hold, at most 100 of each. The record also carries the digest of the whole listing (`listing`). A drift blocks no read: the tool's class still decides it, but the server's non-read calls ask, in every project whose classification in force has the pin it drifted from (drifts are kept per server and pin), until the classification is accepted again or a new pin is in force for that project, and a changed tool is reviewed and pinned again ([detect and hold](POLICY-MIDDLEWARE.md#detect-and-hold-d103), D103). The operator's `accept-tools` (an `mcp-tools-accepted` record with only the server) ends the hold for every project; the user's re-acceptance through the worker (with the project, the pin and listing it accepts, a reason and the actor `user`) or an `mcp-classification-accepted` record ends it for that project. A later listing with the same digest is no new drift and records nothing, so the acceptance stands; a listing with another digest is a new drift, held again.
 - **Refreshing the pins.** Take the listing raw, from a lab or the runtime's client, never from an assistant's connector view: the direct MCP lab's listing-only run (`direct_mcp.py prepare` and `up`, one `tools/list` through the runtime's `DirectSettings.client`, the raw result saved under `/var/tmp/ss-direct-mcp-*`, then `abort`) is how the 2026-10-26 listing was taken. Write each group's tools to its fixture (name, description and input schema, sorted by name, `captured` the day), set `pinned` in the classification files, and pin each tool with `tool_digest` or a `classify-draft` of the listing, keeping the checked-in classes: a tool whose description words or schema changed is reviewed by the owner before its class is kept, and a new tool is classified and reviewed. `test_classification.py` then shows any pin that disagrees. A change to how the digest is computed is itself a one-time drift for any listing accepted under the old digest (a project's revision pinned from a raw listing with newlines, a re-accepted listing digest): its non-read calls ask until it is accepted again, and the orchestrator image must be rebuilt, since the runtime's client computes the digests it reports.
+- **A server added through the managed records** has no checked-in file: its policy entry
+  says `classification: accepted` ([managed connectors](specs/managed-connectors-and-skills.md),
+  MC-31 to MC-33), so only the project's accepted revision classifies it. While the
+  project has none it serves listings only: its fence admits a session's methods and the
+  listings (`initialize`, `ping`, `notifications/*`, `tools/list`, `resources/list`,
+  `resources/templates/list`, `prompts/list`) and no tool name, whatever its tool rules
+  say, and the middleware denies every other method, `tools/call`, `prompts/get`,
+  `resources/read` and `completion/complete` among them, and passes its listings whole;
+  its connector lists it for the canaries and the user's check and reports the listing to
+  the worker (`report_mcp_listing`); no run is offered it, the hub relays no run's request
+  for it and its client makes none (`awaiting_classification`). An admin then has the
+  worker draft a classification from the hints of the latest listing a check or a canary
+  reported under the project's policy revision in force (`POST
+  /v1/classifications/{server}/drafts`, through the workspace's admin route; each tool
+  pinned by its reported digest, `read` where its hint is, else `unclassified`, no model
+  asked; the draft names that listing and who asked), edits it and accepts it for the
+  project as any draft, while the policy still classifies the server `accepted`; each
+  project's acceptance is its own, and names its user. OpenShell 0.1.12's `policy lint` takes a
+  `protocol: mcp` endpoint that admits no tool name (checked offline on 2026-12-15); the
+  proxy's behaviour with one is lane M8's lab. A draft by a model from the app is not
+  built: `classify-draft` below remains the model's way.
 - **Drafting a file.** `sandbox-science-harness classify-draft SERVER --tools tools.json --prefix firecrawl-mcp_ --model-url URL --model ALIAS --api-key-file KEY --out draft.yaml` asks the gateway's model once to propose each tool's class, reason, rules and significant arguments, and writes a draft pinned to the listing's digests. The tool list is the server's text, so the prompt frames it as data, and the answer is read as data: a class outside the closed set, a rule or argument the tool's schema lacks, and a tool the list lacks are dropped, and a tool the answer leaves out is `unclassified`. With `--project P --policy-store DIR` (the policy middleware's state directory) the draft is stored as the project's instead of, or as well as, written to `--out`: `classification-drafts/<project>/<server>/<hex>.yaml`, named by its SHA-256, with its creation time and the model alias beside it, once it loads as a classification file of that server would. The draft is a convenience, the model's text, marked DRAFT; it decides nothing until a user accepts it (below) or it is checked in.
 
 ### Project revisions
@@ -253,7 +458,7 @@ Each server entry declares one mode:
 | Mode | Use | How credentials reach the request |
 | --- | --- | --- |
 | `oauth` (primary) | Servers that follow MCP authorization | The access token is stored as an OpenShell provider credential with `auth_style: bearer`. The client sends `Authorization: Bearer <placeholder>`, and the OpenShell proxy substitutes the real token on every request (the spec requires the header on every request and forbids tokens in query strings) |
-| `bearer` | Static API tokens | Provider credential; `Authorization: Bearer <placeholder>` |
+| `bearer` | Static API tokens | Provider credential; `Authorization: Bearer <placeholder>`. The entry's `header` (by default `Authorization`) and `key`, the provider's key that holds the token, are what a server added through the managed records must send: one whose policy names no `key` is not served ([managed records](#managed-records-lanes-m1-to-m3)) |
 | `headers` | Custom header schemes (`X-Api-Key`, `Authorization: Basic …`, several headers), such as crypto-research-mcp's Cloudflare Access service token | One provider credential per secret value, all in one provider (OpenShell binds one provider per endpoint). Header values in the server entry reference them, and the agent runtime's client places the placeholders (`[mcp_direct.servers.NAME] credentials`). OpenShell (0.1.8 and later) resolves a placeholder only in the header its credential's profile declares (`auth_style: header` with `header_name`); a credential that declares none resolves only in `Authorization`, as `Bearer`, `token` or Basic. So each header the entry names needs that declaration in the provider's profile, as `cloudflare-access.yaml` has for `cf-access-client-id` and `cf-access-client-secret`. A profile the gateway already holds keeps the placement it was imported with; editing its YAML changes nothing until it is imported again |
 | `none` | Public servers | No credential |
 
@@ -348,7 +553,7 @@ The harness's client is built ([the harness's client](#the-harnesss-client)). De
 
 ## OAuth flow (MCP 2025-11-25)
 
-*Design, not built, written for the MCP proxy before it retired (2026-10-26): where it names the proxy, read the agent runtime's client and OpenShell's provider substitution.*
+*Superseded by MC-51 to MC-60 of [managed connectors](specs/managed-connectors-and-skills.md#oauth-connections), built as [M7 as built](specs/managed-connectors-and-skills.md#m7-as-built) says: dynamic registration only, a redirect URI a server and every endpoint on its issuer's host against a mix-up of authorization servers, the registrar refreshes (external, with `resource`), its refresh token sealed in control and each new access token pushed at a quiet moment onto a stable placeholder in place of the upstream-worker swap, a disconnect revokes the grant (RFC 7009), and `403 insufficient_scope` is a state an admin answers with Reconnect, ticking the scopes asked, which a project's policy that names its scopes (`auth.scopes`) bounds. Kept for its history: written for the MCP proxy before it retired (2026-10-26).*
 
 The connector auth service performs the client side of MCP authorization when the user clicks **Connect** in the GUI:
 
@@ -399,6 +604,15 @@ mcp:
         headers:
           X-Api-Key: "${provider:example-header-server.API_KEY}"
           X-Account: "research"           # non-secret literal
+
+    example-bearer-server:
+      url: https://…/mcp
+      revision: "2025-11-25"
+      auth:
+        mode: bearer
+        provider: ss-mcp-example-bearer-server
+        header: Authorization            # the default
+        key: API_TOKEN                   # the provider's key that holds the token
 ```
 
 `${provider:NAME.KEY}` references resolve to OpenShell placeholders, never to secret values. A literal secret in a header value is rejected by the policy compiler.

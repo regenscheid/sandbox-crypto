@@ -42,6 +42,7 @@ from pydantic import Field, JsonValue, ValidationError, model_validator
 
 from sandbox_science.contracts import SYSTEM_CLOCK, Clock
 from sandbox_science.contracts.clock import wait_or_sleep
+from sandbox_science.contracts.managed_connectors import LISTED, Reason, listed_apart
 from sandbox_science.contracts.model import Contract, Identifier
 from sandbox_science.orchestrator.connectors import CONNECTION, ConnectorError
 from sandbox_science.orchestrator.continuity.records import Ownership
@@ -107,19 +108,52 @@ UNSENT: Final = {CONNECTION: "unsent"}
 """A request never sent, for want of a connected connector or of a free slot of one."""
 
 
+type Observer = Callable[[str, tuple[str, ...], Mapping[str, Reason], str | None], object]
+"""What control does with each changed registration it reads of a project: the servers its
+connector holds, those left out by reason, and the policy revision compiled against
+(``managed.approvals.Observations``, which records the operator's approvals, MC-43)."""
+
+
+type Trouble = Callable[[str, str, str, tuple[str, ...]], object]
+"""What control does with a call a live ``oauth`` connection's server refused (project,
+server, ``insufficient_scope`` or ``unauthorized``, the scopes asked): records it on the
+connection (``managed.connections.trouble``, MC-58), on a thread of its own."""
+TROUBLE: Final = frozenset({"insufficient_scope", "unauthorized"})
+TROUBLE_SECONDS: Final = 60.0
+"""How often one server's refusal of one kind and scopes is recorded at most."""
+
+
 class ConnectorRegistration(Contract):
     """The owner's registration of a project's connector (CS-10): its token's SHA-256 and
-    the servers it serves. A project that gets no server is registered with none and no
-    token, and no connection is ever accepted for it."""
+    the servers its connector holds. A project that gets no server is registered with none
+    and no token, and no connection is ever accepted for it. Beside them, why the owner left
+    out each other server the records assign to the project (``left_out``, MC-15), and the
+    policy revision in force it compiled against (``policy``). A server awaiting its
+    classification is in both: its connector holds it for listings only (MC-31), so the
+    canaries and the user's check list it, and no run is offered it (``served``)."""
 
     token_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     servers: tuple[Identifier, ...] = Field(default=(), max_length=64)
+    left_out: dict[Identifier, Reason] = Field(default_factory=dict[str, Reason], max_length=64)
+    policy: str | None = Field(default=None, pattern=r"^sha256:[0-9a-f]{64}$")
 
     @model_validator(mode="after")
     def _token_with_servers(self) -> ConnectorRegistration:
         if (self.token_sha256 is None) != (not self.servers):
             raise ValueError("a registration has a token exactly when it has servers")
+        listed_apart(self.servers, self.left_out)
         return self
+
+    @property
+    def served(self) -> tuple[str, ...]:
+        """The servers its runs may be offered: those its connector holds, but for any held
+        for listings only."""
+        return tuple(server for server in self.servers if server not in self.left_out)
+
+    @property
+    def listed(self) -> frozenset[str]:
+        """The servers its connector holds for listings only, awaiting their classification."""
+        return frozenset(server for server, why in self.left_out.items() if why == LISTED)
 
     def presented(self, digest: bytes) -> bool:
         """Whether a connection that presented the token of SHA-256 ``digest`` holds this
@@ -228,8 +262,25 @@ class ConnectorHub:
         wait: float = CONNECTOR_WAIT,
         calls: int = CONNECTOR_CALLS,
         drain: float = RELAY_SECONDS,
+        observed: Observer | None = None,
+        closed: Callable[[str], str | None] | None = None,
+        trouble: Trouble | None = None,
     ) -> None:
         self._files = dict(registrations)
+        self.observed = observed
+        self.closed = closed
+        """Why control relays no call of a server now, or None: an ``oauth`` server whose
+        connection needs reconnecting past its token's expiry (MC-58)."""
+        self.trouble = trouble
+        self._troubled: dict[tuple[str, str, tuple[str, ...]], float] = {}
+        self._paused: dict[str, float] = {}
+        """Each server whose new requests wait, until when (monotonic): a quiet-moment
+        rotation of its connection's token (MC-57)."""
+        self._resumed: dict[str, asyncio.Event] = {}
+        self._flight: dict[str, int] = {}
+        """Each server's requests in flight at its projects' connectors."""
+        """What control does with each changed registration it reads: records the
+        operator's approvals it shows (MC-43); None records nothing."""
         self.image_revision = image_revision
         self.requests, self.listings = requests, listings
         self.clock, self.wait, self.calls, self.drain = clock, wait, calls, drain
@@ -242,6 +293,8 @@ class ConnectorHub:
         """Since when each project with no current connection has had none."""
         self._tasks: set[asyncio.Task[None]] = set()
         self._closing = False
+        self._seen: dict[str, ConnectorRegistration] = {}
+        """Each project's last registration read: only a change of it is observed."""
 
     @property
     def projects(self) -> frozenset[str]:
@@ -249,7 +302,21 @@ class ConnectorHub:
 
     def registration(self, project: str) -> ConnectorRegistration | None:
         path = self._files.get(project)
-        return read_registration(path) if path is not None else None
+        found = read_registration(path) if path is not None else None
+        if found is not None and found != self._seen.get(project):
+            self._seen[project] = found
+            if self.observed is not None:
+                # An approval is the operator's, never the app's: control records that it
+                # saw one (MC-43), at its first read of the owner's new registration.
+                self.observed(project, found.servers, found.left_out, found.policy)
+        return found
+
+    def listed(self, project: str) -> frozenset[str]:
+        """The servers the project's last registration read held for listings only, kept
+        while it has none (its connector down, or being replaced), so that no run started
+        meanwhile is offered one (MC-31)."""
+        last = self._seen.get(project)
+        return last.listed if last is not None else frozenset()
 
     def current(self, project: str) -> Link | None:
         """The project's connection that takes new relays, once handshaken and current."""
@@ -366,12 +433,26 @@ class ConnectorHub:
         if not link.ready:
             raise TransportError("denied", "connector handshake required")
         if kind is Capability.REPORT_MCP_LISTING and _named(value) is None:
-            # A canary's listing or a check's: the connection's own project and servers.
+            # A canary's listing or a check's: the connection's own project and servers,
+            # and the policy revision of the registration it holds the token of.
             if link.superseded:
                 raise TransportError("denied", "this connector connection is superseded")
             asked = typed(ListingReportRequest, value)
+            registration = self.registration(link.project)
+            policy = (
+                registration.policy
+                if registration is not None and registration.presented(link.token)
+                else None
+            )
             return payload(
-                await report(self.listings, asked, project=link.project, servers=link.servers)
+                await report(
+                    self.listings,
+                    asked,
+                    project=link.project,
+                    servers=link.servers,
+                    reporter="connector",
+                    policy=policy,
+                )
             )
         if kind not in (
             Capability.CONFIRM_REQUEST,
@@ -402,6 +483,7 @@ class ConnectorHub:
                 typed(ListingReportRequest, value),
                 project=owner.project,
                 servers=relay.servers,
+                reporter="connector",
                 session=owner.session,
                 run=owner.run,
             )
@@ -460,27 +542,40 @@ class ConnectorHub:
         as it is sent, a wait for a slot of it included, and in no relay, so the
         connector's report of it is bound to its project and servers. Every failure is a
         status, as the runtime's (``RuntimeSource``)."""
-        link = self.current(project)
-        if link is None or link.channel is None:
-            return Listing("unavailable", error_kind="connector_unavailable")
-        if server not in link.servers:
-            return Listing("unavailable", error_kind="undeclared_server")
-        # A slot first, outside the listing's own bound: a connector busy with relays is
-        # said to be so, not to be slow to list.
-        if not await _acquire(self.clock, link.slots, LIST_SECONDS):
-            return Listing("unavailable", error_kind="connector_busy")
-        if self.current(project) is not link:
-            # Fenced, superseded or gone as it waited: nothing goes out on a connection
-            # that only drains (CS-30), and nothing was sent.
+        if self.closed is not None and self.closed(server) is not None:
+            return Listing("unavailable", error_kind="reconnect_needed")
+        deadline = self.clock.monotonic() + LIST_SECONDS
+        while True:
+            # A pause of the server's calls holds its listings too, as its token is rotated
+            # (MC-57), and a listing that waited for a slot checks it again, as a call does.
+            if not await self._quiet(server, deadline):
+                return Listing("unavailable", error_kind="connector_unavailable")
+            link = self.current(project)
+            if link is None or link.channel is None:
+                return Listing("unavailable", error_kind="connector_unavailable")
+            if server not in link.servers:
+                return Listing("unavailable", error_kind="undeclared_server")
+            # A slot first, outside the listing's own bound: a connector busy with relays is
+            # said to be so, not to be slow to list.
+            if not await _acquire(self.clock, link.slots, LIST_SECONDS):
+                return Listing("unavailable", error_kind="connector_busy")
+            if self.current(project) is not link:
+                # Fenced, superseded or gone as it waited: nothing goes out on a connection
+                # that only drains (CS-30), and nothing was sent.
+                link.slots.release()
+                return Listing("unavailable", error_kind="connector_unavailable")
+            if not self._is_paused(server):
+                break
             link.slots.release()
-            return Listing("unavailable", error_kind="connector_unavailable")
         try:
             try:
+                self._flight[server] = self._flight.get(server, 0) + 1
                 async with asyncio.timeout(LIST_SECONDS + MARGIN):
                     value = await link.channel.request(
                         Capability.LIST_MCP_TOOLS, payload(ToolListing(server=server)), timeout=None
                     )
             finally:
+                self._flight[server] -= 1
                 link.slots.release()
             listed = typed(ToolsListed, value)
         except TimeoutError:
@@ -583,8 +678,15 @@ class ConnectorHub:
         ``no_usable_answer``."""
         if owner.project != project:
             raise ConnectorError("denied", "the attempt is not this connector's project")
+        if self.closed is not None and (why := self.closed(server)) is not None:
+            raise ConnectorError("reconnect_needed", f"{why}; nothing was sent", UNSENT)
         deadline = self.clock.monotonic() + self.wait
         while True:
+            if not await self._quiet(server, deadline):
+                raise ConnectorError(
+                    "connector_unavailable", "the server's calls are paused while its token "
+                    "is rotated; nothing was sent", UNSENT,
+                )  # fmt: skip
             link = await self._link(project, deadline)
             if not await _acquire(self.clock, link.slots, deadline - self.clock.monotonic()):
                 raise ConnectorError(
@@ -593,11 +695,21 @@ class ConnectorHub:
                 )  # fmt: skip
             # The registration is read again for each new relay, a request that waited for
             # a slot included: one whose connection went, or whose token was superseded,
-            # meanwhile waits for the project's next connector instead (CS-10, CS-29).
-            if self.current(project) is link:
+            # meanwhile waits for the project's next connector instead (CS-10, CS-29); and
+            # one whose server's calls were paused meanwhile waits for the pause's end.
+            if self.current(project) is link and not self._is_paused(server):
                 break
             link.slots.release()
-        if server not in link.servers:
+        registration = self.registration(project)
+        if registration is not None and server in registration.listed:
+            # Held for listings only (MC-31): the canaries and the user's check list it, and
+            # no run's request goes out, whatever the run was offered while it was down.
+            link.slots.release()
+            raise ConnectorError(
+                LISTED, "the project's connector holds the server for listings only, awaiting "
+                "its classification; nothing was sent",
+            )  # fmt: skip
+        if server not in link.servers or registration is None or server not in registration.served:
             link.slots.release()
             raise ConnectorError(
                 "undeclared_server", "the project's connector serves no such server; nothing "
@@ -619,6 +731,7 @@ class ConnectorHub:
                 raise ConnectorError("unavailable", "the MCP request cannot be relayed") from None
             relay.in_flight += 1
             link.in_flight += 1
+            self._flight[server] = self._flight.get(server, 0) + 1
             link.idle.clear()
             if call is not None:
                 relay.calls.add(call)
@@ -658,6 +771,7 @@ class ConnectorHub:
             finally:
                 relay.in_flight -= 1
                 link.in_flight -= 1
+                self._flight[server] -= 1
                 if call is not None:
                     relay.calls.discard(call)
                 if link.in_flight == 0:
@@ -665,11 +779,66 @@ class ConnectorHub:
         finally:
             link.slots.release()
         try:
-            return typed(McpAnswer, answered)
+            answer = typed(McpAnswer, answered)
         except ValidationError:
             # The connector answered, but not an answer: a call may have been made.
             kind = "no_usable_answer" if method == "tools/call" else "unavailable"
             raise ConnectorError(kind, "the connector's answer is malformed") from None
+        if answer.failure is not None and answer.failure.kind in TROUBLE:
+            self._troubled_by(project, server, answer.failure.kind, answer.failure.scopes)
+        return answer
+
+    def pause(self, server: str, seconds: float) -> int:
+        """Hold the server's new requests, from every project's connector, for at most
+        ``seconds`` from now, as a quiet-moment rotation of its connection's token asks
+        (MC-57): they wait within their own bound (``wait``), and the pause ends at its
+        time whatever happens to whoever asked it. The server's requests in flight now."""
+        self._paused[server] = self.clock.monotonic() + seconds
+        self._resumed.setdefault(server, asyncio.Event()).clear()
+        return self._flight.get(server, 0)
+
+    def resume(self, server: str) -> int:
+        """End the server's pause: its waiting requests go on. Its requests in flight."""
+        self._paused.pop(server, None)
+        self._resumed.setdefault(server, asyncio.Event()).set()
+        return self._flight.get(server, 0)
+
+    def paused(self, server: str) -> bool:
+        return self._is_paused(server)
+
+    def _is_paused(self, server: str) -> bool:
+        until = self._paused.get(server)
+        if until is not None and until <= self.clock.monotonic():
+            self.resume(server)
+            return False
+        return until is not None
+
+    async def _quiet(self, server: str, deadline: float) -> bool:
+        """Wait while the server's calls are paused, until ``deadline`` at most: whether
+        they are not paused now."""
+        while self._is_paused(server):
+            until = min(self._paused[server], deadline)
+            remaining = until - self.clock.monotonic()
+            if remaining <= 0 and until >= deadline:
+                return False
+            await wait_or_sleep(
+                self.clock, self._resumed.setdefault(server, asyncio.Event()), max(remaining, 0)
+            )
+        return True
+
+    def _troubled_by(self, project: str, server: str, kind: str, scopes: tuple[str, ...]) -> None:
+        """Have control record a refusal of a live connection's token (MC-58), at most once
+        a ``TROUBLE_SECONDS`` for the same server, kind and scopes."""
+        if self.trouble is None:
+            return
+        key = (server, kind, scopes)
+        now = self.clock.monotonic()
+        if now - self._troubled.get(key, -TROUBLE_SECONDS) < TROUBLE_SECONDS:
+            return
+        self._troubled[key] = now
+        if len(self._troubled) > 1024:
+            self._troubled = {key: now}
+        self._spawn(_recorded(self.trouble, project, server, kind, scopes))
 
     def release(self, attempt: str) -> None:
         """Forget ``attempt``'s relays at once, so that no callback naming one is taken
@@ -743,6 +912,15 @@ class ProjectConnector:
     connected: bool
     since: datetime | None
     draining: tuple[Draining, ...] = ()
+
+
+async def _recorded(
+    trouble: Trouble, project: str, server: str, kind: str, scopes: tuple[str, ...]
+) -> None:
+    try:
+        await asyncio.to_thread(trouble, project, server, kind, scopes)
+    except Exception:
+        _log.exception("server %s's refusal of its token could not be recorded", server)
 
 
 def _closing(refusal: web.HTTPException) -> web.HTTPException:

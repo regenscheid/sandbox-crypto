@@ -15,7 +15,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -40,12 +40,12 @@ from sandbox_science.orchestrator.confinement.connector_access import ConnectorA
 from sandbox_science.orchestrator.confinement.connector_calls import ConnectorMcpClient
 from sandbox_science.orchestrator.confinement.connector_hub import (
     CONNECTOR_WAIT,
+    ConnectorHub,
     ConnectorSource,
 )
 from sandbox_science.orchestrator.confinement.server import (
     ConnectorAccessSettings,
     ConnectorCanaries,
-    ConnectorProject,
     _project_canaries,
     create_app,
 )
@@ -58,6 +58,8 @@ from sandbox_science.orchestrator.connectors import (
 )
 from sandbox_science.orchestrator.control import ControlStore, store_path
 from sandbox_science.orchestrator.effects import UnknownEffectError
+from sandbox_science.orchestrator.managed import Assignment, ManagedRecords, Server
+from sandbox_science.orchestrator.managed.connectors import View
 from sandbox_science.orchestrator.mcp_canaries import CanaryRunner, CanaryStore
 from sandbox_science.orchestrator.mcp_direct import parameters_digest
 from sandbox_science.orchestrator.worker_client import WorkerAPIError, WorkerClient
@@ -73,6 +75,7 @@ from sandbox_science.worker.permissions import Permissions
 from sandbox_science.worker.settings import ClientSettings, LocalBackendSettings, token_digest
 from sandbox_science.worker.store import Store
 
+from .managed_support import OPERATOR, assign, managed
 from .test_confinement_connectors import (
     PROJECTS,
     READ_TOOL,
@@ -288,7 +291,7 @@ async def test_a_run_whose_connector_is_not_registered_waits_and_lists_it_once_b
     for it once, finds its servers ``connector_unavailable``, is not told the project has no
     connector tools, and lists them once its connector is back."""
     control.files["crypto"].unlink()
-    access = ConnectorAccess(control.host, control.hub, (SERVER,), configured={"crypto": (SERVER,)})
+    access = ConnectorAccess(control.host, control.hub, managed((SERVER,), {"crypto": (SERVER,)}))
     assert access.withheld("crypto") is None
     offer = access.offer("crypto")
     assert offer is not None
@@ -674,16 +677,26 @@ async def test_controls_canaries_list_each_projects_servers_on_its_clock(
 ) -> None:
     """CS-19, as control runs them (``_project_canaries``): nothing until the connectors have
     had ``CONNECTOR_WAIT`` to connect, then each project's registered servers through its
-    own connector, recorded as its own, and again every interval, until control stops."""
+    own connector, recorded as its own, and again every interval, until control stops. A
+    server the records no longer give the project is not listed through its connector,
+    whatever its registration still names, nor is any while the records are not read
+    (MC-26)."""
     crypto = await control.connect("crypto")
     register(control.files["lattice"], None, ())  # its policy leaves every server out
     store = ControlStore(store_path(tmp_path / "control"))
     store.initialize()
     stop = asyncio.Event()
     canaries = CanaryStore(store)
+    given = managed((SERVER,), dict.fromkeys(PROJECTS, (SERVER,)))
+    records: list[Callable[[], View | None]] = [given]
     running = asyncio.create_task(
         _project_canaries(
-            control.hub, canaries, ConnectorCanaries(interval=60), stop, clock=control.clock
+            control.hub,
+            canaries,
+            ConnectorCanaries(interval=60),
+            stop,
+            lambda: records[0](),
+            clock=control.clock,
         )
     )
     try:
@@ -697,6 +710,15 @@ async def test_controls_canaries_list_each_projects_servers_on_its_clock(
         await eventually(lambda: control.clock.sleepers == 1)
         control.clock.advance(60)
         await eventually(lambda: crypto.listed == [SERVER, SERVER])
+        for withdrawn in (managed((SERVER,), dict.fromkeys(PROJECTS, ())), lambda: None):
+            records[0] = withdrawn
+            await eventually(lambda: control.clock.sleepers == 1)
+            control.clock.advance(60)
+            await eventually(lambda: control.clock.sleepers == 1)
+            assert crypto.listed == [SERVER, SERVER]  # registered with it, never listed again
+        records[0] = given
+        control.clock.advance(60)
+        await eventually(lambda: crypto.listed == [SERVER, SERVER, SERVER])
         stop.set()
         await asyncio.wait_for(running, 5)
     finally:
@@ -724,7 +746,7 @@ async def test_control_checks_and_reports_each_projects_connector(tmp_path: Path
     async with TestServer(worker) as backend:
         options = connector_settings(tmp_path, f"127.0.0.1:{port}")
         # lattice's policy leaves every server out: registered with none.
-        register(tmp_path / "lattice.connector.json", None, ())
+        register(tmp_path / "connectors" / "lattice" / "registration.json", None, ())
         settings = control_settings(
             tmp_path,
             worker=str(backend.make_url("")),
@@ -768,7 +790,10 @@ async def test_control_checks_and_reports_each_projects_connector(tmp_path: Path
                 assert (await client.get("/mcp-status")).status == 404
                 # The owner registers the next token: the status, read at once, finds the
                 # connection superseded, and control closes it.
-                register(tmp_path / "crypto.connector.json", "test-secret-next-" + "0" * 24)
+                register(
+                    tmp_path / "connectors" / "crypto" / "registration.json",
+                    "test-secret-next-" + "0" * 24,
+                )
                 response = await client.get("/mcp-status", headers=auth)
                 assert response.status == 200
                 body = await response.json()
@@ -783,12 +808,14 @@ async def test_control_checks_and_reports_each_projects_connector(tmp_path: Path
 
 
 async def test_controls_status_lists_the_servers_named_for_each_project(tmp_path: Path) -> None:
-    """CS-20, CS-21: each project's status lists the servers the deployment names for it.
-    One its policy leaves out is ``not_in_policy``; one named for another project only is
-    not the project's at all, so it is not listed, registered or not. A project control has
-    no registration of, never registered or unregistered since, is one whose connector is
-    down (CS-34): each of its servers is ``connector_unavailable`` since its connector went,
-    never ``not_in_policy``."""
+    """CS-20, CS-21, MC-15, MC-16 and F6's status: each project's status lists the servers
+    the managed records assign to it. One its owner left out is ``not_in_policy`` with the
+    owner's reason, and for ``awaiting_policy`` the entry its policy needs, the revision it
+    was compared with and the operator's command; one the records hold back says their
+    reason; one assigned to another project only is not the project's at all, so it is not
+    listed, registered or not. A project control has no registration of, never registered
+    or unregistered since, is one whose connector is down (CS-34): each of its servers is
+    ``connector_unavailable`` since its connector went, never ``not_in_policy``."""
     digest = tmp_path / "check.sha256"
     digest.write_text(hashlib.sha256(CHECK.encode()).hexdigest() + "\n")
     digest.chmod(0o600)
@@ -802,25 +829,37 @@ async def test_controls_status_lists_the_servers_named_for_each_project(tmp_path
     worker = web.Application()
     worker.router.add_get("/v1/ready", ready)
     port = unused_port()
-    crypto_file = tmp_path / "crypto.connector.json"
+    crypto_file = tmp_path / "connectors" / "crypto" / "registration.json"
+    crypto_file.parent.mkdir(parents=True)
+    revision = "sha256:" + "1" * 64
     register(crypto_file, TOKENS["crypto"])  # its policy leaves papers out
-    connectors = ConnectorAccessSettings(
-        listen=f"127.0.0.1:{port}",
-        servers=(SERVER, "papers"),
-        projects={
-            "crypto": ConnectorProject(registration_file=crypto_file, servers=(SERVER, "papers")),
-            # Not registered: its connector is down. papers is named for crypto alone.
-            "lattice": ConnectorProject(
-                registration_file=tmp_path / "lattice.connector.json", servers=(SERVER,)
-            ),
-        },
+    found = json.loads(crypto_file.read_text())
+    crypto_file.write_text(
+        json.dumps({**found, "left_out": {"papers": "awaiting_policy"}, "policy": revision})
     )
+    # Not registered: lattice's connector is down. papers is assigned to crypto alone, and
+    # keys, whose credential is not applied, too.
+    keyed = Server(url="https://keys.example.test/mcp", auth="bearer", headers={"X-Key": "KEY"})
+    assign(
+        tmp_path / "state",
+        {"crypto": (SERVER, "papers"), "lattice": (SERVER,)},
+        {"papers": Server(url="https://papers.example.test/mcp", revision="2025-11-25")},
+    )
+    records = ManagedRecords(ControlStore(store_path(tmp_path / "state")))
+    records.add(OPERATOR, "server", "keys", keyed)
+    records.add(OPERATOR, "assignment", "crypto/keys", Assignment())
+    records.control.close()
+    connectors = ConnectorAccessSettings(
+        listen=f"127.0.0.1:{port}", directory=tmp_path / "connectors"
+    )
+    command = "sandbox-science-worker policy add --project {project} {project}.yaml"
     async with TestServer(worker) as backend:
         settings = control_settings(
             tmp_path,
             worker=str(backend.make_url("")),
             check_token_sha256_file=digest,
             connectors=connectors,
+            approval_commands={"policy": command},
         )
         async with TestClient(TestServer(create_app(settings))) as client:
             session = aiohttp.ClientSession()
@@ -831,15 +870,37 @@ async def test_controls_status_lists_the_servers_named_for_each_project(tmp_path
                     "/mcp-status", headers={"Authorization": "Bearer " + CHECK}
                 )
                 assert response.status == 200
-                found = (await response.json())["projects"]
+                body = await response.json()
+                assert body["max"] == 8  # the operator's bound, by default (MC-46's "of 8")
+                found = body["projects"]
                 states = {
                     project: {name: server["state"] for name, server in item["servers"].items()}
                     for project, item in found.items()
                 }
                 assert states == {
-                    "crypto": {SERVER: "served", "papers": "not_in_policy"},
+                    "crypto": {
+                        SERVER: "served",
+                        "papers": "not_in_policy",
+                        "keys": "not_in_policy",
+                    },
                     "lattice": {SERVER: "connector_unavailable"},
                 }
+                papers = found["crypto"]["servers"]["papers"]
+                assert papers["reason"] == "awaiting_policy"
+                assert papers["approval"] == {
+                    "entry": {
+                        "mcp.servers.papers": {
+                            "url": "https://papers.example.test/mcp",
+                            "revision": "2025-11-25",
+                            "auth": {"mode": "none"},
+                            "classification": "accepted",
+                        }
+                    },
+                    "compared": revision,
+                    "command": command.replace("{project}", "crypto"),
+                }
+                assert found["crypto"]["servers"]["keys"]["reason"] == "awaiting_credential"
+                assert found["crypto"]["servers"][SERVER]["reason"] is None
                 lattice = found["lattice"]
                 assert lattice["connector"]["connected"] is False
                 assert lattice["connector"]["since"] is not None
@@ -854,6 +915,7 @@ async def test_controls_status_lists_the_servers_named_for_each_project(tmp_path
                 assert {name: item["state"] for name, item in fenced["servers"].items()} == {
                     SERVER: "connector_unavailable",
                     "papers": "connector_unavailable",
+                    "keys": "not_in_policy",  # the records' own reason, the owner's aside
                 }
                 assert fenced["connector"]["connected"] is False
                 assert fenced["connector"]["since"] is not None
@@ -861,3 +923,109 @@ async def test_controls_status_lists_the_servers_named_for_each_project(tmp_path
             finally:
                 await crypto.close()
                 await session.close()
+
+
+def listed_only(path: Path) -> dict[str, Any]:
+    """Turn the project's registration at ``path`` into one whose connector holds the
+    server for listings only, awaiting its classification (MC-31); its registration as it
+    was, served, is returned."""
+    found: dict[str, Any] = json.loads(path.read_text())
+    path.write_text(json.dumps({**found, "left_out": {SERVER: "awaiting_classification"}}))
+    return found
+
+
+async def test_a_server_awaiting_its_classification_is_checked_and_never_offered(
+    tmp_path: Path,
+) -> None:
+    """F9's control side (MC-31): crypto's connector holds the server for listings only,
+    awaiting its classification. The user's check lists it through crypto's connector;
+    control's status says it is ``awaiting_classification``, with no approval of the
+    operator's, since an admin accepts it; and no run of crypto is offered it, told why.
+    Once its owner registers it served, after an admin accepted a classification, crypto's
+    runs are offered it."""
+    digest = tmp_path / "check.sha256"
+    digest.write_text(hashlib.sha256(CHECK.encode()).hexdigest() + "\n")
+    digest.chmod(0o600)
+
+    async def ready(request: web.Request) -> web.Response:
+        return web.json_response(
+            {"protocol": PROTOCOL_VERSION, "ready": True},
+            headers={PROTOCOL_HEADER: str(PROTOCOL_VERSION)},
+        )
+
+    worker = web.Application()
+    worker.router.add_get("/v1/ready", ready)
+    port = unused_port()
+    async with TestServer(worker) as backend:
+        options = connector_settings(tmp_path, f"127.0.0.1:{port}")
+        path = tmp_path / "connectors" / "crypto" / "registration.json"
+        served = listed_only(path)
+        settings = control_settings(
+            tmp_path,
+            worker=str(backend.make_url("")),
+            check_token_sha256_file=digest,
+            **options,
+        )
+        async with TestClient(TestServer(create_app(settings))) as client:
+            session = aiohttp.ClientSession()
+            crypto = await open_connector(session, f"http://127.0.0.1:{port}/connector", "crypto")
+            try:
+                await crypto.hello()
+                auth = {"Authorization": "Bearer " + CHECK}
+                response = await client.post(
+                    "/mcp-check", json={"server": SERVER, "project": "crypto"}, headers=auth
+                )
+                assert response.status == 200
+                assert (await response.json())["status"] == "listed"
+                assert (crypto.listed, crypto.asked) == ([SERVER], [])  # a listing, no call
+                response = await client.get("/mcp-status", headers=auth)
+                status = (await response.json())["projects"]["crypto"]["servers"][SERVER]
+                assert (status["state"], status["reason"], status["approval"]) == (
+                    "not_in_policy",
+                    "awaiting_classification",
+                    None,
+                )
+                given = managed((SERVER,), {"crypto": (SERVER,)})
+                hub = ConnectorHub({"crypto": path}, image_revision="r")
+                access = ConnectorAccess(cast(Any, None), hub, given)
+                assert access.served("crypto") is None
+                assert access.withheld("crypto") == {
+                    "offered": False,
+                    "reason": "awaiting_classification",
+                }
+                path.write_text(json.dumps(served))  # served, once classified
+                assert access.served("crypto") == (SERVER,)
+            finally:
+                await crypto.close()
+                await session.close()
+
+
+async def test_controls_canaries_list_a_server_awaiting_its_classification(
+    control: Control, tmp_path: Path
+) -> None:
+    """F9: control's canaries list a server its project's connector holds for listings
+    only, through that connector, recorded as the project's, as they list a served one."""
+    crypto = await control.connect("crypto")
+    listed_only(control.files["crypto"])
+    store = ControlStore(store_path(tmp_path / "control"))
+    store.initialize()
+    stop = asyncio.Event()
+    canaries = CanaryStore(store)
+    given = managed((SERVER,), {"crypto": (SERVER,)})
+    running = asyncio.create_task(
+        _project_canaries(
+            control.hub, canaries, ConnectorCanaries(interval=60), stop, given, clock=control.clock
+        )
+    )
+    try:
+        await eventually(lambda: control.clock.sleepers == 1)
+        control.clock.advance(CONNECTOR_WAIT)
+        await eventually(lambda: crypto.listed == [SERVER])
+        listed = canaries.latest_of("crypto", [SERVER])[SERVER]
+        assert (listed.status, listed.project) == ("listed", "crypto")
+        assert crypto.asked == []
+        stop.set()
+        await asyncio.wait_for(running, 5)
+    finally:
+        running.cancel()
+        store.close()
