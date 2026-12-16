@@ -4499,9 +4499,10 @@ def _request_holds(schema: Schema) -> None:
     discard it (``request_held``, ``request_released``, ``request_discarded``) are found by
     session, kind and request, so that the chat's listing and the run service's looks read
     a request's holds without reading the session's other observations, a kernel's cells
-    among them."""
+    among them. ``IF NOT EXISTS``: the step may move to another place in the list when
+    branches merge, and runs again harmlessly where it ran."""
     schema.execute(
-        "CREATE INDEX research_observation_identity ON research_observations "
+        "CREATE INDEX IF NOT EXISTS research_observation_identity ON research_observations "
         "(project,session,kind,identity,work)"
     )
 

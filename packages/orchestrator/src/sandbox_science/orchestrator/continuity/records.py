@@ -23,9 +23,9 @@ from sandbox_science.orchestrator.projects import RunName, RunRecord, run_id_of,
 from .effort import EffortAudit, ResumeEffort, read_override
 from .holds import (
     RUNNING,
-    STILL_RUNNING,
     USER_STOP,
     hold_requests,
+    running_text,
     stop_tree,
     tree_live,
     unresumable_roots,
@@ -842,12 +842,15 @@ class WorkRecords:
         self, project: str, session: str, root: str, *, lease_seconds: float
     ) -> SessionStop:
         """The user's Stop of one research of the session, the tree ``root``, alone, as
-        the recovery card offers it once its latest Resume failed: its unfinished works are
+        the recovery card offers it for paused or blocked research: its unfinished works are
         stopped (``user_stop``), a queued Resume of it is blocked, and the queued input its
-        runs were offered is held for the user, as the session's Stop holds it. No run is
-        cancelled, and no other research is touched. Refused while a run of it holds the
-        session's lease (``RUNNING``, ``continuity.holds.live``): that run is stopped where
-        it runs, by the session's Stop or, for a run from the command line, there."""
+        runs were offered is held for the user, as the session's Stop holds it. When the
+        research waits for the model service, what waited for it is held with it as the
+        session's Stop holds it: every queued message, and the work requests no run was
+        offered (``hold_requests``), so that Stop releases nothing. No run is cancelled, and
+        no other research is touched. Refused while a run of it holds the session's lease
+        (``RUNNING``, ``continuity.holds.live``): that run is stopped where it runs, by the
+        session's Stop or, for a run from the command line, there."""
         now = self.clock.now()
         with self.control.write() as tx:
             db = tx.sql
@@ -858,12 +861,24 @@ class WorkRecords:
             ).fetchone()
             if found is None:
                 raise ControlError(NOT_FOUND, f"session {session!r} has no research {root!r}")
-            if tree_live(db, project, session, root, lease_seconds):
-                raise ControlError(CONFLICT, STILL_RUNNING, {"reason": RUNNING})
+            at = now.timestamp()
+            if tree_live(db, project, session, root, lease_seconds, at):
+                raise ControlError(
+                    CONFLICT, running_text(db, lease_seconds, at), {"reason": RUNNING}
+                )
+            waited = waiting_root(db, project, session) == root
             done = stop_tree(db, project, session, root, now.isoformat())
-        return SessionStop(
-            cancelled=None, resumes=done.resumes, stopped=done.stopped, held=done.held
-        )
+            held = done.held
+            if waited:
+                # What the user wrote while this research waited for the model service
+                # waited for it: held with it, as the session's Stop holds it (RS-11).
+                hold_requests(db, project, session, root, at)
+                held += db.execute(
+                    "UPDATE session_messages SET state='held',reason=?,updated_at=? "
+                    "WHERE project_id=? AND session_id=? AND state='queued'",
+                    (USER_STOP, now.isoformat(), project, session),
+                ).rowcount
+        return SessionStop(cancelled=None, resumes=done.resumes, stopped=done.stopped, held=held)
 
     def never_started(self, project: str, session: str, run: str, reason: str) -> None:
         """End a delegated run's reserved work that never started, such as one whose own

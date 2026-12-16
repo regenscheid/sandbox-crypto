@@ -58,7 +58,17 @@ STILL_RUNNING: Final = (
     "runs (the session's Stop, or Ctrl-C for a run started from the command line, which "
     "the session's Stop does not end)"
 )
-"""What a refusal for ``RUNNING`` tells the user."""
+"""What a refusal for ``RUNNING`` tells the user while the run service runs."""
+NO_SERVICE: Final = (
+    "a run of this research still holds the session, and the run service is not running "
+    "to end it: if a run started from the command line works on it, wait for it or stop "
+    "it there (Ctrl-C); a run that died lets the session go once the run service runs "
+    "again, or {minutes} minutes after it last renewed its lease"
+)
+"""What a refusal for ``RUNNING`` tells the user while no run service runs."""
+SERVICE_SECONDS: Final = 30.0
+"""How old the run service's heartbeat may be while it runs (RS-3): here, where the run
+state reads it too, so that holds can say whether a service runs."""
 Release = Literal["tree_resume", "stops_research", "send_again"]
 """What sends a held item again (``ChatMessage.release``)."""
 
@@ -100,19 +110,29 @@ def resumable(work: str, following: str | None = None) -> str:
     )
 
 
-def live_roots(project: str, session: str, lease_seconds: float) -> str:
+def stale_after(lease_seconds: float) -> float:
+    """How long after its last renewal a lease is over by the reader's own clock, whatever
+    the run service has seen: far beyond any clock skew between the processes that share
+    the store (ten minutes, or five leases), so that a lease a run left when it died with
+    the service, which no heartbeat ends, does not hold its research for ever."""
+    return max(600.0, 5 * lease_seconds)
+
+
+def live_roots(project: str, session: str, lease_seconds: float, now: float) -> str:
     """SQL selecting the roots of the session's research whose tree holds the session's
     run lease, where ``project`` and ``session`` are SQL for the session: the lease of a
     run of one of its works, or of a Resume of its root, that the run service has not seen
-    go unrenewed for ``lease_seconds``. No reader's clock is read: only the lease's
-    renewal and the run service's heartbeat are compared, as the service compares them
-    when it reaps a dead lease, so a reader's skew can neither make a live tree look dead
-    nor a dead one live. A lease the service has not seen expire, as while no service
-    runs, counts until its holder lets it go or another run takes it over. A session has
+    go unrenewed for ``lease_seconds``, and whose last renewal is not ``stale_after`` older
+    than ``now`` (the reader's clock, seconds since the epoch). The run service's look is
+    the lease's own: its heartbeat and the lease's renewals are compared, as the service
+    compares them when it reaps a dead lease. The reader's clock decides only past
+    ``stale_after``, well beyond any skew, so that it can neither make a live tree look
+    dead nor keep one a dead run left, while no service runs, live for ever. A session has
     one lease, so this is at most a root or two, read once per query."""
     unreaped = (
-        "NOT EXISTS (SELECT 1 FROM service_heartbeat h "  # noqa: S608 - a float, formatted
-        f"WHERE h.renewed_at-l.renewed_at>={float(lease_seconds)!r})"
+        "NOT EXISTS (SELECT 1 FROM service_heartbeat h "  # noqa: S608 - floats, formatted
+        f"WHERE h.renewed_at-l.renewed_at>={float(lease_seconds)!r}) "
+        f"AND l.renewed_at>{float(now) - stale_after(lease_seconds)!r}"
     )
     return (
         "SELECT lw.root FROM run_leases l JOIN research_attempts la "  # noqa: S608 - fixed fragments
@@ -126,32 +146,39 @@ def live_roots(project: str, session: str, lease_seconds: float) -> str:
     )
 
 
-def live(work: str, lease_seconds: float) -> str:
+def live(work: str, lease_seconds: float, now: float) -> str:
     """SQL: whether a run of the tree of the work ``work`` (an alias of ``research_work``)
     holds the session's run lease (``live_roots``)."""
-    return f"{work}.root IN ({live_roots(f'{work}.project', f'{work}.session', lease_seconds)})"
-
-
-def ended(attempt: str, work: str, lease_seconds: float) -> str:
-    """SQL: whether the attempt ``attempt`` (an alias of ``research_attempts``) of the work
-    ``work`` has ended: its outcome is saved, or no run of its tree holds the session's
-    lease (``live``), whatever state its work was left in, as one a run that died left
-    ``running`` and no reaper saw."""
-    return f"({attempt}.outcome IS NOT NULL OR NOT {live(work, lease_seconds)})"
+    roots = live_roots(f"{work}.project", f"{work}.session", lease_seconds, now)
+    return f"{work}.root IN ({roots})"
 
 
 def tree_live(
-    db: sqlite3.Connection, project: str, session: str, root: str, lease_seconds: float
+    db: sqlite3.Connection,
+    project: str,
+    session: str,
+    root: str,
+    lease_seconds: float,
+    now: float,
 ) -> bool:
     """Whether a run of ``root``'s tree holds the session's lease now (``live``)."""
     return (
         db.execute(
             "SELECT 1 FROM research_work w WHERE w.project=? AND w.session=? AND w.work=? "  # noqa: S608 - fixed fragments
-            f"AND {live('w', lease_seconds)}",
+            f"AND {live('w', lease_seconds, now)}",
             (project, session, root),
         ).fetchone()
         is not None
     )
+
+
+def running_text(db: sqlite3.Connection, lease_seconds: float, now: float) -> str:
+    """What a refusal for ``RUNNING`` says: where to stop the run that holds the session,
+    and, while no run service runs to end a dead run's lease, that it does not."""
+    found = db.execute("SELECT renewed_at FROM service_heartbeat").fetchone()
+    if found is not None and now - float(found[0]) < SERVICE_SECONDS:
+        return STILL_RUNNING
+    return NO_SERVICE.format(minutes=round(stale_after(lease_seconds) / 60))
 
 
 RELEASED_FOR: Final = (

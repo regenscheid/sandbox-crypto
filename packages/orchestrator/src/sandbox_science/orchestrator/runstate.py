@@ -38,10 +38,11 @@ from sandbox_science.contracts.model import Contract, UserName
 
 from .continuity.holds import (
     RUNNING,
-    STILL_RUNNING,
+    SERVICE_SECONDS,
     USER_STOP,
     Release,
     resumable,
+    running_text,
     stop_tree,
     tree_live,
 )
@@ -58,8 +59,6 @@ from .questions import Question, answer_with, answered_by, by_message, waiting
 
 LEASE_SECONDS: Final = 60.0
 """How long a run's lease outlives its last renewal (RS-5)."""
-SERVICE_SECONDS: Final = 30.0
-"""How old the run service's heartbeat may be while it runs (RS-3)."""
 _log = logging.getLogger(__name__)
 
 TOKEN_CALLS: Final = (
@@ -651,13 +650,16 @@ class RunState:
                 if found.offered is None
                 else db.execute(_OFFERED_ROOT, (project, session, found.offered)).fetchone()
             )
+            at = self._now().timestamp()
             live = offered is not None and tree_live(
-                db, project, session, str(offered[0]), self.lease_seconds
+                db, project, session, str(offered[0]), self.lease_seconds, at
             )
             if live:
                 # Its run still holds the session, as a stopped one does until it ends: it
                 # may yet answer the message, and its research is never stopped from here.
-                raise ControlError(CONFLICT, STILL_RUNNING, {"reason": RUNNING})
+                raise ControlError(
+                    CONFLICT, running_text(db, self.lease_seconds, at), {"reason": RUNNING}
+                )
             if found.release == "stops_research" and offered is not None:
                 stop_tree(db, project, session, str(offered[0]), now)
             db.execute(

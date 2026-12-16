@@ -407,7 +407,7 @@ def refused_running(annotations: Annotations, request: str) -> None:
         with pytest.raises(ControlError) as refused:
             annotations.settle(PROJECT, SESSION, request, action)
         assert refused.value.details == {"reason": "running"}
-        assert "still working" in refused.value.message  # and where to stop it
+        assert "Ctrl-C" in refused.value.message  # and where to stop that run
 
 
 async def test_a_request_research_that_runs_was_offered_is_not_held(harness: Harness) -> None:
@@ -702,6 +702,74 @@ async def test_the_service_delivers_held_input_a_response_consumed(harness: Harn
         assert harness.request_states() == {request: "delivered"}
         assert service.runs.consumed_held() == []
         assert service.annotations.consumed() == []
+        await service.close()
+
+
+async def test_stopping_research_that_waits_for_the_model_holds_what_waited(
+    harness: Harness,
+) -> None:
+    """M1 of the fifth round's review: during an outage the user's Resume, tried while the
+    model service is still down, ends blocked, and the recovery card offers Stop this
+    research. That Stop holds what waited for the research, as the session's Stop holds it:
+    the message written during the wait and the work request no run was offered. Nothing
+    waits for the model any more, and nothing starts a run by itself."""
+    root = OLDER
+    projects = ProjectStore(harness.state)
+    documents = harness.documents()
+    try:
+        works, state = WorkRecords(projects.control), RunState(projects.control)
+        annotations = Annotations(documents)
+        state.post(PROJECT, SESSION, "m-1", "The original question.", author="user")
+        works.admit(PROJECT, SESSION, root)
+        state.acquire(PROJECT, SESSION, root, "holder")
+        state.offer(PROJECT, SESSION, ["m-1"], root)
+        state.release(PROJECT, SESSION, "holder")
+        works.block(PROJECT, SESSION, root, f"{UNAVAILABLE}: the gateway cannot connect")
+        state.hold(PROJECT, SESSION, ["m-1"], UNAVAILABLE)
+        state.post(PROJECT, SESSION, "m-2", "Are you there?", author="user")
+        late = harness.work_request("op-late", "And check the bound.")
+        assert state.waits_for_model(PROJECT, SESSION)
+        resume = works.request(PROJECT, SESSION)  # tried while the service is still down
+        assert resume is not None
+        works.reject_queued(PROJECT, SESSION, resume, f"{UNAVAILABLE}: the gateway is down")
+        stopped = works.stop_research(PROJECT, SESSION, root, lease_seconds=60)
+        assert (stopped.stopped, stopped.held) == (1, 1)
+        by = {m.message_id: (m.state, m.reason) for m in state.messages(PROJECT, SESSION)}
+        assert by == {"m-1": ("held", UNAVAILABLE), "m-2": ("held", USER_STOP)}
+        assert not state.waits_for_model(PROJECT, SESSION)
+        assert state.waiting() == []
+        assert held(annotations) == [(late, USER_STOP, "send_again")]
+        assert annotations.waiting((PROJECT, SESSION)) == []
+    finally:
+        documents.close()
+        projects.close()
+
+
+async def test_after_stop_a_request_the_run_had_not_taken_is_answered_on_its_own(
+    harness: Harness,
+) -> None:
+    """L4 of the fifth round's review, the coordinator's extension of the owner's decision
+    of 2026-12-15 on messages, which the owner can reverse: a work request the user makes
+    while a run works, which that run has not taken (it waits in a model call), is not
+    held by the user's Stop. A run of its own answers it after the Stop."""
+    post(harness, "m-1", "Start the long computation.")
+    gate = Gate()
+    script = (Reply("Never sent.", before=gate), Reply("Explained after the Stop."))
+    async with serving(harness, *script, serve=False) as service:
+        await service.tick()
+        await asyncio.wait_for(gate.entered.wait(), 20)
+        first = service.active[PROJECT, SESSION].task
+        assert first is not None
+        request = harness.work_request("op-meanwhile", "Explain the bound meanwhile.")
+        WorkRecords(service.stores.projects.control).stop_session(PROJECT, SESSION)
+        await service.tick()  # sees the Stop: the run is cancelled
+        await first
+        gate.release.set()
+        await ran(service)  # lets the stopped run go, and starts one for the request
+        _, second = names(harness)
+        assert record(harness, second).delivered["requests"] == [request]
+        assert states(harness) == {"m-1": "held"}
+        assert harness.request_states() == {request: "delivered"}
         await service.close()
 
 

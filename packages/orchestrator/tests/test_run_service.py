@@ -1493,17 +1493,18 @@ def test_stopping_one_research_stops_it_alone(tmp_path: Path) -> None:
     with pytest.raises(ControlError) as refused:
         holds.works.stop_research("p", "s", live, lease_seconds=60)
     assert refused.value.details == {"reason": "running"}
-    assert "still working" in refused.value.message
+    assert "Ctrl-C" in refused.value.message  # where to stop that run
     assert holds.works.get("p", "s", live).state == "running"
     holds.projects.close()
 
 
 def test_a_readers_clock_does_not_decide_whether_research_runs(tmp_path: Path) -> None:
     """L1 of the fourth round's review: whether a run of research holds the session's lease
-    compares no reader's clock, only the lease's renewal with the run service's heartbeat,
-    as the service compares them when it reaps a dead lease. A reader whose clock runs a
-    lease ahead still sees the live tree as live; a heartbeat a lease after the last
-    renewal makes it dead, whatever the reader's clock."""
+    compares the lease's renewal with the run service's heartbeat, as the service compares
+    them when it reaps a dead lease. A reader's clock decides only past ``stale_after``
+    (ten minutes), far beyond any skew: a reader five minutes ahead, or any time behind,
+    still sees the live tree as live; a heartbeat a lease after the last renewal makes it
+    dead, whatever the reader's clock."""
     holds = Holds(tmp_path)
     older, live = PAUSED, "20261215T000003000000Z-live"
     holds.paused(older, "m-older")
@@ -1513,16 +1514,62 @@ def test_a_readers_clock_does_not_decide_whether_research_runs(tmp_path: Path) -
     holds.state.offer("p", "s", ["m-live"], live)
     holds.state.hold("p", "s", ["m-live"])  # as a stopping run's hook holds it
     now = datetime.now(UTC)
-    ahead = RunState(holds.projects.control, clock=FakeClock(now + timedelta(seconds=600)))
-    with pytest.raises(ControlError) as refused:
-        ahead.discard("p", "s", "m-live")
-    assert refused.value.details == {"reason": "running"}
-    renewed = holds.state.lease("p", "s")
-    assert renewed is not None
+    for skew in (timedelta(minutes=5), -timedelta(hours=6)):
+        reader = RunState(holds.projects.control, clock=FakeClock(now + skew))
+        with pytest.raises(ControlError) as refused:
+            reader.discard("p", "s", "m-live")
+        assert refused.value.details == {"reason": "running"}
     service = RunState(holds.projects.control, clock=FakeClock(now + timedelta(seconds=61)))
     service.beat("the-service")  # the service has seen the lease go a lease unrenewed
-    behind = RunState(holds.projects.control, clock=FakeClock(now - timedelta(seconds=600)))
+    behind = RunState(holds.projects.control, clock=FakeClock(now - timedelta(hours=6)))
     assert behind.discard("p", "s", "m-live").state == "refused"
+    holds.projects.close()
+
+
+def test_a_lease_a_dead_run_left_while_no_service_runs_ends(tmp_path: Path) -> None:
+    """L1 of the fifth round's review: while no run service beats, no heartbeat ends a
+    lease a run left when it died with the service. Until ``stale_after`` (ten minutes)
+    has passed since its last renewal, Send again is refused, saying that the service is
+    not running and when the lease is over; after that, by the reader's own clock, the
+    lease is over, and the message is the user's."""
+    holds = Holds(tmp_path)
+    run = PAUSED
+    holds.post("m-1")
+    holds.works.admit("p", "s", run)
+    holds.state.acquire("p", "s", run, "holder-dead")
+    holds.state.offer("p", "s", ["m-1"], run)
+    holds.works.stop_session("p", "s")  # the user's Stop holds m-1; the run dies with it
+    now = datetime.now(UTC)
+    soon = RunState(holds.projects.control, clock=FakeClock(now + timedelta(minutes=5)))
+    with pytest.raises(ControlError) as refused:
+        soon.send_again("p", "s", "m-1")
+    assert refused.value.details == {"reason": "running"}
+    assert "run service is not running" in refused.value.message
+    assert "10 minutes" in refused.value.message
+    # A run that renews its lease while a service runs: the other words.
+    soon.renew("p", "s", "holder-dead")
+    soon.beat("a-service")
+    with pytest.raises(ControlError) as working:
+        soon.send_again("p", "s", "m-1")
+    assert "is still working" in working.value.message
+    with holds.projects.control.write() as tx:
+        tx.sql.execute("DELETE FROM service_heartbeat")  # the service dies with the run
+    later = RunState(holds.projects.control, clock=FakeClock(now + timedelta(minutes=16)))
+    assert later.send_again("p", "s", "m-1").state == "queued"
+    holds.projects.close()
+
+
+def test_stopping_research_that_holds_input_needs_no_failed_resume(tmp_path: Path) -> None:
+    """L3 of the fifth round's review: paused research that holds what the user wrote, for
+    its own Resume (``tree_resume``), can be stopped alone without a paid Resume first; its
+    input is then the user's to send again or discard."""
+    holds = Holds(tmp_path)
+    holds.paused(PAUSED, "m-1")
+    assert holds.held()["m-1"] == ("held", None, "tree_resume")
+    stopped = holds.works.stop_research("p", "s", PAUSED, lease_seconds=60)
+    assert stopped.stopped == 1
+    assert holds.works.get("p", "s", PAUSED).state == "stopped"
+    assert holds.held()["m-1"] == ("held", None, "send_again")
     holds.projects.close()
 
 

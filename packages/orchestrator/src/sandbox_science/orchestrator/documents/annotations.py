@@ -22,13 +22,13 @@ from sandbox_science.orchestrator.continuity.holds import (
     RELEASED_FOR,
     RESEARCH_OFFER,
     RUNNING,
-    STILL_RUNNING,
     STOP_HELD,
     USER_STOP,
     Release,
     live_roots,
     next_root,
     resumable,
+    running_text,
     stop_tree,
     tree_live,
 )
@@ -73,7 +73,7 @@ _CONSUMED: Final = (
 """A model response consumed the request ``{0}``: reconciliation delivers it."""
 
 
-def _requests_of(lease_seconds: float, *, only: bool) -> str:
+def _requests_of(lease_seconds: float, now: float, *, only: bool) -> str:
     """The common table expressions of the session's open work requests and what holds
     them, read once per query and bounded by the session (the named parameters
     ``:project`` and ``:session``, and, with ``only``, ``:ids``, a JSON list of the
@@ -88,7 +88,7 @@ def _requests_of(lease_seconds: float, *, only: bool) -> str:
         "WITH open(request_id,thread_id,entry_id,place) AS MATERIALIZED (SELECT request_id,"  # noqa: S608 - fixed fragments
         "thread_id,entry_id,rowid FROM annotation_requests WHERE project_id=:project "
         f"AND session_id=:session AND state!='responded' AND delivered_run IS NULL{ids}), "
-        f"live(root) AS MATERIALIZED ({live_roots(':project', ':session', lease_seconds)}), "
+        f"live(root) AS MATERIALIZED ({live_roots(':project', ':session', lease_seconds, now)}), "
         f"following(root) AS MATERIALIZED (SELECT {next_root(':project', ':session')}), "
         # The session's offers of requests, read once, in their table's order.
         "offers(request,work,ended) AS MATERIALIZED (SELECT m.value,a.work,"
@@ -108,14 +108,14 @@ def _requests_of(lease_seconds: float, *, only: bool) -> str:
     )
 
 
-def _held_requests(lease_seconds: float, *, only: bool) -> str:
+def _held_requests(lease_seconds: float, now: float, *, only: bool) -> str:
     """The session's held work requests, as ``HeldRequest`` reads them, then the work
     each is held for, its root and the request's place: offered to a run of research work
     whose attempt has ended and that did not complete, or held by the user's Stop, and
     offered to no run that has not ended. The parameters are ``_requests_of``'s, and
     ``:user_stop``, ``:unavailable_glob`` and ``:unavailable`` for the reason."""
     return (
-        _requests_of(lease_seconds, only=only)  # noqa: S608 - fixed fragments
+        _requests_of(lease_seconds, now, only=only)  # noqa: S608 - fixed fragments
         + "SELECT DISTINCT o.request_id,o.thread_id,t.document_id,e.body,e.created_at,w.work,"  # noqa: S608 - fixed fragments
         "w.root,CASE WHEN w.state IN ('completed','stopped') THEN :user_stop "
         "WHEN w.reason GLOB :unavailable_glob THEN :unavailable ELSE 'interrupted' END,"
@@ -1153,7 +1153,7 @@ class Annotations:
         """The session's held work requests (``_held_requests``), or, given ``requests``,
         those of them."""
         return db.execute(
-            _held_requests(_lease_seconds(), only=requests is not None),
+            _held_requests(_lease_seconds(), self.clock(), only=requests is not None),
             {
                 "project": project,
                 "session": session,
@@ -1171,7 +1171,7 @@ class Annotations:
         run may still answer it."""
         return (
             db.execute(
-                _requests_of(_lease_seconds(), only=True)  # noqa: S608 - fixed fragments
+                _requests_of(_lease_seconds(), self.clock(), only=True)  # noqa: S608 - fixed fragments
                 + "SELECT 1 FROM offers WHERE request=:request AND NOT ended",
                 {
                     "project": project,
@@ -1246,7 +1246,7 @@ class Annotations:
                 )
                 raise DocumentError(
                     CONFLICT,
-                    STILL_RUNNING
+                    running_text(db, lease_seconds, now)
                     if state == RUNNING
                     else f"work request {request_id!r} is not held",
                     {"reason": state},
@@ -1262,8 +1262,10 @@ class Annotations:
                     {"reason": "tree_resume"},
                 )
             roots = sorted({str(row[6]) for row in rows if row[8] == "stops_research"})
-            if any(tree_live(db, project, session, root, lease_seconds) for root in roots):
-                raise DocumentError(CONFLICT, STILL_RUNNING, {"reason": RUNNING})
+            if any(tree_live(db, project, session, root, lease_seconds, now) for root in roots):
+                raise DocumentError(
+                    CONFLICT, running_text(db, lease_seconds, now), {"reason": RUNNING}
+                )
             for root in roots:
                 stop_tree(db, project, session, root, _iso(now))
             db.executemany(
