@@ -55,6 +55,10 @@ export const chatApi = {
     post<Requested>(`${at(project, session)}/runs/${part(run)}/cancel`, {}),
   /** Stop the session's research: its run, a queued Resume and any automatic retry. */
   stop: (project: string, session: string) => post<SessionStop>(`${at(project, session)}/stop`, {}),
+  /** Stop one research alone, the tree `root`: no run is cancelled, no other research
+   * stopped, and what it was given waits for the user (RS-11, RS-12). */
+  stopResearch: (project: string, session: string, root: string) =>
+    post<SessionStop>(`${at(project, session)}/research/${part(root)}/stop`, {}),
   /** Send a held message again, once, as fresh input; or discard it (RS-11, RS-12). Only
    * for a message the session's Resume would not send now (`release` `send_again` or
    * `stops_research`, which stops the research it was offered to), or, to discard, a

@@ -31,7 +31,13 @@ import {
   type WorkStep,
 } from './conversation';
 import { agentHref, parseRoute } from './router';
-import { activeSubagents, canStop, sessionStatus, subagentText } from './sessionStatus';
+import {
+  activeSubagents,
+  canStop,
+  resumeRefused,
+  sessionStatus,
+  subagentText,
+} from './sessionStatus';
 import { attachmentMessage, splitAttachments } from './uploads';
 
 const event = (seq: number, minute: number, kind: RunEvent['kind'], data = {}): RunEvent => ({
@@ -463,8 +469,10 @@ describe('the session status', () => {
       false,
     );
     expect(canStop({ ...idle, closed: true, running: true })).toBe(false);
-    // Research whose latest Resume failed, whatever the cause, can always be stopped; one
-    // the user's Stop ended, or with nothing unfinished, offers none.
+  });
+  it('offers to stop research alone once its latest Resume failed', () => {
+    // Whatever the cause but the user's Stop, while the research is unfinished: the
+    // recovery card's Stop this research, which stops that research alone.
     const resume = (status: 'blocked' | 'finished', reason: string | null, created = 2) => ({
       request: `req-${created}`,
       root: 'work-root',
@@ -472,17 +480,22 @@ describe('the session status', () => {
       status,
       reason,
     });
-    const failed = (resumes: ReturnType<typeof resume>[], unfinished = 1) => ({
-      ...idle,
-      recovery: { unfinished, active: false, root: 'work-root', resumes },
+    const page = (resumes: ReturnType<typeof resume>[], unfinished = 1) => ({
+      unfinished,
+      root: 'work-root',
+      resumes,
     });
     const old = resume('finished', null, 1);
-    expect(canStop(failed([old, resume('blocked', 'ValidationError: no blueprint')]))).toBe(true);
-    expect(canStop(failed([old, resume('blocked', 'user_stop')]))).toBe(false);
-    expect(canStop(failed([resume('blocked', 'interrupted', 1), resume('finished', null)]))).toBe(
-      false,
-    );
-    expect(canStop(failed([resume('blocked', 'interrupted')], 0))).toBe(false);
+    const failed = resume('blocked', 'ValidationError: no blueprint');
+    expect(resumeRefused(page([old, failed]))).toBe('ValidationError: no blueprint');
+    expect(resumeRefused(page([old, resume('blocked', 'user_stop')]))).toBeNull();
+    expect(
+      resumeRefused(page([resume('blocked', 'interrupted', 1), resume('finished', null)])),
+    ).toBeNull();
+    expect(resumeRefused(page([failed], 0))).toBeNull();
+    // The header's Stop is the session's, which a failed Resume alone does not offer.
+    const idle = { closed: false, running: false };
+    expect(canStop({ ...idle, recovery: { ...page([old, failed]), active: false } })).toBe(false);
   });
   it('counts the delegated runs that run now', () => {
     const run = (role: 'main' | 'delegated', state: 'running' | 'ended') =>

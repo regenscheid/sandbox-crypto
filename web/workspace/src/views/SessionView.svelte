@@ -275,7 +275,7 @@
     {#if stoppable}<button
         type="button"
         disabled={acting.busy}
-        title="Stop the research and any automatic retry; its background jobs keep running"
+        title="Stop the session's research: its run, a queued Resume and any automatic retry, and research that waits for the model service; its background jobs keep running, and a run started from the command line stops only there"
         onclick={stop}>Stop</button
       >{:else if status.tone === 'stopped'}<button
         type="button"

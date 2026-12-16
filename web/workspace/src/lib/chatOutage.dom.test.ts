@@ -252,10 +252,11 @@ async function card(status: StatusPage) {
   document.body.append(target);
   const resume = vi.fn(async () => {});
   const stop = vi.fn(async () => {});
+  const stopResearch = vi.fn(async (_root: string) => {});
   const props = { projectId: 'p', sessionId: 's', held: true, busy: false, closed: false };
-  mounted.push(mount(ChatRecovery, { target, props: { ...props, resume, stop } }));
+  mounted.push(mount(ChatRecovery, { target, props: { ...props, resume, stop, stopResearch } }));
   await settle();
-  return { target, resume, stop };
+  return { target, resume, stop, stopResearch };
 }
 
 const said = (target: HTMLElement) => (target.textContent ?? '').replace(/\s+/g, ' ');
@@ -271,7 +272,7 @@ it('says the model service is unavailable, what failed, and that nothing retries
   expect(resume).toHaveBeenCalledOnce();
 });
 
-it('offers Stop, beside Resume, once the latest Resume of the research failed', async () => {
+it('offers to stop the research alone, beside Resume, once its latest Resume failed', async () => {
   const resumes = [
     {
       request: 'req-1',
@@ -281,15 +282,17 @@ it('offers Stop, beside Resume, once the latest Resume of the research failed', 
       reason: 'ValueError: bad',
     },
   ] as StatusPage['resumes'];
-  const { target, stop } = await card(page({ resumes }));
+  const { target, stop, stopResearch } = await card(page({ resumes }));
   expect(said(target)).toContain('The last resume did not start: ValueError: bad');
   const buttons = [...target.querySelectorAll('button')];
   expect(buttons.map((button) => button.textContent)).toEqual([
     'Resume research',
     'Stop this research',
   ]);
+  expect(buttons[1]!.title).toContain('Stops this research alone');
   buttons[1]!.click();
-  expect(stop).toHaveBeenCalledOnce();
+  expect(stopResearch).toHaveBeenCalledWith('work-root');
+  expect(stop).not.toHaveBeenCalled();
 });
 
 it('offers Stop while an automatic retry waits for its next attempt', async () => {

@@ -3,9 +3,9 @@
   Unfinished research below the conversation, from the session's recovery status: an
   automatic retry it waits for, with Stop, which ends it (D100); a model service that could
   not be reached, which nothing retries, with what failed and Resume (the owner's decision
-  of 2026-12-15); or research that stopped, with Resume, and Stop too when its latest
-  Resume failed, so that the user always has a way out. Text from the server is shown as
-  text.
+  of 2026-12-15); or research that stopped, with Resume, and Stop this research when its
+  latest Resume failed, which stops that research alone, so that the user always has a way
+  out. Text from the server is shown as text.
 -->
 <script lang="ts">
   import type { StatusPage } from '../lib/api-types';
@@ -25,6 +25,7 @@
     closed,
     resume,
     stop = null,
+    stopResearch = null,
   }: {
     projectId: string;
     sessionId: string;
@@ -34,6 +35,8 @@
     resume: () => Promise<void>;
     /** Stop the research and any automatic retry it waits for. */
     stop?: (() => Promise<void>) | null;
+    /** Stop the research the card shows alone, the tree `root`. */
+    stopResearch?: ((root: string) => Promise<void>) | null;
   } = $props();
   let state = $state<PollState<StatusPage>>(initialPoll());
   const recovery = $derived(state.data);
@@ -41,6 +44,8 @@
   /** The latest Resume of this research, when it did not start, with why: Stop is offered
    * then too, so that research a Resume cannot continue always has a way out. */
   const refused = $derived(resumeRefused(recovery));
+  /** The research the card shows, which Stop this research stops alone. */
+  const shownRoot = $derived(recovery?.root ?? null);
   /** The automatic retry the research waits for, between attempts. */
   const retry = $derived(recovery?.retry ?? null);
   /** What failed, when the model service could not be reached. */
@@ -113,7 +118,13 @@
     {/each}
     <div class="actions">
       <button class="primary-button" disabled={busy} onclick={resume}>Resume research</button>
-      {#if refused && stop}<button disabled={busy} onclick={stop}>Stop this research</button>{/if}
+      {#if refused && stopResearch && shownRoot !== null}<button
+          disabled={busy}
+          title="Stops this research alone: no Resume continues it then, and what it was given waits for you to send again or discard. Nothing else stops."
+          onclick={() => {
+            if (shownRoot !== null) void stopResearch?.(shownRoot);
+          }}>Stop this research</button
+        >{/if}
     </div>
   </section>
 {/if}

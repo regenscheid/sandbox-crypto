@@ -401,6 +401,11 @@
     if (await submit(asking, () => chatApi.stop(projectId, sessionId).then(() => undefined)))
       feed?.recheck();
   }
+  /** Stop one research alone, whose latest Resume failed (RS-11, RS-12). */
+  async function stopResearch(root: string) {
+    const request = () => chatApi.stopResearch(projectId, sessionId, root).then(() => undefined);
+    if (await submit(asking, request)) feed?.recheck();
+  }
   function closedOf(run: WatchedRun): Question[] {
     return (chat?.questions ?? []).filter(
       (question) => question.run === run.run && question.state !== 'open',
@@ -475,7 +480,16 @@
         {others}
       />
       <HeldRequests {requests} settle={settleRequest} busy={asking.busy} {others} />
-      <ChatRecovery {projectId} {sessionId} {held} busy={asking.busy} {closed} {resume} {stop} />
+      <ChatRecovery
+        {projectId}
+        {sessionId}
+        {held}
+        busy={asking.busy}
+        {closed}
+        {resume}
+        {stop}
+        {stopResearch}
+      />
       {#if asking.error}<ErrorMessage error={asking.error} />{/if}
     {/if}
     {#each permissions as request (`${request.source}:${request.kind}:${request.seq}`)}
