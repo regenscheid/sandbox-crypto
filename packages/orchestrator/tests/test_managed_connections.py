@@ -866,6 +866,20 @@ def test_a_revocation_not_made_is_said_never_silent(
     assert event.detail["revocation"] == said.outcome
 
 
+def test_a_second_disconnect_leaves_the_first_ones_revocation_to_be_made(store: Store) -> None:
+    """MC-59: a disconnect asked again while the first one's revocation waits is refused, so
+    that the grant is still revoked before its provider goes, not left live upstream."""
+    store.registered()
+    store.exchanged()
+    managed.disconnect(store.records, ADMIN, "notes", expected=store.connection().revision)
+    with pytest.raises(ControlError, match="being disconnected"):
+        managed.disconnect(store.records, ADMIN, "notes", expected=store.connection().revision)
+    found = store.connection().connection
+    assert (found.state, found.step) == ("awaiting_connection", "disconnecting")
+    (job,) = managed.jobs(store.records).revoke
+    assert job.provider == "ss-mcp-notes"
+
+
 def test_a_removed_servers_connection_is_disconnected(store: Store) -> None:
     store.registered()
     store.exchanged()

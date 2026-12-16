@@ -2334,7 +2334,8 @@ F22's findings on how OpenShell 0.1.12 takes the pushed token. These are the lim
   project nothing beyond what its policy's oauth entry names, as above. Nothing
   re-authorizes on its own (D66).
 - **Disconnect** (MC-59 as amended): the connection `awaiting_connection` at once, which
-  holds the server back from every project; then the registrar pauses the server's calls
+  holds the server back from every project (a disconnect asked again while one is under way
+  is refused, so that its revocation is still made); then the registrar pauses the server's calls
   and drains those in flight, revokes the grant's refresh token at the pinned revocation
   endpoint (on its issuer's host, bound into what was sealed) with
   `token_type_hint=refresh_token` and the client's authentication (RFC 7009), the pause

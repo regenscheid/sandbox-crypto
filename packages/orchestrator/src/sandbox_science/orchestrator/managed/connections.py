@@ -650,6 +650,12 @@ def disconnect(records: ManagedRecords, actor: Actor, server: str, *, expected: 
             raise _moved(server, revision, expected)
         if not body.live and body.step is None:
             raise ControlError(CONFLICT, f"server {server} is not connected")
+        if body.step == "disconnecting":
+            # A second disconnect would end the pending revocation, leaving the grant live at
+            # the authorization server while its provider went (MC-59).
+            raise ControlError(
+                CONFLICT, f"server {server} is being disconnected: its grant's revocation waits"
+            )
         _ended(db, body, "disconnected")
         held = body.live or body.step == "exchanging"
         body = body.model_copy(
