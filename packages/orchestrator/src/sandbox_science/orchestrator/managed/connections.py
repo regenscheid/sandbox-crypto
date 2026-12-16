@@ -399,10 +399,7 @@ def connect(
         record = _oauth(row(db, "server", server), server, active=True)
         revision, body, _ = stored(db, server)
         if revision != expected:
-            raise ControlError(
-                CONFLICT, f"server {server}'s connection is at revision {revision}, not "
-                f"{expected}: read it again",
-            )  # fmt: skip
+            raise _moved(server, revision, expected)
         if body.step in ("exchanging", "disconnecting"):
             raise ControlError(CONFLICT, f"server {server}'s {body.step} is under way: wait for it")
         assert record.url is not None  # noqa: S101 - _oauth refuses a record with none
@@ -650,10 +647,7 @@ def disconnect(records: ManagedRecords, actor: Actor, server: str, *, expected: 
         _oauth(row(db, "server", server), server, active=False)
         revision, body, _ = stored(db, server)
         if revision != expected:
-            raise ControlError(
-                CONFLICT, f"server {server}'s connection is at revision {revision}, not "
-                f"{expected}: read it again",
-            )  # fmt: skip
+            raise _moved(server, revision, expected)
         if not body.live and body.step is None:
             raise ControlError(CONFLICT, f"server {server} is not connected")
         _ended(db, body, "disconnected")
@@ -1571,6 +1565,18 @@ def _ended(db: sqlite3.Connection, body: Connection, why: str) -> None:
     supersedes it."""
     if body.attempt is not None:
         _finish(db, body.attempt, "failed", None, {"reason": why})
+
+
+def _moved(server: str, revision: int, expected: int) -> ControlError:
+    """The refusal of a change that names a revision of the connection it is no longer at
+    (MC-3): its ``details`` name the revision it is at, as a record's conflict does, so that
+    a page tells a connection changed since it read it from any other conflict, such as
+    one whose registration no longer fits (lane M6's ``stale``)."""
+    return ControlError(
+        CONFLICT,
+        f"server {server}'s connection is at revision {revision}, not {expected}: read it again",
+        {"revision": revision},
+    )
 
 
 def _flowing(body: Connection) -> Connection:

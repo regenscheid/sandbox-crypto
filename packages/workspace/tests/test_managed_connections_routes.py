@@ -174,6 +174,42 @@ async def test_an_admins_connect_answers_the_url_and_only_its_session_completes_
     deployment.control.close()
 
 
+async def test_a_connect_or_disconnect_of_a_connection_that_moved_names_its_revision(
+    aiohttp_client: ClientFactory, state_dir: Path, static_dir: Path
+) -> None:
+    """MC-3, as the app's pages read it (lane M6's ``stale``): a Connect or a Disconnect
+    naming a revision the connection has moved past is a 409 that changes nothing, whose
+    details name the revision it is at."""
+    deployment = Deployment(state_dir)
+    authentik = Authentik()
+    client = await aiohttp_client(
+        create_app(
+            ProjectStore(state_dir, readonly=True),
+            static_dir,
+            login_token=TOKEN,
+            forward_auth=authentik.verifier(ADMINS),
+        )
+    )
+    origin = {"Origin": str(client.make_url("/")).rstrip("/")}
+    admin = {**as_user(authentik.token("carol", (USERS, ADMINS))), **origin}
+    assert (
+        await client.post(
+            "/api/v0/managed/servers/notes/connect", json={"expected": 0}, headers=admin
+        )
+    ).status == 200
+    deployment.discovered()
+    at = managed.connection(deployment.records, "notes").revision
+    for route in ("connect", "disconnect"):
+        moved = await client.post(
+            f"/api/v0/managed/servers/notes/{route}", json={"expected": at - 1}, headers=admin
+        )
+        assert moved.status == 409
+        error = (await moved.json())["error"]
+        assert (error["kind"], error["details"]) == ("conflict", {"revision": at})
+    assert managed.connection(deployment.records, "notes").revision == at
+    deployment.control.close()
+
+
 async def test_the_callback_of_an_attempt_the_cli_began_is_an_admins_once(
     aiohttp_client: ClientFactory,
     state_dir: Path,
@@ -279,6 +315,19 @@ async def test_each_servers_callback_page_needs_no_session_and_echoes_nothing(
     assert "pathname.split" in said  # the server and its segment are the path's
     assert "segment" in said
     assert "innerHTML" not in said
+    # Once done, it sends the admin back to the workspace's tab, or has them close this one.
+    assert "Return to the workspace's tab" in said
+    assert "close this tab" in said
+    # In the app's look, from a stylesheet of the same origin, as the policy admits alone.
+    assert '<link rel="stylesheet" href="/oauth/callback.css">' in text
+    assert "<style" not in text
+    assert "style=" not in text
+    style = await client.get("/oauth/callback.css")
+    assert style.status == 200
+    assert style.headers["Content-Type"] == "text/css; charset=utf-8"
+    assert style.headers["Cache-Control"] == "no-store"
+    assert "style-src 'self'" in style.headers["Content-Security-Policy"]
+    assert "--primary: #173448" in await style.text()
     # Its answer is an API route: no session, no callback.
     posted = await client.post(
         "/api/v0/managed/oauth/callback",
@@ -308,7 +357,9 @@ async def test_without_an_admin_group_the_app_connects_disconnects_and_completes
             f"/api/v0/managed/servers/notes/{route}", json={"expected": 0}, headers=origin
         )
         assert refused.status == 403
-        assert "needs an admin group" in (await refused.json())["error"]["message"]
+        said = (await refused.json())["error"]["message"]
+        assert "needs an admin group" in said
+        assert f"(managed {route})" in said  # the operator's own command, not a credential's
     managed.connect(
         deployment.records, Actor(way="cli", name="andy"), "notes", expected=0,
         origin=managed.recorded_callback(state_dir),
@@ -330,7 +381,9 @@ async def test_without_an_admin_group_the_app_connects_disconnects_and_completes
             "/api/v0/managed/oauth/callback", json={**answer, "claim": claim}, headers=origin
         )
         assert refused.status == 403
-        assert "needs an admin group" in (await refused.json())["error"]["message"]
+        said = (await refused.json())["error"]["message"]
+        assert "needs an admin group" in said
+        assert "(managed connect --wait)" in said
     found = managed.connection(deployment.records, "notes").connection
     assert found.step == "signing_in"
     deployment.control.close()

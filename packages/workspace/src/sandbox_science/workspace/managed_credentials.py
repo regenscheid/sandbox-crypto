@@ -66,15 +66,18 @@ async def key(request: web.Request) -> web.Response:
     return await json_response(request, found)
 
 
-def require_credential_admin(request: web.Request, action: str) -> None:
+def require_credential_admin(
+    request: web.Request, action: str, command: str = "managed credential"
+) -> None:
     """Refuse ``action`` on a credential (403) unless an admin group is configured and the
     request's user is in it: without a group every user is an admin (D104), and a
-    credential decides as which account every project's calls go."""
+    credential decides as which account every project's calls go. The refusal names the
+    operator's ``command`` that does it instead."""
     if not request.app.get(ADMIN_GROUP):
         raise ProjectError(
             ErrorKind.POLICY_DENIED,
             f"{action} through the app needs an admin group (D104), which this workspace has "
-            "not: every user is an admin here; the operator's CLI does it (managed credential)",
+            f"not: every user is an admin here; the operator's CLI does it ({command})",
         )
     require_admin(request, action)
 

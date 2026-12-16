@@ -190,6 +190,34 @@ def test_a_first_connect_asks_a_discovery_and_only_an_admin_or_the_operator_may(
     assert {e.actor.name for e in refused} == {"bob", "andy"}
 
 
+def test_a_change_of_a_connection_read_before_it_moved_names_its_revision(
+    store: Store,
+) -> None:
+    """MC-3, as lane M6's pages tell it: a connect or a disconnect naming a revision the
+    connection is no longer at is a conflict whose details name the revision it is at; a
+    conflict of any other kind names none, so a page reads only the first as "it changed"
+    (a live connection whose registration no longer fits says to disconnect it first)."""
+    store.registered()
+    store.exchanged()
+    at = store.connection().revision
+    for change in (
+        lambda: managed.connect(
+            store.records, ADMIN, "notes", expected=at - 1, origin=ORIGIN, binding=BINDING
+        ),
+        lambda: managed.disconnect(store.records, ADMIN, "notes", expected=at - 1),
+    ):
+        with pytest.raises(ControlError, match="read it again") as refused:
+            change()
+        assert (refused.value.kind, refused.value.details) == ("conflict", {"revision": at})
+    assert store.connection().revision == at  # nothing changed
+    with pytest.raises(ControlError, match="disconnect it first") as unfit:
+        managed.connect(
+            store.records, ADMIN, "notes", expected=at, origin="http://127.0.0.1:8200",
+            binding=BINDING,
+        )  # fmt: skip
+    assert (unfit.value.kind, unfit.value.details) == ("conflict", {})
+
+
 @pytest.mark.parametrize(
     ("server", "match"),
     [
