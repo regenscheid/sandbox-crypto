@@ -36,7 +36,15 @@ from pydantic import Field, JsonValue
 from sandbox_science.contracts import SYSTEM_CLOCK, Clock, Identifier
 from sandbox_science.contracts.model import Contract, UserName
 
-from .continuity.holds import RUNNING, USER_STOP, Release, resumable, stop_tree, tree_live
+from .continuity.holds import (
+    RUNNING,
+    STILL_RUNNING,
+    USER_STOP,
+    Release,
+    resumable,
+    stop_tree,
+    tree_live,
+)
 from .continuity.holds import waits_for_model as _waits_for_model
 from .continuity.outage import UNAVAILABLE
 from .control import ControlError, ControlStore
@@ -643,13 +651,13 @@ class RunState:
                 if found.offered is None
                 else db.execute(_OFFERED_ROOT, (project, session, found.offered)).fetchone()
             )
-            fresh = self._now().timestamp() - self.lease_seconds
-            if offered is not None and tree_live(db, project, session, str(offered[0]), fresh):
+            live = offered is not None and tree_live(
+                db, project, session, str(offered[0]), self.lease_seconds
+            )
+            if live:
                 # Its run still holds the session, as a stopped one does until it ends: it
                 # may yet answer the message, and its research is never stopped from here.
-                raise ControlError(
-                    CONFLICT, "the research of this message runs now", {"reason": RUNNING}
-                )
+                raise ControlError(CONFLICT, STILL_RUNNING, {"reason": RUNNING})
             if found.release == "stops_research" and offered is not None:
                 stop_tree(db, project, session, str(offered[0]), now)
             db.execute(
@@ -661,6 +669,17 @@ class RunState:
             settled = _row(db, message_id)
             assert settled is not None  # noqa: S101 - written in this transaction
             return _message(settled)
+
+    def consumed_held(self) -> list[tuple[str, str]]:
+        """Every session with a held message a model response consumed, as (project,
+        session): reconciliation delivers it (``reconcile_inputs``), which the run service
+        does at its looks, so that reading the chat never has to."""
+        with self.control.read() as tx:
+            rows = tx.sql.execute(
+                "SELECT DISTINCT m.project_id,m.session_id FROM session_messages AS m "  # noqa: S608 - fixed fragments
+                f"WHERE m.state='held' AND EXISTS ({_CONSUMED}) ORDER BY 1,2"
+            ).fetchall()
+        return [(str(project), str(session)) for project, session in rows]
 
     def waits_for_model(self, project: str, session: str) -> bool:
         """Whether the research the session's Resume continues next stopped because the

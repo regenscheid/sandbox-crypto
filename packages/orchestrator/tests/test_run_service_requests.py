@@ -19,6 +19,7 @@ from typing import Final, Literal
 
 import pytest
 
+from sandbox_science.contracts import ExecutionContext
 from sandbox_science.orchestrator.context.history import Archive, Entry, body
 from sandbox_science.orchestrator.context.history.usage import AnsweredUsage
 from sandbox_science.orchestrator.continuity.holds import USER_STOP
@@ -26,8 +27,9 @@ from sandbox_science.orchestrator.continuity.outage import UNAVAILABLE
 from sandbox_science.orchestrator.continuity.records import WorkRecords
 from sandbox_science.orchestrator.control import ControlError
 from sandbox_science.orchestrator.documents import Author, DocumentStore, store_path
+from sandbox_science.orchestrator.documents.annotation_tools import SPECS
 from sandbox_science.orchestrator.documents.annotations import Annotations
-from sandbox_science.orchestrator.documents.tool import REQUESTS_TASK
+from sandbox_science.orchestrator.documents.tool import REQUESTS_TASK, DocumentTool
 from sandbox_science.orchestrator.projects import ModelUsage, ProjectStore, RunRecord
 from sandbox_science.orchestrator.runstate import RunState
 from sandbox_science.orchestrator.worker_client import WorkerClient
@@ -405,6 +407,7 @@ def refused_running(annotations: Annotations, request: str) -> None:
         with pytest.raises(ControlError) as refused:
             annotations.settle(PROJECT, SESSION, request, action)
         assert refused.value.details == {"reason": "running"}
+        assert "still working" in refused.value.message  # and where to stop it
 
 
 async def test_a_request_research_that_runs_was_offered_is_not_held(harness: Harness) -> None:
@@ -594,6 +597,112 @@ async def test_a_held_request_a_response_consumed_is_answered_not_settled(
     finally:
         documents.close()
         projects.close()
+
+
+async def test_a_request_whose_run_died_unseen_is_held(harness: Harness) -> None:
+    """L3 of the fourth round's review: a run that died without a reaper seeing it leaves
+    its work ``running``. Once no run of its research holds the session's lease, as when a
+    run from the command line took the expired lease over, or the run service has seen the
+    lease go a lease unrenewed, the request it was offered has ended: it is held, and Send
+    again stops that research, which no live run carries on."""
+    request = harness.work_request("op-stranded")
+    now = datetime.now(UTC)
+    projects = ProjectStore(harness.state)
+    documents = harness.documents()
+    try:
+        works = WorkRecords(projects.control)
+        dead = RunState(projects.control, clock=FakeClock(now - timedelta(minutes=5)))
+        annotations = Annotations(documents)
+        run = "20261215T000001000000Z-died"
+        works.admit(PROJECT, SESSION, run)
+        dead.acquire(PROJECT, SESSION, run, "a-dead-process")
+        annotations.pending(PROJECT, SESSION, run.partition("-")[2], seen=set())
+        assert annotations.held(PROJECT, SESSION) == []  # its lease is there, unreaped
+        RunState(projects.control).beat("the-service")  # the service sees it a lease late
+        assert held(annotations) == [(request, "interrupted", "stops_research")]
+        # A run from the command line takes the expired lease over: the same.
+        cli = "20261215T000002000000Z-cli"
+        RunState(projects.control).acquire(PROJECT, SESSION, cli, "a-command-line")
+        with projects.control.write() as tx:
+            tx.sql.execute("DELETE FROM service_heartbeat")
+        assert held(annotations) == [(request, "interrupted", "stops_research")]
+        assert works.get(PROJECT, SESSION, run).state == "running"
+        annotations.settle(PROJECT, SESSION, request, "resend")
+        assert works.get(PROJECT, SESSION, run).state == "stopped"
+    finally:
+        documents.close()
+        projects.close()
+
+
+async def test_the_comment_tool_marks_what_waits_for_the_user(harness: Harness) -> None:
+    """L5 of the fourth round's review: the agent's ``document_comments`` still shows a
+    held or discarded request's comment, as data, and marks both, on the request and on its
+    comment, with what to do: nothing. Its description says so too."""
+    held_request = offered(harness, STOPPED, "op-held", stopped=True)
+    dropped = offered(harness, OLDER, "op-dropped", stopped=True)
+    documents = harness.documents()
+    try:
+        Annotations(documents).settle(PROJECT, SESSION, dropped, "discard")
+        tool = DocumentTool(
+            documents,
+            ExecutionContext(project_id=PROJECT, session_id=SESSION, environment_id="env"),
+            run_id="main",
+        )
+        text, _ = await tool.call("document_comments", {"document": "notes"}, operation="read")
+    finally:
+        documents.close()
+    found = json.loads(text)
+    requests = {
+        request["request_id"]: request
+        for thread in found["threads"]
+        for request in thread["requests"]
+    }
+    assert (requests[held_request]["hold"], requests[dropped]["hold"]) == ("held", "discarded")
+    assert requests[held_request]["note"].startswith("waiting for the user")
+    assert requests[dropped]["note"].startswith("discarded by the user")
+    entries = {
+        entry["entry_id"]: entry for thread in found["threads"] for entry in thread["entries"]
+    }
+    for request in (held_request, dropped):
+        entry = entries[requests[request]["entry_id"]]
+        assert entry["request_hold"] == requests[request]["hold"]
+    (spec,) = [spec for spec in SPECS if spec.name == "document_comments"]
+    assert "do not act on either" in spec.description
+
+
+async def test_the_service_delivers_held_input_a_response_consumed(harness: Harness) -> None:
+    """L4 of the fourth round's review: the chat reads held input a model response consumed
+    as answered and writes nothing; the run service's looks deliver it, a message and a
+    work request alike, in a session that has nothing queued."""
+    request = offered(harness, STOPPED, "op-consumed", stopped=True)
+    projects = ProjectStore(harness.state)
+    try:
+        state = RunState(projects.control)
+        state.post(PROJECT, SESSION, "m-1", "The original question.", author="user")
+        state.acquire(PROJECT, SESSION, STOPPED, "holder-again")
+        state.offer(PROJECT, SESSION, ["m-1"], STOPPED)
+        state.release(PROJECT, SESSION, "holder-again")
+        state.hold(PROJECT, SESSION, ["m-1"])
+        Archive(projects.control).append(
+            PROJECT,
+            SESSION,
+            STOPPED,
+            Entry("assistant", "assistant", "Answered both."),
+            model_usage=AnsweredUsage(
+                ordinal=1, observed_at=datetime.now(UTC), usage=ModelUsage(cost=0)
+            ),
+            consumed={"messages": {"m-1"}, "requests": {request}},
+        )
+        assert state.consumed_held() == [(PROJECT, SESSION)]
+    finally:
+        projects.close()
+    async with serving(harness, serve=False) as service:
+        await service.consumed_tick()
+        assert states(harness) == {"m-1": "delivered"}
+        assert harness.request_states() == {request: "delivered"}
+        assert service.runs.consumed_held() == []
+        assert service.annotations.consumed() == []
+        await service.close()
 
 
 async def test_requests_an_interrupted_run_held_start_no_run(harness: Harness) -> None:

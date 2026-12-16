@@ -1417,10 +1417,56 @@ def test_a_childs_refusal_for_good_leaves_its_roots_input_to_the_resume(tmp_path
     holds.projects.close()
 
 
-def test_stop_ends_research_whose_latest_resume_failed(tmp_path: Path) -> None:
-    """L6 of the third round's review: research whose latest Resume failed, whatever the
-    cause, always has a way out: the user's Stop stops it, and its held input is then the
-    user's to send again."""
+def test_the_sessions_stop_leaves_older_research_a_resume_could_continue(
+    tmp_path: Path,
+) -> None:
+    """M1 of the fourth round's review: older research whose latest Resume ended blocked
+    for a cause a Resume can get past, as an automatic Resume a new user message made void,
+    is not stopped by the user's Stop of the run that works now: the user's own Resume
+    still continues it. Only research no Resume continues (its root refused for good) is
+    stopped with the session's research."""
+    holds = Holds(tmp_path)
+    older, newer = PAUSED, "20261215T000003000000Z-newer"
+    holds.paused(older, "m-older")
+    request = holds.works.request("p", "s", older)  # automatic recovery's Resume
+    assert request is not None
+    holds.works.reject_queued(
+        "p", "s", request, "automatic Resume invalidated by a new user message"
+    )
+    holds.post("m-new")
+    holds.works.admit("p", "s", newer)  # the run the new message starts
+    holds.state.acquire("p", "s", newer, "holder-newer")
+    holds.state.offer("p", "s", ["m-new"], newer)
+    stopped = holds.works.stop_session("p", "s")  # the user stops the run that works now
+    assert stopped.cancelled == newer
+    assert holds.works.get("p", "s", newer).state == "stopped"
+    assert holds.works.get("p", "s", older).state == "paused"
+    holds.state.release("p", "s", "holder-newer")
+    assert holds.works.request("p", "s", older) is not None  # the user's Resume continues it
+    holds.projects.close()
+
+
+def test_the_sessions_stop_stops_research_no_resume_continues(tmp_path: Path) -> None:
+    """M1 of the fourth round's review: research whose root a Resume was refused for good
+    has no other way out, and the session's Stop stops it with the rest; its input is then
+    the user's to send again."""
+    holds = Holds(tmp_path)
+    older, newer = PAUSED, "20261215T000003000000Z-newer"
+    holds.paused(older, "m-older")
+    holds.works.block("p", "s", older, f"{UNRESUMABLE}: work has no durable recovery blueprint")
+    holds.paused(newer, "m-newer")
+    assert holds.works.stop_session("p", "s").stopped == 2
+    assert holds.works.get("p", "s", older).state == "stopped"
+    assert holds.held()["m-older"] == ("held", None, "send_again")
+    holds.projects.close()
+
+
+def test_stopping_one_research_stops_it_alone(tmp_path: Path) -> None:
+    """M1 of the fourth round's review: the recovery card's Stop this research stops the
+    research it shows alone, once its latest Resume failed: its works, a queued Resume of
+    it, and the queued input its runs were offered, held as Stop holds it. No run is
+    cancelled, and other research is left as it is; while a run of it holds the session's
+    lease, it is refused (``running``), and the refusal says where to stop that run."""
     holds = Holds(tmp_path)
     older, newer = PAUSED, "20261215T000003000000Z-newer"
     holds.paused(older, "m-older")
@@ -1428,11 +1474,55 @@ def test_stop_ends_research_whose_latest_resume_failed(tmp_path: Path) -> None:
     request = holds.works.request("p", "s", older)  # the user resumes the older research
     assert request is not None
     holds.works.reject_queued("p", "s", request, "ValidationError: the saved inputs changed")
-    assert holds.held()["m-older"][2] == "stops_research"
-    stopped = holds.works.stop_session("p", "s")
+    holds.post("m-queued")
+    holds.state.acquire("p", "s", older, "holder-again")
+    holds.state.offer("p", "s", ["m-queued"], older)  # input its run was offered, queued
+    holds.state.release("p", "s", "holder-again")
+    with pytest.raises(ControlError) as missing:
+        holds.works.stop_research("p", "s", "20261215T000009000000Z-none", lease_seconds=60)
+    assert missing.value.kind == "not_found"
+    stopped = holds.works.stop_research("p", "s", older, lease_seconds=60)
+    assert (stopped.cancelled, stopped.stopped, stopped.held) == (None, 1, 1)
     assert holds.works.get("p", "s", older).state == "stopped"
-    assert stopped.stopped == 2  # the current research, and the one whose Resume failed
-    assert holds.held()["m-older"] == ("held", None, "send_again")
+    assert holds.works.get("p", "s", newer).state == "paused"
+    assert holds.held()["m-queued"] == ("held", USER_STOP, "send_again")
+    # A research a run of which holds the session's lease is stopped where that run runs.
+    live = "20261215T000005000000Z-live"
+    holds.works.admit("p", "s", live)
+    holds.state.acquire("p", "s", live, "holder-live")
+    with pytest.raises(ControlError) as refused:
+        holds.works.stop_research("p", "s", live, lease_seconds=60)
+    assert refused.value.details == {"reason": "running"}
+    assert "still working" in refused.value.message
+    assert holds.works.get("p", "s", live).state == "running"
+    holds.projects.close()
+
+
+def test_a_readers_clock_does_not_decide_whether_research_runs(tmp_path: Path) -> None:
+    """L1 of the fourth round's review: whether a run of research holds the session's lease
+    compares no reader's clock, only the lease's renewal with the run service's heartbeat,
+    as the service compares them when it reaps a dead lease. A reader whose clock runs a
+    lease ahead still sees the live tree as live; a heartbeat a lease after the last
+    renewal makes it dead, whatever the reader's clock."""
+    holds = Holds(tmp_path)
+    older, live = PAUSED, "20261215T000003000000Z-live"
+    holds.paused(older, "m-older")
+    holds.post("m-live")
+    holds.works.admit("p", "s", live)
+    holds.state.acquire("p", "s", live, "holder-live")
+    holds.state.offer("p", "s", ["m-live"], live)
+    holds.state.hold("p", "s", ["m-live"])  # as a stopping run's hook holds it
+    now = datetime.now(UTC)
+    ahead = RunState(holds.projects.control, clock=FakeClock(now + timedelta(seconds=600)))
+    with pytest.raises(ControlError) as refused:
+        ahead.discard("p", "s", "m-live")
+    assert refused.value.details == {"reason": "running"}
+    renewed = holds.state.lease("p", "s")
+    assert renewed is not None
+    service = RunState(holds.projects.control, clock=FakeClock(now + timedelta(seconds=61)))
+    service.beat("the-service")  # the service has seen the lease go a lease unrenewed
+    behind = RunState(holds.projects.control, clock=FakeClock(now - timedelta(seconds=600)))
+    assert behind.discard("p", "s", "m-live").state == "refused"
     holds.projects.close()
 
 

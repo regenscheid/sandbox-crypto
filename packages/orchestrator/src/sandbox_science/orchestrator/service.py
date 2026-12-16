@@ -328,6 +328,7 @@ class RunService:
             await self.auto_recovery_tick()
             await self.auto_continuation_tick()
             await self.cost_notice_tick()
+            await self.consumed_tick()
 
     async def auto_recovery_tick(self) -> None:
         """Offer bounded transient-failure recovery (D100); dispatch keeps its normal gates."""
@@ -343,6 +344,15 @@ class RunService:
                     session,
                     request,
                 )
+
+    async def consumed_tick(self) -> None:
+        """Deliver held input a model response consumed (RS-9), in a session with nothing
+        queued, whose next look would have done it: the chat reads such input as answered,
+        and never writes to deliver it."""
+        for project, session in await threaded(self.runs.consumed_held):
+            await threaded(self.runs.reconcile_inputs, project, session)
+        for project, session in await threaded(self.annotations.consumed):
+            await threaded(self.annotations.reconcile_receipts, project, session)
 
     async def cost_notice_tick(self) -> None:
         """Record each project's newly crossed cost notice (D102); a notice stops nothing."""

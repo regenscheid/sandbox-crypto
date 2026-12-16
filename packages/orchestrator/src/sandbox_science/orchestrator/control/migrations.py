@@ -4493,6 +4493,19 @@ def _figure_findings(schema: Schema) -> None:
         schema.execute(statement)
 
 
+def _request_holds(schema: Schema) -> None:
+    """Version 100: the user's holds of work requests, read by request (run-service spec,
+    RS-6b, RS-12). The observations that hold a request for the user, send it again or
+    discard it (``request_held``, ``request_released``, ``request_discarded``) are found by
+    session, kind and request, so that the chat's listing and the run service's looks read
+    a request's holds without reading the session's other observations, a kernel's cells
+    among them."""
+    schema.execute(
+        "CREATE INDEX research_observation_identity ON research_observations "
+        "(project,session,kind,identity,work)"
+    )
+
+
 MIGRATIONS: Final[tuple[Migration, ...]] = (
     _baseline,
     _projects,
@@ -4592,6 +4605,7 @@ MIGRATIONS: Final[tuple[Migration, ...]] = (
     _handovers,
     _mcp_canary_projects,
     _figure_findings,
+    _request_holds,
 )
 """``MIGRATIONS[0]`` creates the baseline in an empty database, and ``MIGRATIONS[i]``
 takes a database in version ``BASELINE + i - 1`` to ``BASELINE + i``."""

@@ -22,10 +22,13 @@ from sandbox_science.orchestrator.projects import RunName, RunRecord, run_id_of,
 
 from .effort import EffortAudit, ResumeEffort, read_override
 from .holds import (
+    RUNNING,
+    STILL_RUNNING,
     USER_STOP,
-    failed_resumes,
     hold_requests,
     stop_tree,
+    tree_live,
+    unresumable_roots,
     waiting_on_model,
     waiting_root,
 )
@@ -754,9 +757,11 @@ class WorkRecords:
         session is cancelled, as its own Stop cancels it; every queued Resume, the user's
         or automatic recovery's, is blocked; and the session's current tree, with the
         tree of a Resume that is queued or running, every tree that waits for the model
-        service, and every tree whose latest Resume failed, whatever the cause, is stopped
-        where unfinished, so that automatic recovery neither starts it nor waits to, no
-        wait for the model service is left, and research whose Resume fails has a way out.
+        service, and every tree whose root a Resume was refused for good
+        (``unresumable_roots``), is stopped where unfinished, so that automatic recovery
+        neither starts it nor waits to, no wait for the model service is left, and
+        research no Resume continues has a way out. Older research a Resume could still
+        continue is left to it; ``stop_research`` stops one research alone.
         Input that a run was offered and that waits to be tried again, the platform's own
         queued input, and what the user wrote while the research waited for the model
         service, messages and work requests alike, is held for the user (``user_stop``):
@@ -798,7 +803,7 @@ class WorkRecords:
                     )
                 }
                 | set(waiting_on_model(db, project, session))
-                | set(failed_resumes(db, project, session))
+                | set(unresumable_roots(db, project, session))
             )
             resumes = db.execute(
                 "UPDATE research_resumes SET status='blocked',reason='user_stop' "
@@ -806,7 +811,7 @@ class WorkRecords:
                 (project, session),
             ).rowcount
             stopped = sum(
-                stop_tree(db, project, session, root, now.isoformat(), hold=False)
+                stop_tree(db, project, session, root, now.isoformat(), hold=False).stopped
                 for root in sorted(roots)
             )
             if waited is not None:
@@ -831,6 +836,33 @@ class WorkRecords:
             resumes=resumes,
             stopped=stopped,
             held=held,
+        )
+
+    def stop_research(
+        self, project: str, session: str, root: str, *, lease_seconds: float
+    ) -> SessionStop:
+        """The user's Stop of one research of the session, the tree ``root``, alone, as
+        the recovery card offers it once its latest Resume failed: its unfinished works are
+        stopped (``user_stop``), a queued Resume of it is blocked, and the queued input its
+        runs were offered is held for the user, as the session's Stop holds it. No run is
+        cancelled, and no other research is touched. Refused while a run of it holds the
+        session's lease (``RUNNING``, ``continuity.holds.live``): that run is stopped where
+        it runs, by the session's Stop or, for a run from the command line, there."""
+        now = self.clock.now()
+        with self.control.write() as tx:
+            db = tx.sql
+            found = db.execute(
+                "SELECT state FROM research_work WHERE project=? AND session=? AND work=? "
+                "AND parent IS NULL",
+                (project, session, root),
+            ).fetchone()
+            if found is None:
+                raise ControlError(NOT_FOUND, f"session {session!r} has no research {root!r}")
+            if tree_live(db, project, session, root, lease_seconds):
+                raise ControlError(CONFLICT, STILL_RUNNING, {"reason": RUNNING})
+            done = stop_tree(db, project, session, root, now.isoformat())
+        return SessionStop(
+            cancelled=None, resumes=done.resumes, stopped=done.stopped, held=done.held
         )
 
     def never_started(self, project: str, session: str, run: str, reason: str) -> None:

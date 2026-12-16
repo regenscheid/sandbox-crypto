@@ -45,9 +45,16 @@ The workspace writes and reads the run service's records in the control store
   ends its retries (D100, the owner's decision of 2026-12-15): it cancels the run that
   holds the session, blocks a queued Resume, the user's or automatic recovery's, and stops
   the current unfinished tree, so that no automatic retry starts it again, whether one is
-  queued or waits for its backoff. Input waiting to be retried is held for the user, and
-  only the user sends it again: a new message is answered on its own (RS-11). The answer
-  says what it did (``SessionStop``).
+  queued or waits for its backoff, with every tree that waits for the model service and
+  every tree a Resume was refused for good. Input waiting to be retried is held for the
+  user, and only the user sends it again: a new message is answered on its own (RS-11).
+  The answer says what it did (``SessionStop``). A run started from the command line is
+  not ended by it: it stops where it runs.
+- ``POST …/sessions/{session}/research/{root}/stop`` with ``{}`` stops that research alone,
+  as the recovery card offers it once its latest Resume failed: its unfinished works, a
+  queued Resume of it, and the queued input its runs were offered, which is held for the
+  user. It cancels no run and stops no other research; while a run of it holds the
+  session, it is refused (409, ``running``).
 - ``GET …/sessions/{session}/runs/{run}/events?after=N&limit=M`` reads a run's events by
   cursor, with the run's state: ``active`` while it holds the session, ``ended`` once its
   ``stopped`` event is written, and ``interrupted`` otherwise (RS-12).
@@ -80,7 +87,14 @@ from sandbox_science.orchestrator.documents.annotations import (
 )
 from sandbox_science.orchestrator.projects import ProjectError
 from sandbox_science.orchestrator.questions import MAX_ANSWER, Answer, Question, Questions
-from sandbox_science.orchestrator.runstate import PAGE, ChatMessage, RunEvent, RunLease, RunState
+from sandbox_science.orchestrator.runstate import (
+    LEASE_SECONDS,
+    PAGE,
+    ChatMessage,
+    RunEvent,
+    RunLease,
+    RunState,
+)
 from sandbox_science.orchestrator.runtree import RunTrees
 from sandbox_science.orchestrator.worker_client import WorkerAPIError
 
@@ -166,6 +180,7 @@ def add_routes(app: web.Application) -> None:
     app.router.add_post(PATH + "/resume", resume)
     app.router.add_post(PATH + "/runs/{run}/cancel", cancel)
     app.router.add_post(PATH + "/stop", stop)
+    app.router.add_post(PATH + "/research/{root}/stop", stop_research)
     app.router.add_get(PATH + "/questions", questions)
     app.router.add_post(PATH + "/questions/{question}/answer", answer)
 
@@ -321,21 +336,8 @@ async def listed(request: web.Request) -> web.Response:
             service=state.service_running(),
             requests=Annotations(context.documents).held(project, session)[:MAX_HELD_REQUESTS],
         )
-        if any(m.state == "held" and m.release is None for m in listing.messages) or any(
-            r.release is None for r in listing.requests
-        ):
-            # A response consumed it, and no run's end has reconciled it yet: reconciled
-            # here, it is listed as delivered, as the service would list it (RS-9).
-            RunState(context.writer).reconcile_inputs(project, session)
-            Annotations(context.writer).reconcile_receipts(project, session)
-            listing = listing.model_copy(
-                update={
-                    "messages": state.messages(project, session, after=after),
-                    "requests": Annotations(context.documents).held(project, session)[
-                        :MAX_HELD_REQUESTS
-                    ],
-                }
-            )
+        # Read only: a held item a response consumed is listed with no release, which the
+        # chat shows as answered; the run service's looks deliver it (RS-9).
         return listing, found.environment_id
 
     listing, environment = await asyncio.to_thread(read)
@@ -455,6 +457,25 @@ async def stop(request: web.Request) -> web.Response:
     def write() -> str:
         session_record(context.projects, project, session)
         stopped = WorkRecords(context.writer).stop_session(project, session)
+        return dumps(stopped.model_dump(mode="json"))
+
+    return json_answer(await asyncio.to_thread(write))
+
+
+async def stop_research(request: web.Request) -> web.Response:
+    """The user's Stop of one research of the session alone (RS-11, RS-12)."""
+    project, session = _scope(request)
+    root = request.match_info["root"]
+    if not 1 <= len(root.encode()) <= 256:
+        raise ProjectError(ErrorKind.INVALID_REQUEST, "invalid research root")
+    await _empty(request, "stop")
+    context = request.app[CONTEXT]
+
+    def write() -> str:
+        session_record(context.projects, project, session)
+        stopped = WorkRecords(context.writer).stop_research(
+            project, session, root, lease_seconds=LEASE_SECONDS
+        )
         return dumps(stopped.model_dump(mode="json"))
 
     return json_answer(await asyncio.to_thread(write))
