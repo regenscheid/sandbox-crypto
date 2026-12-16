@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import re
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -22,7 +24,9 @@ from sandbox_science.orchestrator.control import (
     ControlStore,
     Tx,
     migrations,
+    stop_ends_the_start,
 )
+from sandbox_science.orchestrator.control.errors import BUSY, NOT_FOUND
 from sandbox_science.orchestrator.documents import DocumentError
 
 CURRENT = migrations.VERSION
@@ -770,3 +774,182 @@ def test_a_reader_says_what_is_missing_from_a_copied_wal_store(tmp_path: Path) -
     assert raised.value.kind == "unavailable"
     assert "not a control store" not in str(raised.value)
     assert _files(copy) == before
+
+
+# A service's start waits for a store another process holds, as while it migrates it.
+
+
+def _made(path: Path) -> None:
+    store = _store(path)
+    store.initialize()
+    store.close()
+
+
+def _hold(path: Path) -> sqlite3.Connection:
+    """Another connection's write lock on the store, as another process's migration holds
+    it; the caller commits and closes it."""
+    holder = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+    holder.execute("BEGIN IMMEDIATE")
+    return holder
+
+
+def _release(holder: sqlite3.Connection) -> None:
+    holder.execute("COMMIT")
+    holder.close()
+
+
+def test_a_start_waits_for_a_store_another_process_holds(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    path = tmp_path / "control.sqlite3"
+    _made(path)
+    holder = _hold(path)
+    release = threading.Timer(1.0, _release, (holder,))
+    release.start()
+    store = ControlStore(path, timeout=0.2)
+    started = time.monotonic()
+    with caplog.at_level(logging.WARNING, logger="sandbox_science.orchestrator.control.store"):
+        store.initialize(patience=60)
+    release.join()
+    assert time.monotonic() - started >= 0.9
+    assert "is held by another process" in caplog.text
+    with store.read() as tx:
+        assert tx.sql.execute("PRAGMA user_version").fetchone() == (CURRENT,)
+    store.close()
+
+
+def test_a_store_held_past_the_patience_is_refused_as_busy(tmp_path: Path) -> None:
+    path = tmp_path / "control.sqlite3"
+    _made(path)
+    holder = _hold(path)
+    try:
+        with pytest.raises(ControlError) as at_once:  # no patience: a change's wait alone
+            ControlStore(path, timeout=0.2).initialize()
+        assert at_once.value.kind == BUSY
+        started = time.monotonic()
+        with pytest.raises(ControlError) as later:
+            ControlStore(path, timeout=0.2).initialize(patience=0.5)
+        assert later.value.kind == BUSY
+        assert time.monotonic() - started >= 0.5
+    finally:
+        _release(holder)
+
+
+def test_patience_waits_for_a_held_store_and_nothing_else(tmp_path: Path) -> None:
+    started = time.monotonic()
+    with pytest.raises(ControlError) as missing:
+        ControlStore(tmp_path / "none.sqlite3", readonly=True).initialize(patience=60)
+    assert missing.value.kind == NOT_FOUND
+    assert time.monotonic() - started < 5
+
+
+def test_a_conflict_no_wait_ends_is_not_waited_for(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # SQLite's SQLITE_LOCKED, as a faulty migration step makes, is named busy with the rest,
+    # but no wait ends it: it is raised at once, not tried again for the whole patience.
+    def locked(db: sqlite3.Connection, path: Path) -> None:
+        error = sqlite3.OperationalError("database table is locked")
+        error.sqlite_errorcode = sqlite3.SQLITE_LOCKED
+        raise error
+
+    monkeypatch.setattr(migrations, "migrate", locked)
+    started = time.monotonic()
+    with pytest.raises(ControlError) as refused:
+        ControlStore(tmp_path / "control.sqlite3", timeout=0.2).initialize(patience=60)
+    assert refused.value.kind == BUSY
+    assert time.monotonic() - started < 5
+
+
+def test_a_stop_request_ends_a_start_and_the_handler_is_put_back() -> None:
+    before = signal.getsignal(signal.SIGTERM)
+    with stop_ends_the_start():
+        handler = signal.getsignal(signal.SIGTERM)
+        assert callable(handler)
+        with pytest.raises(SystemExit) as stopped:
+            handler(signal.SIGTERM, None)
+        assert stopped.value.code == 128 + signal.SIGTERM
+    assert signal.getsignal(signal.SIGTERM) == before
+    # Only the main thread may set a handler: elsewhere nothing changes.
+    found: list[object] = []
+
+    def elsewhere() -> None:
+        with stop_ends_the_start():
+            found.append(signal.getsignal(signal.SIGTERM))
+
+    thread = threading.Thread(target=elsewhere)
+    thread.start()
+    thread.join()
+    assert found == [before]
+
+
+_STARTING = """
+import sys, time
+from pathlib import Path
+from sandbox_science.orchestrator.control import ControlStore, migrations, stop_ends_the_start
+
+if sys.argv[2] == "slow":
+    made = migrations.migrate
+
+    def slow(db, path):
+        made(db, path)
+        db.execute("CREATE TABLE IF NOT EXISTS stopped_during (step INTEGER)")
+        db.execute("INSERT INTO stopped_during VALUES (1)")
+        print("migrating", flush=True)
+        time.sleep(3)
+
+    migrations.migrate = slow
+with stop_ends_the_start():
+    print("starting", flush=True)
+    ControlStore(Path(sys.argv[1]), timeout=0.5).initialize(patience=60)
+print("started", flush=True)
+"""
+
+
+def _starting(path: Path, mode: str) -> subprocess.Popen[str]:
+    child = subprocess.Popen(
+        [sys.executable, "-c", _STARTING, str(path), mode],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    assert child.stdout is not None
+    assert child.stdout.readline().strip() == "starting"
+    return child
+
+
+def test_a_stop_request_ends_a_start_that_waits_for_the_store(tmp_path: Path) -> None:
+    path = tmp_path / "control.sqlite3"
+    _made(path)
+    holder = _hold(path)
+    try:
+        child = _starting(path, "waits")
+        time.sleep(1.0)  # within a try, or between two
+        stopped = time.monotonic()
+        child.send_signal(signal.SIGTERM)
+        out, _ = child.communicate(timeout=60)
+        assert child.returncode == 128 + signal.SIGTERM
+        assert time.monotonic() - stopped < 10
+        assert "started" not in out
+    finally:
+        _release(holder)
+
+
+def test_a_stop_request_during_a_migration_ends_the_start_once_it_is_committed(
+    tmp_path: Path,
+) -> None:
+    # Stopped, the migration would be thrown away and made again at the next start.
+    path = tmp_path / "control.sqlite3"
+    child = _starting(path, "slow")
+    assert child.stdout is not None
+    assert child.stdout.readline().strip() == "migrating"
+    child.send_signal(signal.SIGTERM)
+    out, _ = child.communicate(timeout=60)
+    assert child.returncode == 128 + signal.SIGTERM
+    assert "started" not in out
+    db = sqlite3.connect(path)
+    try:
+        assert db.execute("SELECT count(*) FROM stopped_during").fetchone() == (1,)
+        assert db.execute("PRAGMA user_version").fetchone() == (CURRENT,)
+    finally:
+        db.close()
