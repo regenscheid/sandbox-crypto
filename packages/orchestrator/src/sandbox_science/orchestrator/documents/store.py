@@ -343,9 +343,11 @@ class DocumentStore:
         self._cache_lock = threading.Lock()
         self._cache: OrderedDict[tuple[str, int, str], Mapped] = OrderedDict()
 
-    def initialize(self) -> None:
-        """Open the control store, creating it or bringing its schema up to date."""
-        self.control.initialize()
+    def initialize(self, *, patience: float = 0.0) -> None:
+        """Open the control store, creating it or bringing its schema up to date; one that
+        another process holds is waited for up to ``patience`` seconds
+        (``ControlStore.initialize``)."""
+        self.control.initialize(patience=patience)
 
     def close(self) -> None:
         self.control.close()

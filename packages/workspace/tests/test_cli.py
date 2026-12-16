@@ -13,13 +13,15 @@ import socket
 import sqlite3
 import stat
 import sys
+import threading
+import time
 from pathlib import Path
 
 import aiohttp
 import pytest
 from aiohttp import web
 
-from sandbox_science.orchestrator.control import migrations
+from sandbox_science.orchestrator.control import STARTUP_PATIENCE, ControlStore, migrations
 from sandbox_science.orchestrator.documents import DocumentStore, store_path
 from sandbox_science.workspace import app, cli
 from sandbox_science.workspace.forward_auth import ForwardAuthSettings, Verifier
@@ -285,6 +287,73 @@ def test_the_server_brings_the_control_store_up_to_date_or_says_why_not(
     assert cli.main(args) == 1
     assert served == [True]
     assert "newer than this version's" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("worker", [False, True], ids=["alone", "with a worker"])
+def test_every_open_of_the_control_store_at_the_start_waits_for_another_process(
+    state_dir: Path,
+    static_dir: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    worker: bool,
+) -> None:
+    """At an upgrade control may hold the store for minutes while it migrates it: each of
+    the workspace's opens at its start waits for it, the job state's (with ``--worker``, as
+    the Kubernetes bundle always gives) as the writer's, rather than failing after a
+    change's ten seconds and being started again for as long as the migration runs."""
+    asked: list[float] = []
+    opened = ControlStore.initialize
+
+    def initialize(store: ControlStore, *, patience: float = 0.0) -> None:
+        asked.append(patience)
+        opened(store, patience=patience)
+
+    async def serve(*_: object) -> None:
+        pass
+
+    monkeypatch.setattr(ControlStore, "initialize", initialize)
+    monkeypatch.setattr(cli, "serve", serve)
+    token = tmp_path / "worker.token"
+    token.write_text("test-secret-worker-token")
+    extra = ["--worker", "http://127.0.0.1:9", "--worker-token-file", str(token)]
+    args = ["serve", "--state-dir", str(state_dir), "--static", str(static_dir)]
+    assert cli.main([*args, *(extra if worker else [])]) == 0
+    assert asked == [STARTUP_PATIENCE] * (2 if worker else 1)
+
+
+@pytest.mark.slow
+def test_with_a_worker_the_start_outwaits_a_store_held_past_a_changes_wait(
+    state_dir: Path, static_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The deploy of 2026-12-16 at small scale: the store held 12 s, past a change's 10 s,
+    while ``serve`` starts with ``--worker``. It starts once the store is free."""
+    served: list[bool] = []
+
+    async def serve(*_: object) -> None:
+        served.append(True)
+
+    monkeypatch.setattr(cli, "serve", serve)
+    token = tmp_path / "worker.token"
+    token.write_text("test-secret-worker-token")
+    holder = sqlite3.connect(store_path(state_dir), isolation_level=None, check_same_thread=False)
+    holder.execute("BEGIN IMMEDIATE")
+
+    def release() -> None:
+        holder.execute("COMMIT")
+        holder.close()
+
+    timer = threading.Timer(12.0, release)
+    timer.start()
+    started = time.monotonic()
+    try:
+        assert cli.main([
+            "serve", "--state-dir", str(state_dir), "--static", str(static_dir),
+            "--worker", "http://127.0.0.1:9", "--worker-token-file", str(token),
+        ]) == 0  # fmt: skip
+    finally:
+        timer.join()
+    assert time.monotonic() - started >= 11.5
+    assert served == [True]
 
 
 @pytest.mark.parametrize("worker", [False, True])

@@ -7,6 +7,9 @@ from __future__ import annotations
 
 import io
 import json
+import sqlite3
+import threading
+import time
 import zipfile
 from collections.abc import Iterator
 from pathlib import Path
@@ -17,7 +20,7 @@ from aiohttp import web
 
 from sandbox_science.orchestrator import cli
 from sandbox_science.orchestrator.confinement import server
-from sandbox_science.orchestrator.control import ControlError, ControlStore
+from sandbox_science.orchestrator.control import ControlError, ControlStore, migrations
 from sandbox_science.orchestrator.control.store import store_path
 from sandbox_science.orchestrator.documents import USER
 from sandbox_science.orchestrator.managed import (
@@ -444,6 +447,100 @@ def test_control_main_applies_its_managed_file_before_it_serves(tmp_path, monkey
         assert ManagedRecords(control).record("server", "papers").owner == "file:site"
     finally:
         control.close()
+
+
+def test_control_main_waits_for_its_store_before_it_applies_its_file(tmp_path, monkeypatch):
+    """At an upgrade the workspace may be migrating the store when control starts: control
+    waits for it first, so that its file is not skipped for a held store."""
+    order: list[str] = []
+    monkeypatch.setattr(server, "wait_for_store", lambda state_dir: order.append("wait"))
+    monkeypatch.setattr(server, "apply_at_start", lambda *_: order.append("apply"))
+    monkeypatch.setattr(web, "run_app", lambda app, **_: order.append("serve"))
+    monkeypatch.setattr(server, "configure_logging", lambda *_: None)
+    for name in ("worker.token", "runtime.token"):
+        (tmp_path / name).write_text("test-secret-token\n")
+        (tmp_path / name).chmod(0o600)
+    settings = {
+        "state_dir": str(tmp_path / "state"),
+        "worker": "http://127.0.0.1:9",
+        "worker_token_file": str(tmp_path / "worker.token"),
+        "runtime_token_file": str(tmp_path / "runtime.token"),
+        "generation": "runtime-test",
+        "projects": ["crypto"],
+        "main": "main",
+        "image_revision": "a" * 40,
+        "managed_file": str(_file(tmp_path, PAPERS, label="site")),
+    }
+    (tmp_path / "control.json").write_text(json.dumps(settings))
+    monkeypatch.setattr(
+        "sys.argv", ["sandbox-science-control", "--settings", str(tmp_path / "control.json")]
+    )
+    server.main()
+    assert order == ["wait", "apply", "serve"]
+
+
+def _held_store(state: Path) -> sqlite3.Connection:
+    """The store, made, with another connection holding its write lock, as another
+    process's migration holds it; the caller commits and closes it."""
+    made = ControlStore(store_path(state))
+    made.initialize()
+    made.close()
+    holder = sqlite3.connect(store_path(state), isolation_level=None, check_same_thread=False)
+    holder.execute("BEGIN IMMEDIATE")
+    return holder
+
+
+def _release(holder: sqlite3.Connection) -> None:
+    holder.execute("COMMIT")
+    holder.close()
+
+
+def test_control_waits_for_a_store_another_process_holds_then_applies_its_file(tmp_path, caplog):
+    state = tmp_path / "state"
+    holder = _held_store(state)
+    release = threading.Timer(1.0, _release, (holder,))
+    release.start()
+    started = time.monotonic()
+    server.wait_for_store(state, 60, timeout=0.2)
+    release.join()
+    assert time.monotonic() - started >= 0.9
+    assert "is held by another process" in caplog.text
+    made = apply_at_start(state, _file(tmp_path, PAPERS, label="site"))
+    assert made is not None
+    assert made.applied
+
+
+def test_a_store_still_held_is_logged_and_left_to_its_next_use(tmp_path, caplog):
+    """A store held past the patience is logged, not raised: the managed file's apply and
+    control's own opens meet it next, each as it always has."""
+    state = tmp_path / "state"
+    holder = _held_store(state)
+    started = time.monotonic()
+    try:
+        server.wait_for_store(state, 0.5, timeout=0.2)
+        assert time.monotonic() - started >= 0.5
+    finally:
+        _release(holder)
+    (line,) = [r for r in caplog.records if "did not open at the start" in r.getMessage()]
+    assert line.levelname == "ERROR"
+    assert "held the control store" in line.getMessage()
+    made = apply_at_start(state, _file(tmp_path, PAPERS, label="site"))
+    assert made is not None
+    assert made.applied
+
+
+def test_a_store_that_fails_to_open_is_logged_and_control_goes_on(tmp_path, caplog, monkeypatch):
+    """A migration SQLite refuses (a full disk) is logged, as the managed file's apply logs
+    it, rather than ending control before it listens."""
+
+    def full(db: sqlite3.Connection, path: Path) -> None:
+        raise sqlite3.OperationalError("database or disk is full")
+
+    monkeypatch.setattr(migrations, "migrate", full)
+    server.wait_for_store(tmp_path / "state", 60, timeout=0.2)
+    (line,) = [r for r in caplog.records if "did not open at the start" in r.getMessage()]
+    assert line.levelname == "ERROR"
+    assert "database or disk is full" in line.getMessage()
 
 
 def _pack(tmp_path: Path) -> Path:

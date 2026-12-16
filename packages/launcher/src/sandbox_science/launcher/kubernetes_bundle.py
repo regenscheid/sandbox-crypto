@@ -69,6 +69,13 @@ MANAGER_PORT = 8444
 CONNECTOR_PORT = 8445
 """Control's connector listener, which only connector sandboxes' policies name
 (docs/specs/connector-sandboxes.md, CS-9)."""
+CONTROL_START_SECONDS = 1800
+"""How long control's container has to start listening (its ``startupProbe``): a store
+migration at an upgrade can take minutes. Control and the workspace each wait up to 25
+of them for a store the other holds while it migrates (``STARTUP_PATIENCE``)."""
+ROLLOUT_MARGIN_SECONDS = 600
+"""What the application Deployment's progress deadline allows beyond control's start: the
+Pod's scheduling, its volume's attachment and its image pulls."""
 ANCHOR = "anchor"
 """The infix of the connector sandboxes' anchor claims in the sandbox namespace."""
 FETCH = "fetch"
@@ -948,11 +955,17 @@ def _container(
                 {"name": "connector", "containerPort": CONNECTOR_PORT, "protocol": "TCP"}
             )
         probe = {"httpGet": {"path": "/ready", "port": CONTROL_PORT, "scheme": "HTTPS"}}
-        result["livenessProbe"] = {
-            "httpGet": {"path": "/live", "port": CONTROL_PORT, "scheme": "HTTPS"},
-            "initialDelaySeconds": 10,
+        live = {"httpGet": {"path": "/live", "port": CONTROL_PORT, "scheme": "HTTPS"}}
+        # Control listens once its store is at this version's schema. A migration at an
+        # upgrade can take minutes, which the liveness probe would cut short and start
+        # again, without end: the start has CONTROL_START_SECONDS before liveness and
+        # readiness are checked.
+        result["startupProbe"] = {
+            **live,
             "periodSeconds": 10,
+            "failureThreshold": CONTROL_START_SECONDS // 10,
         }
+        result["livenessProbe"] = {**live, "initialDelaySeconds": 10, "periodSeconds": 10}
     elif name == "workspace" and config.ingress is not None:
         # Declared for the Services and for people; the listeners are set by the command.
         result["ports"] = [
@@ -1062,6 +1075,13 @@ def _deployment(config: BundleConfig, component: str) -> dict[str, object]:
         spec={
             "replicas": 1,
             "strategy": {"type": "Recreate"},
+            # A rollout of the application waits as long as control's start may take, a
+            # store migration included, and the Pod's scheduling and pulls besides.
+            **(
+                {"progressDeadlineSeconds": CONTROL_START_SECONDS + ROLLOUT_MARGIN_SECONDS}
+                if component == "app"
+                else {}
+            ),
             "selector": {"matchLabels": _labels(config, component)},
             "template": {
                 "metadata": {"labels": {**_identity(config), **_labels(config, component)}},

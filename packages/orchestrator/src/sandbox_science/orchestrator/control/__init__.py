@@ -13,17 +13,20 @@ from .receipts import Receipts
 from .store import (
     DEFAULT_TIMEOUT,
     FILE_NAME,
+    STARTUP_PATIENCE,
     ControlEvent,
     ControlStore,
     Subscriber,
     Tx,
     require_search,
+    stop_ends_the_start,
     store_path,
 )
 
 __all__ = [
     "DEFAULT_TIMEOUT",
     "FILE_NAME",
+    "STARTUP_PATIENCE",
     "ControlError",
     "ControlEvent",
     "ControlStore",
@@ -33,5 +36,6 @@ __all__ = [
     "Subscriber",
     "Tx",
     "require_search",
+    "stop_ends_the_start",
     "store_path",
 ]

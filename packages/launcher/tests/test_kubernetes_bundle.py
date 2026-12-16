@@ -343,6 +343,29 @@ def test_workspace_loopback_only_and_health_does_not_require_runtime_token():
     assert "--worker-ca-file" in workspace["command"]
 
 
+def test_control_has_half_an_hour_to_start_before_liveness_is_checked():
+    """Control listens once its store is at the new schema: a migration at an upgrade, which
+    took the liveness probe's 30 seconds and more on atlas-test (2026-12-16), must not be
+    ended and started again by it."""
+    deployments = [item for item in objects() if item["kind"] == "Deployment"]
+    (app,) = [item for item in deployments if item["metadata"]["name"] == "research-app"]
+    control, workspace = app["spec"]["template"]["spec"]["containers"]
+    live = {"path": "/live", "port": 8443, "scheme": "HTTPS"}
+    start = control["startupProbe"]
+    assert start["httpGet"] == live
+    assert start["periodSeconds"] * start["failureThreshold"] == 1800
+    assert control["livenessProbe"] == {
+        "httpGet": live,
+        "initialDelaySeconds": 10,
+        "periodSeconds": 10,
+    }
+    assert control["readinessProbe"]["periodSeconds"] == 5
+    assert not {"startupProbe", "livenessProbe", "readinessProbe"} & workspace.keys()
+    # A rollout waits out that start, and the Pod's scheduling and pulls besides.
+    assert app["spec"]["progressDeadlineSeconds"] >= 1800 + 600
+    assert [d for d in deployments if "progressDeadlineSeconds" in d["spec"]] == [app]
+
+
 def test_default_deny_explicit_peers_and_no_wildcard_egress():
     policies = [item for item in objects() if item["kind"] == "NetworkPolicy"]
     deny = policies[0]["spec"]

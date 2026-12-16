@@ -8,7 +8,9 @@ import asyncio
 import contextlib
 import hashlib
 import hmac
+import logging
 import secrets
+import sqlite3
 import stat
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -35,7 +37,13 @@ from sandbox_science.contracts.model import Contract, Identifier
 from sandbox_science.contracts.sealing import SealingKey
 from sandbox_science.orchestrator import deployment_scope
 from sandbox_science.orchestrator.consistency.models import REVIEWER_MAX_RESPONSE_BYTES
-from sandbox_science.orchestrator.control import ControlStore
+from sandbox_science.orchestrator.control import (
+    DEFAULT_TIMEOUT,
+    STARTUP_PATIENCE,
+    ControlError,
+    ControlStore,
+    stop_ends_the_start,
+)
 from sandbox_science.orchestrator.control import store_path as control_path
 from sandbox_science.orchestrator.control.migrations import VERSION
 from sandbox_science.orchestrator.documents import DocumentStore, store_path
@@ -127,6 +135,8 @@ from .wire import (
     payload,
     typed,
 )
+
+_log = logging.getLogger(__name__)
 
 REVIEWER_MAX_OUTPUT = 4096
 """Reviewer output tokens, kept in sync with the host-mode reviewer."""
@@ -1424,14 +1434,37 @@ def _ready(message: str) -> None:
     print("control capability service ready", flush=True)
 
 
+def wait_for_store(
+    state_dir: Path, patience: float = STARTUP_PATIENCE, *, timeout: float = DEFAULT_TIMEOUT
+) -> None:
+    """Bring the control store to this version's schema before control starts, waiting up
+    to ``patience`` seconds while another process holds it, as the workspace does while it
+    migrates the store at an upgrade; each try waits ``timeout``. The site's managed file is
+    applied next and would be skipped for a held store. A store still held, or any other
+    trouble (a migration that fails, a full disk), is logged and left to the store's next
+    use, as before this wait: the managed file's apply and control's own opens meet it
+    then, each as it always has."""
+    store = ControlStore(control_path(state_dir), timeout=timeout)
+    try:
+        store.initialize(patience=patience)
+    except ControlError as error:
+        _log.error("the control store did not open at the start: %s", error.message)
+    except (sqlite3.Error, OSError) as error:
+        _log.error("the control store did not open at the start: %s", error)
+    finally:
+        store.close()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--settings", type=Path, required=True)
     args = parser.parse_args()
     configure_logging("control")
     settings = ControlSettings.model_validate_json(args.settings.read_text(encoding="utf-8"))
-    if settings.managed_file is not None:
-        apply_at_start(settings.state_dir, settings.managed_file)
+    with stop_ends_the_start():
+        wait_for_store(settings.state_dir)
+        if settings.managed_file is not None:
+            apply_at_start(settings.state_dir, settings.managed_file)
     host, port = bind_address(settings.listen)
     web.run_app(
         create_app(settings),

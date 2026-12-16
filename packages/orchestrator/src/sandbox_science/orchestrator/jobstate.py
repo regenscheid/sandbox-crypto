@@ -65,14 +65,16 @@ class JobState:
         clock: Clock = SYSTEM_CLOCK,
         lease_seconds: float = LEASE_SECONDS,
         control: ControlStore | None = None,
+        patience: float = 0.0,
     ) -> None:
         self.path = store_path(state_dir)
         self.clock = clock
         self.lease_seconds = lease_seconds
         self._owned = control is None
         self.control = ControlStore(self.path) if control is None else control
-        # Creates the control store, or brings its schema (with these tables) up to date.
-        self.control.initialize()
+        # Creates the control store, or brings its schema (with these tables) up to date;
+        # a service's start waits up to ``patience`` for one another process holds.
+        self.control.initialize(patience=patience)
 
     def close(self) -> None:
         """Close the store this object opened; a shared store is left to its owner."""

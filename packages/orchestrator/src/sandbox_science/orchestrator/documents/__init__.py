@@ -18,7 +18,12 @@ subscribes to saved revisions; this package imports neither it nor the consisten
 review.
 """
 
-from sandbox_science.orchestrator.control import FILE_NAME, store_path
+from sandbox_science.orchestrator.control import (
+    FILE_NAME,
+    STARTUP_PATIENCE,
+    stop_ends_the_start,
+    store_path,
+)
 
 from .blocks import Block, Parsed, Span, parse
 from .errors import DocumentError
@@ -29,6 +34,7 @@ from .tool import DocumentTool, with_notices
 
 __all__ = [
     "FILE_NAME",
+    "STARTUP_PATIENCE",
     "USER",
     "Author",
     "Block",
@@ -44,6 +50,7 @@ __all__ = [
     "RevisionInfo",
     "Span",
     "parse",
+    "stop_ends_the_start",
     "store_path",
     "with_notices",
 ]
