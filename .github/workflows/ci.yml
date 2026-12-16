@@ -161,8 +161,9 @@ jobs:
           --timeout=${{ matrix.test_timeout }} --timeout-method=thread
           -o faulthandler_timeout=${{ matrix.stack_dump }} ${{ matrix.selection }}
 
-  # The suite runs serially on every supported Python, in four shards by test module: the
-  # whole of it serially is over an hour on the runner. Process-heavy staging modules
+  # The suite runs serially on every supported Python, in six shards by test module: the
+  # whole of it serially is about three hours on the runner, the connector sandboxes' fault
+  # tests among the slowest (2026-12-16: four shards passed their 44-minute bound). Process-heavy staging modules
   # remain in their isolated jobs below so executor contention cannot stall this runner.
   full:
     if: github.event_name != 'pull_request'
@@ -172,8 +173,8 @@ jobs:
       fail-fast: false
       matrix:
         python: ["3.12", "3.13", "3.14"]
-        shard: [1, 2, 3, 4]
-    name: full (${{ matrix.python }}, ${{ matrix.shard }}/4)
+        shard: [1, 2, 3, 4, 5, 6]
+    name: full (${{ matrix.python }}, ${{ matrix.shard }}/6)
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -186,7 +187,7 @@ jobs:
       - run: uv sync --locked
       - run: >-
           uv run pytest --durations=50 --session-timeout=2640
-          -p sandbox_science.testing.shards --shard=${{ matrix.shard }}/4
+          -p sandbox_science.testing.shards --shard=${{ matrix.shard }}/6
           --ignore=packages/orchestrator/tests/test_skills_staging.py
           --ignore=packages/worker/tests/test_skill_staging.py
       - if: matrix.shard == 1
@@ -222,10 +223,10 @@ jobs:
           ${{ matrix.stage.selection }}
 
   # Nightly: the slow tier four times, to measure how often its tests flake. One repetition
-  # of the whole tier takes about 15 minutes on the runner, so the tier is divided into five
-  # shards by test module, each a job that runs its tests four times (the slowest shard
-  # about 26 minutes). Each job's summary gives the flake rate it observed; add the five
-  # for the night's rate.
+  # of the whole tier takes about 25 minutes on the runner, so the tier is divided into seven
+  # shards by test module, each a job that runs its tests four times (2026-12-16: with five,
+  # two shards passed their 36-minute bound). Each job's summary gives the flake rate it
+  # observed; add the seven for the night's rate.
   repeat:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
@@ -233,8 +234,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5]
-    name: repeat (${{ matrix.shard }}/5)
+        shard: [1, 2, 3, 4, 5, 6, 7]
+    name: repeat (${{ matrix.shard }}/7)
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -246,7 +247,7 @@ jobs:
           enable-cache: true
       - run: uv sync --locked
       - run: >-
-          scripts/ci_pytest.sh 2400 slow --shard=${{ matrix.shard }}/5 -n auto --count 4
+          scripts/ci_pytest.sh 2400 slow --shard=${{ matrix.shard }}/7 -n auto --count 4
           -o tmp_path_retention_policy=failed --timeout=300 --timeout-method=thread
           -o faulthandler_timeout=280
           --ignore=packages/orchestrator/tests/test_skills_staging.py
@@ -254,7 +255,7 @@ jobs:
       - if: always()
         run: >-
           python3 scripts/flake_report.py "${RUNNER_TEMP}/pytest.txt"
-          --title "Slow tier, shard ${{ matrix.shard }}/5 (4 repetitions)"
+          --title "Slow tier, shard ${{ matrix.shard }}/7 (4 repetitions)"
 
   # The isolated staging modules, five repetitions in each of two jobs. One module takes
   # about three minutes a repetition on the runner.
