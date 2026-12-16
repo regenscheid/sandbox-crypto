@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: MIT -->
 # Managed connectors and skills: servers, sources, projects and pins from the app, a CLI or a file
 
-Status: Decided by the owner on 2026-12-15 ("accept the defaults and build it"), with the open questions below as proposed; being built, lanes M1 to M8. Lane M1 is built ([as built](#m1-as-built)): the records, their operations, events and states, the harness CLI with `apply`, and the migration from the configurations. Lane M2 is built ([as built](#m2-as-built)): control and the owners of connector sandboxes follow the records, within the deployment's projects, with the reasons in control's status and anchor slots. Lane M3 is built ([as built](#m3-as-built)), with its three reviews' fixes: the sealing key, envelopes, the registrar on both owners, generated profiles, rotation and removal; the registrar has not run on real OpenShell (M8). Lane M4 is built ([as built](#m4-as-built)): `classification: accepted`, servers awaiting their classification held for listings only, drafts from a listing's hints and their acceptance per project, and the operator's approvals control observes as events; a draft by a model from the app is not built. Lane M5 is built ([as built](#m5-as-built)): the helper policy, fetches and fetch sandboxes, rendered by a site's `[fetches]`, the check of a fetch's result, the pass's budget, the license line, pin and unpin; the fetch sandboxes have not run on a cluster (M8). Lane M6 is built ([as built](#m6-as-built)): the workspace's admin routes, the browser's WebCrypto sealing (vectors Python makes and opens, which the browser's code makes byte for byte), Settings → Connectors & skills and the projects' Connectors and Skills pages; OAuth's Connect is lane M7's. Lane M7 is built ([as built](#m7-as-built)), with its three reviews' fixes and the owner's decision of 2026-12-15 that a disconnect revoke the grant (MC-57's option C): the connector auth service, its discovery and registration, a redirect URI a server, the attempt and its callback, bound to the session that began it, auth sandboxes, the registrar's refresh with the refresh token sealed in control, pushed at quiet moments onto a stable placeholder, the scope and reconnect states, and disconnect, which revokes the grant (RFC 7009); lab F22 confirmed the stable placeholder and the push on OpenShell 0.1.12 with the VM driver, and nothing else of it has run against a real authorization server or OpenShell (M8). It answers the owner's request of
+Status: Decided by the owner on 2026-12-15 ("accept the defaults and build it"), with the open questions below as proposed; being built, lanes M1 to M8. Lane M1 is built ([as built](#m1-as-built)): the records, their operations, events and states, the harness CLI with `apply`, and the migration from the configurations. Lane M2 is built ([as built](#m2-as-built)): control and the owners of connector sandboxes follow the records, within the deployment's projects, with the reasons in control's status and anchor slots. Lane M3 is built ([as built](#m3-as-built)), with its three reviews' fixes: the sealing key, envelopes, the registrar on both owners, generated profiles, rotation and removal; the registrar has not run on real OpenShell (M8). Lane M4 is built ([as built](#m4-as-built)): `classification: accepted`, servers awaiting their classification held for listings only, drafts from a listing's hints and their acceptance per project, and the operator's approvals control observes as events; a draft by a model from the app is not built. Lane M5 is built ([as built](#m5-as-built)): the helper policy, fetches and fetch sandboxes, rendered by a site's `[fetches]`, the check of a fetch's result, the pass's budget, the license line, pin and unpin; the fetch sandboxes have not run on a cluster (M8). Lane M6 is built ([as built](#m6-as-built)): the workspace's admin routes, the browser's WebCrypto sealing (vectors Python makes and opens, which the browser's code makes byte for byte), Settings → Connectors & skills and the projects' Connectors and Skills pages, which, once M7 was built, show each OAuth server's connection and offer Connect, Reconnect and Disconnect (lane M6b, [wired](#m7-as-built)). Lane M7 is built ([as built](#m7-as-built)), with its three reviews' fixes and the owner's decision of 2026-12-15 that a disconnect revoke the grant (MC-57's option C): the connector auth service, its discovery and registration, a redirect URI a server, the attempt and its callback, bound to the session that began it, auth sandboxes, the registrar's refresh with the refresh token sealed in control, pushed at quiet moments onto a stable placeholder, the scope and reconnect states, and disconnect, which revokes the grant (RFC 7009); lab F22 confirmed the stable placeholder and the push on OpenShell 0.1.12 with the VM driver, and nothing else of it has run against a real authorization server or OpenShell (M8). It answers the owner's request of
 2026-12-14 and 2026-12-15 for "a coherent interface for adding connectors and skills,
 globally and per-project", where "the servers and sources [are] addable from the app, too".
 It carries four owner decisions of 2026-12-15, marked where they apply: the app adds and
@@ -1956,8 +1956,8 @@ the browser, under these limits.
   server read-only until Detach, made a connector project and assigned the server; the
   member saw it all read-only with the reason, and each of the member's writes from the
   page's own origin was a 403.
-- **Not built**: Connect, Reconnect and Disconnect of an OAuth server (M7): its state and a
-  disabled Connect show where M7 puts them. "Accept for every project the server is
+- **Not built**: Connect, Reconnect and Disconnect of an OAuth server waited for M7, and are
+  wired since (lane M6b, in [M7 as built](#m7-as-built)). "Accept for every project the server is
   assigned to" (M4) is not built: a hints draft is a project's, made from its own
   connector's listing, so each project's is accepted on its Connectors page. A draft by
   the model from the app stays unbuilt (M4). An archive source uploaded in the app
@@ -1977,9 +1977,10 @@ Built on 2026-12-15: MC-51 to MC-60, and fixtures F16 to F20, with the fake Open
 (modelled on OpenShell 0.1.12's providers as lab F21, its CLI source and its profiles
 documentation show them), a fake authorization server and the MCP server it guards,
 reached through a test proxy by name over TLS; nothing has run against a real
-authorization server, the owner's portal or real OpenShell (M8). The pages' buttons are
-M6's (below). Its adversarial review's findings (one high, four medium, six low and their
-notes) are fixed as described here, and so are its second review's (one medium, seven low
+authorization server, the owner's portal or real OpenShell (M8). M6's pages show each
+connection and offer its buttons since lane M6b (below). Its adversarial review's findings
+(one high, four medium, six low and their notes) are fixed as described here, and so are
+its second review's (one medium, seven low
 and six notes, marked "second review") and its third's (seven low and a note, marked
 "third review"), and the owner's decision of the same day that a
 disconnect revoke the grant: the registrar holds the refresh token sealed, refreshes the
@@ -2383,28 +2384,87 @@ F22's findings on how OpenShell 0.1.12 takes the pushed token. These are the lim
   admin group configured, `{"expected"}`), `POST /api/v0/managed/oauth/callback` (an admin's
   session, an admin group configured, `{"server", "segment", "state", "code" | "error",
   "iss", "claim"}`), and the page `GET /oauth/callback/{server}/{segment}` with its
-  script.
-- **What M6's pages must wire**: on the Settings page's row of an `oauth` server, its
-  connection from `GET /api/v0/managed/connections` (state; `step` with `reason`, and the
-  `host` to list when `awaiting_auth_hosts`; issuer, client ID, scopes granted and
-  `wanted`, the scopes a call was refused for; the token's `expires_at`; who connected it
-  and when, by name; an open attempt's initiator and expiry; when it was last refreshed
-  and why the last refresh failed, `refreshed_at` and `refresh_failure`; what came of the
-  last revocation, `revocation`, which a disconnect's result is, and `revoking`, the grants
-  it no longer holds still being revoked, as "revoking N old grants"); **Connect** and
-  **Reconnect** as `POST …/connect` with the connection's revision and the scopes the admin
-  ticks (offer `wanted` as boxes, unticked), which answers `discovering` (poll the connection
-  until `step` is `ready`, then post again) or `authorization_url`, opened with
-  `window.open` from the click that asked it, from the same browser that will complete it
-  (the answer sets its binding cookie); **Disconnect** as `POST …/disconnect`, after a
-  confirmation, showing the answer's `upstream` and, once the step ends, `revocation`; a
-  live connection's Reconnect refused for a registration that no longer fits, read as "disconnect it
-  first"; the states
-  `awaiting_connection`, `connecting`, `scope_needed` (with `wanted`) and
-  `reconnect_needed` (with the reason), and `awaiting_auth_hosts` with its host in the
-  approval panel (MC-46); these buttons disabled, with D104's reason, while no admin group
-  is configured; a 409 read as a stale revision, read again. The callback page and its
-  confirmation of an attempt the CLI began are this lane's, outside the app.
+  script and stylesheet.
+- **Wired in M6's pages** (lane M6b, 2026-12-15; what this bullet asked of them, as built):
+  - **What shows**, for every user alike (`ConnectionFacts.svelte`, words in
+    `lib/connections.ts`): on the Settings page's card of each `oauth` server, read with
+    the records from `GET /api/v0/managed/connections`, its state as its pill (with
+    `awaiting_auth_hosts` as "Awaiting the auth host"), and as rows of the card's facts
+    what is under way (`step`, and why the last attempt ended, `reason`), the issuer and
+    client ID (and that a disconnect cannot revoke where no revocation endpoint is named),
+    the scopes granted and `wanted`, the token's `expires_at`, `refreshed_at` and a
+    `refresh_failure` the registrar tries again (a `reconnect_needed`'s reason in its
+    line), who connected it and when, an open attempt's initiator, way and expiry, and
+    `revocation` ("not revoked" in the warning colour) with `revoking` as "revoking N old
+    grants"; every value the server's text, through `visible()`, never markup. A project's
+    Connectors page (`ProjectServers.svelte`) shows each assigned OAuth server's
+    connection with the same rows, read-only, and links to its card
+    (`#/settings/connectors/servers/<server>`, which the page scrolls to); its buttons are
+    the card's alone. A sign-in waiting for an auth host is among the approvals, naming the
+    host and the operator's command (`policy add --helpers`; on a host, `[mcp_direct]
+    auth_hosts` and `up`), and the summary counts it, and a connection that needs a
+    reconnect or a scope once beside its projects' states. A project's line names a
+    connection's state without repeating what the facts say.
+  - **Connect and Reconnect** (`ConnectionActions.svelte`) ask first, beside the button,
+    saying what the sign-in is (one account for the whole deployment, completed only in
+    this browser within ten minutes), the scopes it asks, an open sign-in it ends, and the
+    scopes a call was refused for as boxes, none ticked: `wanted` that are OAuth scope
+    tokens, within `scopes_supported` when the metadata lists them, less those granted
+    and the record's own (asked anyway), at most 32, and no more ticked than 32 less the
+    record's own. The body is `{"expected": <the connection's revision read>, "scopes":
+    <those ticked>}`. A `discovering` answer is followed: the card reads `GET
+    …/servers/{server}/connection` every 2 s, for 10 minutes at most, and once `step` is
+    `ready` offers **Continue to sign in**, a deliberate click that posts again. An answer
+    with `authorization_url` is opened at once, from the click that asked it, by
+    `window.open(url, "_blank", "noopener,noreferrer")`, https alone and never the
+    workspace's own tab; since `noopener` answers null whether or not a popup blocker let it
+    open, the card offers Continue to sign in to open it again, keeping the URL (which
+    holds the state) in memory only while that sign-in is open, never shown nor in a link.
+    The binding cookie is the browser's (`HttpOnly`): the page's same-origin request takes
+    it, the tab it opens is this browser's, and since each Connect replaces it a Connect
+    says when it leaves another server's sign-in begun here unable to complete.
+  - **Disconnect** asks first, saying that the server is held back from every project at
+    once and that the registrar revokes its grant (RFC 7009) and deletes its provider, or,
+    where no revocation endpoint is named, that the grant stays valid until its owner
+    revokes it; posts `{"expected"}`; shows the answer's `upstream` while the registrar
+    revokes, then `revocation` in the facts. It is not offered again while `disconnecting`
+    (a second one would end the step), nor for a registration merely `ready`.
+  - **Every write** is disabled with D104's reason while no admin group is configured,
+    for the login link too, as `require_credential_admin` refuses it (which now names the
+    operator's command for each action: `managed connect`, `managed disconnect`, `managed
+    connect --wait`), and for a member with the admin group's. Connect and Disconnect's
+    refusal of a revision the connection moved past now carries its revision in `details`,
+    as a record's does, so that the page's `stale()` reads only it as "it changed": the
+    page reads again, says that nothing was done, and asks again at the new revision;
+    another 409 (a step under way, "disconnect it first") is said as it is.
+  - **The callback page** is in the app's look, from a stylesheet of its own
+    (`/oauth/callback.css`, as the Content-Security-Policy admits styles from the origin
+    alone), and tells the admin to return to the workspace's tab or close this one; its
+    checks are unchanged (the path's server and segment, the body it posts, the query
+    taken out of the address bar and history first). No route of the app claims an attempt
+    the CLI began, as the address alone holds its state: the card says who began it and
+    until when, and that an admin completes it by opening the address the CLI printed and
+    confirming it on that page, or the operator by pasting that page's address into
+    `managed connect --wait`.
+  - **Checked**: Vitest, `connections.test.ts` (16) and `connections.dom.test.ts` (31: each
+    state for a member, each button and its body, the discovery followed to Continue to
+    sign in, an address that is not https never opened, the scopes ticked alone and their
+    bound, the stale and other 409s, the disconnect's outcome, D104, a read older than an
+    answer, the project page and the deep link), each behaviour's test failing without it;
+    the route tests for the conflict's revision, the commands named and the stylesheet. In
+    headless Brave, two throwaway workspaces on loopback, seeded through the store with a
+    connection in each state: `serve` with its login link and no admin group (every button
+    disabled with D104's reason; the callback page refused, said in the app's look, the
+    address for the CLI shown, the query gone); and the app with login through Authentik
+    (HS256, a synthetic secret, an admin group) beside a fake registrar answering each
+    discovery, exchange and revocation, and a fake authorization server routed inside the
+    browser: Connect followed its discovery to Continue to sign in, whose new tab had no
+    opener and came back to the callback page, which took the sign-in with the binding
+    cookie the Connect had set and sent the admin back, the workspace's tab never moving,
+    and the card turned connected; Reconnect asked the one scope ticked; Disconnect showed
+    its answer, then the outcome; a revision moved meanwhile opened no tab and was said; an
+    admin claimed the CLI's attempt on the callback page; the project page showed the
+    connections and linked to the card; a member saw it all disabled.
 - **Not yet**: nothing of the lane has run on real OpenShell or a cluster but what lab
   F22 tried of the push on 0.1.12 with the VM driver. M8's, which F22 did not try: the
   Kubernetes driver; several sandboxes attached to one provider (whether `--wait`, whose
@@ -2446,7 +2506,7 @@ F22's findings on how OpenShell 0.1.12 takes the pushed token. These are the lim
   (MC-51). A client secret with an expiry is not watched. Each re-registration leaves the
   old client at the authorization server. A server's token endpoint or client
   authentication that changes needs a disconnect and its drain before a connect. The app's
-  page is M6's, and the app refuses Connect without an admin group. The lane's product code
+  pages refuse Connect without an admin group, as its routes do. The lane's product code
   came to about 6,450 lines added (some 4,600 of them code, the rest docstrings and
   comments) and 6,100 of tests and test helpers, past the L estimate, most of it the job
   process, the store's operations and the registrar's loop.
