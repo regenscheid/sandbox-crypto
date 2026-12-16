@@ -34,7 +34,7 @@ function session(reviewId: string | null = null) {
           runs: [],
         };
       else if (url.includes('/messages'))
-        data = { messages: [], run: null, service: false, environment: null };
+        data = { messages: [], run: null, service: false, environment: null, requests: [] };
       else if (url.includes('/questions')) data = { questions: [], run: null };
       else if (url.endsWith('/plan'))
         data = {

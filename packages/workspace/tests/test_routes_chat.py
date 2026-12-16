@@ -3,14 +3,19 @@
 
 from __future__ import annotations
 
+import sqlite3
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from sandbox_science.contracts import EnvironmentState, ExecutionContext
+from sandbox_science.orchestrator.context.history import Archive, Entry
+from sandbox_science.orchestrator.context.history.usage import AnsweredUsage
 from sandbox_science.orchestrator.continuity.records import WorkRecords
-from sandbox_science.orchestrator.projects import ProjectStore
+from sandbox_science.orchestrator.documents import USER, DocumentStore, store_path
+from sandbox_science.orchestrator.documents.annotations import Annotations
+from sandbox_science.orchestrator.projects import ModelUsage, ProjectStore
 from sandbox_science.orchestrator.questions import Questions
 from sandbox_science.orchestrator.runstate import RunState
 from sandbox_science.testing import FakeClock
@@ -209,6 +214,271 @@ async def test_stop_ends_the_sessions_research_and_any_pending_retry(
         404,
         "not_found",
     )
+
+
+async def test_after_stop_held_messages_go_only_where_the_user_sends_them(
+    aiohttp_client: ClientFactory, state_dir: Path, static_dir: Path
+) -> None:
+    """RS-11 and the owner's decision of 2026-12-15, through the page's routes: after Stop,
+    a new message leaves the stopped run's messages held. The user sends one again, as
+    fresh input, or discards it, one message at a time; the session's Resume, with no
+    unfinished research to continue, queues the rest."""
+    store = ProjectStore(state_dir)
+    try:
+        WorkRecords(store.control).admit("p1", "a", ROOT)
+        state = RunState(store.control)
+        for message_id in ("m-1", "m-2", "m-3"):
+            state.post("p1", "a", message_id, f"Text of {message_id}.", author="user")
+        state.acquire("p1", "a", ROOT, "a-service")
+        state.offer("p1", "a", ["m-1", "m-2", "m-3"], ROOT)
+    finally:
+        store.close()
+    client = await workspace(aiohttp_client, state_dir, static_dir)
+    stopped = await client.post(SESSION + "/stop", json={}, headers=origin(client))
+    assert (await stopped.json())["held"] == 3
+    runs(state_dir).release("p1", "a", "a-service")  # the stopped run ends
+    fresh = {"message_id": "m-4", "text": "A fresh question."}
+    assert (await client.post(SESSION + "/messages", json=fresh, headers=origin(client))).ok
+    listed = (await (await client.get(SESSION + "/messages")).json())["messages"]
+    assert [(m["message_id"], m["state"], m["reason"], m["release"]) for m in listed] == [
+        ("m-1", "held", "user_stop", "send_again"),
+        ("m-2", "held", "user_stop", "send_again"),
+        ("m-3", "held", "user_stop", "send_again"),
+        ("m-4", "queued", None, None),
+    ]
+    resend = SESSION + "/messages/m-1/resend"
+    assert (await client.post(resend, json={})).status == 403  # not from the page
+    await error_of(
+        await client.post(resend, json={"now": True}, headers=origin(client)),
+        400,
+        "invalid_request",
+    )
+    for _ in range(2):  # asked again, the answer is the same
+        resent = await (await client.post(resend, json={}, headers=origin(client))).json()
+        message = resent["message"]
+        assert (message["state"], message["reason"], message["offered"]) == (
+            "queued",
+            "sent_again",
+            None,
+        )
+    discard = SESSION + "/messages/m-2/discard"
+    dropped = await (await client.post(discard, json={}, headers=origin(client))).json()
+    assert (dropped["message"]["state"], dropped["message"]["reason"]) == ("refused", "discarded")
+    await error_of(
+        await client.post(SESSION + "/messages/m-4/resend", json={}, headers=origin(client)),
+        409,
+        "conflict",
+    )
+    await error_of(
+        await client.post(SESSION + "/messages/m-9/discard", json={}, headers=origin(client)),
+        404,
+        "not_found",
+    )
+    resumed = await client.post(SESSION + "/resume", json={}, headers=origin(client))
+    assert await resumed.json() == {"requested": True, "resumed": 1, "resume_request": None}
+    assert [m.state for m in runs(state_dir).messages("p1", "a")] == [
+        "queued",
+        "refused",
+        "queued",
+        "queued",
+    ]
+
+
+async def test_a_held_message_its_researchs_resume_sends_is_not_sent_again(
+    aiohttp_client: ClientFactory, state_dir: Path, static_dir: Path
+) -> None:
+    """What unfinished research was offered, the session's Resume sends, by continuing that
+    research: Send again and Discard refuse it, so that it is not answered twice."""
+    store = ProjectStore(state_dir)
+    try:
+        works = WorkRecords(store.control)
+        works.admit("p1", "a", ROOT)
+        state = RunState(store.control)
+        state.post("p1", "a", "m-1", "The original question.", author="user")
+        state.acquire("p1", "a", ROOT, "a-service")
+        state.offer("p1", "a", ["m-1"], ROOT)
+        state.release("p1", "a", "a-service")
+        works.interrupt_run("p1", "a", ROOT)  # its process died: the work waits for Resume
+        state.hold("p1", "a", ["m-1"])
+    finally:
+        store.close()
+    client = await workspace(aiohttp_client, state_dir, static_dir)
+    (listed,) = (await (await client.get(SESSION + "/messages")).json())["messages"]
+    assert (listed["state"], listed["release"]) == ("held", "tree_resume")
+    for action in ("resend", "discard"):
+        refused = await error_of(
+            await client.post(SESSION + f"/messages/m-1/{action}", json={}, headers=origin(client)),
+            409,
+            "conflict",
+        )
+        assert refused["details"] == {"reason": "tree_resume"}
+    resumed = await client.post(SESSION + "/resume", json={}, headers=origin(client))
+    assert (await resumed.json())["resume_request"] is not None
+
+
+async def test_held_work_requests_are_listed_and_settled_as_held_messages_are(
+    aiohttp_client: ClientFactory, state_dir: Path, static_dir: Path
+) -> None:
+    """RS-6b, RS-12 and the owner's decision of 2026-12-15, through the page's routes: the
+    work requests a stopped run was offered are listed with the session's messages, held
+    for the user, who sends each again or discards it."""
+    documents = DocumentStore(store_path(state_dir))
+    store = ProjectStore(state_dir)
+    try:
+        documents.create("p1", name="notes", title="Notes", text="A result.\n", author=USER)
+        annotations = Annotations(documents)
+        requests = [
+            str(
+                annotations.change(
+                    "p1",
+                    "notes",
+                    {
+                        "action": "create",
+                        "anchor": {"revision": 1, "block": "b1"},
+                        "body": f"Explain {number}.",
+                        "addressed_to": "a",
+                        "operation_id": f"op-{number}",
+                    },
+                    USER,
+                )["request_id"]
+            )
+            for number in (1, 2)
+        ]
+        WorkRecords(store.control).admit("p1", "a", ROOT)
+        RunState(store.control).acquire("p1", "a", ROOT, "a-service")
+        assert len(annotations.pending("p1", "a", ROOT.partition("-")[2], seen=set())) == 2
+        annotations.release("p1", "a", ROOT.partition("-")[2])
+    finally:
+        documents.close()
+        store.close()
+    client = await workspace(aiohttp_client, state_dir, static_dir)
+    assert (await client.post(SESSION + "/stop", json={}, headers=origin(client))).ok
+    runs(state_dir).release("p1", "a", "a-service")  # the stopped run ends
+    listing = await (await client.get(SESSION + "/messages")).json()
+    assert [
+        (r["request_id"], r["text"], r["reason"], r["release"]) for r in listing["requests"]
+    ] == [
+        (requests[0], "Explain 1.", "user_stop", "send_again"),
+        (requests[1], "Explain 2.", "user_stop", "send_again"),
+    ]
+    resend = SESSION + f"/requests/{requests[0]}/resend"
+    assert (await client.post(resend, json={})).status == 403  # not from the page
+    await error_of(
+        await client.post(resend, json={"now": True}, headers=origin(client)),
+        400,
+        "invalid_request",
+    )
+    for _ in range(2):  # asked again, the answer is the same
+        resent = await client.post(resend, json={}, headers=origin(client))
+        assert await resent.json() == {"request_id": requests[0], "action": "resend"}
+    discard = SESSION + f"/requests/{requests[1]}/discard"
+    dropped = await client.post(discard, json={}, headers=origin(client))
+    assert await dropped.json() == {"request_id": requests[1], "action": "discard"}
+    assert (await (await client.get(SESSION + "/messages")).json())["requests"] == []
+    await error_of(
+        await client.post(SESSION + "/requests/req-none/resend", json={}, headers=origin(client)),
+        404,
+        "not_found",
+    )
+
+
+async def test_the_listing_reads_held_input_a_response_consumed_as_answered(
+    aiohttp_client: ClientFactory, state_dir: Path, static_dir: Path
+) -> None:
+    """L4 of the fourth round's review: reading the chat writes nothing. A held message a
+    model response consumed is listed with no release, which the chat shows as answered,
+    even while another process holds the store's write lock; the run service's looks
+    deliver it (``RunService.consumed_tick``)."""
+    store = ProjectStore(state_dir)
+    try:
+        WorkRecords(store.control).admit("p1", "a", ROOT)
+        state = RunState(store.control)
+        state.post("p1", "a", "m-1", "The original question.", author="user")
+        state.acquire("p1", "a", ROOT, "a-service")
+        state.offer("p1", "a", ["m-1"], ROOT)
+        Archive(store.control).append(
+            "p1",
+            "a",
+            ROOT,
+            Entry("assistant", "assistant", "Answered."),
+            model_usage=AnsweredUsage(
+                ordinal=1, observed_at=datetime.now(UTC), usage=ModelUsage(cost=0)
+            ),
+            consumed={"messages": {"m-1"}},
+        )
+        state.release("p1", "a", "a-service")
+        state.hold("p1", "a", ["m-1"])
+    finally:
+        store.close()
+    client = await workspace(aiohttp_client, state_dir, static_dir)
+    writer = sqlite3.connect(store_path(state_dir), isolation_level=None)
+    try:
+        writer.execute("BEGIN IMMEDIATE")  # another process writes, and holds the lock
+        response = await client.get(SESSION + "/messages")
+        assert response.status == 200
+        (listed,) = (await response.json())["messages"]
+    finally:
+        writer.execute("ROLLBACK")
+        writer.close()
+    assert (listed["state"], listed["release"]) == ("held", None)
+    assert [m.state for m in runs(state_dir).messages("p1", "a")] == ["held"]  # unwritten
+
+
+async def test_stopping_one_research_through_its_route(
+    aiohttp_client: ClientFactory, state_dir: Path, static_dir: Path
+) -> None:
+    """M1 of the fourth round's review, through the page's route: Stop this research stops
+    that research alone, holding the queued input its runs were offered; refused while a
+    run of it holds the session, and for research the session does not have."""
+    older, newer = ROOT, "20261215T000001000000Z-newer"
+    store = ProjectStore(state_dir)
+    try:
+        works, state = WorkRecords(store.control), RunState(store.control)
+        for root in (older, newer):
+            works.admit("p1", "a", root)
+            state.acquire("p1", "a", root, f"holder-{root}")
+            state.release("p1", "a", f"holder-{root}")
+            works.interrupt_run("p1", "a", root)
+        state.post("p1", "a", "m-1", "The original question.", author="user")
+        state.acquire("p1", "a", older, "holder-again")
+        state.offer("p1", "a", ["m-1"], older)
+        state.release("p1", "a", "holder-again")
+    finally:
+        store.close()
+    client = await workspace(aiohttp_client, state_dir, static_dir)
+    stop = SESSION + f"/research/{older}/stop"
+    assert (await client.post(stop, json={})).status == 403  # not from the page
+    await error_of(
+        await client.post(stop, json={"all": True}, headers=origin(client)), 400, "invalid_request"
+    )
+    await error_of(
+        await client.post(
+            SESSION + "/research/20261215T000009000000Z-none/stop", json={}, headers=origin(client)
+        ),
+        404,
+        "not_found",
+    )
+    stopped = await (await client.post(stop, json={}, headers=origin(client))).json()
+    assert stopped == {"cancelled": None, "resumes": 0, "stopped": 1, "held": 1}
+    found = ProjectStore(state_dir)
+    try:
+        works = WorkRecords(found.control)
+        assert (works.get("p1", "a", older).state, works.get("p1", "a", newer).state) == (
+            "stopped",
+            "paused",
+        )
+    finally:
+        found.close()
+    (held,) = runs(state_dir).messages("p1", "a")
+    assert (held.state, held.reason) == ("held", "user_stop")
+    live = runs(state_dir)
+    live.acquire("p1", "a", newer, "holder-live")  # a run of the newer research
+    refused = await error_of(
+        await client.post(SESSION + f"/research/{newer}/stop", json={}, headers=origin(client)),
+        409,
+        "conflict",
+    )
+    assert refused["details"] == {"reason": "running"}
 
 
 async def test_a_waiting_message_says_what_the_worker_is_making(

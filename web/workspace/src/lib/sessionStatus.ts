@@ -13,6 +13,7 @@ export interface ChatSignals {
   lease: string | null;
   /** Questions the run holding the session waits on. */
   questions: number;
+  /** Messages or work requests held for the user. */
   held: boolean;
 }
 
@@ -33,7 +34,7 @@ export interface StatusInput {
   running: boolean;
   /** Questions the run holding the session waits on. */
   questions: number;
-  /** Messages held until the user resumes. */
+  /** Messages or work requests held for the user. */
   held: boolean;
   /** The recovery status: unfinished work, a Resume or run in progress, an automatic retry
    * it waits for, and what failed when the model service could not be reached. */
@@ -74,12 +75,34 @@ export function sessionStatus(input: StatusInput): SessionStatus {
 
 /**
  * Whether the header offers Stop: while a run holds the session, a Resume is queued or runs,
- * or an automatic retry waits for its next attempt. Stop always ends the retries (D100, the
- * owner's decision of 2026-12-15).
+ * an automatic retry waits for its next attempt, or the research waits for the model
+ * service, which holds back what the user writes meanwhile. Stop always ends the retries
+ * (D100, the owner's decision of 2026-12-15), and a stopped research's input waits for the
+ * user, so new messages are answered on their own. Research whose latest Resume failed is
+ * stopped from the recovery card instead, alone (`resumeRefused`).
  */
 export function canStop(input: Pick<StatusInput, 'closed' | 'running' | 'recovery'>): boolean {
+  const waits = input.recovery?.unavailable != null && input.recovery.unfinished > 0;
   return (
     !input.closed &&
-    (input.running || Boolean(input.recovery?.active) || Boolean(input.recovery?.retry))
+    (input.running || Boolean(input.recovery?.active) || Boolean(input.recovery?.retry) || waits)
   );
+}
+
+/**
+ * Why the latest Resume of the research the recovery status shows did not start, when it
+ * failed for any cause but the user's Stop and that research is unfinished: the recovery
+ * card then offers to stop that research alone, so that research a Resume cannot continue
+ * always has a way out (the coordinator's design).
+ */
+export function resumeRefused(
+  recovery: (Pick<StatusPage, 'unfinished'> & Partial<Pick<StatusPage, 'root' | 'resumes'>>) | null,
+): string | null {
+  if (!recovery || recovery.unfinished === 0) return null;
+  const latest = [...(recovery.resumes ?? [])]
+    .filter((item) => item.root === recovery.root)
+    .sort((a, b) => b.created - a.created)[0];
+  return latest?.status === 'blocked' && latest.reason && latest.reason !== 'user_stop'
+    ? latest.reason
+    : null;
 }

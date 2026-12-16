@@ -10,12 +10,29 @@ import sqlite3
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Annotated, Any, Final, Literal
 
 from pydantic import Field, TypeAdapter, ValidationError
 
 from sandbox_science.contracts import Identifier, new_id
 from sandbox_science.contracts.model import Contract
+from sandbox_science.orchestrator.continuity.holds import (
+    DISCARDED,
+    RELEASED_FOR,
+    RESEARCH_OFFER,
+    RUNNING,
+    STOP_HELD,
+    USER_STOP,
+    Release,
+    live_roots,
+    next_root,
+    resumable,
+    running_text,
+    stop_tree,
+    tree_live,
+)
+from sandbox_science.orchestrator.continuity.outage import UNAVAILABLE
 from sandbox_science.orchestrator.control import Receipts, Tx
 from sandbox_science.orchestrator.control.notices import LeasedNotices, NoticeTable
 from sandbox_science.orchestrator.projects import ProjectError, recorded, run_id_of
@@ -45,13 +62,118 @@ REQUESTS: Final = NoticeTable(
 """Where the user's work requests are leased to the addressed session's runs."""
 
 
-_RESEARCH_OFFER = (
-    "SELECT 1 FROM run_members m JOIN research_attempts a USING(project,session,run) "
-    "JOIN research_work w USING(project,session,work) "
-    "WHERE m.project={0}.project_id AND m.session={0}.session_id "
-    "AND m.collection='offered:requests' AND m.value={0}.request_id "
-    "AND w.state!='completed'"
+_RELEASED_FOR: Final = RELEASED_FOR
+_RESEARCH_OFFER: Final = RESEARCH_OFFER
+_STOP_HELD: Final = STOP_HELD
+_DISCARDED: Final = DISCARDED
+_CONSUMED: Final = (
+    "SELECT 1 FROM response_receipts r WHERE r.project={0}.project_id "
+    "AND r.session={0}.session_id AND r.source='requests' AND r.notice={0}.request_id"
 )
+"""A model response consumed the request ``{0}``: reconciliation delivers it."""
+
+
+def _requests_of(lease_seconds: float, now: float, *, only: bool) -> str:
+    """The common table expressions of the session's open work requests and what holds
+    them, read once per query and bounded by the session (the named parameters
+    ``:project`` and ``:session``, and, with ``only``, ``:ids``, a JSON list of the
+    requests to read): ``open``, its requests no run answered or delivered; ``live``, the
+    roots of its research a run of which holds the session's lease
+    (``continuity.holds.live_roots``); ``offers``, the runs of research work each was
+    offered, and whether that attempt has ended (``continuity.holds.ended``); ``marks``,
+    the user's holds, Send agains and Discards of them; ``consumed``, those a model response
+    consumed, which reconciliation delivers."""
+    ids = " AND request_id IN (SELECT value FROM json_each(:ids))" if only else ""
+    return (
+        "WITH open(request_id,thread_id,entry_id,place) AS MATERIALIZED (SELECT request_id,"  # noqa: S608 - fixed fragments
+        "thread_id,entry_id,rowid FROM annotation_requests WHERE project_id=:project "
+        f"AND session_id=:session AND state!='responded' AND delivered_run IS NULL{ids}), "
+        f"live(root) AS MATERIALIZED ({live_roots(':project', ':session', lease_seconds, now)}), "
+        f"following(root) AS MATERIALIZED (SELECT {next_root(':project', ':session')}), "
+        # The session's offers of requests, read once, in their table's order.
+        "offers(request,work,ended) AS MATERIALIZED (SELECT m.value,a.work,"
+        "(a.outcome IS NOT NULL OR w.root NOT IN (SELECT root FROM live)) "
+        "FROM run_members m CROSS JOIN research_attempts a ON a.project=m.project "
+        "AND a.session=m.session AND a.run=m.run CROSS JOIN research_work w "
+        "ON w.project=a.project AND w.session=a.session AND w.work=a.work "
+        "WHERE m.project=:project AND m.session=:session AND m.collection='offered:requests' "
+        "AND m.value IN (SELECT request_id FROM open)), "
+        "marks(kind,request,work) AS MATERIALIZED (SELECT kind,identity,work "
+        "FROM research_observations WHERE project=:project AND session=:session "
+        "AND kind IN ('request_held','request_released','request_discarded') "
+        "AND identity IN (SELECT request_id FROM open)), "
+        "consumed(request) AS MATERIALIZED (SELECT notice FROM response_receipts "
+        "WHERE project=:project AND session=:session AND source='requests' "
+        "AND notice IN (SELECT request_id FROM open)) "
+    )
+
+
+def _held_requests(lease_seconds: float, now: float, *, only: bool) -> str:
+    """The session's held work requests, as ``HeldRequest`` reads them, then the work
+    each is held for, its root and the request's place: offered to a run of research work
+    whose attempt has ended and that did not complete, or held by the user's Stop, and
+    offered to no run that has not ended. The parameters are ``_requests_of``'s, and
+    ``:user_stop``, ``:unavailable_glob`` and ``:unavailable`` for the reason."""
+    return (
+        _requests_of(lease_seconds, now, only=only)  # noqa: S608 - fixed fragments
+        + "SELECT DISTINCT o.request_id,o.thread_id,t.document_id,e.body,e.created_at,w.work,"  # noqa: S608 - fixed fragments
+        "w.root,CASE WHEN w.state IN ('completed','stopped') THEN :user_stop "
+        "WHEN w.reason GLOB :unavailable_glob THEN :unavailable ELSE 'interrupted' END,"
+        "CASE WHEN o.request_id IN (SELECT request FROM consumed) THEN NULL "
+        "WHEN w.state IN ('completed','stopped') THEN 'send_again' "
+        f"WHEN {resumable('w', '(SELECT root FROM following)')} THEN 'tree_resume' "
+        "ELSE 'stops_research' END,o.place "
+        # In this order: each open request's holds, then each hold's work by its key.
+        "FROM open o CROSS JOIN (SELECT request,work FROM offers WHERE ended UNION "
+        "SELECT request,work FROM marks WHERE kind='request_held') k "
+        "ON k.request=o.request_id CROSS JOIN research_work w ON w.project=:project "
+        "AND w.session=:session AND w.work=k.work "
+        "JOIN annotation_threads t ON t.thread_id=o.thread_id "
+        "JOIN annotation_entries e ON e.entry_id=o.entry_id WHERE w.state!='completed' "
+        "AND NOT EXISTS (SELECT 1 FROM marks r WHERE r.kind='request_released' "
+        "AND r.request=o.request_id AND r.work=w.work) AND NOT EXISTS (SELECT 1 FROM marks d "
+        "WHERE d.kind='request_discarded' AND d.request=o.request_id) "
+        "AND NOT EXISTS (SELECT 1 FROM offers f WHERE f.request=o.request_id AND NOT f.ended) "
+        "ORDER BY o.place"
+    )
+
+
+def _lease_seconds() -> float:
+    """How long a run lease lives unrenewed (``runstate.LEASE_SECONDS``)."""
+    # Imported here: the run state imports this package.
+    from sandbox_science.orchestrator.runstate import LEASE_SECONDS
+
+    return LEASE_SECONDS
+
+
+class HeldRequest(Contract):
+    """A work request addressed to the session's main agent that a run of research work
+    was offered and did not answer before that run ended, or that the user's Stop held as
+    it waited: held for the user, as a held chat message is (RS-6b, RS-12; the owner's
+    decision of 2026-12-15). ``release`` says what sends it again, as
+    ``ChatMessage.release`` does; none for one a response consumed, which reconciliation
+    delivers."""
+
+    request_id: str
+    thread_id: str
+    document_id: str
+    text: str
+    """The comment, the user's own words."""
+    created_at: float
+    reason: str
+    """Why it is held: ``user_stop``, ``model_unavailable`` or ``interrupted``."""
+    release: Release | None
+    root: str | None = None
+    """The root of the unfinished research it is held for, which its Send again or Discard
+    stops (``stops_research``) for every item held for it; none once that research has
+    stopped."""
+
+
+class SettledRequest(Contract):
+    """A held work request the user sent again (``resend``) or discarded."""
+
+    request_id: str
+    action: Literal["resend", "discard"]
 
 
 class AnchorInput(Contract):
@@ -431,6 +553,19 @@ class Annotations:
             (thread,),
         ).fetchone()
         status = "resolved" if decision and decision[0] == "resolve" else "open"
+        rows = db.execute(
+            "SELECT request_id,session_id,entry_id,state,delivered_run,responded_entry,"
+            "project_id FROM annotation_requests WHERE thread_id=? ORDER BY rowid DESC LIMIT 50",
+            (thread,),
+        ).fetchall()
+        # What holds a request for the user, as its session's chat lists it (RS-6b, RS-12).
+        holds = {
+            request: hold
+            for project, session in sorted({(r[6], r[1]) for r in rows if r[3] != "responded"})
+            for request, hold in self.holds(
+                db, project, session, [r[0] for r in rows if (r[6], r[1]) == (project, session)]
+            ).items()
+        }
         requests = [
             {
                 "request_id": r[0],
@@ -439,16 +574,9 @@ class Annotations:
                 "state": r[3],
                 "delivered_run": r[4],
                 "responded_entry": r[5],
+                "hold": holds.get(r[0]) if r[3] != "responded" and r[4] is None else None,
             }
-            for r in db.execute(
-                (
-                    "SELECT "
-                    "request_id,session_id,entry_id,state,delivered_run,responded_entr"
-                    "y FROM annotation_requests WHERE thread_id=? ORDER BY rowid DESC "
-                    "LIMIT 50"
-                ),
-                (thread,),
-            )
+            for r in rows
         ]
         return {
             "thread_id": thread,
@@ -843,11 +971,12 @@ class Annotations:
                 raise DocumentError(POLICY_DENIED, "edit only your own opening comment")
         return thread["revision"] + 1, value.action
 
-    @staticmethod
     def _check_answer(
-        db: sqlite3.Connection, project: str, request: str, thread: str, author: Author
+        self, db: sqlite3.Connection, project: str, request: str, thread: str, author: Author
     ) -> None:
-        """Only the addressed session's main agent answers a request, in its thread."""
+        """Only the addressed session's main agent answers a request, in its thread, and
+        not one that waits for the user or that the user discarded: a run answers a held
+        request only once it is offered it again (RS-6b, RS-12)."""
         found = db.execute(
             "SELECT session_id,thread_id FROM annotation_requests WHERE "
             "project_id=? AND request_id=?",
@@ -856,6 +985,14 @@ class Annotations:
         if author.kind != "agent" or author.role != "main" or found != (author.session_id, thread):
             raise DocumentError(
                 POLICY_DENIED, "only the addressed session's main agent answers this request"
+            )
+        hold = self.holds(db, project, str(found[0]), [request]).get(request)
+        if hold == "discarded":
+            raise DocumentError(POLICY_DENIED, "the user discarded this request: answer none")
+        if hold == "held":
+            raise DocumentError(
+                POLICY_DENIED,
+                "this request waits for the user to send it again: it is not this run's to answer",
             )
 
     def _record(
@@ -926,10 +1063,9 @@ class Annotations:
                 "WHERE n.project_id=? AND n.session_id=? AND n.state!='responded' "
                 "AND NOT EXISTS (" + _RESEARCH_OFFER.format("n") + " AND NOT EXISTS "
                 "(SELECT 1 FROM research_attempts target WHERE target.project=a.project "
-                "AND target.session=a.session AND target.run=? AND (target.work=a.work OR "
-                "(w.state='stopped' AND EXISTS (SELECT 1 FROM run_inputs i "
-                "WHERE i.project=target.project AND i.session=target.session AND i.run=target.run "
-                "AND json_array_length(json_extract(i.snapshot,'$.request.message_ids'))>0))))) "
+                "AND target.session=a.session AND target.run=? AND target.work=a.work)) "
+                "AND NOT EXISTS (" + _STOP_HELD.format("n") + ") "
+                "AND NOT EXISTS (" + _DISCARDED.format("n") + ") "
                 "AND {leased} ORDER BY n.rowid LIMIT ?"
             ),
             parameters=(project, session, attempt or ""),
@@ -1000,10 +1136,211 @@ class Annotations:
                 "WHERE state!='responded' AND delivered_run IS NULL "
                 f"AND (claimed_run IS NULL OR claim_until<=?) {where}"
                 "AND NOT EXISTS (" + _RESEARCH_OFFER.format("annotation_requests") + ") "
+                "AND NOT EXISTS (" + _STOP_HELD.format("annotation_requests") + ") "
+                "AND NOT EXISTS (" + _DISCARDED.format("annotation_requests") + ") "
                 "ORDER BY rowid",
                 (self.clock(), *parameters),
             ).fetchall()
         return [(project, session, request) for project, session, request in rows]
+
+    def _held(
+        self,
+        db: sqlite3.Connection,
+        project: str,
+        session: str,
+        requests: Sequence[str] | None = None,
+    ) -> list[tuple[Any, ...]]:
+        """The session's held work requests (``_held_requests``), or, given ``requests``,
+        those of them."""
+        return db.execute(
+            _held_requests(_lease_seconds(), self.clock(), only=requests is not None),
+            {
+                "project": project,
+                "session": session,
+                "ids": json.dumps(sorted(set(requests or ()))),
+                "user_stop": USER_STOP,
+                "unavailable_glob": f"{UNAVAILABLE}:*",
+                "unavailable": UNAVAILABLE,
+            },
+        ).fetchall()
+
+    def _offered_live(
+        self, db: sqlite3.Connection, project: str, session: str, request: str
+    ) -> bool:
+        """Whether a run of research work that has not ended was offered ``request``: that
+        run may still answer it."""
+        return (
+            db.execute(
+                _requests_of(_lease_seconds(), self.clock(), only=True)  # noqa: S608 - fixed fragments
+                + "SELECT 1 FROM offers WHERE request=:request AND NOT ended",
+                {
+                    "project": project,
+                    "session": session,
+                    "ids": json.dumps([request]),
+                    "request": request,
+                },
+            ).fetchone()
+            is not None
+        )
+
+    def held(self, project: str, session: str) -> list[HeldRequest]:
+        """The session's work requests held for the user, oldest first: those a run of
+        research work that did not complete was offered and did not answer before it
+        ended, and those the user's Stop held as they waited, until the user sends them
+        again or discards them (RS-6b, RS-12). One a run that has not ended was offered is
+        not held: that run may still answer it. One held for more than one work is listed
+        once, with what sends it again from all of them: none for one a response
+        consumed, then the Resume of its tree, then a Send again that stops research, then
+        a plain Send again."""
+        with self.store.control.read() as tx:
+            rows = self._held(tx.sql, project, session)
+        found: dict[str, HeldRequest] = {}
+        for row in rows:
+            held = _held_request(row)
+            known = found.get(held.request_id)
+            if known is None or _FIRST[held.release] < _FIRST[known.release]:
+                found[held.request_id] = held
+        return list(found.values())
+
+    def settle(
+        self, project: str, session: str, request_id: str, action: Literal["resend", "discard"]
+    ) -> SettledRequest:
+        """The user's Send again (``resend``) or Discard of a held work request that the
+        session's Resume would not send now: sent again, it may be offered to any run, and
+        starts one by itself as a new request does; discarded, nothing offers it again,
+        and no run answers it. The unfinished research it was offered to is stopped in the
+        same write, so that no later Resume asks it again (``stops_research``). Refused,
+        a conflict: one the Resume sends (``tree_resume``); one a run that has not ended
+        was offered, or whose research runs now (``running``); and one a response
+        consumed, which is delivered instead. Asked again, the answer is the same."""
+        self.reconcile_receipts(project, session)
+        now = self.clock()
+        lease_seconds = _lease_seconds()
+        kind = "request_released" if action == "resend" else "request_discarded"
+        with self.store.control.write() as tx:
+            db = tx.sql
+            found = db.execute(
+                "SELECT state,delivered_run FROM annotation_requests WHERE request_id=? "
+                "AND project_id=? AND session_id=?",
+                (request_id, project, session),
+            ).fetchone()
+            if found is None:
+                raise DocumentError(
+                    NOT_FOUND, f"session {session!r} has no work request {request_id!r}"
+                )
+            rows = self._held(db, project, session, [request_id])
+            if not rows:
+                done = db.execute(
+                    "SELECT 1 FROM research_observations WHERE project=? AND session=? "
+                    "AND kind=? AND identity=?",
+                    (project, session, kind, request_id),
+                ).fetchone()
+                if done is not None:
+                    return SettledRequest(request_id=request_id, action=action)
+                state = (
+                    "delivered"
+                    if found[1] is not None
+                    else RUNNING
+                    if self._offered_live(db, project, session, request_id)
+                    else str(found[0])
+                )
+                raise DocumentError(
+                    CONFLICT,
+                    running_text(db, lease_seconds, now)
+                    if state == RUNNING
+                    else f"work request {request_id!r} is not held",
+                    {"reason": state},
+                )
+            if any(row[8] is None for row in rows):
+                raise DocumentError(
+                    CONFLICT, f"work request {request_id!r} was answered", {"reason": "delivered"}
+                )
+            if any(row[8] == "tree_resume" for row in rows):
+                raise DocumentError(
+                    CONFLICT,
+                    "Resume sends this request: it continues the research it was offered to",
+                    {"reason": "tree_resume"},
+                )
+            roots = sorted({str(row[6]) for row in rows if row[8] == "stops_research"})
+            if any(tree_live(db, project, session, root, lease_seconds, now) for root in roots):
+                raise DocumentError(
+                    CONFLICT, running_text(db, lease_seconds, now), {"reason": RUNNING}
+                )
+            for root in roots:
+                stop_tree(db, project, session, root, _iso(now))
+            db.executemany(
+                "INSERT OR IGNORE INTO research_observations VALUES (?,?,?,?,?,?,?)",
+                [
+                    (project, session, work, kind, request_id, now, json.dumps({"action": action}))
+                    for work in sorted({str(row[5]) for row in rows})
+                ],
+            )
+        return SettledRequest(request_id=request_id, action=action)
+
+    def resume(self, project: str, session: str) -> int:
+        """The session's Resume where no research tree waits for one: send again every held
+        work request that no unfinished research was offered, as ``RunState.resume`` queues
+        held messages; how many. Unfinished work's wait for the Resume of their tree, and
+        one a response consumed is delivered instead."""
+        now = self.clock()
+        with self.store.control.write() as tx:
+            rows = self._held(tx.sql, project, session)
+            kept = {row[0] for row in rows if row[8] != "send_again"}
+            released = [row for row in rows if row[0] not in kept]
+            tx.sql.executemany(
+                "INSERT OR IGNORE INTO research_observations VALUES "
+                "(?,?,?,'request_released',?,?,?)",
+                [
+                    (project, session, row[5], row[0], now, json.dumps({"action": "resume"}))
+                    for row in released
+                ],
+            )
+        return len({row[0] for row in released})
+
+    def holds(
+        self, db: sqlite3.Connection, project: str, session: str, requests: Sequence[str]
+    ) -> dict[str, str]:
+        """In a transaction, what holds each of ``requests``, of the session's work
+        requests, that waits for the user now (``held``) or that the user discarded
+        (``discarded``), by request ID: no run answers these but one they are offered to
+        (RS-6b, RS-12). Bounded by the requests asked about, as a thread lists them."""
+        if not requests:
+            return {}
+        ids = json.dumps(sorted(set(requests)))
+        found = {str(row[0]): "held" for row in self._held(db, project, session, requests)}
+        for (request,) in db.execute(
+            "SELECT identity FROM research_observations WHERE project=? AND session=? "
+            "AND kind='request_discarded' AND identity IN (SELECT value FROM json_each(?))",
+            (project, session, ids),
+        ):
+            found[str(request)] = "discarded"
+        return found
+
+    def consumed(self) -> list[tuple[str, str]]:
+        """Every session with a work request a model response consumed that is not yet
+        delivered, as (project, session): ``reconcile_receipts`` delivers it, which the run
+        service does at its looks, so that reading the chat never has to."""
+        with self.store.control.read() as tx:
+            rows = tx.sql.execute(
+                "SELECT DISTINCT n.project_id,n.session_id FROM annotation_requests n "  # noqa: S608 - fixed fragments
+                "WHERE n.state!='responded' AND n.delivered_run IS NULL "
+                f"AND EXISTS ({_CONSUMED.format('n')}) ORDER BY 1,2"
+            ).fetchall()
+        return [(str(project), str(session)) for project, session in rows]
+
+    def released(self) -> set[str]:
+        """The work requests the user sent again that still wait for a run: whatever an
+        earlier run's end held of them in a service's memory, they start one by themselves,
+        as a new request does."""
+        with self.store.control.read() as tx:
+            # From the few open requests, each checked by its session's observations.
+            rows = tx.sql.execute(
+                "SELECT n.request_id FROM annotation_requests n WHERE n.state!='responded' "
+                "AND n.delivered_run IS NULL AND EXISTS (SELECT 1 FROM research_observations o "
+                "WHERE o.project=n.project_id AND o.session=n.session_id "
+                "AND o.kind='request_released' AND o.identity=n.request_id)"
+            ).fetchall()
+        return {str(row[0]) for row in rows}
 
     def claimed(self, project: str, session: str, run: str) -> list[str]:
         """The requests ``run`` was offered and no saved run delivered, its lease expired
@@ -1037,3 +1374,32 @@ class Annotations:
                 "delivered_at=?,",
                 parameters=(self.clock(),),
             )
+
+
+_FIRST: Final[dict[Release | None, int]] = {
+    None: 0,
+    "tree_resume": 1,
+    "stops_research": 2,
+    "send_again": 3,
+}
+"""Which release of a request held for more than one work ``HeldRequest`` names."""
+
+
+def _held_request(row: tuple[Any, ...]) -> HeldRequest:
+    """A row of ``_held_requests`` as the user's listing shows it."""
+    release = row[8]
+    return HeldRequest(
+        request_id=row[0],
+        thread_id=row[1],
+        document_id=row[2],
+        text=row[3],
+        created_at=row[4],
+        reason=row[7],
+        release=release,
+        root=row[6] if release in ("tree_resume", "stops_research") else None,
+    )
+
+
+def _iso(seconds: float) -> str:
+    """A time in seconds since the epoch, as the chat's records write their times."""
+    return datetime.fromtimestamp(seconds, UTC).isoformat()

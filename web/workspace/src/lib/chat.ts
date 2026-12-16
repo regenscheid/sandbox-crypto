@@ -9,6 +9,7 @@ import type {
   ChatMessage,
   EnvironmentState,
   EventPage,
+  HeldRequest,
   MessageAnswer,
   MessageListing,
   Question,
@@ -19,6 +20,7 @@ import type {
   RunEntry,
   RetryStatus,
   SessionStop,
+  SettledRequest,
 } from './api-types';
 import { FINDING_SOURCES, noticeFindings, type FindingNotice } from './findingRows';
 import { formatCost } from './format';
@@ -26,7 +28,7 @@ import { ApiError, get, post } from './http';
 import { forgetWrite, guardedWrite } from './mutation';
 import { visible } from './text';
 
-export type { ChatMessage, RunEvent, RunLease };
+export type { ChatMessage, HeldRequest, RunEvent, RunLease };
 
 /** The most messages or events one read returns (the server's `PAGE`). */
 export const PAGE = 200;
@@ -53,7 +55,23 @@ export const chatApi = {
     post<Requested>(`${at(project, session)}/runs/${part(run)}/cancel`, {}),
   /** Stop the session's research: its run, a queued Resume and any automatic retry. */
   stop: (project: string, session: string) => post<SessionStop>(`${at(project, session)}/stop`, {}),
+  /** Stop one research alone, the tree `root`: no run is cancelled, no other research
+   * stopped, and what it was given waits for the user (RS-11, RS-12). */
+  stopResearch: (project: string, session: string, root: string) =>
+    post<SessionStop>(`${at(project, session)}/research/${part(root)}/stop`, {}),
+  /** Send a held message again, once, as fresh input; or discard it (RS-11, RS-12). Only
+   * for a message the session's Resume would not send now (`release` `send_again` or
+   * `stops_research`, which stops the research it was offered to), or, to discard, a
+   * queued one that waits for the model service. */
+  settle: (project: string, session: string, message: string, action: SettleAction) =>
+    post<MessageAnswer>(`${at(project, session)}/messages/${part(message)}/${action}`, {}),
+  /** The same for a held work request (RS-6b, RS-12). */
+  settleRequest: (project: string, session: string, request: string, action: SettleAction) =>
+    post<SettledRequest>(`${at(project, session)}/requests/${part(request)}/${action}`, {}),
 };
+
+/** What the user does with a held message, or work request, no Resume would send now. */
+export type SettleAction = 'resend' | 'discard';
 
 /**
  * Send a message through the shared save pattern (mutation.ts): its operation ID is the
@@ -140,6 +158,9 @@ export interface ChatView {
   runs: WatchedRun[];
   /** The session's latest questions to the user, open and closed, oldest first. */
   questions: Question[];
+  /** The session's work requests held for the user, as its held messages are, oldest
+   * first (RS-6b, RS-12). */
+  requests: HeldRequest[];
 }
 
 /** What one poll needs from the server, for one session. */
@@ -214,15 +235,16 @@ export class ChatFeed {
   #service = false;
   #environment: EnvironmentState | null = null;
   #questions: Question[] = [];
+  #requests: HeldRequest[] = [];
   /** The open questions at the last whole read, by ID; null before the first. */
   #openSeen: string | null = null;
-  /** Read held messages again: a resume, or a new message, queues them. */
+  /** Read held messages again: a Resume queues them, as Send again queues one. */
   #recheck = false;
   #polls = 0;
 
   constructor(private readonly reads: ChatReads) {}
 
-  /** Read held messages again at the next poll (after Resume, or a message sent). */
+  /** Read held messages again at the next poll (after Resume, Send again or Discard). */
   recheck(): void {
     this.#recheck = true;
   }
@@ -240,6 +262,8 @@ export class ChatFeed {
       this.#lease = listing.run;
       this.#service = listing.service;
       environment ??= listing.environment;
+      // Every page lists the held work requests, all of them: the first one's stand.
+      if (page === 0) this.#requests = [...listing.requests];
       for (const message of listing.messages) this.#messages.set(message.message_id, message);
       if (listing.messages.length < PAGE) break;
       after = listing.messages.at(-1)!.number;
@@ -372,6 +396,7 @@ export class ChatFeed {
       environment: this.#environment,
       runs,
       questions: [...this.#questions],
+      requests: [...this.#requests],
     };
   }
 }
@@ -970,28 +995,136 @@ export function startingText(
 const HELD: Record<string, string> = {
   [MODEL_UNAVAILABLE]: 'the model service could not be reached, and nothing retries it',
   interrupted: 'its run was interrupted before answering it',
+  user_stop: 'you stopped its research before it answered it',
+  research_state: 'its research holds more current decisions than its view can show',
 };
 
-/** What a message's state says. */
-export function messageState(message: ChatMessage): string {
+/** What a held item a response already took in says: it waits for nothing. */
+const ANSWERED = 'Answered: a response already took it in, and the service marks it delivered';
+
+/** The other items held for the same research, as `heldWith` quotes them, in words: what a
+ * Send again or Discard that stops that research leaves to the user as well. */
+function alsoHeld(others: readonly string[]): string {
+  if (!others.length) return '';
+  const quoted = others
+    .slice(0, 3)
+    .map((text) => `“${text}”`)
+    .join(', ');
+  const more = others.length > 3 ? ` and ${others.length - 3} more` : '';
+  const which = others.length === 1 ? 'the other item' : `the ${others.length} other items`;
+  return `. Either also leaves ${which} held for that research to you: ${quoted}${more}`;
+}
+
+/** What a held item's `release` says the user can do with it (RS-11, RS-12). */
+function heldText(
+  why: string,
+  release: NonNullable<HeldRequest['release']>,
+  reason: string | null,
+  others: readonly string[],
+): string {
+  switch (release) {
+    case 'send_again':
+      return `Held: ${why}. Send it again, or discard it`;
+    case 'stops_research':
+      return `Held: ${why}. Resume would not continue that research now: Send again stops that earlier research and sends it fresh; Discard stops it too${alsoHeld(others)}`;
+    case 'tree_resume':
+      return reason === MODEL_UNAVAILABLE
+        ? `Held: ${why}. Resume sends it once more when the service is back`
+        : `Held: ${why}. Resume continues its research, which answers it`;
+  }
+}
+
+/** The first words of an item's text, for a quote. */
+function firstWords(text: string): string {
+  const words = text.replace(/\s+/g, ' ').trim();
+  return words.length > 40 ? `${words.slice(0, 40).trimEnd()}…` : words;
+}
+
+/**
+ * The other items held for the research ``root`` than the one ``id``, held messages and
+ * work requests alike, by their first words: a Send again or Discard that stops that
+ * research (`stops_research`) stops it for them too, and they then wait for the user.
+ */
+export function heldWith(
+  root: string | null,
+  id: string,
+  messages: readonly ChatMessage[],
+  requests: readonly HeldRequest[],
+): string[] {
+  if (root === null) return [];
+  return [
+    ...messages
+      .filter((item) => item.state === 'held' && item.root === root && item.message_id !== id)
+      .map((item) => item.text),
+    ...requests
+      .filter((item) => item.root === root && item.request_id !== id)
+      .map((item) => item.text),
+  ].map(firstWords);
+}
+
+/** Why an item is held, in words, by the reason the service gives; the service's own
+ * reason, such as "5 runs failed in a row", as it is. */
+const heldWhy = (reason: string | null) =>
+  reason === null
+    ? 'its run was cancelled or interrupted before answering it'
+    : (HELD[reason] ?? reason);
+
+/**
+ * What a message's state says. A held message says what sends it again (RS-11, RS-12): the
+ * session's Resume, which continues the research it was offered to and answers it there
+ * (`tree_resume`), or the user, who sends it again or discards it (`send_again`), and, for
+ * unfinished research the Resume would not continue now, stops that research with either
+ * (`stops_research`), which leaves the other items held for it (`others`, `heldWith`) to
+ * the user too; a new message never does. One a response already took in has no release:
+ * the service marks it delivered. A queued one, while the research it would join waits
+ * for the model service (`waitingForModel`), waits for the Resume that answers it with
+ * the rest, or for the user's Discard.
+ */
+export function messageState(
+  message: ChatMessage,
+  waitingForModel = false,
+  others: readonly string[] = [],
+): string {
   switch (message.state) {
     case 'queued':
-      return 'Queued';
+      return waitingForModel && message.offered === null
+        ? 'Waiting for the model service: Resume answers it with the rest, in order, or discard it'
+        : 'Queued';
     case 'delivered':
       return `Delivered to ${message.run ?? 'a run'}`;
-    case 'held': {
-      // The service's own reason, such as "5 runs failed in a row", is shown as it is.
-      const why =
-        message.reason === null
-          ? 'its run was cancelled or interrupted before answering it'
-          : (HELD[message.reason] ?? message.reason);
-      return `Held: ${why}. Resume, or write again, to queue it once more`;
-    }
+    case 'held':
+      return message.release === null
+        ? ANSWERED
+        : heldText(heldWhy(message.reason), message.release, message.reason, others);
     case 'refused':
+      if (message.reason === 'discarded') return 'Discarded';
       return message.reason === 'budget'
         ? 'Refused: the project reached its daily cost limit'
         : `Refused${message.reason ? `: ${message.reason}` : ''}`;
   }
+}
+
+/** Whether the user can send a held item again, or discard it: one no Resume would send
+ * now, whose unfinished research, if any, either stops (`stops_research`). */
+export const settleable = (release: HeldRequest['release'] | null) =>
+  release === 'send_again' || release === 'stops_research';
+
+/** What a held work request's state says, as a held message's does (RS-6b, RS-12). */
+export function requestState(request: HeldRequest, others: readonly string[] = []): string {
+  return request.release === null
+    ? ANSWERED
+    : heldText(heldWhy(request.reason), request.release, request.reason, others);
+}
+
+/** How a work's reason begins when a Resume of its tree was refused for good
+ * (continuity/holds.py). */
+const UNRESUMABLE = 'unresumable: ';
+
+/** A blocked work's reason, in words where the service marks a Resume refused for good. */
+export function blockedText(reason: string | null): string {
+  if (reason === null) return 'Review this work before resuming.';
+  if (!reason.startsWith(UNRESUMABLE)) return reason;
+  return `Resume cannot continue it (${reason.slice(UNRESUMABLE.length)}). Send its held messages again, or discard them: either stops it.`;
 }
 
 /** A transient cause of an automatic retry (continuity/transient.py), in words. */

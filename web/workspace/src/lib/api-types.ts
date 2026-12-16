@@ -314,6 +314,8 @@ export interface ChatMessage {
   reason: string | null;
   offered: string | null;
   pins: Record<string, JsonValue>[];
+  release: "tree_resume" | "stops_research" | "send_again" | null;
+  root: string | null;
 }
 
 /** How many check-ins a scope recorded and how they went. */
@@ -572,6 +574,7 @@ export interface CommentRequest {
   state: "queued" | "delivered" | "responded";
   delivered_run: string | null;
   responded_entry: string | null;
+  hold: "held" | "discarded" | null;
 }
 
 export interface CommentRequestAnchorInput {
@@ -1570,6 +1573,18 @@ export interface HeldCall {
   target: string;
 }
 
+/** A work request addressed to the session's main agent that a run of research work was offered and did not answer before that run ended, or that the user's Stop held as it waited: held for the user, as a held chat message is (RS-6b, RS-12; the owner's decision of 2026-12-15). ``release`` says what sends it again, as ``ChatMessage.release`` does; none for one a response consumed, which reconciliation delivers. */
+export interface HeldRequest {
+  request_id: string;
+  thread_id: string;
+  document_id: string;
+  text: string;
+  created_at: number;
+  reason: string;
+  release: "tree_resume" | "stops_research" | "send_again" | null;
+  root: string | null;
+}
+
 export interface HistoryChunk {
   collection: string;
   offset: number;
@@ -2227,6 +2242,7 @@ export interface MessageListing {
   run: RunLease | null;
   service: boolean;
   environment: EnvironmentState | null;
+  requests: HeldRequest[];
 }
 
 /** What the project's model calls cost, in the gateway's currency (LiteLLM's is USD): as the gateway reported it, or priced from its model information when it reported none (lab 43, B2); null where neither gave a cost. Calls without one count for nothing here: nothing is estimated. */
@@ -3135,6 +3151,12 @@ export interface SessionView {
   dedicated: boolean;
   opened_at: string;
   closed_at: string | null;
+}
+
+/** A held work request the user sent again (``resend``) or discarded. */
+export interface SettledRequest {
+  request_id: string;
+  action: "resend" | "discard";
 }
 
 /** A connection as the routes and the CLI answer it: never a secret or a URL with a state in it. */

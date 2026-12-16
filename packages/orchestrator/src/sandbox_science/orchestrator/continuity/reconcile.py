@@ -18,6 +18,7 @@ from sandbox_science.orchestrator.question_tool import result
 from sandbox_science.orchestrator.questions import Questions
 from sandbox_science.orchestrator.worker_client import WorkerClient
 
+from .holds import UnresumableError
 from .records import Work, WorkRecords
 from .recovery_tools import OBSERVATION_TOOLS, WORKER_TOOLS, resource_decision_receipt
 from .resources import ResourceDecision
@@ -57,14 +58,14 @@ class Reconciler:
                 Questions(self.control).by_operation, work.project, work.session, operation
             )
             if question is None:
-                raise ControlError(CONFLICT, "unknown_question: original question was not saved")
+                raise UnresumableError("unknown_question: original question was not saved")
             while question.state == "open":
                 await self.clock.sleep(1)
                 question = await threaded(
                     Questions(self.control).by_operation, work.project, work.session, operation
                 )
                 if question is None:
-                    raise ControlError(CONFLICT, "original question disappeared")
+                    raise UnresumableError("original question disappeared")
             text, record = result(question)
         elif tool == "delegate":
             record = await threaded(self.delegation, work, operation)
@@ -89,9 +90,7 @@ class Reconciler:
             found = await self.client.lookup(context, operation)
             execution = found.execution
             if execution is None:
-                raise ControlError(
-                    CONFLICT, "unknown_operation: original worker operation not found"
-                )
+                raise UnresumableError("unknown_operation: original worker operation not found")
             if execution.state not in TERMINAL_STATES and tool != "start_job":
                 async for _ in self.client.events(
                     execution.execution_id, execution.last_seq, project_id=work.project
@@ -103,7 +102,7 @@ class Reconciler:
                         CONFLICT, "original worker computation has no terminal result"
                     )
             if execution.state == ExecutionState.LOST:
-                raise ControlError(CONFLICT, "lost_operation: worker cannot determine its effect")
+                raise UnresumableError("lost_operation: worker cannot determine its effect")
             if tool == "start_job":
                 jobs = JobState(self.control.path.parent, control=self.control)
                 await threaded(jobs.origin, context, execution.execution_id, run)
@@ -119,9 +118,7 @@ class Reconciler:
                     }
                 )
         else:
-            raise ControlError(
-                CONFLICT, f"unknown_operation: {tool} requires explicit reconciliation"
-            )
+            raise UnresumableError(f"unknown_operation: {tool} requires explicit reconciliation")
         written = str(intent["arguments"])
         record = {"tool": tool, "arguments": without(written), **record}
         if (purpose := purpose_of(written)) is not None:
@@ -152,8 +149,8 @@ class Reconciler:
                 tx.sql, work.project, work.session, run, operation, arguments
             )
         if decision is None:
-            raise ControlError(
-                CONFLICT, "unknown_resource_decision: no matching original decision receipt"
+            raise UnresumableError(
+                "unknown_resource_decision: no matching original decision receipt"
             )
         return decision
 
@@ -165,7 +162,7 @@ class Reconciler:
                 (work.project, work.session, work.work, operation),
             ).fetchone()
         if row is None:
-            raise ControlError(CONFLICT, "unknown_delegation: no durable child admission")
+            raise UnresumableError("unknown_delegation: no durable child admission")
         mapping = json.loads(row[0])
         return {
             "delegation_id": mapping["delegation_id"],

@@ -208,9 +208,11 @@
     </div>
   {/each}
   {#each thread.requests as request (request.request_id)}<p class="muted">
-      Request to {request.session_id}: {request.state}{request.delivered_run
-        ? ` in ${request.delivered_run}`
-        : ''}.
+      Request to {request.session_id}: {request.hold === 'discarded'
+        ? 'discarded, so no run answers it'
+        : request.hold === 'held'
+          ? 'held for you: send it again or discard it in the session’s chat'
+          : `${request.state}${request.delivered_run ? ` in ${request.delivered_run}` : ''}`}.
     </p>{/each}
   <button disabled={busy} onclick={() => mutate(thread.status === 'open' ? 'resolve' : 'reopen')}
     >{thread.status === 'open' ? 'Resolve thread' : 'Reopen thread'}</button

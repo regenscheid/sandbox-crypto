@@ -29,8 +29,11 @@ from sandbox_science.orchestrator import chat as chat_module
 from sandbox_science.orchestrator import cli
 from sandbox_science.orchestrator import service as service_module
 from sandbox_science.orchestrator.artifact_publisher import ArtifactPublisher
-from sandbox_science.orchestrator.context.history import Folder, body
+from sandbox_science.orchestrator.context.history import Archive, Entry, Folder, body
+from sandbox_science.orchestrator.context.history.usage import AnsweredUsage
 from sandbox_science.orchestrator.continuity.auto_recovery import interruption
+from sandbox_science.orchestrator.continuity.holds import UNRESUMABLE, USER_STOP
+from sandbox_science.orchestrator.continuity.outage import UNAVAILABLE
 from sandbox_science.orchestrator.continuity.records import WorkRecords
 from sandbox_science.orchestrator.control import ControlError
 from sandbox_science.orchestrator.documents import DocumentStore, store_path
@@ -42,9 +45,15 @@ from sandbox_science.orchestrator.jobstate import JobState
 from sandbox_science.orchestrator.ledger import Ledger
 from sandbox_science.orchestrator.loop import MAX_TURNS
 from sandbox_science.orchestrator.model import OpenAICompatibleModel, ScriptedModel
-from sandbox_science.orchestrator.notices import CONSOLIDATION
-from sandbox_science.orchestrator.projects import ProjectStore, RunRecord
-from sandbox_science.orchestrator.runstate import DeadLease, RunState
+from sandbox_science.orchestrator.notices import CONSOLIDATION, REDELIVERED
+from sandbox_science.orchestrator.projects import ModelUsage, ProjectStore, RunRecord
+from sandbox_science.orchestrator.runstate import (
+    DISCARDED,
+    RESEARCH_STATE,
+    SENT_AGAIN,
+    DeadLease,
+    RunState,
+)
 from sandbox_science.orchestrator.service import RunService
 from sandbox_science.orchestrator.worker_client import WorkerClient
 from sandbox_science.testing import FakeClock, eventually
@@ -611,6 +620,350 @@ async def test_a_failing_session_holds_original_input_for_explicit_resume(
     assert message.reason == "interrupted"
 
 
+OUTAGE = json.dumps(
+    {
+        "error": {
+            "message": "litellm.InternalServerError: OpenAIException - Cannot connect to host "
+            "codex-openai-adapter:8080 ssl:default [Connect call failed ('10.0.0.7', 8080)]"
+        }
+    }
+)
+"""The gateway's answer while the model service behind it is down (D100, 2026-12-15)."""
+
+
+async def ran(service: RunService) -> None:
+    """A look that starts a run, and that run to its end."""
+    await service.tick()
+    task = service.active[PROJECT, SESSION].task
+    assert task is not None
+    await task
+
+
+async def test_writing_again_sends_no_held_input_to_a_fresh_run(harness: Harness) -> None:
+    """RS-9, RS-12: what a failed run was offered stays held, with its unfinished work,
+    until the user's Resume. The user's later messages are fresh input, which a run answers
+    alone: neither one written while the session waits nor one written while a fresh run
+    works sends the held message to that run. Only the user's Resume sends it again, to its
+    own work.
+
+    The test takes the service's looks itself, so no look comes between a message and the
+    fresh run's next model call to hold anything again: that call is offered what the
+    message's write left queued."""
+    post(harness, "m-1", "The original question.")
+    gate = Gate()
+    script = (
+        Reply(status=500),  # the first run fails: its work pauses
+        Reply(calls=[call("plan_read")], before=gate),  # the fresh run's first call
+        Reply("Answered the fresh questions."),  # its second, after m-3 was written
+        Reply("Answered the original question."),  # the Resume's continuation
+    )
+    async with serving(harness, *script, serve=False) as service:
+        await ran(service)  # the first run, for m-1
+        await service.tick()  # lets the failed run go, and holds what it was offered
+        (held,) = runs(harness).messages(PROJECT, SESSION)
+        assert (held.state, held.reason, held.release) == ("held", "interrupted", "tree_resume")
+        service.waiting_until.clear()  # its failure backoff passes
+        post(harness, "m-2", "A fresh question.")
+        await service.tick()  # a fresh run, for m-2 alone
+        await asyncio.wait_for(gate.entered.wait(), 20)
+        post(harness, "m-3", "And one more.")  # while the fresh run works
+        fresh = service.active[PROJECT, SESSION].task
+        assert fresh is not None
+        gate.release.set()
+        await fresh  # no look between: its next call is offered what is queued
+        assert states(harness) == {"m-1": "held", "m-2": "delivered", "m-3": "delivered"}
+        _, called, again = harness.gateway.main
+        said = [body(str(m["content"])) for m in again[len(called) :] if m["role"] == "user"]
+        assert said == ["And one more."]  # not the held message, nor a notice to answer it
+        # The user's Resume sends it again, to the work it was held for.
+        works = WorkRecords(service.stores.projects.control)
+        original = names(harness)[0]
+        assert works.request(PROJECT, SESSION) is not None
+
+        async def resumed() -> bool:
+            await service.tick()  # starts the Resume, then offers its ready branches
+            return not service.active and not works.queued()
+
+        await eventually(resumed, timeout=60)
+        root = works.get(PROJECT, SESSION, original)
+        (message,) = [m for m in runs(harness).messages(PROJECT, SESSION) if m.message_id == "m-1"]
+        assert (root.state, message.state, message.run) == ("completed", "delivered", root.current)
+        await service.close()
+
+
+def delivered_by(harness: Harness) -> dict[str, str | None]:
+    return {m.message_id: m.run for m in runs(harness).messages(PROJECT, SESSION)}
+
+
+async def test_messages_written_during_an_outage_wait_for_one_resume(harness: Harness) -> None:
+    """D100 and the owner's decision of 2026-12-15: an outage's message is "sent when the
+    model is back". While the research waits for the model service, a message the user
+    writes starts no run, which would fail the same way and be held for a tree of its own;
+    it waits, and the one Resume that continues the research answers it with the held one,
+    oldest first, each once."""
+    post(harness, "m-1", "The original question.")
+    script = (
+        Reply(status=500, error=OUTAGE),  # the model service cannot be reached
+        Reply("Answered both."),  # the Resume's continuation, once it is back
+    )
+    async with serving(harness, *script, serve=False) as service:
+        await ran(service)  # the first run, for m-1
+        await service.tick()  # lets the failed run go
+        service.waiting_until.clear()  # its failure backoff passes
+        post(harness, "m-2", "Are you there?")
+        for _ in range(3):
+            await service.tick()
+        assert not service.active  # no fresh run for m-2
+        assert await service.waiting_work() == ()
+        assert states(harness) == {"m-1": "held", "m-2": "queued"}
+        assert len(harness.gateway.main) == 1
+        works = WorkRecords(service.stores.projects.control)
+        assert works.request(PROJECT, SESSION) is not None  # the user's one Resume
+
+        async def resumed() -> bool:
+            await service.tick()  # starts the Resume, then offers its ready branches
+            return not service.active and not works.queued()
+
+        await eventually(resumed, timeout=60)
+        root = works.get(PROJECT, SESSION, names(harness)[0])
+        assert root.state == "completed"
+        assert delivered_by(harness) == {"m-1": root.current, "m-2": root.current}
+        _, answered = harness.gateway.main  # the continuation's one call answered both
+        said = [body(str(m["content"])) for m in answered if m["role"] == "user"]
+        held = next(i for i, text in enumerate(said) if text.startswith(REDELIVERED.text))
+        assert said.index("Are you there?") > held  # oldest first
+        assert said.count("Are you there?") == 1
+        await service.close()
+
+
+async def test_an_outage_whose_resume_is_refused_for_good_leaves_its_input_to_the_user(
+    harness: Harness,
+) -> None:
+    """L1 of the review: research that waited for the model service, whose Resume is
+    refused before it claims the tree (its recovery blueprint is lost), is no longer waited
+    for, and its held message no longer the Resume's to send: its Send again stops that
+    research and sends it fresh, rather than meet the same refusal at each Resume."""
+    post(harness, "m-1", "The original question.")
+    script = (Reply(status=500, error=OUTAGE), Reply("Answered it."))
+    async with serving(harness, *script, serve=False) as service:
+        await ran(service)  # the first run, for m-1: the model service cannot be reached
+        await service.tick()  # lets the failed run go
+        service.waiting_until.clear()  # its failure backoff passes
+        (held,) = runs(harness).messages(PROJECT, SESSION)
+        assert (held.state, held.reason, held.release) == ("held", UNAVAILABLE, "tree_resume")
+        assert runs(harness).waits_for_model(PROJECT, SESSION)
+        original = names(harness)[0]
+        with service.stores.projects.control.write() as tx:
+            tx.sql.execute("DELETE FROM research_blueprints WHERE work=?", (original,))
+        works = WorkRecords(service.stores.projects.control)
+        assert works.request(PROJECT, SESSION) is not None  # the user's Resume
+
+        async def refused() -> bool:
+            await service.tick()
+            return not service.active and not works.queued()
+
+        await eventually(refused, timeout=60)
+        (held,) = runs(harness).messages(PROJECT, SESSION)
+        assert (held.state, held.release) == ("held", "stops_research")
+        assert not runs(harness).waits_for_model(PROJECT, SESSION)
+        assert len(harness.gateway.main) == 1  # the refused Resume called no model
+        runs(harness).send_again(PROJECT, SESSION, "m-1")
+        assert works.get(PROJECT, SESSION, original).state == "stopped"
+        assert works.request(PROJECT, SESSION) is None  # nothing left to resume
+        service.waiting_until.clear()  # the refused Resume's backoff passes
+        await ran(service)
+        assert states(harness) == {"m-1": "delivered"}
+        assert len(harness.gateway.main) == 2
+        await service.close()
+
+
+@pytest.mark.parametrize("action", ["send_again", "discard"])
+async def test_a_message_settled_from_research_resume_leaves_is_not_asked_again(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch, action: str
+) -> None:
+    """H1 of the review, end to end: m-1's research is not what the session's Resume
+    continues next, since a newer tree failed too, so m-1 offers Send again and Discard,
+    either of which stops that research. Sent again, a fresh run answers it once; the
+    newer tree's Resume answers m-2; and no research is left whose Resume would give m-1
+    to the model again."""
+
+    async def nothing(self: RunService) -> None:
+        return None
+
+    # The user's steps alone: automatic recovery would take the newest tree by itself.
+    monkeypatch.setattr(RunService, "auto_recovery_tick", nothing)
+    post(harness, "m-1", "The original question.")
+    script = [Reply(status=500), Reply(status=500)]  # m-1's run fails, then m-2's
+    if action == "send_again":
+        script.append(Reply("Answered the original question."))
+    script.append(Reply("Answered the second question."))  # the newer tree's Resume
+    async with serving(harness, *script, serve=False) as service:
+        for message_id, text in (("m-1", None), ("m-2", "A second question.")):
+            if text is not None:
+                post(harness, message_id, text)
+            await ran(service)
+            await service.tick()  # lets the failed run go, and holds what it was offered
+            service.waiting_until.clear()  # its failure backoff passes
+        older, newer = names(harness)
+        releases = {m.message_id: m.release for m in runs(harness).messages(PROJECT, SESSION)}
+        assert releases == {"m-1": "stops_research", "m-2": "tree_resume"}
+        getattr(runs(harness), action)(PROJECT, SESSION, "m-1")
+        works = WorkRecords(service.stores.projects.control)
+        assert works.get(PROJECT, SESSION, older).state == "stopped"
+        if action == "send_again":
+            await ran(service)  # a fresh run, for m-1 alone
+            assert states(harness) == {"m-1": "delivered", "m-2": "held"}
+        assert works.request(PROJECT, SESSION) is not None  # the newer tree's Resume
+
+        async def resumed() -> bool:
+            await service.tick()
+            return not service.active and not works.queued()
+
+        await eventually(resumed, timeout=60)
+        assert works.get(PROJECT, SESSION, newer).state == "completed"
+        assert works.request(PROJECT, SESSION) is None  # nothing left to resume
+        expected = {"send_again": "delivered", "discard": "refused"}[action]
+        assert states(harness) == {"m-1": expected, "m-2": "delivered"}
+        assert len(harness.gateway.main) == len(script)
+        await service.close()
+
+
+async def test_a_message_its_stopped_run_still_holds_waits_for_that_run_to_end(
+    harness: Harness,
+) -> None:
+    """H1 of the third round's review, for messages: after Stop, the stopped run holds the
+    session's lease until it ends, and may still answer what it was offered. Send again and
+    Discard refuse the message until then (409 ``running``); then it is the user's."""
+    post(harness, "m-1", "The original question.")
+    gate = Gate()
+    script = (Reply("Never sent.", before=gate), Reply("Answered it."))
+    async with serving(harness, *script, serve=False) as service:
+        await service.tick()
+        await asyncio.wait_for(gate.entered.wait(), 20)
+        first = service.active[PROJECT, SESSION].task
+        assert first is not None
+        WorkRecords(service.stores.projects.control).stop_session(PROJECT, SESSION)
+        (held,) = runs(harness).messages(PROJECT, SESSION)
+        assert (held.state, held.reason, held.release) == ("held", USER_STOP, "send_again")
+        for settle in (runs(harness).send_again, runs(harness).discard):
+            with pytest.raises(ControlError) as refused:
+                settle(PROJECT, SESSION, "m-1")
+            assert refused.value.details == {"reason": "running"}
+        await service.tick()  # sees the Stop: the run is cancelled at once
+        await first
+        gate.release.set()
+        await service.tick()  # lets the stopped run go
+        assert runs(harness).send_again(PROJECT, SESSION, "m-1").state == "queued"
+        await ran(service)
+        assert states(harness) == {"m-1": "delivered"}
+        await service.close()
+
+
+async def test_after_stop_a_message_the_run_had_not_taken_is_answered_on_its_own(
+    harness: Harness,
+) -> None:
+    """L2 of the third round's review, which the owner decided on 2026-12-15: a message the
+    user writes while a run works, which that run has not taken (it waits in a model call),
+    is not held by the user's Stop. It stays queued, and a run of its own answers it after
+    the Stop; what the stopped run was offered stays held."""
+    post(harness, "m-1", "Start the long computation.")
+    gate = Gate()
+    script = (Reply("Never sent.", before=gate), Reply("Answered m-2 after the Stop."))
+    async with serving(harness, *script, serve=False) as service:
+        await service.tick()
+        await asyncio.wait_for(gate.entered.wait(), 20)
+        first = service.active[PROJECT, SESSION].task
+        assert first is not None
+        post(harness, "m-2", "Also run it for n = 10^6.")
+        stopped = WorkRecords(service.stores.projects.control).stop_session(PROJECT, SESSION)
+        assert stopped.held == 1  # m-1 alone, which the run was offered
+        assert states(harness) == {"m-1": "held", "m-2": "queued"}
+        await service.tick()  # sees the Stop: the run is cancelled
+        await first
+        gate.release.set()
+        await ran(service)  # lets the stopped run go, and starts one for m-2
+        _, second = names(harness)
+        assert delivered_by(harness) == {"m-1": None, "m-2": second}
+        assert states(harness) == {"m-1": "held", "m-2": "delivered"}
+        assert len(harness.gateway.main) == 2
+        await service.close()
+
+
+async def stopped_first_run(service: RunService, gate: Gate) -> None:
+    """The first run waits in its model call, and the user's Stop ends it there."""
+    await service.tick()
+    await asyncio.wait_for(gate.entered.wait(), 20)
+    first = service.active[PROJECT, SESSION].task
+    assert first is not None
+    stopped = WorkRecords(service.stores.projects.control).stop_session(PROJECT, SESSION)
+    assert stopped.cancelled is not None
+    await service.tick()  # sees the Stop: the run is cancelled at once
+    await first
+    gate.release.set()
+    await service.tick()  # lets the stopped run go
+
+
+async def test_after_stop_a_new_message_is_answered_alone_until_resume(
+    harness: Harness,
+) -> None:
+    """RS-11 and the owner's decision of 2026-12-15: Stop really stops. What the stopped
+    run was offered stays held for the user, as unfinished work's does: a message written
+    after the Stop is answered on its own, and the stopped message is not sent with it as
+    one to finish ("Answer it now"). The session's Resume, as no unfinished research waits
+    for one, sends it again, once; the stopped tree stays stopped."""
+    post(harness, "m-1", "The original question.")
+    gate = Gate()
+    script = (
+        Reply("Never sent.", before=gate),  # the first run's call, which the Stop cuts off
+        Reply("Answered the fresh question."),  # the run for m-2
+        Reply("Answered the original question."),  # the run the Resume starts for m-1
+    )
+    async with serving(harness, *script, serve=False) as service:
+        await stopped_first_run(service, gate)
+        (held,) = runs(harness).messages(PROJECT, SESSION)
+        assert (held.state, held.reason, held.release) == ("held", "user_stop", "send_again")
+        post(harness, "m-2", "A fresh question.")
+        await ran(service)  # a run for m-2 alone
+        assert states(harness) == {"m-1": "held", "m-2": "delivered"}
+        _, fresh = harness.gateway.main
+        assert user_text(fresh[-1]) == "A fresh question."
+        assert not any(REDELIVERED.text in str(m["content"]) for m in fresh)
+        works = WorkRecords(service.stores.projects.control)
+        assert works.request(PROJECT, SESSION) is None  # no tree to resume: it stays stopped
+        assert runs(harness).resume(PROJECT, SESSION) == 1  # the workspace's Resume, then
+        await ran(service)
+        first, second, third = names(harness)
+        assert delivered_by(harness) == {"m-1": third, "m-2": second}
+        assert works.get(PROJECT, SESSION, first).state == "stopped"
+        assert len(harness.gateway.main) == 3
+        await service.close()
+
+
+async def test_a_message_sent_again_reaches_a_run_as_the_users_own_once(
+    harness: Harness,
+) -> None:
+    """A held message that no Resume would send now, as a Stop's, offers Send again: it is
+    queued once more as fresh input, and a run receives it as the user's own words, not as
+    one an earlier run left to finish ("Answer it now"). It is delivered once; asking again
+    changes nothing."""
+    post(harness, "m-1", "The original question.")
+    gate = Gate()
+    script = (Reply("Never sent.", before=gate), Reply("Answered it."))
+    async with serving(harness, *script, serve=False) as service:
+        await stopped_first_run(service, gate)
+        state = runs(harness)
+        resent = state.send_again(PROJECT, SESSION, "m-1")
+        assert (resent.state, resent.reason, resent.offered) == ("queued", "sent_again", None)
+        assert state.send_again(PROJECT, SESSION, "m-1") == resent  # a retried request
+        await ran(service)
+        _, again = harness.gateway.main
+        assert user_text(again[-1]) == "The original question."
+        assert not any(REDELIVERED.text in str(m["content"]) for m in again)
+        assert delivered_by(harness) == {"m-1": names(harness)[-1]}
+        assert len(harness.gateway.main) == 2
+        await service.close()
+
+
 async def test_sigterm_stops_serve_and_its_run_ends_interrupted(harness: Harness) -> None:
     token, key = harness.tmp / "worker.token", harness.tmp / "gateway.key"
     token.write_text(TOKEN)
@@ -755,19 +1108,490 @@ async def test_a_crash_after_the_save_is_acknowledged_from_the_record(
     assert len(names(harness)) == 1  # nothing was left to answer
 
 
-def test_a_new_message_queues_the_held_ones_again(tmp_path: Path) -> None:
-    projects = ProjectStore(tmp_path)
-    projects.create("p", "minimal", "sha256:" + "a" * 64)
-    projects.open_session("p", "s", dedicated=False)
-    state = RunState(projects.control)
-    state.post("p", "s", "m-1", "first", author="user")
-    state.hold("p", "s", ["m-1"])
-    state.post("p", "s", "m-2", "second", author="user")
-    assert {m.message_id: m.state for m in state.messages("p", "s")} == {
-        "m-1": "queued",
-        "m-2": "queued",
+PAUSED, STOPPED = "20261215T000000000000Z-paused", "20261215T000001000000Z-stopped"
+"""Two roots of research: one whose process died, so its work waits for Resume, and one
+the user stopped."""
+
+
+class Holds:
+    """A session's store, whose root runs of research work were offered its messages."""
+
+    def __init__(self, tmp_path: Path) -> None:
+        self.projects = ProjectStore(tmp_path)
+        self.projects.create("p", "minimal", "sha256:" + "a" * 64)
+        self.projects.open_session("p", "s", dedicated=False)
+        self.state = RunState(self.projects.control)
+        self.works = WorkRecords(self.projects.control)
+
+    def post(self, *message_ids: str) -> None:
+        for message_id in message_ids:
+            self.state.post("p", "s", message_id, f"Text of {message_id}.", author="user")
+
+    def offered(self, run: str, *message_ids: str) -> None:
+        """``run`` starts a root of research work, and is offered ``message_ids``."""
+        self.works.admit("p", "s", run)
+        self.state.acquire("p", "s", run, f"holder-{run}")
+        self.state.offer("p", "s", list(message_ids), run)
+        self.state.release("p", "s", f"holder-{run}")
+
+    def paused(self, run: str, *message_ids: str, reason: str | None = None) -> None:
+        """``run``'s research is offered ``message_ids``, then its process dies: its work
+        waits for Resume, with what it was offered held."""
+        self.post(*message_ids)
+        self.offered(run, *message_ids)
+        self.works.interrupt_run("p", "s", run)
+        self.state.hold("p", "s", list(message_ids), reason)
+
+    def roots(self) -> None:
+        """``m-paused`` offered to ``PAUSED``'s unfinished work, ``m-stopped`` to
+        ``STOPPED``'s stopped work, both held as their ends hold them."""
+        self.paused(PAUSED, "m-paused")
+        self.post("m-stopped")
+        self.offered(STOPPED, "m-stopped")
+        self.works.stop_session("p", "s")  # the user's Stop: the newer tree stops
+
+    def claim(self, request: str, run: str = "20261215T000009000000Z-resumed") -> None:
+        """The session's Resume claims ``request`` under a lease of its own."""
+        self.state.acquire("p", "s", run, "holder-resumed")
+        self.works.claim("p", "s", request, lease_run=run)
+        self.state.release("p", "s", "holder-resumed")
+
+    def held(self) -> dict[str, tuple[str, str | None, str | None]]:
+        return {m.message_id: (m.state, m.reason, m.release) for m in self.state.messages("p", "s")}
+
+    def states(self) -> dict[str, str]:
+        return {m.message_id: m.state for m in self.state.messages("p", "s")}
+
+
+def test_a_new_message_sends_no_held_input(tmp_path: Path) -> None:
+    """RS-11, RS-12 and the owner's decisions of 2026-12-15: a new message sends no held
+    input, whatever holds it: unfinished or stopped research, a research-state hold, a hold
+    no research work was offered, or a message a response consumed, which reconciliation
+    delivers. The claim of its tree's Resume queues unfinished work's; the session's Resume,
+    where no tree waits for one, the rest."""
+    holds = Holds(tmp_path)
+    holds.roots()
+    holds.post("m-legacy", "m-research", "m-consumed")
+    holds.state.hold("p", "s", ["m-legacy", "m-consumed"])
+    holds.state.hold("p", "s", ["m-research"], RESEARCH_STATE)
+    Archive(holds.projects.control).append(
+        "p",
+        "s",
+        "20261215T000002000000Z-consumed",
+        Entry("assistant", "assistant", "Answered m-consumed."),
+        model_usage=AnsweredUsage(
+            ordinal=1, observed_at=datetime.now(UTC), usage=ModelUsage(cost=0)
+        ),
+        consumed={"messages": {"m-consumed"}},
+    )
+    assert holds.held() == {
+        "m-paused": ("held", None, "tree_resume"),
+        "m-stopped": ("held", USER_STOP, "send_again"),
+        "m-legacy": ("held", None, "send_again"),
+        "m-research": ("held", RESEARCH_STATE, "send_again"),
+        "m-consumed": ("held", None, None),
     }
-    projects.close()
+    holds.post("m-fresh")
+    assert holds.states() == {
+        "m-paused": "held",
+        "m-stopped": "held",
+        "m-legacy": "held",
+        "m-research": "held",
+        "m-consumed": "held",
+        "m-fresh": "queued",
+    }
+    holds.state.reconcile_inputs("p", "s")
+    assert holds.states()["m-consumed"] == "delivered"
+    # The session's Resume where no tree waits to be claimed: all but unfinished work's.
+    assert holds.state.resume("p", "s") == 3
+    assert {holds.states()[m] for m in ("m-stopped", "m-legacy", "m-research")} == {"queued"}
+    request = holds.works.request("p", "s")
+    assert request is not None
+    holds.claim(request)
+    assert holds.states()["m-paused"] == "queued"  # its tree's Resume claimed it
+    holds.projects.close()
+
+
+def test_say_and_post_if_send_no_held_input_either(tmp_path: Path) -> None:
+    """``say``, the chat's own write, and ``post_if``, the platform's, queue a message as
+    ``post`` does, and send no held input with it."""
+    holds = Holds(tmp_path)
+    holds.roots()
+    holds.post("m-legacy")
+    holds.state.hold("p", "s", ["m-legacy"])
+    holds.state.say("p", "s", "m-said", "Hello.", author="user", answers=None)
+    assert holds.state.post_if(
+        "p", "s", "m-platform", "Go on.", author="research-supervisor", eligible=lambda _: True
+    )
+    assert holds.states() == {
+        "m-paused": "held",
+        "m-stopped": "held",
+        "m-legacy": "held",
+        "m-said": "queued",
+        "m-platform": "queued",
+    }
+    holds.projects.close()
+
+
+def test_send_again_and_discard_settle_a_hold_no_resume_would_send(tmp_path: Path) -> None:
+    """A held message the session's Resume would not send now can be sent again, as fresh
+    input no longer attached to its work, or discarded; one the Resume sends cannot, nor a
+    message that is not held, nor one a response consumed, which is delivered instead.
+    Asked again, each answers as it is."""
+    holds = Holds(tmp_path)
+    holds.roots()
+    holds.post("m-legacy", "m-queued", "m-consumed")
+    holds.state.hold("p", "s", ["m-legacy", "m-consumed"])
+    Archive(holds.projects.control).append(
+        "p",
+        "s",
+        "20261215T000002000000Z-consumed",
+        Entry("assistant", "assistant", "Answered m-consumed."),
+        model_usage=AnsweredUsage(
+            ordinal=1, observed_at=datetime.now(UTC), usage=ModelUsage(cost=0)
+        ),
+        consumed={"messages": {"m-consumed"}},
+    )
+    for settle in (holds.state.send_again, holds.state.discard):
+        with pytest.raises(ControlError) as refused:
+            settle("p", "s", "m-paused")
+        assert (refused.value.kind, refused.value.details) == (
+            "conflict",
+            {"reason": "tree_resume"},
+        )
+        with pytest.raises(ControlError) as queued:
+            settle("p", "s", "m-queued")
+        assert queued.value.details == {"reason": "queued"}
+        with pytest.raises(ControlError) as consumed:
+            settle("p", "s", "m-consumed")
+        assert consumed.value.details == {"reason": "delivered"}
+        with pytest.raises(ControlError) as missing:
+            settle("p", "s", "m-none")
+        assert missing.value.kind == "not_found"
+    resent = holds.state.send_again("p", "s", "m-stopped")
+    assert (resent.state, resent.reason, resent.offered, resent.release) == (
+        "queued",
+        SENT_AGAIN,
+        None,
+        None,
+    )
+    assert holds.state.send_again("p", "s", "m-stopped") == resent
+    holds.state.reconcile_inputs("p", "s")
+    assert holds.states()["m-stopped"] == "queued"  # fresh input, held by nothing
+    dropped = holds.state.discard("p", "s", "m-legacy")
+    assert (dropped.state, dropped.reason) == ("refused", DISCARDED)
+    assert holds.state.discard("p", "s", "m-legacy") == dropped
+    holds.projects.close()
+
+
+@pytest.mark.parametrize("action", ["send_again", "discard"])
+def test_a_message_a_response_consumed_is_never_settled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, action: str
+) -> None:
+    """L4 of the review: a held message a response consumed has no release, and Send again
+    and Discard refuse it, even where its receipt came after the reconciliation they run
+    first: it is delivered, never queued again."""
+    holds = Holds(tmp_path)
+    holds.roots()
+    Archive(holds.projects.control).append(
+        "p",
+        "s",
+        "20261215T000002000000Z-consumed",
+        Entry("assistant", "assistant", "Answered m-stopped."),
+        model_usage=AnsweredUsage(
+            ordinal=1, observed_at=datetime.now(UTC), usage=ModelUsage(cost=0)
+        ),
+        consumed={"messages": {"m-stopped"}},
+    )
+    monkeypatch.setattr(holds.state, "reconcile_inputs", lambda project, session: None)
+    with pytest.raises(ControlError) as refused:
+        getattr(holds.state, action)("p", "s", "m-stopped")
+    assert refused.value.details == {"reason": "delivered"}
+    assert holds.held()["m-stopped"] == ("held", USER_STOP, None)
+    holds.projects.close()
+
+
+@pytest.mark.parametrize("action", ["send_again", "discard"])
+def test_settling_a_message_whose_research_resume_would_not_continue_stops_it(
+    tmp_path: Path, action: str
+) -> None:
+    """H1 of the review: a held message whose unfinished research the session's Resume
+    would not continue now (a newer tree comes first) is the user's to send again or
+    discard, which stops that research in the same write: no later Resume asks it again."""
+    holds = Holds(tmp_path)
+    older, newer = PAUSED, "20261215T000003000000Z-newer"
+    holds.paused(older, "m-older")
+    holds.paused(newer, "m-newer")
+    assert holds.held()["m-older"][2] == "stops_research"
+    settled = getattr(holds.state, action)("p", "s", "m-older")
+    assert settled.state == ("queued" if action == "send_again" else "refused")
+    assert holds.works.get("p", "s", older).state == "stopped"
+    assert holds.works.get("p", "s", newer).state == "paused"
+    with pytest.raises(ControlError):
+        holds.works.request("p", "s", older)  # a stopped root is never resumed
+    request = holds.works.request("p", "s")
+    assert request is not None
+    assert holds.works.queued() == [("p", "s", request, newer)]
+    holds.projects.close()
+
+
+def test_a_hold_names_resume_where_the_sessions_resume_would_send_it(tmp_path: Path) -> None:
+    """``tree_resume`` holds what the session's Resume would send now: the input of the
+    root it continues next, unless a Resume of that tree was refused for good. A Resume a
+    process loss interrupted, or the model service's outage, leaves it: the next Resume
+    claims the tree again. An older tree's input, which a newer tree's Resume leaves, is
+    the user's to send again, which stops that research."""
+    holds = Holds(tmp_path)
+    older, newer = PAUSED, "20261215T000003000000Z-newer"
+    holds.paused(older, "m-older")
+    holds.paused(newer, "m-newer")
+    releases = {m.message_id: m.release for m in holds.state.messages("p", "s")}
+    assert releases == {"m-older": "stops_research", "m-newer": "tree_resume"}
+    request = holds.works.request("p", "s")
+    assert request is not None
+    lease = "20261215T000009000000Z-lost"
+    holds.state.acquire("p", "s", lease, "holder-lost")
+    holds.works.claim("p", "s", request, lease_run=lease)
+    holds.works.interrupt_run("p", "s", lease)  # the Resume's process is lost
+    holds.state.release("p", "s", "holder-lost")
+    holds.state.reconcile_inputs("p", "s")
+    assert holds.held()["m-newer"] == ("held", "interrupted", "tree_resume")
+    holds.works.block("p", "s", newer, f"{UNAVAILABLE}: the gateway is down")
+    assert holds.held()["m-newer"][2] == "tree_resume"
+    assert holds.state.waits_for_model("p", "s")
+    holds.works.block("p", "s", newer, f"{UNRESUMABLE}: work has no durable recovery blueprint")
+    assert holds.held()["m-newer"][2] == "stops_research"
+    holds.projects.close()
+
+
+def test_stop_ends_every_wait_for_the_model_and_holds_what_waited(tmp_path: Path) -> None:
+    """M1 and L1 of the review: the user's Stop ends every wait for the model service in
+    the session, stopping each tree that waits, and holds what the user wrote meanwhile,
+    which no run was offered: Stop releases nothing by itself. Before it, such a message
+    can be discarded (L3)."""
+    holds = Holds(tmp_path)
+    older, newer = PAUSED, "20261215T000003000000Z-newer"
+    for run, message_id in ((older, "m-older"), (newer, "m-newer")):
+        holds.paused(run, message_id, reason=UNAVAILABLE)
+        holds.works.block("p", "s", run, f"{UNAVAILABLE}: the gateway cannot connect")
+    holds.post("m-written", "m-dropped")
+    assert holds.state.waits_for_model("p", "s")
+    dropped = holds.state.discard("p", "s", "m-dropped")
+    assert (dropped.state, dropped.reason) == ("refused", DISCARDED)
+    stopped = holds.works.stop_session("p", "s")
+    assert (stopped.stopped, stopped.held) == (2, 1)
+    assert not holds.state.waits_for_model("p", "s")
+    assert holds.held() == {
+        "m-older": ("held", UNAVAILABLE, "send_again"),
+        "m-newer": ("held", UNAVAILABLE, "send_again"),
+        "m-written": ("held", USER_STOP, "send_again"),
+        "m-dropped": ("refused", DISCARDED, None),
+    }
+    holds.post("m-late")
+    with pytest.raises(ControlError) as late:  # no wait now: a queued message is sent
+        holds.state.discard("p", "s", "m-late")
+    assert late.value.details == {"reason": "queued"}
+    holds.projects.close()
+
+
+def test_a_childs_refusal_for_good_leaves_its_roots_input_to_the_resume(tmp_path: Path) -> None:
+    """M1 of the third round's review: a Resume refused for good for a delegated child
+    (say, a lost worker operation) does not take the root's input from the session's
+    Resume, which still claims the tree, continues its root and sends that input."""
+    holds = Holds(tmp_path)
+    root, child = PAUSED, "20261215T000000500000Z-child"
+    holds.post("m-1")
+    holds.works.admit("p", "s", root)
+    holds.works.admit("p", "s", child, parent=root)
+    holds.state.acquire("p", "s", root, "holder-root")
+    holds.state.offer("p", "s", ["m-1"], root)
+    holds.state.release("p", "s", "holder-root")
+    holds.works.block("p", "s", child, f"{UNRESUMABLE}: lost_operation: worker cannot tell")
+    holds.works.interrupt_run("p", "s", root)
+    holds.state.hold("p", "s", ["m-1"], "interrupted")
+    assert holds.held()["m-1"] == ("held", "interrupted", "tree_resume")
+    request = holds.works.request("p", "s")
+    assert request is not None
+    holds.claim(request)
+    assert holds.states() == {"m-1": "queued"}
+    holds.projects.close()
+
+
+def test_the_sessions_stop_leaves_older_research_a_resume_could_continue(
+    tmp_path: Path,
+) -> None:
+    """M1 of the fourth round's review: older research whose latest Resume ended blocked
+    for a cause a Resume can get past, as an automatic Resume a new user message made void,
+    is not stopped by the user's Stop of the run that works now: the user's own Resume
+    still continues it. Only research no Resume continues (its root refused for good) is
+    stopped with the session's research."""
+    holds = Holds(tmp_path)
+    older, newer = PAUSED, "20261215T000003000000Z-newer"
+    holds.paused(older, "m-older")
+    request = holds.works.request("p", "s", older)  # automatic recovery's Resume
+    assert request is not None
+    holds.works.reject_queued(
+        "p", "s", request, "automatic Resume invalidated by a new user message"
+    )
+    holds.post("m-new")
+    holds.works.admit("p", "s", newer)  # the run the new message starts
+    holds.state.acquire("p", "s", newer, "holder-newer")
+    holds.state.offer("p", "s", ["m-new"], newer)
+    stopped = holds.works.stop_session("p", "s")  # the user stops the run that works now
+    assert stopped.cancelled == newer
+    assert holds.works.get("p", "s", newer).state == "stopped"
+    assert holds.works.get("p", "s", older).state == "paused"
+    holds.state.release("p", "s", "holder-newer")
+    assert holds.works.request("p", "s", older) is not None  # the user's Resume continues it
+    holds.projects.close()
+
+
+def test_the_sessions_stop_stops_research_no_resume_continues(tmp_path: Path) -> None:
+    """M1 of the fourth round's review: research whose root a Resume was refused for good
+    has no other way out, and the session's Stop stops it with the rest; its input is then
+    the user's to send again."""
+    holds = Holds(tmp_path)
+    older, newer = PAUSED, "20261215T000003000000Z-newer"
+    holds.paused(older, "m-older")
+    holds.works.block("p", "s", older, f"{UNRESUMABLE}: work has no durable recovery blueprint")
+    holds.paused(newer, "m-newer")
+    assert holds.works.stop_session("p", "s").stopped == 2
+    assert holds.works.get("p", "s", older).state == "stopped"
+    assert holds.held()["m-older"] == ("held", None, "send_again")
+    holds.projects.close()
+
+
+def test_stopping_one_research_stops_it_alone(tmp_path: Path) -> None:
+    """M1 of the fourth round's review: the recovery card's Stop this research stops the
+    research it shows alone, once its latest Resume failed: its works, a queued Resume of
+    it, and the queued input its runs were offered, held as Stop holds it. No run is
+    cancelled, and other research is left as it is; while a run of it holds the session's
+    lease, it is refused (``running``), and the refusal says where to stop that run."""
+    holds = Holds(tmp_path)
+    older, newer = PAUSED, "20261215T000003000000Z-newer"
+    holds.paused(older, "m-older")
+    holds.paused(newer, "m-newer")
+    request = holds.works.request("p", "s", older)  # the user resumes the older research
+    assert request is not None
+    holds.works.reject_queued("p", "s", request, "ValidationError: the saved inputs changed")
+    holds.post("m-queued")
+    holds.state.acquire("p", "s", older, "holder-again")
+    holds.state.offer("p", "s", ["m-queued"], older)  # input its run was offered, queued
+    holds.state.release("p", "s", "holder-again")
+    with pytest.raises(ControlError) as missing:
+        holds.works.stop_research("p", "s", "20261215T000009000000Z-none", lease_seconds=60)
+    assert missing.value.kind == "not_found"
+    stopped = holds.works.stop_research("p", "s", older, lease_seconds=60)
+    assert (stopped.cancelled, stopped.stopped, stopped.held) == (None, 1, 1)
+    assert holds.works.get("p", "s", older).state == "stopped"
+    assert holds.works.get("p", "s", newer).state == "paused"
+    assert holds.held()["m-queued"] == ("held", USER_STOP, "send_again")
+    # A research a run of which holds the session's lease is stopped where that run runs.
+    live = "20261215T000005000000Z-live"
+    holds.works.admit("p", "s", live)
+    holds.state.acquire("p", "s", live, "holder-live")
+    with pytest.raises(ControlError) as refused:
+        holds.works.stop_research("p", "s", live, lease_seconds=60)
+    assert refused.value.details == {"reason": "running"}
+    assert "Ctrl-C" in refused.value.message  # where to stop that run
+    assert holds.works.get("p", "s", live).state == "running"
+    holds.projects.close()
+
+
+def test_a_readers_clock_does_not_decide_whether_research_runs(tmp_path: Path) -> None:
+    """L1 of the fourth round's review: whether a run of research holds the session's lease
+    compares the lease's renewal with the run service's heartbeat, as the service compares
+    them when it reaps a dead lease. A reader's clock decides only past ``stale_after``
+    (ten minutes), far beyond any skew: a reader five minutes ahead, or any time behind,
+    still sees the live tree as live; a heartbeat a lease after the last renewal makes it
+    dead, whatever the reader's clock."""
+    holds = Holds(tmp_path)
+    older, live = PAUSED, "20261215T000003000000Z-live"
+    holds.paused(older, "m-older")
+    holds.post("m-live")
+    holds.works.admit("p", "s", live)
+    holds.state.acquire("p", "s", live, "holder-live")
+    holds.state.offer("p", "s", ["m-live"], live)
+    holds.state.hold("p", "s", ["m-live"])  # as a stopping run's hook holds it
+    now = datetime.now(UTC)
+    for skew in (timedelta(minutes=5), -timedelta(hours=6)):
+        reader = RunState(holds.projects.control, clock=FakeClock(now + skew))
+        with pytest.raises(ControlError) as refused:
+            reader.discard("p", "s", "m-live")
+        assert refused.value.details == {"reason": "running"}
+    service = RunState(holds.projects.control, clock=FakeClock(now + timedelta(seconds=61)))
+    service.beat("the-service")  # the service has seen the lease go a lease unrenewed
+    behind = RunState(holds.projects.control, clock=FakeClock(now - timedelta(hours=6)))
+    assert behind.discard("p", "s", "m-live").state == "refused"
+    holds.projects.close()
+
+
+def test_a_lease_a_dead_run_left_while_no_service_runs_ends(tmp_path: Path) -> None:
+    """L1 of the fifth round's review: while no run service beats, no heartbeat ends a
+    lease a run left when it died with the service. Until ``stale_after`` (ten minutes)
+    has passed since its last renewal, Send again is refused, saying that the service is
+    not running and when the lease is over; after that, by the reader's own clock, the
+    lease is over, and the message is the user's."""
+    holds = Holds(tmp_path)
+    run = PAUSED
+    holds.post("m-1")
+    holds.works.admit("p", "s", run)
+    holds.state.acquire("p", "s", run, "holder-dead")
+    holds.state.offer("p", "s", ["m-1"], run)
+    holds.works.stop_session("p", "s")  # the user's Stop holds m-1; the run dies with it
+    now = datetime.now(UTC)
+    soon = RunState(holds.projects.control, clock=FakeClock(now + timedelta(minutes=5)))
+    with pytest.raises(ControlError) as refused:
+        soon.send_again("p", "s", "m-1")
+    assert refused.value.details == {"reason": "running"}
+    assert "run service is not running" in refused.value.message
+    assert "10 minutes" in refused.value.message
+    # A run that renews its lease while a service runs: the other words.
+    soon.renew("p", "s", "holder-dead")
+    soon.beat("a-service")
+    with pytest.raises(ControlError) as working:
+        soon.send_again("p", "s", "m-1")
+    assert "is still working" in working.value.message
+    with holds.projects.control.write() as tx:
+        tx.sql.execute("DELETE FROM service_heartbeat")  # the service dies with the run
+    later = RunState(holds.projects.control, clock=FakeClock(now + timedelta(minutes=16)))
+    assert later.send_again("p", "s", "m-1").state == "queued"
+    holds.projects.close()
+
+
+def test_stopping_research_that_holds_input_needs_no_failed_resume(tmp_path: Path) -> None:
+    """L3 of the fifth round's review: paused research that holds what the user wrote, for
+    its own Resume (``tree_resume``), can be stopped alone without a paid Resume first; its
+    input is then the user's to send again or discard."""
+    holds = Holds(tmp_path)
+    holds.paused(PAUSED, "m-1")
+    assert holds.held()["m-1"] == ("held", None, "tree_resume")
+    stopped = holds.works.stop_research("p", "s", PAUSED, lease_seconds=60)
+    assert stopped.stopped == 1
+    assert holds.works.get("p", "s", PAUSED).state == "stopped"
+    assert holds.held()["m-1"] == ("held", None, "send_again")
+    holds.projects.close()
+
+
+def test_a_changed_prerequisite_lifts_only_research_state_holds_no_work_was_offered(
+    tmp_path: Path,
+) -> None:
+    """CM-45: when the session's decisions change, input held for the research state that
+    no research work was offered is queued again; what durable work was offered stays held
+    for the user, with the reason its work gives it: ``user_stop`` for a stopped tree's."""
+    holds = Holds(tmp_path)
+    holds.roots()
+    holds.post("m-unseen")
+    holds.state.hold("p", "s", ["m-unseen"])
+    with holds.projects.control.write() as tx:
+        tx.sql.execute("UPDATE session_messages SET reason=? WHERE state='held'", (RESEARCH_STATE,))
+    assert holds.state.lift("p", "s", RESEARCH_STATE) == 1
+    assert holds.held() == {
+        "m-paused": ("held", "interrupted", "tree_resume"),
+        "m-stopped": ("held", USER_STOP, "send_again"),
+        "m-unseen": ("queued", None, None),
+    }
+    holds.projects.close()
 
 
 async def test_a_service_that_loses_the_session_logs_one_line(
@@ -1204,6 +2028,56 @@ async def test_a_research_state_stop_holds_the_messages_until_the_decisions_chan
         await ended(harness, 4)
         assert any(CONSOLIDATION.text in str(m["content"]) for m in harness.gateway.main[-1])
         assert states(harness) == {"m-1": "held", "m-2": "delivered", "m-3": "delivered"}
+        await service.close()
+
+
+async def test_a_new_message_leaves_unseen_research_state_input_held(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CM-45, RS-12: a message held for the research state that no run saw waits for the
+    session's decisions to change, or for the user: written while a consolidation run
+    works, a new message reaches that run's next call alone, not with the held one."""
+
+    async def research_state(self: Folder, transcript: Any) -> bool:
+        self.geometry = self.start
+        if self.consolidating:
+            return True
+        return self._stop("research_state", "the decisions do not fit")
+
+    monkeypatch.setattr(Folder, "before_call", research_state)
+    monkeypatch.setattr(Ledger, "mark", lambda self, project: (1, 1))
+    monkeypatch.setattr(
+        RunService, "_decided", lambda self, project, session: (("D-1", 1, "rejected"),)
+    )
+    gate = Gate()
+    post(harness, "m-1", "Go on.")
+    script = (
+        Reply(calls=[call("plan_read")], before=gate),  # the consolidation run's first call
+        Reply("Consolidation advice."),  # its second, after m-3 was written
+    )
+    async with serving(harness, *script, serve=False) as service:
+        await ran(service)  # m-1's run stops for its research state before any call
+        await service.tick()
+        post(harness, "m-unseen", "Written as the run stopped.")
+        runs(harness).hold(PROJECT, SESSION, ["m-unseen"], RESEARCH_STATE)
+        post(harness, "m-2", "What now?")  # a consolidation run, for m-2 alone
+        await service.tick()
+        await asyncio.wait_for(gate.entered.wait(), 20)
+        assert service.active[PROJECT, SESSION].consolidate
+        post(harness, "m-3", "And this.")  # while the consolidation run works
+        consolidation = service.active[PROJECT, SESSION].task
+        assert consolidation is not None
+        gate.release.set()
+        await consolidation
+        assert states(harness) == {
+            "m-1": "held",
+            "m-unseen": "held",
+            "m-2": "delivered",
+            "m-3": "delivered",
+        }
+        _, again = harness.gateway.main
+        assert user_text(again[-1]) == "And this."
+        assert not any("Written as the run stopped." in str(m["content"]) for m in again)
         await service.close()
 
 

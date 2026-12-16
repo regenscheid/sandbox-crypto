@@ -4768,6 +4768,20 @@ BEGIN SELECT RAISE(ABORT, 'a managed attempt and its state are taken once'); END
         schema.execute(statement)
 
 
+def _request_holds(schema: Schema) -> None:
+    """Version 104: the user's holds of work requests, read by request (run-service spec,
+    RS-6b, RS-12). The observations that hold a request for the user, send it again or
+    discard it (``request_held``, ``request_released``, ``request_discarded``) are found by
+    session, kind and request, so that the chat's listing and the run service's looks read
+    a request's holds without reading the session's other observations, a kernel's cells
+    among them. ``IF NOT EXISTS``: the step may move to another place in the list when
+    branches merge, and runs again harmlessly where it ran."""
+    schema.execute(
+        "CREATE INDEX IF NOT EXISTS research_observation_identity ON research_observations "
+        "(project,session,kind,identity,work)"
+    )
+
+
 MIGRATIONS: Final[tuple[Migration, ...]] = (
     _baseline,
     _projects,
@@ -4871,6 +4885,7 @@ MIGRATIONS: Final[tuple[Migration, ...]] = (
     _managed_fetches,
     _managed_envelopes,  # version 102, lane M3's
     _managed_connections,  # version 103, lane M7's
+    _request_holds,  # version 104, the held-input change's
 )
 """``MIGRATIONS[0]`` creates the baseline in an empty database, and ``MIGRATIONS[i]``
 takes a database in version ``BASELINE + i - 1`` to ``BASELINE + i``."""

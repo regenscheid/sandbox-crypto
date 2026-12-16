@@ -201,7 +201,13 @@ describe('the chat panel', () => {
         return new Response(JSON.stringify(listing));
       }
       if (url.includes('/messages')) {
-        const listing: MessageListing = { messages: [], run, service: true, environment: null };
+        const listing: MessageListing = {
+          messages: [],
+          run,
+          service: true,
+          environment: null,
+          requests: [],
+        };
         return new Response(JSON.stringify(listing));
       }
       if (url.includes('/recovery/resources'))

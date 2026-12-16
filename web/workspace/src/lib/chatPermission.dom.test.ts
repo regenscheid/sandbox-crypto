@@ -356,7 +356,13 @@ describe("the chat's permission cards", () => {
         if (url.includes('/permission-requests')) return new Response(JSON.stringify(listing));
         if (url.includes('/messages'))
           return new Response(
-            JSON.stringify({ messages: [], run: null, service: true, environment: null }),
+            JSON.stringify({
+              messages: [],
+              run: null,
+              service: true,
+              environment: null,
+              requests: [],
+            }),
           );
         if (url.includes('/questions'))
           return new Response(JSON.stringify({ questions: [], run: null }));
