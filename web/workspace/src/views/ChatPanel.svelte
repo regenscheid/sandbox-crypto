@@ -198,6 +198,15 @@
   /** The session's work requests held for the user, as its held messages are. */
   const requests = $derived(chat?.requests ?? []);
   const held = $derived(heldMessages.size > 0 || requests.length > 0);
+  /** The roots of the research held items wait on: their research offers Stop this research. */
+  const heldRoots = $derived(
+    new Set(
+      [
+        ...(chat?.messages ?? []).filter((item) => item.state === 'held').map((item) => item.root),
+        ...requests.map((item) => item.root),
+      ].filter((root): root is string => root !== null),
+    ),
+  );
   /** The other items held for the same research as a held one (`heldWith`). */
   const others = (root: string | null, id: string) =>
     heldWith(root, id, chat?.messages ?? [], requests);
@@ -489,6 +498,7 @@
         {resume}
         {stop}
         {stopResearch}
+        {heldRoots}
       />
       {#if asking.error}<ErrorMessage error={asking.error} />{/if}
     {/if}

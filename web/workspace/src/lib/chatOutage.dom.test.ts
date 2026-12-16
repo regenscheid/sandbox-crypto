@@ -241,7 +241,7 @@ const page = (update: Partial<StatusPage>): StatusPage => ({
   ...update,
 });
 
-async function card(status: StatusPage) {
+async function card(status: StatusPage, heldRoots: ReadonlySet<string> = new Set()) {
   vi.stubGlobal(
     'fetch',
     vi.fn(async (url: string) =>
@@ -254,7 +254,9 @@ async function card(status: StatusPage) {
   const stop = vi.fn(async () => {});
   const stopResearch = vi.fn(async (_root: string) => {});
   const props = { projectId: 'p', sessionId: 's', held: true, busy: false, closed: false };
-  mounted.push(mount(ChatRecovery, { target, props: { ...props, resume, stop, stopResearch } }));
+  mounted.push(
+    mount(ChatRecovery, { target, props: { ...props, resume, stop, stopResearch, heldRoots } }),
+  );
   await settle();
   return { target, resume, stop, stopResearch };
 }
@@ -270,6 +272,27 @@ it('says the model service is unavailable, what failed, and that nothing retries
   expect(buttons.map((button) => button.textContent)).toEqual(['Resume research']);
   buttons[0]!.click();
   expect(resume).toHaveBeenCalledOnce();
+});
+
+it('offers to stop paused research that holds what the user wrote, with no paid Resume', async () => {
+  // L3 of the fifth round's review: no failed Resume, but the research holds input.
+  const { target, stopResearch } = await card(page({}), new Set(['work-root']));
+  const buttons = [...target.querySelectorAll('button')];
+  expect(buttons.map((button) => button.textContent)).toEqual([
+    'Resume research',
+    'Stop this research',
+  ]);
+  expect(buttons[1]!.title).toBe(
+    'Stops this research alone: no Resume continues it then, and what it was given waits for you to send again or discard. Nothing else stops.',
+  );
+  buttons[1]!.click();
+  expect(stopResearch).toHaveBeenCalledWith('work-root');
+  // While it waits for the model service, what was written meanwhile is held with it.
+  const waiting = await card(page({ unavailable: OUTAGE }), new Set(['work-root']));
+  const stopping = [...waiting.target.querySelectorAll('button')].find(
+    (button) => button.textContent === 'Stop this research',
+  );
+  expect(stopping!.title).toContain('with what you wrote while it waited for the model service');
 });
 
 it('offers to stop the research alone, beside Resume, once its latest Resume failed', async () => {

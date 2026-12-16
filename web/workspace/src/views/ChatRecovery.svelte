@@ -4,8 +4,9 @@
   automatic retry it waits for, with Stop, which ends it (D100); a model service that could
   not be reached, which nothing retries, with what failed and Resume (the owner's decision
   of 2026-12-15); or research that stopped, with Resume, and Stop this research when its
-  latest Resume failed, which stops that research alone, so that the user always has a way
-  out. Text from the server is shown as text.
+  latest Resume failed or it holds what the user wrote (`heldRoots`), which stops that
+  research alone, so that the user always has a way out without a paid Resume. Text from
+  the server is shown as text.
 -->
 <script lang="ts">
   import type { StatusPage } from '../lib/api-types';
@@ -26,6 +27,7 @@
     resume,
     stop = null,
     stopResearch = null,
+    heldRoots = new Set<string>(),
   }: {
     projectId: string;
     sessionId: string;
@@ -37,6 +39,8 @@
     stop?: (() => Promise<void>) | null;
     /** Stop the research the card shows alone, the tree `root`. */
     stopResearch?: ((root: string) => Promise<void>) | null;
+    /** The roots of the research the session's held messages and work requests wait on. */
+    heldRoots?: ReadonlySet<string>;
   } = $props();
   let state = $state<PollState<StatusPage>>(initialPoll());
   const recovery = $derived(state.data);
@@ -46,10 +50,26 @@
   const refused = $derived(resumeRefused(recovery));
   /** The research the card shows, which Stop this research stops alone. */
   const shownRoot = $derived(recovery?.root ?? null);
+  /** Stop this research is offered for paused or blocked research whose latest Resume
+   * failed, or that holds what the user wrote, so that dropping it never takes a paid
+   * Resume. */
+  const stoppable = $derived(
+    stopResearch !== null &&
+      shownRoot !== null &&
+      (recovery?.unfinished ?? 0) > 0 &&
+      (refused !== null || heldRoots.has(shownRoot)),
+  );
   /** The automatic retry the research waits for, between attempts. */
   const retry = $derived(recovery?.retry ?? null);
   /** What failed, when the model service could not be reached. */
   const unavailable = $derived(recovery?.unavailable ?? null);
+  /** What Stop this research stops, exactly: while the research waits for the model
+   * service, what was written meanwhile is held with it. */
+  const stopTitle = $derived(
+    unavailable !== null
+      ? 'Stops this research alone: no Resume continues it then, and what it was given, with what you wrote while it waited for the model service, waits for you to send again or discard. Nothing else stops.'
+      : 'Stops this research alone: no Resume continues it then, and what it was given waits for you to send again or discard. Nothing else stops.',
+  );
   // Read again with each poll, so the wait counts down.
   const now = $derived(state.data ? Date.now() / 1000 : 0);
 
@@ -118,9 +138,9 @@
     {/each}
     <div class="actions">
       <button class="primary-button" disabled={busy} onclick={resume}>Resume research</button>
-      {#if refused && stopResearch && shownRoot !== null}<button
+      {#if stoppable}<button
           disabled={busy}
-          title="Stops this research alone: no Resume continues it then, and what it was given waits for you to send again or discard. Nothing else stops."
+          title={stopTitle}
           onclick={() => {
             if (shownRoot !== null) void stopResearch?.(shownRoot);
           }}>Stop this research</button
