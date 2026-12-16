@@ -83,8 +83,11 @@ in (`continuity/holds.py`, `ended`, `live`). While a run of its research holds t
 lease, a fresh run, a Resume's continuation or a run that waits for its delegated child,
 the request is not held, and the chat lists nothing for it. A lease counts until its
 holder lets it go, another run takes it over, or the run service's heartbeat comes a
-lease after its last renewal: no reader's clock is compared, so a workspace whose clock
-runs ahead or behind cannot see live research as dead, nor dead research as live. Send
+lease after its last renewal, as the service's reaper compares them. The reader's clock
+ends a lease only `stale_after` its last renewal (ten minutes, or five leases), far
+beyond any skew, so that a workspace whose clock runs ahead or behind cannot see live
+research as dead, and a lease a run left when it died with the service does not hold
+its research for ever while no service runs; the refusal then says so. Send
 again and Discard refuse an item whose research holds the session's lease, as a stopped
 run does until it ends (409, `running`), saying where to stop that run, and never stop
 research that holds it. A run started from the command line is not ended by the
@@ -193,11 +196,17 @@ a request the user sent again after an earlier Stop among them. A message the us
 while a run worked, which that run had not taken, is not held: it stays queued, and a
 run of its own answers it after the Stop (the owner's decision of 2026-12-15). Stop also
 stops every tree whose root a Resume was refused for good, which no Resume continues;
-older research a Resume could still continue is left to it. Once the latest Resume of a
-research failed, for any cause, the recovery card offers **Stop this research** beside
-Resume, which stops that research alone (`WorkRecords.stop_research`, `POST
-…/research/{root}/stop`), so that research a Resume cannot continue always has a way out
-(the coordinator's design). The recovery status
+older research a Resume could still continue is left to it. For paused or blocked research
+whose latest Resume failed, for any cause, or that holds what the user wrote, the
+recovery card offers **Stop this research** beside Resume, which stops that research
+alone (`WorkRecords.stop_research`, `POST …/research/{root}/stop`), so that research a
+Resume cannot continue, or that the user would drop without a paid Resume, always has a
+way out (the coordinator's design). While that research waits for the model service,
+it holds what waited for it as the session's Stop does: every queued message, and the
+work requests no run was offered. A work request the user made while a run worked,
+which that run had not taken, is not held by a Stop, and a run of its own answers it
+after the Stop (the coordinator's extension of the owner's decision on messages). The
+recovery status
 (`RecoveryStatus.page`) carries `retry`, the automatic retry the root waits for between
 attempts (its cause, the attempts made, at most ten, and when the next may be queued),
 from the scheduler's own eligibility check (`AutoRecovery.pending`), and `unavailable`,
