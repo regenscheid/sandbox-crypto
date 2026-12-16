@@ -38,6 +38,7 @@ STARTED = [
     "sandbox-science-harness project create crypto",
     "sandbox-science-harness project revise crypto",
     "sandbox-science-harness session open crypto main",
+    "sandbox-science-harness managed apply launcher",
     "sandbox-science-control start",
     "sandbox-science-workspace start",
 ]
@@ -78,7 +79,10 @@ def test_up_imports_and_pins_the_skill_packs_before_the_run_service(
         "sandbox-science-harness skills import ss",
         "sandbox-science-harness skills pin crypto ss",
     ]
-    assert steps[opened + 5] == "sandbox-science-control start"
+    assert steps[opened + 5 : opened + 7] == [
+        "sandbox-science-harness managed apply launcher",
+        "sandbox-science-control start",
+    ]
     settings = json.loads(
         (load_config(launcher.config).state_dir / "orchestrator/control.json").read_text()
     )
@@ -457,15 +461,11 @@ def test_runtime_loss_preserves_ui_and_explicit_replacement_rotates_only_agent(
     assert layout.token("runtime-control").read_text() != token
     assert (layout.root / "orchestrator/generation").read_text() != generation
     assert f"openshell sandbox delete {original['name']}" in site["journal"].read_text()
-    # The worker binds each runtime sandbox by ID to the project's policy revision when it is
-    # Ready, and unbinds the old one once it is deleted; the launcher writes no store.
-    project = load_config(launcher.config).mcp_project()
+    # The runtime's sandbox is bound to no policy revision (docs/specs/connector-sandboxes.md,
+    # CS-8), and the launcher writes no store; a deleted one is unbound all the same, for a
+    # binding an earlier launcher made.
     bindings = site["journal"].with_name("journal.bindings")
-    assert bindings.read_text().splitlines() == [
-        f"bind {project} {original['id']}",
-        f"unbind {original['id']}",
-        f"bind {project} {replacement['id']}",
-    ]
+    assert bindings.read_text().splitlines() == [f"unbind {original['id']}"]
     assert launcher.command("status").returncode == 0
     launcher.process.send_signal(signal.SIGINT)
     assert launcher.finish() == 0

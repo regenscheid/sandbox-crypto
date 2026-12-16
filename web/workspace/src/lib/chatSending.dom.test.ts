@@ -48,6 +48,7 @@ it('shows the message while it is sent, then as the chat reads it back', async (
           run: null,
           service: true,
           environment: null,
+          requests: [],
         };
         return new Response(JSON.stringify(listing));
       }

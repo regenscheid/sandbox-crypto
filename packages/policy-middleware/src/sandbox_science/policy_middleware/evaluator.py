@@ -471,11 +471,24 @@ class PolicyMiddleware:
         except PolicyConfigError as exc:
             return _deny(CONFIG_INVALID, str(exc))
         try:
-            bound = self._store.binding(facts.sandbox_id)
+            entry = self._store.binding_entry(facts.sandbox_id)
         except StoreError as exc:
             return _deny(SANDBOX_UNBOUND, str(exc))
-        if bound is None:
+        if entry is None:
             return _deny(SANDBOX_UNBOUND, f"sandbox {facts.sandbox_id} is not bound to a policy")
+        bound, project = entry
+        if ref.mcp is not None and project != ref.mcp.project:
+            # An MCP sandbox's project is in two places its owner wrote: the compiled config,
+            # which names the project whose approvals and records apply, and the binding,
+            # which the worker made for the project the gateway labels the sandbox with. They
+            # must agree, so that no sandbox is decided under one project's revision while it
+            # is recorded as another's (docs/specs/connector-sandboxes.md, CS-5).
+            return _deny(
+                CONFIG_INVALID,
+                f"sandbox {facts.sandbox_id} is bound for "
+                f"{'no project' if project is None else 'project ' + project}, but its compiled "
+                f"policy names project {ref.mcp.project}",
+            )
         if bound != ref.digest:
             return _deny(
                 POLICY_STALE,

@@ -434,3 +434,33 @@ def test_an_unreadable_draft_does_not_hide_the_others(tmp_path: Path) -> None:
     )
     (tmp_path / "classification-drafts" / "p1" / SERVER / f"{bad.draft}.json").unlink()
     assert [d.draft for d in store.classification_drafts("p1", SERVER)] == [good.draft]
+
+
+def test_drafts_past_the_kept_number_are_forgotten_as_one_is_added(tmp_path: Path) -> None:
+    """Review note 6: a project's drafts of a server are kept to the newest ``MAX_DRAFTS``
+    as each is added, the oldest forgotten with its sidecar, so that listing them reads no
+    more than that; what a draft's maker kept beside it reads back."""
+    from datetime import timedelta
+
+    from sandbox_science.policy.store import MAX_DRAFTS
+
+    store = PolicyStore(tmp_path)
+    start = datetime(2026, 10, 25, 12, 0, tzinfo=UTC)
+    made = []
+    for index in range(MAX_DRAFTS + 3):
+        text = (
+            "apiVersion: sandbox-science/v0alpha1\nkind: ToolClassification\n"
+            f'server: papers\ntools:\n  tool_{index}:\n    class: read\n    reason: "R."\n'
+        )
+        made.append(
+            store.add_classification_draft(
+                "p1", "papers", text.encode(), created_at=start + timedelta(minutes=index),
+                model=None, about={"source": "hints"},
+            ).draft
+        )  # fmt: skip
+    directory = tmp_path / "classification-drafts" / "p1" / "papers"
+    assert len(list(directory.glob("*.yaml"))) == MAX_DRAFTS
+    assert len(list(directory.glob("*.json"))) == MAX_DRAFTS
+    listed = store.classification_drafts("p1", "papers")
+    assert [draft.draft for draft in listed] == made[::-1][:MAX_DRAFTS]
+    assert listed[0].about == {"source": "hints"}

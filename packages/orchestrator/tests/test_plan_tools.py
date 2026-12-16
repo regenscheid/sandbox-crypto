@@ -571,6 +571,7 @@ async def test_a_user_edit_during_the_closing_await_holds_the_answer_once_if_a_t
         def __init__(self):
             self.seen = set()
             self.delivered = set()
+            self.figures_delivered = set()
 
         @asynccontextmanager
         async def active(self):
@@ -591,6 +592,15 @@ async def test_a_user_edit_during_the_closing_await_holds_the_answer_once_if_a_t
             return {"pending": False}
 
         async def notices(self):
+            return []
+
+        def start_figures(self):
+            pass
+
+        async def figure_closing(self, wait):
+            return []
+
+        async def figure_findings(self):
             return []
 
     toolbox = tools(f)

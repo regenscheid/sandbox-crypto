@@ -536,6 +536,83 @@ async def fake_worker(aiohttp_server: ServerFactory, worker: FakeWorker) -> str:
     return str(server.make_url("/")).rstrip("/")
 
 
+CHECK_TOKEN = "test-secret-workspace-check-0123456789abcdef"
+CONNECTED_SINCE = "2026-11-29T10:00:00Z"
+AWAY_SINCE = "2026-11-29T09:00:00Z"
+CONNECTOR_STATUS: Json = {
+    "projects": {
+        "p1": {
+            "connector": {
+                "connected": True,
+                "since": CONNECTED_SINCE,
+                "draining": [{"since": "2026-11-29T09:58:00Z", "requests": 2}],
+            },
+            "servers": {
+                "papers": {"state": "served", "since": CONNECTED_SINCE, "canary": None},
+                "web": {"state": "not_in_policy", "since": None, "canary": None},
+            },
+        },
+        "p2": {
+            "connector": {"connected": False, "since": AWAY_SINCE, "draining": []},
+            "servers": {
+                "papers": {"state": "connector_unavailable", "since": AWAY_SINCE, "canary": None}
+            },
+        },
+    }
+}
+"""Control's ``GET /mcp-status`` with two connector projects in different states: p1's
+connector connected, with one superseded connection draining, papers served and web out of
+its policy; p2's away, with papers alone named for it. p3 has no connector."""
+
+
+class FakeControl:
+    """Control's MCP routes as the workspace reaches them, with the workspace's check token:
+    ``GET /mcp-status`` answers ``status``, or 503 while ``down``, and ``POST /mcp-check``
+    records each check's project and server and answers a listing, or 404 for a project in
+    ``unregistered``, as control does for one it has no registration of."""
+
+    def __init__(self, status: Json) -> None:
+        self.status = status
+        self.down = False
+        self.reads = 0
+        self.checked: list[tuple[str | None, str]] = []
+        self.unregistered: set[str] = set()
+
+    def application(self) -> web.Application:
+        app = web.Application()
+        app.router.add_get("/mcp-status", self._status)
+        app.router.add_post("/mcp-check", self._check)
+        return app
+
+    async def _status(self, request: web.Request) -> web.Response:
+        assert request.headers["Authorization"] == f"Bearer {CHECK_TOKEN}"
+        self.reads += 1
+        if self.down:
+            return web.Response(status=503)
+        return web.json_response(self.status)
+
+    async def _check(self, request: web.Request) -> web.Response:
+        assert request.headers["Authorization"] == f"Bearer {CHECK_TOKEN}"
+        body = await request.json()
+        self.checked.append((body.get("project"), body["server"]))
+        if body.get("project") in self.unregistered:
+            raise web.HTTPNotFound(text="not a server of that project's connector")
+        return web.json_response(
+            {"status": "listed", "tool_count": len(self.checked), "digest": PIN, "error_kind": None}
+        )
+
+
+async def fake_control(
+    aiohttp_server: ServerFactory, status: Json = CONNECTOR_STATUS
+) -> tuple[FakeControl, AvailabilityClient]:
+    """Control's routes on loopback, and the workspace's client of them, which reads the
+    status anew at each request and checks a server again at once."""
+    control = FakeControl(status)
+    server = await aiohttp_server(control.application())
+    url = str(server.make_url("")).rstrip("/")
+    return control, AvailabilityClient(url, CHECK_TOKEN, interval=0, status_interval=0)
+
+
 async def workspace(
     aiohttp_client: ClientFactory,
     state_dir: Path,

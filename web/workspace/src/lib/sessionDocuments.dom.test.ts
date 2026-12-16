@@ -2,6 +2,7 @@
 import { flushSync, mount, unmount } from 'svelte';
 import { afterEach, expect, it, vi } from 'vitest';
 import SessionDocuments from '../views/SessionDocuments.svelte';
+import { browserState } from './browserState';
 import type { DocumentInfo, DocumentRevision } from './api';
 import { documentDrafts } from './drafts';
 const mounted: ReturnType<typeof mount>[] = [];
@@ -87,6 +88,8 @@ function revision(document: DocumentInfo): DocumentRevision {
   };
 }
 async function render() {
+  // The page keeps its scope and search in the tab: each test starts without them.
+  browserState.clear('documents-pane:p1:s1');
   vi.stubGlobal(
     'fetch',
     vi.fn(async (url: string) => {
@@ -124,19 +127,26 @@ async function select(root: HTMLElement, label: string, value: string) {
   await settle();
 }
 const rows = (root: HTMLElement) =>
-  [...root.querySelectorAll('.document-card')].map((el) => el.textContent);
-it('searches titles and filenames while filtering scope and sorting', async () => {
+  [...root.querySelectorAll('.library-item')].map((el) => el.textContent);
+const scopeTab = (root: HTMLElement, name: string) =>
+  [...root.querySelectorAll<HTMLButtonElement>('[aria-label="Scope"] button')].find(
+    (button) => button.textContent === name,
+  )!;
+it("lists the session's and the shared documents, or the whole project's, as the page does", async () => {
   const root = await render();
+  // The Documents page, narrower: this session's workbook and the shared documents.
+  expect(root.querySelector('h1')).toBeNull();
+  expect(scopeTab(root, 'This session').getAttribute('aria-selected')).toBe('true');
   expect(rows(root)).toHaveLength(2);
-  expect(root.querySelector('.document-list')!.textContent).not.toContain('Private other session');
-  await select(root, 'Scope', 'project');
-  expect(rows(root)).toHaveLength(1);
-  expect(rows(root)[0]).toContain('Literature notes');
-  await select(root, 'Scope', 'all');
-  expect(rows(root)).toHaveLength(2);
-  await select(root, 'Sort', 'name');
-  expect(rows(root)[0]).toContain('Literature notes');
-  const search = root.querySelector<HTMLInputElement>('input[type="search"]')!;
+  expect(rows(root).join(' ')).not.toContain('Private other session');
+  expect(rows(root).join(' ')).toContain('This session');
+  // The whole project's, every session's workbook among them (comment 6 of 2026-12-14).
+  scopeTab(root, 'Whole project').click();
+  await settle();
+  expect(rows(root)).toHaveLength(3);
+  expect(rows(root).join(' ')).toContain('Private other session');
+  expect(rows(root).join(' ')).toContain('Session s2');
+  const search = root.querySelector<HTMLInputElement>('#documents-search')!;
   search.value = 'doc-a';
   search.dispatchEvent(new Event('input', { bubbles: true }));
   flushSync();
@@ -145,14 +155,17 @@ it('searches titles and filenames while filtering scope and sorting', async () =
   search.value = 'missing';
   search.dispatchEvent(new Event('input', { bubbles: true }));
   flushSync();
-  expect(root.querySelector('.document-list')!.textContent).toContain('No documents match');
+  expect(root.querySelector('.library')!.textContent).toContain('No document matches.');
+  // Uploaded files stay the panel's own.
+  await select(root, 'Show', 'uploads');
+  expect(root.querySelector('.library')).toBeNull();
 });
 it('keeps document drafts across switching, closing and reopening tabs even without storage', async () => {
   const root = await render();
   vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
     throw new Error('storage unavailable');
   });
-  root.querySelector<HTMLButtonElement>('.document-card')!.click();
+  root.querySelector<HTMLButtonElement>('.library-item')!.click();
   await settle();
   const firstId = root.querySelector('.document-tabs [role="tab"][aria-selected="true"]')!.id;
   // The document opens in its editor; its Markdown is the draft.
@@ -162,7 +175,7 @@ it('keeps document drafts across switching, closing and reopening tabs even with
   await settle();
   root.querySelector<HTMLButtonElement>('#document-tab-library')!.click();
   await settle();
-  root.querySelectorAll<HTMLButtonElement>('.document-card')[1]!.click();
+  root.querySelectorAll<HTMLButtonElement>('.library-item')[1]!.click();
   await settle();
   expect(root.querySelectorAll('.document-tabs [role="tab"]')).toHaveLength(3);
   root.querySelector<HTMLButtonElement>(`#${firstId}`)!.click();
@@ -175,7 +188,7 @@ it('keeps document drafts across switching, closing and reopening tabs even with
   expect(draft.value).toBe('Unsaved $x^2$');
   root.querySelector<HTMLButtonElement>('#document-tab-library')!.click();
   await settle();
-  root.querySelector<HTMLButtonElement>('.document-card')!.click();
+  root.querySelector<HTMLButtonElement>('.library-item')!.click();
   await settle();
   expect(root.querySelector('[aria-label="Markdown draft"]')).toBe(draft);
   const tab = root.querySelector(`#${firstId}`)!;
@@ -198,12 +211,16 @@ const modeButton = (root: HTMLElement, name: string) =>
   [...root.querySelectorAll<HTMLButtonElement>('[aria-label="Editor view"] button')].find(
     (button) => button.textContent === name,
   )!;
+const modes = (root: HTMLElement) =>
+  [...root.querySelectorAll<HTMLButtonElement>('[aria-label="Editor view"] button')].map(
+    (button) => button.textContent,
+  );
 
 it('opens a document in its editor and restores reading without losing the draft', async () => {
   documentDrafts.clear('p1:doc-a');
   localStorage.removeItem('document-editor-mode');
   const root = await render();
-  root.querySelector<HTMLButtonElement>('.document-card')!.click();
+  root.querySelector<HTMLButtonElement>('.library-item')!.click();
   await settle();
   // The document opens to write on, in the Rich view, with no reading view beside it.
   expect(root.querySelector('.document-reading')).toBeNull();
@@ -213,7 +230,6 @@ it('opens a document in its editor and restores reading without losing the draft
     root.querySelector<HTMLElement>('[aria-label="Rich document editor"]'),
   );
   expect(rich.textContent).toContain('Notebook text');
-  expect(root.querySelector('.preview-pane')).toBeNull();
 
   // Its Markdown is the draft, in the Source view.
   modeButton(root, 'Source').click();
@@ -237,10 +253,17 @@ it('opens a document in its editor and restores reading without losing the draft
   expect(root.querySelector('[aria-label="Markdown draft"]')).toBe(draft);
   expect(draft.value).toBe('Unsaved source');
 
-  // The other views show the same draft: as it will read, and to write on.
-  modeButton(root, 'Preview').click();
+  // The other views show the same draft: its Markdown beside the document, and to write on.
+  // There is no preview: the Rich view is the document as it reads.
+  expect(modes(root)).toEqual(['Rich', 'Source', 'Split']);
+  modeButton(root, 'Split').click();
   await settle();
-  expect(root.querySelector('.preview-pane')?.textContent).toContain('Unsaved source');
+  expect(draft.closest('[hidden]')).toBeNull();
+  await shown(() =>
+    root
+      .querySelector('[aria-label="Rich document editor"]')
+      ?.textContent?.includes('Unsaved source'),
+  );
   modeButton(root, 'Rich').click();
   await settle();
   expect(root.querySelector('[aria-label="Rich document editor"]')?.textContent).toContain(

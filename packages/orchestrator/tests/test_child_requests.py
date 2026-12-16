@@ -257,6 +257,56 @@ async def test_the_parent_withdraws_a_request_and_no_one_else_can(
         tx.sql.execute("UPDATE child_requests SET run='root' WHERE request=7")
 
 
+@pytest.mark.parametrize("answered_first", [False, True], ids=["withdrawn-first", "answered-first"])
+async def test_a_withdrawal_and_the_users_answer_end_a_request_one_way(
+    tree: tuple[ControlStore, str, str], answered_first: bool
+) -> None:
+    """D99: the worker takes the parent's refusal and the user's answer in turn, and
+    refuses the second. Withdrawn first, the call is denied and the withdrawal recorded,
+    even should the child's wait have ended on that denial since; answered first, the
+    withdrawal is refused, nothing is recorded, and the parent is told the call goes on as
+    it was answered."""
+    control, child, grandchild = tree
+    requests = ChildRequests(control)
+    requests.record(
+        PROJECT, SESSION, run="grandchild", delegation=grandchild, request=7,
+        server="papers", tool="papers_fetch", words="Fetching.",
+    )  # fmt: skip
+    ended: list[int] = []
+
+    async def refuse(request: int) -> None:
+        if answered_first:
+            raise ControlError(
+                "conflict", f"request {request} no longer waits: approved already; the call "
+                "goes on as it was answered",
+            )  # fmt: skip
+        ended.append(request)
+        requests.ended(PROJECT, SESSION, request, "grandchild")  # the child saw the denial
+
+    mailbox = AgentMailbox(
+        AgentMessageStore(control),
+        CONTEXT,
+        run="child",
+        delegation=child,
+        may_message_child=True,
+        requests=requests,
+        refuse=refuse,
+    )
+    args = {"delegation_id": grandchild, "permission_request": 7}
+    if answered_first:
+        with pytest.raises(ControlError, match="goes on as it was answered"):
+            await mailbox.call(WITHDRAW_SPEC.name, args, "op-1")
+        assert requests.withdrawn(PROJECT, [7]) == set()
+        return
+    text, _ = await mailbox.call(WITHDRAW_SPEC.name, args, "op-1")
+    assert json.loads(text)["state"] == "withdrawn"
+    assert ended == [7]
+    assert requests.withdrawn(PROJECT, [7]) == {7}
+    # Withdrawn already: the same withdrawal, and the worker is not asked again.
+    await mailbox.call(WITHDRAW_SPEC.name, args, "op-2")
+    assert ended == [7]
+
+
 def test_only_the_delegations_own_run_records_a_request(
     tree: tuple[ControlStore, str, str],
 ) -> None:

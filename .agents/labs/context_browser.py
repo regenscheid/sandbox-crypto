@@ -3,9 +3,10 @@
 """Disposable authenticated browser fixture for context, Skills and MCP views.
 
 No model, worker or external connections. All research data and login credentials
-are visibly synthetic. An owned loopback stand-in for the control service's
-availability check, and a synthetic reported listing, exercise the MCP services view
-(the MCP proxy it used to run retired on 2026-10-26, D98). Starts on free loopback ports and removes its own
+are visibly synthetic. An owned loopback stand-in for the control service's status of
+the project's connector and its availability check, and a synthetic reported listing,
+exercise the MCP services view on connector sandboxes (the MCP proxy it used to run
+retired on 2026-10-26, D98). Starts on free loopback ports and removes its own
 temporary state on SIGTERM/SIGINT. Serve a built workspace from this checkout.
 """
 
@@ -140,11 +141,31 @@ async def mcp_fixture(
         available = True
         methods: list[str] = []
 
-        async def check(incoming: web.Request) -> web.Response:
-            # The control service's check: one listing by the runtime's client, never a call.
+        since = datetime.now(UTC).isoformat()
+
+        async def status(incoming: web.Request) -> web.Response:
+            # Control's status of the project's connector and services (CS-20).
             if incoming.headers.get("Authorization") != f"Bearer {CHECK_TOKEN}":
                 raise web.HTTPNotFound()
-            if (await incoming.json()).get("server") != "papers":
+            state = "served" if available else "connector_unavailable"
+            return web.json_response(
+                {
+                    "projects": {
+                        PROJECT: {
+                            "connector": {"connected": available, "since": since, "draining": []},
+                            "servers": {"papers": {"state": state, "since": since}},
+                        }
+                    }
+                }
+            )
+
+        async def check(incoming: web.Request) -> web.Response:
+            # The control service's check: one listing by the project's connector, never a
+            # call, naming the project whose page asked.
+            if incoming.headers.get("Authorization") != f"Bearer {CHECK_TOKEN}":
+                raise web.HTTPNotFound()
+            asked = await incoming.json()
+            if (asked.get("server"), asked.get("project")) != ("papers", PROJECT):
                 raise web.HTTPNotFound()
             methods.append("tools/list")
             del methods[:-32]
@@ -167,6 +188,7 @@ async def mcp_fixture(
 
         check_app = web.Application(client_max_size=64 * 1024)
         check_app.router.add_post("/mcp-check", check)
+        check_app.router.add_get("/mcp-status", status)
         _, check_port = await serve(check_app)
 
         async def controls(_: web.Request) -> web.Response:
@@ -666,7 +688,6 @@ async def main() -> None:
                 store,
                 Path(__file__).resolve().parents[2] / "web/workspace/dist",
                 login_token=TOKEN,
-                mcp_project=PROJECT,
                 mcp_inventory=(
                     ServiceConfig(name="papers", purpose="Synthetic literature service"),
                 ),

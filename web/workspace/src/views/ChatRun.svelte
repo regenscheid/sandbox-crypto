@@ -1,15 +1,22 @@
 <!-- SPDX-License-Identifier: MIT -->
 <!-- One run's part of the conversation, from its events (RS-14): the messages and replies,
      with the steps between them folded (conversation.ts), and the run's questions where it
-     asked them. While the run is `live`, its latest steps show what runs now. -->
+     asked them. While the run is `live`, its latest steps show what runs now. A message an
+     earlier entry showed (`repeated`, as when a resumed run restates its task) is left out,
+     so each shows once; a held one says so where it shows (`held`), with Send again and
+     Discard where no Resume would send it now (`settle`). -->
 <script lang="ts" generics="Q extends { tool_call: string; question_id: string }">
   import { untrack, type Snippet } from 'svelte';
   import {
     awaitingApproval,
     chatEntries,
     isContinuation,
+    messageState,
     placeQuestions,
+    settleable,
     thinking,
+    type ChatMessage,
+    type SettleAction,
     type WatchedRun,
   } from '../lib/chat';
   import { clock, foldTranscript, liveWork } from '../lib/conversation';
@@ -27,6 +34,7 @@
   import ArtifactStrip from './ArtifactStrip.svelte';
   import FindingRow from './FindingRow.svelte';
   import FileChips from './FileChips.svelte';
+  import HeldActions from './HeldActions.svelte';
   import HiddenBanner from './HiddenBanner.svelte';
   import Icon from './Icon.svelte';
   import WorkGroup from './WorkGroup.svelte';
@@ -47,6 +55,11 @@
     tree = null,
     role = 'main',
     showAgent = null,
+    repeated = new Set(),
+    held = new Map(),
+    settle = null,
+    busy = false,
+    others = null,
   }: {
     run: WatchedRun;
     projectId?: string | null;
@@ -74,9 +87,33 @@
     role?: TreeRun['role'] | null;
     /** Opens a delegation's card in the session's Agents panel. */
     showAgent?: ((delegation: string) => void) | null;
+    /** The `seq` of each user event that shows a message an earlier one showed. */
+    repeated?: ReadonlySet<number>;
+    /** The session's held messages, and those sent again and not yet answered, by ID:
+     * their bubble says so. */
+    held?: ReadonlyMap<string, ChatMessage>;
+    /** Send a held message again, or discard it, where no Resume would send it now. */
+    settle?: ((message: ChatMessage, action: SettleAction) => void) | null;
+    /** A request of the chat's is on its way: its buttons wait. */
+    busy?: boolean;
+    /** The other items held for a held item's research, by its root and ID (`heldWith`):
+     * what a Send again or Discard that stops that research leaves to the user too. */
+    others?: ((root: string | null, id: string) => string[]) | null;
   } = $props();
   const agents = $derived(agentDirectory(tree, run.run, role));
-  const entries = $derived(chatEntries(run.events));
+  const entries = $derived(
+    chatEntries(run.events).filter((entry) => !(entry.kind === 'user' && repeated.has(entry.seq))),
+  );
+  /** The held message each user entry shows, by its `seq`. */
+  const holding = $derived(
+    new Map(
+      entries.flatMap((entry) => {
+        if (entry.kind !== 'user') return [];
+        const found = entry.messages.map((id) => held.get(id)).find((item) => item !== undefined);
+        return found ? [[entry.seq, found] as const] : [];
+      }),
+    ),
+  );
   const placed = $derived(placeQuestions(entries, questions));
   const items = $derived(
     foldTranscript(entries, run.events, new Set(questions.map((asked) => asked.tool_call))),
@@ -118,7 +155,7 @@
   });
 </script>
 
-<ol class="transcript">
+<ol class="transcript" data-run={run.run}>
   {#each items as item, index (item.seq + item.kind)}
     {#if item.kind === 'user' && isContinuation(item.text, item.message, continuations)}
       <!-- The platform's own prompt to go on with an open plan: folded, as steps are. -->
@@ -134,8 +171,15 @@
       </li>
     {:else if item.kind === 'user'}
       {@const split = splitAttachments(item.text)}
+      {@const waits = holding.get(item.seq)}
       <li class="bubble user-message">
         <h3 class="sr-only">You</h3>
+        {#if waits}<p class="meta held" role="status">
+            {messageState(waits, false, others?.(waits.root, waits.message_id) ?? [])}
+          </p>{/if}
+        {#if waits && settle && waits.state === 'held' && settleable(waits.release)}
+          <HeldActions act={(action) => settle?.(waits, action)} {busy} />
+        {/if}
         {#if split.text.trim()}<Markdown source={split.text} pins={item.pins} {projectId} />{/if}
         <FileChips files={split.files} />
         <HiddenBanner text={item.text} links />
@@ -241,6 +285,11 @@
 </ol>
 
 <style>
+  .held {
+    margin: 0 0 4px;
+    font-size: 12px;
+    color: var(--muted);
+  }
   .finding-rows {
     list-style: none;
     margin: 0;

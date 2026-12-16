@@ -22,7 +22,9 @@ items, the recorder's bound on one call's files), a media type other than ``imag
 ``audio/*`` or ``application/*``, and any other call ID. The same item of the same call
 again answers what it answered the first time without keeping it again. The items a call
 kept are recorded with its tool result (``mcp_binaries``), each with the source
-``runtime``.
+``runtime``. On connector sandboxes the attempt's project's connector sends them instead,
+on its own channel for the call's relay (``connector_hub``), and they are published and
+recorded as the connector's (``connector-mcp``, the source ``connector``).
 
 Every run's connector calls are admitted by the host's toolbox and relayed to the
 runtime's client since the MCP proxy retired (2026-10-26), so the capability is on for any
@@ -109,6 +111,8 @@ class _Kept:
         default_factory=dict[str, tuple[BinaryKept, str]]
     )
     size: int = 0
+    source: str = "runtime"
+    """Who sent the call's items: the runtime, or its project's connector."""
 
 
 class CallBinaries:
@@ -118,11 +122,17 @@ class CallBinaries:
         self._calls: dict[str, _Kept] = {}
 
     async def publish(
-        self, value: JsonValue, relaying: ToolCall | None, connectors: Connectors | None
+        self,
+        value: JsonValue,
+        relaying: ToolCall | None,
+        connectors: Connectors | None,
+        *,
+        source: str = "runtime",
     ) -> JsonValue:
         """Keep one item of ``relaying``'s result, the attempt's connector call whose
-        request the host is relaying to the runtime, with the attempt's ``connectors``,
-        whose index names the tool's server."""
+        request the host is relaying to the runtime, or to its project's connector
+        (``source``), with the attempt's ``connectors``, whose index names the tool's
+        server. Its publication and record name its source."""
         asked = typed(BinaryResult, value)
         try:
             data = base64.b64decode(asked.data_b64, validate=True)
@@ -150,7 +160,7 @@ class CallBinaries:
         if len(known.items) >= MAX_BINARY_ITEMS or known.size + len(data) > MAX_BINARY_BYTES:
             raise TransportError("invalid_request", "the call's binary results exceed their bound")
         kept = await sink.keep_bytes(
-            tool.server, relaying.name, data, asked.mime, origin="runtime-mcp"
+            tool.server, relaying.name, data, asked.mime, origin=f"{source}-mcp"
         )
         reply = BinaryKept(
             sha256=kept.sha256,
@@ -165,6 +175,7 @@ class CallBinaries:
             # be sent again and tried again.
             known.items[asked.sha256] = reply, asked.mime
             known.size += len(data)
+            known.source = source
             self._calls[asked.call] = known
         return payload(reply)
 
@@ -180,7 +191,7 @@ class CallBinaries:
                 "media_type": mime,
                 "artifact": reply.artifact,
                 "revision": reply.revision,
-                "source": "runtime",
+                "source": known.source,
             }
             for reply, mime in known.items.values()
         ]

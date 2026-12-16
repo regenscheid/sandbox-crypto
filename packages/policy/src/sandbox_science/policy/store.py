@@ -119,7 +119,8 @@ class FenceClassifications:
 
 @dataclass(frozen=True, slots=True)
 class Draft:
-    """A classification a model drafted for a project's server: its text, never in force."""
+    """A classification drafted for a project's server, by a model or from a listing's
+    hints: its text, never in force."""
 
     draft: str
     """The hex SHA-256 of ``data``."""
@@ -128,6 +129,9 @@ class Draft:
     model: str | None
     data: bytes
     classification: ServerClassification
+    about: Mapping[str, object] = field(default_factory=dict[str, object])
+    """What its maker kept beside it, such as the listing a hints draft was made from and
+    who asked for it."""
 
 
 def check_server(name: str) -> str:
@@ -203,6 +207,22 @@ class PolicyStore:
                 self._cache.clear()
             self._cache[digest] = loaded
         return loaded
+
+    def policy_bytes(self, digest: str) -> bytes:
+        """The stored file of the policy with this revision, exactly as stored, for a reader
+        that compiles from it elsewhere (a connector sandbox's fence); raise StoreError if it
+        is missing or its bytes are not that revision."""
+        check_digest(digest)
+        path = self._policy_path(digest)
+        try:
+            data = read_limited(path)
+        except PolicyLoadError as exc:
+            if isinstance(exc.__cause__, FileNotFoundError):
+                raise StoreError(f"no policy with revision {digest}") from exc
+            raise StoreError(f"policy revision {digest} cannot be read: {exc}") from exc
+        if "sha256:" + hashlib.sha256(data).hexdigest() != digest:
+            raise StoreError(f"{path} does not hold revision {digest}")
+        return data
 
     def binding(self, name: str) -> str | None:
         """Return the revision a sandbox or project is bound to, or None if it is not bound."""
@@ -422,23 +442,51 @@ class PolicyStore:
         _write_atomic(path, current.encode())
 
     def add_classification_draft(
-        self, project: str, server: str, data: bytes, *, created_at: datetime, model: str | None
+        self,
+        project: str,
+        server: str,
+        data: bytes,
+        *,
+        created_at: datetime,
+        model: str | None,
+        about: Mapping[str, object] | None = None,
     ) -> Draft:
-        """Store a model's draft for the project's server, once it loads as a classification
-        file of that server would. Raises StoreError."""
+        """Store a draft for the project's server, once it loads as a classification file of
+        that server would, with ``about`` beside it; then forget the oldest past
+        ``MAX_DRAFTS``, so that the drafts listed are all that are kept. Raises StoreError."""
         try:
             found = revision_classification(data, check_server(server))
         except PolicyLoadError as exc:
             raise StoreError(f"the draft is not a classification of {server}: {exc}") from exc
         directory = self._draft_directory(project, server)
         draft = cast(str, found.revision)
-        meta = {"created_at": created_at.isoformat(), "model": model}
+        meta: dict[str, object] = {"created_at": created_at.isoformat(), "model": model}
+        if about:
+            meta["about"] = dict(about)
         # The sidecar first: a draft is listed by its file, which then has one.
         _write_atomic(
             directory / f"{draft}.json", (json.dumps(meta, sort_keys=True) + "\n").encode()
         )
         _write_atomic(directory / f"{draft}.yaml", data)
-        return Draft(draft, server, created_at, model, data, found)
+        self._prune_drafts(directory)
+        return Draft(draft, server, created_at, model, data, found, dict(about or {}))
+
+    def _prune_drafts(self, directory: Path) -> None:
+        """Forget the oldest drafts past ``MAX_DRAFTS``, by their creation time, the file
+        before its sidecar; one whose time cannot be read goes first."""
+        kept: list[tuple[str, str]] = []
+        for path in directory.glob("*.yaml"):
+            if not HEX_RE.fullmatch(path.stem):
+                continue
+            try:
+                meta = _read_json(directory / f"{path.stem}.json", "draft", 4096) or {}
+            except StoreError:
+                meta = {}
+            kept.append((str(meta.get("created_at") or ""), path.stem))
+        kept.sort(reverse=True)
+        for _, stem in kept[MAX_DRAFTS:]:
+            (directory / f"{stem}.yaml").unlink(missing_ok=True)
+            (directory / f"{stem}.json").unlink(missing_ok=True)
 
     def classification_draft(self, project: str, server: str, draft: str) -> Draft | None:
         """One stored draft, or None if there is none by that name. Raises StoreError."""
@@ -452,11 +500,13 @@ class PolicyStore:
         except (KeyError, ValueError) as exc:
             raise StoreError(f"draft {draft} has no creation time") from exc
         model = meta.get("model")
+        about = meta.get("about")
         found = _load_classification(path, server, draft, "classification draft")
         data = read_limited(path)
         return Draft(
-            draft, server, created_at, model if isinstance(model, str) else None, data, found
-        )
+            draft, server, created_at, model if isinstance(model, str) else None, data, found,
+            cast(dict[str, object], about) if isinstance(about, dict) else {},
+        )  # fmt: skip
 
     def classification_drafts(self, project: str, server: str) -> list[Draft]:
         """The project's drafts for a server, newest first, at most ``MAX_DRAFTS``."""

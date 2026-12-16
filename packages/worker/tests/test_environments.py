@@ -1192,6 +1192,54 @@ async def test_policy_add_stores_revisions_for_environments(
     assert "  warning: resources.workspace_disk: not applied" in output
 
 
+async def test_policy_add_helpers_takes_only_a_helper_policy_for_the_helpers_project(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """MC-35: ``--helpers`` stores a helper policy and grants it to the helper sandboxes'
+    project, which no ``--project`` names; a project policy is refused as one."""
+    (tmp_path / "pool-ceiling.yaml").write_text(
+        "apiVersion: sandbox-science/v0alpha1\nkind: PoolCeiling\n"
+    )
+    settings = tmp_path / "worker.toml"
+    settings.write_text(
+        'token_file = "worker.token"\nstate_dir = "state"\n\n[openshell]\nisolation_tier = 3\n\n'
+        "[openshell.environments]\n"
+        f'policy_store = "middleware"\ntargets = "{TARGETS}"\nceiling = "pool-ceiling.yaml"\n'
+        f'profiles = {{minimal = "{IMAGE}"}}\n'
+    )
+    helpers = tmp_path / "helpers.yaml"
+    helpers.write_text(
+        "apiVersion: sandbox-science/v0alpha1\nkind: ProjectPolicy\nmetadata: {name: helpers}\n"
+        "defaults: {action: deny}\nnetwork:\n  rules:\n  - name: source-github\n"
+        "    operation: git\n    action: allow\n"
+        "    match: {hosts: [github.com], git_service: upload-pack}\n"
+    )
+    add = ["policy", "add", "--settings", str(settings)]
+    assert main([*add, "--helpers", str(EXAMPLE)]) == 1
+    assert "not a helper policy" in capsys.readouterr().err
+    assert main([*add, "--project", "ss-helpers", str(helpers)]) == 1
+    assert "give --helpers" in capsys.readouterr().err
+    # A helper policy is granted to the helper sandboxes alone, never to a project too.
+    assert main([*add, "--helpers", "--project", "p1", str(helpers)]) == 1
+    assert "no --project" in capsys.readouterr().err
+    # What is checked is what is stored: the file is read once.
+    real = Path.read_bytes
+    reads: list[Path] = []
+
+    def switching(path: Path) -> bytes:
+        if path == helpers:
+            reads.append(path)  # a second read of it finds another file there
+        return real(EXAMPLE if path == helpers and len(reads) > 1 else path)
+
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setattr(Path, "read_bytes", switching)
+        assert main([*add, "--helpers", str(helpers)]) == 0
+    said = capsys.readouterr().out
+    assert "skill sources ['github.com'], auth []" in said
+    assert "granted to project ss-helpers" in said
+    assert f"as sha256:{hashlib.sha256(helpers.read_bytes()).hexdigest()}" in said
+
+
 async def test_policy_check_reports_a_stored_revision_a_fresh_add_refuses(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -2636,6 +2684,8 @@ async def test_a_binding_only_client_reads_its_projects_classifications_in_force
                     "error": None,
                 },
             ],
+            # No revision is granted to p1 yet: there is none in force.
+            "policy": {"revision": None, "policy": None, "error_kind": None, "error": None},
         }
         # An unreadable binding is reported with why, never as none.
         current = setup.environments.settings.policy_store / "classifications/p1/papers"
@@ -2651,13 +2701,123 @@ async def test_a_binding_only_client_reads_its_projects_classifications_in_force
         first = reply["servers"][0]
         assert (first["revision"], first["error_kind"]) == (None, "revision")
         assert "/" not in first["error"]
-        # Its own project only, and named servers only; an execution client reads none.
+        # Its own project only, and named servers only (or none, for the policy alone); an
+        # execution client reads none.
         other = "/v1/runtime-classifications?project=p2&server=papers"
         assert await api.refused("GET", other, BINDER_TOKEN) == (403, "policy_denied")
-        for bad in ("?project=p1", "?project=p1&server=Bad_Name", "?project=p1&server=a&x=1"):
+        for bad in ("?server=a", "?project=p1&server=Bad_Name", "?project=p1&server=a&x=1"):
             refused = await api.refused("GET", "/v1/runtime-classifications" + bad, BINDER_TOKEN)
             assert refused == (400, "invalid_request")
         assert (await api.refused("GET", path, A_TOKEN))[0] == 403
+    finally:
+        await manager.close()
+        manager.store.close()
+
+
+async def test_the_fence_inputs_name_the_projects_policy_revision_with_its_file(
+    setup: Setup, aiohttp_client: ClientFactory, tmp_path: Path
+) -> None:
+    """Connector sandboxes, CS-28: a connector's owner compiles its fence from the
+    project's policy revision in force, as the worker binds a sandbox to it, with the file
+    exactly as stored; a client for projects p1 and p2 reads theirs, never p3's."""
+    manager = idle_manager(tmp_path / "worker-api")
+    await manager.start()
+    binder = ClientSettings(
+        name="manager", token_sha256=token_digest(BINDER_TOKEN), projects=("p1", "p2"),
+        binding_only=True,
+    )  # fmt: skip
+    client = await aiohttp_client(
+        create_app(manager, TOKEN, setup.environments, (*CLIENTS, binder))
+    )
+    api = Api(client, setup)
+    path = "/v1/runtime-classifications?project=p1&server=papers"
+    try:
+        setup.environments.records.grant("p1", setup.policy)
+        status, reply = await api.call("GET", path, BINDER_TOKEN)
+        assert status == 200
+        assert reply["policy"] == {
+            "revision": setup.policy,
+            "policy": EXAMPLE.read_text(),
+            "error_kind": None,
+            "error": None,
+        }
+        # The store's binding of the project wins over the latest grant, as in a bind.
+        newer = setup.add(variant(setup.tmp, "no-providers.yaml", providers=False))
+        projects = PolicyStore(setup.environments.settings.policy_store, "projects")
+        projects.bind("p1", newer)
+        status, reply = await api.call("GET", path, BINDER_TOKEN)
+        assert reply["policy"]["revision"] == newer
+        # A file that is not its revision is the revision's error, without paths.
+        store_root = setup.environments.settings.policy_store
+        (store_root / "policies" / f"{newer.removeprefix('sha256:')}.yaml").write_text("x: 1\n")
+        status, reply = await api.call("GET", path, BINDER_TOKEN)
+        assert (reply["policy"]["revision"], reply["policy"]["error_kind"]) == (None, "revision")
+        assert "/" not in reply["policy"]["error"].replace("sha256:", "")
+        # A project binding that cannot be read is the binding's error.
+        (store_root / "projects" / "p1.json").write_text("not json")
+        status, reply = await api.call("GET", path, BINDER_TOKEN)
+        assert reply["policy"]["error_kind"] == "binding"
+        # p2 is the client's too; p3 is not.
+        status, reply = await api.call(
+            "GET", "/v1/runtime-classifications?project=p2&server=papers", BINDER_TOKEN
+        )
+        assert (status, reply["policy"]["revision"]) == (200, None)
+        refused = await api.refused(
+            "GET", "/v1/runtime-classifications?project=p3&server=papers", BINDER_TOKEN
+        )
+        assert refused == (403, "policy_denied")
+        # No server: the policy in force alone, as a helper sandbox's owner reads it.
+        status, reply = await api.call(
+            "GET", "/v1/runtime-classifications?project=p2", BINDER_TOKEN
+        )
+        assert (status, reply["servers"], reply["policy"]["revision"]) == (200, [], None)
+    finally:
+        await manager.close()
+        manager.store.close()
+
+
+async def test_a_connectors_bind_names_the_revision_its_fence_was_compiled_from(
+    setup: Setup, aiohttp_client: ClientFactory, tmp_path: Path
+) -> None:
+    """Connector sandboxes, CS-5: a connector is bound only to the revision its fence was
+    compiled from, while that is the project's revision in force; a runtime's bind names
+    none, and a connector's bind must name one."""
+    manager = idle_manager(tmp_path / "worker-api")
+    await manager.start()
+    binder = ClientSettings(
+        name="manager", token_sha256=token_digest(BINDER_TOKEN), projects=("p1",),
+        binding_only=True,
+    )  # fmt: skip
+    client = await aiohttp_client(
+        create_app(manager, TOKEN, setup.environments, (*CLIENTS, binder))
+    )
+    api = Api(client, setup)
+    store = setup.environments.store
+    try:
+        setup.environments.records.grant("p1", setup.policy)
+        runtime_sandbox(setup, "sbx-connector", "p1")
+        bind = {"project_id": "p1", "sandbox_id": "sbx-connector", "kind": "connector"}
+        refused = await api.refused("POST", "/v1/runtime-sandboxes", BINDER_TOKEN, bind)
+        assert refused == (400, "invalid_request")
+        runtime_with_revision = {"project_id": "p1", "sandbox_id": "sbx-connector",
+                                 "policy": setup.policy}  # fmt: skip
+        refused = await api.refused(
+            "POST", "/v1/runtime-sandboxes", BINDER_TOKEN, runtime_with_revision
+        )
+        assert refused == (400, "invalid_request")
+        # A fence compiled from a revision no longer in force is not bound.
+        newer = setup.add(variant(setup.tmp, "no-providers.yaml", providers=False))
+        setup.environments.records.grant("p1", newer)
+        stale = {**bind, "policy": setup.policy}
+        status, reply = await api.call("POST", "/v1/runtime-sandboxes", BINDER_TOKEN, stale)
+        assert (status, reply["error"]["kind"]) == (409, "conflict")
+        assert newer in reply["error"]["message"]
+        assert store.binding("sbx-connector") is None
+        status, reply = await api.call(
+            "POST", "/v1/runtime-sandboxes", BINDER_TOKEN, {**bind, "policy": newer}
+        )
+        assert (status, reply["policy"]) == (200, newer)
+        assert store.binding_entry("sbx-connector") == (newer, "p1")
     finally:
         await manager.close()
         manager.store.close()

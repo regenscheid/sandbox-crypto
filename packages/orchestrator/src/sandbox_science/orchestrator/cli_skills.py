@@ -17,8 +17,9 @@ from pathlib import Path
 from typing import Any, cast
 
 from .control import ControlError
-from .control.errors import INVALID_REQUEST
+from .control.errors import CONFLICT, INVALID_REQUEST
 from .documents import USER
+from .managed import pins
 from .model import gateway_model
 from .model_profiles import requested
 from .pricing import GATEWAY
@@ -53,6 +54,16 @@ def skills(args: argparse.Namespace) -> int:
                         args.project = None
                     shown = _import(store, args)
                 case "pin":
+                    with store.control.read() as tx:
+                        label = pins.file_label(tx.sql, args.project, args.source)
+                    if label is not None:
+                        # A declarative file's pin moves by that file alone (MC-8), and
+                        # this command, which up and skills update run, keeps no event.
+                        raise ControlError(
+                            CONFLICT,
+                            f"{args.project}'s pin of {args.source} is the file {label}'s: "
+                            "change it there",
+                        )
                     # The built-in skills the harness ships first, as a run's start pins
                     # them: a collision with one is refused now, not after the first run.
                     store.ensure(args.project, builtin_pack())
@@ -97,7 +108,7 @@ def _import(store: SkillStore, args: argparse.Namespace) -> dict[str, Any]:
     )
     snap = snapshot(fetched)
     alias = cast(str | None, args.metadata_model)
-    derived = asyncio.run(_derive(store, args, key, snap)) if alias is not None else None
+    derived = asyncio.run(derive_pass(store, args, key, snap)) if alias is not None else None
     report = derived.report(alias) if isinstance(derived, Derived) and alias else None
     found, same = store.add(args.name, snap, USER, derived=report)
     if isinstance(derived, Derived) and alias and not derived.cached and derived.derived:
@@ -122,11 +133,11 @@ def _import(store: SkillStore, args: argparse.Namespace) -> dict[str, Any]:
     elif report is not None:
         shown["derived"] = report
     if args.embedding_model is not None:
-        shown["embeddings"] = asyncio.run(_embed(store, args, key, found.snapshot))
+        shown["embeddings"] = asyncio.run(embed_pass(store, args, key, found.snapshot))
     return shown
 
 
-async def _embed(
+async def embed_pass(
     store: SkillStore, args: argparse.Namespace, key: str, snapshot: str
 ) -> dict[str, Any]:
     """Embed the snapshot's skills that have no vector in the model's space (SK-29). A
@@ -155,7 +166,7 @@ async def _embed(
     }
 
 
-async def _derive(
+async def derive_pass(
     store: SkillStore, args: argparse.Namespace, key: str, snap: Snapshot
 ) -> Derived | PassError:
     """What the pass derives from ``snap``'s catalog, kept from an earlier import of it by
@@ -171,7 +182,7 @@ async def _derive(
         "skills_metadata", requested(alias, api, efforts.get("skills_metadata"))
     )
     try:
-        made = await derive(model, snap, alias)
+        made = await derive(model, snap, alias, attempts=getattr(args, "attempts", 2))
     except PassError as error:
         print(
             f"warning: the pass over the catalog failed: {error}; the same import again, or "

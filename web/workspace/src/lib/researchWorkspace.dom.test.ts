@@ -34,7 +34,7 @@ function session(reviewId: string | null = null) {
           runs: [],
         };
       else if (url.includes('/messages'))
-        data = { messages: [], run: null, service: false, environment: null };
+        data = { messages: [], run: null, service: false, environment: null, requests: [] };
       else if (url.includes('/questions')) data = { questions: [], run: null };
       else if (url.endsWith('/plan'))
         data = {
@@ -78,6 +78,47 @@ it('keeps the composer draft while switching and closing research views', async 
     expect(composer.value).toContain('Preserve $x^2$');
   }
   expect(root.querySelector<HTMLElement>('#research-pane')!.hidden).toBe(true);
+});
+it("opens this session's transcripts and findings in the pane, with back and its page", async () => {
+  vi.stubGlobal('innerWidth', 1400);
+  const root = session();
+  await settle();
+  const column = root.querySelector('.conversation-column')!;
+  const link = (href: string) => {
+    const made = document.createElement('a');
+    made.href = href;
+    made.textContent = 'Transcript';
+    column.append(made);
+    return made;
+  };
+  const pane = root.querySelector<HTMLElement>('#research-pane')!;
+  const heading = () => pane.querySelector('.pane-heading')!.textContent ?? '';
+  const transcript = '#/projects/p1/sessions/s1/runs/child';
+  const click = (target: HTMLElement, init: MouseEventInit = {}) => {
+    const event = new MouseEvent('click', { bubbles: true, cancelable: true, ...init });
+    target.dispatchEvent(event);
+    return event.defaultPrevented;
+  };
+  expect(click(link(transcript))).toBe(true);
+  await settle();
+  expect(pane.hidden).toBe(false);
+  expect(heading()).toContain('Transcript');
+  expect(pane.querySelector<HTMLAnchorElement>('.pane-page-link')!.getAttribute('href')).toBe(
+    transcript,
+  );
+  // A finding opened from there goes on top; Back returns to the transcript, then the tab.
+  expect(click(link('#/projects/p1/sessions/s1/findings/finding-1'))).toBe(true);
+  await settle();
+  expect(heading()).toContain('Review finding');
+  pane.querySelector<HTMLButtonElement>('[aria-label="Back"]')!.click();
+  await settle();
+  expect(heading()).toContain('Transcript');
+  pane.querySelector<HTMLButtonElement>('[aria-label="Back"]')!.click();
+  await settle();
+  expect(heading()).toContain('Plan');
+  // With a key held, or for another session, the browser follows the link as before.
+  expect(click(link(transcript), { ctrlKey: true })).toBe(false);
+  expect(click(link('#/projects/p1/sessions/s2/runs/child'))).toBe(false);
 });
 it('a review deep link does not force Activity back after switching tabs', async () => {
   vi.stubGlobal('innerWidth', 1400);

@@ -28,7 +28,19 @@ stopped again.
 It answers ``POST /v1/runtime-sandboxes`` and ``DELETE /v1/runtime-sandboxes/{id}`` for an
 operator client's projects, and writes ``bind PROJECT ID`` and ``unbind ID`` lines to
 ``FAKE_JOURNAL`` with ``.bindings`` added (apart from the journal, whose order other
-tests check).
+tests check); a connector's bind (``kind: connector``) is ``bind PROJECT ID REVISION``, and
+a conflict unless its revision is the project's in force. ``GET /v1/runtime-classifications``
+answers a project's fence inputs (docs/specs/connector-sandboxes.md, CS-28): its policy
+revision in force, the file ``policy add`` granted unless ``FAKE_JOURNAL.policies`` (JSON,
+project to file) names another, and each server's classification revision from
+``FAKE_JOURNAL.classifications`` (JSON, project to server to ``{"revision",
+"classification"}``), none by default.
+
+The harness's ``managed apply`` keeps what the file gives the owners of connector
+sandboxes in ``FAKE_JOURNAL.managed.json``, the shape of control's ``GET
+/managed/connectors`` (docs/specs/managed-connectors-and-skills.md, MC-25), which control
+answers from that file, read at each request, so that a test that rewrites it plays a
+change of the records.
 
 The run service and the workspace note ``LEAK_CHECK`` and ``PASSED_ON`` when they see
 them.
@@ -48,6 +60,7 @@ import sys
 import threading
 import time
 import tomllib
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, TextIO
@@ -94,6 +107,28 @@ def openshell_state() -> dict[str, Any]:
     return json.loads(path.read_text())
 
 
+def fence_inputs(project: str, servers: list[str]) -> dict[str, Any]:
+    """A project's fence inputs as the worker answers them (``RuntimeClassifications``)."""
+    journal = os.environ["FAKE_JOURNAL"]
+    policies = Path(journal + ".policies")
+    named = json.loads(policies.read_text()) if policies.exists() else {}
+    granted = Path(journal + ".granted")
+    path = named.get(project) or (granted.read_text().strip() if granted.exists() else None)
+    if path is None:
+        return {"project_id": project, "servers": [], "policy": {}}
+    data = Path(path).read_bytes()
+    revisions = Path(journal + ".classifications")
+    classified = json.loads(revisions.read_text()).get(project, {}) if revisions.exists() else {}
+    return {
+        "project_id": project,
+        "servers": [{"server": server, **classified.get(server, {})} for server in servers],
+        "policy": {
+            "revision": "sha256:" + hashlib.sha256(data).hexdigest(),
+            "policy": data.decode(),
+        },
+    }
+
+
 def worker_api(settings: dict[str, Any]) -> type[BaseHTTPRequestHandler]:
     clients = {client["token_sha256"]: client for client in settings.get("clients", [])}
     lock = threading.Lock()
@@ -125,6 +160,12 @@ def worker_api(settings: dict[str, Any]) -> type[BaseHTTPRequestHandler]:
             client = self.client()
             if client is None:
                 return self.refuse(401, "unauthorized")
+            if self.path.startswith("/v1/runtime-classifications?"):
+                query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                project = query["project"][0]
+                if project not in client["projects"]:
+                    return self.refuse(403, "policy_denied")
+                return self.answer(200, fence_inputs(project, query.get("server", [])))
             if self.path != "/v1/environments":
                 return self.refuse(404, "not_found")
             with lock:
@@ -156,13 +197,20 @@ def worker_api(settings: dict[str, Any]) -> type[BaseHTTPRequestHandler]:
                 body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
                 if not client.get("operator") or body["project_id"] not in client["projects"]:
                     return self.refuse(403, "policy_denied")
-                self.bindings(f"bind {body['project_id']} {body['sandbox_id']}")
+                policy = "sha256:" + "d" * 64
+                if body.get("kind") == "connector":
+                    policy = str(fence_inputs(body["project_id"], [])["policy"]["revision"])
+                    if body.get("policy") != policy:
+                        return self.refuse(409, "conflict")
+                    self.bindings(f"bind {body['project_id']} {body['sandbox_id']} {policy}")
+                else:
+                    self.bindings(f"bind {body['project_id']} {body['sandbox_id']}")
                 return self.answer(
                     200,
                     {
                         "sandbox_id": body["sandbox_id"],
                         "project_id": body["project_id"],
-                        "policy": "sha256:" + "d" * 64,
+                        "policy": policy,
                     },
                 )
             match = re.fullmatch(r"/v1/environments/([^/]+)/suspend", self.path)
@@ -199,6 +247,35 @@ def worker_api(settings: dict[str, Any]) -> type[BaseHTTPRequestHandler]:
 class ControlHealth(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         data = b'{"ready": true, "runtime_connected": false}'
+        if self.path == "/managed/connectors":
+            # The managed connectors, for the launcher's fence token alone.
+            found = Path(os.environ["FAKE_JOURNAL"] + ".managed.json")
+            authorized = self.headers.get("Authorization", "").startswith("Bearer ")
+            if not authorized or not found.exists():
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            data = found.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_POST(self) -> None:
+        """Control's connector fence (``POST /connectors/fence``), as the launcher tells it:
+        noted, with its project, for a bearer token alone."""
+        body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        if self.path != "/connectors/fence" or not self.headers.get("Authorization", "").startswith(
+            "Bearer "
+        ):
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        project = json.loads(body or b"{}").get("project")
+        note(f"control fence {project}")
+        data = json.dumps({"project": project}).encode()
         self.send_response(200)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
@@ -263,6 +340,7 @@ match (name, args[:2]):
     case ("sandbox-science-worker", ["policy", "add"]):
         projects = [args[i + 1] for i, arg in enumerate(args) if arg == "--project"]
         note(f"policy add {' '.join(projects)}")
+        Path(os.environ["FAKE_JOURNAL"] + ".granted").write_text(args[-1] + "\n")
         if behaviour == "grant-fails":
             print("error: the policy store is not there", flush=True)
             sys.exit(2)
@@ -304,6 +382,26 @@ match (name, args[:2]):
             print(json.dumps({**imported, "unchanged": False}, indent=2))
         else:
             print(json.dumps({"source": option("--source"), "pinned": imported, "changes": None}))
+    case ("sandbox-science-harness", ["managed", "apply"]):
+        # up's apply of its config as the file launcher (MC-50), which names its label.
+        applied = tomllib.loads(Path(args[2]).read_text())
+        note(f"managed apply {applied['label']}")
+        servers = {
+            server: {
+                "url": entry.get("url"),
+                "headers": entry.get("headers") or {},
+                "provider": entry.get("provider"),
+            }
+            for server, entry in applied.get("servers", {}).items()
+        }
+        projects = {
+            project: entry.get("servers", [])
+            for project, entry in applied.get("projects", {}).items()
+            if entry.get("connectors", True)
+        }
+        managed = {"revision": 1, "servers": servers, "projects": projects}
+        Path(os.environ["FAKE_JOURNAL"] + ".managed.json").write_text(json.dumps(managed))
+        print(json.dumps({"label": "launcher", "applied": True}))
     case ("sandbox-science-control", ["--settings", *_]):
         for seen in ("LEAK_CHECK", "PASSED_ON"):
             if seen in os.environ:

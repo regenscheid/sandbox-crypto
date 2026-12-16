@@ -93,7 +93,7 @@ Tool-list-change notifications invalidate the cached listing.
 the normal policy-checked initialize/metadata-list handshake through the host
 client, bounded to 15 seconds and 32 pages, and never invokes `tools/call`.
 The result records a checked timestamp and listed/denied/unavailable/timeout
-category. Since the MCP proxy retired (D98, 2026-10-26), the check is one listing by the agent runtime's client, asked of the control service, and the tools are the runtime's latest reported listing, kept by the worker. Observations
+category. Since the MCP proxy retired (D98, 2026-10-26), the check is one listing by the project's own client (its connector sandbox's, or on the direct path the agent runtime's), asked of the control service in the project's name, and the tools are that client's latest reported listing, kept by the worker; on connector sandboxes the services and their states are those control's status gives the project ([connector sandboxes](connector-sandboxes.md), CS-20). Observations
 become stale after five minutes; missing checks or a process restart are unknown.
 A listing success does not prove that a particular tool call will succeed.
 Previous safe snapshots survive a failed refresh in this workspace process and

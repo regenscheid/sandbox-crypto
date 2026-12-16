@@ -37,11 +37,13 @@ from .auto_recovery import mark_transient
 from .blueprints import Blueprints
 from .child_settlement import ChildSettlement
 from .effort import apply_resume_effort
+from .holds import UNRESUMABLE, UnresumableError
 from .kernels import KernelJournal
+from .outage import unavailable_reason
 from .plans import Plans
 from .reconcile import Reconciler
-from .records import Ownership, Work, WorkRecords
-from .transient import REASON_PREFIX, classify
+from .records import NOT_QUEUED, Ownership, Work, WorkRecords
+from .transient import REASON_PREFIX, classify, unavailable
 
 if TYPE_CHECKING:
     from sandbox_science.contracts import ExecutionContext
@@ -106,6 +108,13 @@ class Recovery:
             await threaded(
                 self.records.reject_queued, self.project, self.session, self.request, str(exc)
             )
+            if exc.kind == NOT_FOUND:
+                # No later Resume finds the blueprint either: what the tree's runs were
+                # offered is the user's to send again or discard (RS-12). A store that
+                # was busy or away is no such refusal: the next Resume reads it again.
+                await threaded(
+                    self.records.block, self.project, self.session, root, f"{UNRESUMABLE}: {exc}"
+                )
             return True
         began = blueprint.context.policy_revision
         project = None if began is None else await threaded(self.stores.projects.get, self.project)
@@ -139,10 +148,11 @@ class Recovery:
                     self.records.claim, self.project, self.session, self.request, lease_run=name
                 )
             except ControlError as exc:
-                if exc.message.startswith("automatic Resume invalidated"):
-                    # A new USER action won the claim race. The durable request is
-                    # blocked already; this is not a failed research run and must
-                    # not delay that user's queued correction.
+                if exc.message.startswith(("automatic Resume invalidated", NOT_QUEUED)):
+                    # A new USER action won the claim race, such as a Stop that blocked
+                    # the request (D100, 2026-12-15). The durable request is blocked
+                    # already; this is not a failed research run and must not delay
+                    # that user's queued correction.
                     return False
                 raise
             try:
@@ -299,9 +309,16 @@ class Recovery:
             raise
         except Exception as exc:
             transient = classify(exc)
+            said = unavailable(exc)
             reason = (
                 f"{REASON_PREFIX}{transient}: {type(exc).__name__}: {exc}"
                 if transient is not None
+                # Not retried: the model service cannot be reached (D100, 2026-12-15).
+                else unavailable_reason(said)
+                if said is not None
+                # Refused for good: the next Resume would be refused the same way (RS-12).
+                else f"{UNRESUMABLE}: {exc}"
+                if isinstance(exc, UnresumableError)
                 else f"{type(exc).__name__}: {exc}"
             )
             await threaded(
@@ -433,7 +450,7 @@ class Recovery:
         original = TypeAdapter(RunRequest).validate_python(blueprint.request)
         alias = request.alias or original.alias
         if alias is None:
-            raise ControlError(CONFLICT, "recovery configuration lacks the original model alias")
+            raise UnresumableError("recovery configuration lacks the original model alias")
         request = dataclasses.replace(request, alias=alias)
         if request.model_profiles is None:
             request = dataclasses.replace(
@@ -458,7 +475,7 @@ class Recovery:
             for role, profile in pinned.items():
                 observed = known.get(profile.alias, set())
                 if len(observed) > 1:
-                    raise ControlError(CONFLICT, "legacy work has ambiguous model adapter history")
+                    raise UnresumableError("legacy work has ambiguous model adapter history")
                 if observed:
                     api = next(iter(observed))
                     api = "chat" if api == "chat_completions" else api
@@ -479,7 +496,7 @@ class Recovery:
             ),
         )
         if alias != self.harness.role(request).alias:
-            raise ControlError(CONFLICT, "model alias changed since the saved attempt")
+            raise UnresumableError("model alias changed since the saved attempt")
         await Reconciler(control, self.harness.client, clock=self.harness.clock).work(work)
         plan = await threaded(self.plans.get, work.work)
         owner = Ownership(
@@ -540,6 +557,7 @@ class Recovery:
             root=self.run_name,
             tokens=original.tokens,
             message_ids=(),
+            restates=original.message_ids,
             requests=False,
             operator=False,
         )

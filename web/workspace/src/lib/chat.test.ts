@@ -4,10 +4,12 @@ import { render } from 'svelte/server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import ChatRun from '../views/ChatRun.svelte';
 import ChatWaiting from '../views/ChatWaiting.svelte';
-import type { EnvironmentState, EventPage, MessageListing } from './api-types';
+import type { EnvironmentState, EventPage, HeldRequest, MessageListing } from './api-types';
 import { ApiError } from './http';
 import {
+  blockedText,
   CONTINUATION_AUTHOR,
+  heldWith,
   isContinuation,
   chatEntries,
   ChatFeed,
@@ -21,6 +23,11 @@ import {
   messageState,
   PAGE,
   pendingMessages,
+  requestState,
+  retryText,
+  settleable,
+  shownMessages,
+  startedBy,
   placeQuestions,
   sendMessage,
   startingText,
@@ -50,6 +57,8 @@ const message = (
   run: state === 'delivered' ? seen : null,
   offered: state === 'refused' ? null : seen,
   reason: null,
+  release: null,
+  root: null,
 });
 const event = (
   seq: number,
@@ -70,6 +79,7 @@ function server() {
     lease: null as string | null,
     service: true,
     environment: null as EnvironmentState | null,
+    requests: [] as HeldRequest[],
     events: new Map<string, RunEvent[]>(),
     runState: new Map<string, EventPage['state']>(),
   };
@@ -82,6 +92,7 @@ function server() {
         run: state.lease ? { run: state.lease, started_at: '', renewed_at: '' } : null,
         service: state.service,
         environment: state.environment,
+        requests: state.requests,
       };
     },
     events: async (run: string, after: number): Promise<EventPage> => {
@@ -133,7 +144,13 @@ describe("a session's chat, polled", () => {
     const feed = new ChatFeed({
       messages: async (after) => {
         const page = after === 0 ? pages[0] : pages[1];
-        return { messages: [...page.messages], run: null, service: true, environment: page.env };
+        return {
+          messages: [...page.messages],
+          run: null,
+          service: true,
+          environment: page.env,
+          requests: [],
+        };
       },
       events: async () => ({ state: 'active', events: [] }),
     });
@@ -489,7 +506,14 @@ describe('the transcript of a run', () => {
     ]);
     expect(entries).toEqual([
       { kind: 'started', seq: 1, text: 'Run r1 started, answering 1 message.' },
-      { kind: 'user', seq: 2, text: '<b>What</b> is $x$?', pins: [], message: 'm1' },
+      {
+        kind: 'user',
+        seq: 2,
+        text: '<b>What</b> is $x$?',
+        pins: [],
+        message: 'm1',
+        messages: ['m1'],
+      },
       {
         kind: 'assistant',
         seq: 4,
@@ -593,6 +617,19 @@ describe('the transcript of a run', () => {
       'The run failed. Failure: model.',
     );
     // An automatic Resume after a platform update waits for the user's (D100).
+    // The model service could not be reached: what failed, and that nothing retries it.
+    expect(
+      stoppedText({
+        stopped: 'error',
+        failure: 'model',
+        reason: 'model_unavailable',
+        detail: 'the model gateway returned 500: Cannot connect to host adapter:8080',
+      }),
+    ).toBe(
+      'The model service is unavailable, so the run stopped: the model gateway returned 500: ' +
+        'Cannot connect to host adapter:8080. Nothing retries it automatically: your message is ' +
+        'held, and Resume sends it once more when the service is back.',
+    );
     expect(stoppedText({ stopped: 'pins_changed' })).toContain(
       'The run waits for your Resume: the platform was updated',
     );
@@ -705,8 +742,77 @@ describe('the transcript of a run', () => {
       [run],
     );
     expect(listed.map((item) => item.message_id)).toEqual(['m2', 'm3']);
+    // A held message a transcript shows says so there, not in a second copy (the owner,
+    // 2026-12-15); one whose run is not shown is listed, with Resume.
     const held = { ...message(1, 'held', 'r1') };
-    expect(pendingMessages([held], [run])).toEqual([held]); // a held one stays, with Resume
+    expect(pendingMessages([held], [run])).toEqual([]);
+    expect(pendingMessages([held], [])).toEqual([held]);
+  });
+
+  it('shows each message once, however many runs it was given to', () => {
+    // The test cluster's outage of 2026-12-15: one "test", three runs. Each resumed run
+    // restates its task, naming the message, and is offered the held message again.
+    const first = {
+      run: 'r1',
+      state: 'ended' as const,
+      events: [
+        event(1, 'started', { run_id: 'r1', message_ids: ['m1'] }),
+        event(2, 'user', { message_id: 'm1', text: 'test' }),
+        event(3, 'stopped', { stopped: 'error', failure: 'model' }),
+      ],
+    };
+    const resumed = (name: string) => ({
+      run: name,
+      state: 'ended' as const,
+      events: [
+        event(1, 'started', { run_id: name, message_ids: [] }),
+        event(2, 'user', { message_id: null, text: 'test', message_ids: ['m1'] }),
+        event(3, 'notice', { source: 'continuity', ids: ['r1'] }),
+        event(4, 'user', { message_id: 'm1', text: 'test' }),
+        event(5, 'stopped', { stopped: 'error', failure: 'model' }),
+      ],
+    });
+    const runs = [first, resumed('r2'), resumed('r3')];
+    const { shown, repeated } = shownMessages(runs);
+    expect([...shown]).toEqual(['m1']);
+    expect(repeated.get('r1')).toBeUndefined();
+    expect([...repeated.get('r2')!]).toEqual([2, 4]);
+    expect([...repeated.get('r3')!]).toEqual([2, 4]);
+    expect(chatEntries(resumed('r2').events)[2]).toMatchObject({
+      kind: 'note',
+      text: 'Resumed: this run continues the research where the run before it stopped.',
+    });
+    // With the first run out of the window, the first resumed run shows it, once.
+    const later = shownMessages(runs.slice(1));
+    expect([...later.repeated.get('r2')!]).toEqual([4]);
+    expect([...later.repeated.get('r3')!]).toEqual([2, 4]);
+    // A task typed at the command line names no message and is never a repeat.
+    const typed = {
+      run: 'r4',
+      state: 'ended' as const,
+      events: [event(1, 'user', { message_id: null, text: 'test' })],
+    };
+    expect(shownMessages([typed, typed]).repeated.size).toBe(0);
+    // The held message shows once, in the first transcript, and is not listed again.
+    expect(pendingMessages([{ ...message(1, 'held', 'r3'), text: 'test' }], runs)).toEqual([]);
+  });
+
+  it('lists the messages a run was started for above it, the rest under it', () => {
+    const at = (time: string, number: number, state: ChatMessage['state'] = 'queued') => ({
+      ...message(number, state),
+      created_at: `2026-10-14T12:00:${time}Z`,
+    });
+    // The run started at 12:00:05, for the message written at 12:00:04.
+    const started = { ...event(1, 'started', { run_id: 'r2' }), at: '2026-10-14T12:00:05Z' };
+    const run = { run: 'r2', state: 'active' as const, events: [started] };
+    const waiting = [at('04', 1), at('07', 2), at('03', 3, 'held')];
+    expect(startedBy(waiting, run).map((item) => item.message_id)).toEqual(['m1']);
+    // A message written while it works steers it, and goes under its "Working" line.
+    expect(startedBy([at('07', 2)], run)).toEqual([]);
+    // An ended run keeps everything under it, as does one whose start is not read yet.
+    expect(startedBy(waiting, { ...run, state: 'ended' as const })).toEqual([]);
+    expect(startedBy(waiting, { ...run, events: [] })).toEqual([]);
+    expect(startedBy(waiting, undefined)).toEqual([]);
   });
 
   it('says what a queued message waits on only while the sandbox is being made', () => {
@@ -735,12 +841,102 @@ describe('the transcript of a run', () => {
     expect(messageState({ ...message(1, 'refused'), reason: 'budget' })).toBe(
       'Refused: the project reached its daily cost limit',
     );
+    // What sends a held message again (RS-11, RS-12): the Resume that continues its
+    // research, or the user's Send again; never a new message.
+    const resumed = { ...message(1, 'held', 'r1'), release: 'tree_resume' as const };
+    const theirs = { ...message(1, 'held', 'r1'), release: 'send_again' as const };
+    expect(messageState(resumed)).toBe(
+      'Held: its run was cancelled or interrupted before answering it. Resume continues its research, which answers it',
+    );
+    expect(messageState({ ...resumed, reason: 'model_unavailable' })).toBe(
+      'Held: the model service could not be reached, and nothing retries it. Resume sends it once more when the service is back',
+    );
+    expect(messageState({ ...resumed, reason: 'interrupted' })).toBe(
+      'Held: its run was interrupted before answering it. Resume continues its research, which answers it',
+    );
+    expect(messageState({ ...theirs, reason: 'user_stop' })).toBe(
+      'Held: you stopped its research before it answered it. Send it again, or discard it',
+    );
+    expect(messageState({ ...theirs, reason: '5 runs failed in a row' })).toBe(
+      'Held: 5 runs failed in a row. Send it again, or discard it',
+    );
+    // Unfinished research the session's Resume would not continue now: either stops it.
+    expect(messageState({ ...resumed, reason: 'interrupted', release: 'stops_research' })).toBe(
+      'Held: its run was interrupted before answering it. Resume would not continue that research now: Send again stops that earlier research and sends it fresh; Discard stops it too',
+    );
+    // One a response already took in waits for nothing: the service marks it delivered.
     expect(messageState(message(1, 'held', 'r1'))).toBe(
-      'Held: its run was cancelled or interrupted before answering it. Resume, or write again, to queue it once more',
+      'Answered: a response already took it in, and the service marks it delivered',
     );
-    expect(messageState({ ...message(1, 'held', 'r1'), reason: '5 runs failed in a row' })).toBe(
-      'Held: 5 runs failed in a row. Resume, or write again, to queue it once more',
+    expect(messageState({ ...message(1, 'refused'), reason: 'discarded' })).toBe('Discarded');
+    // While the research waits for the model service, a message written meanwhile waits too.
+    expect(messageState(message(2, 'queued'), true)).toBe(
+      'Waiting for the model service: Resume answers it with the rest, in order, or discard it',
     );
+    // One a Resume queued again for its research is that research's, offered at once.
+    expect(messageState(message(2, 'queued', 'r1'), true)).toBe('Queued');
+    expect(messageState(message(2, 'queued'))).toBe('Queued');
+  });
+
+  it('says what each held work request waits for, as a held message does', () => {
+    const request = {
+      request_id: 'req-1',
+      thread_id: 'thread-1',
+      document_id: 'doc-1',
+      text: 'Explain the result.',
+      created_at: 1797356134,
+      reason: 'user_stop',
+      release: 'send_again' as const,
+      root: null,
+    };
+    expect(requestState(request)).toBe(
+      'Held: you stopped its research before it answered it. Send it again, or discard it',
+    );
+    expect(requestState({ ...request, reason: 'interrupted', release: 'tree_resume' })).toBe(
+      'Held: its run was interrupted before answering it. Resume continues its research, which answers it',
+    );
+    expect(settleable('send_again')).toBe(true);
+    expect(settleable('stops_research')).toBe(true);
+    expect(settleable('tree_resume')).toBe(false);
+    expect(settleable(null)).toBe(false);
+  });
+
+  it('names the other items held for research that Send again or Discard stops', () => {
+    const older = { ...message(1, 'held', 'r1'), release: 'stops_research' as const, root: 'w1' };
+    const second = {
+      ...older,
+      ...message(2, 'held', 'r1'),
+      root: 'w1',
+      text: 'Also  for n = 10^6.',
+    };
+    const elsewhere = { ...older, ...message(3, 'held', 'r2'), root: 'w2' };
+    const request = {
+      request_id: 'req-1',
+      thread_id: 'thread-1',
+      document_id: 'doc-1',
+      text: 'Explain the bound in the second lemma, which the proof does not state.',
+      created_at: 1797356134,
+      reason: 'interrupted',
+      release: 'stops_research' as const,
+      root: 'w1',
+    };
+    const others = heldWith('w1', 'm1', [older, second, elsewhere], [request]);
+    expect(others).toEqual(['Also for n = 10^6.', 'Explain the bound in the second lemma, w…']);
+    expect(messageState(older, false, others)).toBe(
+      'Held: its run was cancelled or interrupted before answering it. Resume would not continue that research now: Send again stops that earlier research and sends it fresh; Discard stops it too. Either also leaves the 2 other items held for that research to you: “Also for n = 10^6.”, “Explain the bound in the second lemma, w…”',
+    );
+    expect(heldWith(null, 'm1', [older], [request])).toEqual([]);
+    expect(requestState({ ...request, release: null })).toBe(
+      'Answered: a response already took it in, and the service marks it delivered',
+    );
+  });
+
+  it('says in words that a Resume was refused for good', () => {
+    expect(blockedText('unresumable: work has no durable recovery blueprint')).toBe(
+      'Resume cannot continue it (work has no durable recovery blueprint). Send its held messages again, or discard them: either stops it.',
+    );
+    expect(blockedText('interrupted')).toBe('interrupted');
+    expect(blockedText(null)).toBe('Review this work before resuming.');
   });
 });
 
@@ -833,7 +1029,7 @@ describe('the messages waiting for a run', () => {
   it('shows a message and the reason it was held as text, never as markup', () => {
     const body = html([
       { ...message(1, 'queued'), text: hostile },
-      { ...message(2, 'held', 'r0'), reason: hostile },
+      { ...message(2, 'held', 'r0'), reason: hostile, release: 'send_again' },
     ]);
     expect(body).not.toContain('<img');
     expect(body.match(/&lt;img src=x onerror=alert\(1\)/g)).toHaveLength(2); // the text and the reason
@@ -893,6 +1089,7 @@ describe('runs no message names', () => {
         run: state.lease ? { run: state.lease, started_at: '', renewed_at: '' } : null,
         service: true,
         environment: null,
+        requests: [],
       }),
       events: async (run) => ({ state: run === NEXT ? 'active' : 'ended', events: [] }),
       runs: async () =>
@@ -909,7 +1106,13 @@ describe('runs no message names', () => {
 
   it('shows no delegated run as part of the conversation', async () => {
     const feed = new ChatFeed({
-      messages: async () => ({ messages: [], run: null, service: true, environment: null }),
+      messages: async () => ({
+        messages: [],
+        run: null,
+        service: true,
+        environment: null,
+        requests: [],
+      }),
       events: async () => ({ state: 'ended', events: [] }),
       runs: async () => [
         { name: RESUMED, run_id: 'a', started_at: '', role: 'main', parent: null },
@@ -926,6 +1129,7 @@ describe('runs no message names', () => {
         run: null,
         service: true,
         environment: null,
+        requests: [],
       }),
       events: async () => ({ state: 'ended', events: [] }),
       runs: async () => {
@@ -950,5 +1154,19 @@ describe("the platform's continuations", () => {
     expect(isContinuation('Go on', 'msg-user', new Set(['msg-auto']))).toBe(false);
     expect(isContinuation(`Please explain: ${PROMPT}`, null, new Set())).toBe(false);
     expect(CONTINUATION_AUTHOR).toBe('research-supervisor');
+  });
+});
+
+describe('an automatic retry', () => {
+  it('says its cause, when it starts and which attempt it is', () => {
+    const retry = { cause: 'gateway_timeout,network', attempts: 1, max_attempts: 10, at: 130 };
+    expect(retryText(retry, 100)).toBe(
+      'A brief failure stopped the research (a gateway timeout, a lost connection). It is ' +
+        'tried again automatically in about 30 s, attempt 2 of at most 10.',
+    );
+    expect(retryText({ ...retry, cause: 'new_kind\u202E', at: 100 }, 100)).toBe(
+      'A brief failure stopped the research (new kind⟦U+202E⟧). It is tried again ' +
+        'automatically now, attempt 2 of at most 10.',
+    );
   });
 });

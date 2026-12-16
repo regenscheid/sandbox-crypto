@@ -593,6 +593,31 @@ async def test_a_wall_clock_step_does_not_shorten_the_recheck(tmp_path: Path) ->
     assert (await setup.environments.reconcile_creation("env-1")).action == "rolled_back"
 
 
+async def test_a_slow_first_listing_does_not_make_the_due_read_early(
+    paused: Setup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The first listing takes 5 s, the second none. A read made when the first said it
+    was due confirms: each read takes its wall and monotonic times together."""
+    await lost(paused)
+    clock = paused.fake_clock()
+    clock.advance(GRACE + 1)
+    cli = paused.environments.cli
+    listing = cli.sandboxes
+    delays = [5.0]
+
+    async def sandboxes() -> tuple[list[dict[str, object]], bool]:
+        if delays:
+            clock.advance(delays.pop())
+        return await listing()
+
+    monkeypatch.setattr(cli, "sandboxes", sandboxes)
+    first = await paused.environments.reconcile_creation("env-1")
+    assert first.action == "inconclusive"
+    assert first.retry_at is not None
+    clock.advance((first.retry_at - clock.now()).total_seconds())
+    assert (await paused.environments.reconcile_creation("env-1")).action == "rolled_back"
+
+
 async def test_offline_deletion_hooks_run_when_the_worker_starts(paused: Setup) -> None:
     await lost(paused)
     await lost(paused, "env-2")

@@ -14,9 +14,9 @@ settings hold the digests of the two clients' tokens:
 
 The run service and the workspace share the control store and need no token between
 them; the browser logs in to the workspace with the address the workspace makes at
-each start. With ``[mcp_direct]`` the workspace asks the control service to check a
-server's availability with a token of its own, ``workspace-control``, whose digest the
-control service holds (orchestrator.py).
+each start. With ``[mcp_direct]`` the workspace asks the control service which services
+each project gets and in what state, and to check a project's service, with a token of its
+own, ``workspace-control``, whose digest the control service holds (orchestrator.py).
 """
 
 from __future__ import annotations
@@ -40,6 +40,10 @@ WORKSPACE = "sandbox-science-workspace"
 CHECK_CALLER = "workspace-control"
 """The workspace's token for the control service's availability check, by its file's name
 in tokens/: the control service holds its digest (orchestrator.py)."""
+FENCE_CALLER = "launcher-fence"
+"""The launcher's token for the control service's connector fence (``POST
+/connectors/fence``), by its file's name in tokens/: the control service holds its digest
+(orchestrator.py)."""
 CLIENTS = ("harness", "workspace", "launcher")
 """The worker's clients, each with a token limited to the config's projects: the launcher's
 own lists and suspends the projects' research sandboxes (sandboxes.py)."""
@@ -399,11 +403,11 @@ def workspace_argv(config: LauncherConfig, layout: Layout) -> list[str]:
     services: list[str] = []
     direct = config.mcp_direct
     if direct is not None and config.orchestrator is not None:
-        services = ["--mcp-project", config.mcp_project()]
         for server in direct.servers:
             services += ["--mcp-service", f"{server}={direct.about.get(server, '')}"]
-        # The user's "Check availability": a listing by the runtime's client, asked of the
-        # control service with the workspace's own token (D98).
+        # Control's status names each project's services, in their states, and its check
+        # lists one through the project's connector, with the workspace's own token
+        # (docs/specs/connector-sandboxes.md, CS-20, CS-24).
         services += [
             "--mcp-check", f"http://{config.orchestrator.control_listen}",
             "--mcp-check-token-file", str(layout.token(CHECK_CALLER)),

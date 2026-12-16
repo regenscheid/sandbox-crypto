@@ -25,8 +25,24 @@
   import ArtifactViewer from './ArtifactViewer.svelte';
   import ErrorMessage from './ErrorMessage.svelte';
 
-  let { projectId }: { projectId: string } = $props();
-  const scope = untrack(() => `artifacts-page:${projectId}`);
+  let {
+    projectId,
+    sessionId = null,
+    compact = false,
+    open = null,
+  }: {
+    projectId: string;
+    /** Only this session's files: the page as the session's pane shows it. */
+    sessionId?: string | null;
+    /** Narrower, for the session's pane: the name and when, a click opening a file. */
+    compact?: boolean;
+    /** Open a file there rather than in this page's own viewer, with whether the viewer
+     * is on. */
+    open?: ((entry: ArtifactEntry, viewer: boolean) => void) | null;
+  } = $props();
+  const scope = untrack(() =>
+    sessionId ? `artifacts-pane:${projectId}:${sessionId}` : `artifacts-page:${projectId}`,
+  );
   const kept = untrack(() => browserState.load(scope).draft ?? {});
   const keptWidths = (() => {
     try {
@@ -46,7 +62,12 @@
     ) as Record<ColumnKey, number>,
   );
   let contains = $state('');
-  let filter = $state({ ...NO_FILTER });
+  const session = untrack(() => sessionId ?? '');
+  let filter = $state({ ...NO_FILTER, session });
+  /** The columns shown: in the pane, the name and when. */
+  const columns = $derived(
+    compact ? COLUMNS.filter((column) => column.key === 'name' || column.key === 'when') : COLUMNS,
+  );
   let selected = $state<string | null>(null);
   let opened = $state(false);
   /** The revision the viewer shows, when not the latest. */
@@ -80,7 +101,18 @@
   });
   const rows = $derived(sortEntries(artifacts.items, sortKey, direction));
   const chosen = $derived(rows.find((entry) => entry.artifact_id === selected) ?? null);
-  const template = $derived(COLUMNS.map((column) => `${widths[column.key]}px`).join(' '));
+  const template = $derived(
+    columns
+      .map((column) =>
+        compact && column.key === 'name' ? 'minmax(0, 1fr)' : `${widths[column.key]}px`,
+      )
+      .join(' '),
+  );
+  function opening(entry: ArtifactEntry) {
+    selected = entry.artifact_id;
+    if (open) open(entry, viewer);
+    else opened = true;
+  }
 
   function sortBy(key: ColumnKey) {
     if (sortKey === key) direction = direction === 'asc' ? 'desc' : 'asc';
@@ -128,11 +160,11 @@
   };
 </script>
 
-<div class="page-head">
-  <div>
-    <h1>Artifacts</h1>
-    <p class="muted">Every file the agents' calls wrote, with its revisions</p>
-  </div>
+<div class="page-head" class:compact>
+  {#if !compact}<div>
+      <h1>Artifacts</h1>
+      <p class="muted">Every file the agents' calls wrote, with its revisions</p>
+    </div>{/if}
   <div class="segmented" role="tablist" aria-label="Files shown">
     <button
       type="button"
@@ -152,7 +184,7 @@
     type="search"
     placeholder="Path contains…"
     bind:value={contains}
-    onchange={() => (filter = { ...NO_FILTER, contains: contains.trim() })}
+    onchange={() => (filter = { ...NO_FILTER, session, contains: contains.trim() })}
   />
 </div>
 
@@ -172,7 +204,7 @@
     <section class="grid-wrap" aria-label="Files">
       <div role="table" aria-label="Artifacts" class="grid" style:--columns={template}>
         <div role="row" class="grid-row grid-head">
-          {#each COLUMNS as column (column.key)}
+          {#each columns as column (column.key)}
             <div
               role="columnheader"
               aria-sort={sortKey === column.key
@@ -211,19 +243,13 @@
             class:chosen={selected === entry.artifact_id}
             class:deleted={entry.deleted}
             tabindex="0"
-            onclick={() => (selected = entry.artifact_id)}
-            ondblclick={() => {
-              selected = entry.artifact_id;
-              opened = true;
-            }}
+            onclick={() => (compact ? opening(entry) : (selected = entry.artifact_id))}
+            ondblclick={() => opening(entry)}
             onkeydown={(event) => {
-              if (event.key === 'Enter' && event.target === event.currentTarget) {
-                selected = entry.artifact_id;
-                opened = true;
-              }
+              if (event.key === 'Enter' && event.target === event.currentTarget) opening(entry);
             }}
           >
-            {#each COLUMNS as column (column.key)}
+            {#each columns as column (column.key)}
               <div role="cell" class="cell">
                 {#if column.key === 'name'}<span class="file-name"><bdi>{path.name}</bdi></span
                   ><span class="file-folder"><bdi>{path.folder || '/'}</bdi></span>{:else}{cell(
@@ -237,9 +263,13 @@
       </div>
       {#if artifacts.items.length === 0 && !artifacts.loading && !artifacts.error}
         <p class="empty-note">
-          {group === 'results'
-            ? 'No results yet. An agent publishes a file with publish; a delegated run declares its results.'
-            : 'No recorded files. Every file a call writes is recorded, unless the project records results only or an ignore pattern leaves it out.'}
+          {sessionId
+            ? group === 'results'
+              ? 'No results in this session yet.'
+              : 'No files recorded in this session yet.'
+            : group === 'results'
+              ? 'No results yet. An agent publishes a file with publish; a delegated run declares its results.'
+              : 'No recorded files. Every file a call writes is recorded, unless the project records results only or an ignore pattern leaves it out.'}
         </p>
       {/if}
       {#if artifacts.loading}<p class="muted">Loading…</p>{/if}
@@ -257,7 +287,7 @@
           >{/if}
       </div>
     </section>
-    <aside class="details" aria-label="Selected file">
+    <aside class="details" aria-label="Selected file" hidden={compact}>
       {#if chosen}
         {@const path = splitPath(chosen.path)}
         <div>

@@ -16,7 +16,7 @@ import json
 import re
 import sqlite3
 import struct
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Final, cast
@@ -179,164 +179,50 @@ class SkillStore:
         author: Author,
         *,
         derived: dict[str, Any] | None = None,
+        within: Callable[[sqlite3.Connection, Imported, bool], None] | None = None,
     ) -> tuple[Imported, bool]:
         """Keep an import of ``source``; ``True`` when its latest import is already this
         one, from the same place at the same revision, and nothing was added. ``derived``
-        is what the import's model pass derived, for the report (SK-32)."""
+        is what the import's model pass derived, for the report (SK-32). ``within`` runs in
+        the import's own transaction once it is made, which keeps nothing if it fails: a
+        managed fetch's check that it is still open, and its ending."""
         _source(source)
         got = snapshot.fetched
         if (source == BUILTIN) != (got.kind == BUILTIN):
             raise ControlError(INVALID_REQUEST, f"{BUILTIN!r} names the built-in skills only")
         with self.control.write() as tx:
-            db = tx.sql
-            latest = next(iter(_imports(db, source)), None)
-            here = (snapshot.sha256, got.kind, got.origin, got.ref, got.commit)
-            if latest is not None and here == (
-                latest.snapshot, latest.kind, latest.origin, latest.ref, latest.commit
-            ):  # fmt: skip
-                return latest, True
-            _keep(db, snapshot)
-            report: dict[str, Any] = {
-                "skills": [skill.name for skill in snapshot.skills],
-                "excluded": _capped(snapshot.excluded),
-                "skipped": _capped(got.skipped),
-            }
-            if got.default_branch is not None:
-                report["default_branch"] = got.default_branch
-            if links := broken_links(got.files):
-                # Relative links that name no file of the snapshot (SK-32).
-                report["broken_links"] = _capped(links)
-            if marked := hidden(got.files):
-                # Shown as code points wherever a run is given them (SK-14).
-                report["hidden_characters"] = _capped(marked)
-            warnings = list(got.warnings)
-            if latest is not None and latest.origin != got.origin:
-                warnings.append(f"{source} was imported before from {latest.origin}")
-            if warnings:
-                report["warnings"] = warnings[:REPORT_ITEMS]
-            if latest is not None:
-                report["changes"] = {"since": latest.import_id, **_changes(db, latest, snapshot)}
-            if derived is not None:
-                # The bindings a project sets only once its user approves them (SK-31).
-                given = cast(dict[str, str], derived.get("bindings", {}))
-                rows = db.execute("SELECT DISTINCT source FROM skill_imports").fetchall()
-                others = {allow.namespace(s) for (s,) in rows}
-                names, refused = allow.granted(source, None, others - {allow.namespace(source)})
-                held = [
-                    {"variable": variable, "path": path, "reason": why}
-                    for variable, path in sorted(given.items())
-                    if (why := allow.held(variable, source, names=names, refused=refused))
-                ]
-                report["derived"] = {**derived, "held": held} if held else derived
-            user, more = _user_set(db, source, {skill.name for skill in snapshot.skills})
-            if user:
-                report["user_set"] = user  # by project: what overrides the pass (SK-33)
-            if more:
-                report["user_set_more"] = more  # projects whose overrides did not fit
-            if source == BUILTIN:
-                # Each project's built-in skills that a pinned pack's of the same name
-                # leaves out of its runs (SK-4).
-                names = {skill.name for skill in snapshot.skills}
-                left = {
-                    project: found
-                    for (project,) in db.execute(
-                        "SELECT DISTINCT project FROM project_skill_pins WHERE source!=? "
-                        "ORDER BY project",
-                        (BUILTIN,),
-                    ).fetchall()
-                    if (found := _displaced(db, project, names))
-                }
-                if left:
-                    report["left_out"] = left
-            row = (*here[:3], got.ref, got.commit, got.archive_sha256, got.root)
-            cursor = db.execute(
-                "INSERT INTO skill_imports(snapshot,kind,origin,ref,commit_id,archive_sha256,"
-                "root,source,report,author,created) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                (*row, source, json.dumps(report), author.model_dump_json(), _now()),
-            )
-            return _imports(db, import_id=cast(int, cursor.lastrowid))[0], False
+            made = _add(tx.sql, source, snapshot, author, derived)
+            if within is not None:
+                within(tx.sql, *made)
+            return made
 
-    def imports(self, source: str | None = None) -> list[Imported]:
-        """Every import, or ``source``'s, the latest first."""
+    def keep(self, snapshot: Snapshot) -> None:
+        """Keep a snapshot's files and skills, which no import names yet: what a managed
+        fetch's pass reads before its import is made (MC-39)."""
+        with self.control.write() as tx:
+            _keep(tx.sql, snapshot)
+
+    def imports(self, source: str | None = None, *, limit: int | None = None) -> list[Imported]:
+        """Every import, or ``source``'s, the latest first; the latest ``limit`` alone,
+        read so, when given."""
         if self.control.missing:
             return []
         with self.control.read() as tx:
-            return _imports(tx.sql, source)
+            return _imports(tx.sql, source, limit=limit)
 
     def pin(self, project: str, source: str, author: Author, revision: str | None = None) -> Pin:
         """Pin ``source``'s latest import in ``project``, or its import whose commit,
         archive or snapshot starts with ``revision`` (at least 12 hexadecimal digits); a
         prefix that names imports of different snapshots is refused."""
-        _source(source)
-        if revision is not None and not re.fullmatch(r"[0-9a-f]{12,64}", revision):
-            raise ControlError(INVALID_REQUEST, "name a revision by at least 12 hex digits")
         with self.control.write() as tx:
-            db = tx.sql
-            if not db.execute("SELECT 1 FROM projects WHERE project_id=?", (project,)).fetchone():
-                raise ControlError(NOT_FOUND, f"there is no project {project!r}")
-            matches = [
-                found
-                for found in _imports(db, source)
-                # The built-in source pins built-in imports only (a pack of that name
-                # imported before version 42 was renamed by it).
-                if (found.kind == BUILTIN) == (source == BUILTIN)
-                and (
-                    revision is None
-                    or any(
-                        name and name.startswith(revision)
-                        for name in (found.commit, found.archive_sha256, found.snapshot)
-                    )
-                )
-            ]
-            if not matches:
-                raise ControlError(NOT_FOUND, f"no import of {source} at {revision or 'all'}")
-            if revision is not None and len({found.snapshot for found in matches}) > 1:
-                raise ControlError(
-                    CONFLICT, f"{revision} names more than one import of {source}: give more digits"
-                )
-            chosen = matches[0]
-            names = set(_names(db, chosen.snapshot))
-            settings = _settings(db, project)
-            excluded = set(settings.excluded)
-            for other, snapshot in db.execute(
-                "SELECT p.source,i.snapshot FROM project_skill_pins p JOIN skill_imports i "
-                "USING(import_id) WHERE p.project=? AND p.source!=?",
-                (project, source),
-            ).fetchall():
-                taken = sorted(names & set(_names(db, snapshot)))
-                if source == BUILTIN:
-                    continue  # a built-in skill gives way to a pinned pack's (SK-4)
-                if other == BUILTIN:
-                    taken = [name for name in taken if f"{BUILTIN}/{name}" not in excluded]
-                    if taken:
-                        hint = " ".join(f"--exclude {BUILTIN}/{name}" for name in taken)
-                        then = sorted(excluded | {f"{BUILTIN}/{name}" for name in taken})
-                        raise ControlError(
-                            CONFLICT,
-                            f"{', '.join(taken)} already defined by the built-in skills: "
-                            f"exclude them first: skills settings --project {project} "
-                            f"--expected {settings.revision} {hint} (the project then "
-                            f"excludes {', '.join(then)})",
-                            {"source": BUILTIN, "names": taken},
-                        )
-                if taken:
-                    raise ControlError(
-                        CONFLICT,
-                        f"{', '.join(taken)} already defined by {other}, which the project pins",
-                        {"source": other, "names": taken},
-                    )
-            before = next(iter(_pins(db, project, source)), None)
-            db.execute(
-                "INSERT INTO project_skill_pins VALUES(?,?,?,1,?,?) ON CONFLICT(project,source) "
-                "DO UPDATE SET import_id=excluded.import_id,revision=revision+1,"
-                "author=excluded.author,pinned=excluded.pinned WHERE import_id!=excluded.import_id",
-                (project, source, chosen.import_id, author.model_dump_json(), _now()),
-            )
-            pinned = _pins(db, project, source)[0]
-            if before is None or before.pinned.import_id == chosen.import_id:
-                return pinned
-            moved = _compare(db, before.pinned.snapshot, chosen.snapshot)
-            return replace(pinned, changes={"since": _revision(before.pinned), **moved})
+            return pin_in(tx.sql, project, source, author, revision)
+
+    def unpin(self, project: str, source: str) -> Pin:
+        """Take ``source`` out of ``project``'s set for runs started afterwards (MC-41): its
+        pin goes, and the project's overrides of its skills stay for a later pin (SK-33).
+        The pin it was is answered, with the skills it took out as ``changes``."""
+        with self.control.write() as tx:
+            return unpin_in(tx.sql, project, source)
 
     def effective(
         self,
@@ -775,6 +661,176 @@ class SkillStore:
             return _pins(tx.sql, project)
 
 
+def _add(
+    db: sqlite3.Connection,
+    source: str,
+    snapshot: Snapshot,
+    author: Author,
+    derived: dict[str, Any] | None,
+) -> tuple[Imported, bool]:
+    """``SkillStore.add`` in the open change ``db``."""
+    got = snapshot.fetched
+    latest = next(iter(_imports(db, source)), None)
+    here = (snapshot.sha256, got.kind, got.origin, got.ref, got.commit)
+    if latest is not None and here == (
+        latest.snapshot, latest.kind, latest.origin, latest.ref, latest.commit
+    ):  # fmt: skip
+        return latest, True
+    _keep(db, snapshot)
+    report: dict[str, Any] = {
+        "skills": [skill.name for skill in snapshot.skills],
+        "excluded": _capped(snapshot.excluded),
+        "skipped": _capped(got.skipped),
+    }
+    if got.default_branch is not None:
+        report["default_branch"] = got.default_branch
+    if got.kind != BUILTIN:
+        # Named, never a gate: packs stay in platform storage (MC-40, D30).
+        named = dict(zip(("file", "line"), got.license or (None, None), strict=True))
+        report["license"] = named
+    if links := broken_links(got.files):
+        # Relative links that name no file of the snapshot (SK-32).
+        report["broken_links"] = _capped(links)
+    if marked := hidden(got.files):
+        # Shown as code points wherever a run is given them (SK-14).
+        report["hidden_characters"] = _capped(marked)
+    warnings = list(got.warnings)
+    if latest is not None and latest.origin != got.origin:
+        warnings.append(f"{source} was imported before from {latest.origin}")
+    if warnings:
+        report["warnings"] = warnings[:REPORT_ITEMS]
+    if latest is not None:
+        report["changes"] = {"since": latest.import_id, **_changes(db, latest, snapshot)}
+    if derived is not None:
+        # The bindings a project sets only once its user approves them (SK-31).
+        given = cast(dict[str, str], derived.get("bindings", {}))
+        rows = db.execute("SELECT DISTINCT source FROM skill_imports").fetchall()
+        others = {allow.namespace(s) for (s,) in rows}
+        names, refused = allow.granted(source, None, others - {allow.namespace(source)})
+        held = [
+            {"variable": variable, "path": path, "reason": why}
+            for variable, path in sorted(given.items())
+            if (why := allow.held(variable, source, names=names, refused=refused))
+        ]
+        report["derived"] = {**derived, "held": held} if held else derived
+    user, more = _user_set(db, source, {skill.name for skill in snapshot.skills})
+    if user:
+        report["user_set"] = user  # by project: what overrides the pass (SK-33)
+    if more:
+        report["user_set_more"] = more  # projects whose overrides did not fit
+    if source == BUILTIN:
+        # Each project's built-in skills that a pinned pack's of the same name
+        # leaves out of its runs (SK-4).
+        names = {skill.name for skill in snapshot.skills}
+        left = {
+            project: found
+            for (project,) in db.execute(
+                "SELECT DISTINCT project FROM project_skill_pins WHERE source!=? ORDER BY project",
+                (BUILTIN,),
+            ).fetchall()
+            if (found := _displaced(db, project, names))
+        }
+        if left:
+            report["left_out"] = left
+    row = (*here[:3], got.ref, got.commit, got.archive_sha256, got.root)
+    cursor = db.execute(
+        "INSERT INTO skill_imports(snapshot,kind,origin,ref,commit_id,archive_sha256,"
+        "root,source,report,author,created) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        (*row, source, json.dumps(report), author.model_dump_json(), _now()),
+    )
+    return _imports(db, import_id=cast(int, cursor.lastrowid))[0], False
+
+
+def pin_in(
+    db: sqlite3.Connection, project: str, source: str, author: Author, revision: str | None = None
+) -> Pin:
+    """``SkillStore.pin`` in the open change ``db``, as the managed records' pin makes it
+    with its event (MC-41)."""
+    _source(source)
+    if revision is not None and not re.fullmatch(r"[0-9a-f]{12,64}", revision):
+        raise ControlError(INVALID_REQUEST, "name a revision by at least 12 hex digits")
+    if not db.execute("SELECT 1 FROM projects WHERE project_id=?", (project,)).fetchone():
+        raise ControlError(NOT_FOUND, f"there is no project {project!r}")
+    matches = [
+        found
+        for found in _imports(db, source)
+        # The built-in source pins built-in imports only (a pack of that name
+        # imported before version 42 was renamed by it).
+        if (found.kind == BUILTIN) == (source == BUILTIN)
+        and (
+            revision is None
+            or any(
+                name and name.startswith(revision)
+                for name in (found.commit, found.archive_sha256, found.snapshot)
+            )
+        )
+    ]
+    if not matches:
+        raise ControlError(NOT_FOUND, f"no import of {source} at {revision or 'all'}")
+    if revision is not None and len({found.snapshot for found in matches}) > 1:
+        raise ControlError(
+            CONFLICT, f"{revision} names more than one import of {source}: give more digits"
+        )
+    chosen = matches[0]
+    names = set(_names(db, chosen.snapshot))
+    settings = _settings(db, project)
+    excluded = set(settings.excluded)
+    for other, theirs in db.execute(
+        "SELECT p.source,i.snapshot FROM project_skill_pins p JOIN skill_imports i "
+        "USING(import_id) WHERE p.project=? AND p.source!=?",
+        (project, source),
+    ).fetchall():
+        taken = sorted(names & set(_names(db, theirs)))
+        if source == BUILTIN:
+            continue  # a built-in skill gives way to a pinned pack's (SK-4)
+        if other == BUILTIN:
+            taken = [name for name in taken if f"{BUILTIN}/{name}" not in excluded]
+            if taken:
+                hint = " ".join(f"--exclude {BUILTIN}/{name}" for name in taken)
+                then = sorted(excluded | {f"{BUILTIN}/{name}" for name in taken})
+                raise ControlError(
+                    CONFLICT,
+                    f"{', '.join(taken)} already defined by the built-in skills: "
+                    f"exclude them first: skills settings --project {project} "
+                    f"--expected {settings.revision} {hint} (the project then "
+                    f"excludes {', '.join(then)})",
+                    {"source": BUILTIN, "names": taken},
+                )
+        if taken:
+            raise ControlError(
+                CONFLICT,
+                f"{', '.join(taken)} already defined by {other}, which the project pins",
+                {"source": other, "names": taken},
+            )
+    before = next(iter(_pins(db, project, source)), None)
+    db.execute(
+        "INSERT INTO project_skill_pins VALUES(?,?,?,1,?,?) ON CONFLICT(project,source) "
+        "DO UPDATE SET import_id=excluded.import_id,revision=revision+1,"
+        "author=excluded.author,pinned=excluded.pinned WHERE import_id!=excluded.import_id",
+        (project, source, chosen.import_id, author.model_dump_json(), _now()),
+    )
+    pinned = _pins(db, project, source)[0]
+    if before is None or before.pinned.import_id == chosen.import_id:
+        return pinned
+    moved = _compare(db, before.pinned.snapshot, chosen.snapshot)
+    return replace(pinned, changes={"since": _revision(before.pinned), **moved})
+
+
+def unpin_in(db: sqlite3.Connection, project: str, source: str) -> Pin:
+    """``SkillStore.unpin`` in the open change ``db``."""
+    _source(source)
+    if source == BUILTIN:
+        raise ControlError(
+            INVALID_REQUEST, "exclude a built-in skill in the settings instead of unpinning"
+        )
+    found = next(iter(_pins(db, project, source)), None)
+    if found is None:
+        raise ControlError(NOT_FOUND, f"project {project!r} does not pin {source}")
+    db.execute("DELETE FROM project_skill_pins WHERE project=? AND source=?", (project, source))
+    removed = {"added": [], "removed": list(found.skills), "changed": []}
+    return replace(found, changes={"since": _revision(found.pinned), **removed})
+
+
 def _derived(db: sqlite3.Connection, snapshot: str, pass_: tuple[str, str]) -> dict[str, Any]:
     """What the pass of this alias and version derived from ``snapshot``, or nothing."""
     row = db.execute(
@@ -950,12 +1006,17 @@ def _names(db: sqlite3.Connection, snapshot: str) -> list[str]:
 
 
 def _imports(
-    db: sqlite3.Connection, source: str | None = None, *, import_id: int | None = None
+    db: sqlite3.Connection,
+    source: str | None = None,
+    *,
+    import_id: int | None = None,
+    limit: int | None = None,
 ) -> list[Imported]:
+    # LIMIT -1 is SQLite's "no limit": the rows past ``limit`` are never read.
     rows = db.execute(
         f"{_IMPORT} WHERE (? IS NULL OR source=?) AND (? IS NULL OR import_id=?) "
-        "ORDER BY import_id DESC",
-        (source, source, import_id, import_id),
+        "ORDER BY import_id DESC LIMIT ?",
+        (source, source, import_id, import_id, -1 if limit is None else max(0, limit)),
     ).fetchall()
     return [
         Imported(r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], json.loads(r[9]), r[10])

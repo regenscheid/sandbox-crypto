@@ -17,12 +17,18 @@
     ChatFeed,
     chatApi,
     forgetMessage,
+    heldWith,
     MAX_MESSAGE_BYTES,
     messageBytes,
     pendingMessages,
+    shownMessages,
+    startedBy,
     sendMessage,
     startingText,
+    type ChatMessage,
     type ChatView,
+    type HeldRequest,
+    type SettleAction,
     type WatchedRun,
   } from '../lib/chat';
   import { attachmentDrafts, attachmentMessage } from '../lib/uploads';
@@ -53,6 +59,7 @@
   import ChatRecovery from './ChatRecovery.svelte';
   import ChatRun from './ChatRun.svelte';
   import ChatWaiting from './ChatWaiting.svelte';
+  import HeldRequests from './HeldRequests.svelte';
   import BrandMark from './BrandMark.svelte';
   import ErrorMessage from './ErrorMessage.svelte';
   import HiddenBanner from './HiddenBanner.svelte';
@@ -80,6 +87,7 @@
     showArtifact = null,
     tree = null,
     showAgent = null,
+    modelUnavailable = null,
   }: {
     projectId: string;
     sessionId: string;
@@ -94,6 +102,9 @@
     tree?: RunTree | null;
     /** Opens a delegation's card in the Agents panel. */
     showAgent?: ((delegation: string) => void) | null;
+    /** What failed, while the research its Resume continues waits for the model service:
+     * what the user writes meanwhile waits for that Resume (D100). */
+    modelUnavailable?: string | null;
   } = $props();
   let attach = $state<ReturnType<typeof ChatAttachments> | null>(null);
   let box = $state<HTMLTextAreaElement | null>(null);
@@ -169,9 +180,49 @@
       ? outgoing.text
       : null,
   );
-  // Messages not yet in a run's transcript: queued, held or refused.
+  // Messages not yet in a run's transcript: queued, held or refused. Each message shows
+  // once, however many runs it was given to (the owner, 2026-12-15).
   const waiting = $derived(chat ? pendingMessages(chat.messages, chat.runs) : []);
-  const held = $derived(waiting.some((message) => message.state === 'held'));
+  const transcripts = $derived(chat ? shownMessages(chat.runs) : null);
+  // The messages the current run was started for go above it, the rest under it.
+  const before = $derived(chat ? startedBy(waiting, chat.runs.at(-1)) : []);
+  const after = $derived(waiting.filter((message) => !before.includes(message)));
+  /** The held messages, by ID: listed, or marked held where a transcript shows them. */
+  const heldMessages = $derived(
+    new Map(
+      (chat?.messages ?? [])
+        .filter((message) => message.state === 'held')
+        .map((message) => [message.message_id, message]),
+    ),
+  );
+  /** The session's work requests held for the user, as its held messages are. */
+  const requests = $derived(chat?.requests ?? []);
+  const held = $derived(heldMessages.size > 0 || requests.length > 0);
+  /** The roots of the research held items wait on: their research offers Stop this research. */
+  const heldRoots = $derived(
+    new Set(
+      [
+        ...(chat?.messages ?? []).filter((item) => item.state === 'held').map((item) => item.root),
+        ...requests.map((item) => item.root),
+      ].filter((root): root is string => root !== null),
+    ),
+  );
+  /** The other items held for the same research as a held one (`heldWith`). */
+  const others = (root: string | null, id: string) =>
+    heldWith(root, id, chat?.messages ?? [], requests);
+  /** The messages whose bubble in a transcript says how they wait: the held ones, and those
+   * sent again and not yet answered. */
+  const marked = $derived(
+    new Map(
+      (chat?.messages ?? [])
+        .filter(
+          (message) =>
+            message.state === 'held' ||
+            (message.state === 'queued' && message.reason === 'sent_again'),
+        )
+        .map((message) => [message.message_id, message]),
+    ),
+  );
   const starting = $derived(chat ? startingText(chat, waiting) : null);
   const combined = $derived(attachmentMessage(draft.text, attachments));
   const bytes = $derived(messageBytes(combined));
@@ -326,8 +377,7 @@
     failed = sent ? null : { text, attachments: files };
     if (!sent) outgoing = null;
     if (sent) {
-      // Writing again also queues held messages: read them again, now.
-      feed?.recheck();
+      // A new message sends no held input (RS-12): read the chat again now, for its place.
       feedPoller?.poke();
       if (draft.text === text) draft.text = '';
       uploads.files = attachments.filter((file) => !files.includes(file.upload_id));
@@ -336,6 +386,34 @@
   async function resume() {
     if (await submit(asking, () => chatApi.resume(projectId, sessionId).then(() => undefined)))
       feed?.recheck();
+  }
+  /** Send a held message again, once, as fresh input, or discard it (RS-11, RS-12). */
+  async function settle(message: ChatMessage, action: SettleAction) {
+    const request = () =>
+      chatApi.settle(projectId, sessionId, message.message_id, action).then(() => undefined);
+    if (await submit(asking, request)) {
+      feed?.recheck();
+      feedPoller?.poke();
+    }
+  }
+  /** The same for a held work request (RS-6b, RS-12). */
+  async function settleRequest(item: HeldRequest, action: SettleAction) {
+    const request = () =>
+      chatApi.settleRequest(projectId, sessionId, item.request_id, action).then(() => undefined);
+    if (await submit(asking, request)) {
+      feed?.recheck();
+      feedPoller?.poke();
+    }
+  }
+  /** Stop the research, and with it any automatic retry, queued or waiting (D100). */
+  async function stop() {
+    if (await submit(asking, () => chatApi.stop(projectId, sessionId).then(() => undefined)))
+      feed?.recheck();
+  }
+  /** Stop one research alone, whose latest Resume failed (RS-11, RS-12). */
+  async function stopResearch(root: string) {
+    const request = () => chatApi.stopResearch(projectId, sessionId, root).then(() => undefined);
+    if (await submit(asking, request)) feed?.recheck();
   }
   function closedOf(run: WatchedRun): Question[] {
     return (chat?.questions ?? []).filter(
@@ -376,7 +454,8 @@
           </p>
         </div>
       {/if}
-      {#each chat.runs as run (run.run)}
+      {#each chat.runs as run, index (run.run)}
+        {#if index === chat.runs.length - 1 && before.length}<ChatWaiting messages={before} />{/if}
         <ChatRun
           {run}
           {projectId}
@@ -393,10 +472,34 @@
           {showArtifact}
           {tree}
           {showAgent}
+          repeated={transcripts?.repeated.get(run.run)}
+          held={marked}
+          {settle}
+          busy={asking.busy}
+          {others}
         />
       {/each}
-      <ChatWaiting messages={waiting} {starting} sending={echo} />
-      <ChatRecovery {projectId} {sessionId} {held} busy={asking.busy} {closed} {resume} />
+      <ChatWaiting
+        messages={after}
+        {starting}
+        sending={echo}
+        waitingForModel={modelUnavailable !== null}
+        {settle}
+        busy={asking.busy}
+        {others}
+      />
+      <HeldRequests {requests} settle={settleRequest} busy={asking.busy} {others} />
+      <ChatRecovery
+        {projectId}
+        {sessionId}
+        {held}
+        busy={asking.busy}
+        {closed}
+        {resume}
+        {stop}
+        {stopResearch}
+        {heldRoots}
+      />
       {#if asking.error}<ErrorMessage error={asking.error} />{/if}
     {/if}
     {#each permissions as request (`${request.source}:${request.kind}:${request.seq}`)}

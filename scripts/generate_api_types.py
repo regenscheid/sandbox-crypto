@@ -47,9 +47,12 @@ from sandbox_science.orchestrator.context.history.captured import (
     ContextParts,
     ContextText,
 )
+from sandbox_science.orchestrator.continuity.records import SessionStop
 from sandbox_science.orchestrator.continuity.resources import ResourceRequestPage
 from sandbox_science.orchestrator.continuity.status import StatusPage
 from sandbox_science.orchestrator.documents.annotations import CHANGE as COMMENT_CHANGE
+from sandbox_science.orchestrator.documents.annotations import SettledRequest
+from sandbox_science.orchestrator.managed.connections import Shown as ConnectionAnswer
 from sandbox_science.orchestrator.memory import MemoryChange
 from sandbox_science.orchestrator.model_settings import ModelSettings
 from sandbox_science.orchestrator.project_grants import GrantListing
@@ -119,6 +122,13 @@ from sandbox_science.workspace.ledger import (
     LedgerListing,
     LedgerWork,
 )
+from sandbox_science.workspace.managed import (
+    ManagedChange,
+    ManagedEvents,
+    ManagedFetch,
+    ManagedOverview,
+    ManagedPinChange,
+)
 from sandbox_science.workspace.mcp_services import McpInventory
 from sandbox_science.workspace.mcp_traffic import ProjectMcpTraffic
 from sandbox_science.workspace.memory import MemoryAnswer, MemoryHistory, MemoryProposals
@@ -175,6 +185,8 @@ MODELS: tuple[type[BaseModel], ...] = (
     QuestionListing,
     QuestionAnswer,
     Requested,
+    SessionStop,
+    SettledRequest,
     GrantListing,
     AnswerResult,
     PendingListing,
@@ -196,6 +208,12 @@ MODELS: tuple[type[BaseModel], ...] = (
     MemoryAnswer,
     ProjectSkills,
     McpInventory,
+    ManagedOverview,
+    ManagedEvents,
+    ManagedChange,
+    ManagedFetch,
+    ManagedPinChange,
+    ConnectionAnswer,
     ProjectMonitor,
     ProjectMcpTraffic,
     ClassificationListing,

@@ -362,6 +362,9 @@ async def test_the_control_service_runs_them_over_the_runtimes_connection(
                     "papers",
                     "f" * 64,
                 )
+                # The runtime's word, whatever it lists (round 2, low 3): no hints draft
+                # is made from it.
+                assert (body["reporter"], body["policy"]) == ("runtime", None)
                 refused = await ask(3, "elsewhere")
                 assert refused.error == "denied"
                 assert len(forwarded) == 1

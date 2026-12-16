@@ -28,6 +28,12 @@ The runtime (``RuntimeConnectorCalls``) makes it with a ``DirectClient`` of the 
 OpenShell's native rules and the policy middleware then decide the request itself, as
 for any request of a sandbox bound to the project's revision, and the middleware records
 it with the project, session and run.
+
+On connector sandboxes (docs/specs/connector-sandboxes.md) the same side runs in each
+project's connector (``confinement.connector``) instead, one client per relay rather than
+per attempt, and the host's ``Connectors`` has a ``ConnectorMcpClient`` for the run's
+project, whose requests the hub (``confinement.connector_hub``) sends to that project's
+connector alone, and only for an attempt of that project (CS-13).
 """
 
 from __future__ import annotations
@@ -39,6 +45,8 @@ from typing import TYPE_CHECKING, Any, Final, cast
 
 from pydantic import JsonValue
 
+from sandbox_science.contracts.managed_connectors import LISTED
+from sandbox_science.contracts.oauth import scopes_of
 from sandbox_science.orchestrator.connectors import CALL_SECONDS, ConnectorError
 from sandbox_science.orchestrator.mcp_binaries import withheld
 from sandbox_science.orchestrator.mcp_direct import DirectClient
@@ -82,6 +90,28 @@ class RuntimeMcpClient:
         return await self._loops.relay_mcp(server, method, params, session=session, run=run)
 
 
+class ConnectorMcpClient:
+    """The host's ``McpClient`` for runs of ``project`` on connector sandboxes: each request
+    goes to that project's connector alone, through the hub (``HostLoops.relay_connector``,
+    docs/specs/connector-sandboxes.md, CS-13), and only from an attempt of that project."""
+
+    def __init__(self, loops: HostLoops, project: str) -> None:
+        self._loops, self.project = loops, project
+
+    async def request(
+        self,
+        server: str,
+        method: str,
+        params: Mapping[str, object],
+        *,
+        session: str,
+        run: str | None = None,
+    ) -> dict[str, Any]:
+        return await self._loops.relay_connector(
+            self.project, server, method, params, session=session, run=run
+        )
+
+
 def failure(answer: McpFailure, confirmed: bool) -> ConnectorError:
     """The client's error as the runtime said it. A held call's names its request only when
     the host ``confirmed`` that request for the attempt; otherwise it is the server's
@@ -112,6 +142,7 @@ class RuntimeConnectorCalls:
     def __init__(self, settings: DirectSettings, channel: Channel) -> None:
         self._settings, self._channel = settings, channel
         self._servers = {name: spec.server() for name, spec in settings.servers.items()}
+        self._listed = frozenset(settings.listed)
         self._clients: OrderedDict[str, DirectClient] = OrderedDict()
 
     def _client(self, attempt: str) -> DirectClient:
@@ -131,6 +162,12 @@ class RuntimeConnectorCalls:
         asked = typed(McpRequest, value)
         if asked.server not in self._servers:
             return _failed("unavailable", f"{asked.server} is not a declared server")
+        if asked.server in self._listed:
+            # Listings only (MC-31): the canaries' and the check's, never a run's request,
+            # so that nothing the server says reaches a run before its classification.
+            return _failed(
+                LISTED, f"{asked.server} awaits its classification: it serves listings only"
+            )
         while len(self._clients) >= MAX_CLIENTS and asked.attempt not in self._clients:
             _, oldest = self._clients.popitem(last=False)
             await oldest.close()
@@ -185,6 +222,7 @@ class RuntimeConnectorCalls:
 def _said(error: ConnectorError) -> McpFailure:
     request = error.data.get("request")
     unconfirmed = error.data.get("unconfirmed_request")
+    scopes = error.data.get("scopes")
     return McpFailure(
         kind=error.kind,
         message=error.message[:4096],
@@ -192,6 +230,9 @@ def _said(error: ConnectorError) -> McpFailure:
         unconfirmed_request=unconfirmed
         if isinstance(unconfirmed, int) and unconfirmed >= 1
         else None,
+        scopes=scopes_of(" ".join(str(s) for s in cast(list[object], scopes)))
+        if isinstance(scopes, list)
+        else (),
     )
 
 

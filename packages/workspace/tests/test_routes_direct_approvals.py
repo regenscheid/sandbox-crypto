@@ -103,7 +103,7 @@ def events(tmp_path: Path) -> Iterator[EventStore]:
 def middleware(tmp_path: Path, events: EventStore) -> Middleware:
     store = PolicyStore(tmp_path / "middleware")
     loaded: LoadedPolicy = store.add_policy((ROOT / "examples" / "policy.yaml").read_bytes())
-    store.bind("sbx-agent", loaded.digest)
+    store.bind("sbx-agent", loaded.digest, project="p1")
     decider = PolicyMiddleware(
         store,
         ceiling=PoolCeiling.unrestricted(),
@@ -364,7 +364,7 @@ def hammered(tmp_path: Path, events: EventStore) -> Middleware:
     store = PolicyStore(tmp_path / "middleware")
     text = (ROOT / "examples" / "policy.yaml").read_text() + "detection:\n  same_url: 2\n"
     loaded = store.add_policy(text.encode())
-    store.bind("sbx-agent", loaded.digest)
+    store.bind("sbx-agent", loaded.digest, project="p1")
     decider = PolicyMiddleware(
         store,
         ceiling=PoolCeiling.unrestricted(),

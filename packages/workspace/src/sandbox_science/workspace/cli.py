@@ -9,12 +9,16 @@ sandbox-science-workspace serve --state-dir DIR --static DIR [--listen 127.0.0.1
       | --forward-auth-algorithm RS256 --forward-auth-jwks-url URL] \\
       --forward-auth-issuer URL --forward-auth-audience ID \\
       --forward-auth-user-group G [--forward-auth-admin-group G]]] \\
-    [--model-url http://127.0.0.1:4000 --reviewer-model reviewer --api-key-file key]
+    [--model-url http://127.0.0.1:4000 --reviewer-model reviewer --api-key-file key] \\
+    [--source-schemes https [ssh]]
 ```
 
 ``--state-dir`` is the harness's state directory, whose project and run records the
 workspace reads. With a worker connection it also serves live job status and cancellation.
-``--static`` is the web app's build (``web/workspace/dist``). The server
+``--static`` is the web app's build (``web/workspace/dist``). ``--source-schemes`` names
+the origins the deployment's fetch owner fetches managed skill sources from: a host's own,
+https and SSH, by default; the Kubernetes bundle's runtime manager fetches https alone, and
+the Connectors & skills page names a source's host only for those. The server
 listens on a loopback address unless ``--allow-remote`` allows another one; it speaks
 plain HTTP, so on another address the login URL and the session cookie cross the
 network unencrypted. Behind a TLS-terminating reverse proxy, ``--public-origin`` and
@@ -68,6 +72,7 @@ from pydantic import TypeAdapter, ValidationError
 from sandbox_science.contracts.logs import configure_logging
 from sandbox_science.orchestrator.documents import DocumentError
 from sandbox_science.orchestrator.jobstate import JobState
+from sandbox_science.orchestrator.managed.connections import record_app_callback
 from sandbox_science.orchestrator.model_profiles import Effort, requested
 from sandbox_science.orchestrator.model_settings import AgentModelRole
 from sandbox_science.orchestrator.projects import ProjectStore
@@ -211,6 +216,21 @@ def is_loopback(host: str) -> bool:
         return ipaddress.ip_address(host).is_loopback
     except ValueError:
         return False
+
+
+def _record_callback(app: web.Application, origin: str) -> None:
+    """The managed ``oauth`` servers' redirect URI, this origin's ``/oauth/callback``,
+    recorded in control's state directory for the CLI's connection attempts
+    (docs/specs/managed-connectors-and-skills.md, MC-52, MC-55): the origin the sessions
+    the login link and Authentik open are on. An app without a workspace's context, as a
+    test serves, records none."""
+    context = app.get(CONTEXT)
+    if context is None:
+        return
+    try:
+        record_app_callback(context.documents, origin)
+    except OSError as exc:
+        _log.warning("cannot record the OAuth callback: %s", exc.strerror)
 
 
 def base_url(host: str, port: int) -> str:
@@ -387,6 +407,7 @@ async def serve(
                 flush=True,
             )
             url = public[0].origin
+        _record_callback(app, url)
         sessions = app[SESSIONS]
 
         def changed(token: str) -> None:
@@ -564,20 +585,31 @@ def main(argv: Sequence[str] | None = None) -> int:
         "descriptions the skills page shows, as runs are given them (default: none)",
     )
     command.add_argument(
-        "--mcp-project", help="the one project whose configured MCP service names are shown"
+        "--source-schemes",
+        nargs="+",
+        choices=("https", "ssh"),
+        default=["https", "ssh"],
+        help="the origins this deployment's fetch owner fetches managed skill sources from: "
+        "a host's https and SSH (the default); Kubernetes's fetch sandboxes, https alone",
+    )
+    command.add_argument(
+        "--mcp-project",
+        help="the direct path's one project, whose runs alone get the --mcp-service services; "
+        "without it, control's status (--mcp-check) names each project's",
     )
     command.add_argument(
         "--mcp-service",
         action="append",
         default=[],
         metavar="NAME=PURPOSE",
-        help="a configured MCP service and its public purpose; repeat for each service",
+        help="one of the deployment's MCP services and its public purpose; repeat for each",
     )
     command.add_argument(
         "--mcp-check",
         metavar="URL",
-        help="the control service, which lists a service through the agent runtime's own "
-        "client for the user's availability check (D98)",
+        help="the control service, which lists a project's service through that project's own "
+        "client for the user's availability check and, on connector sandboxes, says which "
+        "services each project gets and in what state (D98)",
     )
     command.add_argument(
         "--mcp-check-token-file", type=Path, help="the workspace's token for --mcp-check"
@@ -764,8 +796,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     preview = Preview(Capabilities())
     mcp_inventory: list[ServiceConfig] = []
-    if args.mcp_service and args.mcp_project is None:
-        parser.error("--mcp-service needs --mcp-project")
+    if args.mcp_service and args.mcp_project is None and args.mcp_check is None:
+        parser.error(
+            "--mcp-service needs --mcp-project (the direct path) or --mcp-check (connector "
+            "sandboxes, whose status names each project's services)"
+        )
     for item in args.mcp_service:
         # Not `name`: that is the viewer's host name, used below.
         service, separator, purpose = item.partition("=")
@@ -779,8 +814,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.mcp_check_ca_file is not None and args.mcp_check is None:
         parser.error("--mcp-check-ca-file needs --mcp-check")
     if args.mcp_check is not None or args.mcp_check_token_file is not None:
-        if args.mcp_check is None or args.mcp_check_token_file is None or args.mcp_project is None:
-            parser.error("--mcp-check needs --mcp-check-token-file and --mcp-project")
+        if args.mcp_check is None or args.mcp_check_token_file is None:
+            parser.error("--mcp-check and --mcp-check-token-file must be given together")
         try:
             checks = AvailabilityClient(
                 args.mcp_check,
@@ -801,6 +836,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             job_state=job_state,
             preview=preview,
             skills_metadata=args.skills_metadata_model,
+            source_schemes=tuple(dict.fromkeys(args.source_schemes)),
             mcp_project=args.mcp_project,
             mcp_inventory=tuple(mcp_inventory),
             mcp_checks=checks,

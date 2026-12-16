@@ -518,6 +518,11 @@ async def test_the_pass_is_tried_once_more_after_a_gateway_timeout() -> None:
     with pytest.raises(PassError):
         await derive(cast(Any, refused), snap, "pass")
     assert refused.calls == 1  # a refusal is not tried again
+    # A managed fetch's pass is tried once, so that its budget counts one call (MC-39).
+    single = Flaky(ModelError("524", status=524))
+    with pytest.raises(PassError, match="524"):
+        await derive(cast(Any, single), snap, "pass", attempts=1)
+    assert single.calls == 1
 
 
 def test_a_gateway_page_is_named_not_quoted() -> None:

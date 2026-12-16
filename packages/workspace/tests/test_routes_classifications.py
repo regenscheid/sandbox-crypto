@@ -8,12 +8,13 @@ import hashlib
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from aiohttp.test_utils import TestClient
 
 from sandbox_science.contracts import ErrorKind
 from sandbox_science.contracts.classifications import ClassificationAcceptance, DriftAcceptance
+from sandbox_science.contracts.permission_requests import AnsweredBy
 from sandbox_science.orchestrator.worker_client import (
     ClassificationExport,
     WorkerAPIError,
@@ -29,7 +30,14 @@ from sandbox_science.workspace.classifications import (
 from sandbox_science.workspace.mcp_services import ServiceConfig
 
 from .authentik_support import ADMINS, USERS, Authentik, as_user
-from .route_support import WORKER_SECRET, error_of, origin, workspace
+from .route_support import (
+    WORKER_SECRET,
+    ServerFactory,
+    error_of,
+    fake_control,
+    origin,
+    workspace,
+)
 
 ClientFactory = Callable[..., Awaitable[TestClient[Any, Any]]]
 DIGEST = "sha256:" + "d" * 64
@@ -103,6 +111,8 @@ class FakeClassifications:
         self.refusal: WorkerAPIError | None = None
         self.records: list[Any] = [_in_force("papers"), _in_force("web"), _in_force("elsewhere")]
         self.receipts: dict[str, tuple[tuple[object, ...], object]] = {}
+        self.asked_by: list[AnsweredBy | None] = []
+        """Who each acceptance and draft names, as the workspace relays them (MC-43)."""
 
     def _check(self) -> None:
         if self.refusal is not None:
@@ -134,6 +144,15 @@ class FakeClassifications:
             }
         ]
 
+    async def make_classification_draft(
+        self, project_id: str, server: str, by: AnsweredBy | None = None
+    ) -> object:
+        self.calls.append(("draft", project_id, server))
+        self.asked_by.append(by)
+        self._check()
+        drafts = await self.classification_drafts(project_id, server)
+        return cast(list[object], drafts)[0]
+
     def _once(self, operation: str, request: tuple[object, ...], answer: object) -> object:
         """As the worker keeps receipts: a replay answers the first result, another
         request under the same operation ID is a conflict."""
@@ -158,6 +177,7 @@ class FakeClassifications:
             acceptance.operation_id,
         )
         self.calls.append(request)
+        self.asked_by.append(acceptance.by)
         self._check()
         answer = {
             "revision": REVISION,
@@ -177,6 +197,7 @@ class FakeClassifications:
             acceptance.operation_id,
         )
         self.calls.append(request)
+        self.asked_by.append(acceptance.by)
         self._check()
         return self._once(
             acceptance.operation_id, request[:-1], {"accepted_at": "2026-10-25T10:05:00Z"}
@@ -460,6 +481,11 @@ async def test_with_an_admin_group_accepting_is_the_admins(
         response = await client.post(path, json=body, headers={**admin, **origin(client)})
         assert response.status == 200, await response.text()
     assert [call[0] for call in fake.calls][-2:] == ["accept", "drift"]
+    # Each names the admin who took it, which the worker records (MC-43, review note 5).
+    assert [(by.user, by.sub) if by else None for by in fake.asked_by] == [
+        ("authentik:carol", "sub-carol"),
+        ("authentik:carol", "sub-carol"),
+    ]
 
 
 async def test_without_an_admin_group_every_user_accepts(
@@ -482,3 +508,100 @@ async def test_without_an_admin_group_every_user_accepts(
     body = {"yaml": "server: papers\n", "reason": "Reviewed", "operation_id": "op-b"}
     response = await client.post(path, json=body, headers={**member, **origin(client)})
     assert response.status == 200, await response.text()
+
+
+async def test_on_connector_sandboxes_each_project_reviews_its_own_services(
+    aiohttp_client: ClientFactory, aiohttp_server: ServerFactory, state_dir: Path, static_dir: Path
+) -> None:
+    """The review stays per project, over the services control's status names for it: p1
+    reviews papers and web, p2 papers alone, though the worker classifies web for it too.
+    While control cannot be asked, the list and each service's routes say so (503), as the
+    check and the settings do, never that the project has no service."""
+    fake = FakeClassifications()
+    control, checks = await fake_control(aiohttp_server)
+    client = await workspace(
+        aiohttp_client,
+        state_dir,
+        static_dir,
+        mcp_inventory=(
+            ServiceConfig(name="papers", purpose="Papers"),
+            ServiceConfig(name="web", purpose="Web pages"),
+        ),
+        mcp_checks=checks,
+        mcp_classifications=fake,
+    )
+
+    async def reviewed(project: str) -> list[object]:
+        listing = await (await client.get(f"/api/v0/projects/{project}/classifications")).json()
+        assert listing["project"] == project
+        return [item["server"] for item in listing["classifications"]]
+
+    assert await reviewed("p1") == ["papers", "web"]
+    assert await reviewed("p2") == ["papers"]
+    await error_of(
+        await client.get("/api/v0/projects/p2/mcp-services/web/classification"), 404, "not_found"
+    )
+    assert ("classifications", "p2") in fake.calls
+    control.down = True
+    calls = len(fake.calls)
+    said = await error_of(
+        await client.get("/api/v0/projects/p1/classifications"), 503, "unavailable"
+    )
+    assert said["message"] == "control cannot be asked which services this project gets"
+    for path in (
+        "/mcp-services/papers/classification",
+        "/mcp-services/papers/classification/drafts",
+    ):
+        await error_of(await client.get("/api/v0/projects/p1" + path), 503, "unavailable")
+    accept = await client.post(
+        "/api/v0/projects/p1/mcp-services/papers/drift/accept",
+        json={"reason": "Reviewed", "operation_id": "op-d", "listings": []},
+        headers=origin(client),
+    )
+    await error_of(accept, 503, "unavailable")
+    assert len(fake.calls) == calls  # nothing asked of the worker meanwhile
+
+
+async def test_a_draft_from_hints_is_an_admins_and_the_workers_to_make(
+    aiohttp_client: ClientFactory, state_dir: Path, static_dir: Path
+) -> None:
+    """MC-32 and MC-42: an admin asks the worker for a draft of a service's classification
+    from its listing's hints, which the workspace passes through with its project; a
+    member is refused before the worker is asked, as is any body but ``{"source":
+    "hints"}``, a service the project is not given, or a request from another origin."""
+    fake = FakeClassifications()
+    authentik = Authentik()
+    client = await workspace(
+        aiohttp_client,
+        state_dir,
+        static_dir,
+        login=False,
+        mcp_project="p1",
+        mcp_inventory=(ServiceConfig(name="papers", purpose="Papers"),),
+        mcp_classifications=fake,
+        forward_auth=authentik.verifier(ADMINS),
+    )
+    member = as_user(authentik.token("bob"))
+    admin = {**as_user(authentik.token("carol", (USERS, ADMINS))), **origin(client)}
+    path = BASE + "/mcp-services/papers/classification/drafts"
+    response = await client.post(
+        path, json={"source": "hints"}, headers={**member, **origin(client)}
+    )
+    assert ADMINS in (await error_of(response, 403, "policy_denied"))["message"]
+    for body in ({}, {"source": "model"}, {"source": "hints", "model": "main"}):
+        await error_of(await client.post(path, json=body, headers=admin), 400, "invalid_request")
+    elsewhere = path.replace("papers", "elsewhere")
+    await error_of(
+        await client.post(elsewhere, json={"source": "hints"}, headers=admin), 404, "not_found"
+    )
+    other = {**admin, "Origin": "https://untrusted.invalid"}
+    assert (await client.post(path, json={"source": "hints"}, headers=other)).status == 403
+    assert [call for call in fake.calls if call[0] == "draft"] == []
+    response = await client.post(path, json={"source": "hints"}, headers=admin)
+    assert response.status == 200, await response.text()
+    found = await response.json()
+    assert (found["project"], found["server"], found["draft"]) == ("p1", "papers", DRAFT)
+    assert ("draft", "p1", "papers") in fake.calls
+    (by,) = fake.asked_by  # the admin who asked, which the worker keeps with the draft
+    assert by is not None
+    assert (by.user, by.sub) == ("authentik:carol", "sub-carol")

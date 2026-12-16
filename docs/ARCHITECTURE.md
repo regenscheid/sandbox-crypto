@@ -13,7 +13,7 @@ Confirmed by the owner; mostly not built. The [decisions](DECISIONS.md) hold the
 - **Research-code egress (D97, amended 2026-10-24):** packages through the cache; git and downloads from listed source hosts, by host, since OpenShell cannot attribute them by binary; everything else escalates.
 - **MCP enforcement (D98):** the agent runtime's own client, through OpenShell native `protocol: mcp` rules and the supervisor middleware; the MCP proxy retired on 2026-10-26, and research code has no MCP access.
 - **Delegated agents (D99):** fenced for outward effects only; their effect requests are cards in the session chat that the parent can withdraw.
-- **Recovery (D100):** automatic bounded retries for transient failures; one Resume restarts the whole tree; only Stop, budget refusal, policy denial, an irreconcilable effect or a real context limit keeps a run stopped.
+- **Recovery (D100):** automatic bounded retries for transient failures; one Resume restarts the whole tree; only Stop, budget refusal, policy denial, an irreconcilable effect or a real context limit keeps a run stopped, and an unreachable model service waits for the user's Resume with its message held once (amended 2026-12-15); Stop always ends retries.
 - **Deployment unit (D101):** worker, policy middleware and package cache run as one supervised unit with one configuration file; control and workspace stay separate for now.
 - **Budgets (D102):** LiteLLM is the only cost enforcement; project and run budgets track; soft caps and loop heuristics trigger check-ins with the parent.
 - **Telemetry (D103):** logs and OpenShell events into Loki through Alloy from the first cluster deployment; dashboards, alerts and detect-and-hold rules follow.

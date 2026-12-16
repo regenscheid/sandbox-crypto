@@ -15,6 +15,9 @@
     logs/<part>.log           what each part writes
     mcp-proxy/                the provider registration's directory, and the record of a
                               sandbox of the retired MCP proxy an earlier launcher made
+    connectors/<project>/     with [mcp_direct], each project's connector (connectors.py):
+                              records/ of its sandboxes, its registration.json that
+                              control reads, its token and settings, its recovery journal
 ```
 
 Delete ``tokens/`` with the launcher stopped to have new tokens made; never delete the

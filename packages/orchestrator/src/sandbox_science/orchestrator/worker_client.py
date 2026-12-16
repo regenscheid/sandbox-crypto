@@ -102,6 +102,7 @@ from sandbox_science.contracts.classifications import (
     ClassificationDrafts,
     ClassificationInForce,
     ClassificationsInForce,
+    DraftRequest,
     DriftAcceptance,
     DriftAccepted,
     ListingReport,
@@ -119,10 +120,15 @@ from sandbox_science.contracts.environment_claims import (
 from sandbox_science.contracts.mcp_traffic import WorkerMcpTraffic
 from sandbox_science.contracts.monitor import MonitorWindow, WorkerMonitor
 from sandbox_science.contracts.permission_requests import (
+    AnsweredBy,
     GrantWithdrawal,
     GrantWithdrawn,
     PermissionConfirmation,
     PermissionConfirmed,
+    PermissionRefusal,
+    PermissionRefused,
+    PermissionSuperseded,
+    PermissionSupersession,
     WorkerPermissionAnswer,
     WorkerPermissionAnswered,
     WorkerPermissionListing,
@@ -600,6 +606,26 @@ class WorkerClient:
             "POST", f"/v1/permission-requests/{seq}/confirm", PermissionConfirmed, asked
         )
 
+    async def supersede_permission_request(
+        self, seq: int, asked: PermissionSupersession
+    ) -> PermissionSuperseded:
+        """Withdraw MCP request ``seq`` for the later request a retry of the same call made
+        under another policy revision (docs/specs/connector-sandboxes.md, CS-37): any
+        client, for its own projects."""
+        return await self._call(
+            "POST", f"/v1/permission-requests/{seq}/supersede", PermissionSuperseded, asked
+        )
+
+    async def refuse_permission_request(
+        self, seq: int, asked: PermissionRefusal
+    ) -> PermissionRefused:
+        """Deny MCP request ``seq``, one call's, for the run that delegated its caller (D99),
+        while nobody has answered it: any client, for its own projects. ``conflict`` when
+        the user answered it first."""
+        return await self._call(
+            "POST", f"/v1/permission-requests/{seq}/refuse", PermissionRefused, asked
+        )
+
     async def report_mcp_listing(self, report: ListingReport) -> ListingReported:
         """Report a listing the agent runtime's direct client read, for the worker to compare
         with the project's pin and record a drift (D98): any client, for its own projects."""
@@ -683,6 +709,19 @@ class WorkerClient:
             max_bytes=MAX_CLASSIFICATION_DRAFTS_BYTES,
         )
         return list(found.root)
+
+    async def make_classification_draft(
+        self, project_id: str, server: str, by: AnsweredBy | None = None
+    ) -> ClassificationDraft:
+        """Have the worker draft the project's server's classification from the latest
+        listing a check of it reported, from its hints alone (MC-32), as ``by`` asked."""
+        return await self._call(
+            "POST",
+            f"/v1/classifications/{_server(server)}/drafts",
+            ClassificationDraft,
+            DraftRequest(project=project_id, source="hints", by=by),
+            max_bytes=MAX_CLASSIFICATION_DRAFTS_BYTES // MAX_DRAFTS,
+        )
 
     async def accept_classification_draft(
         self, server: str, draft: str, acceptance: ClassificationAcceptance

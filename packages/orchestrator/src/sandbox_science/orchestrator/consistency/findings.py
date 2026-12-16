@@ -60,6 +60,9 @@ from .store import (
 Json = dict[str, Any]
 SETTLED: Final = ("fixed", "superseded")
 """The statuses no response or reviewer's re-flag changes; only the user's ``set``."""
+MECHANICAL: Final = ("math", "figure")
+"""The origins, and categories, of the findings a mechanical check makes and decides:
+the math check's (CR-36 to CR-38) and the figure check's (FG-22, CR-38 as amended)."""
 
 _OFF_MATERIAL: Final = frozenset({"title", "status", "links"})
 """The fields of a ledger entry that are not, or not wholly, what a decision rests on."""
@@ -490,7 +493,7 @@ class Findings:
             tries_ended(db, finding, str(queued.get("session") or result["session"]))
             if queued is not None
             and result["status"] in ("open", "stale")
-            and result["category"] not in ("math", "handle_citation")
+            and result["category"] not in (*MECHANICAL, "handle_citation")
             else None
         )
         result["response_generation"] = db.execute(
@@ -501,8 +504,21 @@ class Findings:
         result["source"] = (
             {"kind": "math", "check": result["math_check_id"]}
             if result["origin"] == "math"
+            else {"kind": "figure"}
+            if result["origin"] == "figure"
             else {"kind": "review", "review": result["review_id"]}
         )
+        if result["origin"] == "figure":
+            # The figure it is of, and what the check last saw (FG-22).
+            columns = ("subject_type", "subject_id", "place", "figure", "checked_revision",
+                       "owner_revision", "excluded")  # fmt: skip
+            state = db.execute(
+                f"SELECT {','.join(columns)} FROM figure_finding_state "  # noqa: S608 - fixed names
+                "WHERE finding_id=?",
+                (finding,),
+            ).fetchone()
+            if state:
+                result["source"].update(dict(zip(columns, state, strict=True)))
         if result["origin"] == "math":
             state = db.execute(
                 "SELECT checked_revision,owner_revision,excluded FROM math_finding_state "
@@ -1195,6 +1211,28 @@ class Findings:
         )
         return finding
 
+    def raise_figure(
+        self,
+        db: sqlite3.Connection,
+        project: str,
+        session: str,
+        *,
+        statement: str,
+        anchors: list[Json],
+        dedupe: str,
+    ) -> str:
+        """A new finding of the figure check (FG-22), open, in the caller's change; its
+        ID. No review and no math check made it."""
+        finding = new_id("finding")
+        db.execute(
+            "INSERT INTO review_findings(finding_id,project,session,review_id,severity,"
+            "category,statement,anchors,remedy,status,revision,reflags,dedupe,supersedes,"
+            "created,origin,math_check_id) "
+            "VALUES(?,?,?,NULL,'warn','figure',?,?,NULL,'open',0,0,?,NULL,?,'figure',NULL)",
+            (finding, project, session, statement, dump(anchors), dedupe, self.store.clock()),
+        )
+        return finding
+
     @staticmethod
     def reassess(
         db: sqlite3.Connection,
@@ -1204,9 +1242,10 @@ class Findings:
         statement: str,
         anchors: list[Json],
         remedy: str | None,
-        check: str,
+        check: str | None,
     ) -> None:
-        """Point a math finding at its latest failing check, in the caller's change."""
+        """Point a math or figure finding at its latest failing check, in the caller's
+        change; a figure finding names no math check."""
         db.execute(
             "UPDATE review_findings SET session=?,statement=?,anchors=?,remedy=?,"
             "math_check_id=? WHERE finding_id=?",
@@ -1366,10 +1405,11 @@ class Findings:
             if replay:
                 return replay
             found = self.load(db, project, session, value.finding)
-            if found["origin"] == "math" and agent:
+            if found["origin"] in MECHANICAL and agent:
                 raise DocumentError(
                     POLICY_DENIED,
-                    "patch the math source; its mechanical check confirms fixes without a claim",
+                    f"patch the {found['origin']} source; its mechanical check confirms fixes "
+                    "without a claim",
                 )
             if found["category"] in ADVISORY_CATEGORIES and (value.action == "fix" or agent):
                 raise DocumentError(
@@ -1729,9 +1769,10 @@ class Findings:
                 if target is not None
                 else self.load(db, project, session, value.finding)
             )
-            if found["origin"] == "math":
+            if found["origin"] in MECHANICAL:
                 raise DocumentError(
-                    POLICY_DENIED, "only the mechanical check decides math findings"
+                    POLICY_DENIED,
+                    f"only the mechanical check decides {found['origin']} findings",
                 )
             if found["revision"] != value.expected:
                 raise DocumentError(CONFLICT, "finding changed during the review")
@@ -2234,7 +2275,8 @@ class Findings:
                 for r in db.execute(
                     (
                         "SELECT finding_id FROM review_findings WHERE project=? AND "
-                        "session=? AND status='open' AND at_bound=0 AND category!='math'"
+                        "session=? AND status='open' AND at_bound=0 "
+                        "AND category NOT IN ('math','figure')"
                     ),
                     (project, session),
                 )

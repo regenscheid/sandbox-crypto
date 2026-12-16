@@ -17,7 +17,7 @@ import asyncio
 import dataclasses
 import functools
 import logging
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -37,6 +37,7 @@ from sandbox_science.contracts import (
 from sandbox_science.contracts.child_environments import RetainedFile, is_child_environment
 from sandbox_science.contracts.context import ExecutionAuthority
 from sandbox_science.contracts.logs import log_context
+from sandbox_science.contracts.permission_requests import PermissionRefusal, PermissionSupersession
 from sandbox_science.contracts.recovery import RecoveryFence
 from sandbox_science.contracts.worker import Language
 
@@ -77,7 +78,7 @@ from .continuity.records import Ownership, WorkRecords, authority
 from .continuity.resources import ResourceRequests
 from .continuity.transient import classify
 from .control import ControlError, ControlStore
-from .control.errors import NOT_FOUND
+from .control.errors import CONFLICT, NOT_FOUND, UNAVAILABLE
 from .delegation import prompt as delegated_prompt
 from .delegation.child_inputs import InventoryContent
 from .delegation.environments import (
@@ -97,6 +98,8 @@ from .delegation.tracks import TrackGrant, TrackTools, grant, regrant, stated_ou
 from .documents import DocumentError, DocumentStore, DocumentTool
 from .documents.tool import REQUESTS_TASK, WorkRequests
 from .environment_claim import UNREACHABLE, ClaimLostError, environment_claim
+from .figurecheck import FigureChecker
+from .figurechecks import FigureChecks
 from .file_settings import ProjectFiles
 from .finalization import AttemptCompletion, AttemptFinalizer
 from .finalization import save as save
@@ -392,6 +395,9 @@ class RunRequest:
     work: str | None = None
     """A continuation's durable work identity; set only by explicit recovery."""
     predecessor: str | None = None
+    restates: tuple[str, ...] = ()
+    """For a continuation, the chat messages its ``task`` restates: those its work's first
+    run was started for. Its chat names them, so that the conversation shows each once."""
     resume_source: Literal["operator", "automatic"] | None = None
     """Trusted provenance for a continuation created by Recovery. It distinguishes an
     operator-requested Resume from bounded automatic recovery; ordinary runs leave it unset."""
@@ -419,6 +425,59 @@ class RunRequest:
 
 
 @dataclass(frozen=True)
+class McpOffer:
+    """What a run of one project is offered of the deployment's connectors: the client its
+    requests go through, the servers, and where their tools' classes come from."""
+
+    client: McpClient
+    servers: tuple[str, ...]
+    classes: ToolClassSource | None = None
+    ready: Callable[[], Awaitable[bool]] | None = None
+    """On connector sandboxes, the run's one wait for its project's connector before its
+    servers are listed (docs/specs/connector-sandboxes.md, CS-34)."""
+    available: Callable[[], bool] | None = None
+    """Whether the project's connector is connected now, so that ``mcp_tools`` lists again
+    the servers its absence left unlisted."""
+    supersedes: bool = False
+    """Whether a held call whose retry names a later request has the worker withdraw the one
+    it waited on (CS-37)."""
+
+
+class McpReach(Protocol):
+    """The deployment's connectors as runs of each project get them: one project's on the
+    direct path (``McpAccess``), each project's own on connector sandboxes
+    (``confinement.connector_access.ConnectorAccess``, docs/specs/connector-sandboxes.md)."""
+
+    @property
+    def servers(self) -> tuple[str, ...]:
+        """The deployment's servers, which a brief's narrowing is checked against (DA-6)."""
+        ...
+
+    @property
+    def about(self) -> Mapping[str, str]:
+        """The operator's word on what each server is for, by its name in the index."""
+        ...
+
+    @property
+    def shown(self) -> tuple[str, ...] | None:
+        """The servers whose tools the index lists one by one; ``None`` lists every one."""
+        ...
+
+    def offer(self, project: str) -> McpOffer | None:
+        """What a run of ``project`` gets; None when it gets no connector."""
+        ...
+
+    def withheld(self, project: str) -> dict[str, object] | None:
+        """For a project that gets no connector, what its runs' ``started`` event and
+        record's ``summaries.connectors`` say instead; None for one that gets them."""
+        ...
+
+    def why(self, project: str) -> str:
+        """The operator's log line's reason a run of ``project`` gets no connector."""
+        ...
+
+
+@dataclass(frozen=True)
 class McpAccess:
     """The MCP client the harness calls, and the servers whose tools a run gets (D-08).
 
@@ -438,6 +497,27 @@ class McpAccess:
     classes: ToolClassSource | None = None
     """Where the listed tools' classes come from: the project's classification in force,
     on the trusted side (DA-7); without it, no connector tool has a class."""
+    listed: Callable[[], Collection[str]] | None = None
+    """The servers the runtime's client holds for listings only, awaiting their
+    classification, as its handshake said (MC-31): offered to no run."""
+
+    def _offered(self) -> tuple[str, ...]:
+        held = frozenset(self.listed()) if self.listed is not None else frozenset[str]()
+        return tuple(server for server in self.servers if server not in held)
+
+    def offer(self, project: str) -> McpOffer | None:
+        servers = self._offered() if project == self.project else ()
+        return McpOffer(self.client, servers, self.classes) if servers else None
+
+    def withheld(self, project: str) -> dict[str, object] | None:
+        if project != self.project:
+            return dict(WITHHELD)
+        return None if self._offered() else {"offered": False, "reason": "awaiting_classification"}
+
+    def why(self, project: str) -> str:
+        if project != self.project:
+            return f"the deployment's connectors serve project {self.project}, not {project}"
+        return f"project {project}'s connector servers await their classification"
 
 
 WITHHELD: Final = {"offered": False, "reason": "other_project"}
@@ -450,12 +530,13 @@ NOT_OFFERED_CONNECTORS: Final = {"offered": False, "reason": "none"}
 tools: the deployment has none, or none could be listed."""
 
 
-def withheld(mcp: McpAccess | None, project: str) -> bool:
+def withheld(mcp: McpReach | None, project: str) -> bool:
     """Whether a run of ``project`` gets no connectors although the deployment has them:
-    they serve another project. Its model is told so, and its records say why; a
+    they serve another project, or on connector sandboxes none is named for it or its
+    policy leaves them all out. Its model is told so, and its records say why; a
     deployment without connectors says nothing, as the skills say connectors come only
     when the project configures them."""
-    return mcp is not None and mcp.project != project
+    return mcp is not None and mcp.withheld(project) is not None
 
 
 class RunSink(Protocol):
@@ -769,9 +850,10 @@ class Harness:
         watcher: Role | None = None,
         reviewer: Role | None = None,
         checker: Checker | None = None,
+        figures: FigureChecker | None = None,
         settings: Settings | None = None,
         clock: Clock = SYSTEM_CLOCK,
-        mcp: McpAccess | None = None,
+        mcp: McpReach | None = None,
         delegated: Role | None = None,
         gateway: ModelGateway | None = None,
         vectors: SkillVectors | None = None,
@@ -780,17 +862,23 @@ class Harness:
         prepare_attempt: Callable[[Admitted], AbstractAsyncContextManager[None]] | None = None,
     ) -> None:
         """``checker`` is the configured math checker; without it, math checks report
-        the renderer unavailable. A reviewer and a checker need stores. ``delegated`` is
-        the model delegated runs call (PD-27, PD-28); MAIN's without it. ``gateway``
+        the renderer unavailable. ``figures`` is the configured figure checker, which the
+        harness's figure checks (``self.figures``) use for the run service and for each
+        run's closing; without it, charts are unavailable (FG-20). A reviewer and either
+        checker need stores. ``delegated`` is the model delegated runs call (PD-27,
+        PD-28); MAIN's without it. ``gateway``
         serves the other aliases a brief may choose, and says which it lists (PD-30);
         without it, delegated runs call ``delegated``'s alias only. ``vectors`` makes the
         skills' embeddings in the background, so that runs compare them by meaning too
         once they exist (docs/specs/skills.md, SK-29). ``skills_metadata`` is the alias
         of the import's model pass whose derivations, of this harness's version, runs are
         given (SK-30); without it, none."""
-        if stores is None and (reviewer is not None or checker is not None):
-            raise ValueError("a reviewer and a math checker need the state directory's stores")
+        if stores is None and (reviewer, checker, figures) != (None, None, None):
+            raise ValueError("a reviewer and a checker need the state directory's stores")
         self.client, self.main, self.stores = client, main, stores
+        self.figures = None if stores is None else FigureChecks(stores.documents, figures)
+        """The figure checks of the stores' saved texts, which the run service drains and
+        each run's closing drains for its project (FG-22, CR-37)."""
         self.loop_runner = loop_runner
         self.prepare_attempt = prepare_attempt
         self.vectors = vectors
@@ -1396,8 +1484,9 @@ class Harness:
                 raise
             else:
                 transcript.fail("cleanup")
-        if withheld(self.mcp, admitted.context.project_id):
-            contribute(transcript.summaries, "connectors", dict(WITHHELD))
+        held = self.mcp.withheld(admitted.context.project_id) if self.mcp is not None else None
+        if held is not None:
+            contribute(transcript.summaries, "connectors", held)
         else:
             transcript.summaries.setdefault("connectors", dict(NOT_OFFERED_CONNECTORS))
         return Finished(
@@ -2252,6 +2341,7 @@ class Harness:
             run_id=admitted.run_id,
             task=None if request.queued else request.opening or request.task,
             message_ids=request.message_ids,
+            restates=request.restates,
             prefix=1 + len(request.history) + (0 if request.queued else 1),
             parent=request.parent,
             delegation=request.delegation,
@@ -2259,6 +2349,32 @@ class Harness:
             holder=request.root or request.parent,
             clock=self.clock,
         )
+
+    async def _refuse(self, project: str, request: int) -> None:
+        """Have the worker deny permission request ``request``, a child's call of
+        ``project``, for the parent that withdraws it, while nobody answered it (D99): a
+        conflict, when the user answered it first, is the parent's ``ControlError``."""
+        try:
+            await self.client.refuse_permission_request(
+                request, PermissionRefusal(project_id=project)
+            )
+        except WorkerAPIError as error:
+            if error.kind == "conflict":
+                raise ControlError(
+                    CONFLICT,
+                    f"request {request} no longer waits: {error.message}; the call goes on "
+                    "as it was answered",
+                ) from None
+            raise ControlError(
+                UNAVAILABLE, f"request {request} was not withdrawn: {error.message}"
+            ) from None
+
+    async def _supersede(self, project: str, superseded: int, request: int) -> None:
+        """Have the worker withdraw permission request ``superseded``, which a held call of
+        ``project`` waited on, for ``request``, a later request of the same call under
+        another policy revision (docs/specs/connector-sandboxes.md, CS-37)."""
+        asked = PermissionSupersession(project_id=project, by=request)
+        await self.client.supersede_permission_request(superseded, asked)
 
     def _on_approval(
         self, chat: RunChat | None, admitted: Admitted
@@ -2356,7 +2472,8 @@ class Harness:
         if "jobs" in features:
             bundles.append(caps.jobs(jobs))
         connectors = None
-        if self.mcp is not None and self.mcp.project == context.project_id:
+        offer = self.mcp.offer(context.project_id) if self.mcp is not None else None
+        if self.mcp is not None and offer is not None:
             # Listed at the run's start: a server added later is offered to the next run.
             # The servers the project's user turned off are not offered (narrowing only).
             # A delegated run's calls go through the same client under the same policy,
@@ -2374,9 +2491,12 @@ class Harness:
                 if delegated and stores is not None
                 else None
             )
+            if offer.ready is not None:
+                # Once, before the listings, each of which keeps its own bound (CS-34).
+                await offer.ready()
             connectors = Connectors(
-                self.mcp.client,
-                [server for server in self.mcp.servers if server not in off],
+                offer.client,
+                [server for server in offer.servers if server not in off],
                 session=context.session_id,
                 run=run_name(admitted.started_at, admitted.run_id),
                 reads_only=delegated and admitted.request.target is not None,
@@ -2387,22 +2507,21 @@ class Harness:
                 on_approval=self._on_approval(chat, admitted),
                 # Binary results the runtime's client gets become artifacts (D98).
                 binaries=ArtifactBinaries(self.client, context),
-                classes=self.mcp.classes,
+                classes=offer.classes,
+                on_supersede=functools.partial(self._supersede, context.project_id)
+                if offer.supersedes
+                else None,
+                available=offer.available,
             )
             await connectors.load(taken=HARNESS_TOOL_NAMES)
             if chat is not None and connectors.failed:
                 chat.unavailable = dict(connectors.failed)
         elif self.mcp is not None:
-            # The operator's log names the bound project; the run's records and its model
-            # are told only that the connectors serve another one (WITHHELD, NO_CONNECTORS).
-            _log.info(
-                "run %s: the deployment's connectors serve project %s, not %s: none offered",
-                run_id,
-                self.mcp.project,
-                context.project_id,
-            )
+            # The operator's log says why; the run's records and its model are told only
+            # that the project has no connectors (WITHHELD, NO_CONNECTORS).
+            _log.info("run %s: %s: none offered", run_id, self.mcp.why(context.project_id))
             if chat is not None:
-                chat.connectors = WITHHELD
+                chat.connectors = self.mcp.withheld(context.project_id)
         if delegations is not None:
             # A task brief's narrowing is checked against these (DA-6).
             delegations.connectors = connectors
@@ -2507,7 +2626,21 @@ class Harness:
         bundles.append(caps.files(recorder))
         jobs.recorder = ledger.recorder = recorder
         math_checks = MathController(
-            review_store, context.project_id, context.session_id, run_id, checker=self.checker
+            review_store,
+            context.project_id,
+            context.session_id,
+            run_id,
+            checker=self.checker,
+            # The run's closing checks its project's saved figures and its own chat
+            # messages' (FG-22), as its events keep them.
+            figures=self.figures,
+            events=(
+                None
+                if chat is None
+                else functools.partial(
+                    stores.runs.answers, context.project_id, context.session_id, chat.run
+                )
+            ),
         )
         bundles.append(caps.math(math_checks))
         # The plan tools hold nothing to close: the run's project store is the stores'.
@@ -2577,6 +2710,7 @@ class Harness:
                 chat.arrived if chat is not None and admitted.request.delegation is None else None
             ),
             requests=ChildRequests(stores.projects.control, clock=self.clock),
+            refuse=functools.partial(self._refuse, context.project_id),
             clock=self.clock,
         )
         resources = (

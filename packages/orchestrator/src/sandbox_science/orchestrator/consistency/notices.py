@@ -92,7 +92,7 @@ class FindingNotices:
                 AND t.revision=n.revision
                 WHERE n.project=? AND n.session=?
                 AND n.revision=f.revision AND f.at_bound=0
-                AND f.category NOT IN ('math','handle_citation')
+                AND f.category NOT IN ('math','figure','handle_citation')
                 AND ((f.status IN ('open','stale') AND CASE WHEN json_valid(f.recheck)
                 THEN json_extract(f.recheck,'$.ended.revision') END=n.revision)
                 OR (f.status='open' AND (? IS NULL OR EXISTS(SELECT 1 FROM
@@ -115,7 +115,8 @@ class FindingNotices:
 
     def counts(self, project: str, session: str) -> Json:
         """The session's open review findings by severity (CR-16, CR-21, CR-47), keyed
-        ``severity:open``; math findings and suggestions are counted elsewhere or not."""
+        ``severity:open``; math and figure findings and suggestions are counted elsewhere
+        or not."""
         self.store.scope(project, session)
         if self.store.documents.control.missing:
             return {}
@@ -124,7 +125,8 @@ class FindingNotices:
             rows = db.execute(
                 (
                     "SELECT severity,status,count(*) FROM review_findings WHERE "
-                    "project=? AND session=? AND category NOT IN ('math','handle_citation') "
+                    "project=? AND session=? "
+                    "AND category NOT IN ('math','figure','handle_citation') "
                     "AND status='open' GROUP BY severity,status"
                 ),
                 (project, session),

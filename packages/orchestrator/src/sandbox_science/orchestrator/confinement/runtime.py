@@ -208,12 +208,14 @@ async def serve(settings: RuntimeSettings, *, clock: Clock = SYSTEM_CLOCK) -> No
 
             reader = asyncio.create_task(read())
             scheduling: Scheduling | None = None
+            # The servers held for listings only (MC-31), which control offers no run.
+            listed = settings.mcp.listed if settings.mcp is not None else ()
             try:
                 ready = typed(
                     Ready,
                     await channel.request(
                         Capability.HANDSHAKE,
-                        payload(Hello(image_revision=revision, apis=apis)),
+                        payload(Hello(image_revision=revision, apis=apis, listed=listed)),
                         timeout=30,
                     ),
                 )

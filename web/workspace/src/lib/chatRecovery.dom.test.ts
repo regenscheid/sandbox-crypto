@@ -22,6 +22,8 @@ const status = (active: boolean, resumes: StatusPage['resumes'] = []): StatusPag
   root: 'work-root',
   unfinished: 1,
   active,
+  retry: null,
+  unavailable: null,
   works: [],
   resumes,
   next_work: null,

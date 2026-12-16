@@ -238,6 +238,22 @@ def withdrawn(seq: int, request_seq: int, at: datetime) -> Record:
     return Record(seq, at.isoformat(), DENIAL, payload)
 
 
+def test_a_superseded_request_takes_no_answer_and_names_its_successor() -> None:
+    """CS-37: a request the worker withdrew for a later request of the same call, under
+    another policy revision, says so to an answer, naming the request to answer instead."""
+    approvals = Approvals()
+    payload = withdrawal_payload(1, READ, "superseded by request 7", superseded_by=7)
+    approvals.load([request(1, key=READ), Record(2, NOW.isoformat(), DENIAL, payload)])
+    assert approvals.withdrawn(1)
+    assert approvals.superseded_by(1) == 7
+    with pytest.raises(ValueError, match="superseded by request 7") as refused:
+        prepare_answer(approvals, 1, approve=True, scope="host", hours=1, now=NOW)
+    assert "answer request 7" in str(refused.value)
+    # A withdrawal for a revoked grant names no successor, as before.
+    approvals.load([request(3, key=READ), withdrawn(4, 3, NOW)])
+    assert approvals.superseded_by(3) is None
+
+
 def test_a_withdrawal_ends_a_grants_answer_and_the_next_try_asks_again() -> None:
     approvals = Approvals()
     approvals.load([request(1, key=READ), granted(2, 1, GRANT)])

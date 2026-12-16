@@ -91,6 +91,13 @@ export interface AnswerResult {
   granted: ProjectGrant[];
 }
 
+/** The user who answered (protocol 21), as the workspace's records name them: ``user`` for the operator's login link, ``authentik:<username>`` for a login through Authentik, with the Authentik token's ``sub``, which names the user whatever their username. */
+export interface AnsweredBy {
+  kind: "user";
+  user: string;
+  sub: string | null;
+}
+
 /** The permission requests of one kind recorded within the window, by how they stand now: waiting for an answer, approved, denied, or expired (unanswered past their deadline, or withdrawn by the worker as their operation ended). */
 export interface ApprovalCounts {
   kind: "mcp" | "network" | "packages" | "hold";
@@ -208,6 +215,8 @@ export interface CallRow {
 export interface CanaryRow {
   server: string;
   canary: McpCanary | null;
+  state: "served" | "not_in_policy" | "connector_unavailable" | null;
+  since: string | null;
 }
 
 /** One soft cap of one work and what it has used, cumulative across its attempts. */
@@ -305,6 +314,8 @@ export interface ChatMessage {
   reason: string | null;
   offered: string | null;
   pins: Record<string, JsonValue>[];
+  release: "tree_resume" | "stops_research" | "send_again" | null;
+  root: string | null;
 }
 
 /** How many check-ins a scope recorded and how they went. */
@@ -403,7 +414,7 @@ export interface ClassificationAccepted {
   widening_reasons: Record<string, string[]>;
 }
 
-/** A draft a model wrote for a project's server: the model's text, never in force. */
+/** A draft of a project's server's classification, never in force: a model's text (``source`` ``model``), or one the worker made from a listing's hints (``hints``, protocol 29), with that listing and the user who asked for it. */
 export interface ClassificationDraft {
   draft: string;
   server: string;
@@ -411,6 +422,9 @@ export interface ClassificationDraft {
   model: string | null;
   yaml: string;
   tools: DraftTool[];
+  source: "model" | "hints";
+  listing: DraftSource | null;
+  requested_by: AnsweredBy | null;
 }
 
 /** A configured server's classification in force for a project. */
@@ -560,6 +574,7 @@ export interface CommentRequest {
   state: "queued" | "delivered" | "responded";
   delivered_run: string | null;
   responded_entry: string | null;
+  hold: "held" | "discarded" | null;
 }
 
 export interface CommentRequestAnchorInput {
@@ -662,6 +677,30 @@ export interface CondaPackage {
 export interface ConflictAuthor {
   revision: number;
   author: DocumentAuthor;
+}
+
+/** A connection as an answer shows it: who began what, and who connected it, by name alone (``Actor.shown``). */
+export interface ConnectionShown {
+  state: State;
+  step: Step | null;
+  reason: string | null;
+  host: string | null;
+  discovery: string | null;
+  redirect_uri: string | null;
+  by: string | null;
+  registration: Registration | null;
+  attempt: string | null;
+  refused_client: boolean;
+  scopes: string[];
+  wanted: string[];
+  expires_at: number | null;
+  connected_by: string | null;
+  connected_at: string | null;
+  refreshed_at: string | null;
+  refresh_failure: string | null;
+  revocation: string | null;
+  revoking: number;
+  made_for: string | null;
 }
 
 export interface ConnectorSettings {
@@ -1075,6 +1114,14 @@ export interface DraftListing {
   project: string;
   server: string;
   drafts: ClassificationDraft[];
+}
+
+/** The listing a hints draft was made from (protocol 29): its digest, when the worker took it, whose it was (``check``: the user's check or a canary through the project's connector, never a run's, never the agent runtime's), and the policy revision of the registration of the connector that listed it, which is the one in force when the draft was made. */
+export interface DraftSource {
+  listing: string;
+  reported_at: string;
+  scope: "check";
+  policy: string;
 }
 
 /** A draft's tool beside the one in force. */
@@ -1526,6 +1573,18 @@ export interface HeldCall {
   target: string;
 }
 
+/** A work request addressed to the session's main agent that a run of research work was offered and did not answer before that run ended, or that the user's Stop held as it waited: held for the user, as a held chat message is (RS-6b, RS-12; the owner's decision of 2026-12-15). ``release`` says what sends it again, as ``ChatMessage.release`` does; none for one a response consumed, which reconciliation delivers. */
+export interface HeldRequest {
+  request_id: string;
+  thread_id: string;
+  document_id: string;
+  text: string;
+  created_at: number;
+  reason: string;
+  release: "tree_resume" | "stops_research" | "send_again" | null;
+  root: string | null;
+}
+
 export interface HistoryChunk {
   collection: string;
   offset: number;
@@ -1831,12 +1890,219 @@ export interface LockfileSelection {
   lockfile: LockfileRef | null;
 }
 
+/** What approves a server left out, as control's status says it (MC-16): the policy entry, the revision it was compared with and the operator's command; or the change for the ceiling, the slots and a provider. The operator's to copy and run. */
+export interface ManagedApproval {
+  entry: Record<string, JsonValue> | null;
+  compared: string | null;
+  command: string | null;
+}
+
+/** A server assigned to a connector project. */
+export interface ManagedAssignment {
+  project: string;
+  meta: ManagedMeta;
+  control: ManagedControlState | null;
+}
+
+export interface ManagedBehind {
+  about: string;
+  index: boolean;
+}
+
+/** A record a write made or changed. */
+export interface ManagedChange {
+  kind: string;
+  name: string;
+  meta: ManagedMeta;
+  note: string | null;
+}
+
+export interface ManagedConnector {
+  connected: boolean;
+  since: string | null;
+}
+
+/** A server's state for a project as control's status gives it (CS-20, MC-15). */
+export interface ManagedControlState {
+  state: "served" | "not_in_policy" | "connector_unavailable";
+  reason: string | null;
+  since: string | null;
+  approval: ManagedApproval | null;
+}
+
+/** A server's credential: its key names and state, never a value (MC-22). */
+export interface ManagedCredential {
+  meta: ManagedMeta;
+  keys: string[];
+  state: string;
+  set_by: string | null;
+  set_at: string | null;
+  applied_at: string | null;
+  inherited: boolean;
+  provider: string | null;
+  provider_revision: string | null;
+  reason: string | null;
+  sealed_to: string | null;
+}
+
+/** One change, refusal or apply (MC-43), and whether undo reverses it (MC-44). */
+export interface ManagedEvent {
+  event: number;
+  at: string;
+  actor: string;
+  way: string;
+  operation: string;
+  kind: string | null;
+  name: string;
+  before: number;
+  after: number;
+  outcome: "done" | "refused";
+  detail: Record<string, JsonValue>;
+  undo: boolean;
+}
+
+export interface ManagedEvents {
+  events: ManagedEvent[];
+  next_before: number | null;
+}
+
+/** A fetch of a source (MC-38): asked, running, awaiting its host, done or failed. */
+export interface ManagedFetch {
+  fetch: number;
+  ref: string | null;
+  state: "asked" | "running" | "awaiting_source_host" | "done" | "failed";
+  commit: string | null;
+  import_id: number | null;
+  asked_by: string;
+  asked: string;
+  changed: string;
+  detail: Record<string, JsonValue>;
+}
+
+/** A record's revision, owner, status and state, as the records alone tell it. */
+export interface ManagedMeta {
+  revision: number;
+  owner: string;
+  status: "active" | "disabled" | "removed";
+  state: string;
+  detached_from: string | null;
+  changed: string;
+  applied: string | null;
+}
+
+/** ``GET /api/v0/managed``: the managed records as the pages show them. */
+export interface ManagedOverview {
+  observed_at: string;
+  admin_group: string | null;
+  app_credentials: boolean;
+  sealing_key: boolean;
+  servers: ManagedServer[];
+  projects: ManagedProject[];
+  sources: ManagedSource[];
+  invalid: string[];
+  removed: Record<string, Record<string, number>>;
+  pass_tokens: number;
+  pass_cost: number | null;
+  max: number | null;
+  source_schemes: ("https" | "ssh")[];
+  status_at: string | null;
+  status_unavailable: string | null;
+}
+
+export interface ManagedPin {
+  project: string;
+  import_id: number;
+  revision: string;
+  pinned: number;
+  owner: string;
+}
+
+/** A pin or an unpin: the revision, and the skills added, removed and changed. */
+export interface ManagedPinChange {
+  project: string;
+  source: string;
+  revision: string;
+  import_id: number;
+  changes: Record<string, JsonValue> | null;
+}
+
+/** A project of the deployment, and whether it gets a connector sandbox (MC-27). */
+export interface ManagedProject {
+  project: string;
+  known: boolean;
+  connector_project: ManagedMeta | null;
+  open_sessions: number;
+  connector: ManagedConnector | null;
+}
+
+/** A fetched revision of a source: an import, which a project may pin, with where it was fetched from. */
+export interface ManagedRevision {
+  import_id: number;
+  commit: string | null;
+  archive_sha256: string | null;
+  created: string;
+  skills: number;
+  license: Record<string, JsonValue> | null;
+  origin: string;
+  ref: string | null;
+  other_origin: boolean;
+}
+
+/** A server of the deployment (MC-1, MC-24), with its credential and assignments. */
+export interface ManagedServer {
+  name: string;
+  meta: ManagedMeta;
+  url: string | null;
+  host: string | null;
+  mcp_revision: string;
+  auth: "headers" | "bearer" | "oauth" | "none";
+  headers: Record<string, string>;
+  scheme: string | null;
+  scopes: string[];
+  provider: string;
+  adopted: boolean;
+  about: string;
+  index: boolean;
+  behind: Record<string, ManagedBehind>;
+  credential: ManagedCredential | null;
+  assignments: ManagedAssignment[];
+}
+
+/** A skill-pack source (MC-34), its fetches, fetched revisions and pins. */
+export interface ManagedSource {
+  name: string;
+  meta: ManagedMeta;
+  kind: "git" | "archive";
+  origin: string;
+  host: string | null;
+  ref: string | null;
+  path: string | null;
+  model_pass: boolean;
+  fetches: ManagedFetch[];
+  revisions: ManagedRevision[];
+  pins: ManagedPin[];
+}
+
 /** The newest scheduled canary of a service: a bounded listing from the trusted side, not a tool call, and not the user's own check. */
 export interface McpCanary {
   at: string;
   status: "listed" | "unavailable" | "denied" | "timeout";
   tool_count: number | null;
   elapsed_ms: number;
+}
+
+/** The project's connector as control's status says it: whether one is connected and current, since when it is, or since when none has been, and the superseded connections that still drain. */
+export interface McpConnector {
+  connected: boolean;
+  since: string | null;
+  draining: McpDraining[];
+  more_draining: number;
+}
+
+/** A superseded connection of the project's connector, still in use. */
+export interface McpDraining {
+  since: string;
+  requests: number;
 }
 
 export interface McpInventory {
@@ -1847,7 +2113,10 @@ export interface McpInventory {
   skipped_runs: number;
   observation_scope: string;
   checks: boolean;
-  elsewhere: boolean;
+  path: "connectors" | "direct" | "none" | "unknown";
+  connector: McpConnector | null;
+  status_at: string | null;
+  status_unavailable: string | null;
 }
 
 /** The newest listing found in the bounded sample, not its present state. */
@@ -1867,6 +2136,10 @@ export interface McpServiceView {
   listing_state: "reported" | "none" | "unavailable";
   availability: AvailabilityCheck | null;
   canary: McpCanary | null;
+  state: "served" | "not_in_policy" | "connector_unavailable" | null;
+  since: string | null;
+  reason: string | null;
+  unlisted: boolean;
 }
 
 /** A project's memory as the Memory page shows it: the accepted entries in order. */
@@ -1969,6 +2242,7 @@ export interface MessageListing {
   run: RunLease | null;
   service: boolean;
   environment: EnvironmentState | null;
+  requests: HeldRequest[];
 }
 
 /** What the project's model calls cost, in the gateway's currency (LiteLLM's is USD): as the gateway reported it, or priced from its model information when it reported none (lab 43, B2); null where neither gave a cost. Calls without one count for nothing here: nothing is estimated. */
@@ -2313,6 +2587,7 @@ export interface ProjectMonitor {
   spend: MonitorSpend;
   model_cost: ModelCost;
   canaries: CanaryRow[];
+  canaries_unavailable: string | null;
   network_drops: string;
 }
 
@@ -2544,6 +2819,22 @@ export interface Refusal {
   cost_source: "gateway" | "model_info" | null;
 }
 
+/** What discovery found of a server and the client it registered (MC-53): never a secret. ``secret`` names the registration whose sealed client secret control keeps, for a confidential client. */
+export interface Registration {
+  issuer: string;
+  authorization_endpoint: string;
+  token_endpoint: string;
+  revocation_endpoint: string | null;
+  resource: string;
+  scopes: string[];
+  supported: string[] | null;
+  iss_required: boolean;
+  auth_method: "none" | "client_secret_basic" | "client_secret_post";
+  client_id: string;
+  redirect_uri: string;
+  secret: string | null;
+}
+
 export interface RemovedBlock {
   id: string;
   kind: string;
@@ -2640,6 +2931,14 @@ export interface ResumeStatus {
   status: string;
   reason: string | null;
   created: number;
+}
+
+/** An automatic retry the root waits for (D100): the tree's transient ``cause``, the automatic ``attempts`` made in this episode, at most ``max_attempts``, and the earliest time the next may be queued (``at``, seconds since the epoch). */
+export interface RetryStatus {
+  cause: string;
+  attempts: number;
+  max_attempts: number;
+  at: number;
 }
 
 export interface RevisionInfo {
@@ -2823,6 +3122,14 @@ export interface SessionLine {
   waiting: number;
 }
 
+/** What the user's Stop of a session's research did: the run it cancelled, if one held the session, and how many queued Resumes it blocked, unfinished works it stopped and queued inputs it held. */
+export interface SessionStop {
+  cancelled: string | null;
+  resumes: number;
+  stopped: number;
+  held: number;
+}
+
 export interface SessionUsageView {
   project: string;
   session: string;
@@ -2844,6 +3151,22 @@ export interface SessionView {
   dedicated: boolean;
   opened_at: string;
   closed_at: string | null;
+}
+
+/** A held work request the user sent again (``resend``) or discarded. */
+export interface SettledRequest {
+  request_id: string;
+  action: "resend" | "discard";
+}
+
+/** A connection as the routes and the CLI answer it: never a secret or a URL with a state in it. */
+export interface Shown {
+  server: string;
+  revision: number;
+  changed: string;
+  connection: ConnectionShown;
+  attempt: Record<string, unknown> | null;
+  revocation_endpoint: string | null;
 }
 
 /** An import of a pack: where it came from, and its report. */
@@ -2943,10 +3266,14 @@ export interface Standing {
   by: string | null;
 }
 
+export type State = "awaiting_connection" | "connecting" | "connected" | "scope_needed" | "reconnect_needed";
+
 export interface StatusPage {
   root: string | null;
   unfinished: number;
   active: boolean;
+  retry: RetryStatus | null;
+  unavailable: string | null;
   works: Work[];
   resumes: ResumeStatus[];
   next_work: string | null;
@@ -2954,6 +3281,8 @@ export interface StatusPage {
   pending_kernel_restore_work: string | null;
   pending_kernel_restore_identity: string | null;
 }
+
+export type Step = "discovering" | "awaiting_auth_hosts" | "ready" | "signing_in" | "exchanging" | "disconnecting";
 
 export interface TimelineAnswer {
   ordinal: number;

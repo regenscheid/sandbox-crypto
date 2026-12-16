@@ -7,8 +7,8 @@ validates runtime-selected admissions, and owns cancellation/final cleanup.
 Research code executes through scoped worker capabilities.
 
 Fresh chat and unoffered annotations can start new work within current budgets.
-Original offered input stays attached to unfinished work: neither restart nor a
-retry delay permits fresh paid replay. Explicit Resume reconciles the selected
+Original offered input stays attached to unfinished work: neither restart, a retry
+delay nor fresh chat permits fresh paid replay. Explicit Resume reconciles the selected
 work tree and reuses its original grants and effect identities.
 
 A research_state context stop retains a consolidation hold. Fresh input can ask
@@ -34,13 +34,14 @@ from pydantic import JsonValue
 from sandbox_science.contracts import SYSTEM_CLOCK, Clock
 
 from .aio import owned, threaded
-from .chat import SOURCE, salvage_of, session_lease
+from .chat import SOURCE, outage_of, salvage_of, session_lease
 from .context.folding import FoldLifecycle
 from .context.history import Archive, Folder
 from .context.history.markers import Decided, current_decisions
 from .context.history.receipts import Receipts
 from .continuity.auto_continuation import AutoContinuation
 from .continuity.auto_recovery import AutoRecovery, interruption, mark_transient
+from .continuity.outage import UNAVAILABLE, unavailable_of
 from .continuity.records import WorkRecords
 from .continuity.recovery import Recovery
 from .continuity.transient import Transient
@@ -49,7 +50,6 @@ from .control.errors import BUSY, LAPSED
 from .delegation.records import DelegationRecords
 from .documents.annotations import Annotations
 from .documents.tool import REQUESTS_TASK, WorkRequests
-from .figurecheck import FigureChecker
 from .figurechecks import FigureChecks
 from .harness import Harness, RunRequest, admit, save
 from .hooks import TurnHook
@@ -58,7 +58,7 @@ from .looks import LOOK_FAILING_MAX, LOOK_RETRY, LOOK_RETRY_MAX, Looks
 from .model import GATEWAY_BUDGET
 from .projects import ProjectError, run_name
 from .questions import INTERRUPTED, Questions
-from .runstate import RunState, head_and_tail
+from .runstate import RESEARCH_STATE, RunState, head_and_tail
 from .tools import ToolOutcome
 
 _log = logging.getLogger(__name__)
@@ -73,8 +73,6 @@ MAX_WAIT: Final = 900.0
 """The longest wait between a session's failing runs."""
 MAX_FAILURES: Final = 5
 """Failed runs in a row after which a session's messages are held."""
-RESEARCH_STATE: Final = "research_state"
-"""Why a session's messages are held when its decisions do not fit its view (CM-45)."""
 
 
 class LogSink:
@@ -116,7 +114,6 @@ class RunService:
         poll: float = POLL_SECONDS,
         retry: float = RETRY_SECONDS,
         clock: Clock = SYSTEM_CLOCK,
-        figures: FigureChecker | None = None,
         look_retry: float = LOOK_RETRY,
         look_retry_max: float = LOOK_RETRY_MAX,
         failing_max: float = LOOK_FAILING_MAX,
@@ -154,7 +151,10 @@ class RunService:
             harness.stores.projects.control, harness.stores.documents, self.runs
         )
         self.ledger = Ledger(harness.stores.documents)
-        self.figures = FigureChecks(harness.stores.documents, figures)
+        assert harness.figures is not None  # noqa: S101 - a harness with stores has them
+        self.figures: FigureChecks = harness.figures
+        """The harness's figure checks, with its figure checker, which the service drains
+        at each look and the runs' closings drain for their projects (FG-22)."""
         self.local_branches: set[asyncio.Task[bool]] = set()
         self.checking: asyncio.Task[int] | None = None
         """The figure checks running, which the next look does not start again."""
@@ -168,7 +168,8 @@ class RunService:
         the service ends for a loss (``lost``), even once a look let go of its task."""
         self.marks: dict[tuple[str, str], tuple[tuple[int, int], tuple[Decided, ...]]] = {}
         """When each session's messages were held for its research state: the ledger's
-        mark, and the session's current decisions, whose change queues them again."""
+        mark, and the session's current decisions, whose change queues again those that
+        no research work was offered (``RunState.lift``)."""
 
     async def serve(self) -> None:
         """Run until cancelled. The runs in progress then end ``interrupted``.
@@ -327,6 +328,7 @@ class RunService:
             await self.auto_recovery_tick()
             await self.auto_continuation_tick()
             await self.cost_notice_tick()
+            await self.consumed_tick()
 
     async def auto_recovery_tick(self) -> None:
         """Offer bounded transient-failure recovery (D100); dispatch keeps its normal gates."""
@@ -342,6 +344,15 @@ class RunService:
                     session,
                     request,
                 )
+
+    async def consumed_tick(self) -> None:
+        """Deliver held input a model response consumed (RS-9), in a session with nothing
+        queued, whose next look would have done it: the chat reads such input as answered,
+        and never writes to deliver it."""
+        for project, session in await threaded(self.runs.consumed_held):
+            await threaded(self.runs.reconcile_inputs, project, session)
+        for project, session in await threaded(self.annotations.consumed):
+            await threaded(self.annotations.reconcile_receipts, project, session)
 
     async def cost_notice_tick(self) -> None:
         """Record each project's newly crossed cost notice (D102); a notice stops nothing."""
@@ -364,7 +375,15 @@ class RunService:
                 _log.info("session %s queued plan continuation %s", session, message)
 
     async def waiting_work(self) -> tuple[tuple[str, str], ...]:
-        """Enumerate eligible work without admitting or starting an agent loop."""
+        """Enumerate eligible work without admitting or starting an agent loop. A session
+        whose research waits for the model service starts no fresh run: what the user
+        writes meanwhile waits for the Resume that continues that research, whose
+        continuation answers it with the rest, oldest first (D100)."""
+        # A request the user sent again starts a run by itself, as a new one does, whatever
+        # an earlier run's end held of it here.
+        released = await threaded(self.annotations.released)
+        for held in self.held.values():
+            held.difference_update(released)
         waiting = set(await threaded(self.runs.waiting))
         for project, session, request in await threaded(self.annotations.waiting):
             if request not in self.held.get((project, session), ()):
@@ -380,9 +399,13 @@ class RunService:
         )
         now = self.clock.monotonic()
         return tuple(
-            key
-            for key in sorted(waiting & eligible)
-            if key not in self.active and self.waiting_until.get(key, now) <= now
+            [
+                key
+                for key in sorted(waiting & eligible)
+                if key not in self.active
+                and self.waiting_until.get(key, now) <= now
+                and not await threaded(self.runs.waits_for_model, *key)
+            ]
         )
 
     async def waiting_resumes(self) -> tuple[tuple[str, str, str], ...]:
@@ -523,6 +546,7 @@ class RunService:
                 "failure": record.failure,
                 "final_text": head_and_tail(record.final_text),
                 "record": run,
+                **outage_of(record),
                 **salvage_of(record),
             }
         else:
@@ -656,11 +680,10 @@ class RunService:
             return
         self.marks.pop(key, None)
         self.held.pop(key, None)
-        # The changed prerequisite no longer calls for consolidation. Original
-        # durable work still needs explicit Resume and is re-held by reconciliation.
-        count = await threaded(
-            self.runs.resume, project, session, reason=RESEARCH_STATE, clear_reason=True
-        )
+        # The changed prerequisite no longer calls for consolidation: what no research work
+        # was offered is queued again. What durable work was offered, unfinished or
+        # stopped, still waits for the user, held for that work alone.
+        count = await threaded(self.runs.lift, project, session, RESEARCH_STATE)
         _log.info("session %s: %d messages queued again for its research state", session, count)
 
     def _decided(self, project: str, session: str) -> tuple[Decided, ...]:
@@ -741,6 +764,19 @@ class RunService:
                 projects=stores.projects,
                 error=sink.error,
             )
+            if (said := unavailable_of(finished.transcript.summaries)) is not None:
+                # The model service cannot be reached: nothing retries it, neither this
+                # service's backoff nor automatic recovery, and what the run was offered
+                # waits, once, for the user's Resume (D100, the owner's decision of
+                # 2026-12-15).
+                _log.warning(
+                    "the model service is unavailable; session %s waits for Resume: %s",
+                    session,
+                    said,
+                )
+                offered = await threaded(runs.offered_to, project, session, name)
+                await threaded(runs.hold, project, session, offered, UNAVAILABLE)
+                self._hold(project, session, active.request_ids)
             if finished.transcript.stopped == GATEWAY_BUDGET:
                 # Every call fails the same way until the gateway's budget is raised or
                 # resets: what waits for the session waits that long (RS-6d).

@@ -90,6 +90,9 @@ from . import (
     jobs,
     kernels,
     ledger,
+    managed,
+    managed_connections,
+    managed_credentials,
     mcp_services,
     mcp_traffic,
     memory,
@@ -126,7 +129,7 @@ from .mathrepair import (
 )
 from .mcp_metadata import AvailabilityClient
 from .preview import Preview
-from .proxy import Exposure, ForwardedHeaderError
+from .proxy import EXPOSURE, Exposure, ForwardedHeaderError
 
 _log = logging.getLogger(__name__)
 
@@ -372,6 +375,7 @@ def create_app(
     timeouts: Timeouts = TIMEOUTS,
     preview: Preview | None = None,
     skills_metadata: str | None = None,
+    source_schemes: tuple[str, ...] = managed.SCHEMES,
     mcp_project: str | None = None,
     mcp_inventory: tuple[mcp_services.ServiceConfig, ...] = (),
     mcp_checks: AvailabilityClient | None = None,
@@ -391,18 +395,28 @@ def create_app(
     application closes ``job_worker``. With ``preview``, it lists published artifacts with
     links that open a PDF in the viewer on the preview origin, and may frame that origin.
     With ``skills_metadata``, the alias of the import's pass, the skills page shows what
-    that pass derived, as runs are given it. ``exposure`` names a public origin and the
+    that pass derived, as runs are given it. ``source_schemes`` are the origins this
+    deployment's fetch owner fetches managed skill sources from (``https``, ``ssh``), which
+    the Connectors & skills page names hosts by. ``exposure`` names a public origin and the
     proxies trusted to forward the scheme and host (proxy.py); without it a request is seen
     as it arrives. ``mcp_classifications`` reads and accepts the configured services'
-    classifications, and ``mcp_listings`` reads the listings the agent runtime reported;
-    without them, ``job_worker`` does when its client has those routes. ``mcp_checks``
-    asks the control service for the user's availability check of a service.
+    classifications, and ``mcp_listings`` reads the listings the projects' clients reported;
+    without them, ``job_worker`` does when its client has those routes. ``mcp_inventory``
+    is the deployment's MCP services; ``mcp_project`` names the direct path's one project,
+    whose runs alone get them, and without it ``mcp_checks`` reads control's status, which
+    names each project's (connector sandboxes, mcp_services.py). ``mcp_checks`` also asks
+    the control service for the user's availability check of a project's service.
     ``forward_auth`` believes Authentik's forward-auth token and opens sessions from it
     (forward_auth.py); without it only the login link does."""
     if not store.readonly:
         raise ValueError("the workspace's project store must be read-only")
-    if mcp_inventory and mcp_project is None:
-        raise ValueError("MCP inventory needs an explicit project scope")
+    if not source_schemes or not set(source_schemes) <= set(managed.SCHEMES):
+        raise ValueError("a fetch owner fetches from https or SSH origins")
+    if mcp_inventory and mcp_project is None and mcp_checks is None:
+        raise ValueError(
+            "MCP services need the direct path's project, or control's status to name each "
+            "project's"
+        )
     if document_store is not None and not document_store.readonly:
         raise ValueError("the workspace's document_store must be read-only")
     sessions = Sessions(login_token)
@@ -597,10 +611,12 @@ def create_app(
 
     app = web.Application(middlewares=[guard], client_max_size=64 * 1024)
     app[SESSIONS] = sessions
+    app[EXPOSURE] = reached
     if forward_auth is not None and forward_auth.settings.admin_group is not None:
         app[ADMIN_GROUP] = forward_auth.settings.admin_group
     if skills_metadata is not None:
         app[skills.METADATA] = skills_metadata
+    app[managed.SOURCE_SCHEMES] = cast(tuple[managed.Scheme, ...], tuple(source_schemes))
     listings = mcp_listings
     if listings is None and callable(getattr(job_worker, "mcp_listings", None)):
         listings = cast(mcp_services.ListingSource, job_worker)
@@ -641,6 +657,9 @@ def create_app(
         context_inspector,
         skills,
         mcp_services,
+        managed_credentials,
+        managed,
+        managed_connections,
         classifications,
         monitor,
         mcp_traffic,

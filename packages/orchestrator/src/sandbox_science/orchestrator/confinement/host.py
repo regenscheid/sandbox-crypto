@@ -72,6 +72,7 @@ from sandbox_science.orchestrator.wraps import STREAK
 
 from .binaries import CallBinaries
 from .connector_calls import failure
+from .connector_hub import RELAY_SECONDS, UNSENT, ConnectorHub
 from .listings import WorkerListings, report
 from .models import CallbackModel
 from .requests import confirm
@@ -110,9 +111,11 @@ from .wire import (
 )
 
 _log = logging.getLogger(__name__)
-RELAY_SECONDS = 1800.0
-"""How long the host waits for the runtime's answer to one relayed MCP request: a call's
-own bound (``CALL_SECONDS``) and the publication of its binary results."""
+CONNECTOR_CALLBACKS: Final = frozenset(
+    {Capability.CONFIRM_REQUEST, Capability.PUBLISH_MCP_BINARY, Capability.REPORT_MCP_LISTING}
+)
+"""The callbacks of an MCP request's client: the runtime's on the direct path, a
+connector's on connector sandboxes (docs/specs/connector-sandboxes.md, CS-12)."""
 RUNTIME_SUMMARIES: Final = frozenset(
     {"length", "empty_answers", "runaway", "model_fallback", "failure", "refusal", "budget",
      "memory"}
@@ -254,9 +257,15 @@ class Prepared:
         log: MessageLog,
         folds: Folds | None,
         on_tool: Callable[[str, str, ToolOutcome], Awaitable[None]] | None,
+        *,
+        relayed: bool = False,
     ) -> None:
         self.given, self.toolbox, self.hooks = given, toolbox, tuple(hooks)
         self.owner = owner
+        self.relayed = relayed
+        """Whether its connector calls go out through control's hub, which says when the
+        frame of each of their requests is written (``sending``): such a call has begun only
+        from then (docs/specs/connector-sandboxes.md, CS-34)."""
         self.model_profiles = dict(PROFILES.get() or {})
         self.log, self.folds, self.on_tool = log, folds, on_tool
         self.leases: dict[int, AbstractAsyncContextManager[None]] = {}
@@ -316,6 +325,14 @@ class Prepared:
         until the Stop's cancel ends the runtime's loop."""
         self.gating: asyncio.Task[Any] | None = None
         """The tool call waiting at the job notices' gate, which has had no effect yet."""
+        self.unsent: asyncio.Task[Any] | None = None
+        """The connector call relayed through control's hub that has nothing at its project's
+        connector now: its request waits for the connector or a slot of it, or the call,
+        held for the user's answer, waits between its tries. It owns no effect, so its
+        runtime's loss ends it (``interrupt``), as it ends a call at the job notices' gate."""
+        self._unbegun: str | None = None
+        """The operation of the connector call in progress through the hub that no frame of
+        its has carried yet: it has not begun (``sending``)."""
         self._close_task: asyncio.Task[None] | None = None
 
     @property
@@ -329,6 +346,27 @@ class Prepared:
         """Whether the run's Stop came (``abandon``): no call of its loop starts after it,
         a tool's or a model's."""
         return self._abandoned
+
+    @property
+    def closing(self) -> bool:
+        """Whether the attempt closes (``close``): its loop ended, its Stop came or its
+        runtime went, and no new request of its goes out to a connector."""
+        return self._closing
+
+    def sending(self) -> None:
+        """Control's hub writes the frame of one of the attempt's ``tools/call`` requests
+        now (``RelayTarget.sending``): from here on the connector call in progress may have
+        begun (``loop.close_stopped``), and has something at its connector (``unsent``).
+        Nothing awaits between this and the write."""
+        if self._unbegun is not None and self.shadow is not None:
+            self.shadow.dispatched.add(self._unbegun)
+        self._unbegun = None
+        self.unsent = None
+
+    def _through_hub(self, call: ToolCall) -> bool:
+        """Whether ``call`` is a connector call this attempt relays through control's hub."""
+        connectors = self.toolbox.connectors
+        return self.relayed and connectors is not None and call.name in connectors.tools
 
     def _notified(self, notices: Sequence[Notice]) -> None:
         """The toolbox loads the tool groups the notices entering the conversation make
@@ -447,14 +485,22 @@ class Prepared:
                         "conflict", "tool dispatch has no matching unexecuted intent"
                     )
                 self.tool_notices = []
-                if self.shadow is not None:
+                if self.shadow is not None and self._through_hub(request.call):
+                    # It has begun once the hub writes its request's frame (``sending``):
+                    # till then nothing of it is at its connector.
+                    self._unbegun = request.operation
+                elif self.shadow is not None:
                     # From here on the call may have begun: what its stopped result says
                     # (``loop.close_stopped``); nothing awaits between this and the call.
                     self.shadow.dispatched.add(request.operation)
-                # Original authority, offered tools and trusted gates come from preparation.
-                outcome = await self.toolbox.call(
-                    request.call, request.operation, model=request.model, gates=self._gates()
-                )
+                try:
+                    # Original authority, offered tools and trusted gates come from
+                    # preparation.
+                    outcome = await self.toolbox.call(
+                        request.call, request.operation, model=request.model, gates=self._gates()
+                    )
+                finally:
+                    self._unbegun = self.unsent = None
                 self.tool, self.tool_call = outcome, request
                 return payload(
                     ToolReply(outcome=remote_outcome(outcome), toolbox=toolbox_given(self.toolbox))
@@ -623,10 +669,11 @@ class Prepared:
                 raise TransportError("denied", "capability is not available on an attempt")
             return None
 
-    async def publish(self, value: JsonValue) -> JsonValue:
+    async def publish(self, value: JsonValue, *, source: str = "runtime") -> JsonValue:
         """``publish_mcp_binary``: one binary item of the connector call the host is relaying
-        to the runtime (D98). Outside the attempt's lock, which that call's ``tool`` holds
-        while the runtime answers it; the host's index names its tool's server."""
+        to the runtime (D98), or to its project's connector (``source`` ``connector``).
+        Outside the attempt's lock, which that call's ``tool`` holds while the runtime
+        answers it; the host's index names its tool's server."""
         with authority(self.owner):
             if not isinstance(self.log, RunArchive):
                 raise TransportError("internal", "missing canonical attempt archive")
@@ -634,7 +681,9 @@ class Prepared:
                 check_owner(tx.sql, self.owner)
             if self._closing:
                 raise TransportError("denied", "attempt capability is closing")
-            return await self.binaries.publish(value, self.relaying, self.toolbox.connectors)
+            return await self.binaries.publish(
+                value, self.relaying, self.toolbox.connectors, source=source
+            )
 
     async def append(self, request: LogAppend) -> JsonValue:
         if self.shadow is None:
@@ -840,14 +889,17 @@ class Prepared:
     def interrupt(self) -> None:
         """End a call that only waits (``PASSIVE``), one still waiting at the job notices'
         gate, which has had no effect yet, the job notices' own wait for their notices at
-        a point or a closing, or a wait for children (``wait_delegations``, or the
-        delegations' closing or finishing): as the run stops or its runtime goes, nothing
-        waits for its result. None owns an effect that must finish: what a job wait
+        a point or a closing, a wait for children (``wait_delegations``, or the
+        delegations' closing or finishing), or a connector call that has nothing at its
+        connector (``unsent``): one whose request waits for the connector or a slot of it,
+        which was not sent, or one held for the user's answer between its tries, whose
+        request the policy middleware held unmade. As the run stops or its runtime goes,
+        nothing waits for its result. None owns an effect that must finish: what a job wait
         records is the artifact publisher's own work, which goes on, a watcher's call keeps
         its reservation, and the children are their delegation lease's, whose exit stops
         them. Otherwise such a call holds the attempt's lock, and the run's end, for as long
-        as its wait lasts."""
-        for waiting in (self._passive_wait, self.gating):
+        as its wait lasts: a held call's, up to ``MAX_APPROVAL_WAIT``."""
+        for waiting in {self._passive_wait, self.gating, self.unsent}:  # each task once
             if waiting is not None:
                 waiting.cancel()
 
@@ -952,6 +1004,7 @@ class HostLoops:
         requests: RequestCheck | None = None,
         listings: WorkerListings | None = None,
         mcp_servers: Sequence[str] = (),
+        hub: ConnectorHub | None = None,
         reply_seconds: float = REPLY_SECONDS,
     ) -> None:
         """``run_share`` is the part of a configured project cost limit one run may use;
@@ -959,13 +1012,17 @@ class HostLoops:
         (``confirm_request``, D98), for the attempt's project only; ``mcp_servers`` are
         the direct path's servers, whose listings an attempt being prepared may report;
         ``reply_seconds``, by the channel's clock, bounds the wait for a stopped attempt's
-        terminal reply once the runtime said its loop had ended."""
+        terminal reply once the runtime said its loop had ended. With ``hub``, the
+        attempts' MCP requests go to their projects' connector sandboxes instead of the
+        runtime, whose channel then carries no connector callback
+        (docs/specs/connector-sandboxes.md, CS-12)."""
         self.channel, self.projects = channel, projects
         self.reply_seconds = reply_seconds
         self.requests = requests
         self.listings = listings
         """Forwards the listings an attempt's direct client reports to the worker (D98)."""
         self.mcp_servers = tuple(mcp_servers)
+        self.hub = hub
         self.control, self.model_roles = control, model_roles or {}
         self.run_share = run_share
         self.attempts: dict[str, Prepared] = {}
@@ -990,6 +1047,9 @@ class HostLoops:
             self.tokens.pop(key, None)
             self.owners.pop(identity, None)
             self.profiles.pop(identity, None)
+            if self.hub is not None:
+                # Its relays end with it: no connector's callback names them again.
+                self.hub.release(identity)
 
     def model_capability(self) -> str:
         owner = CURRENT.get()
@@ -999,6 +1059,10 @@ class HostLoops:
         return self.tokens[key]
 
     async def capability(self, kind: Capability, value: JsonValue) -> JsonValue:
+        if self.hub is not None and kind in CONNECTOR_CALLBACKS:
+            # The runtime makes no MCP request on connector sandboxes: these are a
+            # connector's, on its own channel, whatever they name (CS-12).
+            raise TransportError("denied", "connector callbacks come from connectors")
         # Only the connection's random opaque IDs select an existing authority object.
         identity = typed(
             Attempt, {"attempt": value.get("attempt") if isinstance(value, dict) else None}
@@ -1119,6 +1183,7 @@ class HostLoops:
                         typed(ListingReportRequest, value),
                         project=owner.project,
                         servers=self.mcp_servers,
+                        reporter="runtime",
                         session=owner.session,
                         run=owner.run,
                     )
@@ -1148,6 +1213,7 @@ class HostLoops:
                     typed(ListingReportRequest, value),
                     project=owner.project,
                     servers=connectors.servers if connectors is not None else (),
+                    reporter="runtime",
                     session=owner.session,
                     run=owner.run,
                 )
@@ -1169,42 +1235,119 @@ class HostLoops:
         relayed, so that the runtime can publish its binary results; a held call's failure
         is taken only for a request the host confirmed for this attempt."""
         identity = self.model_capability()
+
+        async def send(call: str | None) -> McpAnswer:
+            try:
+                asked = McpRequest(
+                    attempt=identity,
+                    call=call,
+                    server=server,
+                    method=cast(Any, method),
+                    params=cast(dict[str, JsonValue], dict(params)),
+                    session=session,
+                    run=run,
+                )
+            except ValueError:
+                raise ConnectorError("unavailable", "the MCP request cannot be relayed") from None
+            try:
+                return typed(
+                    McpAnswer,
+                    await self.channel.request(
+                        Capability.MCP_REQUEST, payload(asked), timeout=RELAY_SECONDS
+                    ),
+                )
+            except TransportError as error:
+                # A call may have left before the runtime's answer was lost: its effect is
+                # unknown. A listing changes nothing.
+                if method == "tools/call" and error.kind not in ("denied", "invalid_request"):
+                    raise ConnectorError(
+                        "no_usable_answer", "the agent runtime's answer was lost"
+                    ) from None
+                raise ConnectorError(
+                    "unavailable", f"the agent runtime did not make the request ({error.kind})"
+                ) from None
+
+        return await self._relayed(identity, server, method, params, send)
+
+    async def relay_connector(
+        self,
+        project: str,
+        server: str,
+        method: str,
+        params: Mapping[str, object],
+        *,
+        session: str,
+        run: str | None,
+    ) -> dict[str, Any]:
+        """One MCP request of the current attempt's connectors, made by the connector
+        sandbox of ``project`` (docs/specs/connector-sandboxes.md, CS-13), the project the
+        run's client was made for. It goes out only for an attempt whose durable owner is of
+        that project, and only to that project's connector; nothing is sent otherwise, nor
+        for an attempt that closes, whose runtime went, say. A call's request has nothing at
+        the connector until the hub writes its frame (``Prepared.unsent``)."""
+        hub = self.hub
+        try:
+            identity = self.model_capability()
+        except TransportError:
+            raise ConnectorError(
+                "denied", "no attempt holds this request; nothing was sent"
+            ) from None
+        owner = self.owners.get(identity)
+        if hub is None or owner is None or owner.project != project:
+            raise ConnectorError(
+                "denied", "the attempt is not of this connector's project; nothing was sent"
+            )
+
+        async def send(call: str | None) -> McpAnswer:
+            prepared = self.attempts.get(identity)
+            if prepared is not None and prepared.closing:
+                raise ConnectorError(
+                    "connector_unavailable",
+                    "the attempt is closing, its runtime gone; nothing was sent",
+                    UNSENT,
+                )
+            waiting = asyncio.current_task() if prepared is not None and call is not None else None
+            if prepared is not None and waiting is not None:
+                prepared.unsent = waiting
+            try:
+                return await hub.request(
+                    project,
+                    identity,
+                    owner,
+                    lambda: self.attempts.get(identity),
+                    server=server,
+                    method=method,
+                    params=params,
+                    session=session,
+                    run=run,
+                    call=call,
+                )
+            finally:
+                if prepared is not None and waiting is not None and prepared.unsent is waiting:
+                    prepared.unsent = None
+
+        return await self._relayed(identity, server, method, params, send)
+
+    async def _relayed(
+        self,
+        identity: str,
+        server: str,
+        method: str,
+        params: Mapping[str, object],
+        send: Callable[[str | None], Awaitable[McpAnswer]],
+    ) -> dict[str, Any]:
+        """The result of one relayed request, ``send`` making it under the model's call ID
+        while the attempt relays it, a held call's failure taken only for a request the host
+        confirmed for this very call."""
         prepared = self.attempts.get(identity)
         call: ToolCall | None = None
         if prepared is not None and method == "tools/call":
             intent = prepared.intent
             call = intent.call if intent is not None and prepared.tool is None else None
-        try:
-            asked = McpRequest(
-                attempt=identity,
-                call=call.id if call is not None else None,
-                server=server,
-                method=cast(Any, method),
-                params=cast(dict[str, JsonValue], dict(params)),
-                session=session,
-                run=run,
-            )
-        except ValueError:
-            raise ConnectorError("unavailable", "the MCP request cannot be relayed") from None
         if prepared is not None:
             prepared.relaying = call
         try:
-            answer = typed(
-                McpAnswer,
-                await self.channel.request(
-                    Capability.MCP_REQUEST, payload(asked), timeout=RELAY_SECONDS
-                ),
-            )
-        except TransportError as error:
-            # A call may have left before the runtime's answer was lost: its effect is
-            # unknown. A listing changes nothing.
-            if method == "tools/call" and error.kind not in ("denied", "invalid_request"):
-                raise ConnectorError(
-                    "no_usable_answer", "the agent runtime's answer was lost"
-                ) from None
-            raise ConnectorError(
-                "unavailable", f"the agent runtime did not make the request ({error.kind})"
-            ) from None
+            answer = await send(call.id if call is not None else None)
         finally:
             if prepared is not None:
                 prepared.relaying = None
@@ -1218,6 +1361,16 @@ class HostLoops:
                 else None
             )
             confirmed = held is not None and held == _relayed(held.project, server, method, params)
+            if (
+                self.hub is not None
+                and prepared is not None
+                and call is not None
+                and confirmed
+                and answer.failure.kind == "approval_required"
+            ):
+                # Held for the user's answer, its request unmade: nothing of the call is at
+                # its connector until it is tried again (``Prepared.unsent``).
+                prepared.unsent = asyncio.current_task()
             raise failure(answer.failure, confirmed)
         return cast(dict[str, Any], answer.result)
 
@@ -1292,7 +1445,14 @@ class HostLoops:
             raise TransportError("denied", "confined attempt has no durable ownership")
         stop = cast(asyncio.Event | None, options.get("stop"))
         prepared = Prepared(
-            given, owner, toolbox, hooks, log, options.get("folds"), options.get("on_tool")
+            given,
+            owner,
+            toolbox,
+            hooks,
+            log,
+            options.get("folds"),
+            options.get("on_tool"),
+            relayed=self.hub is not None,
         )
         self.attempts[identity] = prepared
         ending = asyncio.ensure_future(

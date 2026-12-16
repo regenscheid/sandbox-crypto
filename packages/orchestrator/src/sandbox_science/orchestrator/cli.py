@@ -63,6 +63,8 @@ from .chat import session_lease
 from .cli_classify import add_parser as add_classify_parser
 from .cli_classify import classify_draft
 from .cli_documents import add_parsers, document, ledger, project, read_secret, session
+from .cli_managed import add_parser as add_managed_parser
+from .cli_managed import managed
 from .cli_skills import add_parser as add_skills_parser
 from .cli_skills import embedding_alias, skills
 from .cli_tool_mix import add_parser as add_tool_mix_parser
@@ -448,6 +450,11 @@ def _harness(
             if args.math_node is not None
             else None
         ),
+        figures=(
+            FigureChecker(args.math_node, args.figure_launcher, args.figure_bundle)
+            if getattr(args, "figure_launcher", None) is not None and args.math_node is not None
+            else None
+        ),
         settings=Settings(
             min_isolation_tier=None if args.allow_unisolated else args.min_isolation_tier,
             max_turns=args.max_turns or MAX_TURNS,
@@ -504,14 +511,7 @@ async def _serve(args: argparse.Namespace) -> int:
         )
         harness = _harness(args, client, main, stores, stack, interruption)
         print(f"serving the sessions of {args.state_dir}", file=sys.stderr)
-        figures = (
-            FigureChecker(args.math_node, args.figure_launcher, args.figure_bundle)
-            if args.figure_launcher is not None
-            else None
-        )
-        serving = asyncio.ensure_future(
-            RunService(harness, poll=args.poll, figures=figures).serve()
-        )
+        serving = asyncio.ensure_future(RunService(harness, poll=args.poll).serve())
         # SIGTERM stops it as Ctrl-C does: runs in progress end interrupted.
         loop = asyncio.get_running_loop()
         loop.add_signal_handler(signal.SIGTERM, serving.cancel)
@@ -710,7 +710,7 @@ def _agent_arguments(command: argparse.ArgumentParser) -> None:
         "--figure-launcher",
         type=Path,
         help="operator-configured bounded figure check launcher, run on --math-node by serve "
-        "(FG-20)",
+        "and at each run's closing (FG-20, FG-22)",
     )
     command.add_argument(
         "--figure-bundle", type=Path, help="operator-configured built figure checker bundle"
@@ -892,7 +892,10 @@ def main(argv: list[str] | None = None) -> int:
     add_skills_parser(commands)
     add_classify_parser(commands)
     add_tool_mix_parser(commands)
+    add_managed_parser(commands)
     args = parser.parse_args(argv)
+    if args.command == "managed":
+        return managed(args)
     if args.command == "classify-draft":
         return classify_draft(args)
     if args.command == "tool-mix":

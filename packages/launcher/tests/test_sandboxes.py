@@ -18,6 +18,8 @@ import pytest
 from sandbox_science.launcher.config import load_config
 from sandbox_science.launcher.state import Layout
 
+from .test_direct_mcp import DIRECT, SERVER, direct_files
+
 pytestmark = pytest.mark.slow
 
 OURS = {"environment_id": "env-crypto-1", "project_id": "crypto", "sandbox": "ss-1111"}
@@ -273,10 +275,24 @@ def test_a_worker_of_another_protocol_is_refused(research: dict[str, Any]) -> No
     assert launcher.finish() == 1
 
 
-def test_a_worker_of_another_protocol_cannot_bind_the_runtime_sandbox(
-    research: dict[str, Any],
+def test_a_worker_of_another_protocol_cannot_bind_a_connector_sandbox(
+    site: dict[str, Any], fake_openshell: Path, tmp_path: Path
 ) -> None:
-    launcher = research["launch"]({"sandbox-science-worker": "old-protocol-bind"})
-    with pytest.raises(AssertionError, match="is not bound in the policy store: version mismatch"):
-        launcher.expect("Stop:")
-    assert launcher.finish() == 1
+    """The runtime's sandbox is bound to no revision (docs/specs/connector-sandboxes.md,
+    CS-8). A connector sandbox's bind through a worker of another protocol fails: the
+    connector does not start and its sandbox goes, and ``up`` runs on without it."""
+    direct_files(tmp_path)
+    state = tmp_path / "openshell.json"
+    state.write_text(json.dumps({"providers": [SERVER], "sandboxes": {}}))
+    launcher = site["launch"](
+        {"sandbox-science-worker": "old-protocol-bind"},
+        openshell={"cli": str(fake_openshell)},
+        mcp_direct=DIRECT,
+    )
+    launcher.expect("Stop:")
+    assert "project crypto's connector did not start" in launcher.output
+    assert "is not bound: version mismatch" in launcher.output
+    launcher.process.send_signal(signal.SIGINT)
+    assert launcher.finish() == 0
+    made = json.loads(state.read_text())["sandboxes"]
+    assert not any(name.startswith("ss-conn-") for name in made)

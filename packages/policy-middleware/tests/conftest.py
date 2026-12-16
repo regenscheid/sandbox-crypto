@@ -44,7 +44,8 @@ def store(tmp_path: Path) -> PolicyStore:
 @pytest.fixture
 def example(store: PolicyStore) -> LoadedPolicy:
     loaded = store.add_policy(EXAMPLE_POLICY.read_bytes())
-    store.bind(SANDBOX_ID, loaded.digest)
+    # A sandbox compiled for MCP calls is bound for its config's project (crypto).
+    store.bind(SANDBOX_ID, loaded.digest, project="crypto")
     return loaded
 
 

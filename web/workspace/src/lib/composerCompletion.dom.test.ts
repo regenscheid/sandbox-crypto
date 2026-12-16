@@ -91,7 +91,13 @@ function stub(reads: Record<string, number>, posts: unknown[]) {
       }
       if (url.includes('/messages'))
         return new Response(
-          JSON.stringify({ messages: [], run: null, service: true, environment: null }),
+          JSON.stringify({
+            messages: [],
+            run: null,
+            service: true,
+            environment: null,
+            requests: [],
+          }),
         );
       if (url.includes('/questions'))
         return new Response(JSON.stringify({ questions: [], run: null }));

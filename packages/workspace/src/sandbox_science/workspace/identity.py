@@ -12,12 +12,26 @@ past the limit ends the oldest of that user's own first), it compares ``sub``, w
 Authentik keeps whatever the username becomes.
 
 The admin-only actions call ``require_admin``: accepting or editing an MCP service's
-classification and re-accepting its tool list after drift (CL-3, CL-4), a project-scope
-grant, clearing a hold, resolving a recovery, deciding a resource extension and changing
-the agents' model settings. Each is logged with the user's name, and so is each answer to
-a permission request and each revoked grant (``log_action``). Turning a configured MCP
+classification and re-accepting its tool list after drift (CL-3, CL-4), drafting one from
+a reported listing's hints, a project-scope grant, clearing a hold, resolving a recovery,
+deciding a resource extension and changing the agents' model settings. Each is logged
+with the user's name, and so is each answer to a permission request and each revoked
+grant (``log_action``). Turning a configured MCP
 service back on is admin-only too; the connector settings refuse it in the transaction
 that writes them (``widen``), so that no change between a check and the write slips by.
+
+Every change of the managed connectors and skills (managed.py, docs/specs/managed-
+connectors-and-skills.md, MC-42) calls ``require_managed_admin``, which is stricter: a
+server, a connector project, an assignment, a skill source, a fetch, a pin or an unpin, a
+detach and an undo are an admin's, and without an admin group they are the operator's
+login link's alone, refused to every user Authentik admits (D104 as amended for MC-42), so
+that without one no such user changes the deployment's managed servers, connector
+projects, assignments, sources or pins. The other admin-only actions stay every user's
+without an admin group, as D104 has always had it: accepting or drafting a server's
+classification among them, which decides what a project's runs are offered of a server
+already assigned to it. A server's credential is set and withdrawn through the app only
+with an admin group, the login link included
+(``managed_credentials.require_credential_admin``).
 
 Where a write records an ``Author``, it is the session's (``author``): the operator's is
 ``USER``, as before, and an Authentik user's is ``authentik:<username>``, so that no
@@ -44,6 +58,8 @@ from sandbox_science.contracts.permission_requests import AnsweredBy
 from sandbox_science.orchestrator.documents import USER, Author
 from sandbox_science.orchestrator.projects import ProjectError
 
+from .forward_auth import AUTHOR
+
 _log = logging.getLogger(__name__)
 
 Login = Literal["token", "forward"]
@@ -65,8 +81,9 @@ class Identity:
 
 OPERATOR: Final = Identity(user=USER.user or "user", login="token", admin=True)
 """The login link's session: the operator's own login."""
-FORWARD_AUTHOR: Final = "authentik:"
-"""Prefixes an Authentik user's name as a record's author; the operator's is ``user``."""
+FORWARD_AUTHOR: Final = AUTHOR
+"""Prefixes an Authentik user's name as a record's author; the operator's is ``user``. A
+session is opened only for a username the records can name so (forward_auth.py)."""
 IDENTITY: Final = web.RequestKey("workspace_identity", Identity)
 ADMIN_GROUP: Final = web.AppKey("workspace_admin_group", str)
 """The Authentik group the admin-only actions need; absent, every user is an admin."""
@@ -123,6 +140,25 @@ def require_admin(request: web.Request, action: str) -> None:
             f"{action} is for the workspace's admins: members of the Authentik group {group}",
         )
     _log.info("admin action: %s by %s (%s login)", action, found.user, found.login)
+
+
+def require_managed_admin(request: web.Request, action: str) -> None:
+    """Refuse ``action``, a change of the managed connectors and skills (MC-42), unless
+    the request's user is an admin and, while no admin group is configured, unless it is
+    the operator's login link. A session Authentik's token opened is ``forward`` from the
+    moment it opens (app.py), never the login link's, whatever the request says; without
+    an admin group it would make every user Authentik admits an admin (D104)."""
+    found = identity(request)
+    if found.login != "token" and not request.app.get(ADMIN_GROUP):
+        _log.warning("refused %s to %s: no admin group is configured", action, found.user)
+        raise ProjectError(
+            ErrorKind.POLICY_DENIED,
+            f"{action} through the app needs an admin group, which this workspace has not: "
+            "without one every user Authentik admits would be an admin (D104). The operator "
+            "names one ([ingress.forward_auth] admin_group, or serve's "
+            "--forward-auth-admin-group), or makes the change with the CLI or the login link",
+        )
+    require_admin(request, action)
 
 
 def log_action(request: web.Request, action: str) -> None:

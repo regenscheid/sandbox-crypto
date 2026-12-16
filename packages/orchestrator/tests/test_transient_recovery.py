@@ -373,3 +373,103 @@ async def test_explicit_stop_after_a_transient_failure_stays_stopped(harness: Ha
         assert works.get(PROJECT, SESSION, root.work).state == "stopped"
     assert model.calls == 2
     assert effects(harness) == ["once"]
+
+
+OUTAGE = (
+    'the model gateway returned 500: {"error":{"message":"litellm.InternalServerError: '
+    "OpenAIException - Cannot connect to host codex-openai-adapter:8080 ssl:default "
+    "[Connect call failed ('10.0.0.7', 8080)]\"}}"
+)
+"""The test cluster's outage of 2026-12-15: the gateway is up, its upstream is not."""
+
+
+async def test_an_unreachable_model_service_waits_for_the_users_resume(
+    harness: Harness,
+) -> None:
+    """The owner's decision of 2026-12-15: no automatic retry, neither automatic recovery
+    nor the service's own backoff; the message is held once, with why; the run's stop says
+    what failed; and the user's Resume sends it once the model is back."""
+    state = RunState(ProjectStore(harness.state).control)
+    state.post(PROJECT, SESSION, "m-1", "Investigate.", author="user")
+    model = FlakyModel([ModelError(OUTAGE, status=500), ModelTurn("Answered once it is back.")])
+    async with service_for(harness, model, retry=0.0) as (service, _):
+        works = WorkRecords(service.stores.projects.control)
+        await service.tick()
+
+        async def idle() -> bool:
+            await service.maintenance_tick()
+            return not service.active
+
+        await eventually(idle, timeout=60)
+        for _ in range(3):  # its looks, and automatic recovery's, find nothing to retry
+            await service.tick()
+            await service.auto_recovery_tick()
+        assert works.queued() == []
+        assert not service.active
+        assert model.calls == 1
+        (root,) = _roots(service)
+        assert root.state == "paused"
+        assert root.reason == f"model_unavailable: {OUTAGE}"
+        (message,) = state.messages(PROJECT, SESSION)
+        assert (message.state, message.reason) == ("held", "model_unavailable")
+        (stopped,) = [
+            event.data
+            for event in state.events(PROJECT, SESSION, root.work)
+            if event.kind == "stopped"
+        ]
+        assert stopped["stopped"] == "error"
+        assert (stopped["reason"], stopped["detail"]) == ("model_unavailable", OUTAGE)
+        # The model is back, and the user resumes: the message is sent once more.
+        assert works.request(PROJECT, SESSION) is not None
+
+        async def resumed() -> bool:
+            await service.tick()
+            return not service.active and not works.queued()
+
+        await eventually(resumed, timeout=60)
+        assert works.get(PROJECT, SESSION, root.work).state == "completed"
+        assert model.calls == 2
+        (message,) = state.messages(PROJECT, SESSION)
+        assert message.state == "delivered"
+        continuation = works.get(PROJECT, SESSION, root.work).current
+        users = [
+            event.data
+            for event in state.events(PROJECT, SESSION, continuation)
+            if event.kind == "user"
+        ]
+        # The continuation's task restates the message, and names it, so the chat shows
+        # the message once however many runs it was given to.
+        assert users[0] == {"message_id": None, "text": "Investigate.", "message_ids": ["m-1"]}
+        assert all(
+            user.get("message_ids") == ["m-1"] or user["message_id"] == "m-1" for user in users
+        )
+
+
+async def test_stop_ends_a_queued_automatic_retry(harness: Harness) -> None:
+    RunState(ProjectStore(harness.state).control).post(
+        PROJECT, SESSION, "m-1", "Investigate.", author="user"
+    )
+    failure = ModelError("the model gateway returned 524: <html>timeout</html>", status=524)
+    model = FlakyModel([failure, ModelTurn("Must not run.")])
+    async with service_for(harness, model) as (service, _):
+        works = WorkRecords(service.stores.projects.control)
+        await service.tick()
+
+        async def idle() -> bool:
+            await service.maintenance_tick()
+            return not service.active
+
+        await eventually(idle, timeout=60)
+        await service.tick()  # holds the input its work was offered, for the retry
+        await service.auto_recovery_tick()
+        assert works.queued(), "the brief failure was not retried"
+        stopped = works.stop_session(PROJECT, SESSION)
+        assert (stopped.resumes, stopped.stopped) == (1, 1)
+        for _ in range(3):
+            await service.tick()
+            await service.auto_recovery_tick()
+        assert not service.active
+        assert works.queued() == []
+        (root,) = _roots(service)
+        assert (root.state, root.reason) == ("stopped", "user_stop")
+    assert model.calls == 1

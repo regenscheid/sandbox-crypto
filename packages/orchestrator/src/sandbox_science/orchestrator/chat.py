@@ -44,6 +44,7 @@ from sandbox_science.contracts import SYSTEM_CLOCK, Clock, ExecutionContext, wai
 
 from .aio import owned, threaded
 from .context.history.archive import body
+from .continuity.outage import UNAVAILABLE, unavailable_of
 from .control import ControlError
 from .control.errors import CONFLICT, LAPSED, store_trouble
 from .hooks import SALVAGED, Closing, Effect, Notice, Point, Refusal, RunView, TurnHook
@@ -55,6 +56,7 @@ from .run_timing import TIMING_KEYS
 from .runstate import (
     MAX_EVENT_BYTES,
     PAGE,
+    SENT_AGAIN,
     ChatMessage,
     EventKind,
     RunState,
@@ -92,6 +94,7 @@ class RunChat:
         run_id: str,
         task: str | None,
         message_ids: Sequence[str] = (),
+        restates: Sequence[str] = (),
         prefix: int = 2,
         parent: str | None = None,
         delegation: str | None = None,
@@ -101,12 +104,15 @@ class RunChat:
     ) -> None:
         """``run`` is the name the run's record will be kept under; ``task`` the task
         the run starts with, or ``None`` when its task is the queued ``message_ids``
-        (RS-6). ``prefix`` counts the messages the conversation starts with: the system
+        (RS-6). ``restates`` are the messages a continuation's ``task`` restates, those its
+        work began with, which its event names so that the conversation shows each message
+        once. ``prefix`` counts the messages the conversation starts with: the system
         message, the earlier conversation and the task. ``holder`` is the run that holds
         the session's lease for it: a delegated run's root (PD-32), or the run itself."""
         self.state, self.context, self.run, self.run_id = state, context, run, run_id
         self.holder = holder or run
         self.task, self.message_ids, self.prefix = task, tuple(message_ids), prefix
+        self.restates = tuple(restates)
         self.requests: Callable[[], bool] | None = None
         """Whether a work request waits that the run may be offered: the run's document
         tool says, once it has one."""
@@ -216,6 +222,16 @@ class RunChat:
             await self.write("waiting", {"job_ids": None, "mode": None})
         else:
             await self.write("waiting", {"job_ids": wait["job_ids"], "mode": wait["mode"]})
+
+
+def outage_of(record: RunRecord) -> dict[str, JsonValue]:
+    """What a ``stopped`` event says of a run that failed because the model service could
+    not be reached (D100, 2026-12-15): ``reason`` ``model_unavailable`` and, as ``detail``,
+    what failed, in the client's or the gateway's words."""
+    said = unavailable_of(record.summaries)
+    if record.stopped != "error" or said is None:
+        return {}
+    return {"reason": UNAVAILABLE, "detail": said}
 
 
 def salvage_of(record: RunRecord) -> dict[str, JsonValue]:
@@ -348,12 +364,13 @@ def _notice(message: ChatMessage, shown: Mapping[str, str]) -> Notice:
     """A queued message as a run receives it: the user's own words, or the platform's
     notice when the platform wrote it, never the user's (CM-49). A message of the user's
     the view already holds, as one an interrupted run received, is named, not repeated
-    (CM-29a, RS-12); its delivery is acknowledged all the same."""
+    (CM-29a, RS-12); its delivery is acknowledged all the same. One the user sent again
+    (``SENT_AGAIN``) is their message once more, in their own words, not one to finish."""
     ids = (message.message_id,)
     if message.platform:
         payload = {"message_id": message.message_id, "author": message.author}
         return Notice(SOURCE, ids, PLATFORM_INPUT.text, {**payload, "text": message.text})
-    if message.message_id in shown:
+    if message.message_id in shown and message.reason != SENT_AGAIN:
         return Notice(SOURCE, ids, REDELIVERED.text, shown[message.message_id])
     return Notice(SOURCE, ids, message.text, None, user=True)
 
@@ -437,6 +454,7 @@ class EventLog(TurnHook):
             {
                 "stopped": record.stopped,
                 **_context_stop(record),
+                **outage_of(record),
                 "failure": record.failure,
                 "final_text": record.final_text,
                 "record": self.chat.run,
@@ -480,7 +498,8 @@ class EventLog(TurnHook):
                 },
             )
             if chat.task is not None:
-                await chat.write("user", {"message_id": None, "text": chat.task})
+                named = {"message_ids": list(chat.restates)} if chat.restates else {}
+                await chat.write("user", {"message_id": None, "text": chat.task, **named})
             # What the run starts with; later user messages are notices.
             self.seen = min(len(messages), chat.prefix)
         for source, ids in offered.items():

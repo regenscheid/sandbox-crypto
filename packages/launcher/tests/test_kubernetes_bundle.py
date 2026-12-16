@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import runpy
 import stat
 import tomllib
 from pathlib import Path
@@ -19,6 +20,7 @@ from sandbox_science.launcher import toml, unit
 from sandbox_science.launcher.kubernetes_bundle import (
     RUNTIME_CLAIM,
     SERVICE_ACCOUNT,
+    anchor_claims,
     notices,
     render,
 )
@@ -31,10 +33,15 @@ from sandbox_science.launcher.kubernetes_config import (
     projected_files,
     skipped_checks,
 )
+from sandbox_science.launcher.runtime_manager.records import PROVIDER_DIRECTORY, PROVIDER_REFRESH
+from sandbox_science.launcher.runtime_manager.settings import (
+    DEFAULT_STATE,
+    ManagerOpenShell,
+    ManagerVolumes,
+)
 from sandbox_science.launcher.runtime_manager.settings import (
     SERVICE_ACCOUNT as MANAGER_SERVICE_ACCOUNT,
 )
-from sandbox_science.launcher.runtime_manager.settings import ManagerOpenShell, ManagerVolumes
 
 from .cluster_support import POLICY_MESSAGE as FAKE_POLICY_MESSAGE
 
@@ -2354,6 +2361,8 @@ def test_the_direct_path_links_the_manager_to_the_worker_and_registers_its_provi
         "-m",
         "sandbox_science.launcher.access_provider",
     ]
+    # On the direct path it creates or updates the provider at each start of the Pod, and
+    # mounts none of the manager's state.
     assert register["args"] == [
         "--from-environment",
         "--openshell",
@@ -2398,6 +2407,7 @@ def test_the_direct_path_is_bounded_and_names_its_servers():
         ({"servers": {}}, "servers"),
         ({"about": {"other": "x"}}, "mcp_direct.about and index"),
         ({"provider_secret": "Not_A_Name"}, "provider_secret"),
+        ({"provider": "ss-mcp-crypto-research-mcp"}, "registrar's own"),
     ):
         with pytest.raises(Exception, match=message):
             configured(values() | {"mcp_direct": DIRECT | change})
@@ -2904,3 +2914,296 @@ def test_the_runtime_volumes_section_is_noticed_with_what_it_grants():
     for said in ("cluster-wide", "patch", "PersistentVolumes", "admission policy", "1.30"):
         assert said in notice
     assert not [n for n in notices(configured()) if "runtime_manager.volumes" in n]
+
+
+# Connector sandboxes (opt-in, docs/specs/connector-sandboxes.md): off by default, the
+# one-project direct path unchanged; with [connectors], control's connector listener and
+# the two anchor claims of each connector project, which its connector sandboxes mount in
+# turn.
+
+SANDBOXES = {"namespace": "openshell-sandboxes"}
+ANCHOR = {"openshell_workspace": "default"}
+
+
+def with_connectors(**changes: object) -> dict:
+    """Two projects with connector sandboxes, the server narrowed to one of them."""
+    direct = {key: value for key, value in DIRECT.items() if key != "project"}
+    servers = {
+        "crypto-research-mcp": DIRECT["servers"]["crypto-research-mcp"],
+        "papers": {"projects": ["lattice"]},
+    }
+    return values() | {
+        "sandboxes": SANDBOXES,
+        "mcp_direct": direct | {"projects": ["crypto", "lattice"], "servers": servers},
+        "connectors": {"anchor": ANCHOR} | changes,
+    }
+
+
+def test_without_connectors_the_bundle_renders_the_direct_path_alone():
+    for data in (
+        values() | {"mcp_direct": DIRECT},
+        values() | {"mcp_direct": DIRECT, "sandboxes": SANDBOXES},
+    ):
+        items = objects(configured(data))
+        assert not any(
+            item["kind"] == "PersistentVolumeClaim" and "anchor" in item["metadata"]["name"]
+            for item in items
+        )
+        control = named(items, "Service", "research-control")
+        assert [port["port"] for port in control["spec"]["ports"]] == [8443, 8444]
+        app = _policy("research-app", configured(data))
+        assert not any(port["port"] == 8445 for rule in app["ingress"] for port in rule["ports"])
+        workspace = next(c for c in pod(items, "app")["containers"] if c["name"] == "workspace")
+        assert "--source-schemes" not in workspace["command"]
+
+
+def test_with_connectors_the_workspace_names_hosts_by_https_alone():
+    """Review of M6: beside [connectors], [fetches] runs the managed skill sources' fetch
+    sandboxes, which reach https origins alone (MC-35): the workspace is told so, and names
+    a source's host, and asks the operator to list it, only for those."""
+    items = objects(configured(with_connectors()))
+    workspace = next(c for c in pod(items, "app")["containers"] if c["name"] == "workspace")
+    schemes = workspace["command"].index("--source-schemes")
+    assert workspace["command"][schemes + 1] == "https"
+    assert "ssh" not in workspace["command"]
+
+
+def test_connectors_need_the_anchor_claim_and_name_their_projects(tmp_path: Path):
+    configured(with_connectors())
+    for data, said in (
+        (with_connectors() | {"connectors": {}}, "needs \\[connectors.anchor\\]"),
+        (with_connectors(anchor=ANCHOR | {"mode": "shared"}), "Input should be 'pairs'"),
+        (with_connectors(max=1), "more connector projects than connectors.max"),
+        ({**with_connectors(), "sandboxes": None}, "needs \\[sandboxes\\]"),
+        ({**with_connectors(), "mcp_direct": None}, "needs \\[mcp_direct\\]"),
+        (values() | {"mcp_direct": with_connectors()["mcp_direct"]}, "need \\[connectors\\]"),
+        (
+            with_connectors(
+                requests={"cpu_millicores": 2000, "memory_mib": 256, "ephemeral_storage_mib": 256}
+            ),
+            "exceeds its limit",
+        ),
+    ):
+        with pytest.raises(ValidationError, match=said):
+            configured(data)
+    # load() reports these rules in their own words.
+    message = bundle_error(tmp_path, with_connectors() | {"connectors": {}})
+    assert "[connectors] needs [connectors.anchor]" in message
+
+
+def bundle_error(tmp_path: Path, data: dict) -> str:
+    """What ``load`` says of a bundle file holding ``data``."""
+    path = tmp_path / "bundle.toml"
+    path.write_text(toml.dumps(data))
+    with pytest.raises(BundleError) as refused:
+        load(path)
+    return str(refused.value)
+
+
+def test_connectors_render_each_projects_two_anchor_claims_and_the_connector_listener():
+    """CS-39 as MC-28 amends it: two small read-write-once claims for each of ``[connectors]
+    max`` slots in the sandbox namespace, labelled attachable for the instance's OpenShell
+    workspace and with their slot, never a project, in the cluster's default class unless
+    one is named, as the manager's settings name them; and control's connector listener."""
+    for anchor, spec in (
+        (ANCHOR, {}),
+        (
+            ANCHOR | {"storage_class": "replicated", "size": "128Mi"},
+            {"storageClassName": "replicated"},
+        ),
+    ):
+        config = configured(with_connectors(anchor=anchor))
+        claims = [
+            item
+            for item in objects(config)
+            if item["kind"] == "PersistentVolumeClaim" and "-anchor-" in item["metadata"]["name"]
+        ]
+        pairs = anchor_claims(config)
+        assert len(pairs) == 8  # [connectors] max, by default
+        assert sorted(item["metadata"]["name"] for item in claims) == sorted(
+            claim for pair in pairs for claim in pair
+        )
+        for slot, (first, second) in enumerate(pairs):
+            source = f"research-test\ndefault\n{slot}".encode()
+            digest = hashlib.sha256(source).hexdigest()[:10]
+            assert (first, second) == (
+                f"research-anchor-{digest}-{slot}-a",
+                f"research-anchor-{digest}-{slot}-b",
+            )
+        for claim in claims:
+            assert claim["metadata"]["namespace"] == "openshell-sandboxes"
+            labels = claim["metadata"]["labels"]
+            assert labels["openshell.ai/sandbox-attachable"] == "true"
+            assert labels["openshell.ai/sandbox-attachable-workspace"] == "default"
+            assert "sandbox-science.io/connector-project" not in labels
+            slot = int(labels["sandbox-science.io/connector-slot"])
+            assert labels["sandbox-science.io/connector-namespace"] == "research-test"
+            assert claim["metadata"]["name"] in pairs[slot]
+            assert claim["spec"] == {
+                "accessModes": ["ReadWriteOnce"],
+                "volumeMode": "Filesystem",
+                "resources": {"requests": {"storage": anchor.get("size", "64Mi")}},
+                **spec,
+            }
+    items = objects(configured(with_connectors()))
+    control = named(items, "Service", "research-control")
+    assert {port["name"]: port["port"] for port in control["spec"]["ports"]} == {
+        "control": 8443,
+        "manager": 8444,
+        "connector": 8445,
+    }
+    container = next(c for c in pod(items, "app")["containers"] if c["name"] == "control")
+    assert {"name": "connector", "containerPort": 8445, "protocol": "TCP"} in container["ports"]
+
+
+def test_two_instances_sharing_the_sandbox_namespace_get_distinct_anchor_claims():
+    """Two instances may share one gateway's sandbox namespace: their claims' names hash
+    their own namespace, their OpenShell workspace and the project together."""
+    claims = [
+        {
+            (item["metadata"]["namespace"], item["metadata"]["name"])
+            for item in objects(configured(data))
+            if item["kind"] == "PersistentVolumeClaim" and "-anchor-" in item["metadata"]["name"]
+        }
+        for data in (with_connectors(), with_connectors() | {"namespace": "research-other"})
+    ]
+    assert claims[0]
+    assert not claims[0] & claims[1]
+
+
+def test_anchor_claims_are_small_named_apart_and_of_the_one_workspace():
+    """The claims hold nothing: from 16Mi to 1Gi. Their names are a slot's, whatever the
+    projects are called, and an anchor of another OpenShell workspace than the one the
+    runtime's volumes name is refused."""
+    for size in ("16Mi", "1Gi", "128Mi"):
+        configured(with_connectors(anchor=ANCHOR | {"size": size}))
+    for size in ("0Mi", "8Mi", "2Gi", "9999Gi"):
+        with pytest.raises(ValidationError, match="from 16Mi to 1Gi"):
+            configured(with_connectors(anchor=ANCHOR | {"size": size}))
+    data = with_connectors()
+    data["mcp_direct"] = data["mcp_direct"] | {
+        "projects": ["p1195754", "p1501752"],
+        "servers": {"crypto-research-mcp": DIRECT["servers"]["crypto-research-mcp"]},
+    }
+    names = [claim for pair in anchor_claims(configured(data)) for claim in pair]
+    assert len(set(names)) == len(names) == 16
+    for workspace, refused in (("default", False), ("another", True)):
+        volumes = with_volumes(openshell_workspace=workspace)
+        both = volumes | {
+            "sandboxes": SANDBOXES,
+            "mcp_direct": with_connectors()["mcp_direct"],
+            "connectors": {"anchor": ANCHOR},
+        }
+        if refused:
+            with pytest.raises(ValidationError, match="one OpenShell workspace"):
+                configured(both)
+        else:
+            configured(both)
+
+
+def test_with_connectors_the_init_container_mounts_the_marker_directory_alone():
+    """With connectors the provider is updated only on request refresh-provider: the
+    registering init container finds its marker in a directory of the manager's PVC that
+    is all of the PVC it mounts, never the whole state directory."""
+    spec = pod(objects(configured(with_connectors())), "runtime-manager")
+    register = next(
+        init for init in spec["initContainers"] if init["name"] == "register-mcp-provider"
+    )
+    assert register["args"][-2:] == [
+        "--refresh-marker",
+        str(DEFAULT_STATE / PROVIDER_DIRECTORY / PROVIDER_REFRESH),
+    ]
+    (state,) = [mount for mount in register["volumeMounts"] if mount["name"] == "data"]
+    assert state == {
+        "name": "data",
+        "mountPath": str(DEFAULT_STATE / PROVIDER_DIRECTORY),
+        "subPath": "runtime/provider",
+    }
+
+
+def test_the_marker_directory_is_made_before_the_init_container_mounts_it(tmp_path):
+    """Kubelet makes a missing ``subPath`` as root when the container mounting it starts, and
+    the manager refuses a marker directory not its own: the state helper, the first init
+    container, makes it as the service's own before the registering one mounts it."""
+    spec = pod(objects(configured(with_connectors())), "runtime-manager")
+    names = [init["name"] for init in spec["initContainers"]]
+    mounting = [
+        init["name"]
+        for init in spec["initContainers"]
+        if any(mount.get("subPath") == "runtime/provider" for mount in init["volumeMounts"])
+    ]
+    assert names[0] == "initialize-state"
+    assert spec["initContainers"][0]["args"][-2:] == ["--component", "runtime-manager"]
+    assert mounting == ["register-mcp-provider"]
+    helper = Path(__file__).resolve().parents[3] / "images/services/initialize_state.py"
+    runpy.run_path(str(helper))["initialize"](tmp_path, "runtime-manager")
+    assert (tmp_path / "runtime" / "provider").is_dir()
+
+
+def test_port_8445_is_admitted_from_the_runtimes_supervisors_alone():
+    """CS-9: the connector listener's one ingress is from ``network.runtimes``, the peers
+    that select one gateway's supervisor Pods, whose sandboxes' traffic it is; no other
+    policy or peer opens it. The app Pod reaches its own 8443 as on the direct path, for the
+    workspace's reads of control's status and its checks (CS-20), and never 8445."""
+    config = configured(with_connectors())
+    items = objects(config)
+    runtimes = [
+        {
+            "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "runtime"}},
+            "podSelector": {
+                "matchLabels": {
+                    "openshell.ai/component": "supervisor",
+                    "openshell.ai/gateway-id": "test-gateway-id",
+                }
+            },
+        }
+    ]
+    opening = [
+        (item["metadata"]["name"], rule)
+        for item in items
+        if item["kind"] == "NetworkPolicy"
+        for rule in item["spec"].get("ingress", [])
+        if any(port["port"] == 8445 for port in rule["ports"])
+    ]
+    assert opening == [
+        ("research-app", {"from": runtimes, "ports": [{"protocol": "TCP", "port": 8445}]})
+    ]
+    app = _policy("research-app", config)
+    plain = _policy("research-app", configured(values() | {"mcp_direct": DIRECT}))
+    own = {
+        "podSelector": {
+            "matchLabels": {
+                "app.kubernetes.io/part-of": "research",
+                "app.kubernetes.io/component": "app",
+            }
+        }
+    }
+    for policy in (plain, app):
+        assert {"from": [own], "ports": [{"protocol": "TCP", "port": 8443}]} in policy["ingress"]
+        assert {"to": [own], "ports": [{"protocol": "TCP", "port": 8443}]} in policy["egress"]
+    assert not any(port["port"] == 8445 for rule in app["egress"] for port in rule.get("ports", []))
+
+
+def test_with_connectors_the_workspace_gets_every_server_and_controls_routes_no_project():
+    """CS-20: control's status names each project's services, so the workspace is given the
+    deployment's servers once each, one narrowed to a project included, and control's
+    routes with its own check token, and no project; the token reaches only the
+    workspace's projection, and control gets its digest."""
+    items = objects(configured(with_connectors()))
+    command = workspace_command(items)
+    assert "--mcp-project" not in command
+    assert command[command.index("--mcp-service") :] == [
+        "--mcp-service", "crypto-research-mcp=",
+        "--mcp-service", "papers=",
+        "--mcp-check", "https://research-control.research-test.svc:8443",
+        "--mcp-check-token-file", "/private/mcp-check-token",
+        "--mcp-check-ca-file", "/private/worker-ca.crt",
+    ]  # fmt: skip
+    projected = {
+        init["name"]: {pair[0] for pair in json.loads(init["args"][-1])}
+        for init in pod(items, "app")["initContainers"]
+        if init["name"].startswith("copy-")
+    }
+    assert "mcp-check-token" in projected["copy-workspace"]
+    assert "mcp-check-token" not in projected["copy-control"]
+    assert "mcp-check-token.sha256" in projected["copy-control"]

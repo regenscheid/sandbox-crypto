@@ -16,9 +16,22 @@ deploy/runtime-manager -- sandbox-science-runtime-manager request bootstrap``:
   ID, whose name the gateway answers it does not have. Absence observed without an
   identity is no proof that nothing was made, so this is the operator's decision; it
   refuses any other record.
-- ``request status`` shows the serving process, the record, the recovery journal and the
-  last look at the runtime's workspace volumes (``volumes``): what it deleted and kept and
-  why, and the room on each node the runtime may run on.
+- ``request refresh-provider``, with connector sandboxes, asks for the MCP provider to be
+  updated from its Secret at the manager Pod's next start, which the operator then makes
+  (``kubectl rollout restart``): only the Pod's registering init container holds the
+  provider's values, and with connectors it otherwise only creates a provider the gateway
+  lacks. Every connector is attached again at that start, as at every start, so each takes
+  the new value. Without connectors the provider is updated at each start of the Pod.
+- ``request replace-connector --project P`` fences project P's connector, deletes its
+  connector sandboxes by identity, drops a record whose name another sandbox now has, and
+  clears the project's block and recovery, so that its connector is made again: the way to
+  settle a project whose record is uncertain, or whose recovery gave up, or to try again
+  the deletion of a sandbox kept after its bound, without a teardown. It is answered at once
+  and carried out in the project's own task; ``request status`` shows how it goes.
+- ``request status`` shows the serving process, the record, the recovery journal, each
+  connector project's (``connectors``), and the last look at the runtime's workspace
+  volumes (``volumes``): what it deleted and kept and why, and the room on each node the
+  runtime may run on.
 
 A request reaches only the serving process that ``status.json`` names, bound to its
 random instance nonce as the host launcher's replacement requests are bound to the
@@ -51,7 +64,7 @@ from .manager import request_deadline, serve
 from .records import ManagerOwnership, ManagerRequest, Result, Status, read_bounded
 from .settings import RuntimeManagerSettings, load
 
-Action = Literal["bootstrap", "replace", "stop", "forget"]
+Action = Literal["bootstrap", "replace", "stop", "forget", "refresh-provider", "replace-connector"]
 SETTINGS_ENV = "SANDBOX_SCIENCE_RUNTIME_MANAGER_SETTINGS"
 DEFAULT_SETTINGS = Path("/etc/sandbox-science/runtime-manager/runtime-manager.json")
 DONE = {
@@ -59,6 +72,10 @@ DONE = {
     "replace": "runtime sandbox replaced; explicitly Resume unfinished work in the workspace",
     "stop": "runtime stopped and its sandbox deleted",
     "forget": "the record of a sandbox never created is cleared; request bootstrap next",
+    "refresh-provider": "the MCP provider is updated at the manager Pod's next start: restart "
+    "it now (kubectl rollout restart deployment/<name>-runtime-manager)",
+    "replace-connector": "the project's connector is replaced: it is fenced, its sandboxes are "
+    "deleted by their IDs and it is made again; request status shows how it goes",
 }
 
 
@@ -77,7 +94,13 @@ def _serving(root: Path) -> Status | None:
     return None if data is None else Status.model_validate_json(data)
 
 
-def request(settings: RuntimeManagerSettings, action: Action, *, poll: float = 0.1) -> int:
+def request(
+    settings: RuntimeManagerSettings,
+    action: Action,
+    *,
+    project: str | None = None,
+    poll: float = 0.1,
+) -> int:
     """Hand ``action`` to the serving manager and wait for its receipt."""
     root = settings.state_dir
     check_private(root)
@@ -95,6 +118,7 @@ def request(settings: RuntimeManagerSettings, action: Action, *, poll: float = 0
             instance=serving.instance,
             action=action,
             delete=action == "stop",
+            project=project,
         )
         write_private(root / "request.json", selected.model_dump_json(exclude_none=True) + "\n")
         os.kill(serving.pid, signal.SIGUSR2)
@@ -122,13 +146,20 @@ def status(settings: RuntimeManagerSettings) -> dict[str, object]:
     serving = _serving(root)
     recovery = read_bounded(root / "infrastructure-recovery.json")
     volumes = read_bounded(root / "volumes.json", 1024 * 1024)
-    return {
+    shown: dict[str, object] = {
         "serving": serving is not None and _alive(serving.pid),
         "manager": serving.model_dump(mode="json") if serving is not None else None,
         "sandbox": ManagerOwnership(root / "sandbox.json").document(),
         "recovery": json.loads(recovery) if recovery is not None else None,
         "volumes": json.loads(volumes) if volumes is not None else None,
     }
+    if settings.connectors is not None:
+        journals: dict[str, object] = {}
+        for project in settings.connectors.projects:
+            data = read_bounded(root / "connectors" / project / "infrastructure-recovery.json")
+            journals[project] = json.loads(data) if data is not None else None
+        shown["connectors"] = journals
+    return shown
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -146,13 +177,29 @@ def main(argv: Sequence[str] | None = None) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("serve", help="own, reconnect and watch the runtime until SIGTERM")
     asking = commands.add_parser("request", help="ask the serving manager to act")
-    asking.add_argument("action", choices=("bootstrap", "replace", "stop", "forget", "status"))
+    asking.add_argument(
+        "action",
+        choices=(
+            "bootstrap",
+            "replace",
+            "stop",
+            "forget",
+            "refresh-provider",
+            "replace-connector",
+            "status",
+        ),
+    )
     asking.add_argument(
         "--delete", action="store_true", help="with stop: delete the runtime sandbox (teardown)"
     )
+    asking.add_argument("--project", help="with replace-connector: the connector project")
     args = parser.parse_args(argv)
     if args.command == "request" and args.delete != (args.action == "stop"):
         parser.error("stop needs --delete (SIGTERM stops without deleting); nothing else takes it")
+    if args.command == "request" and (args.project is not None) != (
+        args.action == "replace-connector"
+    ):
+        parser.error("replace-connector needs --project; nothing else takes it")
     try:
         settings = load(args.settings)
         if args.command == "serve":
@@ -163,7 +210,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.action == "status":
             print(json.dumps(status(settings), indent=2, sort_keys=True))
             return 0
-        return request(settings, args.action)
+        return request(settings, args.action, project=args.project)
     except LauncherError as exc:
         print(f"error: {error_text(exc)}", file=sys.stderr)
         return 1

@@ -16,6 +16,7 @@
   import { describeAuthor } from '../lib/authors';
   import { formatTime } from '../lib/format';
   import { anchorFromSelection, type ReaderAnchor } from '../lib/documentSelection';
+  import type { CommentPlace } from '../lib/portal';
   import { macroSet } from '../lib/macros';
   import Markdown from '../lib/Markdown.svelte';
   import { Poller } from '../lib/poller';
@@ -156,6 +157,8 @@
   let selectedAnchor = $state<ReaderAnchor | null>(null);
   let requestedAnchor = $state<ReaderAnchor | null>(null);
   let requestedSession = $state<string | null>(null);
+  /** Where the requested comment's form is drawn, beside the selected text. */
+  let requestedPlace = $state<CommentPlace | null>(null);
   /** Where the selection toolbar shows, inside the document; null hides it. */
   let toolbarAt = $state<{ top: number; left: number } | null>(null);
   let copied = $state(false);
@@ -233,9 +236,14 @@
   }
 
   /** A comment on text selected in the editor: its anchor, in the revision it shows. */
-  async function commentFromEditor(anchor: ReaderAnchor, ask: boolean) {
+  async function commentFromEditor(
+    anchor: ReaderAnchor,
+    ask: boolean,
+    place: CommentPlace | null = null,
+  ) {
     const session = ask && found ? await agentSession(found) : null;
     requestedSession = session;
+    requestedPlace = place;
     requestedAnchor = anchor;
     setCommentsOpen(true);
   }
@@ -489,7 +497,7 @@
                 if (revision === null) found = fresh;
               }}
               bind:dirty={editorDirty}
-              comment={(anchor, ask) => void commentFromEditor(anchor, ask)}
+              comment={(anchor, ask, place) => void commentFromEditor(anchor, ask, place)}
               {threads}
               {activeThread}
               {shownThread}
@@ -612,9 +620,11 @@
               {found}
               {requestedAnchor}
               {requestedSession}
+              {requestedPlace}
               consumeAnchor={() => {
                 requestedAnchor = null;
                 requestedSession = null;
+                requestedPlace = null;
               }}
               collapse={() => setCommentsOpen(false)}
               listed={(items) => (threads = items)}

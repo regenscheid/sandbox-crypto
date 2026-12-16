@@ -367,6 +367,10 @@ class CommentRequest(TypedDict):
     state: Literal["queued", "delivered", "responded"]
     delivered_run: str | None
     responded_entry: str | None
+    hold: Literal["held", "discarded"] | None
+    """What holds an open request for the user (RS-6b, RS-12): ``held``, waiting for the
+    user to send it again or discard it in the session's chat; ``discarded``, which no run
+    answers; none for one that waits for a run, or is answered."""
 
 
 @with_config(ConfigDict(extra="forbid"))

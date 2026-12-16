@@ -70,6 +70,7 @@
       {projectId}
       {sessionId}
       {reviewId}
+      runName={(id) => tree?.runs.find((run) => run.run_id === id)?.name ?? null}
     />{/await}
 </section>
 

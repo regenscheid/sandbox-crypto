@@ -59,6 +59,7 @@ from .manager_support import (
     WAIT,
     FakeControl,
     LocalTls,
+    live_connectors,
     live_runtimes,
     localhost_tls,
     settings_document,
@@ -152,13 +153,16 @@ class Site:
     def uploaded(self, name: str, file: str) -> str:
         return (self.tmp_path / "uploads" / name / file).read_text()
 
-    async def ask(self, manager: RuntimeManager, action: str) -> str | None:
+    async def ask(
+        self, manager: RuntimeManager, action: str, project: str | None = None
+    ) -> str | None:
         """An operator request, as ``request`` hands it over; the receipt's error."""
         selected = ManagerRequest(
             nonce="replacement-" + secrets.token_hex(16),
             instance=manager.instance,
             action=action,  # pyright: ignore[reportArgumentType]
             delete=action == "stop",
+            project=project,
         )
         (self.root / "request.json").write_text(selected.model_dump_json(exclude_none=True))
         manager.requested.set()
@@ -184,7 +188,7 @@ async def site(tmp_path: Path) -> AsyncIterator[Site]:
     control = FakeControl(tmp_path)
     async with control.serving(tls) as url:
         yield Site(tmp_path, control, url, tls)
-    for pid in live_runtimes(tmp_path):
+    for pid in [*live_runtimes(tmp_path), *live_connectors(tmp_path)]:
         os.kill(pid, signal.SIGKILL)
 
 

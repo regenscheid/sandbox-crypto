@@ -2,19 +2,23 @@
 """Durable, bounded admission of transient failures and approved turn continuations (D100).
 
 This only queues an existing tree Resume after a failure classified transient
-(``transient.py``: network, gateway 5xx/524, model timeout, a stream without a final
-answer, worker or bridge loss, a persistence error) or a parent approved a turn
-extension for paused child work. Each decision is persisted; increasing backoff, a
-bounded attempt count and a no-progress check end the retries with a durable reason on
-the root. Recovery still reconciles original operation identities by their recorded
-identity before dispatch and never replays an unknown effect; a pending effect no
-adapter can reconcile, a permanent failure, a budget refusal or a Stop is not retried.
+(``transient.py``: network, a gateway rate limit, 5xx or timeout, a model timeout, a
+stream without a final answer, worker or bridge loss, a persistence error) or a parent
+approved a turn extension for paused child work. Each decision is persisted; increasing
+backoff, a bounded attempt count and a no-progress check end the retries with a durable
+reason on the root. Recovery still reconciles original operation identities by their
+recorded identity before dispatch and never replays an unknown effect; a pending effect
+no adapter can reconcile, a permanent failure, a model service that cannot be reached
+(``model_unavailable``, the owner's decision of 2026-12-15), a budget refusal or a Stop
+is not retried. A status read shows the retry a root waits for (``pending``), so that
+the user can stop it (``WorkRecords.stop_session``).
 """
 
 from __future__ import annotations
 
 import json
 import sqlite3
+from dataclasses import dataclass
 from typing import Final
 
 from sandbox_science.contracts import SYSTEM_CLOCK, Clock, new_id
@@ -24,13 +28,24 @@ from .records import Ownership, tree_cancelled
 from .recovery_tools import tool_reconcilable
 from .resource_policy import continuation_allowed
 from .resources import turn_grant, turn_usage
-from .transient import REASON_PREFIX, TRANSIENT, Prior, RetryPolicy, decide
+from .transient import REASON_PREFIX, TRANSIENT, Decision, Prior, RetryPolicy, decide
 
 MAX_NO_PROGRESS: Final = 3
 RETRY_SECONDS: Final = 30
 STOPPED: Final = "retries_exhausted"
 """The root's reason once automatic retries end; the user's one Resume still continues."""
 _APPROVED: Final = ("turn_limit", "resource_time", "resource_storage")
+
+
+@dataclass(frozen=True)
+class Pending:
+    """An automatic retry that waits for its backoff or the next scan: the tree's
+    transient ``cause``, the automatic ``attempts`` already made in this episode, and the
+    earliest time, in seconds since the epoch, the next may be queued (``at``)."""
+
+    cause: str
+    attempts: int
+    at: float
 
 
 class AutoRecovery:
@@ -116,91 +131,12 @@ class AutoRecovery:
                 (project, session),
             ).fetchone():
                 return None
-            if db.execute(
-                "SELECT 1 FROM sessions WHERE project_id=? AND session_id=? "
-                "AND closed_at IS NOT NULL",
-                (project, session),
-            ).fetchone():
+            if _closed(db, project, session):
                 return None
-            work = db.execute(
-                "SELECT w.state,w.reason FROM research_work w "
-                "JOIN research_sessions s USING(project,session) WHERE w.project=? "
-                "AND w.session=? AND w.work=? AND w.root=? AND w.root=s.root "
-                "AND w.parent IS NULL",
-                (project, session, root, root),
-            ).fetchone()
-            if work is None or work[0] not in ("paused", "blocked"):
+            found = self._assess(db, project, session, root, now)
+            if found is None:
                 return None
-            unfinished = db.execute(
-                "SELECT w.current,w.reason,json_extract(r.record,'$.failure'),w.work,"
-                "json_type(r.record,'$.summaries.failure'),"
-                "json_extract(r.record,'$.summaries.failure.transient'),r.name IS NOT NULL "
-                "FROM research_work w LEFT JOIN runs r ON r.project_id=w.project "
-                "AND r.session_id=w.session AND r.name=w.current "
-                "WHERE w.project=? AND w.session=? AND w.root=? "
-                "AND w.state NOT IN ('completed','stopped')",
-                (project, session, root),
-            ).fetchall()
-            causes: list[str] = []
-            for current, reason, phase, work_id, classified, kind, saved in unfinished:
-                cause = self._cause(
-                    db, project, session, work_id, reason, phase, classified is not None, kind
-                )
-                if cause == "persistence" and saved:
-                    # The record was kept and only an acknowledgement failed: its outcome
-                    # is canonical and reconciliation delivers it. A new paid attempt for
-                    # already answered work is not a retry of the failure.
-                    return None
-                if cause is None and reason in _APPROVED:
-                    if not self._approved(db, project, session, work_id, current, reason):
-                        return None
-                    cause = reason
-                elif cause is None and reason not in ("unfinished_children", "interrupted"):
-                    return None  # a permanent failure, a budget, a block: not retried
-                if cause is not None:
-                    causes.append(cause)
-            if not causes:
-                return None
-            if tree_cancelled(db, project, session, root):
-                return None
-            # Recovery reconciles supported operations by original identity before any
-            # dispatch. It never replays their call or admits an unknown adapter: such a
-            # pending effect is irreconcilable here and stops automatic recovery.
-            pending = db.execute(
-                "SELECT i.tool,i.run,i.operation_id,CASE i.tool WHEN 'resource_decide' "
-                "THEN i.arguments ELSE '' END FROM tool_intents i JOIN research_attempts a "
-                "ON a.project=i.project AND a.session=i.session AND a.run=i.run "
-                "JOIN research_work w ON w.project=a.project AND w.session=a.session "
-                "AND w.work=a.work WHERE w.project=? AND w.session=? AND w.root=? "
-                "AND NOT EXISTS (SELECT 1 FROM archive_tool_records t WHERE "
-                "t.project=i.project AND t.session=i.session AND t.run=i.run "
-                "AND t.operation_id=i.operation_id)",
-                (project, session, root),
-            )
-            if any(
-                not tool_reconcilable(db, project, session, run, operation, name, arguments)
-                for name, run, operation, arguments in pending
-            ):
-                return None
-            progress = _progress(db, project, session, root)
-            row = db.execute(
-                "SELECT o.observed,o.detail FROM research_observations o "
-                "WHERE o.project=? AND o.session=? AND o.work=? AND o.kind='auto_resume' "
-                "ORDER BY o.observed DESC LIMIT 1",
-                (project, session, root),
-            ).fetchone()
-            prior = None
-            if row is not None:
-                earlier = json.loads(str(row[1]))
-                streak = int(earlier["streak"])
-                prior = Prior(
-                    observed=float(row[0]),
-                    progress=tuple(int(value) for value in earlier["progress"]),
-                    streak=streak,
-                    attempts=int(earlier.get("attempts", streak)),
-                )
-            decision = decide(self.policy, prior, progress, now)
-            cause = ",".join(sorted(set(causes)))
+            cause, progress, decision = found
             if decision.action == "wait":
                 return None
             detail = json.dumps(
@@ -242,6 +178,118 @@ class AutoRecovery:
                 (project, session, root, request, now, detail),
             )
             return request
+
+    def pending(
+        self, db: sqlite3.Connection, project: str, session: str, root: str
+    ) -> Pending | None:
+        """The automatic retry this root waits for, in a read of ``db``: its cause, the
+        attempts so far in this episode and when the next may be queued; ``None`` when
+        automatic recovery will not retry it, as after a Stop, a permanent failure or the
+        last attempt. A status read shows it so the user can stop it (2026-12-15)."""
+        if _closed(db, project, session):
+            return None
+        now = self.clock.now().timestamp()
+        found = self._assess(db, project, session, root, now)
+        if found is None:
+            return None
+        cause, _, decision = found
+        if decision.action == "stop":
+            return None  # the next scan ends the retries instead
+        observed = db.execute(
+            "SELECT max(observed) FROM research_observations WHERE project=? AND session=? "
+            "AND work=? AND kind='auto_resume'",
+            (project, session, root),
+        ).fetchone()[0]
+        at = now if observed is None else max(now, float(observed) + decision.delay)
+        return Pending(cause=cause, attempts=decision.attempts - 1, at=at)
+
+    def _assess(
+        self, db: sqlite3.Connection, project: str, session: str, root: str, now: float
+    ) -> tuple[str, tuple[int, ...], Decision] | None:
+        """Whether automatic recovery may retry this root, and its next decision: the
+        tree's transient causes, its progress and the policy's step; ``None`` when it
+        may not."""
+        work = db.execute(
+            "SELECT w.state,w.reason FROM research_work w "
+            "JOIN research_sessions s USING(project,session) WHERE w.project=? "
+            "AND w.session=? AND w.work=? AND w.root=? AND w.root=s.root "
+            "AND w.parent IS NULL",
+            (project, session, root, root),
+        ).fetchone()
+        if work is None or work[0] not in ("paused", "blocked"):
+            return None
+        unfinished = db.execute(
+            "SELECT w.current,w.reason,json_extract(r.record,'$.failure'),w.work,"
+            "json_type(r.record,'$.summaries.failure'),"
+            "json_extract(r.record,'$.summaries.failure.transient'),r.name IS NOT NULL "
+            "FROM research_work w LEFT JOIN runs r ON r.project_id=w.project "
+            "AND r.session_id=w.session AND r.name=w.current "
+            "WHERE w.project=? AND w.session=? AND w.root=? "
+            "AND w.state NOT IN ('completed','stopped')",
+            (project, session, root),
+        ).fetchall()
+        causes: list[str] = []
+        for current, reason, phase, work_id, classified, kind, saved in unfinished:
+            cause = self._cause(
+                db, project, session, work_id, reason, phase, classified is not None, kind
+            )
+            if cause == "persistence" and saved:
+                # The record was kept and only an acknowledgement failed: its outcome
+                # is canonical and reconciliation delivers it. A new paid attempt for
+                # already answered work is not a retry of the failure.
+                return None
+            if cause is None and reason in _APPROVED:
+                if not self._approved(db, project, session, work_id, current, reason):
+                    return None
+                cause = reason
+            elif cause is None and reason not in ("unfinished_children", "interrupted"):
+                # A permanent failure, an unavailable model service, a budget, a block:
+                # not retried.
+                return None
+            if cause is not None:
+                causes.append(cause)
+        if not causes:
+            return None
+        if tree_cancelled(db, project, session, root):
+            return None
+        # Recovery reconciles supported operations by original identity before any
+        # dispatch. It never replays their call or admits an unknown adapter: such a
+        # pending effect is irreconcilable here and stops automatic recovery.
+        pending = db.execute(
+            "SELECT i.tool,i.run,i.operation_id,CASE i.tool WHEN 'resource_decide' "
+            "THEN i.arguments ELSE '' END FROM tool_intents i JOIN research_attempts a "
+            "ON a.project=i.project AND a.session=i.session AND a.run=i.run "
+            "JOIN research_work w ON w.project=a.project AND w.session=a.session "
+            "AND w.work=a.work WHERE w.project=? AND w.session=? AND w.root=? "
+            "AND NOT EXISTS (SELECT 1 FROM archive_tool_records t WHERE "
+            "t.project=i.project AND t.session=i.session AND t.run=i.run "
+            "AND t.operation_id=i.operation_id)",
+            (project, session, root),
+        )
+        if any(
+            not tool_reconcilable(db, project, session, run, operation, name, arguments)
+            for name, run, operation, arguments in pending
+        ):
+            return None
+        progress = _progress(db, project, session, root)
+        row = db.execute(
+            "SELECT o.observed,o.detail FROM research_observations o "
+            "WHERE o.project=? AND o.session=? AND o.work=? AND o.kind='auto_resume' "
+            "ORDER BY o.observed DESC LIMIT 1",
+            (project, session, root),
+        ).fetchone()
+        prior = None
+        if row is not None:
+            earlier = json.loads(str(row[1]))
+            streak = int(earlier["streak"])
+            prior = Prior(
+                observed=float(row[0]),
+                progress=tuple(int(value) for value in earlier["progress"]),
+                streak=streak,
+                attempts=int(earlier.get("attempts", streak)),
+            )
+        decision = decide(self.policy, prior, progress, now)
+        return ",".join(sorted(set(causes))), progress, decision
 
     def _cause(
         self,
@@ -296,6 +344,16 @@ class AutoRecovery:
             )
             return revision > 0 and total > turn_usage(db, owner)
         return continuation_allowed(db, owner, reason)
+
+
+def _closed(db: sqlite3.Connection, project: str, session: str) -> bool:
+    return (
+        db.execute(
+            "SELECT 1 FROM sessions WHERE project_id=? AND session_id=? AND closed_at IS NOT NULL",
+            (project, session),
+        ).fetchone()
+        is not None
+    )
 
 
 def _progress(db: sqlite3.Connection, project: str, session: str, root: str) -> tuple[int, ...]:

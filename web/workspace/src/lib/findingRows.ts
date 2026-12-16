@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: MIT
 /**
  * The reviewer's findings as rows of the conversation (B10, item 4; consistency-review.md,
- * CR-41, CR-46): a `reviews` (or `math`) notice names the open findings the author was
- * offered, as `<finding>-r<revision>`, and each becomes a compact card. The card reads the
- * finding as it is now (`…/findings/{f}`), so a status changed after the notice, by a
- * re-check, the author or the user, shows on the row already there. The statement is the
- * reviewer's text, shown as text with every hidden character as its code point.
+ * CR-41, CR-46): a `reviews` (or `math`, or `figure`) notice names the open findings the
+ * author was offered, as `<finding>-r<revision>`, and each becomes a compact card. The card
+ * reads the finding as it is now (`…/findings/{f}`), so a status changed after the notice,
+ * by a re-check, the author or the user, shows on the row already there. The statement is
+ * the reviewer's text, shown as text with every hidden character as its code point.
  */
 import type { Json } from './api';
-import { anchorView, statusClass, statusLabel } from './findingView';
+import { anchorView, statusClass, statusLabel, severityText } from './findingView';
 import type { Finding } from './reviews';
 import { findingHref, ledgerEntryHref } from './router';
 import { visible } from './text';
@@ -20,7 +20,7 @@ export interface FindingNotice {
 }
 
 /** The notice sources whose IDs name findings (`<finding>-r<revision>`). */
-export const FINDING_SOURCES: ReadonlySet<string> = new Set(['reviews', 'math']);
+export const FINDING_SOURCES: ReadonlySet<string> = new Set(['reviews', 'math', 'figure']);
 
 const NOTICE_ID = /^(.+)-r([1-9][0-9]{0,8})$/;
 
@@ -51,12 +51,24 @@ export interface RowAnchor {
   href: string | null;
 }
 
+/** A severity in words (CR-18): what a row's title says. */
+const SEVERITY_LABELS: Readonly<Record<string, string>> = {
+  fail: 'Serious problem',
+  warn: 'Needs correction',
+  note: 'Note',
+};
+
 /** What a finding's row shows, from the finding as it is now. */
 export interface FindingRowView {
   id: string;
   chip: string;
   chipClass: string;
   severity: string;
+  /** The severity in words for the row's title: "Serious problem", "Needs correction" or
+   * "Note" (the owner's comment of 2026-12-14: "fail · method" read oddly). */
+  severityLabel: string;
+  /** What the severity means (CR-18), for the title's tooltip. */
+  severityMeaning: string;
   category: string;
   /** The reviewer's statement, its hidden characters as code points, cut to a length. */
   statement: string;
@@ -118,6 +130,8 @@ export function findingRow(
     chip: statusLabel(finding),
     chipClass: statusClass(finding.status),
     severity: visible(finding.severity),
+    severityLabel: SEVERITY_LABELS[finding.severity] ?? visible(finding.severity),
+    severityMeaning: severityText(finding.severity),
     category: visible(finding.category.replaceAll('_', ' ')),
     statement: visible(cut ? `${statement.slice(0, STATEMENT_CHARS - 1)}…` : statement),
     cut,

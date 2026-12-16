@@ -244,6 +244,36 @@ describe('an edit changes only what it touched in the source', () => {
     expect(source()).toBe(written.replace('$x+1$', '$x+2$').replace('\\(y\\)', '\\(y^2\\)'));
   });
 
+  it('opens a formula on a single click, selected, with where it is drawn', async () => {
+    let opened = 0;
+    let at: number | undefined;
+    const { editor, root, source, select } = await edit(written, {
+      onEquation: (place) => {
+        opened += 1;
+        at = place;
+      },
+    });
+    expect(editor.equation()).toBeNull();
+    expect(editor.equationBox()).toBeNull();
+    const formula = root.querySelector<HTMLElement>('span.rich-formula')!;
+    expect(formula.title).toBe('Click to edit the formula');
+    formula.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    expect(opened).toBe(1);
+    expect(editor.equation()).toEqual({ value: 'x+1', display: false });
+    expect(editor.equationBox()).not.toBeNull();
+    // A click on text opens nothing.
+    root
+      .querySelector('p')!
+      .dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    expect(opened).toBe(1);
+    // The form edits the formula it was opened on, wherever the caret has gone since.
+    expect(at).toBeDefined();
+    select('\\(y\\)');
+    expect(editor.equation(at)).toEqual({ value: 'x+1', display: false });
+    editor.insertEquation('x+5', false, at);
+    expect(source()).toBe(written.replace('$x+1$', '$x+5$'));
+  });
+
   it('makes a formula of dollars typed around one', async () => {
     const { editor, source, after, root } = await edit('Final paragraph.\n');
     after('paragraph.');

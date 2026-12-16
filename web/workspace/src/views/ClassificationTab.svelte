@@ -1,9 +1,12 @@
 <!-- SPDX-License-Identifier: MIT -->
 <!-- A service's Classification tab (docs/specs/workspace-browsers.md, CL-1 to CL-4): the
      classification in force, read-only, with each tool's pin state; the drafts beside it;
-     and every unaccepted drift with Re-accept. Viewing reads the worker's records only. -->
+     and every unaccepted drift with Re-accept. A server added through the managed records
+     has none in force until a project's is accepted (MC-31, MC-32): the tab says so and
+     offers its drafts, and an admin a draft from the reported listing's hints. Viewing
+     reads the worker's records only. -->
 <script lang="ts">
-  import { api } from '../lib/api';
+  import { api, ApiError } from '../lib/api';
   import type {
     ClassificationView,
     ClassifiedTool,
@@ -26,6 +29,8 @@
   let drafts = $state<DraftListing | null>(null);
   let draftError = $state<unknown>(null);
   let loading = $state(true);
+  /** No classification is in force: one the managed records added awaits its first. */
+  const awaiting = $derived(view === null && error instanceof ApiError && error.status === 404);
 
   async function load() {
     const [project, name] = [projectId, server];
@@ -64,6 +69,23 @@
     removed: 'failed',
     unpinned: '',
   };
+
+  // A draft from the reported listing's hints (MC-32), an admin's.
+  let drafting = $state(false);
+  let draftAskError = $state<unknown>(null);
+  async function draftFromHints() {
+    if (drafting) return;
+    drafting = true;
+    draftAskError = null;
+    try {
+      await api.makeHintsDraft(projectId, server);
+      await load();
+    } catch (caught) {
+      draftAskError = caught;
+    } finally {
+      drafting = false;
+    }
+  }
 
   // Re-acceptance after drift (CL-4).
   let reason = $state('');
@@ -110,7 +132,12 @@
     Read-only. Viewing reads the classification and the middleware's records; it calls no tool and
     grants nothing.
   </p>
-  {#if error}<ErrorMessage {error} />{/if}
+  {#if error && !awaiting}<ErrorMessage {error} />{/if}
+  {#if awaiting}<p role="status">
+      No classification is in force for this project: the server awaits one. Its connector lists its
+      tools while no run is offered them. Draft one from the listing's hints, review each class, and
+      accept it.
+    </p>{/if}
   {#if loading && view === null}<p class="muted">Loading…</p>{/if}
   {#if view}
     {@const source = view.source}
@@ -244,9 +271,25 @@
           Re-accepted at {formatTime(reaccepted.accepted_at)}.
         </p>{/if}
     </section>
-
+  {/if}
+  {#if view || awaiting}
     <section class="drafts" aria-label="Drafts">
       <h3>Drafts</h3>
+      <div class="draft-ask">
+        <button
+          type="button"
+          disabled={drafting || blocked !== null}
+          title={blocked ?? undefined}
+          onclick={() => void draftFromHints()}
+          >{drafting ? 'Drafting…' : "Draft from the listing's hints"}</button
+        >
+        <span class="muted"
+          >From the latest listing this project's connector reported, with no model: a tool is
+          <code>read</code> where its hint says so, else <code>unclassified</code>. It decides
+          nothing until accepted.</span
+        >
+      </div>
+      {#if draftAskError}<ErrorMessage error={draftAskError} />{/if}
       {#if draftError}<ErrorMessage error={draftError} />{/if}
       {#if drafts}
         {#each drafts.drafts as draft (draft.draft)}
@@ -254,7 +297,7 @@
             {projectId}
             {server}
             {draft}
-            current={view.tools}
+            current={view?.tools ?? []}
             onaccepted={load}
           />
         {:else}<p class="muted">No drafts for this server.</p>{/each}
@@ -293,5 +336,12 @@
   }
   .source code {
     overflow-wrap: anywhere;
+  }
+  .draft-ask {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 8px;
   }
 </style>

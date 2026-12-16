@@ -150,11 +150,13 @@ class KubernetesProfile(BaseModel):
     def driver_json(self, cap: Resources) -> str:
         """Render OpenShell 0.1.12's typed config, narrowing CPU/memory by project/pool caps.
 
-        Only keys 0.1.12's Kubernetes driver accepts: ``pod`` (``node_selector``,
-        ``runtime_class_name``), ``containers.agent.resources``; it refuses any other key at
-        every level, ``pod.labels`` included. Ephemeral storage is not the persistent
-        workspace's disk allowance. PVC capacity and archive/restore remain separate
-        lifecycle configuration.
+        It renders only keys 0.1.12's Kubernetes driver accepts: ``pod`` (``node_selector``,
+        ``runtime_class_name``), ``containers.agent.resources``; the driver refuses any other
+        key at every level, ``pod.labels`` included. A connector sandbox adds its anchor
+        claim's ``volumes`` and ``volume_mounts``
+        (``runtime_manager.settings.connector_driver_config`` in the launcher), which 0.1.12
+        accepts too. Ephemeral storage is not the persistent workspace's disk allowance. PVC
+        capacity and archive/restore remain separate lifecycle configuration.
         """
         cpu, memory = self.placed_limits(cap)
         if self.requests.cpu_millicores > cpu or self.requests.memory_mib * 1024**2 > memory:

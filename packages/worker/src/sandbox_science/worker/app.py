@@ -84,6 +84,7 @@ from sandbox_science.contracts.classifications import (
     ClassificationAcceptance,
     ClassificationDrafts,
     ClassificationsInForce,
+    DraftRequest,
     DriftAcceptance,
     ListingReport,
     ReportedListings,
@@ -107,6 +108,8 @@ from sandbox_science.contracts.permission_requests import (
     GrantWithdrawal,
     PermissionConfirmation,
     PermissionConfirmed,
+    PermissionRefusal,
+    PermissionSupersession,
     WorkerPermissionAnswer,
 )
 from sandbox_science.contracts.provision_observations import MAX_OBSERVATION_BYTES
@@ -130,6 +133,7 @@ from .classifications import (
     ClassificationDesk,
     ClassificationReviewError,
     runtime_classifications,
+    runtime_policy,
 )
 from .documents_catalog import DocumentsCatalog
 from .environments import Environments
@@ -396,6 +400,8 @@ def create_app(
                 web.get("/v1/permission-requests", permission_requests),
                 web.post("/v1/permission-requests/{seq}/answer", answer_permission_request),
                 web.post("/v1/permission-requests/{seq}/confirm", confirm_permission_request),
+                web.post("/v1/permission-requests/{seq}/supersede", supersede_permission_request),
+                web.post("/v1/permission-requests/{seq}/refuse", refuse_permission_request),
                 web.post("/v1/permission-grants/withdraw", withdraw_permission_grant),
             ]
         )
@@ -878,18 +884,24 @@ def _runtime_sandbox(request: web.Request) -> Environments:
 
 
 async def bind_runtime_sandbox(request: web.Request) -> web.Response:
-    """Bind the agent runtime's sandbox to its project's policy revision in the policy
-    store, so that the policy middleware decides its MCP requests."""
+    """Bind the agent runtime's sandbox, or a project's connector sandbox, to its project's
+    policy revision in the policy store, so that the policy middleware decides its MCP
+    requests; a connector's only to the revision its fence was compiled from."""
     body = RuntimeSandboxRequest.model_validate_json(await _body(request))
     environments = _runtime_sandbox(request)
     _allowed(request, body.project_id)
     projects = _client(request).projects
     if projects is not None:
-        # A project-scoped client binds only its own project's runtime sandbox, as the
-        # gateway shows it (its project label); the pool's own token binds any.
+        # A project-scoped client binds only its own project's runtime or connector
+        # sandbox, as the gateway shows it (its project label); the pool's own token binds
+        # any.
         await environments.runtime_sandbox_of(body.project_id, body.sandbox_id)
     revision = await asyncio.to_thread(
-        environments.bind_runtime, body.project_id, body.sandbox_id, _client(request).projects
+        environments.bind_runtime,
+        body.project_id,
+        body.sandbox_id,
+        _client(request).projects,
+        body.policy,
     )
     return _json(
         RuntimeSandboxBinding(
@@ -909,24 +921,27 @@ async def unbind_runtime_sandbox(request: web.Request) -> web.Response:
 
 async def runtime_classifications_in_force(request: web.Request) -> web.Response:
     """The project's classification revisions in force for the servers named, each file as
-    stored: what the Kubernetes runtime manager compiles the agent runtime's fence with at
-    each creation of its sandbox. Read-only and for the client's own project; it shows no
+    stored, and its policy revision in force with its file: what a sandbox's owner compiles
+    a fence with at each creation of the sandbox (the Kubernetes runtime manager's agent
+    runtime, a connector sandbox). Read-only and for the client's own project; it shows no
     draft, acceptance record or drift (the operator's ``/v1/classifications`` do)."""
     environments = _runtime_sandbox(request)
     if set(request.query) - {"project", "server"} or len(request.query.getall("project", [])) != 1:
         raise WorkerError(ErrorKind.INVALID_REQUEST, "name one project and its servers")
     project = _identifier(request.query["project"], "project")
     servers = request.query.getall("server", [])
-    if not 1 <= len(servers) <= MAX_RUNTIME_SERVERS or len(set(servers)) != len(servers):
+    # No server reads the policy alone: a helper sandbox's owner compiles from it (MC-35).
+    if len(servers) > MAX_RUNTIME_SERVERS or len(set(servers)) != len(servers):
         raise WorkerError(
-            ErrorKind.INVALID_REQUEST, f"name 1 to {MAX_RUNTIME_SERVERS} distinct servers"
+            ErrorKind.INVALID_REQUEST, f"name at most {MAX_RUNTIME_SERVERS} distinct servers"
         )
     for server in servers:
         if not _SERVER_RE.fullmatch(server):
             raise WorkerError(ErrorKind.INVALID_REQUEST, "invalid server name")
     _allowed(request, project)
     found = await asyncio.to_thread(runtime_classifications, environments.store, project, servers)
-    return _json(found)
+    policy = await asyncio.to_thread(runtime_policy, environments, project)
+    return _json(found.model_copy(update={"policy": policy}))
 
 
 def restore_guard(environments: Environments) -> Callable[[str], Awaitable[None]]:
@@ -1271,6 +1286,54 @@ async def confirm_permission_request(request: web.Request) -> web.Response:
     return _json(PermissionConfirmed(confirmed=confirmed))
 
 
+async def supersede_permission_request(request: web.Request) -> web.Response:
+    """Withdraw MCP request ``seq`` for the later request a retry of the same call made under
+    another policy revision (docs/specs/connector-sandboxes.md, CS-37): any client, for its
+    own projects. The harness asks when a held call's retry is refused naming another
+    request than the one it waits on."""
+    desk = request.app[PERMISSION_DESK]
+    raw = request.match_info["seq"]
+    if not raw.isascii() or not raw.isdigit() or len(raw) > 18:
+        raise WorkerError(ErrorKind.INVALID_REQUEST, "invalid permission request")
+    asked = PermissionSupersession.model_validate_json(await _body(request))
+    _allowed(request, asked.project_id)
+    try:
+        superseded = await asyncio.to_thread(
+            desk.supersede, int(raw), _client(request).allows, asked, desk.clock.now()
+        )
+    except PermissionRequestError as exc:
+        if exc.missing:
+            raise WorkerError(ErrorKind.NOT_FOUND, str(exc)) from None
+        raise WorkerError(ErrorKind.CONFLICT, str(exc)) from None
+    except PermissionStoreError as exc:
+        raise WorkerError(ErrorKind.UNAVAILABLE, str(exc)) from None
+    return _json(superseded)
+
+
+async def refuse_permission_request(request: web.Request) -> web.Response:
+    """Deny MCP request ``seq``, one call's, for the run that delegated its caller (D99),
+    while nobody has answered it: any client, for its own projects. The harness asks when a
+    parent withdraws its child's request; a request the user answered first is a conflict,
+    and the parent is told so."""
+    desk = request.app[PERMISSION_DESK]
+    raw = request.match_info["seq"]
+    if not raw.isascii() or not raw.isdigit() or len(raw) > 18:
+        raise WorkerError(ErrorKind.INVALID_REQUEST, "invalid permission request")
+    asked = PermissionRefusal.model_validate_json(await _body(request))
+    _allowed(request, asked.project_id)
+    try:
+        refused = await asyncio.to_thread(
+            desk.refuse, int(raw), _client(request).allows, asked, desk.clock.now()
+        )
+    except PermissionRequestError as exc:
+        if exc.missing:
+            raise WorkerError(ErrorKind.NOT_FOUND, str(exc)) from None
+        raise WorkerError(ErrorKind.CONFLICT, str(exc)) from None
+    except PermissionStoreError as exc:
+        raise WorkerError(ErrorKind.UNAVAILABLE, str(exc)) from None
+    return _json(refused)
+
+
 async def monitor(request: web.Request) -> web.Response:
     """One project's monitor figures for a window (D103): an operator client's only, as
     they count other clients' calls and requests."""
@@ -1392,6 +1455,18 @@ async def classification_drafts(request: web.Request) -> web.Response:
     return _json(ClassificationDrafts(found))
 
 
+async def make_classification_draft(request: web.Request) -> web.Response:
+    """A draft of a project's server's classification from the latest listing its client
+    reported, from its hints alone (MC-32), for an admin to review and accept; the
+    workspace relays an admin's request for one."""
+    _classifications(request)
+    body = DraftRequest.model_validate_json(await _body(request))
+    desk = _classifications(request, body.project)
+    server = _server_name(request)
+    drafted = await _reviewed(lambda: desk.draft_from_hints(body.project, server, body.by))
+    return _json(drafted, status=201)
+
+
 async def accept_classification_draft(request: web.Request) -> web.Response:
     """The user's acceptance of a draft, edited or not, relayed by the workspace (CL-3)."""
     _classifications(request)
@@ -1403,7 +1478,7 @@ async def accept_classification_draft(request: web.Request) -> web.Response:
         raise WorkerError(ErrorKind.INVALID_REQUEST, "invalid draft")
     accepted = await _reviewed(
         lambda: desk.accept_draft(
-            body.project, server, draft, body.yaml, body.reason, body.operation_id
+            body.project, server, draft, body.yaml, body.reason, body.operation_id, body.by
         )
     )
     return _json(accepted, status=201)
@@ -1417,7 +1492,7 @@ async def accept_classification_drift(request: web.Request) -> web.Response:
     server = _server_name(request)
     accepted = await _reviewed(
         lambda: desk.accept_drift(
-            body.project, server, body.reason, body.operation_id, body.listings
+            body.project, server, body.reason, body.operation_id, body.listings, body.by
         )
     )
     return _json(accepted, status=201)
@@ -1564,6 +1639,7 @@ CHILD_ROUTES: Final = (
 CLASSIFICATION_ROUTES: Final = (
     web.get("/v1/classifications", classifications_in_force),
     web.get("/v1/classifications/{server}/drafts", classification_drafts),
+    web.post("/v1/classifications/{server}/drafts", make_classification_draft),
     web.post("/v1/classifications/{server}/drafts/{draft}/accept", accept_classification_draft),
     web.post("/v1/classifications/{server}/drift/accept", accept_classification_drift),
     web.post("/v1/mcp-listings", report_mcp_listing),

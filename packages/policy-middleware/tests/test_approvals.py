@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from sandbox_science.event_store import EventStore, StoreReader, verify_store
+from sandbox_science.event_store import EventStore, Record, StoreReader, verify_store
 from sandbox_science.policy import HardFloor, LoadedPolicy, PoolCeiling, reasons
 from sandbox_science.policy.approvals import (
     APPROVAL,
@@ -22,7 +22,7 @@ from sandbox_science.policy.approvals import (
     prepare_answer,
     withdrawal_payload,
 )
-from sandbox_science.policy_middleware import evaluator
+from sandbox_science.policy_middleware import cli, evaluator
 from sandbox_science.policy_middleware.cli import _read_records, main
 from sandbox_science.policy_middleware.evaluator import HttpRequestFacts, PolicyMiddleware
 from sandbox_science.policy_middleware.events import OPERATOR, StoreSink
@@ -200,6 +200,48 @@ def test_the_latest_answer_decides(
     assert main(["approve", "--settings", str(settings), "--request", str(seq)]) == 0
     assert main(["deny", "--settings", str(settings), "--request", str(seq)]) == 0
     assert middleware.evaluate_http(facts()).reason_code == reasons.APPROVAL_DENIED
+
+
+@pytest.mark.parametrize("by", ["worker", "operator"])
+def test_an_ending_stored_while_the_command_line_decides_refuses_its_answer(
+    middleware: PolicyMiddleware,
+    facts: FactsFactory,
+    settings: Path,
+    events: EventStore,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    by: str,
+) -> None:
+    """The operator's newest answer decides (D76), but only over the answers it saw: the
+    command line decides on what it read, and an ending stored after that read refuses its
+    answer, in the store transaction that would record it, so two writers never both win a
+    race. Here the command line reads the request approved, to take the approval back,
+    and meanwhile the worker refuses the call for the run that delegated its caller
+    (D99), or another operator answers it again; the answer that came first stands."""
+    seq = request_number(middleware.evaluate_http(facts()).reason)
+    assert main(["approve", "--settings", str(settings), "--request", str(seq)]) == 0
+    read = cli._read_records
+
+    def read_then_answered(path: Path, after: int) -> list[Record]:
+        records = read(path, after)
+        approvals = Approvals()
+        approvals.load(records)
+        kind, payload = prepare_answer(
+            approvals, seq, approve=by == "operator", scope=None, hours=None,
+            now=datetime.now(UTC),
+        )  # fmt: skip
+        events.append(kind, by, payload)  # after the read, before the answer
+        return records
+
+    monkeypatch.setattr(cli, "_read_records", read_then_answered)
+    capsys.readouterr()
+    assert main(["deny", "--settings", str(settings), "--request", str(seq)]) == 1
+    said = "approved" if by == "operator" else "denied"
+    assert f"error: permission request {seq} was {said} meanwhile" in capsys.readouterr().err
+    later = middleware.evaluate_http(facts(request_id="req-2"))
+    assert later.allowed == (by == "operator")
+    answers = [kind for kind in kinds(events) if kind in (APPROVAL, DENIAL)]
+    assert answers == [APPROVAL, APPROVAL if by == "operator" else DENIAL]
 
 
 def test_an_approval_expires(

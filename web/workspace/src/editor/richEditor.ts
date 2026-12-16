@@ -133,8 +133,8 @@ export interface RichCallbacks {
   onError(message: string): void;
   /** The selection or the document changed. */
   onSelect(): void;
-  /** The user asked to edit the selected formula. */
-  onEquation(): void;
+  /** The user asked to edit a formula: the one at `at` they clicked, else the selected one. */
+  onEquation(at?: number): void;
   /** The macros formulas render with (LD-28). */
   macros(): MacroSet;
   /** The user chose marked text: the comment thread it belongs to. */
@@ -179,10 +179,13 @@ export interface RichEditor {
    */
   selectRange(start: number, end: number, show?: boolean): void;
   format(name: FormatName, level?: number): void;
-  /** The selected formula, when the selection is one. */
-  equation(): Equation | null;
-  /** Put a formula in place of the selection. */
-  insertEquation(value: string, display: boolean): void;
+  /** The formula at `at`, or else the selected one, when there is one. */
+  equation(at?: number): Equation | null;
+  /** Where that formula is drawn, in the window. */
+  equationBox(at?: number): DOMRect | null;
+  /** Put a formula in place of the one at `at`, while it is there, or of the selection: a
+   * form opened on a formula edits that formula wherever the caret has gone since. */
+  insertEquation(value: string, display: boolean, at?: number): void;
   /** Put text in place of the selection, as typing it does. */
   insertText(text: string): void;
   setEditable(editable: boolean): void;
@@ -554,6 +557,7 @@ class FormulaView implements NodeView {
   ) {
     this.dom = document.createElement(node.type.name === 'math' ? 'div' : 'span');
     this.dom.className = 'rich-formula';
+    this.dom.title = 'Click to edit the formula';
     this.draw();
   }
 
@@ -727,6 +731,18 @@ function textChange(transaction: Transaction): { from: number; to: number; text:
 
 /** How long typing rests before what was typed is checked against the source. */
 const SETTLE_AFTER = 250;
+
+/** The formula at `at`, while one is there, or else the selected one; null for neither. */
+function formulaAt(view: EditorView, at?: number): { node: ProseNode; position: number } | null {
+  if (at !== undefined) {
+    const node = at <= view.state.doc.content.size ? view.state.doc.nodeAt(at) : null;
+    return node && FORMULAS.has(node.type.name) ? { node, position: at } : null;
+  }
+  const selection = view.state.selection;
+  return selection instanceof NodeSelection && FORMULAS.has(selection.node.type.name)
+    ? { node: selection.node, position: selection.from }
+    : null;
+}
 /** The longest that typing goes on unchecked. */
 const SETTLE_WITHIN = 2000;
 
@@ -775,6 +791,19 @@ export async function createRichEditor(
   );
 
   const formulaView = (node: ProseNode): NodeView => new FormulaView(node, callbacks.macros);
+  /** Select the formula an event is on and open its form: false when it is on none. */
+  const openFormula = (view: EditorView, event: Event): boolean => {
+    const target = event.target instanceof Element ? event.target : null;
+    const formula = target?.closest('.rich-formula');
+    if (!formula) return false;
+    const position = view.posAtDOM(formula, 0);
+    const node = view.state.doc.nodeAt(position);
+    if (!node || !FORMULAS.has(node.type.name)) return false;
+    event.preventDefault();
+    view.dispatch(view.state.tr.setSelection(NodeSelection.create(view.state.doc, position)));
+    callbacks.onEquation(position);
+    return true;
+  };
 
   const editor = Editor.make()
     .config((ctx) => {
@@ -800,27 +829,17 @@ export async function createRichEditor(
           return selection instanceof NodeSelection && SHOWN_ONLY.has(selection.node.type.name);
         },
         handleDOMEvents: {
-          // Choosing marked text names its thread; the click still places the caret.
-          click(_view, event) {
+          // Choosing marked text names its thread; the click still places the caret. A
+          // click on a formula opens its form beside it (the owner's comment of 2026-12-14:
+          // a double-click was not found).
+          click(view, event) {
+            if (openFormula(view, event)) return true;
             const target = event.target instanceof Element ? event.target : null;
             const id = target?.closest('[data-thread]')?.getAttribute('data-thread');
             if (id) callbacks.onThread?.(id);
             return false;
           },
-          dblclick(view, event) {
-            const target = event.target instanceof Element ? event.target : null;
-            const formula = target?.closest('.rich-formula');
-            if (!formula) return false;
-            const position = view.posAtDOM(formula, 0);
-            const node = view.state.doc.nodeAt(position);
-            if (!node || !FORMULAS.has(node.type.name)) return false;
-            event.preventDefault();
-            view.dispatch(
-              view.state.tr.setSelection(NodeSelection.create(view.state.doc, position)),
-            );
-            callbacks.onEquation();
-            return true;
-          },
+          dblclick: openFormula,
         },
       });
     })
@@ -1228,21 +1247,28 @@ export async function createRichEditor(
       editor.action(callCommand(COMMANDS[name].key, name === 'heading' ? (level ?? 2) : undefined));
       view.focus();
     },
-    equation() {
-      const selection = view.state.selection;
-      const node = selection instanceof NodeSelection ? selection.node : null;
-      if (!node || !FORMULAS.has(node.type.name)) return null;
+    equation(at) {
+      const node = formulaAt(view, at)?.node;
+      if (!node) return null;
       return {
         value: String(node.attrs.value),
         display: node.type.name === 'math' || Boolean(node.attrs.display),
       };
     },
-    insertEquation(value, display) {
+    equationBox(at) {
+      const found = formulaAt(view, at);
+      const shown = found ? view.nodeDOM(found.position) : null;
+      return shown instanceof Element ? shown.getBoundingClientRect() : null;
+    },
+    insertEquation(value, display, at) {
       const type = view.state.schema.nodes[display ? 'math' : 'inlineMath'];
       if (!type) return;
-      view.dispatch(
-        view.state.tr.replaceSelectionWith(type.create({ value: value.trim() })).scrollIntoView(),
-      );
+      const made = type.create({ value: value.trim() });
+      const found = at === undefined ? null : formulaAt(view, at);
+      const tr = found
+        ? view.state.tr.replaceWith(found.position, found.position + found.node.nodeSize, made)
+        : view.state.tr.replaceSelectionWith(made);
+      view.dispatch(tr.scrollIntoView());
       view.focus();
     },
     insertText(text) {

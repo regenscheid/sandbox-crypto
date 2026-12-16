@@ -25,6 +25,7 @@ from pydantic import (
 
 from sandbox_science.contracts.classifications import MAX_REPORTED_TOOLS, ReportedTool
 from sandbox_science.contracts.model import Contract, Counter, Identifier, Revision, Sha256
+from sandbox_science.contracts.oauth import Scopes
 from sandbox_science.contracts.worker import MediaType
 from sandbox_science.orchestrator.connectors import MAX_ANSWER_BYTES
 from sandbox_science.orchestrator.context.history.capture import (
@@ -55,7 +56,10 @@ from .transport import CONTROL_PROTOCOL
 ModelAlias = Annotated[
     str, StringConstraints(min_length=1, max_length=200, pattern=r"^[^\x00-\x1f\x7f]+$")
 ]
-AttemptId = Annotated[str, Field(pattern=r"^cap-[0-9a-f]{48}$")]
+AttemptId = Annotated[str, Field(pattern=r"^(?:cap|relay)-[0-9a-f]{48}$")]
+"""The authority object a request names: an attempt's capability (``cap-``) on the
+runtime's channel, or a relay (``relay-``) the host gave a connector on a connector's
+(docs/specs/connector-sandboxes.md, CS-14). Each channel finds only its own kind."""
 MAX_VIEW_BYTES = 8 * 1024 * 1024
 MAX_MODEL_RESPONSE_BYTES = 6 * 1024 * 1024
 MAX_BINARY_BYTES = MAX_ANSWER_BYTES
@@ -67,18 +71,38 @@ _MAX_BINARY_B64 = 4 * -(-MAX_BINARY_BYTES // 3)
 
 
 class Hello(Contract):
-    protocol: Literal[12] = CONTROL_PROTOCOL
+    protocol: Literal[14] = CONTROL_PROTOCOL
     image_revision: str = Field(min_length=1, max_length=128)
     apis: dict[ModelAlias, ApiKind] | None = Field(default=None, max_length=256)
     """The adapter the runtime chose for each of its aliases from the gateway's model
     information (CM-41); ``None`` when the gateway could not be asked."""
+    listed: tuple[Identifier, ...] = Field(default=(), max_length=64)
+    """On the direct path, the servers its client holds for listings only, awaiting their
+    classification (MC-31): control offers no run one. Its word only narrows what runs are
+    offered, and its client makes no run's request of them in any case."""
 
 
 class Ready(Contract):
-    protocol: Literal[12] = CONTROL_PROTOCOL
+    protocol: Literal[14] = CONTROL_PROTOCOL
     generation: Identifier
     projects: tuple[Identifier, ...] = Field(min_length=1, max_length=128)
     control_schema: Counter
+
+
+class ConnectorHello(Contract):
+    """A project's connector's handshake: its image's revision, its project and the servers
+    its settings name, which control takes only as its owner registered them (CS-11)."""
+
+    protocol: Literal[14] = CONTROL_PROTOCOL
+    image_revision: str = Field(min_length=1, max_length=128)
+    project: Identifier
+    servers: tuple[Identifier, ...] = Field(min_length=1, max_length=64)
+
+
+class ConnectorReady(Contract):
+    protocol: Literal[14] = CONTROL_PROTOCOL
+    project: Identifier
+    servers: tuple[Identifier, ...] = Field(min_length=1, max_length=64)
 
 
 class Waiting(Contract):
@@ -410,10 +434,11 @@ class ToolsListed(Contract):
 
 
 class McpRequest(Attempt):
-    """One MCP request of an attempt's connectors on the direct path (``mcp_request``,
-    host to runtime): the server, the method and its parameters, the session and run the
-    request names, and for a ``tools/call`` the model's call ID, under which the runtime
-    hands the result's binary items to the host (``publish_mcp_binary``)."""
+    """One MCP request of an attempt's connectors (``mcp_request``, host to runtime on the
+    direct path, or to a connector naming its relay): the server, the method and its
+    parameters, the session and run the request names, and for a ``tools/call`` the model's
+    call ID, under which the result's binary items come to the host
+    (``publish_mcp_binary``)."""
 
     call: str | None = Field(default=None, min_length=1, max_length=256)
     server: Identifier
@@ -432,6 +457,9 @@ class McpFailure(Contract):
     message: str = Field(max_length=4096)
     request: int | None = Field(default=None, strict=True, ge=1, le=10**18)
     unconfirmed_request: int | None = Field(default=None, strict=True, ge=1, le=10**18)
+    scopes: Scopes = ()
+    """For ``insufficient_scope``, the scopes the server's challenge asked (MC-58): its
+    word, which makes the connection ``scope_needed`` and grants nothing."""
 
 
 class McpAnswer(Contract):

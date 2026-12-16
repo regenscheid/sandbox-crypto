@@ -60,6 +60,7 @@ from pydantic import (
 from .ceiling import PoolCeiling, effective_resources
 from .classification import (
     ServerClassification,
+    awaiting_classification,
     class_action,
     classified_names,
     possible_classes,
@@ -68,6 +69,7 @@ from .decision import Action
 from .effects import EffectClass
 from .evaluate import (
     DEFAULT_FLOOR,
+    LISTING_METHODS,
     MCP_PROTOCOL_METHODS,
     evaluate_request,
     host_reach,
@@ -624,6 +626,22 @@ class OrchestratorTarget(StrictModel):
         if self.model_gateway is not None and self.model_gateway.relay_tls:
             raise ValueError("the model gateway is inspected, so that its routes can be limited")
         return self
+
+
+class ConnectorTarget(StrictModel):
+    """Settings for a project's connector sandbox (docs/specs/connector-sandboxes.md, CS-4):
+    the one platform service it may reach, control's connector listener. Its MCP egress is
+    compiled for its project apart (``compile_agent_mcp``) and merged in.
+
+    ``binaries`` names the interpreter that runs the connector's MCP client, so that nothing
+    else in that sandbox reaches control.
+    """
+
+    control: ServiceEndpoint
+    """Control's connector listener, never its runtime listener, the worker or a gateway."""
+    binaries: tuple[BinaryPattern, ...] = Field(min_length=1)
+    filesystem: SandboxFilesystem = SandboxFilesystem()
+    """Paths its image provides outside the workdir, such as its interpreter's prefix."""
 
 
 class OpenShellTargets(StrictModel):
@@ -1549,6 +1567,31 @@ def compile_orchestrator(target: OrchestratorTarget) -> OpenShellPolicy:
     )
 
 
+def compile_connector(target: ConnectorTarget) -> OpenShellPolicy:
+    """Compile a connector sandbox's platform policy: control's connector listener and
+    nothing else, no worker API, model gateway or package cache. Its channel is a
+    WebSocket, so OpenShell relays it (``protocol: tcp``), as the runtime's state service;
+    with ``relay_tls`` the connector completes TLS itself. The project's MCP endpoints and
+    the policy middleware (``compile_agent_mcp``) are merged in beside it."""
+    service = target.control
+    endpoint = (
+        Endpoint(host=service.host, ports=(service.port,), protocol="tcp", tls="skip")
+        if service.relay_tls
+        else Endpoint(host=service.host, ports=(service.port,), protocol="tcp")
+    )
+    return OpenShellPolicy(
+        filesystem_policy=_service_filesystem(target.filesystem),
+        landlock=HARD_LANDLOCK,
+        network_policies={
+            "sandbox-science-connector-control": NetworkPolicy(
+                name="Sandbox Science connector listener",
+                endpoints=(endpoint,),
+                binaries=tuple(Binary(path=path) for path in target.binaries),
+            )
+        },
+    )
+
+
 def _service_filesystem(extra: SandboxFilesystem) -> FilesystemPolicy:
     """The filesystem of a platform service's sandbox: the baseline and its image's paths."""
     return _filesystem(extra.read_only, extra.read_write)
@@ -1758,13 +1801,30 @@ def _mcp_server_policies(
                     f"port {port} is a control-plane port that OpenShell blocks; calls will fail",
                 )
             )
+        revision = (classifications or {}).get(name)
+        methods = MCP_PROTOCOL_METHODS
+        if awaiting_classification(server, revision):
+            # Listings only (MC-31): a session's methods and the listings, and no tool name
+            # whatever the policy's tool rules say, until the project's classification is
+            # accepted; no method that reads or asks for content.
+            effective, methods = server.model_copy(update={"tools": ToolRules()}), LISTING_METHODS
+            findings.append(
+                Finding(
+                    Severity.INFO,
+                    f"{subject}.classification",
+                    "the server awaits the project's accepted classification: its endpoint "
+                    "admits a session's methods and the listings, and no tool, until an admin "
+                    "accepts one",
+                )
+            )
+        else:
+            effective = _effective_tools(project, name, server, subject, findings, revision)
         rules, deny_rules = _tool_rules(
-            _effective_tools(
-                project, name, server, subject, findings, (classifications or {}).get(name)
-            ),
+            effective,
             class_action(project, name, EffectClass.UNCLASSIFIED).action,
             subject,
             findings,
+            methods=methods,
         )
         binding = _credential_binding(server, subject, findings)
         bindings_by_host.setdefault((server.host, port), set()).add(
@@ -1985,6 +2045,8 @@ def _tool_rules(
     default: Action,
     subject: str,
     findings: list[Finding],
+    *,
+    methods: frozenset[str] = MCP_PROTOCOL_METHODS,
 ) -> tuple[tuple[Rule, ...], tuple[DenyEntry, ...]]:
     """Translate tool lists into OpenShell rules that are never looser than the project's,
     but for the tools it escalates.
@@ -1999,13 +2061,17 @@ def _tool_rules(
     """
     prefix = server.tool_prefix or ""
     tools = server.tools
-    held = _CompiledTools.of(prefix, tools.allow, (*tools.escalate, *tools.deny), subject)
+    held = _CompiledTools.of(
+        prefix, tools.allow, (*tools.escalate, *tools.deny), subject, methods=methods
+    )
     chosen = held
     patterns_held = False
     if tools.escalate:
         exact_escalated = tuple(pattern for pattern in tools.escalate if "*" not in pattern)
         escalated_globs = tuple(pattern for pattern in tools.escalate if "*" in pattern)
-        chosen = _CompiledTools.of(prefix, (*tools.allow, *tools.escalate), tools.deny, subject)
+        chosen = _CompiledTools.of(
+            prefix, (*tools.allow, *tools.escalate), tools.deny, subject, methods=methods
+        )
         allowed = [prefix + pattern for pattern in tools.allow if "*" not in pattern]
         newly_denied = sorted(set(chosen.denied(allowed)) - set(held.denied(allowed)))
         if newly_denied:
@@ -2015,6 +2081,7 @@ def _tool_rules(
                 (*tools.allow, *exact_escalated),
                 (*escalated_globs, *tools.deny),
                 subject,
+                methods=methods,
             )
             findings.append(
                 Finding(
@@ -2087,8 +2154,11 @@ class _CompiledTools:
         admitted: Iterable[str],
         blocked: Iterable[str],
         subject: str,
+        *,
+        methods: frozenset[str] = MCP_PROTOCOL_METHODS,
     ) -> _CompiledTools:
-        """Rules admitting ``admitted`` and never a name ``blocked`` matches."""
+        """Rules admitting ``methods`` and the tools ``admitted`` names, never a name
+        ``blocked`` matches."""
         admitted = tuple(admitted)
         findings: list[Finding] = []
         blocking = sorted({_collapse(pattern) for pattern in blocked})
@@ -2131,7 +2201,7 @@ class _CompiledTools:
                         "(stricter)",
                     )
                 )
-        rules = [Rule(allow=AllowEntry(method=method)) for method in sorted(MCP_PROTOCOL_METHODS)]
+        rules = [Rule(allow=AllowEntry(method=method)) for method in sorted(methods)]
         # A lone '*' without a prefix may admit every name ('**') only when no deny pattern
         # exists; '**' then subsumes every other allow entry, which OpenShell would reject
         # beside it.
@@ -2211,8 +2281,8 @@ def _credential_binding(
         Finding(
             Severity.INFO,
             f"{subject}.auth",
-            f"provider {provider} must be attached to the agent runtime's sandbox and be "
-            "endpointless",
+            f"provider {provider} must be attached to the sandbox that makes the server's "
+            "calls and be endpointless",
         )
     )
     return CredentialBinding(provider=provider)

@@ -14,14 +14,45 @@
   import DocumentView from './DocumentView.svelte';
   import PollStatus from './PollStatus.svelte';
 
-  let { projectId }: { projectId: string } = $props();
-  const scope = untrack(() => `documents-page:${projectId}`);
+  let {
+    projectId,
+    sessionId = null,
+    compact = false,
+    open = null,
+  }: {
+    projectId: string;
+    /** The session whose pane shows the page, narrower: its own and the shared documents
+     * first, the whole project on request (the owner's decision of 2026-12-15). */
+    sessionId?: string | null;
+    /** The list alone, for the session's pane. */
+    compact?: boolean;
+    /** Open a document there, rather than beside this list. */
+    open?: ((id: string) => void) | null;
+  } = $props();
+  const scope = untrack(() =>
+    sessionId ? `documents-pane:${projectId}:${sessionId}` : `documents-page:${projectId}`,
+  );
   const kept = untrack(() => browserState.load(scope).draft ?? {});
   let selected = $state<string | null>(kept.selected || null);
   let query = $state(kept.query ?? '');
   let listOpen = $state(kept.list !== 'closed');
-  let where = $state<'all' | 'project' | 'session'>(
-    (['all', 'project', 'session'] as const).find((value) => value === kept.where) ?? 'all',
+  let where = $state<'all' | 'project' | 'session' | 'mine'>(
+    (['all', 'project', 'session', 'mine'] as const).find((value) => value === kept.where) ??
+      (untrack(() => sessionId) ? 'mine' : 'all'),
+  );
+  /** The scopes offered: in a session's pane, the session's (its workbook and the shared
+   * documents) or the whole project's; on the page, all, the workbooks or the project's. */
+  const scopes = $derived(
+    sessionId
+      ? ([
+          ['mine', 'This session'],
+          ['all', 'Whole project'],
+        ] as const)
+      : ([
+          ['all', 'All'],
+          ['session', 'Workbooks'],
+          ['project', 'Project'],
+        ] as const),
   );
   $effect(() => {
     browserState.save(scope, {
@@ -45,7 +76,11 @@
   const shown = $derived(
     (view.data ?? [])
       .filter((item) => !item.deleted)
-      .filter((item) => where === 'all' || item.scope === where)
+      .filter((item) =>
+        where === 'mine'
+          ? item.scope === 'project' || item.session_id === sessionId
+          : where === 'all' || item.scope === where,
+      )
       .filter((item) =>
         `${item.title} ${item.name}`.toLocaleLowerCase().includes(query.toLocaleLowerCase()),
       )
@@ -55,15 +90,19 @@
     (view.data ?? []).find((item) => item.document_id === selected) ?? shown[0] ?? null,
   );
   const where_ = (item: DocumentInfo) =>
-    item.scope === 'project' ? 'Project' : `Session ${visible(item.session_id ?? '')}`;
+    item.scope === 'project'
+      ? 'Project'
+      : item.session_id === sessionId
+        ? 'This session'
+        : `Session ${visible(item.session_id ?? '')}`;
   const today = (iso: string) => new Date(iso).toDateString() === new Date().toDateString();
 </script>
 
-<div class="page-head">
-  <div>
-    <h1>Documents</h1>
-    <p class="muted">The project's shared documents and each session's workbook</p>
-  </div>
+<div class="page-head" class:compact>
+  {#if !compact}<div>
+      <h1>Documents</h1>
+      <p class="muted">The project's shared documents and each session's workbook</p>
+    </div>{/if}
   <label class="sr-only" for="documents-search">Search documents</label>
   <input
     id="documents-search"
@@ -72,8 +111,8 @@
     bind:value={query}
   />
 </div>
-<div class="split" class:list-closed={!listOpen}>
-  {#if !listOpen}
+<div class="split" class:list-closed={!listOpen && !compact} class:compact>
+  {#if !listOpen && !compact}
     <button
       type="button"
       class="library-rail"
@@ -82,10 +121,10 @@
       onclick={() => (listOpen = true)}>Documents »</button
     >
   {/if}
-  <section class="library" aria-label="Library" hidden={!listOpen}>
+  <section class="library" aria-label="Library" hidden={!listOpen && !compact}>
     <div class="library-head">
       <div class="segmented" role="tablist" aria-label="Scope">
-        {#each [['all', 'All'], ['session', 'Workbooks'], ['project', 'Project']] as const as [value, label] (value)}
+        {#each scopes as [value, label] (value)}
           <button
             type="button"
             role="tab"
@@ -94,21 +133,21 @@
           >
         {/each}
       </div>
-      <button
-        type="button"
-        class="icon-button"
-        aria-label="Hide the document list"
-        title="Hide the document list"
-        onclick={() => (listOpen = false)}>«</button
-      >
+      {#if !compact}<button
+          type="button"
+          class="icon-button"
+          aria-label="Hide the document list"
+          title="Hide the document list"
+          onclick={() => (listOpen = false)}>«</button
+        >{/if}
     </div>
     <PollStatus phase={view.phase} hasData={view.data !== null} what="Documents" />
     {#each shown as item (item.document_id)}
       <button
         type="button"
         class="library-item"
-        aria-current={chosen?.document_id === item.document_id ? 'true' : undefined}
-        onclick={() => (selected = item.document_id)}
+        aria-current={!open && chosen?.document_id === item.document_id ? 'true' : undefined}
+        onclick={() => (open ? open(item.document_id) : (selected = item.document_id))}
       >
         <strong>{visible(item.title || item.name)}</strong>
         <small
@@ -123,8 +162,8 @@
         </p>{/if}
     {/each}
   </section>
-  <article class="reader" aria-label="Document">
-    {#if chosen}
+  <article class="reader" aria-label="Document" hidden={compact}>
+    {#if chosen && !compact}
       <div class="reader-bar">
         <a href={documentHref(projectId, chosen.document_id)}>Open the full page ↗</a>
       </div>
@@ -137,7 +176,7 @@
           compact
         />
       {/key}
-    {:else if view.data}
+    {:else if view.data && !compact}
       <p class="empty-note">
         Agents write documents with the document tool, and you can import one with
         <code>sandbox-science-harness document import</code>.
@@ -153,6 +192,16 @@
     min-height: 0;
     border-top: 1px solid var(--border);
     margin: 0 -32px;
+  }
+  /* In a session's pane: the list alone, the pane's full width. */
+  .split.compact {
+    margin: 0;
+    border-top: 0;
+  }
+  .split.compact .library {
+    max-width: none;
+    padding: 0;
+    border-right: 0;
   }
   .library-head {
     display: flex;

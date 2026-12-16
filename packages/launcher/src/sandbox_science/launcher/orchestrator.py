@@ -1,12 +1,19 @@
 # SPDX-License-Identifier: MIT
-"""Normal-launcher confined agent runtime; lifecycle authority stays on the host."""
+"""Normal-launcher confined agent runtime; lifecycle authority stays on the host.
+
+The runtime's sandbox reaches the worker, the model gateway's routes and control's runtime
+listener, and nothing else: it has no MCP endpoint, middleware, provider, project label or
+binding (docs/specs/connector-sandboxes.md, CS-8). With ``[mcp_direct]`` each project's
+connector sandbox makes that project's MCP requests (connectors.py), and ``control.json``
+names them in ``connectors``.
+"""
 
 from __future__ import annotations
 
 import json
 import secrets
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 from urllib.parse import urlsplit, urlunsplit
 
 from sandbox_science.policy.openshell import (
@@ -15,9 +22,8 @@ from sandbox_science.policy.openshell import (
     ServiceEndpoint,
     compile_orchestrator,
 )
-from sandbox_science.policy.store import PolicyStore
 
-from . import direct_mcp, mcp, parts, runtime_owner, sandboxes
+from . import mcp, parts, registrar, runtime_owner, sandboxes
 from .config import (
     LauncherConfig,
     LauncherError,
@@ -53,7 +59,8 @@ def recorded(layout: Layout) -> runtime_owner.Owned | None:
 
 
 def _binding(config: LauncherConfig, layout: Layout) -> runtime_owner.Binding:
-    """The runtime sandbox's binding to the project's policy revision, through the worker."""
+    """The runtime sandbox's binding, through the worker: one made before connector
+    sandboxes, which bound it to its one MCP project's revision, is removed as it goes."""
     api = sandboxes.WorkerApi(parts.worker_url(config), layout.token("launcher-worker"))
     return WorkerBinding(api, config.mcp_project())
 
@@ -175,34 +182,49 @@ def checks(node: str, build: Path) -> dict[str, str]:
     }
 
 
-def direct_egress(config: LauncherConfig) -> direct_mcp.DirectEgress | None:
-    """The runtime sandbox's compiled egress to the ``[mcp_direct]`` servers, if any.
-
-    Compiled on ``up`` and on every replacement (``prepare``), with the project's
-    classification revisions the policy store binds at that moment, so a revision accepted
-    while the runtime runs reaches its fence at the next replacement; the policy middleware
-    decides by the revision from the next call meanwhile."""
-    if config.mcp_direct is None:
+def connector_access(config: LauncherConfig, layout: Layout) -> dict[str, Any] | None:
+    """``control.json``'s ``connectors`` (CS-23): control's connector listener, the directory
+    of each project's registration, which the connector owner writes, the operator's bound
+    on connector projects and the canaries' interval. The servers, what the index says of
+    them and the connector projects are the managed records' (MC-26), which ``up`` writes
+    from ``[mcp_direct]`` as the file ``launcher``."""
+    spec = config.mcp_direct
+    if spec is None:
         return None
+    access: dict[str, Any] = {
+        "listen": configured(config).connector_listen,
+        "directory": str(layout.root / "connectors"),
+        "max": spec.max_connectors,
+    }
+    if config.canaries.enabled:
+        # Each project's canaries, through its own connector (CS-19).
+        access["canaries"] = {"interval": config.canaries.interval}
+    return access
+
+
+def sealing_key_file(layout: Layout) -> Path:
+    """The registrar's private key on a host (MC-19): the launcher's alone, mode 600 in a
+    directory of mode 700 under its state directory."""
+    return private_dir(layout.root / "sealing") / "registrar.json"
+
+
+def approval_commands(config: LauncherConfig, layout: Layout) -> dict[str, str]:
+    """``control.json``'s ``approval_commands`` (MC-16): how the operator approves a policy
+    entry on this host, and where the pool ceiling and the bound on connector projects are."""
+    worker = parts.commands(config) / parts.WORKER
     environments = config.openshell.environments
-    return direct_mcp.compile_direct(
-        policy=config.worker.policy,
-        ceiling=environments.ceiling,
-        targets=environments.targets,
-        project=config.mcp_project(),
-        servers=config.mcp_direct.servers,
-        python=configured(config).python,
-        classifications=PolicyStore(environments.policy_store).fence_classifications(
-            config.mcp_project(), sorted(config.mcp_direct.servers)
-        ),
-    )
+    return {
+        "policy": f"{worker} policy add --settings {layout.worker_settings} --project "
+        "{project} {project}.yaml",
+        "ceiling": f"the pool ceiling, {environments.ceiling}, then sandbox-science up",
+        "max": "[mcp_direct] max_connectors in the launcher's config, then sandbox-science up",
+        "provider": "[mcp_direct] providers in the launcher's config, the providers the "
+        "connectors may attach, then sandbox-science up",
+    }
 
 
-def prepare(
-    config: LauncherConfig, layout: Layout, egress: direct_mcp.DirectEgress | None = None
-) -> tuple[Path, Path]:
-    """Write scoped configuration and generated capability tokens, never read model keys;
-    ``egress`` is the direct path's, when the caller compiled it already."""
+def prepare(config: LauncherConfig, layout: Layout) -> tuple[Path, Path]:
+    """Write scoped configuration and generated capability tokens, never read model keys."""
     runtime, directory = configured(config), _directory(layout)
     upload = private_dir(directory / "upload")
     generation = "runtime-" + secrets.token_hex(12)
@@ -215,16 +237,9 @@ def prepare(
         control=control_url,
         python=runtime.python,
     )
+    # The platform services alone: each project's MCP requests leave from its connector
+    # sandbox (CS-8).
     policy = compile_orchestrator(target)
-    egress = egress or direct_egress(config)
-    if egress is not None:
-        # The direct path's servers, decided by OpenShell's native rules and the policy
-        # middleware, beside the platform services (D98).
-        policy = direct_mcp.merged(policy, egress.fragment)
-        for warning in egress.warnings():
-            print(f"the agent runtime's MCP egress: {warning}", flush=True)
-        for note in egress.fence_notes():
-            print(f"the agent runtime's MCP egress: {note}", flush=True)
     write_private(directory / "policy.yaml", policy.to_yaml())
     write_private(directory / "generation", generation + "\n")
     model, service = config.model, config.run_service
@@ -242,28 +257,25 @@ def prepare(
     }
     if service.math_checks is not None:
         host["checks"] = checks(parts.node(config) or service.node, service.math_checks)
-    direct = None
-    if config.mcp_direct is not None and egress is not None:
-        spec = config.mcp_direct
-        direct = egress.runtime()
-        # The run service's connector calls go to the runtime's client (D98).
-        host["direct"] = {
-            "project": egress.project,
-            "servers": list(spec.servers),
-            "about": spec.about,
-            "index": spec.index,
-        }
-        # The workspace's "Check availability" (POST /mcp-check), with a token of its own.
+    access = connector_access(config, layout)
+    if access is not None:
+        # The run service's connector calls go to each project's connector sandbox.
+        host["connectors"] = access
+        # The workspace's "Check availability" (POST /mcp-check) and the connectors' status
+        # (GET /mcp-status), with a token of its own.
         check = directory / "workspace-check.sha256"
         write_private(check, ensure_token(layout.token(parts.CHECK_CALLER)) + "\n")
         host["check_token_sha256_file"] = str(check)
-        if config.canaries.enabled:
-            # The direct path's canaries: control asks the runtime to list (list_mcp_tools).
-            host["canaries"] = {
-                "project": egress.project,
-                "servers": list(spec.servers),
-                "interval": config.canaries.interval,
-            }
+        # The launcher's fence of a project reaches control at once (POST /connectors/fence),
+        # with a token of its own (CS-10, CS-29).
+        fence = directory / "launcher-fence.sha256"
+        write_private(fence, ensure_token(layout.token(parts.FENCE_CALLER)) + "\n")
+        host["fence_token_sha256_file"] = str(fence)
+        host["approval_commands"] = approval_commands(config, layout)
+        # The registrar's key pair, made once (MC-19): control gets its public half, the
+        # only half this process reads.
+        made = registrar.make_key(sealing_key_file(layout), f"host-{secrets.token_hex(8)}")
+        host["sealing"] = made.model_dump(mode="json")
     aliases = tuple(
         dict.fromkeys(
             alias
@@ -291,15 +303,27 @@ def prepare(
         else None,
         refusal_fallback=model.refusal_fallback,
         generation=generation,
-        mcp=direct,
     )
     write_private(directory / "control.json", json.dumps(host) + "\n")
     write_private(upload / "runtime.json", json.dumps(agent) + "\n")
     return directory, upload
 
 
-async def start(config: LauncherConfig, layout: Layout, supervisor: Supervisor) -> None:
-    """Start the trusted capabilities, then the VM agent service; never execute a host loop."""
+class Connectors(Protocol):
+    """The connector sandboxes' owner, which starts them once control runs
+    (``connectors.ConnectorOwner``)."""
+
+    async def start(self) -> None: ...
+
+
+async def start(
+    config: LauncherConfig,
+    layout: Layout,
+    supervisor: Supervisor,
+    connectors: Connectors | None = None,
+) -> None:
+    """Start the trusted capabilities, then each project's connector sandbox, then the VM
+    agent service; never execute a host loop."""
     configured(config)
     await delete_recorded(config, layout)
     directory, upload = prepare(config, layout)
@@ -319,21 +343,22 @@ async def start(config: LauncherConfig, layout: Layout, supervisor: Supervisor) 
         ),
         config.start_timeout,
     )
+    if connectors is not None:
+        # Before the runtime, so that a run's first call finds its project's connector.
+        await connectors.start()
     supervisor.on_stop("delete the orchestrator sandbox", lambda: delete_recorded(config, layout))
     await _agent(config, layout, supervisor, directory, upload)
 
 
 async def replace(config: LauncherConfig, layout: Layout, supervisor: Supervisor) -> None:
-    """Explicit runtime replacement preserves control/UI and never creates Resume intent.
-    The direct path's egress is compiled first, so that files that do not compile leave
-    the running runtime alone."""
-    egress = direct_egress(config)
+    """Explicit runtime replacement preserves control/UI and never creates Resume intent;
+    the connector sandboxes are left alone (CS-31)."""
     await supervisor.stop_part("agent-runtime")
     await delete_recorded(config, layout)
     await runtime_owner.wait_unoccupied(
         f"http://{configured(config).control_listen}/health", timeout=config.stop_timeout
     )
-    directory, upload = prepare(config, layout, egress)
+    directory, upload = prepare(config, layout)
     await _agent(config, layout, supervisor, directory, upload)
 
 
@@ -342,15 +367,13 @@ async def _agent(
 ) -> None:
     runtime = configured(config)
     cli = mcp.OpenShell(config)
+    # No provider, project label or binding (CS-8): the runtime makes no MCP request.
     owned = await runtime_owner.create_owned(
         _ownership(layout),
         cli,
         image=runtime.image,
         policy=directory / "policy.yaml",
         timeout=config.start_timeout,
-        binding=_binding(config, layout),
-        providers=config.mcp_direct.providers if config.mcp_direct is not None else (),
-        project=config.mcp_project(),
     )
     await runtime_owner.install(
         cli,

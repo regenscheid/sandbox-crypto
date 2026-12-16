@@ -181,6 +181,12 @@
   cursor: pointer;
 }
 
+/* A formula opens its form on a click: shaded under the pointer, so that it is found. */
+.rich-editor .rich-formula:hover {
+  border-radius: 4px;
+  background: var(--accent-soft);
+}
+
 .rich-editor .rich-formula.ProseMirror-selectednode,
 .rich-editor .rich-image.ProseMirror-selectednode,
 .rich-editor .rich-front-matter.ProseMirror-selectednode,

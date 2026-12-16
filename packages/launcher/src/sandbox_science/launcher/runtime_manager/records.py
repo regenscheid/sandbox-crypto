@@ -13,6 +13,11 @@ directory, replaced in one step and synced:
     infrastructure-recovery.json  the journal of automatic actions (``RecoveryState``)
     credentials.json              the in-flight credentials request, and whether an exec used it
     request.json, result.json     an operator request and its receipt
+    provider-refresh.json         the operator's request to update the MCP provider at the Pod's
+                                  next start, which its registering init container takes
+    provider-refreshed.json       that update, done, until the manager has said so
+    connectors/<project>/         each connector project's records, current sandbox, token
+                                  request journal and recovery journal (``connectors``)
     request.claimed.json          the request the serving process has taken and is answering
     request.lock                  held by the one operator request waiting for its receipt
     serve.lock                    held by the one serving process
@@ -20,8 +25,8 @@ directory, replaced in one step and synced:
     policy.yaml, runtime.json     the runtime sandbox's policy and settings
 ```
 
-The runtime's token is never written here: it is held in memory, and in a private
-temporary file only while it is uploaded.
+The runtime's token is never written here, nor a connector's: each is held in memory,
+and in a private temporary file only while it is uploaded.
 """
 
 from __future__ import annotations
@@ -38,15 +43,30 @@ from pydantic import AwareDatetime, Field, StringConstraints, ValidationError, m
 from sandbox_science.contracts import SYSTEM_CLOCK, Clock
 from sandbox_science.contracts.model import Contract
 from sandbox_science.launcher import replacement
+from sandbox_science.launcher.access_provider import REFRESHED
 from sandbox_science.launcher.config import LauncherError, error_text
 from sandbox_science.launcher.runtime_owner import Owned
 from sandbox_science.launcher.state import write_private
 
 _RECORD_BYTES = 16 * 1024
+PROVIDER_DIRECTORY = "provider"
+"""The directory of the state directory that the manager Pod's registering init container
+mounts, and nothing else of it (``kubernetes_bundle.PROVIDER_SUBPATH``)."""
+PROVIDER_REFRESH = "provider-refresh.json"
+"""In it, the operator's request to update the MCP provider (``request refresh-provider``),
+which that init container takes at the Pod's next start."""
+PROVIDER_REFRESHED = REFRESHED
+"""In it, what that init container leaves once it updated the provider."""
 ROLLED_BACK = "create_rolled_back"
 """``sandbox.json``'s ``outcome`` for a create the gateway rolled back."""
 NoteKind = Literal[
-    "gateway_unreachable", "control_unreachable", "action_failed", "blocked", "volumes"
+    "gateway_unreachable",
+    "control_unreachable",
+    "action_failed",
+    "blocked",
+    "volumes",
+    "replacing",
+    "connector_waiting",
 ]
 """What a status note is about, so that it is cleared when that condition ends."""
 MAX_RUNTIMES = 256
@@ -208,6 +228,11 @@ class Status(Contract):
     note_kind: NoteKind | None = None
     note_since: AwareDatetime | None = None
     """When the condition began; it stays while the condition lasts."""
+    connectors: dict[str, Annotated[str, StringConstraints(max_length=512)]] = Field(
+        default_factory=dict[str, str], max_length=32
+    )
+    """Each connector project's connector: running in its sandbox, not running, blocked and
+    why, or none for a policy that leaves every server out."""
 
     @model_validator(mode="after")
     def _note(self) -> Self:
@@ -221,8 +246,12 @@ class Status(Contract):
 class ManagerRequest(replacement.Request):
     """An operator's request to the serving manager, bound to its instance nonce."""
 
-    action: Literal["bootstrap", "replace", "stop", "forget"]
+    action: Literal[
+        "bootstrap", "replace", "stop", "forget", "refresh-provider", "replace-connector"
+    ]
     delete: bool = False
+    project: str | None = Field(default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+    """With ``replace-connector``, the connector project whose connector is replaced."""
 
     @model_validator(mode="after")
     def _manager(self) -> Self:
@@ -230,6 +259,8 @@ class ManagerRequest(replacement.Request):
             raise ValueError("a runtime manager request names the manager's instance")
         if (self.action == "stop") != self.delete:
             raise ValueError("stop is teardown: it needs delete, which nothing else takes")
+        if (self.action == "replace-connector") != (self.project is not None):
+            raise ValueError("replace-connector names a project, which nothing else takes")
         return self
 
 
@@ -398,6 +429,9 @@ class VolumeReport(Contract):
     status`` shows."""
 
     at: AwareDatetime
+    connector_claims: tuple[ObjectName, ...] = Field(default=(), max_length=MAX_RUNTIMES)
+    """Workspace claims of connector sandboxes the look found: an error each, since a
+    connector mounts its anchor claim and gets none of OpenShell's own."""
     current: ObjectName | None = None
     """The current runtime's volume."""
     retained: str | None = Field(default=None, pattern=r"^ss-orch-[0-9a-f]{10}$")

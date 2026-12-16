@@ -2,10 +2,16 @@
 """Which failures a later attempt can get past, and how long to wait before one (D100).
 
 The classifier reads an exception's type, HTTP status and the fixed messages the model
-client and the confined runtime raise; it never reads model or tool output. A gateway
-budget refusal, a context limit, a policy denial or any unrecognized error is not
-transient, so automatic recovery stops on it with a durable reason. The retry policy is
-pure: the caller persists each decision it returns.
+client, the confined runtime and the gateway's own connection errors carry; it never
+reads model or tool output. A gateway budget refusal, a context limit, a policy denial
+or any unrecognized error is not transient, so automatic recovery stops on it with a
+durable reason. Nor is a model service that cannot be reached (``model_unavailable``,
+the owner's decision of 2026-12-15): the gateway answered 502 or 503 through the
+client's own retries of a few minutes; its 5xx says, after its own retries, that its
+upstream could not be connected to; or the client could not connect to the gateway
+itself through its retries. A later attempt would fail the same way until the service is
+back, so the run stops with that reason and its input waits for the user's Resume. The
+retry policy is pure: the caller persists each decision it returns.
 """
 
 from __future__ import annotations
@@ -29,6 +35,7 @@ from sandbox_science.orchestrator.model import (
 from sandbox_science.orchestrator.worker_client import WorkerAPIError, WorkerProtocolError
 
 from .kernels import observation_busy
+from .outage import MAX_DETAIL, UNAVAILABLE
 
 Transient = Literal[
     "network",
@@ -63,9 +70,27 @@ TRANSIENT: Final[frozenset[str]] = frozenset(
 REASON_PREFIX: Final = "transient:"
 """A work's reason when a Resume branch ended on a transient failure, before its detail."""
 _GATEWAY_TIMEOUTS: Final = frozenset({504, 524})
+_UNAVAILABLE_STATUSES: Final = frozenset({502, 503})
+"""The gateway, or the proxy in front of it, has no upstream that answers: LiteLLM's
+"no deployments available" and a proxy's bad gateway. The client has retried them for a
+few minutes already (``model.RETRIED``)."""
+_UNREACHABLE: Final = (
+    "cannot connect to host",
+    "connect call failed",
+    "connection refused",
+    "all connection attempts failed",
+)
+"""Fixed texts of a connection that could not be made: aiohttp's, asyncio's, the
+operating system's and httpx's, as the client's own error quotes them ("cannot reach the
+model gateway: ClientConnectorError: Cannot connect to host …") or LiteLLM's 5xx quotes
+its upstream's ("OpenAIException - Cannot connect to host codex-openai-adapter:8080 …
+[Connect call failed …]"). A connection dropped mid-call, a reset or a timeout is not
+one: the service was reached, and those stay transient."""
+_UNREACHED: Final = "cannot reach the model gateway"
+"""How the client's own connection error begins (``model.GatewayModel._post``)."""
 _MESSAGES: Final[tuple[tuple[str, Transient], ...]] = (
     ("confined model runtime unavailable", "bridge_loss"),
-    ("cannot reach the model gateway", "network"),
+    (_UNREACHED, "network"),
     ("gave no answer within", "model_timeout"),
     ("stream ended without a final response", "incomplete_stream"),
     ("response body was incomplete", "incomplete_stream"),
@@ -75,7 +100,11 @@ _MESSAGES: Final[tuple[tuple[str, Transient], ...]] = (
 runtime's wire (its error reply keeps the message and status, not the type)."""
 
 
-def _one(error: BaseException) -> Transient | None:
+Kind = Transient | Literal["model_unavailable"]
+"""A classified failure: a transient one, or a model service that cannot be reached."""
+
+
+def _one(error: BaseException) -> Kind | None:
     if isinstance(error, GatewayBudgetError | ContextLimitError | WorkerProtocolError):
         return None
     if isinstance(error, IncompleteStreamError):
@@ -93,10 +122,21 @@ def _one(error: BaseException) -> Transient | None:
         return "worker_loss" if str(error).startswith("worker_unknown_effect") else "bridge_loss"
     if isinstance(error, ModelError):
         text = str(error).lower()
+        status = error.status
+        # Only the gateway's error answer and the client's own connection error are read
+        # for a connect failure, never a message that may quote the model's answer.
+        connecting = (
+            text.startswith(_UNREACHED)
+            if status is None
+            else status >= 500 and status not in _GATEWAY_TIMEOUTS
+        )
+        if status in _UNAVAILABLE_STATUSES or (
+            connecting and any(marker in text for marker in _UNREACHABLE)
+        ):
+            return UNAVAILABLE
         for marker, kind in _MESSAGES:
             if marker in text:
                 return kind
-        status = error.status
         if status is not None and status in _GATEWAY_TIMEOUTS:
             return "gateway_timeout"
         if status is not None and (status in RETRIED or status >= 500):
@@ -109,8 +149,8 @@ def _one(error: BaseException) -> Transient | None:
     return None
 
 
-def classify(error: BaseException) -> Transient | None:
-    """The transient kind of ``error`` or of one of its causes; ``None`` when permanent.
+def _found(error: BaseException) -> tuple[Kind, BaseException] | None:
+    """The kind of ``error`` or of the first of its causes that has one, with that error.
 
     A permanent error anywhere first in the chain wins: a budget refusal wrapped in a
     connection error is still a refusal.
@@ -122,9 +162,28 @@ def classify(error: BaseException) -> Transient | None:
         if isinstance(current, GatewayBudgetError | ContextLimitError | WorkerProtocolError):
             return None
         if (kind := _one(current)) is not None:
-            return kind
+            return kind, current
         current = current.__cause__ or current.__context__
     return None
+
+
+def classify(error: BaseException) -> Transient | None:
+    """The transient kind of ``error`` or of one of its causes; ``None`` when permanent,
+    as a model service that cannot be reached is (``unavailable``)."""
+    found = _found(error)
+    if found is None or found[0] == UNAVAILABLE:
+        return None
+    return found[0]
+
+
+def unavailable(error: BaseException) -> str | None:
+    """What failed, when ``error`` or one of its causes says the model service cannot be
+    reached: that error's message, cut to ``MAX_DETAIL`` characters; ``None`` otherwise.
+    The message is the client's or the gateway's own, never the model's."""
+    found = _found(error)
+    if found is None or found[0] != UNAVAILABLE:
+        return None
+    return str(found[1])[:MAX_DETAIL] or type(found[1]).__name__
 
 
 @dataclass(frozen=True)

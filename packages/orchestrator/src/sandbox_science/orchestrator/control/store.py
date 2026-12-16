@@ -165,6 +165,27 @@ class ControlStore:
             except Exception:
                 _log.exception("an action after a committed change failed")
 
+    def truncate_log(self, *, wait: float = 0.25) -> bool:
+        """Copy the write-ahead log into the database and truncate it to nothing, outside
+        any change, so that a page a change overwrote (such as a cleared envelope's, with
+        ``secure_delete``) is left in neither file. A reader holding the log past ``wait``
+        seconds keeps it from finishing: False."""
+        if self.readonly:
+            return False
+        with self._lock:
+            db = self._connection()
+            self._unnested(db)
+            db.execute(f"PRAGMA busy_timeout={max(0, int(wait * 1000))}")
+            try:
+                (busy, _, _) = db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            except sqlite3.OperationalError as error:
+                if not _busy(error):
+                    raise
+                busy = 1
+            finally:
+                db.execute(f"PRAGMA busy_timeout={int(self.timeout * 1000)}")
+            return busy == 0
+
     def after_commit(self, action: Callable[[], None]) -> None:
         """Run ``action`` once the calling thread's open change commits, and never if it
         rolls back: for state outside the database, such as a cache, that must not hold

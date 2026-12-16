@@ -136,7 +136,7 @@
   {/if}
   <p class="outcome-links">
     {#if files}<a href={files}>Its files</a>{/if}
-    {#if run}<a href={runHref(projectId, sessionId, run.name)}>Its transcript</a>{/if}
+    {#if run}<a href={runHref(projectId, sessionId, run.name)}>Transcript</a>{/if}
     {#if showAgent}<button type="button" class="link-button" onclick={() => showAgent(delegationId)}
         >Its delegation card</button
       >{:else}<a href={agentHref(projectId, sessionId, delegationId)}>Its delegation card</a>{/if}

@@ -1383,12 +1383,27 @@ class Environments:
         if labels(document).get(PROJECT_LABEL) != project_id:
             raise refused
 
+    def project_revision(self, project_id: str) -> str | None:
+        """The project's policy revision in force for the sandboxes its owners bind (the
+        agent runtime's, a connector's): the one the policy store binds to the project (the
+        MCP proxy's binding), else the one granted to it last; None without either. Raises
+        StoreError when the store's binding cannot be read."""
+        revision = PolicyStore(self.settings.policy_store, "projects").binding(project_id)
+        return revision or self.records.latest_grant(project_id)
+
     def bind_runtime(
-        self, project_id: str, sandbox_id: str, projects: frozenset[str] | None = None
+        self,
+        project_id: str,
+        sandbox_id: str,
+        projects: frozenset[str] | None = None,
+        expected: str | None = None,
     ) -> str:
-        """Bind the agent runtime's sandbox to the project's policy revision: the one the
-        policy store binds to the project (the MCP proxy's binding), else the one granted to
-        it last. The policy middleware decides only sandboxes bound to a stored revision.
+        """Bind the agent runtime's sandbox, or a connector sandbox, to the project's policy
+        revision in force (``project_revision``). The policy middleware decides only
+        sandboxes bound to a stored revision. ``expected`` is the revision a connector's
+        fence was compiled from: when the project's revision in force is another, the bind
+        is a conflict, so that no sandbox is bound to a revision its fence was not compiled
+        from (docs/specs/connector-sandboxes.md, CS-5).
 
         A research environment's sandbox is bound by its own creation and revision, so
         this refuses one of those.
@@ -1404,13 +1419,18 @@ class Environments:
                     ErrorKind.POLICY_DENIED,
                     f"sandbox {sandbox_id!r} is bound, and not for {project_id}",
                 )
-            revision = PolicyStore(self.settings.policy_store, "projects").binding(project_id)
-            revision = revision or self.records.latest_grant(project_id)
+            revision = self.project_revision(project_id)
             if revision is None:
                 raise WorkerError(
                     ErrorKind.NOT_FOUND,
                     f"project {project_id!r} has no policy revision; an operator grants one"
                     " with `sandbox-science-worker policy add --project`",
+                )
+            if expected is not None and revision != expected:
+                raise WorkerError(
+                    ErrorKind.CONFLICT,
+                    f"project {project_id!r}'s policy revision in force is {revision}, not "
+                    f"{expected}: compile the connector's fence again",
                 )
             self.store.bind(sandbox_id, revision, project=project_id)
         except StoreError as error:
@@ -1578,7 +1598,10 @@ class Environments:
             return Outcome(
                 message=f"{UNKNOWN_OUTCOME}: the gateway shows {info.sandbox} without an identity"
             )
-        now = self.clock.now()
+        # Both clocks at the same moment: read either side of a slow listing, they would
+        # disagree by its length, and a second read due by the wall clock fall short by
+        # the monotonic one.
+        now, monotonic = self.clock.now(), self.clock.monotonic()
         refused = self.records.creation_refused(info)
         if refused is not None:
             return await self._refused_outcome(info, refused)
@@ -1613,7 +1636,6 @@ class Environments:
             return Outcome(sandbox_id=listing.sandbox_id)
         if listing.blocker is not None:
             return Outcome(message=f"{UNKNOWN_OUTCOME}: {listing.blocker}")
-        monotonic = self.clock.monotonic()
         local = self._absent_here.setdefault((info.environment_id, info.sandbox), (now, monotonic))
         seen = self.records.observe(info, observation(now, listing.names))
         recheck = self.settings.creation_recheck

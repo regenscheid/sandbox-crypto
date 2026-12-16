@@ -155,12 +155,12 @@ corresponding cluster authority; this is not a replacement for cluster Secret po
 
 | Secret setting | Required keys copied to `/private/<key>` |
 | --- | --- |
-| `secrets.control` | `control.json`, `runtime-manager-token.sha256`, `worker-token`, `control.crt`, `control.key`, `worker-ca.crt`; with `[mcp_direct]` also `mcp-check-token.sha256` |
+| `secrets.control` | `control.json`, `runtime-manager-token.sha256`, `worker-token`, `control.crt`, `control.key`, `worker-ca.crt`; with `[mcp_direct]` also `mcp-check-token.sha256`, and with `[connectors]` too `managed.toml` |
 | `secrets.workspace` | `worker-token`, `worker-ca.crt`; with `[mcp_direct]` also `mcp-check-token`, which no other Secret may project |
 | `secrets.worker` | `worker.toml`, `worker.crt`, `worker.key` |
 | `secrets.middleware` | `middleware.toml`, `middleware.crt`, `middleware.key` |
 | optional `secrets.cache` | `cache.toml` |
-| `secrets.runtime_manager` | `runtime-manager.json`, `control-models.json`, `manager-control.token`, `model.key`, `control-ca.crt`, and the OpenShell CLI profile `active-gateway`, `gateway-metadata.json`, `gateway-ca.crt`, `gateway-tls.crt`, `gateway-tls.key`; with `[mcp_direct]` also `manager-worker.token`, `agent-mcp-project-policy.yaml`, `agent-mcp-ceiling.yaml` and `agent-mcp-targets.yaml` ([the direct MCP path](#the-direct-mcp-path-opt-in)) |
+| `secrets.runtime_manager` | `runtime-manager.json`, `control-models.json`, `manager-control.token`, `model.key`, `control-ca.crt`, and the OpenShell CLI profile `active-gateway`, `gateway-metadata.json`, `gateway-ca.crt`, `gateway-tls.crt`, `gateway-tls.key`; with `[mcp_direct]` also `manager-worker.token`, `agent-mcp-project-policy.yaml`, `agent-mcp-ceiling.yaml` and `agent-mcp-targets.yaml` ([the direct MCP path](#the-direct-mcp-path-opt-in)), and with `[connectors]` too `sealing-key.json`, the registrar's private key ([connector sandboxes](#connector-sandboxes-opt-in)) |
 
 The runtime manager's Secret is its own (no other service may name it) and takes no
 `extra_files`. No other service's `extra_files` may name `manager-control.token`,
@@ -350,6 +350,7 @@ file:
 | `[openshell]` | The gateway `endpoint` (`https://host:port`; only the trusted manager and worker use it, so `https://openshell.openshell.svc:8080` works on any cluster domain, and the chart's server certificate covers `openshell.openshell.svc`), `gateway_id` (`openshell`), the middleware's `registration` (`sandbox-science-policy`), optional `audience` and `admin_hosts` (the deployment's own public addresses are the bundle's `network.owner_addresses`, [below](#explicit-network-authority)), `jwt_public_key` (the gateway's extension-token public key, from OpenShell's own Secrets), and the `manager` and `worker` client identities, each `ca`, `certificate` and `key` PEM paths issued by the gateway's client CA (prep step 5.1) |
 | `[cache]` | Exactly when the bundle has `secrets.cache`: the package cache's settings besides its listener, URL and directories (`cache_dir`, and `worker_state_dir`, the worker's state on the same PVC, whose environments' lockfiles pin files against eviction). It must enable at least one ecosystem (`pypi`, `conda`, `cargo`, `go`, `npm`, `opam`, `hackage`; `{}` takes that ecosystem's defaults): a cache with none answers 404 to every request, so `site` refuses it |
 | `[extra_files.<service>]` | A file for each other key the bundle's `extra_files` names, such as `s3-credentials` |
+| `sealing_key` | With `[connectors]`: a private file for the registrar's key pair, which the first render makes there (mode 600) and each later render reads, so that the credentials sealed to its key stay good; without it each render makes a new pair ([connector sandboxes](#connector-sandboxes-opt-in)) |
 
 A placement is `runtime_class_name` (`kata` or `kata-*`, default `kata`), the
 `node_selector` labels the site's Kata nodes carry, and `requests` and `limits`
@@ -378,9 +379,10 @@ one, as the renderer never overwrites its output), every file mode 600 and direc
   configuration, so only the gateway's Pod needs the CA. The README gives the
   `kubectl create configmap` and `helm upgrade` commands; the gateway restarts and
   connects to the middleware at startup, exiting if it cannot, so apply the bundle first.
-- `bootstrap/policy.yaml`, `secrets.sh` (one `kubectl create secret generic` per Secret,
-  `--from-file` only, no value inline) and a `README.md` with the remaining steps and
-  every `TODO(operator)`.
+- `bootstrap/policy.yaml`, with `[fetches]` `bootstrap/helpers.yaml` (the first helper
+  policy, [fetch sandboxes](#fetch-sandboxes-opt-in)), `secrets.sh` (one `kubectl create
+  secret generic` per Secret, `--from-file` only, no value inline) and a `README.md` with the
+  remaining steps and every `TODO(operator)`.
 
 What it generates: a private CA (ECDSA P-256) and server certificates for
 `<name>-control`, `<name>-worker` and `<name>-middleware` at `.<namespace>.svc` and
@@ -432,7 +434,9 @@ gateway peer and ports, since the worker creates every research sandbox through 
 gateway with its own client identity; the app Pod does not. Cache TCP 8090 requires both
 `secrets.cache` and nonempty `network.sandboxes`. With `[mcp_direct]`, the runtime manager
 also reaches the worker's TCP 8100, and the pool admits it there, to bind the runtime's
-sandbox. These are approved peer selectors,
+sandbox, or with `[connectors]` each connector sandbox; with `[connectors]` the app Pod
+also admits `network.runtimes` to control's connector listener, TCP 8445
+([connector sandboxes](#connector-sandboxes-opt-in)). These are approved peer selectors,
 not a promise that arbitrary OpenShell Pods have the template's labels. Sandbox traffic leaves through each sandbox's OpenShell supervisor Pod, so
 `network.runtimes` must select supervisor Pods; their labels are fixed by OpenShell, so
 the rule admits every supervisor of the gateway, and the runtime token decides which
@@ -525,7 +529,10 @@ and which do not (`notice:` lines). With it:
   manager's OpenShell CLI profile, and the Secret `provider_secret`'s two keys,
   `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET`, as its environment (each by name, with
   `secretKeyRef`: never any other key of the Secret) and no other container's, and creates the
-  provider in the gateway, or updates it, before the manager starts. The Secret holds those two
+  provider in the gateway when the gateway lacks it, before the manager starts. An existing
+  provider it updates only on the manager's `request refresh-provider`, which it finds on the
+  manager's volume and answers (`--refresh-marker`): an update closes every connection of every
+  sandbox the provider is attached to. The Secret holds those two
   keys only; the operator makes it from a file
   ([prep](KUBERNETES-PREP.md#the-direct-mcp-paths-provider)). The manager's NetworkPolicy
   adds the worker's TCP 8100, and the pool's admits the manager there.
@@ -586,6 +593,398 @@ that does not check against its digest, or a revision that does not compile into
 leaves them on the checked-in file too, while the middleware decides by the classification
 in force. The manager compiles before it deletes the old sandbox
 ([project revisions](MCP-CONNECTORS.md#project-revisions)).
+
+## Connector sandboxes (opt-in)
+
+Off by default: without `[connectors]`, `[mcp_direct]` serves its one project on the direct
+path, as above. With it, each connector project of the managed records gets a connector
+sandbox of its own, which makes that project's MCP requests under that project's policy, and
+the agent runtime's sandbox makes none; `[mcp_direct] projects` and its servers are the
+records the site's file makes first, and the app, the CLI or another file can make any
+project of the site a connector project, or assign it a server, without a render
+([managed connectors](specs/managed-connectors-and-skills.md#m2-as-built), MC-25 to MC-28) ([connector sandboxes](specs/connector-sandboxes.md),
+[MCP connectors](MCP-CONNECTORS.md#connectors-for-every-project-proposed)). It needs
+`[sandboxes]`. Keep it off until the lab on a cluster has run: the connector sandboxes the
+manager makes have not run on one yet. Each project's page then shows its own services in
+the states control's status gives them, a project the manager fences being one whose
+connector is down, its services unavailable, never one whose policy leaves them out
+([connector sandboxes](specs/connector-sandboxes.md), CS-20, CS-34).
+
+```toml
+[mcp_direct]
+projects = ["crypto", "lattice"]          # the projects that get connector sandboxes
+provider = "crypto-research-mcp"
+provider_secret = "research-mcp-provider"
+[mcp_direct.servers.crypto-research-mcp]
+credentials = { "CF-Access-Client-Id" = "CF_ACCESS_CLIENT_ID", "CF-Access-Client-Secret" = "CF_ACCESS_CLIENT_SECRET" }
+# projects = ["crypto"]                   # this server for some of them only
+
+[connectors]
+# max = 8                                 # at most 32 projects
+# runtime_class_name = "kata"             # by default the agent runtime's class and node labels
+# node_selector = { "example.org/kata-capable" = "true" }
+# requests = { cpu_millicores = 100, memory_mib = 256, ephemeral_storage_mib = 256 }
+# limits = { cpu_millicores = 1000, memory_mib = 768, ephemeral_storage_mib = 512 }
+[connectors.anchor]
+openshell_workspace = "default"           # the instance's OpenShell workspace
+# storage_class = "YOUR_REPLICATED_CLASS" # by default the cluster's default class
+# size = "64Mi"
+# mode = "pairs"                          # the one layout built
+```
+
+With `[connectors]`, `site` also writes `[mcp_direct]` and the site's `[skills.packs]` as
+the managed file `site` (`managed.toml` in control's Secret, `control.json`'s
+`managed_file`), which control applies as records at each start: the same projects,
+servers and provider, owned by the file, each credential `external`, read-only to the
+`sandbox-science-harness managed` commands (run in the control container with
+`--state-dir /var/lib/sandbox-science/control`) until detached. A server whose entry in
+the site's policy is a `bearer` one, with one credential header, is a `bearer` record.
+`site` checks the file as it makes it against what the records take: a server they could
+not take, such as one with two credential headers that differ only in case, is named with
+the rule it breaks, and nothing is rendered. Control serves runs by the
+records, and the runtime manager reads them from control at each poll (`GET
+/managed/connectors` on the manager listener, with its token), so a change takes effect
+within a poll and a connector's replacement; a file control cannot apply is logged, and
+control starts with the records as they were ([M1 as
+built](specs/managed-connectors-and-skills.md#m1-as-built), [M2 as
+built](specs/managed-connectors-and-skills.md#m2-as-built)). `control.json` keeps the
+connector listener, the canaries, `max` and where it keeps each project's token and
+registration (`connectors.directory`, `/run/sandbox-science/runtime-credentials/connectors/
+<project>/`), and the operator's command forms (`approval_commands`), which control's status
+fills in for a server a project's policy does not declare yet. The manager's `binding_only`
+worker client acts for every project of the site, the connector projects of `mcp_direct`
+first, so that a project made a connector project needs no new worker client (MC-27).
+
+The runtime manager is also the **registrar** of the managed servers' credentials ([M3 as
+built](specs/managed-connectors-and-skills.md#m3-as-built)): `site` makes its key pair, the
+private half `sealing-key.json` in the manager's Secret alone (no other service's
+`extra_files` may name it), the public half in `control.json`'s `sealing`, which control
+records at its start and `managed key` prints. Name a private file for the pair in the site,
+such as `sealing_key = "secure/sealing-key.json"`: the first render makes it there, mode
+600, and each later render reads it, so that what is sealed to it stays good. Without
+`sealing_key` each render makes a new pair, which fails the credentials still pending under
+the old one, to be entered again, and has the next `managed apply` seal each file's
+credential again; `site` says so in a notice. Once the Secrets are created, delete the
+rendered `secrets/runtime-manager/sealing-key.json`, or the whole rendered `secrets`
+directory, as the generated README says. A credential is sealed to the key where it is
+entered and stored only as an envelope; at each poll the manager reads the envelopes pending
+(`GET /managed/credentials` on the manager listener), opens each in a hardened process of
+its own, creates or updates the server's provider with the gateway CLI profile it already
+holds, reports the outcome, and attaches again each connector that attaches that provider.
+It deletes the `ss-mcp-<name>` provider it made for a server once no server uses it and no
+connector sandbox attaches it, and never another provider. Only the CLI and a file adopt a
+provider for a server, or set the credential of a server that adopts one: the app's admins
+cannot write the operator's providers, and `[mcp_direct] provider` may not be named
+`ss-mcp-…`, the registrar's own. The manager remembers, on its volume
+(`/var/lib/sandbox-science/runtime/registrar-writes.json`), the newest credential it took
+for each server, and applies none sealed earlier, so that a restored control store puts no
+old value back. On a new volume, or with that file lost, it takes nothing sealed before its
+first poll: set credentials once the runtime manager runs, after its log says so (`kubectl
+-n <namespace> logs deploy/<name>-runtime-manager | grep 'registrar memory begun at'`), and
+set again any it refuses. A refusal for an envelope's time names the sealer's clock and the
+manager's; if the manager's clock ran ahead when its memory was begun, it refuses what is
+sealed after its clock is put right and says so: delete the file (`kubectl -n <namespace>
+exec deploy/<name>-runtime-manager -- rm
+/var/lib/sandbox-science/runtime/registrar-writes.json`), then set those credentials again.
+A file's `credential_file` is for a host, since in the cluster it would put the value in the
+control container. To set a credential, a file's server's too, without its value entering
+the control container, seal it on your own machine and pass the envelope in:
+
+```bash
+kubectl -n <namespace> exec deploy/<name>-app -c control -- sandbox-science-harness managed key \
+  --state-dir /var/lib/sandbox-science/control > key.json
+kubectl -n <namespace> exec deploy/<name>-app -c control -- sandbox-science-harness managed show server \
+  notes --state-dir /var/lib/sandbox-science/control > server.json
+sandbox-science-harness managed seal notes --key key.json --server server.json \
+  --from-file secure/notes.env \
+  | kubectl -n <namespace> exec -i deploy/<name>-app -c control -- sandbox-science-harness managed \
+    credential set notes --envelope - --state-dir /var/lib/sandbox-science/control
+```
+
+`key.json` can be checked against the rendered `secrets/control/control.json`'s `sealing`
+before it is trusted: control serves the key, and a compromised control could serve its
+own.
+
+An older `[mcp_direct] project = "<p>"` is read as `projects = ["<p>"]`, and `site` and
+`check --site` say so in a notice: write `projects`. Without `[connectors]`, `projects` and a
+server's `projects` are refused, and the render and the Secrets are the direct path's as they
+were before connector sandboxes, so that an earlier manager reads them. `site` compiles each
+connector project's egress from the site's policy, refuses a bundle whose files do not
+compile, and says which projects get which servers; each project's revision in force in the
+cluster decides its calls. With `[connectors]`, `site` also puts control's Service on the
+research sandboxes' hard floor, beside the gateway's, in each spelling of its name: no
+research policy may name the connector listener by name. By address one may, where a
+project's policy names it exactly and the pool ceiling admits it: add the Service's address
+to `[openshell] admin_hosts` once the bundle is deployed (`kubectl -n <ns> get svc
+<name>-control -o jsonpath='{.spec.clusterIP}'`) and run `site` again, and the connector
+listener still takes a connector's token alone. It makes the workspace's check token as on
+the direct path, and recommends `[runtime_manager.volumes]` when it is off.
+
+**Turning connectors on.** At its first start with `[connectors]`, the manager replaces a
+runtime sandbox the direct path made, which holds its provider, project label and MCP
+endpoints as the gateway reports them: it says so in its log and in the status note
+(`replacing`), and the new runtime sandbox holds none of them. A project dropped from
+`mcp_direct.projects`, or every one once `[connectors]` is off again, loses its connector
+sandboxes at the manager's next start, and at `request stop --delete`, deleted by identity,
+tried again with backoff, and unbound; `kubectl apply` prunes nothing, so delete its anchor
+claims then: `kubectl -n <sandbox namespace> delete pvc -l
+sandbox-science.io/connector-project=<project>,sandbox-science.io/connector-namespace=<namespace>`.
+A project the records no longer make a connector project, or give no server, is fenced
+at the manager's next poll, its connector retired and its sandboxes deleted, and its slot
+freed once none is left. **Upgrading to the managed records:** the earlier `control.json`
+and `runtime-manager.json` are refused, so run `site` again and deploy; and if control
+cannot apply the site's `managed.toml` at that first start (logged at error), the records
+name none of `mcp_direct.projects`, and the manager retires every connector at its first
+poll: read control's log for the apply's line. `[mcp_direct]`'s server names, credential
+headers and their variables now take only what the records do (a-z, 0-9 and `-`, at most
+56; A-Z, a-z, 0-9 and `-`; A-Z, 0-9 and `_`, led by a capital), and a bundle outside them
+is refused at load. A `bearer` server is served again only once each project's policy
+entry for it names `key`, the provider's key that holds its token (and `header`, when not
+`Authorization`): until then it is left out, `awaiting_policy`, the status's `approval`
+the entry with `key` added. A stored record that no longer reads is held back alone,
+`invalid_record` in the status, for the operator to remove or disable with the `managed`
+commands ([MCP connectors](MCP-CONNECTORS.md#managed-records-lanes-m1-to-m3)). An anchor
+slot record (`slot.json`) the manager cannot read holds every slot until it is mended or
+removed, said once in its log; one of a project whose connector runs is written again
+from the claim that connector mounts. The first start with anchor slots replaces each connector, which holds no state; the
+earlier per-project claims are left to delete by hand with the same command, naming
+`sandbox-science.io/connector-project` without a value.
+
+- **The anchor claims.** OpenShell 0.1.10 gives every sandbox a workspace claim of the
+  gateway's default size in its one class, which a replacement leaves Released with a
+  retaining class, unless the sandbox's driver config mounts a claim of its own at or under
+  `/sandbox`. A connector needs no persistent workspace, and is replaced at every new policy
+  or classification revision of its project, so each connector sandbox mounts one of the two
+  anchor claims of a slot instead, read-only at `/sandbox/.anchor`, and OpenShell makes it
+  no workspace claim. The renderer makes `[connectors] max` slots (MC-28), each two claims in
+  the sandbox namespace, `<name>-anchor-<10 hex>-<slot>-a` and `-b`, the hex hashing the
+  bundle's namespace, the OpenShell workspace and the slot together, so that two instances
+  sharing a sandbox namespace never name the same claim; their labels
+  `sandbox-science.io/connector-slot` and `sandbox-science.io/connector-namespace` say whose
+  they are. The manager gives a connector project a free slot when its first connector is
+  made, records it on its volume (`connectors/<project>/slot.json`), and frees it once the
+  project has no connector and every sandbox of its is confirmed deleted; a project that
+  finds every slot held waits, its servers `awaiting_slot` in control's status and its runs
+  told so, until one frees or the operator raises `max` and renders. Each is read-write-once, `size` (16Mi to 1Gi) in `storage_class`, and
+  labelled `openshell.ai/sandbox-attachable: "true"` and
+  `openshell.ai/sandbox-attachable-workspace: <openshell_workspace>`, which OpenShell's
+  resource admission requires of a claim a sandbox names; with `[runtime_manager.volumes]`
+  its `openshell_workspace` must be the same. A read-write-once claim a sandbox holds on one
+  node cannot be attached on another, so a project's connectors mount the two in turn: each
+  record's name says which claim its sandbox mounts, a record stays until the gateway
+  confirms its sandbox gone, and a replacement mounts the claim no record names. While both
+  are held, by a connector still draining or not yet deleted and its successor, a further
+  replacement waits, at most the drain and the stop and deletion after it and a minute more,
+  and `request status` says what for. The class should be an ordinary replicated one that any node
+  can attach, with immediate binding (Longhorn's `longhorn`, with three replicas and no
+  strict locality, is one), not one that keeps a claim's data on its node; a claim just freed
+  may take a moment to detach from its node. One read-write-many claim could serve every
+  connector, but Longhorn serves one through a share-manager Pod that every connector would
+  then depend on; with two claims for each slot, a claim's failure stops that slot's project's
+  connector alone. The bundle is refused without the anchor, and the manager makes no
+  connector sandbox without a slot's claims; it never creates or deletes them. With
+  `[runtime_manager.volumes]` on, each look flags any connector sandbox's own workspace claim
+  (`workspace-<workspace>--ss-conn-<10 hex>`) as an error, in its log, `request status` and
+  the status note, and touches none.
+- **A connector's files.** Without the workspace claim `/sandbox` is the image's, which
+  OpenShell's sandbox user cannot write (it is uid 1000's, and OpenShell runs the sandbox as
+  uid 10001), and nothing in the image depends on OpenShell's user. So a connector's
+  settings, its token and control's CA go into `/tmp/connector`, made mode 700 before
+  anything is uploaded, which the connector's policy lets it write (OpenShell's baseline
+  `/tmp`). They are lost with the container, and every attach uploads them again.
+- **Control** gets `connectors` in place of `direct`: its connector listener on the Pod
+  network, TCP 8445 with control's TLS, which the control Service names too, and each
+  connector project, whose token control mints for the runtime manager
+  (`POST /connectors/credentials` on the manager listener, whose bound fits a project of the
+  most servers the config allows) and keeps with its registration in its memory volume beside
+  the runtime's token. A restart of control unregisters every project until the manager asks
+  again, and the manager's fence, `request stop --delete` and `request replace-connector`
+  have control unregister a project (`POST /connectors/unregister`): its runs are then offered
+  its servers and wait for its connector, as for one that is down, never told its policy
+  leaves every server out, and its connection closes as soon as its relays in flight end.
+- **The network.** The app Pod admits TCP 8445 from the `network.runtimes` peers alone: a
+  sandbox's traffic leaves through its supervisor Pod, whose labels OpenShell fixes, so no
+  NetworkPolicy can tell a connector sandbox from the runtime's or a research one. The runtime
+  is kept off the listener by its own OpenShell policy, which names control's 8443 alone and
+  which OpenShell enforces before anything leaves the sandbox, and by the token, which control
+  compares in constant time with the project's registered one and answers 404 to otherwise;
+  research sandboxes' policies name no control endpoint. The app Pod admits itself to TCP 8443,
+  and may reach it, as on the direct path, for the workspace's reads of control's status and
+  its checks.
+- **The workspace** gets every `[mcp_direct.servers]` server with its `about` purpose
+  (`--mcp-service`) and control's address by its Service name with its own check token and
+  the site's private CA (`--mcp-check`, `--mcp-check-token-file`, `--mcp-check-ca-file`), and
+  no project: control's status (`GET /mcp-status`) names each project's servers and their
+  states, and the user's check names its project and lists through that project's connector
+  ([workspace](WORKSPACE.md)). While the manager fences a project, at a new revision, `request
+  stop --delete` or `request replace-connector`, control has it unregistered, so its page
+  shows its connector down and its services unavailable since when, and its runs wait for
+  its next connector (CS-34).
+- **The runtime manager** owns the connector sandboxes, as it owns the runtime's, through the
+  OpenShell gateway: no Kubernetes right is added, and without `[runtime_manager.volumes]` it
+  makes no Kubernetes API call. It makes each project's connector without an operator command
+  while the runtime has a record, and never otherwise, compiled at each creation from the
+  project's policy revision and classification revisions in force that its worker client
+  reads, labelled for the project, with the providers its endpoints bind, and bound through
+  the worker to that revision once Ready. A connector is current only while everything it
+  was made from equals what the manager wants: the image, the servers and their settings,
+  the providers, the pool ceiling and targets, control's URL, the placement, the revisions in
+  force and its claim. Any difference, at a poll, at the manager's start or in a recovery,
+  fences first: before anything that can fail, its record goes and control unregisters the
+  project, tried again at every poll until control answers, and the old connector is retired,
+  draining first; a revision that does not compile then gives the project no connector, its
+  runs' calls `connector_unavailable`, and one that leaves every server out has control
+  register it with none, so that its runs are told so. A blocked project, and one not yet
+  attached again since the manager's start, is fenced too. A connector whose process ends, or
+  that runs under an earlier control, is attached again with a new token, and one whose
+  sandbox is gone, dead or made from other inputs made anew, within ten attempts, whatever
+  `recover_infrastructure` says; the worker, control or the gateway being away uses none, and
+  a teardown, `request replace-connector` and a project's new inputs begin them anew. Each
+  start attaches every current connector again first, and deletes the other recorded
+  sandboxes in the background. A deletion the gateway does not confirm is tried again with
+  backoff for 30 minutes, then kept, shown in status, and tried again by the next adopt,
+  `request replace-connector` or `request stop --delete`; an unbind the worker could not make
+  is tried at every poll. `request stop --delete` deletes every connector sandbox by identity
+  and unbinds it; replacing the runtime leaves them alone, and deletes the binding a runtime
+  sandbox of the direct path kept. A record without an ID is looked up: present, it takes the
+  gateway's ID; absent, it is cleared once no sandbox can come up under it any more, 7
+  minutes after the create's bound, and holds its claim until then; and each start, and each
+  recovery with no connector held, deletes by its ID any connector sandbox the gateway lists
+  with the manager's labels (`sandbox-science.io/project`,
+  `sandbox-science.io/connector-claims`, its anchor claims' digest, and
+  `sandbox-science.io/connector-claim`, the claim it mounts) that no record names; a
+  listing the manager cannot read skips that sweep, said once, and never stops a connector
+  being made. A recovery that finds nothing can be decided now (no policy revision in force
+  yet, a worker answer it cannot use) spends no attempt, backs off, says so once, and
+  status says what it waits for. While the worker does not answer the manager's calls for a
+  project, refuses them or answers what it cannot use, the manager notes
+  `connector_waiting`, naming the project and why, and `SandboxScienceManagerUnreachable`
+  fires once that has held 10 minutes ([alert rules](#alert-rules)); a project with no
+  policy revision yet is not noted. A
+  name the gateway reports under another ID blocks that project's connector alone: `request
+  replace-connector --project <project>`, answered at once and carried out in the project's
+  own task, fences it, drops that record, leaving the sandbox alone, deletes the project's
+  other connector sandboxes and has it made again. `request status` shows each project's
+  connector under `manager`'s `connectors` (running in its sandbox, or attached again shortly
+  under a control that restarted; recovering, with its attempt and why; gave up and why;
+  replaced at the operator's request, or why that stopped; waiting for an anchor claim or an
+  old sandbox's deletion; blocked and why; or no connector and why; then any sandbox of its
+  kept after its deletion's bound), and each project's recovery journal under `connectors`.
+- **The provider** is created when the gateway lacks it and updated only on `request
+  refresh-provider` and a restart of the manager's Pod, after which every connector is
+  attached again and takes the new value; the registering init container mounts only the
+  marker's directory of the manager's PVC (`runtime/provider`), which the state helper makes
+  first, mode 700: kubelet would make a missing one as root, which the manager refuses, so
+  the helper makes an empty one that is not the manager's own again, and leaves a file or
+  a link there, saying so with its path, for the manager to warn about. Check it by number,
+  since the images name uid 1000 `sandbox`: `kubectl -n <ns> exec
+  deploy/<name>-runtime-manager -- stat -c '%u:%g %a' /var/lib/sandbox-science/runtime/provider`
+  shows `1000:1000 2700` (`700` on a storage driver that applies no `fsGroup`). Without
+  `[connectors]` the init container creates or updates the provider at each start of the
+  Pod, as before
+  ([prep](KUBERNETES-PREP.md#the-direct-mcp-paths-provider)).
+- **Resources.** Each connector sandbox's workload Pod requests 0.1 CPU, 256 MiB of memory and
+  256 MiB of ephemeral storage, limited to 1 CPU, 768 MiB and 512 MiB unless `[connectors]`
+  says otherwise: its client holds at most 64 MiB of answers. With Kata's declared Pod
+  overhead (0.25 CPU and 130 MiB in the example RuntimeClass) a project costs about 0.35 CPU
+  and 390 MiB of requests on the Kata nodes, besides the supervisor Pod OpenShell sizes, and
+  its two anchor claims of 64 MiB, each times its class's replicas. Measured on the cluster on
+  2026-11-29 (OpenShell 0.1.10 under Kata): a sandbox went from create to Running in 7 to 28 s,
+  the first image pull on a node being the slow end, and at rest its agent container's process
+  held 11 to 18 MiB and its supervisor Pod 13 to 51 MiB.
+
+Run on the cluster on 2026-11-29, with a sandbox made by hand: the gateway admits a driver
+config that mounts a labelled claim read-only at `/sandbox/.anchor`, and the sandbox's Pod then
+runs under Kata with no workspace claim, no `workspace-init` container and no
+`volumeClaimTemplates`; a write into the anchor fails as read-only, and an upload into
+`/sandbox/connector` fails where one into `/tmp/connector` works. The connector sandboxes the
+runtime manager makes have not run on a cluster yet.
+
+## Fetch sandboxes (opt-in)
+
+With `[fetches]` (it needs `[connectors]`), the runtime manager fetches the managed skill
+sources in sandboxes of their own ([managed connectors and skills](specs/managed-connectors-and-skills.md#skill-sources),
+MC-35 to MC-37; [skills](SKILLS.md#managed-sources)):
+
+```toml
+[fetches]
+profile = "crypto-base"   # a site profile whose image has git and /opt/sandbox-science/bin/python
+# requests = { cpu_millicores = 100, memory_mib = 256, ephemeral_storage_mib = 256 }
+# limits = { cpu_millicores = 1000, memory_mib = 1024, ephemeral_storage_mib = 512 }
+```
+
+and, in the site file, the hosts they may reach:
+
+```toml
+[skills]
+source_hosts = ["github.com"]
+```
+
+- **What renders.** The bundle renders one more claim in the sandbox namespace,
+  `<name>-fetch-<10 hex>` (the hex hashing the bundle's namespace and the OpenShell workspace),
+  the anchor claims' size and class, read-write-once, labelled
+  `sandbox-science.io/connector-namespace` and attachable for `connectors.anchor`'s
+  workspace. Every fetch sandbox mounts it read-only at `/sandbox/.anchor`, as a connector
+  mounts its anchor, so that OpenShell gives it no workspace claim; fetches are made one at a
+  time, and a sandbox's deletion is confirmed before the next is made, so one claim serves.
+  It is read-write-once: a fetch whose Pod lands on another node than the last one's waits
+  for the claim to detach there, and a detach slower than the manager's `start_timeout`
+  fails that fetch, which is then asked again. Read-only-many would suit a claim that holds
+  nothing, if the class provisions one; that is not checked here.
+  `site` gives `runtime-manager.json` its `fetches`: the profile's image, its Kata class and
+  node labels with the fetches' requests and limits, the claim, and the pool ceiling and
+  targets, which the manager's Secret already holds beside connector sandboxes. The manager's
+  `binding_only` worker client acts for `ss-helpers` besides the connector projects: beside
+  connector sandboxes it binds no runtime sandbox, which is why `[fetches]` needs
+  `[connectors]`.
+- **The helper policy.** `site` writes `bootstrap/helpers.yaml` from `[skills]
+  source_hosts`: deny by default, and git upload-pack to those hosts on 443 alone, checked
+  as `policy add --helpers` checks it; with no hosts it has no rule, and `site` says every
+  fetch will wait. Step 3 of its README stores it, which is the operator's approval (MC-13):
+
+  ```sh
+  kubectl -n <namespace> exec -i deploy/<name>-pool -c worker -- sandbox-science-worker policy add \
+    --settings /private/worker.toml --helpers /dev/stdin < bootstrap/helpers.yaml
+  ```
+
+  A later list is a new file stored the same way, never a render: the manager reads the
+  revision in force at each fetch. Until one is stored, every fetch waits as
+  `awaiting_source_host`. With `[mcp_direct] auth_hosts`, the same file has an
+  `auth-endpoints` rule, HTTPS `GET` and `POST` to those hosts on 443, for the auth
+  sandboxes below; a host is a skill source's or an auth host, never both, and auth hosts
+  need `[fetches]`.
+- **A fetch** is a sandbox `ss-fetch-<10 hex>`, labelled `sandbox-science.io/project=ss-helpers`
+  and `sandbox-science.io/fetch=<id>`, with no provider, its policy the helper policy compiled
+  under the floor and the pool ceiling and narrowed to the source's host on 443, bound to that
+  revision; git runs there with the import's limits, and the manager reads its result, at most
+  48 MiB, deletes and unbinds the sandbox, and hands the result to control, which checks it
+  against its commit before keeping anything. Public repositories only: no git credential
+  reaches a fetch sandbox.
+- **An auth job** of a managed `oauth` server's connection (a discovery and registration, an
+  attempt's exchange, a refresh of its access token or a revocation of its grant, [managed
+  connectors](specs/managed-connectors-and-skills.md#m7-as-built))
+  is a sandbox `ss-auth-<10 hex>`, labelled `sandbox-science.io/project=ss-helpers` and
+  `sandbox-science.io/auth=<job>`, made as a fetch's is, from the helper policy's auth rules
+  narrowed to its auth hosts on 443, mounting the same claim, one helper sandbox at a time:
+  the fetches take the helpers' lock one fetch at a time, at most 4 a poll, so that an auth
+  job (a refresh before its token's expiry) waits for one fetch at most.
+  The registrar's job process (`oauth_job`, a process of its own beside the manager's)
+  makes its requests there through `openshell sandbox exec`, so that the manager's own
+  process holds no code or token; the sandbox is deleted and unbound after. Until the
+  helper policy lists a server's hosts its connection waits, `awaiting_auth_hosts`, naming
+  the host. An authorization server's endpoints must be on its issuer's own host, and the
+  auth hosts are the deployment's, not a server's: an authorization server on a listed host
+  may serve as any server's. The registrar refreshes each connection's token itself, from
+  an auth sandbox made before the quiet moment's pause, and pushes it with `provider update`
+  onto its stable placeholder; the gateway's own egress needs no token endpoint (MC-57's
+  option C, the owner's decision of 2026-12-15).
+- **Not run on a cluster yet** (lane M8, fixture F15): whether the gateway admits the fetch
+  and auth sandboxes' labels, claim and narrowed policy under Kata, whether the profile's
+  image runs the fetch program and the auth program, whether the policy middleware decides
+  their requests by the `ss-helpers` binding, and whether a running connector takes the
+  registrar's `provider update` of its stable placeholder on the Kubernetes driver as lab
+  F22 found it does on the VM driver, with several connector sandboxes attached to one
+  provider.
 
 ## Job sandboxes and node drains
 
@@ -1753,7 +2152,7 @@ The ConfigMap carries `configmap_labels` and the annotation `k8s-sidecar-target-
 | Alert | Fires when | Grouped by |
 | --- | --- | --- |
 | `SandboxScienceServiceErrors` | One service logged more than `error_threshold` records at `error` or `critical` within 5 minutes | `service` |
-| `SandboxScienceManagerUnreachable` (critical) | The runtime manager has noted `gateway_unreachable` or `control_unreachable` for over 10 minutes: it logs `event: runtime_manager_note` with the note's `kind` and `since` when the note starts and every 5 minutes while it holds, and the rule asks for a record within each 8 minutes, held for 10 (`for: 10m`). It resolves up to 8 minutes after the note clears | `service`, `kind` |
+| `SandboxScienceManagerUnreachable` (critical) | The runtime manager has noted `gateway_unreachable`, `control_unreachable` or `connector_waiting` (a project's connector waiting for the worker, which does not answer the manager's calls for the project, refuses them or answers what it cannot use) for over 10 minutes: it logs `event: runtime_manager_note` with the note's `kind` and `since` when the note starts and every 5 minutes while it holds, and the rule asks for a record within each 8 minutes, held for 10 (`for: 10m`). It resolves up to 8 minutes after the note clears | `service`, `kind` |
 | `SandboxScienceCreationUnknown` | The worker's reconciliation read a creation with an unknown outcome past `creation_grace` and could not yet confirm the sandbox present or absent: it logs `event: environment_creation_unknown` at each pass (every `creation_recheck`, 30 s by default), with the environment and project. The window is 15 minutes, longer than `creation_recheck`, so a creation unknown at every pass stays in it from one pass to the next; with a `creation_recheck` over 15 minutes, widen it. A creation it settles is `environment_creation_reconciled` instead | `service`, `project`, `environment` |
 | `SandboxScienceMcpCanaryChanged` | A scheduled [MCP canary](MCP-CONNECTORS.md#canaries) changed from `listed` (or no earlier result) to `unavailable`, `denied` or `timeout` (`event: mcp_canary_changed`): the notification. It resolves 20 minutes after the change | `service`, `server`, `status` |
 | `SandboxScienceMcpCanaryFailing` | Every canary of a server within `canary_window_minutes` (20) failed (`event: mcp_canary`, `status` not `listed`, and no listed one): it holds while the server keeps failing and resolves at its first listed result. The window must exceed the canaries' interval (15 minutes by default). With `[mcp_direct]` the bundle's control runs the canaries (`[mcp_direct.canaries]`): both canary rules fire from their logs where Alloy collects them | `service`, `server` |
@@ -1825,8 +2224,11 @@ OpenShell release or a second manager on the same volume.
 
 `request status` shows the serving process under `manager`. Its `note` says what needs
 attention now, and only now: `note_kind` is `blocked` (automatic action needs the
-operator), `gateway_unreachable`, `control_unreachable` or `action_failed`, the first
-of these that holds, and `note_since` when it began. A note clears itself when its
+operator), `gateway_unreachable`, `control_unreachable`, `action_failed` or, with
+`[connectors]`, `connector_waiting` (a project's connector waits for the worker, which
+does not answer the manager's calls for the project, refuses them or answers what the
+manager cannot use; the note names the project and why), the first of these that holds,
+and `note_since` when it began. A note clears itself when its
 condition ends, such as control or the gateway answering again or an action that
 succeeds after a failed one. A failed request's answer, and the note, name what failed:
 for an OpenShell command, its name, exit code and the last line it wrote (`openshell

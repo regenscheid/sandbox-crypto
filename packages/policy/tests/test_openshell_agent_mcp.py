@@ -11,9 +11,15 @@ from sandbox_science.policy import PoolCeiling, load_policy, parse_policy
 from sandbox_science.policy.openshell import (
     AgentMcpTarget,
     AnyOf,
+    ConnectorTarget,
     Endpoint,
+    OrchestratorTarget,
+    SandboxFilesystem,
+    ServiceEndpoint,
     ToolAdmission,
     compile_agent_mcp,
+    compile_connector,
+    compile_orchestrator,
     tool_admission,
 )
 
@@ -108,3 +114,84 @@ def test_without_servers_there_is_nothing_to_reach() -> None:
     compiled = compile_agent_mcp(policy, TARGET, ceiling=OPEN)
     assert compiled.policy.network_policies == {}
     assert compiled.policy.network_middlewares is None
+
+
+CONNECTOR = ConnectorTarget(
+    control=ServiceEndpoint(host="host.openshell.internal", port=8203),
+    binaries=("/opt/sandbox-science/bin/python*",),
+    filesystem=SandboxFilesystem(read_only=("/opt/sandbox-science",)),
+)
+
+
+def test_a_connector_sandbox_reaches_controls_connector_listener_and_nothing_else() -> None:
+    """Connector sandboxes, CS-4: no worker API, model gateway, package cache or runtime
+    listener; the one platform endpoint is the connector listener, relayed as control's
+    state service is, for the connector's interpreter alone."""
+    policy = compile_connector(CONNECTOR)
+    assert list(policy.network_policies) == ["sandbox-science-connector-control"]
+    (entry,) = policy.network_policies.values()
+    (point,) = entry.endpoints
+    assert (point.host, point.ports, point.protocol, point.tls) == (
+        "host.openshell.internal",
+        (8203,),
+        "tcp",
+        None,
+    )
+    assert [binary.path for binary in entry.binaries] == ["/opt/sandbox-science/bin/python*"]
+    assert policy.network_middlewares is None
+    assert policy.landlock is not None
+    assert policy.filesystem_policy is not None
+    assert "/opt/sandbox-science" in policy.filesystem_policy.read_only
+    # The runtime's services are no connector's.
+    runtime = compile_orchestrator(
+        OrchestratorTarget(
+            worker_api=ServiceEndpoint(host="host.openshell.internal", port=8100),
+            model_gateway=ServiceEndpoint(host="host.openshell.internal", port=4000),
+            state_service=ServiceEndpoint(host="host.openshell.internal", port=8202),
+            binaries=("/opt/sandbox-science/bin/python*",),
+        )
+    )
+    reached = {(e.host, port) for n in policy.network_policies.values() for e in n.endpoints
+               for port in e.ports}  # fmt: skip
+    for name, entry in runtime.network_policies.items():
+        for point in entry.endpoints:
+            assert {(point.host, port) for port in point.ports}.isdisjoint(reached), name
+    # In Kubernetes the connector completes TLS with control itself.
+    relayed = ConnectorTarget(
+        control=ServiceEndpoint(
+            host="control.research.svc.cluster.local", port=8445, relay_tls=True
+        ),
+        binaries=("/opt/sandbox-science/bin/python*",),
+    )
+    (point,) = (
+        compile_connector(relayed).network_policies["sandbox-science-connector-control"].endpoints
+    )
+    assert (point.protocol, point.tls) == ("tcp", "skip")
+
+
+def test_each_projects_connector_carries_its_own_projects_rules_and_revision() -> None:
+    """Two projects' connectors: each one's MCP egress names its own project and policy
+    revision in the middleware's config, so neither is decided as the other."""
+    other = parse_policy(
+        (ROOT / "examples" / "policy.yaml")
+        .read_text()
+        .replace("metadata:\n  name: ", "metadata:\n  name: other-", 1)
+    )
+    assert other.digest != EXAMPLE.digest
+    configs: dict[str, object] = {}
+    for project, loaded in (("crypto", EXAMPLE), ("lattice", other)):
+        target = TARGET.model_copy(update={"project": project})
+        compiled = compile_agent_mcp(loaded, target, ceiling=OPEN)
+        middlewares = compiled.policy.network_middlewares
+        assert middlewares is not None
+        configs[project] = middlewares["sandbox-science-policy"].config
+    assert configs == {
+        "crypto": {
+            "policy": {"name": EXAMPLE.policy.metadata.name, "digest": EXAMPLE.digest},
+            "mcp": {"project": "crypto", "caller": "agent-runtime"},
+        },
+        "lattice": {
+            "policy": {"name": other.policy.metadata.name, "digest": other.digest},
+            "mcp": {"project": "lattice", "caller": "agent-runtime"},
+        },
+    }

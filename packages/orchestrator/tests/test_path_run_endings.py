@@ -563,7 +563,7 @@ ENDINGS: Final[tuple[Ending, ...]] = (
         work=("stopped", "cancelled"),
         messages="held",
         owed=frozenset({"messages"}),
-        given=(TASK, "redelivered", NEXT),
+        # Stop really stops: the next message is answered alone (the owner, 2026-12-15).
         known={"owed": HELD_UNSAID},
     ),
     Ending(
@@ -644,7 +644,7 @@ ENDINGS: Final[tuple[Ending, ...]] = (
         work=("stopped", "cancelled"),
         messages="held",
         owed=frozenset({"messages"}),
-        given=(TASK, "redelivered", NEXT),
+        # Stop really stops: the next message is answered alone (the owner, 2026-12-15).
         known={"owed": HELD_UNSAID},
     ),
     Ending(
