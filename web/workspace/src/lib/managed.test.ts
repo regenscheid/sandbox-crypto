@@ -86,7 +86,7 @@ describe('a managed server’s state', () => {
     const [notes, portal, oauth] = managedOverview().servers;
     expect(credentialLine(notes!)).toMatch(/^Set .* by authentik:carol; applied /);
     expect(credentialLine(portal!)).toContain('operator in the provider crypto-portal');
-    expect(credentialLine(oauth!)).toContain('lane M7');
+    expect(credentialLine(oauth!)).toContain('sign-in at its authorization server');
     const failed = {
       ...notes!,
       credential: { ...notes!.credential!, state: 'failed', reason: 'the provider refused it' },

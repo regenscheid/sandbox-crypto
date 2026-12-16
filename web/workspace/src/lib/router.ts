@@ -33,7 +33,9 @@
  * - `#/projects/<project>/mcp` the project's connectors, and `…/mcp/<server>` with one
  *   server's classification open;
  * - `#/settings/connectors` the deployment's connectors and skills (Settings → Connectors &
- *   skills, docs/specs/managed-connectors-and-skills.md, MC-46).
+ *   skills, docs/specs/managed-connectors-and-skills.md, MC-46), and
+ *   `…/servers/<server>` the same page at one server's card, as a project's servers link to
+ *   it for its connection.
  */
 
 export type Route =
@@ -65,7 +67,7 @@ export type Route =
   | { view: 'memory'; project: string }
   | { view: 'skills'; project: string }
   | { view: 'mcp'; project: string; server?: string }
-  | { view: 'managed' }
+  | { view: 'managed'; server?: string }
   | { view: 'monitor'; project: string }
   | { view: 'usage'; project: string }
   | { view: 'session_usage'; project: string; session: string }
@@ -105,6 +107,12 @@ export function parseRoute(hash: string): Route {
   const parts = path.replace(/^\//, '').replace(/\/$/, '').split('/');
   if (parts.length === 2 && parts[0] === 'settings' && parts[1] === 'connectors')
     return { view: 'managed' };
+  if (parts.length === 4 && parts[0] === 'settings' && parts[1] === 'connectors') {
+    const server = decoded(parts[3]!);
+    return parts[2] === 'servers' && server !== null
+      ? { view: 'managed', server }
+      : { view: 'missing' };
+  }
   if (parts[0] !== 'projects') return { view: 'missing' };
   const project = parts.length >= 2 ? decoded(parts[1]!) : null;
   if (project === null) return { view: 'missing' };
@@ -218,9 +226,11 @@ export function mcpHref(project: string, server?: string): string {
   return server === undefined ? base : `${base}/${encodeURIComponent(server)}`;
 }
 
-/** The deployment's connectors and skills: Settings → Connectors & skills (MC-46). */
-export function managedHref(): string {
-  return '#/settings/connectors';
+/** The deployment's connectors and skills: Settings → Connectors & skills (MC-46), at one
+ * server's card when it is named. */
+export function managedHref(server?: string): string {
+  const base = '#/settings/connectors';
+  return server === undefined ? base : `${base}/servers/${encodeURIComponent(server)}`;
 }
 
 /** The project's Monitor view (D103). */

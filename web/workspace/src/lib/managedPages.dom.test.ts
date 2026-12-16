@@ -195,7 +195,7 @@ describe('Settings → Connectors & skills', () => {
     const approvals = target.querySelector('#managed-approvals')!;
     expect(approvals.textContent).toContain('notes in p1');
     expect(approvals.textContent).toContain('policy add --project p1');
-    // The OAuth server's state shows; connecting it is lane M7's.
+    // The OAuth server's state shows, its Connect disabled (connections.dom.test.ts).
     const oauth = card(target, 'Server oauth-server');
     expect(oauth.textContent).toContain('Awaiting connection');
     expect(button(oauth, 'Connect').disabled).toBe(true);

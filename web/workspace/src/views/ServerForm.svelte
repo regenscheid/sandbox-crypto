@@ -266,8 +266,10 @@
         />
       </label>
       <p class="muted">
-        An OAuth server waits as awaiting connection until an admin connects it, which the connector
-        auth service (lane M7) will offer here.
+        An OAuth server waits as awaiting connection until an admin connects it: Connect, on its
+        card, signs in at its authorization server.{adding
+          ? ''
+          : ' Another URL, or another authentication, ends its connection: its grant is revoked as a disconnect’s.'}
       </p>
     {/if}
     <label>Purpose <textarea bind:value={about} maxlength="200" rows="2"></textarea></label>

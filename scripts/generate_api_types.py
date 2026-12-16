@@ -51,6 +51,7 @@ from sandbox_science.orchestrator.continuity.records import SessionStop
 from sandbox_science.orchestrator.continuity.resources import ResourceRequestPage
 from sandbox_science.orchestrator.continuity.status import StatusPage
 from sandbox_science.orchestrator.documents.annotations import CHANGE as COMMENT_CHANGE
+from sandbox_science.orchestrator.managed.connections import Shown as ConnectionAnswer
 from sandbox_science.orchestrator.memory import MemoryChange
 from sandbox_science.orchestrator.model_settings import ModelSettings
 from sandbox_science.orchestrator.project_grants import GrantListing
@@ -210,6 +211,7 @@ MODELS: tuple[type[BaseModel], ...] = (
     ManagedChange,
     ManagedFetch,
     ManagedPinChange,
+    ConnectionAnswer,
     ProjectMonitor,
     ProjectMcpTraffic,
     ClassificationListing,

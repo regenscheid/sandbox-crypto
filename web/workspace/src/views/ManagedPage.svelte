@@ -4,17 +4,21 @@
      controls for admins. A summary line counts the states; the servers are cards with
      their credentials and each project's state, and what the operator must approve; the
      projects a table of servers; the sources cards with their fetches and pins; then every
-     pending approval, and the activity with its undo. The records are read again every 30
-     seconds while the page is shown, every 5 while a fetch is open, and after each change.
-     A member sees every control disabled with the reason. Without an admin group the page
-     says that only the operator's login link changes the records here, and that
-     credentials are the operator's to set; while control's status is not read, it says
-     that what the servers wait for the operator to approve is not known, never that
-     nothing waits. -->
+     pending approval, and the activity with its undo. Each `oauth` server's connection is
+     read beside the records (`GET /api/v0/managed/connections`), shown on its card, counted
+     in the summary and, where its sign-in waits for an auth host, among the approvals. The
+     records are read again every 30 seconds while the page is shown, every 5 while a fetch
+     is open or a connection moves, and after each change. A member sees every control
+     disabled with the reason. Without an admin group the page says that only the
+     operator's login link changes the records here, and that credentials and connections
+     are the operator's; while control's status is not read, it says that what the servers
+     wait for the operator to approve is not known, never that nothing waits. A server the
+     address names (`#/settings/connectors/servers/<name>`) is scrolled to once read. -->
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { api } from '../lib/api';
-  import type { ManagedOverview } from '../lib/api-types';
+  import type { ManagedOverview, Shown } from '../lib/api-types';
+  import { readConnections } from '../lib/connections';
   import { formatCost, formatTime } from '../lib/format';
   import { approvals, approvalsUnknown, countText, readOverview, summary } from '../lib/managed';
   import { visible } from '../lib/text';
@@ -29,17 +33,21 @@
   import ServerForm from './ServerForm.svelte';
   import SourceForm from './SourceForm.svelte';
 
+  let { server = null }: { server?: string | null } = $props();
   const SLOW_MS = 30_000;
   const FAST_MS = 5_000;
   let overview = $state<ManagedOverview | null>(null);
   let failure = $state<unknown>(null);
+  /** Each `oauth` server's connection by server; null until read, or when it cannot be. */
+  let connections = $state<Map<string, Shown> | null>(null);
+  let connectionsFailure = $state<unknown>(null);
   /** Counts the reads, so that the activity reads again with the records. */
   let version = $state(0);
   let adding = $state(false);
   let addingSource = $state(false);
   const blocked = $derived(managedBlock());
-  const counts = $derived(overview ? summary(overview) : []);
-  const pending = $derived(overview ? approvals(overview) : []);
+  const counts = $derived(overview ? summary(overview, connections) : []);
+  const pending = $derived(overview ? approvals(overview, connections) : []);
   const unknown = $derived(overview ? approvalsUnknown(overview) : null);
   /** Without an admin group: is this the operator's login link, which alone changes them? */
   const loginLink = $derived(viewer.current?.login === 'token');
@@ -47,6 +55,15 @@
     overview?.sources.some((source) =>
       ['asked', 'running'].includes(source.fetches[0]?.state ?? ''),
     ) ?? false,
+  );
+  /** A connection moves on its own: a discovery, a sign-in coming back, an exchange or a
+   * revocation, each the registrar's or the authorization server's. */
+  const moving = $derived(
+    [...(connections?.values() ?? [])].some((found) =>
+      ['discovering', 'signing_in', 'exchanging', 'disconnecting'].includes(
+        found.connection.step ?? '',
+      ),
+    ),
   );
   const sections = [
     ['managed-servers', 'Servers'],
@@ -57,6 +74,11 @@
   ] as const;
 
   async function load() {
+    // The connections beside the records: a refusal of theirs leaves the records shown.
+    const listed = api.managedConnections().then(
+      (answer) => ({ found: readConnections(answer), caught: null as unknown }),
+      (caught: unknown) => ({ found: null, caught }),
+    );
     try {
       const found = readOverview(await api.managed());
       if (found === null) throw new Error("the workspace's answer is not the managed records");
@@ -66,13 +88,29 @@
     } catch (caught) {
       failure = caught;
     }
+    // A read that fails leaves the connections last read, as the records are left.
+    const read = await listed;
+    if (read.found !== null) connections = read.found;
+    connectionsFailure =
+      read.found !== null
+        ? null
+        : (read.caught ?? new Error("the workspace's answer lists no connections"));
   }
   void load();
+
+  // A server the address names is scrolled to, once its card is shown.
+  let scrolled: string | null = null;
+  $effect(() => {
+    if (server === null || overview === null || scrolled === server) return;
+    scrolled = server;
+    const id = `server:${server}`;
+    void tick().then(() => document.getElementById(id)?.scrollIntoView({ block: 'start' }));
+  });
 
   onMount(() => {
     let last = Date.now();
     const timer = setInterval(() => {
-      const due = fetching ? FAST_MS : SLOW_MS;
+      const due = fetching || moving ? FAST_MS : SLOW_MS;
       if (document.visibilityState === 'hidden' || Date.now() - last < due) return;
       last = Date.now();
       void load();
@@ -113,9 +151,9 @@
           changes these here{loginLink ? '' : ', and you see them read-only'}: without one every
           user signed in through Authentik would be an admin. The operator names one (<code
             >[ingress.forward_auth] admin_group</code
-          >), or makes a change with the CLI. Credentials are not set through the app without one;
-          the operator sets them with
-          <code>managed credential set</code>.
+          >), or makes a change with the CLI. Credentials are not set, nor OAuth servers connected,
+          through the app without one: the operator uses <code>managed credential set</code> and
+          <code>managed connect</code>.
         </p>
       {:else if blocked}
         <p class="notice" role="note">
@@ -172,8 +210,14 @@
             />
           </Popover>
         </div>
-        {#each overview.servers as server (server.name)}
-          <ManagedServerCard {server} {overview} changed={load} />
+        {#each overview.servers as item (item.name)}
+          <ManagedServerCard
+            server={item}
+            {overview}
+            changed={load}
+            connection={connections?.get(item.name) ?? null}
+            connectionFailure={connectionsFailure}
+          />
         {:else}
           <p class="muted">
             No managed servers. An admin adds one here; the operator with
