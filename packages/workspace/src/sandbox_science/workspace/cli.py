@@ -70,7 +70,11 @@ from aiohttp import web
 from pydantic import TypeAdapter, ValidationError
 
 from sandbox_science.contracts.logs import configure_logging
-from sandbox_science.orchestrator.documents import DocumentError
+from sandbox_science.orchestrator.documents import (
+    STARTUP_PATIENCE,
+    DocumentError,
+    stop_ends_the_start,
+)
 from sandbox_science.orchestrator.jobstate import JobState
 from sandbox_science.orchestrator.managed.connections import record_app_callback
 from sandbox_science.orchestrator.model_profiles import Effort, requested
@@ -783,7 +787,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             if not token:
                 raise ValueError("worker token file is empty")
             job_worker = WorkerClient(args.worker, token, ca_file=args.worker_ca_file)
-            job_state = JobState(args.state_dir)
+            # The first open of the store at the start: it waits as the writer's below.
+            with stop_ends_the_start():
+                job_state = JobState(args.state_dir, patience=STARTUP_PATIENCE)
         except (OSError, UnicodeError, ValueError) as exc:
             parser.error(f"cannot configure job worker: {exc}")
         except DocumentError as exc:
@@ -849,8 +855,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
     try:
         # The writer brings the control store to the current schema now, so that the
-        # read-only views can read it, or the server does not start, saying why.
-        app[CONTEXT].writer.initialize()
+        # read-only views can read it, or the server does not start, saying why. A store
+        # another process holds, as control while it migrates the store at an upgrade, is
+        # waited for: a start that gave up after a change's few seconds would fail, and be
+        # started again, for as long as the migration ran.
+        with stop_ends_the_start():
+            app[CONTEXT].writer.initialize(patience=STARTUP_PATIENCE)
     except DocumentError as exc:
         print(f"error: {exc.message}", file=sys.stderr)
         return 1

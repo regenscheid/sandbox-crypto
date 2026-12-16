@@ -1452,6 +1452,21 @@ def fresh_left_out(output: Path) -> dict[str, str]:
     return found
 
 
+def without_the_start_budget(rendered: dict[str, Any]) -> dict[str, Any]:
+    """The render without control's start budget, which every site has had since, connectors
+    or not (``startupProbe`` on control, ``progressDeadlineSeconds`` on the application's
+    Deployment): the one difference from the code before connector sandboxes."""
+    copied = cast(dict[str, Any], json.loads(json.dumps(rendered)))
+    for item in copied["items"]:
+        if item["kind"] != "Deployment":
+            continue
+        item["spec"].pop("progressDeadlineSeconds", None)
+        for container in item["spec"]["template"]["spec"]["containers"]:
+            if container["name"] == "control":
+                container.pop("startupProbe", None)
+    return copied
+
+
 @pytest.mark.parametrize("direct", [True, False], ids=["direct path", "no MCP"])
 def test_without_connectors_the_render_and_the_secrets_are_as_before_connectors(tmp_path, direct):
     """Without ``[connectors]`` a site's render and Secrets are, file by file, what the code
@@ -1461,7 +1476,7 @@ def test_without_connectors_the_render_and_the_secrets_are_as_before_connectors(
     of that code reads them all."""
     output = generate(tmp_path, direct=direct)
     found = fresh_left_out(output)
-    rendered = render(load_bundle(tmp_path / "inputs" / "bundle.toml"))
+    rendered = without_the_start_budget(render(load_bundle(tmp_path / "inputs" / "bundle.toml")))
     found["render.json"] = hashlib.sha256(
         json.dumps(rendered, indent=1, sort_keys=True).encode()
     ).hexdigest()

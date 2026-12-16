@@ -19,6 +19,7 @@ saved document this way, without the documents importing it (``subscribe``).
 from __future__ import annotations
 
 import logging
+import signal
 import sqlite3
 import threading
 import time
@@ -26,6 +27,7 @@ from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from types import FrameType
 from typing import Final
 
 from . import guard, migrations
@@ -36,6 +38,84 @@ _log = logging.getLogger(__name__)
 FILE_NAME: Final = "control.sqlite3"
 DEFAULT_TIMEOUT: Final = 10.0
 """Seconds a change waits for another process's write to finish."""
+STARTUP_PATIENCE: Final = 1500.0
+"""Seconds a service at its start waits for a store another process holds, as while that
+one migrates it at an upgrade, which can take minutes on a large store: 25 minutes, inside
+the 30 the Kubernetes bundle gives control to start (its ``startupProbe``). On a host the
+launcher's ``start_timeout`` (300 s by default) bounds each service's start instead."""
+_WAITING_REPORT: Final = 60.0
+"""Seconds between the log lines of a start that waits for the store."""
+
+
+class _Migrations:
+    """Whether one of this process's opens is migrating the store, under its write lock."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._count = 0
+
+    def __bool__(self) -> bool:
+        return self._count > 0
+
+    @contextmanager
+    def under_way(self) -> Generator[None]:
+        with self._lock:
+            self._count += 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._count -= 1
+
+
+_MIGRATING = _Migrations()
+_stop_held = threading.Event()
+"""A stop request that came while the store was being migrated, for the start's end."""
+
+
+def _stopped(signum: int, frame: FrameType | None) -> None:
+    if _MIGRATING:
+        # Stopped, the migration would be thrown away and made again at the next start, for
+        # as long as it takes: it finishes first, within the Pod's grace period.
+        _stop_held.set()
+        return
+    raise SystemExit(128 + signum)
+
+
+@contextmanager
+def stop_ends_the_start() -> Generator[None]:
+    """While a service starts, a stop request (SIGTERM) ends it, with status 143: while it
+    waits for the store, once the try under way gives up (a try waits the store's
+    ``timeout``, inside SQLite); while it migrates the store, once the migration is
+    committed, at the end of the block.
+
+    A container's first process ignores a signal it has no handler for, and a service
+    installs its own only once it serves: a Pod deleted while its service waited for the
+    store would wait out its grace period and then be killed. A migration still running at
+    the end of the grace period is killed, as before. The handler there before is put back
+    after; in a thread other than the main one, nothing changes.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    _stop_held.clear()
+    before = signal.signal(signal.SIGTERM, _stopped)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, before)
+    if _stop_held.is_set():
+        _stop_held.clear()
+        raise SystemExit(128 + signal.SIGTERM)
+
+
+def _never_ends(error: ControlError) -> bool:
+    """Whether a ``busy`` refusal is one that no wait ends: SQLite's ``SQLITE_LOCKED``, a
+    conflict inside one connection, as a faulty migration step makes, which ``_busy`` names
+    busy with the rest."""
+    cause = error.__cause__
+    code = getattr(cause, "sqlite_errorcode", None)
+    return isinstance(code, int) and code & 0xFF == sqlite3.SQLITE_LOCKED
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,10 +201,38 @@ class ControlStore:
         with self._lock:
             return self._db is not None and self._db.in_transaction
 
-    def initialize(self) -> None:
-        """Open the database, creating it for a writer, before anything else uses it."""
-        with self._lock:
-            self._connection()
+    def initialize(self, *, patience: float = 0.0) -> None:
+        """Open the database, creating it for a writer, before anything else uses it.
+
+        A writer's open brings the store to this version's schema under SQLite's write
+        lock. While another process holds that lock longer than ``timeout``, as while it
+        migrates the store, the open is tried again until ``patience`` seconds have
+        passed, with a log line every minute; then, and for any other refusal at once (a
+        conflict no wait ends among them), the error is raised. A service's start passes
+        ``STARTUP_PATIENCE``."""
+        started = time.monotonic()
+        reported: float | None = None
+        while True:
+            try:
+                with self._lock:
+                    self._connection()
+                return
+            except ControlError as error:
+                now = time.monotonic()
+                if error.kind != BUSY or _never_ends(error) or now - started >= patience:
+                    raise
+                if reported is None or now - reported >= _WAITING_REPORT:
+                    reported = now
+                    _log.warning(
+                        "the control store %s is held by another process, as while it"
+                        " migrates the store: waited %d of up to %d seconds",
+                        self.path,
+                        now - started,
+                        patience,
+                    )
+            # Each try waits the store's timeout first; this only spaces refusals that come
+            # at once.
+            time.sleep(min(1.0, max(0.0, patience - (time.monotonic() - started))))
 
     def close(self) -> None:
         with self._lock:
@@ -374,8 +482,10 @@ class ControlStore:
         db.execute("PRAGMA foreign_keys=OFF")
         db.execute("BEGIN IMMEDIATE")
         try:
-            migrations.migrate(db, self.path)
-            db.execute("COMMIT")
+            # A stop request at a service's start waits for the migration's commit.
+            with _MIGRATING.under_way():
+                migrations.migrate(db, self.path)
+                db.execute("COMMIT")
         finally:
             if db.in_transaction:
                 db.execute("ROLLBACK")

@@ -1025,7 +1025,18 @@ and recorded ownership.
 
 Control readiness `/ready` is independent of runtime connectivity so that its
 Service can accept the first authenticated runtime connection. `/live` is separate
-process liveness. Worker/middleware/cache readiness uses a TCP probe without a bearer
+process liveness. Control listens only once its store is at the new version's schema,
+and a migration at an upgrade can take minutes on a large store: a `startupProbe` on
+`/live` gives the start 30 minutes before liveness and readiness are checked, so the
+liveness probe does not end a migration and start it again. Control and the workspace
+each wait up to 25 minutes for a store the other holds while it migrates it, with a log
+line every minute, instead of failing after a change's ten seconds. The application
+Deployment's progress deadline (40 minutes) covers that start, so `kubectl rollout
+status` waits it out. A stop request during the start ends it rather than waiting out the
+Pod's grace period: while it waits for the store, within one try (ten seconds); while it
+migrates the store, once the migration has committed, so that the migration is not thrown
+away and made again. A migration still running when the grace period ends is killed, as
+before. Worker/middleware/cache readiness uses a TCP probe without a bearer
 token in the manifest; it proves only a listener. Perform passive authenticated
 worker health/protocol checks with its scoped credential and CA, and inspect runtime
 connection/drain state separately. Never treat a TCP probe, Pod restart or failed
