@@ -9,8 +9,9 @@ A tier is a marker expression. Pull requests run ``fast`` and ``slow``, each div
 into shards that run as jobs of their own; pushes to main and the nightly run also run
 the whole suite, with no marker filter, on every supported Python. ``--shard I/N``
 keeps the I-th of N parts of what the tier and the other arguments select, divided by
-module so a module's fixtures stay together (``sandbox_science.testing.shards``); the
-N shards together are the selection. ``check`` also fails when a ``test_*.py`` file
+module so a module's fixtures stay together (``sandbox_science.testing.shards``), or
+test by test with ``--shard-by=test``, which goes to pytest with the other arguments;
+the N shards together are the selection. ``check`` also fails when a ``test_*.py`` file
 (tracked, or new and not ignored) yields no test at all, so a file outside
 ``testpaths`` is not silently left out.
 """
@@ -145,7 +146,8 @@ def main(argv: list[str] | None = None) -> int:
         "--shard",
         type=_shard,
         metavar="I/N",
-        help="only the I-th of N shards of the tier, divided by test module",
+        help="only the I-th of N shards of the tier, divided by test module"
+        " (by test with --shard-by=test)",
     )
     commands.add_parser("check", help="check that every test is in exactly one tier")
     collect = commands.add_parser("_collect")

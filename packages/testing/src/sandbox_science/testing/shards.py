@@ -11,6 +11,12 @@ shard with the fewest tests so far (ties by name and by shard number), which bal
 the shards by test count. The assignment depends only on the selected node IDs: every
 job, and every xdist worker within a job, given the same selection computes the same
 shards.
+
+With ``--shard-by test`` the tests are shared out one by one instead: in node ID order,
+each to the shard after the one before it, so every shard holds its share of every
+module. Balancing by count puts a few slow modules in one shard when they happen to be
+large; this mode cannot. A module's fixtures are then set up in every shard, as xdist
+already sets them up in every worker. The nightly repeats use it.
 """
 
 from __future__ import annotations
@@ -54,12 +60,27 @@ def assign(nodeids: Iterable[str], total: int) -> dict[str, int]:
     return shards
 
 
+def assign_tests(nodeids: Iterable[str], total: int) -> dict[str, int]:
+    """Each of ``nodeids`` with its shard, numbered from 1 to ``total``: in node ID order,
+    each to the shard after the one before it."""
+    if total < 1:
+        raise ValueError("there is at least one shard")
+    return {nodeid: place % total + 1 for place, nodeid in enumerate(sorted(nodeids))}
+
+
 def pytest_addoption(parser: pytest.Parser) -> None:
     parser.addoption(
         "--shard",
         default=None,
         metavar="I/N",
         help="run only the I-th of N shards of the selected tests, divided by module",
+    )
+    parser.addoption(
+        "--shard-by",
+        choices=("module", "test"),
+        default="module",
+        help="divide the shards by module (the default: a module's tests stay together) or"
+        " by test (every shard has a share of every module, a slow one included)",
     )
 
 
@@ -79,10 +100,15 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     if text is None:
         return
     index, total = parse_shard(str(text))
-    shards = assign((item.nodeid for item in items), total)
-    kept = [item for item in items if shards[module_of(item.nodeid)] == index]
+    nodeids = [item.nodeid for item in items]
+    if config.getoption("shard_by") == "test":
+        shards = assign_tests(nodeids, total)
+    else:
+        modules = assign(nodeids, total)
+        shards = {nodeid: modules[module_of(nodeid)] for nodeid in nodeids}
+    kept = [item for item in items if shards[item.nodeid] == index]
     if len(kept) != len(items):
         config.hook.pytest_deselected(
-            items=[item for item in items if shards[module_of(item.nodeid)] != index]
+            items=[item for item in items if shards[item.nodeid] != index]
         )
         items[:] = kept

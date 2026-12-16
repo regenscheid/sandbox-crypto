@@ -13,7 +13,7 @@ from types import ModuleType
 
 import pytest
 
-from sandbox_science.testing.shards import assign, module_of, parse_shard
+from sandbox_science.testing.shards import assign, assign_tests, module_of, parse_shard
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -118,6 +118,24 @@ def test_shards_are_balanced_by_test_count() -> None:
         assert max(sizes) <= len(NODEIDS) / total + max(MODULES.values())
 
 
+def shard_by_test(nodeids: list[str], index: int, total: int) -> list[str]:
+    shards = assign_tests(nodeids, total)
+    return [nodeid for nodeid in nodeids if shards[nodeid] == index]
+
+
+@pytest.mark.parametrize("total", [1, 2, 3, 7, 80])
+def test_by_test_every_shard_has_its_share_of_every_module(total: int) -> None:
+    parts = [shard_by_test(NODEIDS, index, total) for index in range(1, total + 1)]
+    assert sorted(nodeid for part in parts for nodeid in part) == sorted(NODEIDS)
+    for module, size in MODULES.items():
+        shares = [sum(module_of(nodeid) == module for nodeid in part) for part in parts]
+        assert sum(shares) == size
+        assert max(shares) - min(shares) <= 1
+    sizes = [len(part) for part in parts]
+    assert max(sizes) - min(sizes) <= 1
+    assert assign_tests(NODEIDS, total) == assign_tests(list(reversed(NODEIDS)), total)
+
+
 @pytest.mark.parametrize("text", ["0/3", "4/3", "1/0", "3", "1/3/5", "a/b", "-1/3", ""])
 def test_a_shard_that_does_not_exist_is_refused(text: str) -> None:
     with pytest.raises(ValueError, match="shard"):
@@ -203,11 +221,32 @@ def test_a_tiers_shards_are_that_tier_divided_by_module(tmp_path: Path) -> None:
     )
 
 
-def test_xdist_workers_agree_on_a_shard(tmp_path: Path) -> None:
+def test_a_tiers_shards_by_test_are_that_tier_divided_test_by_test(tmp_path: Path) -> None:
+    sizes = write_suite(tmp_path)
+    tier = collected(run_pytest(tmp_path, "-m", "not slow", "--collect-only", "-q"))
+    parts: list[list[str]] = []
+    for index in (1, 2, 3):
+        done = run_pytest(
+            tmp_path, "-m", "not slow", f"--shard={index}/3", "--shard-by=test",
+            "--collect-only", "-q",
+        )  # fmt: skip
+        assert done.returncode == 0, done.stdout + done.stderr
+        parts.append(collected(done))
+    # The marker selected first: the shards share out only the tier's tests, one by one.
+    assert sorted(nodeid for part in parts for nodeid in part) == sorted(tier)
+    expected = [len(shard_by_test(tier, index, 3)) for index in (1, 2, 3)]
+    assert [len(part) for part in parts] == expected
+    for name in sizes:
+        shares = [sum(module_of(nodeid) == name for nodeid in part) for part in parts]
+        assert max(shares) - min(shares) <= 1, (name, shares)
+
+
+@pytest.mark.parametrize("by", [[], ["--shard-by=test"]], ids=["by-module", "by-test"])
+def test_xdist_workers_agree_on_a_shard(tmp_path: Path, by: list[str]) -> None:
     # xdist stops a run whose workers collected different tests.
     write_suite(tmp_path)
-    expected = len(collected(run_pytest(tmp_path, "--shard=2/3", "--collect-only", "-q")))
-    done = run_pytest(tmp_path, "--shard=2/3", "-n", "2", "--dist=load", "-q")
+    expected = len(collected(run_pytest(tmp_path, "--shard=2/3", *by, "--collect-only", "-q")))
+    done = run_pytest(tmp_path, "--shard=2/3", *by, "-n", "2", "--dist=load", "-q")
     assert done.returncode == 0, done.stdout + done.stderr
     assert f"{expected} passed" in done.stdout
 
