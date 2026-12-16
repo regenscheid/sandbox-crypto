@@ -114,7 +114,10 @@ def stale_after(lease_seconds: float) -> float:
     """How long after its last renewal a lease is over by the reader's own clock, whatever
     the run service has seen: far beyond any clock skew between the processes that share
     the store (ten minutes, or five leases), so that a lease a run left when it died with
-    the service, which no heartbeat ends, does not hold its research for ever."""
+    the service, which no heartbeat ends, does not hold its research for ever. It assumes
+    the processes that share a store keep their clocks within ten minutes of each other,
+    as NTP does on one host or a cluster's nodes: a reader further ahead would take a live
+    run's lease for over."""
     return max(600.0, 5 * lease_seconds)
 
 
