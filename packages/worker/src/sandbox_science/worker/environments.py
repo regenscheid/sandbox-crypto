@@ -1598,7 +1598,10 @@ class Environments:
             return Outcome(
                 message=f"{UNKNOWN_OUTCOME}: the gateway shows {info.sandbox} without an identity"
             )
-        now = self.clock.now()
+        # Both clocks at the same moment: read either side of a slow listing, they would
+        # disagree by its length, and a second read due by the wall clock fall short by
+        # the monotonic one.
+        now, monotonic = self.clock.now(), self.clock.monotonic()
         refused = self.records.creation_refused(info)
         if refused is not None:
             return await self._refused_outcome(info, refused)
@@ -1633,7 +1636,6 @@ class Environments:
             return Outcome(sandbox_id=listing.sandbox_id)
         if listing.blocker is not None:
             return Outcome(message=f"{UNKNOWN_OUTCOME}: {listing.blocker}")
-        monotonic = self.clock.monotonic()
         local = self._absent_here.setdefault((info.environment_id, info.sandbox), (now, monotonic))
         seen = self.records.observe(info, observation(now, listing.names))
         recheck = self.settings.creation_recheck
