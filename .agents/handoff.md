@@ -2,7 +2,7 @@
 
 Updated 2026-10-25. Read [STATUS](STATUS.md), [CONVENTIONS](CONVENTIONS.md), [decisions](../docs/DECISIONS.md) D95-D103 and D92.
 
-- **Branch:** `k8s-sync`, in its own worktree, pushed to `origin/k8s-sync`; no PR. Keep the primary checkout and the personal instance as they are.
+- **Branch:** `main` (2026-12-16: `k8s-sync` was merged into it and deleted). Work on a short-lived branch off `main` in its own worktree, removed once its work is merged; merge into `main` only with the owner's approval. The primary checkout stays on `main`, brought up to date after each merge. Leave the personal instance as it is.
 - **Checks:** the list in [CONVENTIONS](CONVENTIONS.md#language-and-tooling), including `scripts/check_repo_hygiene.py` (it also checks that links resolve). One suite at a time, at most `-n 4`.
 
 - **B9 is built** (2026-10-25, [backlog](BACKLOG.md)); its control store steps are 83 to 85 and every tool call now needs a `purpose_note`, so a scripted lab call without one is refused. **B10** (the workspace rendering) is built too (2026-10-25), apart from a per-message model choice (the Compute tab shows each kernel's current cell; memory, CPU and disk were dropped by the owner); B3's live-found defects are fixed offline (runtime manager, worker reconcile, image license check) and B7 (child environments) and A3's classification review view are proposals awaiting the owner; the test instance on the cluster still runs the images from before B9 and B10, so a republish and redeploy is what shows them live.

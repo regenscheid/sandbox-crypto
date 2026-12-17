@@ -4,7 +4,7 @@ Updated 2026-11-01. For the owner; one screen. Details: [BACKLOG](BACKLOG.md), [
 
 ## Phase and focus
 
-- `k8s-sync` is the integration branch. It was merged into `main` by PR #521 on 2026-11-01 (`af174d1a`), which also took in `dev` (#519, #520); work continues on branches off `k8s-sync`.
+- `main` is the one branch (2026-12-16). `k8s-sync`, the integration branch from 2026-10-24, was merged into it (last as `2b06cb5c`) and deleted. Work goes on short-lived branches off `main`, merged into `main` with the owner's approval.
 - The nightly runs the workflow file on `main`, which now has the sharded jobs; a nightly-mode run on the merged tree passed all 25 jobs. The first scheduled night decides "Nightly CI green".
 - A test instance runs on the cluster (2026-10-24): OpenShell 0.1.5, Agent Sandbox v1.0.3, Kata, the bundle and a capped model key. The personal instance and SNOVA are untouched.
 
