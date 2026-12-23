@@ -7,6 +7,7 @@ docs/POLICY.md defines the semantics; the section names in comments refer to it.
 from __future__ import annotations
 
 import contextlib
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Final, NamedTuple, assert_never
@@ -517,9 +518,73 @@ def registry_path_reason(host: str, path: str) -> str | None:
     return None
 
 
+MODEL_API_DOMAINS: Final = (
+    "api.anthropic.com",
+    "api.cohere.ai",
+    "api.cohere.com",
+    "api.deepseek.com",
+    "api.fireworks.ai",
+    "api.groq.com",
+    "api.mistral.ai",
+    "api.eu.mistral.ai",
+    "api.us.mistral.ai",
+    "codestral.mistral.ai",
+    "api.openai.com",
+    "api.perplexity.ai",
+    "api.together.ai",
+    "api.together.xyz",
+    # xAI
+    "api.grok.com",
+    "api.x.ai",
+    # Hugging Face's hosted inference; huggingface.co, with its files, stays readable
+    "router.huggingface.co",
+    # Azure, by customer or region, its other AI services included
+    "api.cognitive.microsoft.com",
+    "cognitiveservices.azure.com",
+    "openai.azure.com",
+    "services.ai.azure.com",
+)
+"""Hosts that serve a model provider's API, each with every name under it (D95, amended
+2026-12-23).
+
+Research code never calls a model: the agent loop does, outside its sandbox and through
+the model gateway. A provider's API can also fetch and send on a caller's behalf, out of
+sight of the sandbox's egress rules. A site whose pages or files research may read is not
+listed, even where its API shares the name."""
+
+_AWS_REGION: Final = r"[a-z]{2}(?:-[a-z]+)+-[0-9]+"
+_MODEL_API_REGIONAL: Final = re.compile(
+    r"(?:[a-z0-9-]+-)?(?:aiplatform|generativelanguage)(?:\.mtls|\.[a-z0-9-]+\.rep)?"
+    r"\.googleapis\.com"
+    rf"|(?:bedrock[a-z0-9-]*|aws-external-anthropic)\.{_AWS_REGION}\.(?:amazonaws\.com|api\.aws)"
+)
+"""Google's Gemini API and Vertex AI, and on AWS Amazon Bedrock and Anthropic's API, whose
+hosts carry the region in the name. A bucket whose name starts with ``bedrock`` has ``s3``
+where these have the region."""
+
+
+def model_api_reason(host: str) -> str | None:
+    """Why a host is a model provider's API, which research code does not reach, or None."""
+    if _MODEL_API_REGIONAL.fullmatch(host) is not None or any(
+        host == domain or host.endswith(f".{domain}") for domain in MODEL_API_DOMAINS
+    ):
+        return (
+            f"{host} is a model provider's API; only the agent loop calls models, through "
+            "the model gateway"
+        )
+    return None
+
+
+def route_reason(host: str) -> str | None:
+    """Why the platform keeps a host to a route of its own, whatever the policy: a package
+    registry or a model provider's API; or None."""
+    return registry_reason(host) or model_api_reason(host)
+
+
 def reserved_host_reason(host: str, policy: LoadedPolicy) -> str | None:
-    """Why a host is reserved for a platform route (a registry or a declared MCP server)."""
-    reason = registry_reason(host)
+    """Why a host is reserved for a platform route (a registry, a model provider's API or a
+    declared MCP server)."""
+    reason = route_reason(host)
     if reason is not None:
         return reason
     for name, server in policy.policy.mcp.servers.items():
@@ -570,8 +635,9 @@ def _evaluate_network(
             policy,
         )
     # Otherwise a read rule would let workers fetch packages around the package
-    # cache and the packages section (ecosystem and channel rules).
-    reason = registry_reason(operation.host) or registry_path_reason(
+    # cache and the packages section (ecosystem and channel rules), or reach a model
+    # provider's API, which the agent loop alone calls.
+    reason = route_reason(operation.host) or registry_path_reason(
         operation.host, _operation_path(operation)
     )
     if reason is not None:

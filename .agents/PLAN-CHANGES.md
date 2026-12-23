@@ -1,5 +1,9 @@
 # Plan changes
 
+## 2026-12-23
+
+- Research sandboxes no longer reach the main model providers' APIs, reads included (owner, after comparing the design with Anthropic's [containment guidance](https://support.claude.com/en/articles/17316105-agent-containment-best-practices-sandboxing-private-beta), which keeps the agent loop outside the sandbox and gives the sandbox no route to a model): the providers' API hosts join the package registries on the floor (D95 amended; [policy](../docs/POLICY.md#layers-and-precedence)). Every other read stays open. The guidance's dedicated hosts were declined: the cluster is small, and sandboxes may share nodes with other pods.
+
 ## 2026-12-12
 
 - The document editor gains a Rich view (owner: Milkdown, as in `cscience-crypto`), beside Source, Split and Preview: edits there are written into the stored Markdown as the smallest change that reads as the document shown, and its math, front matter and theorem-like blocks are the renderer's own reading (D107; [the editor's views](../docs/WORKSPACE.md#the-editors-views)). Merged into `k8s-sync` at the owner's word, without a pull request or an independent review. Rich-text editing leaves "not built".

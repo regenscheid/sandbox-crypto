@@ -40,6 +40,7 @@ from sandbox_science.policy import (
     parse_policy,
 )
 from sandbox_science.policy.decision import most_restrictive
+from sandbox_science.policy.evaluate import MODEL_API_DOMAINS
 
 HEADER = """\
 apiVersion: sandbox-science/v0alpha1
@@ -2454,6 +2455,113 @@ def test_registry_aliases_and_mirrors_are_on_the_floor(host: str) -> None:
     )
     decision = decide_http(policy, "GET", f"https://{host}/x")
     assert (decision.action, decision.layer) == (Action.DENY, "floor")
+
+
+MODEL_APIS = (
+    "api.anthropic.com",
+    "api.cohere.ai",
+    "api.cohere.com",
+    "api.deepseek.com",
+    "api.eu.mistral.ai",
+    "api.fireworks.ai",
+    "api.grok.com",
+    "api.groq.com",
+    "api.mistral.ai",
+    "api.openai.com",
+    "api.perplexity.ai",
+    "api.together.ai",
+    "api.together.xyz",
+    "api.us.mistral.ai",
+    "api.x.ai",
+    "codestral.mistral.ai",
+    "router.huggingface.co",
+    # Regions and customers, by a name under one of them
+    "eastus.api.cognitive.microsoft.com",
+    "eu.api.fireworks.ai",
+    "eu.api.openai.com",
+    "lab.cognitiveservices.azure.com",
+    "lab.openai.azure.com",
+    "lab.services.ai.azure.com",
+    "us-east-1.api.x.ai",
+    # Regions in the name itself
+    "aiplatform.eu.rep.googleapis.com",
+    "aiplatform.googleapis.com",
+    "aws-external-anthropic.us-east-1.api.aws",
+    "bedrock-mantle.ap-southeast-2.api.aws",
+    "bedrock-runtime-fips.us-gov-west-1.amazonaws.com",
+    "bedrock-runtime.us-east-1.amazonaws.com",
+    "generativelanguage.googleapis.com",
+    "generativelanguage.mtls.googleapis.com",
+    "generativelanguage.us.rep.googleapis.com",
+    "us-central1-aiplatform.googleapis.com",
+    "us-central1-aiplatform.mtls.googleapis.com",
+)
+
+
+@pytest.mark.parametrize("host", MODEL_APIS)
+def test_a_model_providers_api_is_on_the_floor_whatever_the_rules(host: str) -> None:
+    # The agent loop alone calls models, outside the sandboxes its tools run in. A read of
+    # the API is refused too, and so is a host the policy allows by name.
+    policy = load(
+        f"""
+        defaults: {{action: allow}}
+        network:
+          rules:
+            - {{name: any, operation: http, match: {{hosts: ["*"]}}, action: allow}}
+            - {{name: named, operation: http, match: {{hosts: [{host}]}}, action: allow}}
+            - {{name: fetch, operation: git, match: {{hosts: [{host}]}}, action: allow}}
+        """
+    )
+    for method, url in (
+        ("GET", f"https://{host}/v1/models"),
+        ("POST", f"https://{host}/v1/messages"),
+        ("GET", f"http://{host.upper()}.:8080/"),
+        ("GET", f"https://{host}/team/repo.git/info/refs?service=git-upload-pack"),
+    ):
+        decision = decide_http(policy, method, url)
+        assert (decision.action, decision.layer) == (Action.DENY, "floor"), url
+        assert "only the agent loop calls models" in decision.reason
+
+
+def test_every_listed_model_api_is_tested() -> None:
+    untested = [
+        domain
+        for domain in MODEL_API_DOMAINS
+        if not any(host == domain or host.endswith(f".{domain}") for host in MODEL_APIS)
+    ]
+    assert untested == []
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        "huggingface.co",
+        "cdn-lfs.huggingface.co",
+        "docs.anthropic.com",
+        "platform.openai.com",
+        "docs.mistral.ai",
+        "docs.x.ai",
+        "storage.googleapis.com",
+        "learn.microsoft.com",
+        "docs.aws.amazon.com",
+        # Buckets whose names start as Bedrock's hosts do
+        "bedrock-data.s3.amazonaws.com",
+        "bedrock-data.s3.us-west-2.amazonaws.com",
+        "bedrock-data.s3-us-west-2.amazonaws.com",
+        # Names that only contain a provider's
+        "api.anthropic.com.example.org",
+        "notapi.openai.com",
+    ],
+)
+def test_reads_beside_a_model_providers_api_stay_open(host: str) -> None:
+    policy = load(
+        """
+        network:
+          rules:
+            - {name: reads, operation: http, match: {hosts: ["*"], methods: [GET]}, action: allow}
+        """
+    )
+    assert decide_http(policy, "GET", f"https://{host}/x").action == Action.ALLOW
 
 
 OPAM_HACKAGE = """

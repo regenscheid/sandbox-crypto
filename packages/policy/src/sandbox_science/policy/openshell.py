@@ -73,8 +73,8 @@ from .evaluate import (
     MCP_PROTOCOL_METHODS,
     evaluate_request,
     host_reach,
-    registry_reason,
     reserved_host_reason,
+    route_reason,
     tool_pattern_matches,
 )
 from .floor import HardFloor
@@ -802,7 +802,7 @@ def _wildcard_patterns(patterns: Iterable[HostPattern], findings: list[Finding])
         # whether the names under it are public.
         if pattern.kind is not HostKind.WILDCARD or not is_public(f"x.{pattern.value}"):
             continue
-        reason = registry_reason(f"x.{pattern.value}") or registry_reason(pattern.value)
+        reason = route_reason(f"x.{pattern.value}") or route_reason(pattern.value)
         if reason is not None:
             findings.append(
                 Finding(Severity.WARNING, f"hosts.{pattern}", f"not admitted: {reason}")
@@ -1135,7 +1135,8 @@ def compile_sandbox(
     named_hosts: list[str] = []
     for host in exact_hosts:
         # Hosts the library always denies are not admitted either, so that the
-        # middleware is never the only thing standing between them and a sandbox.
+        # middleware is not the only thing standing between them and a sandbox. (A
+        # wildcard over a wider domain still covers one; there it is.)
         reason = (
             floor.check_host(host)
             or ceiling.check_host(host)

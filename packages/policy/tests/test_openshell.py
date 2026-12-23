@@ -17,11 +17,13 @@ from pydantic import ValidationError
 from sandbox_science.policy import (
     Action,
     HardFloor,
+    HttpRequest,
     LoadedPolicy,
     McpOperation,
     PolicyLoadError,
     PoolCeiling,
     evaluate,
+    evaluate_request,
     load_policy,
     parse_policy,
 )
@@ -624,6 +626,56 @@ def test_the_example_policy_admits_unnamed_public_hosts_on_demand() -> None:
     assert "not public" in (refusal("printer.local") or "")
     assert "not a host name" in (refusal("bad host") or "")
     assert refusal("metadata.goog") is not None
+
+
+def test_a_model_providers_api_is_not_named_nor_given_a_credential() -> None:
+    # The library denies them on every request; the sandbox policy does not name them
+    # either: not for a rule, a wildcard under one, on demand or a provider's credential.
+    policy = network_policy(
+        READ_ANYWHERE + "    - {name: models, operation: http, action: allow, "
+        "match: {hosts: [api.anthropic.com, '*.openai.azure.com', api.example.org]}}\n"
+        "credentials:\n  providers:\n"
+        "    - {name: token, profile: token, hosts: [api.openai.com, api.example.org]}\n"
+    )
+    compiled = compile_sandbox(
+        policy, TARGETS.sandbox, ceiling=OPEN, admitted=["api.x.ai", "eprint.example.net"]
+    )
+    named = {
+        endpoint.host
+        for entry in compiled.policy.network_policies.values()
+        for endpoint in entry.endpoints
+    }
+    assert {"api.example.org", "eprint.example.net"} <= named
+    assert not named & {"api.anthropic.com", "**.openai.azure.com", "api.openai.com", "api.x.ai"}
+    said = {f.subject for f in compiled.findings if "only the agent loop calls models" in f.message}
+    assert said == {
+        "hosts.api.anthropic.com",
+        "hosts.*.openai.azure.com",
+        "hosts.api.x.ai",
+        "credentials.providers.token",
+    }
+    refusal = admission_refusal(policy, TARGETS.sandbox, "api.openai.com", 443, ceiling=OPEN)
+    assert "only the agent loop calls models" in (refusal or "")
+
+
+def test_a_wildcard_over_a_wider_domain_leaves_a_model_api_to_the_library() -> None:
+    # OpenShell's wildcard endpoint covers the host, so the library's refusal is what
+    # holds there (docs/POLICY.md, reserved hosts).
+    policy = network_policy(
+        "network:\n  rules:\n"
+        "    - {name: google, operation: http, match: {hosts: ['*.googleapis.com']}, "
+        "action: allow}\n",
+        default="deny",
+    )
+    compiled = compile_sandbox(policy, TARGETS.sandbox, ceiling=OPEN)
+    endpoints = compiled.policy.network_policies["sandbox-science-egress"].endpoints
+    assert "**.googleapis.com" in {endpoint.host for endpoint in endpoints}
+    for host, action in (
+        ("storage.googleapis.com", Action.ALLOW),
+        ("us-central1-aiplatform.googleapis.com", Action.DENY),
+    ):
+        request = HttpRequest(method="GET", url=f"https://{host}/v1/x")
+        assert evaluate_request(request, policy, ceiling=OPEN).action == action, host
 
 
 def test_admission_ranges_leave_out_addresses_the_library_always_denies() -> None:
