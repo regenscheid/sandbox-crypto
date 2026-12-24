@@ -32,6 +32,7 @@ from sandbox_science.orchestrator.documents.errors import NOT_FOUND
 from sandbox_science.orchestrator.ledger import EntryHistory, EntryPage, EntryView, Ledger
 from sandbox_science.orchestrator.ledger.models import (
     MAX_CLEARED,
+    STATUSES,
     EntryCitations,
     FlagCause,
     FlagID,
@@ -53,6 +54,8 @@ _NUMBER: Final = re.compile(r"[1-9][0-9]{0,8}")
 _POSITION: Final = re.compile(r"[1-9][0-9]{0,17}")
 _COUNT: Final = re.compile(r"0|[1-9][0-9]{0,8}")
 _WORD: Final = re.compile(r"[a-z_]{1,32}")
+_ORDER: Final = re.compile(r"recent")
+_STATUSES: Final = frozenset(status for statuses in STATUSES.values() for status in statuses)
 
 
 class LedgerListing(Contract):
@@ -176,14 +179,22 @@ async def read_answer(
 
 async def listing(request: web.Request) -> web.Response:
     project = identifier(request, "project")
-    query = query_of(request, {"type", "status", "after", "limit"})
+    query = query_of(request, {"type", "status", "after", "limit", "order"})
     kind = matched(_WORD, query.get("type"), "entry type")
     status = matched(_WORD, query.get("status"), "status")
     after = matched(_ENTRY, query.get("after"), "cursor")
     limit = int(matched(_NUMBER, query.get("limit", "50"), "limit") or 50)
+    recent = matched(_ORDER, query.get("order"), "order") is not None
+    # Every status is no `status` at all. One the type does not have matches no entry, and
+    # an empty page would read as a project with none, so it is refused instead.
+    known = _STATUSES if kind is None else STATUSES.get(kind)
+    if status is not None and known is not None and status not in known:
+        raise ProjectError(ErrorKind.INVALID_REQUEST, "unknown status")
 
     def read(ledger: Ledger) -> str:
-        page = ledger.entries(project, kind=kind, status=status, after=after, limit=limit)
+        page = ledger.entries(
+            project, kind=kind, status=status, after=after, limit=limit, recent=recent
+        )
         return LedgerListing(
             project_id=project, observed_at=datetime.now(UTC), page=page
         ).model_dump_json()

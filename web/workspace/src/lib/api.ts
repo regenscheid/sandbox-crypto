@@ -651,11 +651,25 @@ export const api = {
       `/projects/${part(project)}/artifacts/${part(artifact)}/revisions/${revision}/viewer` +
         `?sha256=${part(sha256)}`,
     ),
-  /** A page of the project's ledger entries of one type and current status, oldest first. */
-  ledger: (project: string, type: string, status: string, after: string | null = null) =>
+  /**
+   * A page of the project's ledger entries of one type: those of one current status, or of
+   * every status for `null`. Oldest first, or with `recent` the most recently revised first.
+   */
+  ledger: (
+    project: string,
+    type: string,
+    status: string | null,
+    after: string | null = null,
+    order: 'recent' | null = null,
+  ) =>
     get<LedgerListing>(
       `/projects/${part(project)}/ledger?` +
-        new URLSearchParams({ type, status, ...(after === null ? {} : { after }) }).toString(),
+        new URLSearchParams({
+          type,
+          ...(status === null ? {} : { status }),
+          ...(after === null ? {} : { after }),
+          ...(order === null ? {} : { order }),
+        }).toString(),
     ),
   /**
    * An entry by its handle or ID, at its current revision or at `revision`; at its current

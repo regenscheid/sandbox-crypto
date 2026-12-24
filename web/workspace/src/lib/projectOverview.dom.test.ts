@@ -69,7 +69,10 @@ it('leads with where the research stands, then its sessions, documents and spend
             },
           },
         });
-      if (url.includes('/ledger?') && url.includes('type=result'))
+      // What the cards ask of the ledger, to the letter: the route refuses a status the
+      // type does not have, where an empty page would read as a project with no results.
+      const asked = url.split('/ledger?')[1];
+      if (asked === 'type=result&order=recent')
         return reply({
           project_id: 'p1',
           observed_at: '',
@@ -78,18 +81,19 @@ it('leads with where the research stands, then its sessions, documents and spend
             next_after: null,
           },
         });
-      if (url.includes('/ledger?') && url.includes('type=issue'))
+      if (asked === 'type=issue&status=open&order=recent')
         return reply({
           project_id: 'p1',
           observed_at: '',
           page: { entries: [entry('I-2', 'Table 1 prints 673', 'open')], next_after: 'x' },
         });
-      if (url.includes('/ledger?'))
+      if (asked === 'type=decision&status=in_effect&order=recent')
         return reply({
           project_id: 'p1',
           observed_at: '',
           page: { entries: [], next_after: null },
         });
+      if (asked !== undefined) return new Response('{}', { status: 400 });
       if (url.includes('/sessions/busy/messages'))
         return reply({ messages: [], run: { run: 'r1', started_at: '', renewed_at: '' } });
       if (url.includes('/messages')) return reply({ messages: [], run: null });
@@ -108,6 +112,10 @@ it('leads with where the research stands, then its sessions, documents and spend
   expect(card('Results').textContent).toContain('R-1');
   expect(card('Results').textContent).toContain('Ranks match the table');
   expect(card('Open issues').querySelector('h2')!.textContent).toContain('1+');
+  // The rest are in the ledger, which opens at an entry's type: at this card's.
+  expect(card('Open issues').querySelector('a.more')!.getAttribute('href')).toContain(
+    '/ledger/I-2',
+  );
   expect(card('Decisions in effect').textContent).toContain('No decisions in effect.');
   // Its sessions, open first, the working one said so.
   const sessions = [...card('Sessions').querySelectorAll('li')].map((li) =>

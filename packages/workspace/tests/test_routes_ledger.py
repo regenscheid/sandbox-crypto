@@ -98,6 +98,32 @@ async def test_the_entries_page_is_typed_filtered_and_paged(
     assert [e.handle for e in tasks.page.entries] == ["T-1"]
 
 
+async def test_the_entries_page_can_start_from_the_most_recently_revised(
+    aiohttp_client: ClientFactory, seeded: Path, static_dir: Path
+) -> None:
+    client = await workspace(aiohttp_client, seeded, static_dir)
+
+    async def page(**params: str) -> LedgerListing:
+        response = await client.get(BASE, params=params)
+        assert response.status == 200, await response.text()
+        return LedgerListing.model_validate(await response.json())
+
+    async def handles(**params: str) -> list[str]:
+        return [e.handle for e in (await page(**params)).page.entries]
+
+    # T-1 was revised after the three were made together; of those, the newest made first.
+    assert await handles(order="recent") == ["T-1", "C-1", "I-1"]
+    first = await page(order="recent", limit="1")
+    assert await handles(order="recent", after=first.page.next_after or "") == ["C-1", "I-1"]
+    # What the project's Overview asks: a type's entries of every status, and of one. A
+    # status that every type has somewhere still reads.
+    assert await handles(type="claim", order="recent") == ["C-1"]
+    assert await handles(type="task", status="in_progress", order="recent") == ["T-1"]
+    assert await handles(type="issue", status="open", order="recent") == ["I-1"]
+    assert await handles(type="decision", status="in_effect", order="recent") == []
+    assert await handles(status="proposed") == ["C-1"]
+
+
 async def test_an_entry_reads_with_its_links_at_any_revision(
     aiohttp_client: ClientFactory, seeded: Path, static_dir: Path
 ) -> None:
@@ -132,6 +158,12 @@ async def test_an_entry_reads_with_its_links_at_any_revision(
         (BASE, {"limit": "500"}, 400, "invalid_request"),
         (BASE, {"type": "lesson"}, 400, "invalid_request"),
         (BASE, {"sort": "title"}, 400, "invalid_request"),
+        (BASE, {"order": "oldest"}, 400, "invalid_request"),
+        # Every status is no status: a word no entry type has is not an empty ledger.
+        (BASE, {"status": "all"}, 400, "invalid_request"),
+        (BASE, {"type": "claim", "status": "all"}, 400, "invalid_request"),
+        (BASE, {"type": "claim", "status": "open"}, 400, "invalid_request"),
+        (BASE, {"type": "lesson", "status": "open"}, 400, "invalid_request"),
         (BASE + "/I-1", {"revision": "one"}, 400, "invalid_request"),
         (BASE + "/I-1", {"incoming_after": "-1"}, 400, "invalid_request"),
         (BASE + "/I-1", {"incoming_after": "01"}, 400, "invalid_request"),

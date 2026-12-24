@@ -125,9 +125,11 @@ class Ledger:
         status: str | None = None,
         after: str | None = None,
         limit: int = 50,
+        recent: bool = False,
     ) -> EntryPage:
-        """The project's entries in the order they were made, optionally of one type or
-        one current status, after the entry ``after``."""
+        """The project's entries, optionally of one type or one current status, after the
+        entry ``after``: in the order they were made, or with ``recent`` the most recently
+        revised first."""
         self._project(project)
         if kind is not None and kind not in PREFIXES:
             raise DocumentError(INVALID_REQUEST, "unknown entry type")
@@ -137,7 +139,7 @@ class Ledger:
             return EntryPage(entries=[], next_after=None)
         with self.control.read() as tx:
             return queries.entry_page(
-                tx.sql, project, kind=kind, status=status, after=after, limit=limit
+                tx.sql, project, kind=kind, status=status, after=after, limit=limit, recent=recent
             )
 
     def mark(self, project: str) -> tuple[int, int]:

@@ -9,6 +9,7 @@
   import { api } from '../lib/api';
   import type { ProjectSummary } from '../lib/api-types';
   import { formatCost, formatTime } from '../lib/format';
+  import { statusText } from '../lib/ledger';
   import { ledgerEntryHref, projectHref } from '../lib/router';
   import { visible } from '../lib/text';
   import ErrorMessage from './ErrorMessage.svelte';
@@ -19,17 +20,23 @@
     [...projects]
       .filter((item) => item.project_id.toLocaleLowerCase().includes(query.toLocaleLowerCase()))
       .sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+  /** A result's statuses once it no longer stands. */
+  const SET_ASIDE = new Set(['refuted', 'superseded', 'withdrawn']);
   /** What a card shows beyond the listing: its spend and open sessions, its latest result
    * and its open issues. */
   function figures(project: string) {
     return Promise.all([
       api.project(project),
-      api.ledger(project, 'result', 'all'),
+      api.ledger(project, 'result', null, null, 'recent'),
       api.ledger(project, 'issue', 'open'),
     ]).then(([found, results, issues]) => ({
       open: found.sessions.filter((item) => item.closed_at === null).length,
       spent: found.model_cost.total,
-      result: results.page.entries[0] ?? null,
+      // The most recently revised result that stands, or else the most recently revised.
+      result:
+        results.page.entries.find((entry) => !SET_ASIDE.has(entry.status)) ??
+        results.page.entries[0] ??
+        null,
       issues: `${issues.page.entries.length}${issues.page.next_after ? '+' : ''}`,
     }));
   }
@@ -74,7 +81,10 @@
             {#if shown.result}Latest result:
               <a href={ledgerEntryHref(project.project_id, shown.result.handle)}
                 >{shown.result.handle} {visible(shown.result.title)}</a
-              >{:else}<span class="muted">No results recorded yet.</span>{/if}
+              >
+              <span class="muted">{statusText(shown.result.status)}</span>{:else}<span class="muted"
+                >No results recorded yet.</span
+              >{/if}
           </p>
           <dl class="figures">
             <div>

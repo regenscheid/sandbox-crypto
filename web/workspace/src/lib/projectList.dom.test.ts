@@ -38,13 +38,18 @@ it('shows a card for each project, the most recently active first, with how it s
             { project_id: 'broken', error: 'its record cannot be read' },
           ],
         });
-      if (url.includes('/ledger?') && url.includes('type=result'))
+      // What a card asks of the ledger, to the letter (the route refuses any status the
+      // type does not have): the most recently revised result, and the open issues.
+      const asked = url.split('/ledger?')[1];
+      if (asked === 'type=result&order=recent')
         return reply({
           project_id: 'x',
           observed_at: '',
           page: {
             entries: url.includes('/projects/newer/')
               ? [
+                  // The most recently revised is a result since set aside.
+                  { entry_id: 'entry-2', handle: 'R-4', title: 'Old bound', status: 'refuted' },
                   {
                     entry_id: 'entry-1',
                     handle: 'R-3',
@@ -56,12 +61,13 @@ it('shows a card for each project, the most recently active first, with how it s
             next_after: null,
           },
         });
-      if (url.includes('/ledger?'))
+      if (asked === 'type=issue&status=open')
         return reply({
           project_id: 'x',
           observed_at: '',
           page: { entries: [{}], next_after: null },
         });
+      if (asked !== undefined) return new Response('{}', { status: 400 });
       if (url.match(/\/projects\/(newer|older)$/))
         return reply({
           project: {
@@ -82,7 +88,9 @@ it('shows a card for each project, the most recently active first, with how it s
   const cards = [...target.querySelectorAll<HTMLElement>('.project-card')];
   expect(cards.map((card) => card.getAttribute('aria-label'))).toEqual(['newer', 'older']);
   const text = (card: HTMLElement) => card.textContent!.replace(/\s+/g, ' ');
-  expect(text(cards[0]!)).toContain('Latest result: R-3 Ranks agree');
+  // The latest result that stands, with its status.
+  expect(text(cards[0]!)).toContain('Latest result: R-3 Ranks agree established');
+  expect(text(cards[0]!)).not.toContain('R-4');
   expect(text(cards[0]!)).toContain('Open issues 1');
   expect(text(cards[0]!)).toContain('Open sessions 1');
   expect(text(cards[1]!)).toContain('No results recorded yet.');

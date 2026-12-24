@@ -409,6 +409,45 @@ def test_another_projects_entries_are_not_found(ledger: Ledger) -> None:
         ledger.entry("q", "I-1")
 
 
+def test_a_list_can_start_from_the_most_recently_revised(ledger: Ledger) -> None:
+    change(ledger, *(NEW["task"] for _ in range(4)))
+    change(ledger, NEW["issue"], op="op-2")
+    change(ledger, {"entry": "T-2", "expected": 1, "status": "done"}, op="op-3")
+
+    def handles(**kept: Any) -> list[str]:
+        return [e.handle for e in ledger.entries("p", recent=True, **kept).entries]
+
+    # The entry revised last, then the one made last, then those of one change, the newest
+    # made first.
+    page = ledger.entries("p", limit=3, recent=True)
+    assert [e.handle for e in page.entries] == ["T-2", "I-1", "T-4"]
+    # The next page starts among entries of one moment, and holds no entry twice.
+    assert page.next_after == page.entries[-1].entry_id
+    rest = ledger.entries("p", after=page.next_after, recent=True)
+    assert ([e.handle for e in rest.entries], rest.next_after) == (["T-3", "T-1"], None)
+    assert handles(kind="task") == ["T-2", "T-4", "T-3", "T-1"]
+    assert handles(kind="task", status="todo") == ["T-4", "T-3", "T-1"]
+    assert handles(kind="task", after="T-2") == ["T-4", "T-3", "T-1"]
+    # The order entries were made in is still the default.
+    assert [e.handle for e in ledger.entries("p").entries] == ["T-1", "T-2", "T-3", "T-4", "I-1"]
+
+
+def test_a_result_that_replaces_another_is_listed_before_it(ledger: Ledger) -> None:
+    # A supersedes link and its target's new status commit in one change, so the two are
+    # revised at one moment: the replacement, made last, is the more recent.
+    change(ledger, NEW["result"])
+    better = {**NEW["result"], "title": "A better attack"}
+    change(
+        ledger,
+        {**better, "links": [{"kind": "supersedes", "entry": "R-1"}]},
+        {"entry": "R-1", "expected": 1, "status": "superseded"},
+        op="op-2",
+    )
+    listed = ledger.entries("p", kind="result", recent=True).entries
+    assert [(e.handle, e.status) for e in listed] == [("R-2", "proposed"), ("R-1", "superseded")]
+    assert listed[0].updated == listed[1].updated
+
+
 def test_lists_and_histories_page(ledger: Ledger) -> None:
     change(ledger, *(NEW["task"] for _ in range(5)))
     change(ledger, NEW["issue"], op="op-2")

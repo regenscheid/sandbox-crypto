@@ -385,26 +385,37 @@ def entry_page(
     status: str | None = None,
     after: str | None = None,
     limit: int = 50,
+    recent: bool = False,
 ) -> EntryPage:
-    """The project's entries in the order they were made, optionally of one type or
-    one current status, after the entry ``after``."""
-    start = 0
+    """The project's entries, optionally of one type or one current status, after the
+    entry ``after``: in the order they were made, or with ``recent`` the most recently
+    revised first, and of those revised at one moment the newest made first (an entry and
+    the one that supersedes it are revised in one change). A page after an entry follows
+    from that entry's place as it is now."""
+    placed: str = "e.position>0"
+    place: tuple[Any, ...] = ()
     if after is not None:
-        start = db.execute(
-            "SELECT position FROM ledger_entries WHERE entry_id=?",
+        position, revised = db.execute(
+            "SELECT e.position,r.created FROM ledger_entries e JOIN ledger_revisions r "
+            "ON r.entry_id=e.entry_id AND r.revision=e.head WHERE e.entry_id=?",
             (find(db, project, after).entry_id,),
-        ).fetchone()[0]
+        ).fetchone()
+        placed, place = "e.position>?", (position,)
+        if recent:
+            placed = "(r.created<? OR (r.created=? AND e.position<?))"
+            place = (revised, revised, position)
+    ordered = "r.created DESC,e.position DESC" if recent else "e.position"
     rows = db.execute(
-        "SELECT e.entry_id,e.project,e.type,e.number,e.origin,e.head,"
+        "SELECT e.entry_id,e.project,e.type,e.number,e.origin,e.head,"  # noqa: S608 - fixed clauses
         "r.revision,r.title,r.status,r.statement,r.fields,r.author,r.reason,r.created,"
         "r.basis,EXISTS(SELECT 1 FROM ledger_evidence v WHERE v.entry_id=e.entry_id "
         "AND v.revision=e.head),"
         "(SELECT count(*) FROM ledger_flags f WHERE f.entry_id=e.entry_id "
         "AND f.cleared IS NULL) "
         "FROM ledger_entries e JOIN ledger_revisions r ON r.entry_id=e.entry_id "
-        "AND r.revision=e.head WHERE e.project=? AND e.position>? AND (? IS NULL OR "
-        "e.type=?) AND (? IS NULL OR r.status=?) ORDER BY e.position LIMIT ?",
-        (project, start, kind, kind, status, status, limit + 1),
+        f"AND r.revision=e.head WHERE e.project=? AND {placed} AND (? IS NULL OR "
+        f"e.type=?) AND (? IS NULL OR r.status=?) ORDER BY {ordered} LIMIT ?",
+        (project, *place, kind, kind, status, status, limit + 1),
     ).fetchall()
     found = [
         {

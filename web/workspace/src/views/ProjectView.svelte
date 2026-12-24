@@ -18,7 +18,6 @@
     documentHref,
     documentsHref,
     ledgerEntryHref,
-    ledgerHref,
     memoryHref,
     monitorHref,
     sessionHref,
@@ -32,10 +31,10 @@
   const loading = $derived(api.project(projectId));
   const documents = $derived(api.documents(projectId));
   const memory = $derived(api.memory(projectId));
-  // Where the research stands, from the ledger.
-  const results = $derived(api.ledger(projectId, 'result', 'all'));
-  const issues = $derived(api.ledger(projectId, 'issue', 'open'));
-  const decisions = $derived(api.ledger(projectId, 'decision', 'in_effect'));
+  // Where the research stands, from the ledger: the most recently revised first.
+  const results = $derived(api.ledger(projectId, 'result', null, null, 'recent'));
+  const issues = $derived(api.ledger(projectId, 'issue', 'open', null, 'recent'));
+  const decisions = $derived(api.ledger(projectId, 'decision', 'in_effect', null, 'recent'));
   /** The entries a card lists; the ledger has the rest. */
   const SHOWN = 5;
   /** The sessions listed before "Show all", and the open ones asked whether they work. */
@@ -83,7 +82,7 @@
       </ul>
       {#if listed.page.entries.length > SHOWN || listed.page.next_after}<a
           class="more"
-          href={ledgerHref(projectId)}>More in the ledger</a
+          href={ledgerEntryHref(projectId, listed.page.entries[0]!.handle)}>More in the ledger</a
         >{/if}
     {/if}
   {:catch error}
