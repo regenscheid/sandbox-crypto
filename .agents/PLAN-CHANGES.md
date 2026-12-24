@@ -1,5 +1,9 @@
 # Plan changes
 
+## 2026-12-24
+
+- CI's shards are divided test by test (`--shard-by=test`), no longer by test module as the entry of 2026-11-01 has it: the slow tier (four shards) and the nightly repeats (seven) since 2026-12-16, the fast tier (three) and the whole suite on each Python (six) from today. Divided by module, a shard's time followed the modules it drew, and twice the shard with the launcher's connector and runtime-manager modules passed its deadline with no test failing.
+
 ## 2026-12-23
 
 - Research sandboxes no longer reach the main model providers' APIs, reads included (owner, after comparing the design with Anthropic's [containment guidance](https://support.claude.com/en/articles/17316105-agent-containment-best-practices-sandboxing-private-beta), which keeps the agent loop outside the sandbox and gives the sandbox no route to a model): the providers' API hosts join the package registries on the floor (D95 amended; [policy](../docs/POLICY.md#layers-and-precedence)). Every other read stays open. The guidance's dedicated hosts were declined: the cluster is small, and sandboxes may share nodes with other pods.

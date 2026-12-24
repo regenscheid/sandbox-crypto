@@ -16,7 +16,8 @@ With ``--shard-by test`` the tests are shared out one by one instead: in node ID
 each to the shard after the one before it, so every shard holds its share of every
 module. Balancing by count puts a few slow modules in one shard when they happen to be
 large; this mode cannot. A module's fixtures are then set up in every shard, as xdist
-already sets them up in every worker. The nightly repeats use it.
+already sets them up in every worker. CI's shards use it: the fast and slow tiers, the
+whole suite and the nightly repeats.
 """
 
 from __future__ import annotations
