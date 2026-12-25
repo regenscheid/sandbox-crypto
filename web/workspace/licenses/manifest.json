@@ -736,7 +736,7 @@
       }
     },
     "svelte": {
-      "version": "5.57.3",
+      "version": "5.58.0",
       "license": "MIT",
       "notices": {
         "LICENSE.md": "06257f4847b13a49a039efb17b944c141e71b12fd8d231b362d86919067d77a3"
@@ -1156,7 +1156,7 @@
   },
   "svelteEmbedded": {
     "source": "src/internal/shared/utils.js",
-    "sha256": "799e9d1524b3c507bf3c381733340aa47377832604cdc56e4247156e5969fc37",
+    "sha256": "9e716c99592fa89561d9b403229c294f3f46048c928e8b3809f44ccd45bf8993",
     "license": "MIT",
     "attribution": "// Adapted from https://github.com/then/is-promise/blob/master/index.js\n// Distributed under MIT License https://github.com/then/is-promise/blob/master/LICENSE",
     "upstream": {

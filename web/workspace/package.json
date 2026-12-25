@@ -42,7 +42,7 @@
     "micromark-extension-gfm-strikethrough": "2.1.0",
     "micromark-extension-gfm-table": "2.1.2",
     "pdfjs-dist": "6.4.299",
-    "svelte": "5.57.3",
+    "svelte": "5.58.0",
     "vega": "6.4.0",
     "vega-interpreter": "2.3.2",
     "vega-lite": "6.5.0"
