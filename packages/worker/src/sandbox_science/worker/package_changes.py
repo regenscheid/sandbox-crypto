@@ -115,7 +115,12 @@ class PackageChanges:
             }
             channel.hello["environment"] = revision.fingerprint
         known, now = self.store.revision(environment_id), channel.hello.get("environment")
-        if known is not None and isinstance(now, str) and move.explains(known.fingerprint, now):
+        base = prefix_continuity.reported_base(channel.hello.get("workspace_prefix"))
+        if (
+            known is not None
+            and isinstance(now, str)
+            and move.explains(known.fingerprint, now, base)
+        ):
             self._over_new_base(environment_id, move, now)
         else:
             self.observe(environment_id, now, "")

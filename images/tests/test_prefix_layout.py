@@ -739,6 +739,61 @@ def test_a_mover_that_waits_too_long_says_so_and_leaves_the_layer(
     assert provisioning.rebase_layer(places, identity, "rev-2", wait=0.2) is True
 
 
+@pytest.mark.parametrize("shape", ["a directory", "a link", "a socket", "no permissions"])
+def test_the_lock_is_made_afresh_when_something_else_is_at_its_path(
+    base: Path, tmp_path: Path, shape: str
+) -> None:
+    """The lock is the move's one path outside the layer, in the workspace research code
+    writes: it can delete the file, as docs/IMAGES.md says, and it can put something else
+    there that no sweep in the layer reaches. Whatever that is, the move happens and the lock
+    is a regular file again; what research code only took the permissions from keeps its
+    inode, which another starter may hold."""
+    import socket
+
+    from sandbox_science.worker import provisioning
+
+    own, layer, identity = _kept_pair(base, tmp_path / "lock")
+    path = layer.with_name(f"{layer.name}.lock")
+    if shape == "a directory":
+        (path / "sub").mkdir(parents=True)
+        _write(path / "sub/held")
+    elif shape == "a link":
+        path.symlink_to(path)  # its own target: O_NOFOLLOW would not follow it anyway
+    elif shape == "a socket":
+        with socket.socket(socket.AF_UNIX) as held:
+            held.bind(str(path))
+    else:
+        _write(path, "")
+        path.chmod(0o000)
+    inode = path.stat().st_ino if shape == "no permissions" else None
+    assert provisioning.rebase_layer(_places(own, layer), identity, "rev-2") is True
+    assert path.is_file()
+    assert not path.is_symlink()
+    assert provisioning.layer_move(_places(own, layer)) is not None
+    if inode is not None:
+        assert path.stat().st_ino == inode
+
+
+def test_a_lock_path_that_cannot_be_cleared_is_reported_as_it_is(
+    base: Path, tmp_path: Path
+) -> None:
+    """What the lock's own path cannot be made openable by is raised as it is, after the wait,
+    naming that path: the start reports it, the layer stays over its old base, and the next
+    start tries again (executor.rebase)."""
+    from sandbox_science.worker import provisioning
+
+    own, layer, identity = _kept_pair(base, tmp_path / "held-lock")
+    path = layer.with_name(f"{layer.name}.lock")
+    path.mkdir()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(provisioning, "_clear", lambda target: None)  # as if it could not be
+        with pytest.raises(IsADirectoryError) as info:
+            provisioning.rebase_layer(_places(own, layer), identity, "rev-2", wait=0.2)
+    assert str(path) in str(info.value)
+    assert provisioning.over_another_base(layer, identity) is True
+    assert provisioning.rebase_layer(_places(own, layer), identity, "rev-2") is True
+
+
 def test_a_layer_already_over_the_base_takes_no_lock(base: Path, tmp_path: Path) -> None:
     from sandbox_science.worker import provisioning
 
@@ -1063,6 +1118,66 @@ def test_what_no_record_of_the_layers_claims_stays_and_the_move_says_so(
     assert (layer / "bin/bkz.py").read_bytes() == mine
 
 
+def test_a_patched_entry_of_a_package_this_image_has_unchanged_is_noted_as_lost(
+    base: Path, tmp_path: Path
+) -> None:
+    """A patched entry that a copy of a base record claims follows that package, so the patch
+    goes. Where this image has that package as the copy names it, build and all, the base's
+    file for it is the one the copy was written from, so a difference now was made in the
+    layer and the move says that it is gone. Of a package the image changed it says nothing:
+    the base's old file went with it, and an upgrade reads the same as a patch."""
+    from sandbox_science.worker import provisioning
+
+    _package(base, "sympy", "1.14.0", script=True)
+    _package(base, "cython", "3.3.1", script=True)
+    layer = _make(base, tmp_path)
+    for name in ("sympy-tool", "cython-tool"):
+        path = layer / "bin" / name
+        path.write_bytes(path.read_bytes() + b"# the researcher's own patch\n")
+    # The image is rebuilt: sympy goes up, cython is the build it was.
+    rebuilt = tmp_path / "rebuilt"
+    shutil.copytree(base, rebuilt, symlinks=True)
+    shutil.rmtree(base)
+    rebuilt.rename(base)
+    for path in (base / "conda-meta").glob("sympy-*"):
+        path.unlink()
+    shutil.rmtree(base / "lib/python3.14/site-packages/sympy-1.14.0.dist-info")
+    (base / "bin/sympy-tool").unlink()
+    _package(base, "sympy", "1.15.0", script=True)
+    places = _places(base, layer)
+    assert provisioning.rebase_layer(places, layout.base_identity(base), "rev-2") is True
+    move = provisioning.layer_move(places)
+    assert move is not None
+    assert move["notes"] == [
+        "bin/cython-tool was not this image's copy of it and is again: a change made to it in"
+        " the layer is gone"
+    ]
+    # Both are this image's copies again, the patch gone either way.
+    for name in ("sympy-tool", "cython-tool"):
+        assert (layer / "bin" / name).read_bytes() == (base / "bin" / name).read_bytes()
+
+
+def test_the_move_notes_say_how_many_of_them_the_marker_leaves_out(
+    base: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The marker holds as many notes as its caps allow, and the last of them says how many
+    are left out: those dropped, and the one it takes the place of unless there is none to
+    take. The line fits the caps too, so the marker a start reads is never over them."""
+    from sandbox_science.worker import provisioning
+
+    places = provisioning.Places(str(tmp_path / "conda-meta"), ())
+    shadowing = [f"bin/t{number:02d}" for number in range(20)]
+    found = provisioning._move_notes(places, {}, set(), [], shadowing)
+    assert len(found) == provisioning.MAX_LAYER_NOTES
+    assert found[-1] == "and 5 more such notes"  # the four dropped, and the one it replaces
+    assert len(json.dumps(found)) <= provisioning.MAX_LAYER_NOTES_BYTES
+    # A cap that leaves room for no note at all counts the notes it drops, and no more.
+    monkeypatch.setattr(provisioning, "MAX_LAYER_NOTES_BYTES", 20)
+    assert provisioning._move_notes(places, {}, set(), [], shadowing[:3]) == [
+        "and 3 more such notes"
+    ]
+
+
 def test_a_move_is_reported_though_the_layer_holds_a_record_no_reader_can_parse(
     base: Path, tmp_path: Path
 ) -> None:
@@ -1087,25 +1202,101 @@ def test_a_move_is_reported_though_the_layer_holds_a_record_no_reader_can_parse(
     assert provisioning.layer_move(places) == move
 
 
-def test_a_directory_in_the_way_of_the_moves_own_names_does_not_stop_it(
-    base: Path, tmp_path: Path
-) -> None:
-    """Research code can make a directory where the move writes a file through a name of its
-    own. The move removes it, as it removes a file a killed start left: nothing in the layer
-    may leave a workspace over its old base's records for good."""
+def _in_the_way(layer: Path, shape: str) -> Path:
+    """Put ``shape`` where the move must write in ``layer``, as research code can, and return
+    the path it blocks. Each one leaves a workspace over its old base's records for good unless
+    the move clears what stands there (reproduced in containers on 2026-12-25, minimal
+    f10a1e64 to 0cf3c22b5, on three consecutive starts each)."""
     from sandbox_science.worker import provisioning
 
-    own, layer, identity = _kept_pair(base, tmp_path / "stray")
-    stray = layer / "bin" / f"{provisioning.MOVE_FILES}python"
-    (stray / "deep").mkdir(parents=True)
-    _write(stray / "deep/file")
-    (layer / "conda-meta" / f"{provisioning.MOVE_FILES}gmp-6.3.0-h1.json").mkdir()
+    if shape == "site-packages":  # a file where the layer's Python needs a directory
+        path = layer / "lib/python3.14/site-packages"
+        shutil.rmtree(path)
+        _write(path)
+        return path
+    path = {
+        "a record's path": layer / "conda-meta/gmp-6.3.0-h1.json",
+        "the pins": layer / "conda-meta/pinned",
+        "an entry a record claims": layer / "bin/python3.14",
+        "a stray of the move's own": layer / "lib" / f"{provisioning.MOVE_FILES}libgmp.so",
+        "a deep tree": layer / "conda-meta/python-3.14.8-h0.json",
+    }[shape]
+    if shape == "a stray of the move's own":
+        (layer / "lib/libgmp.so").unlink()  # so that the move writes the layer's entry again
+    elif os.path.lexists(path):
+        path.unlink()
+    if shape == "a deep tree":
+        deep = path.joinpath(*(f"d{number}" for number in range(60)))
+        deep.mkdir(parents=True)
+        _write(deep / "held")
+        return path
+    (path / "sub").mkdir(parents=True)
+    _write(path / "sub/held")
+    if shape == "a stray of the move's own":  # one rmtree(ignore_errors=True) cannot remove
+        (path / "sub").chmod(0o500)
+    return path
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [
+        "a record's path",
+        "the pins",
+        "site-packages",
+        "an entry a record claims",
+        "a stray of the move's own",
+        "a deep tree",
+    ],
+)
+def test_nothing_research_code_leaves_in_the_layer_stops_a_later_move(
+    base: Path, tmp_path: Path, shape: str
+) -> None:
+    """Research code writes the layer, and nothing it leaves there may stop every later move:
+    whatever stands where the move must write is cleared, wherever that is, and the layer ends
+    as a move nothing was in the way of leaves it. A directory research code made unwritable
+    included, since it owns what it made so."""
+    from sandbox_science.worker import provisioning
+
+    whole_base, whole, identity = _kept_pair(base, tmp_path / "whole")
+    assert provisioning.rebase_layer(_places(whole_base, whole), identity, "rev-2") is True
+    wanted = _tree(whole_base, whole)
+    own, layer, identity = _kept_pair(base, tmp_path / "blocked")
     places = _places(own, layer)
+    _in_the_way(layer, shape)
     assert provisioning.rebase_layer(places, identity, "rev-2") is True
-    assert not os.path.lexists(stray)
-    assert not os.path.lexists(layer / "conda-meta" / f"{provisioning.MOVE_FILES}gmp-6.3.0-h1.json")
-    assert (layer / "bin/sympy-tool").read_text().endswith("# 1.15.0\n")
+    assert provisioning.over_another_base(layer, identity) is False
     assert provisioning.layer_move(places) is not None
+    # The layer is the one a move nothing was in the way of leaves, file for file.
+    assert _tree(own, layer) == wanted
+    # And the start after it moves nothing, as after any move.
+    assert provisioning.rebase_layer(places, identity, "rev-2") is False
+
+
+def test_a_move_says_what_stopped_it_when_what_is_in_the_way_cannot_be_cleared(
+    base: Path, tmp_path: Path
+) -> None:
+    """The permissions research code took from a directory are given back (``_clear_again``),
+    which is what makes the invariant hold. Should clearing fail even so, the move says which
+    path it could not clear, instead of failing later as something else: before this, a
+    directory of the move's own name it could not remove surfaced as an ``IsADirectoryError``
+    about a temporary name that said nothing of why."""
+    from sandbox_science.worker import provisioning
+
+    own, layer, identity = _kept_pair(base, tmp_path / "unclearable")
+    stray = _in_the_way(layer, "a stray of the move's own")
+    with pytest.MonkeyPatch.context() as patch:  # as if the permissions could not be given back
+        patch.setattr(provisioning, "_clear_again", _reraise)
+        with pytest.raises(PermissionError) as info:
+            provisioning.rebase_layer(_places(own, layer), identity, "rev-2")
+    assert str(stray / "sub") in str(info.value)
+    # The next start moves the layer, once that directory can be removed.
+    (stray / "sub").chmod(0o700)
+    assert provisioning.rebase_layer(_places(own, layer), identity, "rev-2") is True
+    assert not os.path.lexists(stray)
+
+
+def _reraise(step: object, path: str, error: BaseException) -> None:
+    raise error
 
 
 def test_a_seeded_layer_a_failed_command_repaired_is_still_accounted_for(
@@ -1148,7 +1339,7 @@ def test_a_seeded_layer_a_failed_command_repaired_is_still_accounted_for(
     prefix = prefix_continuity.PrefixDescription.model_validate(told)
     reported = prefix_continuity.LayerMove.read(move)
     assert prefix_continuity.base_changed(prefix, known, reported) is True
-    assert reported.explains(known, now) is True
+    assert reported.explains(known, now, prefix.base) is True
     # A start that reports no such move leaves the environment held, as any change in the
     # layer's own packages that nothing accounts for does.
     assert prefix_continuity.base_changed(prefix, known, prefix_continuity.LayerMove()) is False

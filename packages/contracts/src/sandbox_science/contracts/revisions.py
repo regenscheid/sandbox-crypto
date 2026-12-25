@@ -235,9 +235,11 @@ class EnvironmentRevision(Contract):
     """What the worker was told about the change beyond its packages: for a new image's
     base under a retained workspace layer, the packages installed in the layer that the
     new base leaves without a dependency, that stay over a base version, or that its
-    Python no longer sees; or, where the layer could not be moved onto the new base, that
-    the records may name an older image's versions, and why (docs/IMAGES.md, "The
-    environment outside the workspace")."""
+    Python no longer sees, the files of the layer's own that stay in place of the new
+    base's, and the entries of a package the new base has unchanged that were not its copy
+    and are again; or, where the layer could not be moved onto the new base, that the
+    records may name an older image's versions, and why (docs/IMAGES.md, "The environment
+    outside the workspace")."""
     recorded_at: datetime
 
 

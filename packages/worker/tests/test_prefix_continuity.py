@@ -16,7 +16,7 @@ from typing import ClassVar, cast
 import pytest
 
 from sandbox_science.contracts import EnvironmentInfo, EnvironmentState
-from sandbox_science.worker import provisioning, workspace_prefix
+from sandbox_science.worker import prefix_continuity, provisioning, workspace_prefix
 from sandbox_science.worker.artifacts import Blobs
 from sandbox_science.worker.backends import Backend as BackendProtocol
 from sandbox_science.worker.channel import ExecutorChannel, Message
@@ -426,6 +426,68 @@ def test_legacy_and_explicit_escape_keep_previous_baseline_behavior(tmp_path: Pa
         assert worker.revision().revision == 1
         assert worker.store.workspace_prefix("env") is None
         assert worker.store.package_status("env") is None
+    finally:
+        worker.store.close()
+
+
+@pytest.mark.parametrize(
+    ("told", "accounts"),
+    [
+        ({"base": REBUILT, "before": []}, True),
+        ({"base": SEEDED, "before": []}, False),
+        ({"before": []}, False),
+        ({"before": ["1" * 16]}, True),
+    ],
+    ids=["this base", "another base", "no base", "the half it found"],
+)
+def test_a_reported_move_explains_a_changed_half_only_for_the_base_it_names(
+    told: dict[str, object], accounts: bool
+):
+    """``explains`` takes the evidence ``base_changed`` takes (the two gates decide the same
+    hello where the prefix is required): the layer's half changed under the base this start
+    runs over, and only a move onto that very base, or one naming the half the worker knows,
+    says that the image did it. A move onto another base, or one that names none, does not."""
+    move = prefix_continuity.LayerMove.read(told)
+    known, now = "1" * 16 + REBUILT[:16], "9" * 16 + REBUILT[:16]
+    assert move.explains(known, now, REBUILT) is accounts
+    # The same fingerprint twice is no change at all, whatever the move reports.
+    assert move.explains(now, now, REBUILT) is False
+
+
+def test_a_move_onto_another_base_is_drift_where_the_prefix_is_not_required(tmp_path: Path):
+    """Where the workspace prefix is not required (OpenShell's VM driver on one host) nothing
+    gates hello before the move is read, so this is the only gate there. Research code writes
+    the layer and its marker, so it can report a move; one onto another base than the start
+    runs over buys it nothing: its changed half is drift in the workspace, recorded without
+    that move's notes, as a start reporting no move at all would be."""
+    worker = Worker(tmp_path, required=False)
+    note = "jq 1.8, installed in the layer, stays"
+    over = description(LAYER_A.replace(SEEDED[:16], REBUILT[:16]), seeded=REBUILT, base=REBUILT)
+    try:
+        worker.hello(over, "1" * 16 + REBUILT[:16])
+        drifted = "9" * 16 + REBUILT[:16]
+        elsewhere = {"base": SEEDED, "before": [], "notes": [note]}
+        worker.hello(
+            description(drifted, seeded=REBUILT, base=REBUILT),
+            drifted,
+            NEXT,
+            layer_rebase=elsewhere,
+        )
+        assert (worker.revision().revision, worker.revision().fingerprint) == (1, drifted)
+        entry = worker.store.revision_entry("env", 1)
+        assert entry is not None
+        assert entry.notes == ()  # the move did not explain it, so its notes are not its own
+        # A report of a move onto the base this start runs over does carry them.
+        further = "8" * 16 + REBUILT[:16]
+        worker.hello(
+            description(further, seeded=REBUILT, base=REBUILT),
+            further,
+            NEXT,
+            layer_rebase={"base": REBUILT, "before": [], "notes": [note]},
+        )
+        second = worker.store.revision_entry("env", 2)
+        assert second is not None
+        assert second.notes == (note,)
     finally:
         worker.store.close()
 

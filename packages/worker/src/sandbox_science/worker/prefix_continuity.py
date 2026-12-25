@@ -70,11 +70,19 @@ class LayerMove:
             reason,
         )
 
-    def explains(self, known: str, now: str) -> bool:
+    def explains(self, known: str, now: str, base: str | None) -> bool:
         """Whether the packages went from the fingerprint ``known`` to ``now`` because the
-        image changed under the layer: another base, or the copies a move rewrote."""
+        image changed under the layer: another base, or the copies a move rewrote.
+
+        ``base`` is the identity of the base this start says its layer runs over
+        (``PrefixDescription.base``), and a reported move counts only for that base, as the
+        evidence ``base_changed`` takes does: a move onto another base, or one whose base the
+        start does not name, says nothing about the layer this start found. Where the prefix
+        is required the two gates decide the same hello, so they take the same evidence."""
         return known != now and (
-            known[16:] != now[16:] or known[:16] in self.before or self.base is not None
+            known[16:] != now[16:]
+            or known[:16] in self.before
+            or (self.base is not None and self.base == base)
         )
 
 
@@ -96,6 +104,16 @@ class PrefixDescription(BaseModel):
     base: Annotated[str, Field(pattern=_IDENTITY, max_length=64)] | None = None
     """A layer's: the identity of the base it runs over now. A layer's fingerprint is its own
     digest's first half and this identity's first 16 characters (provisioning.fingerprint)."""
+
+
+def reported_base(raw: object) -> str | None:
+    """The identity of the base a start says its layer runs over, from its hello's prefix
+    description; None for a whole prefix, and for a description this worker does not read,
+    which ``accept`` holds the environment for where the prefix is required."""
+    try:
+        return PrefixDescription.model_validate(raw).base
+    except ValidationError:
+        return None
 
 
 def base_changed(prefix: PrefixDescription, fingerprint: str, move: LayerMove) -> bool:

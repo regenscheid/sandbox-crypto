@@ -489,7 +489,8 @@ class Checks:
         link, the executor's start moves the layer onto this image's base, and the start after
         it moves nothing (docs/IMAGES.md, "A new base under a kept layer")."""
         marker = LAYER / ".sandbox-science-layer"
-        fields = json.loads(marker.read_text())
+        written = marker.read_bytes()
+        fields = json.loads(written)
         identity, revision = fields["identity"], fields["revision"]
         copies = {
             path: json.loads(path.read_text()) for path in (LAYER / "conda-meta").glob("*.json")
@@ -499,6 +500,7 @@ class Checks:
             for path, found in sorted(copies.items())
             if any(name.startswith("lib/") for name in found.get("files", []))
         )
+        held = stale.read_bytes()
         link = next(name for name in record["files"] if name.startswith("lib/"))
         scripts = [
             path
@@ -543,8 +545,22 @@ class Checks:
         script.write_bytes(copied + b"# the older base's copy\n")
         (LAYER / link).unlink()
 
-        moved, first = self.start_moved()
+        def restore() -> None:
+            """The layer as the image wrote it, whether or not the move got that far: the
+            twenty-odd checks after this one run on this layer."""
+            marker.write_bytes(written)
+            stale.write_bytes(held)
+            script.write_bytes(copied)
+            if mine is not None:
+                mine.write_bytes(patched.removesuffix(change))
+            for path in (gone, program):
+                if os.path.lexists(path):
+                    path.unlink()
+            if not os.path.lexists(LAYER / link):
+                (LAYER / link).symlink_to(BASE / link)
+
         try:
+            moved, first = self.start_moved()
             expect(isinstance(moved, dict), f"no report of the move: {moved}")
             told = moved if isinstance(moved, dict) else {}
             halves = told.get("before")
@@ -590,18 +606,16 @@ class Checks:
                 listed == versions,
                 f"the lockfile differs from the base: {_differing(listed, versions)}",
             )
-        except CheckError:
-            marker.write_text(json.dumps(fields))  # leave the layer for the checks that follow
-            if mine is not None:
-                mine.write_bytes(patched.removesuffix(change))
+            again, second = self.start_moved()
+            expect(again == moved, f"a second start reports {again}")
+            expect(
+                second["hello"]["environment"] == first["hello"]["environment"],
+                "a second start changed the packages",
+            )
+            expect(json.loads(marker.read_text()) == found, "a second start changed the marker")
+        except BaseException:  # not a CheckError alone: a start can fail in any way
+            restore()
             raise
-        again, second = self.start_moved()
-        expect(again == moved, f"a second start reports {again}")
-        expect(
-            second["hello"]["environment"] == first["hello"]["environment"],
-            "a second start changed the packages",
-        )
-        expect(json.loads(marker.read_text()) == found, "a second start changed the marker")
         if mine is not None:  # leave the layer as the image wrote it
             mine.write_bytes(patched.removesuffix(change))
         own = "no file of the layer's own" if mine is None else f"the layer's own {mine.name}"

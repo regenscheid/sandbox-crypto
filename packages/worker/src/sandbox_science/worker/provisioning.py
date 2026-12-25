@@ -42,7 +42,7 @@ import sys
 import tempfile
 import time
 import urllib.parse
-from collections.abc import Collection, Generator, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Generator, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from email.parser import HeaderParser
 from pathlib import Path
@@ -1415,8 +1415,10 @@ fingerprint knows a copy by it over any base. The base's own time would do so on
 next image, whose records have other times even when its packages are the same."""
 MOVE_FILES: Final = ".sandbox-science-move-"
 """How a file's name begins until it is renamed into place in the layer. A start that was
-killed leaves one at most, which the next move removes, a directory of that name included:
-research code may make one, and nothing in the layer may stop every later move."""
+killed leaves one at most, which the next move removes. Whatever research code has put where
+the move writes is cleared there (``_clear``, ``_write_through``, ``_as_directory``, and
+``_lock_again`` for the lock outside the layer): nothing a workspace holds may stop every
+later move."""
 MAX_LAYER_NOTES: Final = 16
 MAX_LAYER_NOTES_BYTES: Final = 2560
 """Of the marker, which the layout check reads up to 4096 bytes (workspace_prefix.py)."""
@@ -1529,16 +1531,67 @@ def _has_entry(base: Path, layer: Path, relative: str) -> bool:
     )
 
 
+def _clear(target: Path) -> None:
+    """Remove a directory at ``target``, with whatever it holds, so that a write through that
+    path replaces what is there.
+
+    Everything else stays: a regular file, a link, a socket, a FIFO or a device is replaced
+    whole by ``os.replace``, or removed by ``os.unlink``, in one step. A directory is not, and
+    research code writes the layer, so one it leaves in the way of a name the move writes
+    would otherwise stop every later move for good; one it made unreadable or unwritable is
+    given its permissions back rather than left there (``_clear_again``). What cannot be
+    cleared raises here, naming the path, instead of reaching the write as an error about
+    something else.
+    """
+    if target.is_symlink() or not target.is_dir():
+        return
+    shutil.rmtree(target, onexc=_clear_again)
+
+
+def _clear_again(step: Callable[..., object], path: str, error: BaseException) -> None:
+    """``shutil.rmtree``'s second try at ``path``: a directory research code made unreadable or
+    unwritable keeps its entries, and the move is about to write there anyway, so give the
+    permissions back and take the step that failed again. Anything else is raised as it is."""
+    if not isinstance(error, PermissionError):
+        raise error
+    for name in (path, os.path.dirname(path)):
+        with contextlib.suppress(OSError):
+            if stat.S_ISDIR(os.lstat(name).st_mode):
+                os.chmod(name, stat.S_IMODE(os.lstat(name).st_mode) | stat.S_IRWXU)
+    step(path)
+
+
+def _as_directory(target: Path) -> None:
+    """Make ``target`` a directory, in place of a file, a link that leads nowhere or another
+    node research code left there: the layer's ``site-packages``, which its Python needs and
+    which a move must find. A link to a directory stays, as ``mkdir`` takes one."""
+    if target.is_dir():
+        return
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(target)
+    target.mkdir(parents=True, exist_ok=True)
+
+
+def _write_through(
+    target: Path, data: bytes, mode: int = 0o644, *, time_ns: int | None = None
+) -> None:
+    """Write one of the move's files whole, in place of whatever stands at ``target``."""
+    _clear(target)
+    _replace(target, data, mode, prefix=MOVE_FILES, time_ns=time_ns)
+
+
 def _make_entry(base: Path, layer: Path, relative: str) -> None:
     """The layer's entry for the base's ``relative``, whole or not at all, in place of what
     is there: a copy of a script, else a link."""
     source, target = base / relative, layer / relative
     if _script(source):
         mode = stat.S_IMODE(source.stat().st_mode)
-        _replace(target, source.read_bytes(), mode, prefix=MOVE_FILES)
+        _write_through(target, source.read_bytes(), mode)
         return
-    target.parent.mkdir(parents=True, exist_ok=True)
+    _as_directory(target.parent)
     temporary = target.with_name(MOVE_FILES + target.name)
+    _clear(temporary)
+    _clear(target)
     with contextlib.suppress(FileNotFoundError):
         temporary.unlink()
     temporary.symlink_to(source)
@@ -1550,7 +1603,7 @@ def _write_copy(layer: Path, name: str, slim: Mapping[str, object]) -> None:
     data = (json.dumps(slim) + "\n").encode()
     target = layer / "conda-meta" / name
     if read_regular(target, len(data)) != data or target.stat().st_mtime_ns != COPY_TIME:
-        _replace(target, data, prefix=MOVE_FILES, time_ns=COPY_TIME)
+        _write_through(target, data, time_ns=COPY_TIME)
 
 
 def _record_file(path: Path) -> Message | None:
@@ -1565,9 +1618,32 @@ def _record_file(path: Path) -> Message | None:
 LAYER_LOCK_WAIT: Final = 60.0
 """Seconds a starter waits for another to finish moving the layer onto a new base."""
 
+NOT_THE_LOCK: Final = frozenset({errno.EISDIR, errno.ELOOP, errno.ENXIO})
+"""Why opening the layer's lock path fails when research code has put a directory, a link or
+a socket there instead of the lock (``layer_lock``)."""
+
 
 class LayerLockError(OSError):
     """Another process kept the layer's lock for the whole wait."""
+
+
+def _lock_again(path: Path, error: OSError) -> bool:
+    """Make the layer's lock path openable again after ``error``, and say whether it could be.
+    A directory, a link or a socket research code left there is cleared away; permissions it
+    took from the file are given back instead, which keeps the inode another starter may hold.
+    Anything else is for the caller to raise."""
+    if error.errno in NOT_THE_LOCK:
+        if path.is_dir() and not path.is_symlink():
+            _clear(path)
+        else:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(path)
+        return True
+    if error.errno == errno.EACCES:
+        with contextlib.suppress(OSError):
+            os.chmod(path, 0o600)
+            return True
+    return False
 
 
 @contextlib.contextmanager
@@ -1583,13 +1659,32 @@ def layer_lock(
     is the one place that follows it. Research code can delete the file; the holder checks
     after locking that the file is still the one it holds, and locks the new one if not.
     Raises ``LayerLockError`` when the wait ends.
+
+    Research code can also put something else at that path, which cannot be opened as the
+    lock: a directory, a link (never followed, ``O_NOFOLLOW``) or a socket. That is cleared
+    and the lock made afresh, since a workspace must not be able to stop every later move,
+    and the lock is this one's only path outside the layer, where no sweep reaches. What
+    that trusts is only that nothing in the workspace keeps anything of its own at the
+    platform's lock path: the file's content is never read, and two starters are not kept
+    apart by the lock alone -- research code can already part them by deleting it, which is
+    why the move writes every file whole and the next start finishes it. What cannot be
+    cleared is raised as it is, naming the path.
     """
     directory = Path(os.path.realpath(layer))
     path = directory.with_name(f"{directory.name}.lock")
     deadline = time.monotonic() + wait
     flags = os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW
+    cleared = False
     while True:
-        descriptor = os.open(path, flags, 0o600)
+        try:
+            descriptor = os.open(path, flags, 0o600)
+        except OSError as exc:
+            # What is not the lock is cleared once however short the wait, then while it lasts.
+            if (cleared and time.monotonic() >= deadline) or not _lock_again(path, exc):
+                raise
+            cleared = True
+            time.sleep(poll)
+            continue
         try:
             try:
                 fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1650,6 +1745,13 @@ def rebase_layer(
     until it ends, so that the next start works through the layer again even when the image
     went back to the old base meanwhile. The layer's paths are used as given, never
     resolved: the fingerprint counts them.
+
+    Research code writes the layer, and nothing it leaves there may stop every later move:
+    whatever stands where the move must write is cleared first, wherever that is -- a
+    record's path, the pins, the marker, an entry in ``bin`` or ``lib``, the layer's
+    ``site-packages``, or the lock beside the layer, which is outside it (``_clear``,
+    ``_as_directory``, ``_lock_again``). What cannot be cleared raises as itself, naming its
+    path, which the start reports and the revision's note carries.
     """
     layer = Path(places.conda_meta).parent
     if places.base_prefix is None or not over_another_base(layer, identity):
@@ -1671,14 +1773,16 @@ def _move_layer(places: Places, layer: Path, base: Path, identity: str, revision
     for folder in (layer, meta, layer / "bin", layer / "lib"):
         with contextlib.suppress(FileNotFoundError), os.scandir(folder) as scan:
             for entry in list(scan):
-                if not entry.name.startswith(MOVE_FILES):
-                    continue
-                if entry.is_dir(follow_symlinks=False):
-                    # Research code may leave a directory in the way of a name the move
-                    # writes through; unlinking one fails, and would stop every later move.
-                    shutil.rmtree(entry.path, ignore_errors=True)
-                else:
-                    os.unlink(entry.path)
+                # What a killed start left, and what research code made of such a name. This
+                # is housekeeping: a leftover the move writes through is cleared again where
+                # it is written (``_write_through``, ``_make_entry``), so one it does not
+                # need never stops it.
+                if entry.name.startswith(MOVE_FILES):
+                    with contextlib.suppress(OSError):
+                        if entry.is_dir(follow_symlinks=False):
+                            _clear(Path(entry.path))
+                        else:
+                            os.unlink(entry.path)
     own: dict[str, Message] = {}
     copies: dict[str, Message] = {}
     for path in sorted(meta.glob("*.json")):
@@ -1718,22 +1822,36 @@ def _move_layer(places: Places, layer: Path, base: Path, identity: str, revision
     # the base. The base's own RECORD files say what the base holds, never what the layer's
     # entry of that name is: a copy the layer has for a base distribution's script is claimed
     # by nothing in the layer, so it stays, and the move says that it stays over the base's.
+    # An entry a copy does claim follows that package whatever stands there, a directory
+    # included, or the interpreter's own link would be the layer's to lose.
     theirs = {*installed, *_pip_files(layer)}
-    known = {relative for record in copies.values() for relative in _listed(record.get("files"))}
+    known: dict[str, str] = {}
+    for name, record in copies.items():
+        for relative in _listed(record.get("files")):
+            known.setdefault(relative, name)
+    # A package this image has as the layer's copy of its record names it, build and all: the
+    # base's file for it is the one that copy was written from, so an entry that differs from
+    # it now was changed in the layer, and the move says that the change is gone. Of a package
+    # the image changed nothing can be said, since the base's old file went with it.
+    unchanged = {name for name in copies if name in below}
     missing: list[str] = []
     shadowing: list[str] = []
+    changed: list[str] = []
     for relative in sorted(entries - theirs):
         target = layer / relative
         if _has_entry(base, layer, relative):
             continue
         linked = target.is_symlink() and os.readlink(target).startswith(f"{base}/")
-        if os.path.lexists(target) and not linked and (relative not in known or target.is_dir()):
+        here = os.path.lexists(target) and not linked
+        if here and relative not in known:
             theirs.add(relative)
             shadowing.append(relative)
         else:
+            if here and known.get(relative) in unchanged:
+                changed.append(relative)
             missing.append(relative)
 
-    for relative in sorted(known - entries - theirs):
+    for relative in sorted(known.keys() - entries - theirs):
         target = layer / relative
         if _layer_entry(layer, relative) and (target.is_symlink() or target.is_file()):
             target.unlink()
@@ -1767,14 +1885,14 @@ def _move_layer(places: Places, layer: Path, base: Path, identity: str, revision
     pins = pinned.decode("utf-8", "replace").splitlines()
     if python:
         pins.append(f"python=={python.get('version')}={python.get('build')}")
-    _replace(meta / "pinned", "".join(f"{pin}\n" for pin in pins).encode(), prefix=MOVE_FILES)
+    _write_through(meta / "pinned", "".join(f"{pin}\n" for pin in pins).encode())
     config = read_regular(layer / "pyvenv.cfg", MAX_META_BYTES)
     if config is not None and python:
         version = f"version = {python.get('version')}".encode()
         config = re.sub(rb"(?m)^version *=.*$", lambda _: version, config)
-        _replace(layer / "pyvenv.cfg", config, prefix=MOVE_FILES)
+        _write_through(layer / "pyvenv.cfg", config)
     for site in places.site:
-        Path(site).mkdir(parents=True, exist_ok=True)
+        _as_directory(Path(site))
     moved = cast(Message, marker["moved"])
     marker |= {
         "revision": revision,
@@ -1785,7 +1903,7 @@ def _move_layer(places: Places, layer: Path, base: Path, identity: str, revision
             # _begin_move computed left out the copies by name, and a record no reader can
             # parse is in neither that set nor this one (``layer_move`` compares them).
             "own": _layer_half(places),
-            "notes": _move_notes(places, own, owned, list(below.values()), shadowing),
+            "notes": _move_notes(places, own, owned, list(below.values()), shadowing, changed),
         },
     }
     del marker["moving"]
@@ -1814,7 +1932,7 @@ def _begin_move(places: Places, layer: Path, copies: Collection[str]) -> Message
 
 
 def _write_marker(layer: Path, marker: Message) -> None:
-    _replace(layer / LAYER_MARKER, (json.dumps(marker) + "\n").encode(), prefix=MOVE_FILES)
+    _write_through(layer / LAYER_MARKER, (json.dumps(marker) + "\n").encode())
 
 
 def _pip_files(prefix: Path) -> set[str]:
@@ -1837,11 +1955,14 @@ def _move_notes(
     owned: set[str],
     below: Sequence[Message],
     shadowing: Sequence[str] = (),
+    changed: Sequence[str] = (),
 ) -> list[str]:
     """What the user of a moved layer should know: packages installed in it that stay over
     the new base's version of the same package, that the new base leaves without a
-    dependency, or that its Python does not see; and the layer's own files that stay in
-    place of the new base's (``shadowing``). As many as the marker holds."""
+    dependency, or that its Python does not see; the layer's own files that stay in place of
+    the new base's (``shadowing``); and the entries of a package this image has unchanged that
+    were not the base's file and are again (``changed``), where a change made in the layer is
+    the only thing they could have been. As many as the marker holds."""
     versions = {str(record.get("name")): str(record.get("version")) for record in below}
     notes: list[str] = []
     for site in sorted(Path(places.conda_meta).parent.glob("lib/python3*/site-packages")):
@@ -1880,12 +2001,27 @@ def _move_notes(
             f"{relative}, which no record of the layer's claims, stays: this image's own file"
             " of that name is not what runs"
         )
+    for relative in changed:
+        notes.append(
+            f"{relative} was not this image's copy of it and is again: a change made to it in"
+            " the layer is gone"
+        )
     kept = list(notes)
-    while len(kept) > MAX_LAYER_NOTES or len(json.dumps(kept)) > MAX_LAYER_NOTES_BYTES:
+    while kept and (
+        len(kept) > MAX_LAYER_NOTES
+        or len(json.dumps(_overflowed(notes, kept))) > MAX_LAYER_NOTES_BYTES
+    ):
         kept.pop()
-    if len(kept) < len(notes):
-        kept[-1:] = [f"and {len(notes) - len(kept) + 1} more such notes"]
-    return kept
+    return _overflowed(notes, kept)
+
+
+def _overflowed(notes: Sequence[str], kept: list[str]) -> list[str]:
+    """``kept``, the notes the marker holds, with the last of them saying how many are left
+    out: those dropped, and the one the line takes the place of, unless it takes none."""
+    if len(kept) == len(notes):
+        return kept
+    dropped = len(notes) - len(kept) + (1 if kept else 0)
+    return [*kept[:-1], f"and {dropped} more such notes"]
 
 
 def layer_move(places: Places) -> Message | None:

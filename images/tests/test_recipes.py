@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import re
 import subprocess
 import sys
@@ -354,7 +355,67 @@ def test_the_landlock_emulation_adds_the_compilers_devices() -> None:
         assert (IMAGES / profile / "filesystem.yml").is_file()
 
 
-def test_the_check_plan_names_methods_of_the_checks() -> None:
+def test_the_layer_moves_check_puts_the_layer_back_whatever_went_wrong(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``layer-moves`` forges the layer -- an older base's marker, a downgraded record, a
+    dropped package's record and program, a patched script and a lost library link -- and the
+    twenty-odd checks after it run on it. A start can fail in any way, not only as a
+    CheckError, so the layer goes back as the image wrote it whatever is raised."""
+    base, layer = tmp_path / "base" / "base", tmp_path / "base" / "layer"
+    _stand_in_layer(tmp_path / "base")
+    before = _entries(layer)
+    monkeypatch.setattr(checks, "LAYER", layer)
+    monkeypatch.setattr(checks, "BASE", base)
+    check = checks.Checks("minimal", IMAGES / "checks", network=False, landlock=False)
+
+    def failing() -> tuple[object, dict[str, Any]]:
+        raise RuntimeError("the executor did not start")
+
+    monkeypatch.setattr(check, "start_moved", failing)
+    with pytest.raises(RuntimeError, match="the executor did not start"):
+        check.layer_moves()
+    assert _entries(layer) == before
+
+
+def _entries(layer: Path) -> dict[str, str]:
+    """Each file and link of the layer, by its path, with what it holds."""
+    return {
+        str(path.relative_to(layer)): (os.readlink(path) if path.is_symlink() else path.read_text())
+        for path in sorted(layer.rglob("*"))
+        if path.is_symlink() or not path.is_dir()
+    }
+
+
+def _stand_in_layer(root: Path) -> None:
+    """A base and a layer over it at ``root``, as the build writes them, for a check that
+    reads and restores the layer without starting anything."""
+    base, layer = root / "base", root / "layer"
+    (base / "bin").mkdir(parents=True)
+    for name, text in (
+        ("python3.14", ""),
+        ("pip", "#!/x/bin/python3.14\nimport pip\n"),
+        ("bkz.py", "#!/x/bin/python3.14\nbkz_tour()\n"),  # a script no record claims (g6k's)
+    ):
+        (base / "bin" / name).write_text(text)
+    (base / "lib").mkdir(parents=True)
+    (base / "lib/libgmp.so.10").write_text("")
+    (base / "conda-meta").mkdir()
+    for name, files in (
+        ("python-3.14.8-h0", ["bin/python3.14", "bin/pip"]),
+        ("gmp-6.3.0-h1", ["lib/libgmp.so.10"]),
+    ):
+        record = {
+            "name": name.rsplit("-", 2)[0],
+            "version": name.rsplit("-", 2)[1],
+            "build": name.rsplit("-", 2)[2],
+            "files": files,
+        }
+        (base / "conda-meta" / f"{name}.json").write_text(json.dumps(record))
+    (base / "conda-meta/history").write_text("")
+    (base / "conda-meta/pinned").write_text("gmp==6.3.0=h1\n")
+    layout.launchers(base, root / "alias")
+    layout.layer(base, layer, root / "alias", frozen=root / "frozen", revision="abc1234")
     for profile in PROFILES:
         for name in checks.planned(profile, landlock=True, network=True):
             assert callable(getattr(checks.Checks, name.replace("-", "_")))
