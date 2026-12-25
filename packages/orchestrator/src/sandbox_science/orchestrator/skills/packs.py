@@ -14,14 +14,22 @@ import json
 import math
 import posixpath
 import re
+import time
 import urllib.parse
+from bisect import bisect_left
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Final, cast
 
 import yaml
 from markdown_it import MarkdownIt
+from markdown_it.rules_block import StateBlock
+from markdown_it.rules_block.html_block import HTML_SEQUENCES, html_block
+from markdown_it.rules_inline import StateInline
 from markdown_it.token import Token
 
+from sandbox_science.orchestrator.control import ControlError
+from sandbox_science.orchestrator.control.errors import UNAVAILABLE
 from sandbox_science.orchestrator.documents.agent_text import (
     CHIPS,
     hidden_characters,
@@ -38,6 +46,9 @@ MAX_BODY_BYTES: Final = 64 * 1024
 MAX_FRONT_MATTER: Final = 16 * 1024
 MAX_DESCRIPTION: Final = 1024
 MAX_METADATA_BYTES: Final = 16 * 1024
+SKILL_SECONDS: Final = 30.0
+"""The processor time a pack's front matter may take to read. That of 4,096 ordinary
+skills takes about 1 s, and that of one, 1 KiB made to be slow, a third of it."""
 SHORT: Final = 300
 """A skill's short description, derived or the user's, at most."""
 TOPIC: Final = 60
@@ -70,6 +81,8 @@ class Snapshot:
 
 
 def snapshot(fetched: Fetched) -> Snapshot:
+    """A pack's skills, read within ``SKILL_SECONDS``, and its files."""
+    limit = time.thread_time() + SKILL_SECONDS
     skills: list[Skill] = []
     excluded: list[Skipped] = []
     for file in fetched.files:
@@ -79,6 +92,9 @@ def snapshot(fetched: Fetched) -> Snapshot:
         if not directory:
             excluded.append({"path": file.path, "reason": "a skill has a directory of its own"})
             continue
+        if time.thread_time() > limit:
+            took = f"reading the pack's front matter took over {SKILL_SECONDS:g} s"
+            raise ControlError(UNAVAILABLE, took)
         found = read_skill(directory, file.content)
         if isinstance(found, Skill):
             skills.append(found)
@@ -201,36 +217,94 @@ _SCHEME: Final = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*:")
 """A URI's scheme, as ``https:``, ``mailto:``, ``data:`` or ``tel:`` start one."""
 _LINKED: Final = (".md", ".markdown", ".txt")
 """The files whose relative links the report checks: the Markdown a skill links from."""
+LINK_SECONDS: Final = 2.0
+"""The processor time the check of a pack's links may take. Markdown as people write it
+takes about 0.2 s a MiB, and text made to be slow a hundred times that."""
+_COMMENT: Final = 4096
+"""How far from its start the end of an HTML comment in a paragraph is looked for, so that
+many without one take time in proportion to their text."""
 
 
-def broken_links(files: tuple[PackFile, ...]) -> list[dict[str, Any]]:
+class _LateError(Exception):
+    """The check of a pack's links has taken its time."""
+
+
+def broken_links(files: tuple[PackFile, ...]) -> tuple[list[dict[str, Any]], list[str]]:
     """Each relative link or image in the pack's Markdown that names no file of the
     snapshot (SK-32), as written, with the file that has it; and the file the link would
-    find if case did not count, since a loader that matches case finds no other."""
+    find if case did not count, since a loader that matches case finds no other. Then the
+    files whose links were not checked, once the check had taken ``LINK_SECONDS``."""
+    limit = time.thread_time() + LINK_SECONDS
+
+    def late(*_: object) -> bool:
+        if time.thread_time() > limit:
+            raise _LateError
+        return False
+
     paths = {file.path for file in files}
-    folded: dict[str, str] = {path.casefold(): path for path in sorted(paths)}
-    folders = {path.rsplit("/", i)[0] for path in paths for i in range(1, path.count("/") + 1)}
+    ordered = sorted(paths)
+    folded: dict[str, str] = {path.casefold(): path for path in ordered}
     found: list[dict[str, Any]] = []
-    parser = MarkdownIt("commonmark")
+    unchecked: list[str] = []
+    parser = _link_parser(late)
     for file in files:
         if not file.path.lower().endswith(_LINKED):
             continue
         try:
-            text = file.content.decode()
+            late()
+            links = _targets(parser.parse(newlines(file.content.decode())))
         except UnicodeDecodeError:
             continue
-        for href in dict.fromkeys(_targets(parser.parse(newlines(text)))):
+        except _LateError:
+            unchecked.append(file.path)
+            continue
+        for href in dict.fromkeys(links):
             target = urllib.parse.unquote(href.partition("#")[0].partition("?")[0])
             if not target or _SCHEME.match(href) or href.startswith(("#", "/")):
                 continue  # a URI of any scheme names no file of the pack
             where = posixpath.normpath(posixpath.join(posixpath.dirname(file.path), target))
-            if where in paths or where in folders:
+            at = bisect_left(ordered, f"{where}/")  # the folder's first file, if it is one
+            if where in paths or (at < len(ordered) and ordered[at].startswith(f"{where}/")):
                 continue
             item = {"path": file.path, "link": href[:200]}
             if (near := folded.get(where.casefold())) is not None:
                 item["differs_by_case_from"] = near
             found.append(item)
-    return found
+    return found, unchecked
+
+
+def _link_parser(late: Callable[..., bool]) -> MarkdownIt:
+    """A CommonMark parser that asks ``late`` before each step. It reads an HTML tag as
+    text: the package's expression for one can take twice as long for each attribute more,
+    and nothing stops it. A comment and a block of HTML hold no link, as in CommonMark."""
+    parser = MarkdownIt("commonmark")
+    alt = ["paragraph", "reference", "blockquote"]
+    parser.block.ruler.at("html_block", _html_block, {"alt": alt})
+    parser.block.ruler.before("code", "late", late, {"alt": [*alt, "list"]})
+    parser.inline.ruler.at("html_inline", _comment)
+    parser.inline.ruler.before("text", "late", late)
+    return parser
+
+
+def _html_block(state: StateBlock, start: int, end: int, silent: bool) -> bool:
+    """The package's rule, but for a block opened by a line that is a single tag, the one
+    kind that cannot end a paragraph."""
+    line = state.src[state.bMarks[start] + state.tShift[start] : state.eMarks[start]]
+    return (
+        line.startswith("<")
+        and any(ends and opening.search(line) for opening, _, ends in HTML_SEQUENCES)
+        and html_block(state, start, end, silent)
+    )
+
+
+def _comment(state: StateInline, silent: bool) -> bool:
+    """An HTML comment in a paragraph, skipped."""
+    if not state.src.startswith("<!--", state.pos):
+        return False
+    end = state.src.find("-->", state.pos, state.pos + _COMMENT)
+    if end >= 0:
+        state.pos = end + 3
+    return end >= 0
 
 
 def _targets(tokens: list[Token]) -> list[str]:

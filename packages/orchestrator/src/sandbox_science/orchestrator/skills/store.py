@@ -29,6 +29,7 @@ from sandbox_science.orchestrator.pricing import CostSource, source_of
 from . import allow
 from .builtin import BUILTIN, DELEGATING, PLATFORM, ROLES
 from .packs import (
+    LINK_SECONDS,
     NAME,
     SHORT,
     TOPIC,
@@ -42,7 +43,7 @@ from .packs import (
     snapshot,
     topic_name,
 )
-from .sources import Fetched
+from .sources import Fetched, PackFile
 
 if TYPE_CHECKING:
     from sandbox_science.orchestrator.documents import DocumentStore
@@ -190,8 +191,9 @@ class SkillStore:
         got = snapshot.fetched
         if (source == BUILTIN) != (got.kind == BUILTIN):
             raise ControlError(INVALID_REQUEST, f"{BUILTIN!r} names the built-in skills only")
+        read = _read(got.files)  # first: every other use of the store waits for a write
         with self.control.write() as tx:
-            made = _add(tx.sql, source, snapshot, author, derived)
+            made = _add(tx.sql, source, snapshot, author, derived, read)
             if within is not None:
                 within(tx.sql, *made)
             return made
@@ -661,14 +663,36 @@ class SkillStore:
             return _pins(tx.sql, project)
 
 
+def _read(files: tuple[PackFile, ...]) -> dict[str, Any]:
+    """What an import's report says of its files' text, whose reading takes seconds for a
+    pack at its limits."""
+    report: dict[str, Any] = {}
+    links, unchecked = broken_links(files)
+    if links:
+        # Relative links that name no file of the snapshot (SK-32).
+        report["broken_links"] = _capped(links)
+    if unchecked:
+        more = f" and {len(unchecked) - 1} more" if len(unchecked) > 1 else ""
+        report["warnings"] = [
+            f"checking links stopped after {LINK_SECONDS:g} s: those of "
+            f"{unchecked[0][:200]}{more} are not checked"
+        ]
+    if marked := hidden(files):
+        # Shown as code points wherever a run is given them (SK-14).
+        report["hidden_characters"] = _capped(marked)
+    return report
+
+
 def _add(
     db: sqlite3.Connection,
     source: str,
     snapshot: Snapshot,
     author: Author,
     derived: dict[str, Any] | None,
+    read: dict[str, Any],
 ) -> tuple[Imported, bool]:
-    """``SkillStore.add`` in the open change ``db``."""
+    """``SkillStore.add`` in the open change ``db``; ``read``, what the report says of the
+    files' text (``_read``)."""
     got = snapshot.fetched
     latest = next(iter(_imports(db, source)), None)
     here = (snapshot.sha256, got.kind, got.origin, got.ref, got.commit)
@@ -688,13 +712,8 @@ def _add(
         # Named, never a gate: packs stay in platform storage (MC-40, D30).
         named = dict(zip(("file", "line"), got.license or (None, None), strict=True))
         report["license"] = named
-    if links := broken_links(got.files):
-        # Relative links that name no file of the snapshot (SK-32).
-        report["broken_links"] = _capped(links)
-    if marked := hidden(got.files):
-        # Shown as code points wherever a run is given them (SK-14).
-        report["hidden_characters"] = _capped(marked)
-    warnings = list(got.warnings)
+    report |= read
+    warnings = [*report.get("warnings", ()), *got.warnings]
     if latest is not None and latest.origin != got.origin:
         warnings.append(f"{source} was imported before from {latest.origin}")
     if warnings:

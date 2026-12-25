@@ -1,0 +1,173 @@
+# SPDX-License-Identifier: MIT
+"""What an import's report says of a pack's text (docs/specs/skills.md, SK-32): the links
+that name no file, those in comments and blocks of HTML left aside, and the files left
+unchecked. And what a pack made to be slow costs: time in proportion to its text, within
+the checks' limits, and none of it in the store's write.
+
+The packs are written here, under the MIT License.
+"""
+
+from __future__ import annotations
+
+import itertools
+import math
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from sandbox_science.orchestrator.control import ControlError, ControlStore
+from sandbox_science.orchestrator.control.store import store_path
+from sandbox_science.orchestrator.documents import USER
+from sandbox_science.orchestrator.skills import (
+    Fetched,
+    PackFile,
+    SkillStore,
+    Snapshot,
+    packs,
+    snapshot,
+    store,
+)
+from sandbox_science.orchestrator.skills.packs import broken_links, hidden
+from sandbox_science.testing import assert_linear
+
+SKILL = "---\nname: alpha\ndescription: Says the marker.\n---\n"
+ATTRIBUTE = " a=b\u00a0c"
+"""One the parser package's expression for a tag reads in two ways."""
+
+
+def _files(files: dict[str, str]) -> tuple[PackFile, ...]:
+    return tuple(PackFile(path, text.encode()) for path, text in files.items())
+
+
+def _snapshot(files: dict[str, str]) -> Snapshot:
+    return snapshot(Fetched("git", "/pack", "", _files(files), (), None, "a" * 40))
+
+
+def _report(state: Path, files: dict[str, str]) -> dict[str, Any]:
+    """The report of an import of ``files``."""
+    control = ControlStore(store_path(state))
+    try:
+        made, _ = SkillStore(control).add("ss", _snapshot(files), USER)
+        return made.report
+    finally:
+        control.close()
+
+
+@pytest.mark.parametrize(
+    ("opening", "unit", "size"),
+    [
+        pytest.param("x <a", ATTRIBUTE, 65_536, id="tag"),
+        pytest.param("<a", ATTRIBUTE, 65_536, id="tag-alone"),
+        pytest.param("x ", "<!--", 262_144, id="open-comments"),
+        pytest.param("", "<!-- x\n\n", 65_536, id="open-blocks"),
+        pytest.param("", "[", 65_536, id="brackets"),
+        pytest.param("[a](", "../", 65_536, id="long-target"),
+    ],
+)
+def test_the_links_are_read_in_time_linear_in_the_text(
+    monkeypatch: pytest.MonkeyPatch, opening: str, unit: str, size: int
+) -> None:
+    """A tag of 24 such attributes, 148 characters, took 3.5 s, and each one more twice
+    that; the check's time limit cannot stop an expression."""
+    monkeypatch.setattr(packs, "LINK_SECONDS", math.inf)
+
+    def check(text: str) -> object:
+        return broken_links(_files({"a/SKILL.md": text}))
+
+    assert_linear(check, unit, opening, ")", size=size)
+
+
+def test_a_deep_path_costs_no_more_than_its_length() -> None:
+    """The names of all the folders above each file took a gigabyte for the deepest pack."""
+    assert_linear(lambda path: broken_links(_files({path: "[x](y.md)"})), "a/", "", "x.md")
+
+
+@pytest.mark.parametrize("char", ["\0", "\ufe0f"])
+def test_hidden_characters_are_counted_in_time_linear_in_the_text(char: str) -> None:
+    assert_linear(lambda text: hidden(_files({"a/SKILL.md": text})), char)
+
+
+@pytest.mark.parametrize(
+    ("text", "links"),
+    [
+        ("<!-- [x](gone.md) -->\n", []),
+        ("<!--\n[x](gone.md)\n\n[y](gone.md)\n-->\n[z](z.md)\n", ["z.md"]),
+        ("One <!-- [x](gone.md) --> two <!-- [y](gone.md)\nand more --> [z](z.md)\n", ["z.md"]),
+        ("One <!-- [x](x.md), which nothing ends\n", ["x.md"]),
+        ("<details>\n<summary>S</summary>\n[x](gone.md)\n</details>\n", []),
+        ("<details>\n\n[x](x.md)\n\n</details>\n", ["x.md"]),
+        ('<a href="gone.md">[x](x.md)</a>\n', ["x.md"]),
+        ("<b>\n[x](x.md)\n</b>\n", ["x.md"]),
+        ("`<!--` [x](x.md) `-->`\n", ["x.md"]),
+    ],
+)
+def test_links_in_comments_and_blocks_of_html_are_not_reported(text: str, links: list[str]) -> None:
+    """As CommonMark reads them, but for a tag alone on its line, which opens no block: the
+    text under it is read as any other."""
+    found, unchecked = broken_links(_files({"alpha/SKILL.md": SKILL + text}))
+    assert ([item["link"] for item in found], unchecked) == (links, [])
+
+
+def test_a_link_to_a_folder_of_the_pack_is_not_broken() -> None:
+    links = ["../alpha", "ref", "ref/deep/", "ref/de", "re", "ref/deep/n.md/x", "..", "ref-b"]
+    text = " ".join(f"[x]({link})" for link in links)
+    files = {"alpha/SKILL.md": text, "alpha/ref/deep/n.md": "", "alpha/ref-b.md": ""}
+    found, _ = broken_links(_files(files))
+    assert [item["link"] for item in found] == ["ref/de", "re", "ref/deep/n.md/x", "..", "ref-b"]
+
+
+def test_a_check_of_links_past_its_time_says_which_files_it_left_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On a clock that moves on by a millisecond each time it is read, which the parser
+    does before each of its steps: what was checked before the slow file is reported, and
+    the warning names that file and counts the rest."""
+    files = {"alpha/SKILL.md": SKILL + "[x](gone.md)\n", "alpha/slow.md": "a *b* " * 1000}
+    files |= {"alpha/z.md": "[y](gone.md)\n", "alpha/z.py": "pass\n"}
+    reads = itertools.count()
+    monkeypatch.setattr(time, "thread_time", lambda: next(reads) / 1000)
+    report = _report(tmp_path / "state", files)
+    assert report["broken_links"] == [{"path": "alpha/SKILL.md", "link": "gone.md"}]
+    assert report["warnings"] == [
+        "checking links stopped after 2 s: those of alpha/slow.md and 1 more are not checked"
+    ]
+
+
+def test_an_ordinary_packs_links_are_all_checked(tmp_path: Path) -> None:
+    files = {f"alpha/{i:03d}.md": "[x](000.md) and words. " * 100 for i in range(200)}
+    report = _report(tmp_path / "state", {"alpha/SKILL.md": SKILL, **files})
+    assert not {"broken_links", "warnings"} & report.keys()
+
+
+@pytest.mark.parametrize("name", ["broken_links", "hidden"])
+def test_a_packs_text_is_read_before_the_import_takes_the_stores_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    """Every other use of the store waits for a write to end, control's event loop too:
+    another process's write goes through while the text is read."""
+    path = store_path(tmp_path / "state")
+    ControlStore(path).close()
+    other = ControlStore(path, timeout=0)
+    check: Callable[[tuple[PackFile, ...]], Any] = getattr(packs, name)
+
+    def reading(files: tuple[PackFile, ...]) -> Any:
+        with other.write():  # refused at once, were the import's write open
+            return check(files)
+
+    monkeypatch.setattr(store, name, reading)
+    try:
+        report = _report(tmp_path / "state", {"alpha/SKILL.md": SKILL + "[x](gone.md)\u200b\n"})
+    finally:
+        other.close()
+    assert (len(report["broken_links"]), len(report["hidden_characters"])) == (1, 1)
+
+
+def test_a_pack_whose_front_matter_takes_too_long_to_read_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(packs, "SKILL_SECONDS", -1.0)
+    with pytest.raises(ControlError, match="front matter took over"):
+        _snapshot({"alpha/SKILL.md": SKILL})

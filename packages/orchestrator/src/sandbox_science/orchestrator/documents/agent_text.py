@@ -111,11 +111,12 @@ def _selects_emoji(text: str, index: int) -> bool:
 
 def hidden_characters(text: str) -> list[tuple[int, str]]:
     """Each hidden character's position, in characters from 0, and code point
-    (``U+202E``)."""
+    (``U+202E``). Each character that occurs is looked up once, however often it does."""
+    codes = {char: _code(char) for char in set(text) if is_hidden(char)}
     return [
-        (index, _code(char))
+        (index, codes[char])
         for index, char in enumerate(text)
-        if is_hidden(char) and not (char == _SELECTOR and _selects_emoji(text, index))
+        if char in codes and not (char == _SELECTOR and _selects_emoji(text, index))
     ]
 
 

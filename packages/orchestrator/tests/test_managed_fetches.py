@@ -7,6 +7,7 @@ Every repository is a local one made here."""
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import subprocess
@@ -29,6 +30,7 @@ from sandbox_science.orchestrator.skills import (
     Snapshot,
     from_git,
     objects,
+    packs,
     snapshot,
 )
 from sandbox_science.orchestrator.skills.objects import WITHHELD, verified
@@ -690,6 +692,28 @@ async def test_a_fetch_cancelled_while_its_pack_is_imported_keeps_nothing(
     (crypto,) = fetches.fetches(records, "crypto")
     assert (crypto.state, crypto.import_id) == ("failed", None)
     assert [found.source for found in SkillStore(records.control).imports()] == ["other"]
+
+
+async def test_control_goes_on_while_a_fetchs_pack_is_read(tmp_path, records, monkeypatch):
+    """A pack at its limits takes seconds to read: the event loop answers meanwhile. One
+    whose front matter takes over the limit fails its fetch, with why."""
+    _source(records, _repo(tmp_path, PACK))
+    fetch = fetches.ask(records, ADMIN, "crypto").fetch
+    loop, real = asyncio.get_running_loop(), snapshot
+
+    def reading(fetched: Fetched) -> Snapshot:
+        asyncio.run_coroutine_threadsafe(asyncio.sleep(0), loop).result(timeout=10)
+        return real(fetched)
+
+    monkeypatch.setattr(fetches, "snapshot", reading)
+    monkeypatch.setattr(packs, "SKILL_SECONDS", -1.0)
+    failed = await fetches.complete(records, fetch, from_git(str(tmp_path / "repo")))
+    assert failed.state == "failed"
+    assert "front matter took over" in str(failed.detail["reason"])
+    monkeypatch.undo()
+    monkeypatch.setattr(fetches, "snapshot", reading)
+    fetch = fetches.ask(records, ADMIN, "crypto").fetch
+    assert (await fetches.complete(records, fetch, from_git(str(tmp_path / "repo")))).import_id
 
 
 async def test_a_fetch_cancelled_during_its_pass_keeps_no_import(tmp_path, records):

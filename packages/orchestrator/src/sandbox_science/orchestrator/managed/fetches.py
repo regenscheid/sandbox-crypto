@@ -192,7 +192,8 @@ async def complete(
     try:
         if source is None or source.status != "active" or not isinstance(source.body, Source):
             raise ControlError(NOT_FOUND, f"source {found.source} was removed")
-        snap = snapshot(fetched)
+        # In a thread, since a pack at its limits takes seconds to read.
+        snap = await asyncio.to_thread(snapshot, fetched)
         if source.body.model_pass:
             passed = await _pass(skills, snap, runner, budget)
         return await asyncio.to_thread(
