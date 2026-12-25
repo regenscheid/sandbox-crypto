@@ -1608,8 +1608,11 @@ that cleanup fails too, the error says so after the run's own error. Without the
 stops after the first verification and prints the two remaining commands. `--operator`
 names who runs it in the worker's records (by default `kubectl auth whoami` and the local
 account); `--context` picks the kubeconfig context. Step by step, `checkpoint-job --plan
-plan.json --claim CLAIM [--node NODE] [--sub-path SUB_PATH] --output job.json` renders one Job
-from a plan; the printed steps show how to read `SUB_PATH`, which is empty for a claim's root.
+plan.json --claim CLAIM [--node NODE] [--sub-path "SUB_PATH"] --output job.json` renders one Job
+from a plan; the printed steps show how to read `SUB_PATH`, which is empty for a claim's root,
+as every sandbox made by OpenShell 0.1.12 or earlier has. The printed steps quote it, so that
+an empty value still gives the option its argument; `--sub-path ""` and leaving the option out
+render the same Job.
 
 The operator needs the rights in [preparation, step 13](KUBERNETES-PREP.md#13-workspace-checkpoints-and-cleanup-qualification);
 the worker and every bundle Pod keep none. Creating a Job in the sandbox namespace amounts to

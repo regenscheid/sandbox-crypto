@@ -206,13 +206,14 @@ class Operator:
             + " > plan.json",
             "# 2. Find the sandbox's claim (workspace-SANDBOX) and its node; nothing may mount"
             " it now. Then the claim's directory the sandbox mounts (SUB_PATH), empty for its"
-            " root.",
+            " root: a sandbox made by OpenShell 0.1.12 or earlier has none, and the quotes"
+            " below keep the option's argument in place when it is empty.",
             line([*self.kubectl, "-n", sandbox_ns, "get", "pvc,pods", "-o", "wide"]),
             line([*self.kubectl, "-n", sandbox_ns, "get", SANDBOX_KIND, "SANDBOX", "-o", SUB_PATH]),
             "# 3. Render the Job (it mounts the claim read-only and the Secret "
             f"{checkpoint.upload_secret}) and create it.",
             "sandbox-science-kubernetes checkpoint-job --config CONFIG --plan plan.json "
-            "--claim CLAIM --node NODE --sub-path SUB_PATH --output job.json",
+            '--claim CLAIM --node NODE --sub-path "SUB_PATH" --output job.json',
             line([*self.kubectl, "create", "-f", "job.json", "-o", "name"]),
             "# 4. Wait for it and read the manifest's SHA-256 from its log.",
             line(
@@ -482,7 +483,8 @@ class Operator:
             line(self._restore_plan(manifest, target)) + " > restore.json",
             "# 2. Find the new sandbox's claim (workspace-SANDBOX) and its node; nothing may"
             " mount it now. Then the claim's directory the sandbox mounts (SUB_PATH), empty for"
-            " its root.",
+            " its root: a target made before the upgrade, or after a rollback, has none, and"
+            " the quotes below keep the option's argument in place when it is empty.",
             line([*self.kubectl, "-n", sandbox_ns, "get", "pvc,pods", "-o", "wide"]),
             line([*self.kubectl, "-n", sandbox_ns, "get", SANDBOX_KIND, "SANDBOX", "-o", SUB_PATH]),
             "# 3. A new attempt for the Job; render the Job (it mounts the claim read-write"
@@ -493,7 +495,8 @@ class Operator:
                 )
             ),
             "sandbox-science-kubernetes restore-job --config CONFIG --plan restore.json "
-            "--claim CLAIM --node NODE --sub-path SUB_PATH --attempt ATTEMPT --output job.json",
+            '--claim CLAIM --node NODE --sub-path "SUB_PATH" --attempt ATTEMPT '
+            "--output job.json",
             line(
                 self._create_secret(
                     checkpoint.restore_secret or "RESTORE_SECRET", Path("RESTORE_KEY_DIR")

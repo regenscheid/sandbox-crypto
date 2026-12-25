@@ -1,6 +1,6 @@
 # OpenShell: provider credentials are substituted into plain HTTP and sent unencrypted
 
-**Status (v0.1.5, 2026-10-21).** Partly fixed upstream: since v0.1.4 the tunnel path reports plain HTTP as `http` to supervisor middleware (`ctx.request_default_port = Some(80)` in `crates/openshell-supervisor-network/src/proxy.rs`), so the policy middleware's `credential_unencrypted` check covers it; substitution itself is still not gated on TLS (from the source; not yet observed in a lab).
+**Status (v0.1.5, 2026-10-21).** Partly fixed upstream: since v0.1.5 the tunnel path reports plain HTTP as `http` to supervisor middleware (`ctx.request_default_port = Some(80)` in `crates/openshell-supervisor-network/src/proxy.rs`), so the policy middleware's `credential_unencrypted` check covers it; substitution itself is still not gated on TLS (from the source; not yet observed in a lab).
 
 **Status.** Kept here, not filed upstream: filing is the user's call. An adversarial review of the credential binding found it in the source on 2026-10-10, and the citations below were rechecked. It was then observed on babbage.
 - **Lab 2:** OpenShell substituted a credential into plain HTTP sent to a bound loopback endpoint.

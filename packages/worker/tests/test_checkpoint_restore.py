@@ -1090,6 +1090,32 @@ def test_a_directory_of_the_claim_belongs_to_the_sandbox_user():
         check(1000, 0o700)
 
 
+def test_the_job_refuses_a_root_owned_directory_of_a_claim(
+    tmp_path, garage, retained, stopped, monkeypatch
+):
+    """The same case through ``write``, which must tell the check that the workspace is a
+    directory of its claim: the target's first start never finished, so its ``sandbox``
+    directory is missing and the kubelet makes one, owned by root with the claim's group
+    and mode 2775 -- which at a claim's root is just what ``fsGroup`` makes. Taken for a
+    claim's root the restore would report success, and OpenShell 0.1.14 would then refuse
+    to start the sandbox, whose workspace belongs to UID 0."""
+    identity, _ = kept_checkpoint(tmp_path, retained, subdirectory=True)
+    plan = restore_plan(retained, identity)
+    volume = private(seeded(tmp_path / "target"))
+    kubelet = root_info(0, os.getgid(), 0o2775)
+    real = os.stat
+
+    def stat_of(path: Any, **options: Any) -> os.stat_result:
+        own = isinstance(path, str | os.PathLike) and Path(path) == volume
+        return kubelet if own else real(path, **options)
+
+    monkeypatch.setattr(os, "stat", stat_of)
+    with pytest.raises(ValueError, match="OpenShell did not make it"):
+        checkpoint_restore.write(volume, plan, KEPT, subdirectory=True)
+    assert (volume / "image-docs").exists()  # nothing was removed
+    assert not (volume / checkpoint_restore.MARKER).exists()
+
+
 def test_a_root_that_is_no_directory_is_refused():
     info = os.stat_result((stat.S_IFLNK | 0o777, 2, 1, 1, 0, FS_GROUP, 1, 0, 0, 0))
     with pytest.raises(ValueError, match="not a directory"):

@@ -142,7 +142,7 @@ append: past it, the request is refused and its retry records or finds the reque
 _URL_SCHEMES: Final = {"http": "http", "https": "https", "ws": "http", "wss": "https"}
 _DEFAULT_PORTS: Final = {"http": 80, "https": 443}
 # OpenShell v0.1.3 labelled everything through a CONNECT tunnel "https", even
-# plain HTTP to port 80; since v0.1.4 the tunnel reports "http" for plain HTTP it
+# plain HTTP to port 80; since v0.1.5 the tunnel reports "http" for plain HTTP it
 # detects. Rules without ports match the scheme's default port, so the port
 # decides on the default ports either way; elsewhere the scheme only changes the
 # URL's text and length.
@@ -546,7 +546,7 @@ class PolicyMiddleware:
         if credentialed and facts.port == CREDENTIAL_PORT and facts.scheme.lower() == "http":
             # OpenShell substitutes a bound credential on its port whatever the
             # transport, and forwards plain HTTP unencrypted. Its forward proxy
-            # reports such requests as "http", and since v0.1.4 so does its tunnel
+            # reports such requests as "http", and since v0.1.5 so does its tunnel
             # when it detects plain HTTP (docs/POLICY.md, "Residual risks").
             reason = f"plain HTTP to {facts.host}:{facts.port}, where a credential is bound"
             return _deny(CREDENTIAL_UNENCRYPTED, reason)

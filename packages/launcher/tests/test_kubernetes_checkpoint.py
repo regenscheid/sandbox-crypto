@@ -6,6 +6,7 @@ operator's commands against a scripted ``kubectl``, refusals included."""
 from __future__ import annotations
 
 import json
+import shlex
 import tomllib
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
@@ -259,6 +260,50 @@ def test_checkpoint_job_command_writes_one_private_job(tmp_path, capsys):
     assert kubernetes_cli.main([*arguments, "--sub-path", "sandbox"]) == 0
     nested = json.loads((tmp_path / "nested.json").read_text())
     assert workspace_mount(nested)["subPath"] == "sandbox"
+
+
+def printed_job_command(steps: Sequence[str], command: str, **values: str) -> list[str]:
+    """The arguments a shell makes of the ``sandbox-science-kubernetes`` line of a printed
+    step list, once an operator has written ``values`` over its placeholders.
+
+    The substitution is textual and the words are split afterwards, as a pasted line is:
+    an empty value whose placeholder the line leaves bare disappears from the command.
+    """
+    (line,) = [step for step in steps if step.startswith(f"sandbox-science-kubernetes {command}")]
+    named = {word.strip("\"'") for word in line.split() if word.strip("\"'").isupper()}
+    assert named <= set(values), (
+        f"the printed {command} line also names {sorted(named - set(values))}"
+    )
+    for name, value in values.items():
+        line = line.replace(name, value)
+    return shlex.split(line)[1:]
+
+
+def test_the_printed_checkpoint_job_command_takes_a_workspace_at_the_claims_root(tmp_path):
+    """A sandbox made by OpenShell 0.1.12 or earlier keeps its workspace at the claim's
+    root, so step 2 prints nothing for SUB_PATH. The command step 3 prints must still take
+    that empty value: by then step 1 has stopped the environment and holds it, and an
+    argument error would leave the operator there with nothing in the steps to tell them
+    what to do."""
+    from sandbox_science.launcher import toml
+
+    config = tmp_path / "bundle.toml"
+    config.write_text(toml.dumps(with_checkpoint()))
+    (tmp_path / "plan.json").write_text(a_plan().model_dump_json())
+    steps = operator(Kubectl({})).checkpoint_steps("crypto-main", "amd64", None)
+    arguments = printed_job_command(
+        steps,
+        "checkpoint-job",
+        CONFIG=str(config),
+        CLAIM="workspace-a",
+        NODE="node-a",
+        SUB_PATH="",
+    )
+    arguments = [
+        str(tmp_path / word) if word in ("plan.json", "job.json") else word for word in arguments
+    ]
+    assert kubernetes_cli.main(arguments) == 0
+    assert "subPath" not in workspace_mount(json.loads((tmp_path / "job.json").read_text()))
 
 
 # The bundle
@@ -663,7 +708,7 @@ def test_without_apply_the_checkpoint_steps_are_printed(tmp_path, capsys, monkey
     assert "--stage kept" in printed
     # The operator reads where the sandbox's workspace is in its claim, and passes it on.
     assert "get sandboxes.agents.x-k8s.io SANDBOX -o 'jsonpath={.spec.podTemplate" in printed
-    assert "--claim CLAIM --node NODE --sub-path SUB_PATH" in printed
+    assert '--claim CLAIM --node NODE --sub-path "SUB_PATH"' in printed
 
 
 def environment(

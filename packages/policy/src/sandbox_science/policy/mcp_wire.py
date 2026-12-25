@@ -6,6 +6,10 @@ The policy middleware (D98) decides a message only as the server will read it: s
 duplicate keys), only the parameters MCP defines for a request or a notification (a server
 whose JSON decoder ignores the case of keys, as Go's does, would read ``NAME`` as the tool
 name the policy never saw), and server-sent events for answers.
+
+``loads`` reads UTF-8 and nothing else. A request that says its body is in another charset
+is refused before it gets here, since the server would decode the same bytes into another
+message (``policy_middleware.mcp``).
 """
 
 from __future__ import annotations

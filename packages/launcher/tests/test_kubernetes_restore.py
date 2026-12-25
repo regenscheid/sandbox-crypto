@@ -34,6 +34,7 @@ from .test_kubernetes_checkpoint import (
     configured,
     listing,
     pod,
+    printed_job_command,
     pvc,
     sandbox_object,
     source,
@@ -148,6 +149,30 @@ def test_the_restore_job_command_writes_one_private_job(tmp_path):
     assert json.loads(output.read_text())["metadata"]["generateName"] == "research-restore-"
     assert workspace_mount(json.loads(output.read_text()))["subPath"] == "sandbox"
     assert output.stat().st_mode & 0o077 == 0
+
+
+def test_the_printed_restore_job_command_takes_a_workspace_at_the_claims_root(tmp_path):
+    """A target made before the upgrade, or after a rollback, keeps its workspace at the
+    claim's root, so step 2 prints nothing for SUB_PATH. The command step 3 prints must
+    still take that empty value (see the checkpoint steps)."""
+    config = tmp_path / "bundle.toml"
+    config.write_text(toml.dumps(with_checkpoint(restore_secret=RESTORE_SECRET)))
+    (tmp_path / "restore.json").write_text(a_restore().model_dump_json())
+    _, _, operator = restore_run()
+    arguments = printed_job_command(
+        operator.restore_steps(MANIFEST, "crypto-restored"),
+        "restore-job",
+        CONFIG=str(config),
+        CLAIM="workspace-t",
+        NODE="node-b",
+        SUB_PATH="",
+        ATTEMPT=ATTEMPT,
+    )
+    arguments = [
+        str(tmp_path / word) if word in ("restore.json", "job.json") else word for word in arguments
+    ]
+    assert kubernetes_cli.main(arguments) == 0
+    assert "subPath" not in workspace_mount(json.loads((tmp_path / "job.json").read_text()))
 
 
 # The site's restore key
@@ -607,7 +632,7 @@ def test_the_restore_steps_warn_against_an_earlier_jobs_digest():
     steps = "\n".join(operator.restore_steps(MANIFEST, "crypto-restored"))
     assert "never one from an earlier Job's log" in steps
     assert "get sandboxes.agents.x-k8s.io SANDBOX -o 'jsonpath={.spec.podTemplate" in steps
-    assert "--claim CLAIM --node NODE --sub-path SUB_PATH" in steps
+    assert '--claim CLAIM --node NODE --sub-path "SUB_PATH"' in steps
 
 
 def test_an_interrupted_step_journals_its_failure(tmp_path):
