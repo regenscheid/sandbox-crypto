@@ -26,6 +26,7 @@
   import SessionContext from './SessionContext.svelte';
   import PaneResizer from './PaneResizer.svelte';
   import { initialPoll, Poller, type PollState } from '../lib/poller';
+  import { places } from '../lib/places';
   import { parseRoute, projectHref, type Route } from '../lib/router';
   import FindingView from './FindingView.svelte';
   import RunEventsView from './RunEventsView.svelte';
@@ -66,24 +67,24 @@
     | 'documents'
     | 'artifacts'
     | 'activity';
+  /** What the pane showed when the user left, for Back and Forward. */
+  const left = places.kept<{ panel: Panel | null; view: string | null }>('pane');
   let panel = $state<Panel | null>(
     untrack(() =>
-      agentId
-        ? 'agents'
-        : reviewId
-          ? 'reviews'
-          : openPanel
-            ? openPanel
-            : window.innerWidth > 1120
-              ? 'plan'
-              : null,
+      left
+        ? left.panel
+        : agentId
+          ? 'agents'
+          : reviewId
+            ? 'reviews'
+            : openPanel
+              ? openPanel
+              : window.innerWidth > 1120
+                ? 'plan'
+                : null,
     ),
   );
-  let visited = $state<Panel[]>(
-    untrack(() =>
-      agentId ? ['agents'] : reviewId ? ['reviews'] : openPanel ? [openPanel] : ['plan'],
-    ),
-  );
+  let visited = $state<Panel[]>(untrack(() => [panel ?? 'plan']));
   /** The delegation whose card the Agents panel opens: a link's, or a chat block's. */
   let focusAgent = $state<string | null>(untrack(() => agentId));
   const browserScope = untrack(() => `session-browser:${projectId}:${sessionId}`);
@@ -110,8 +111,15 @@
    * views their pages show, narrower (the owner's decision of 2026-12-15). Back returns to
    * the one before, then to the tab. */
   type PaneView = { route: Extract<Route, { view: 'run' } | { view: 'finding' }>; href: string };
-  let paneView = $state<PaneView | null>(null);
+  /** The view an address opens in the pane; null for any other address. */
+  function paneViewOf(href: string): PaneView | null {
+    const route = parseRoute(href);
+    if (route.view !== 'run' && route.view !== 'finding') return null;
+    return route.project === projectId && route.session === sessionId ? { route, href } : null;
+  }
+  let paneView = $state<PaneView | null>(untrack(() => paneViewOf(left?.view ?? '')));
   let paneBack = $state<PaneView[]>([]);
+  $effect(() => places.keep('pane', () => ({ panel, view: paneView?.href ?? null })));
   const paneOpen = $derived(panel !== null || paneView !== null);
   function openInPane(next: PaneView) {
     if (paneView && paneView.href !== next.href) paneBack = [...paneBack, paneView];
@@ -127,13 +135,10 @@
     if (event.defaultPrevented || event.button !== 0) return;
     if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
     const link = event.target instanceof Element ? event.target.closest('a[href^="#/"]') : null;
-    const href = link?.getAttribute('href');
-    if (!href) return;
-    const route = parseRoute(href);
-    if (route.view !== 'run' && route.view !== 'finding') return;
-    if (route.project !== projectId || route.session !== sessionId) return;
+    const next = paneViewOf(link?.getAttribute('href') ?? '');
+    if (!next) return;
     event.preventDefault();
-    openInPane({ route, href });
+    openInPane(next);
   }
   let columns = $state<HTMLElement | null>(null);
   $effect(() => {

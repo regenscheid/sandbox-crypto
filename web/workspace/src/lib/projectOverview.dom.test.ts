@@ -2,6 +2,8 @@
 import { flushSync, mount, unmount } from 'svelte';
 import { afterEach, expect, it, vi } from 'vitest';
 import ProjectView from '../views/ProjectView.svelte';
+import { places } from './places';
+import { followLink } from './placesTesting';
 
 const mounted: ReturnType<typeof mount>[] = [];
 afterEach(async () => {
@@ -22,6 +24,25 @@ const session = (id: string, closed: boolean, runs: number) => ({
   opened_at: `2026-11-2${runs}T10:00:00Z`,
   closed_at: closed ? '2026-11-28T10:00:00Z' : null,
   runs,
+});
+const project = (sessions: ReturnType<typeof session>[]) => ({
+  project: {
+    project_id: 'p1',
+    profile: 'crypto-base',
+    policy: 'sha256:x',
+    default_environment_id: 'p1-default',
+    created_at: '2026-11-20T10:00:00Z',
+    updated_at: '2026-11-28T10:00:00Z',
+    sessions,
+    environments: [],
+    model_cost: {
+      last_day: 0,
+      total: 12.5,
+      by_role: [],
+      model_info_last_day: null,
+      model_info_total: null,
+    },
+  },
 });
 const entry = (handle: string, title: string, status: string) => ({
   entry_id: `entry-${handle}`,
@@ -46,29 +67,9 @@ it('leads with where the research stands, then its sessions, documents and spend
     'fetch',
     vi.fn(async (url: string) => {
       if (url.endsWith('/projects/p1'))
-        return reply({
-          project: {
-            project_id: 'p1',
-            profile: 'crypto-base',
-            policy: 'sha256:x',
-            default_environment_id: 'p1-default',
-            created_at: '2026-11-20T10:00:00Z',
-            updated_at: '2026-11-28T10:00:00Z',
-            sessions: [
-              session('old', true, 3),
-              session('busy', false, 5),
-              session('idle', false, 1),
-            ],
-            environments: [],
-            model_cost: {
-              last_day: 0,
-              total: 12.5,
-              by_role: [],
-              model_info_last_day: null,
-              model_info_total: null,
-            },
-          },
-        });
+        return reply(
+          project([session('old', true, 3), session('busy', false, 5), session('idle', false, 1)]),
+        );
       // What the cards ask of the ledger, to the letter: the route refuses a status the
       // type does not have, where an empty page would read as a project with no results.
       const asked = url.split('/ledger?')[1];
@@ -130,4 +131,36 @@ it('leads with where the research stands, then its sessions, documents and spend
   expect(target.textContent!.replace(/\s+/g, ' ')).toContain(
     '1 memory proposal awaits a decision.',
   );
+});
+
+it('lists every session again on Back if the user had, and six from a link', async () => {
+  const sessions = Array.from({ length: 8 }, (_, number) => session(`s${number}`, false, 1));
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (url: string) =>
+      url.endsWith('/projects/p1')
+        ? Response.json(project(sessions))
+        : new Response('{}', { status: 503 }),
+    ),
+  );
+  history.replaceState(null, '', '#/projects/p1');
+  const end = places.follow(() => {});
+  const open = async () => {
+    document.body.innerHTML = '';
+    mounted.push(mount(ProjectView, { target: document.body, props: { projectId: 'p1' } }));
+    await settle();
+    return document.querySelectorAll('.sessions > li').length;
+  };
+  const leave = async (hash: string) => {
+    followLink(hash);
+    await unmount(mounted.pop()!);
+  };
+  expect(await open()).toBe(6);
+  [...document.querySelectorAll('button')].find((b) => b.textContent === 'Show all 8')!.click();
+  await leave('#/projects/p1/sessions/s7');
+  history.back();
+  expect(await open()).toBe(8);
+  await leave('#/projects/p1');
+  expect(await open()).toBe(6);
+  end();
 });

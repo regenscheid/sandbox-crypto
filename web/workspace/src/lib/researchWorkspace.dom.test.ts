@@ -4,6 +4,8 @@ import { afterEach, expect, it, vi } from 'vitest';
 import SessionView from '../views/SessionView.svelte';
 import PaneResizer from '../views/PaneResizer.svelte';
 import { focusPanel } from './focusPanel';
+import { places } from './places';
+import { followLink } from './placesTesting';
 const mounted: ReturnType<typeof mount>[] = [];
 afterEach(async () => {
   for (const component of mounted.splice(0)) await unmount(component);
@@ -119,6 +121,51 @@ it("opens this session's transcripts and findings in the pane, with back and its
   // With a key held, or for another session, the browser follows the link as before.
   expect(click(link(transcript), { ctrlKey: true })).toBe(false);
   expect(click(link('#/projects/p1/sessions/s2/runs/child'))).toBe(false);
+});
+it('has what the user left in its pane again on Back, not for a link', async () => {
+  vi.stubGlobal('innerWidth', 1400);
+  history.replaceState(null, '', '#/projects/p1/sessions/s1');
+  const end = places.follow(() => {});
+  const shown = (root: HTMLElement) => [
+    root.querySelector('button[data-panel][aria-pressed="true"]')?.getAttribute('data-panel'),
+    root.querySelector('.pane-page-link')?.getAttribute('href') ?? null,
+  ];
+  let root = session();
+  await settle();
+  expect(shown(root)).toEqual(['plan', null]);
+  const leave = async (hash: string) => {
+    followLink(hash);
+    await unmount(mounted.pop()!);
+    root.remove();
+  };
+  root.querySelector<HTMLButtonElement>('button[data-panel="documents"]')!.click();
+  await settle();
+  await leave('#/projects/p1/ledger');
+  history.back();
+  root = session();
+  await settle();
+  expect(shown(root)).toEqual(['documents', null]);
+  // A transcript opened on top of the tab, and the tab under it.
+  const transcript = '#/projects/p1/sessions/s1/runs/child';
+  const link = document.createElement('a');
+  link.href = transcript;
+  root.querySelector('.conversation-column')!.append(link);
+  link.click();
+  await settle();
+  const left = shown(root);
+  expect(left[1]).toBe(transcript);
+  await leave('#/projects/p1/ledger');
+  history.back();
+  root = session();
+  await settle();
+  expect(shown(root)).toEqual(left);
+  // An address that names a review shows it to those who follow a link there.
+  await leave('#/projects/p1/sessions/s1/reviews/review-1');
+  root = session('review-1');
+  await settle();
+  expect(shown(root)).toEqual(['reviews', null]);
+  await leave('#/');
+  end();
 });
 it('a review deep link does not force Activity back after switching tabs', async () => {
   vi.stubGlobal('innerWidth', 1400);

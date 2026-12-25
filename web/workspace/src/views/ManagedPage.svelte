@@ -21,6 +21,7 @@
   import { readConnections } from '../lib/connections';
   import { formatCost, formatTime } from '../lib/format';
   import { approvals, approvalsUnknown, countText, readOverview, summary } from '../lib/managed';
+  import { places } from '../lib/places';
   import { visible } from '../lib/text';
   import { managedBlock, viewer } from '../lib/viewer.svelte';
   import ApprovalEntry from './ApprovalEntry.svelte';
@@ -98,13 +99,17 @@
   }
   void load();
 
-  // A server the address names is scrolled to, once its card is shown.
+  // A server the address names is scrolled to, once its card is shown, unless the user comes
+  // back to where they left the page.
   let scrolled: string | null = null;
   $effect(() => {
     if (server === null || overview === null || scrolled === server) return;
     scrolled = server;
     const id = `server:${server}`;
-    void tick().then(() => document.getElementById(id)?.scrollIntoView({ block: 'start' }));
+    void tick().then(() => {
+      const card = document.getElementById(id);
+      if (card && !places.holds(card)) card.scrollIntoView({ block: 'start' });
+    });
   });
 
   onMount(() => {

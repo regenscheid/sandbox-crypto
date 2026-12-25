@@ -19,6 +19,7 @@
     standingText,
     stateText,
   } from '../lib/runTree';
+  import { places } from '../lib/places';
   import { runHref, treeHref } from '../lib/router';
   import { visible } from '../lib/text';
   import DelegationCard from './DelegationCard.svelte';
@@ -60,12 +61,14 @@
   let section = $state<HTMLElement | null>(null);
   /** The focus last brought into view: once each, not at every read of the tree. */
   let shownFocus: string | null = null;
-  // A focused card is brought into view once the tree lists it.
+  // A focused card is brought into view once the tree lists it, unless the user comes back
+  // to where they left it.
   $effect(() => {
     const id = focus;
     if (id === null || id === shownFocus) return;
     if (!tree?.delegations.some((item) => item.delegation_id === id)) return;
     shownFocus = id;
+    if (section && places.holds(section)) return;
     queueMicrotask(() =>
       section
         ?.querySelector(`[data-delegation="${CSS.escape(id)}"]`)

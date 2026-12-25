@@ -20,6 +20,7 @@
   import type { CommentPlace } from '../lib/portal';
   import { macroSet } from '../lib/macros';
   import Markdown from '../lib/Markdown.svelte';
+  import { places } from '../lib/places';
   import { Poller } from '../lib/poller';
   import { documentHref, historyHref, projectHref } from '../lib/router';
   import ErrorMessage from './ErrorMessage.svelte';
@@ -60,7 +61,7 @@
         if (marked !== found) marked.classList.remove('focused');
       if (!found || found.classList.contains('focused')) return found !== null;
       found.classList.add('focused');
-      found.scrollIntoView({ block: 'center' });
+      if (!places.holds(found)) found.scrollIntoView({ block: 'center' });
       return true;
     };
     const watcher = new MutationObserver(() => {
@@ -111,8 +112,11 @@
     };
   });
   let mismatches: Mismatch[] = $state([]);
-  /** Reading or editing, once chosen here; until then, where the page lands. */
-  let chosen = $state<'read' | 'edit' | null>(null);
+  /** Reading or editing, once chosen here; until then, where the page lands. Back and
+   * Forward come back to the one that was left. */
+  const part = untrack(() => `document:${documentId}`);
+  let chosen = $state(places.kept<'read' | 'edit'>(part));
+  $effect(() => places.keep(part, () => chosen));
   const editableNow = $derived(
     found !== null &&
       !found.revision.tombstone &&
