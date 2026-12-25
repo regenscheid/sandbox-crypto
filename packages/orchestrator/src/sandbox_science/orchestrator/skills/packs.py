@@ -223,6 +223,11 @@ takes about 0.2 s a MiB, and text made to be slow a hundred times that."""
 _COMMENT: Final = 4096
 """How far from its start the end of an HTML comment in a paragraph is looked for, so that
 many without one take time in proportion to their text."""
+_TAG_ALONE: Final = re.compile(r"</?[A-Za-z][A-Za-z0-9-]*(?:[\s/][^<>]*)?>\s*")
+"""A line that holds one tag alone, which opens a block of HTML up to the next empty line
+and ends no paragraph (CommonMark's seventh kind, as in ``<example>``). The package's own
+expression for it takes twice as long for each attribute more; this one reads the line
+once, at the price of taking a few lines the package would not, such as ``<a ">``."""
 
 
 class _LateError(Exception):
@@ -274,9 +279,10 @@ def broken_links(files: tuple[PackFile, ...]) -> tuple[list[dict[str, Any]], lis
 
 
 def _link_parser(late: Callable[..., bool]) -> MarkdownIt:
-    """A CommonMark parser that asks ``late`` before each step. It reads an HTML tag as
-    text: the package's expression for one can take twice as long for each attribute more,
-    and nothing stops it. A comment and a block of HTML hold no link, as in CommonMark."""
+    """A CommonMark parser that asks ``late`` before each step. It reads an HTML tag with
+    expressions that read it once: the package's own for one can take twice as long for
+    each attribute more, and nothing stops it. A comment and a block of HTML hold no
+    link, as in CommonMark."""
     parser = MarkdownIt("commonmark")
     alt = ["paragraph", "reference", "blockquote"]
     parser.block.ruler.at("html_block", _html_block, {"alt": alt})
@@ -287,14 +293,28 @@ def _link_parser(late: Callable[..., bool]) -> MarkdownIt:
 
 
 def _html_block(state: StateBlock, start: int, end: int, silent: bool) -> bool:
-    """The package's rule, but for a block opened by a line that is a single tag, the one
-    kind that cannot end a paragraph."""
+    """The package's rule, with ``_TAG_ALONE`` in place of the package's expression for a
+    line that holds one tag alone, the one kind that cannot end a paragraph."""
+    options = cast(dict[str, object], state.md.options)
+    if state.is_code_block(start) or not options.get("html"):
+        return False  # the package's own guards, which its rule applies after ours
     line = state.src[state.bMarks[start] + state.tShift[start] : state.eMarks[start]]
-    return (
-        line.startswith("<")
-        and any(ends and opening.search(line) for opening, _, ends in HTML_SEQUENCES)
-        and html_block(state, start, end, silent)
-    )
+    if not line.startswith("<"):
+        return False
+    if any(ends and opening.search(line) for opening, _, ends in HTML_SEQUENCES):
+        return html_block(state, start, end, silent)
+    if silent or not _TAG_ALONE.fullmatch(line):
+        return False  # asked whether it ends a paragraph, this kind of block does not
+    at = start + 1
+    while at < end and state.sCount[at] >= state.blkIndent:
+        if not state.src[state.bMarks[at] + state.tShift[at] : state.eMarks[at]]:
+            break  # the block ends before the empty line, as the package's rule ends it
+        at += 1
+    state.line = at
+    token = state.push("html_block", "", 0)
+    token.map = [start, at]
+    token.content = state.getLines(start, at, state.blkIndent, True)
+    return True
 
 
 def _comment(state: StateInline, silent: bool) -> bool:

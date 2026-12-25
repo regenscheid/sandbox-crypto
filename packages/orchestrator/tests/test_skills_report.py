@@ -57,27 +57,29 @@ def _report(state: Path, files: dict[str, str]) -> dict[str, Any]:
 
 
 @pytest.mark.parametrize(
-    ("opening", "unit", "size"),
+    ("opening", "unit", "closing", "size"),
     [
-        pytest.param("x <a", ATTRIBUTE, 65_536, id="tag"),
-        pytest.param("<a", ATTRIBUTE, 65_536, id="tag-alone"),
-        pytest.param("x ", "<!--", 262_144, id="open-comments"),
-        pytest.param("", "<!-- x\n\n", 65_536, id="open-blocks"),
-        pytest.param("", "[", 65_536, id="brackets"),
-        pytest.param("[a](", "../", 65_536, id="long-target"),
+        pytest.param("x <a", ATTRIBUTE, ")", 65_536, id="tag"),
+        pytest.param("<a", ATTRIBUTE, ")", 65_536, id="tag-alone-unclosed"),
+        pytest.param("<a", ATTRIBUTE, ">", 65_536, id="tag-alone"),
+        pytest.param("x ", "<!--", ")", 262_144, id="open-comments"),
+        pytest.param("", "<!-- x\n\n", ")", 65_536, id="open-blocks"),
+        pytest.param("", "[", ")", 65_536, id="brackets"),
+        pytest.param("[a](", "../", ")", 65_536, id="long-target"),
     ],
 )
 def test_the_links_are_read_in_time_linear_in_the_text(
-    monkeypatch: pytest.MonkeyPatch, opening: str, unit: str, size: int
+    monkeypatch: pytest.MonkeyPatch, opening: str, unit: str, closing: str, size: int
 ) -> None:
     """A tag of 24 such attributes, 148 characters, took 3.5 s, and each one more twice
-    that; the check's time limit cannot stop an expression."""
+    that; the check's time limit cannot stop an expression. A line that is one whole tag
+    is read by an expression of this file's own, which reads it once."""
     monkeypatch.setattr(packs, "LINK_SECONDS", math.inf)
 
     def check(text: str) -> object:
         return broken_links(_files({"a/SKILL.md": text}))
 
-    assert_linear(check, unit, opening, ")", size=size)
+    assert_linear(check, unit, opening, closing, size=size)
 
 
 def test_a_deep_path_costs_no_more_than_its_length() -> None:
@@ -100,13 +102,24 @@ def test_hidden_characters_are_counted_in_time_linear_in_the_text(char: str) -> 
         ("<details>\n<summary>S</summary>\n[x](gone.md)\n</details>\n", []),
         ("<details>\n\n[x](x.md)\n\n</details>\n", ["x.md"]),
         ('<a href="gone.md">[x](x.md)</a>\n', ["x.md"]),
-        ("<b>\n[x](x.md)\n</b>\n", ["x.md"]),
         ("`<!--` [x](x.md) `-->`\n", ["x.md"]),
+        # A tag alone on its line opens a block of its own, which ends at an empty line.
+        ("<example>\n[x](gone.md)\n</example>\n", []),
+        ("<picture>\n[x](gone.md)\n</picture>\n", []),
+        ("<b>\n[x](gone.md)\n</b>\n", []),
+        ("<example data-k='v'>\n[x](gone.md)\n</example>\n", []),
+        ("<example>\n[x](gone.md)\n\n[y](y.md)\n", ["y.md"]),
+        ("<not a tag>\n[x](x.md)\n", []),  # a tag named not, with two attributes
+        ("Text\n<example>\n[x](x.md)\n", ["x.md"]),  # it ends no paragraph
+        ("<9bad>\n[x](x.md)\n", ["x.md"]),  # a tag's name starts with a letter
+        ("<a=b>\n[x](x.md)\n", ["x.md"]),  # white space comes before an attribute
+        ("<example> and more\n[x](x.md)\n", ["x.md"]),
+        ("    <example>\n    [x](x.md)\n", []),  # an indented code block holds no link
     ],
 )
 def test_links_in_comments_and_blocks_of_html_are_not_reported(text: str, links: list[str]) -> None:
-    """As CommonMark reads them, but for a tag alone on its line, which opens no block: the
-    text under it is read as any other."""
+    """As CommonMark reads them, a block that a tag alone on its line opens among them
+    (docs/SKILLS.md, docs/specs/skills.md, SK-32)."""
     found, unchecked = broken_links(_files({"alpha/SKILL.md": SKILL + text}))
     assert ([item["link"] for item in found], unchecked) == (links, [])
 
