@@ -128,8 +128,10 @@ def checked_ids(source: str, ids: Sequence[str]) -> tuple[str, ...]:
     return tuple(identifier(item, f"a {source} notice ID") for item in ids)
 
 
-RECURSION: Final = "recursion_loop"
-"""The validation error of a value nested deeper than validation follows."""
+RECURSION: Final = frozenset({"recursion_depth_exceeded", "recursion_loop"})
+"""The validation errors of a value nested deeper than validation follows. pydantic 2.14.3
+gave it the first; before, it had the second, which is now only for a value that holds
+itself."""
 _GONE: Final = object()
 """Marks what ``prune`` leaves out until it sweeps the value."""
 
@@ -230,7 +232,7 @@ def prune(value: object, error: ValidationError) -> tuple[object, list[str]]:
     paths = [
         p
         for e in error.errors()
-        if (p := mark_invalid(found, e["loc"], outermost=e["type"] == RECURSION)) is not None
+        if (p := mark_invalid(found, e["loc"], outermost=e["type"] in RECURSION)) is not None
     ]
     return sweep_marked(found), paths
 
