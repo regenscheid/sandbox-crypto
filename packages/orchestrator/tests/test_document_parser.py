@@ -8,7 +8,9 @@ blocks and math spans in CI (LD-5, LD-9; LD-F2).
 
 from __future__ import annotations
 
+import itertools
 import json
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, Final
@@ -16,10 +18,12 @@ from typing import Any, Final
 import pytest
 from markdown_it.token import Token
 
+from sandbox_science.orchestrator.documents import blocks
 from sandbox_science.orchestrator.documents.blocks import (
     MAX_BLOCKS,
     MAX_DEPTH,
     MAX_TEXT_BYTES,
+    Budget,
     parse,
 )
 from sandbox_science.orchestrator.documents.errors import DocumentError
@@ -172,6 +176,31 @@ def test_the_three_kinds_of_line_end_are_read_alike(text: str, documents: bool) 
             (block.kind, block.text) for block in feeds.blocks
         ]
         assert [span.tex for span in found.spans] == [span.tex for span in feeds.spans]
+
+
+@pytest.mark.parametrize("documents", [True, False], ids=["documents", "comments"])
+def test_a_parse_past_its_processor_time_refuses_the_change(
+    monkeypatch: pytest.MonkeyPatch, documents: bool
+) -> None:
+    """On a clock that moves on by a millisecond each time it is read, which the parser
+    does before each of its steps: a text whose parse passes the change's processor time
+    is refused, and refused as the request's own fault, since a text cannot be parsed in
+    part. 1 MiB of `[`, the most a revision holds, took 34 s to parse, and 69 s saved."""
+    reads = itertools.count()
+    monkeypatch.setattr(time, "thread_time", lambda: next(reads) / 1000)
+    monkeypatch.setattr(blocks, "PARSE_SECONDS", 0.005)
+    with pytest.raises(DocumentError, match=r"more than 0\.005 seconds of processor time"):
+        parse("# H\n\nA paragraph with $x$ in it, and a [link](a.md).\n", documents=documents)
+
+
+def test_the_parses_of_one_change_share_its_processor_time() -> None:
+    """A change parses the text again after each operation, and normalization parses it
+    again to check its conversions, so each parse of a change takes from one budget, as
+    the characters they read do."""
+    spent = Budget(deadline=time.thread_time() - 1.0)
+    with pytest.raises(DocumentError, match="seconds of processor time"):
+        parse("A paragraph.\n", budget=spent)
+    assert parse("A paragraph.\n", budget=Budget()).blocks[0].text == "A paragraph."
 
 
 def test_the_shared_cases_cover_the_profile() -> None:

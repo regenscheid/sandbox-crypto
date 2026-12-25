@@ -32,7 +32,11 @@ def test_legacy_unicode_revision_read_edit_and_restore(
     old = DocumentStore(path)
     # Make a real pre-upgrade revision through the store, not a fabricated map.
     with monkeypatch.context() as patch:
-        patch.setattr(store_module, "parse", lambda source: parse(source, profile=LEGACY_PROFILE))
+        patch.setattr(
+            store_module,
+            "parse",
+            lambda source, **kept: parse(source, profile=LEGACY_PROFILE, **kept),
+        )
         patch.setattr(
             store_module,
             "parser_versions",

@@ -26,7 +26,7 @@ def operations(base: Mapped, text: str, budget: Budget | None = None) -> list[Op
     # These temporary IDs are never persisted; the patch engine allocates the real IDs.
     maximum = max((int(value[1:]) for value in base.block_ids), default=0)
     spans = max((int(value[1:]) for value in base.span_ids), default=0)
-    parsed = normalize(parse(text), budget=budget).parsed
+    parsed = normalize(parse(text, budget=budget), budget=budget).parsed
     roots = [(i, block) for i, block in enumerate(base.parsed.blocks) if block.parent is None]
     new_roots = [(i, block) for i, block in enumerate(parsed.blocks) if block.parent is None]
     if len(roots) * len(new_roots) > 40_000:

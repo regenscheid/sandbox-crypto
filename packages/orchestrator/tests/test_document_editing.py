@@ -296,9 +296,9 @@ def test_editing_preparation_runs_outside_writer_transaction(store: DocumentStor
     store._cache.clear()
     from sandbox_science.orchestrator.documents.blocks import parse as original
 
-    def checked(text):
+    def checked(text, **kept):
         assert not store.control.in_transaction
-        return original(text)
+        return original(text, **kept)
 
     monkeypatch.setattr(module, "parse", checked)
     store.apply_patch(

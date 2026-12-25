@@ -627,7 +627,8 @@ class DocumentStore:
         why = _reason(reason, author)
         request = {"create": stem, "title": title, "session": session_id, "text": text}
         # Parsed before the write lock is taken, so other changes do not wait for it.
-        made = _attempt(lambda: normalize(parse(text)))
+        budget = Budget()  # the processor time and characters this change may parse
+        made = _attempt(lambda: normalize(parse(text, budget=budget), budget=budget))
         with self.control.write() as tx:
             db = tx.sql
             replay = self._replay(db, project_id, author, operation_id, request)
@@ -733,7 +734,8 @@ class DocumentStore:
         request = {"save": reference, "base": base, "text": text}
         # Parsed, and its IDs carried from the current revision, before the write lock is
         # taken; under it, they are used if the document is still as it was.
-        made = _attempt(lambda: normalize(parse(text)))
+        budget = Budget()  # the processor time and characters this change may parse
+        made = _attempt(lambda: normalize(parse(text, budget=budget), budget=budget))
         carried = None
         if isinstance(made, Normalized):
             carried = self._prepare_save(project_id, reference, base, made)
@@ -902,7 +904,7 @@ class DocumentStore:
         raw = [op.model_dump(mode="json", by_alias=True) for op in operations]
         submission = _Submission(new_id("patch"), base, operations, raw, why, author)
         budget.charge(len(text))
-        made = normalize(parse(text), budget=budget)
+        made = normalize(parse(text, budget=budget), budget=budget)
         prepared = self._prepare_patch(project_id, reference, submission, budget)
         if prepared is not None and prepared.applied is not None and prepared.allocate is not None:
             if prepared.key[1] == base:

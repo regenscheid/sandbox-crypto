@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import time
 from bisect import bisect_right
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
@@ -28,7 +29,7 @@ from markdown_it.token import Token
 
 from .errors import INVALID_REQUEST, DocumentError
 from .frontmatter import FrontMatter, read_front_matter
-from .parser import CONTAINER, PROFILE, Provenance, tokens
+from .parser import CONTAINER, PROFILE, LateError, Provenance, tokens
 
 MAX_TEXT_BYTES: Final = 1024 * 1024
 """A revision's text, in UTF-8."""
@@ -39,6 +40,16 @@ MAX_SPANS: Final = 20_000
 MAX_PARSED: Final = 16 * 1024 * 1024
 """Characters one change may parse in all: a patch parses the text again after each
 operation, and normalization parses it again to check its conversions."""
+PARSE_SECONDS: Final = 10.0
+"""The processor time one change may spend parsing, over every parse it makes.
+
+Characters are no measure of the work: a text of this size as a researcher writes it
+parses in a fraction of a second, where one made to be slow takes tens of seconds. At the
+1 MiB a revision holds, the whole of this repository's documentation parses at 0.06 to
+0.08 s a file, 1 MiB of prose in 0.11 s, and the slowest text within the limits on blocks
+and formulas that we could build, of tables 40 columns wide, in 1.4 s, or 3.0 s saved
+with one LaTeX delimiter in it, which makes normalization parse it once more. The same
+size of `[` took 34 s, and 69 s with that delimiter."""
 
 STRUCTURAL: Final = frozenset({"heading", "table", "figure", "container"})
 """The kinds of structural blocks (LD-40); a figure is a paragraph holding one image."""
@@ -192,9 +203,11 @@ def overlaps(ranges: tuple[list[int], list[int]], start: int, end: int) -> bool:
 
 @dataclass
 class Budget:
-    """What one change may still parse, in characters (``MAX_PARSED``)."""
+    """What one change may still parse: characters (``MAX_PARSED``) and processor time
+    (``PARSE_SECONDS``), both counted over every parse the change makes."""
 
     left: int = MAX_PARSED
+    deadline: float = field(default_factory=lambda: time.thread_time() + PARSE_SECONDS)
 
     def spend(self, characters: int) -> bool:
         """Take ``characters`` from what is left, if that much is left."""
@@ -456,21 +469,43 @@ def _attrs(token: Token, kind: str) -> dict[str, object]:
     return {}
 
 
-def parse(text: str, *, documents: bool = True, profile: str = PROFILE) -> Parsed:
-    """The blocks and spans of ``text``.
+def _tokens(text: str, *, documents: bool, profile: str, deadline: float) -> list[Token]:
+    """The parser's tokens, or the change refused once its parses have taken their
+    processor time. A text cannot be parsed in part, as a pack's links can be checked in
+    part, so what the change asked for is refused and nothing of it is kept."""
+    try:
+        return tokens(text, documents=documents, profile=profile, deadline=deadline)
+    except LateError:
+        raise DocumentError(
+            INVALID_REQUEST,
+            f"checking this change took more than {PARSE_SECONDS:g} seconds of processor "
+            "time: its text, or a text an operation brings in, is slow to parse, such as "
+            "a long run of brackets or of character references",
+        ) from None
+
+
+def parse(
+    text: str, *, documents: bool = True, profile: str = PROFILE, budget: Budget | None = None
+) -> Parsed:
+    """The blocks and spans of ``text``, parsed within ``budget``'s processor time.
 
     Its line breaks are made ``\\n`` first, as the parser package makes its own before it
     reads anything: the positions it records are then into this text. A document's text
     has them made when it is saved, but a comment's body keeps the line ends it was sent,
     and a lone carriage return among them left every position after it one line and one
     character out, which raised an ``IndexError`` or cut a block's text in the wrong place.
+
+    Without a ``budget`` the parse has ``PARSE_SECONDS`` of its own; a change that parses
+    more than once gives the same one to each parse, so that its parses together are
+    bounded, as the characters they read are (``MAX_PARSED``).
     """
     check_text(text)
     text = normalize_newlines(text)
+    deadline = (budget or Budget()).deadline
     builder = _Builder(text)
     stack: list[int] = []
     in_table = 0
-    for token in tokens(text, documents=documents, profile=profile):
+    for token in _tokens(text, documents=documents, profile=profile, deadline=deadline):
         if in_table:
             if token.type == "table_open":
                 in_table += 1

@@ -83,7 +83,7 @@ def apply_operations(
     for operation in operations:
         step = apply(current, operation, budget)
         budget.charge(len(step.text))
-        parsed = parse(step.text)
+        parsed = parse(step.text, budget=budget)
         hints = step.block_hints
         if step.region is not None:
             normalized = normalize(parsed, step.region, budget)

@@ -281,7 +281,7 @@ def normalize(
             kept.extend({"tex": candidate.tex, "why": _UNCHECKED} for candidate in group)
             continue
         tried += 1
-        trial = parse(_apply(parsed.text, [*accepted, *group]))
+        trial = parse(_apply(parsed.text, [*accepted, *group]), budget=budget)
         if signature(trial) == expected:
             accepted.extend(group)
             reparsed = trial
