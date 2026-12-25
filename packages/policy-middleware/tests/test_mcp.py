@@ -172,8 +172,6 @@ def test_protocol_methods_are_admitted(
     initialize = {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "h"}}
     assert middleware.evaluate_http(facts(message("initialize", initialize))).allowed
     assert middleware.evaluate_http(facts(message("tools/list", {}))).allowed
-    initialized = json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"})
-    assert middleware.evaluate_http(facts(initialized.encode())).allowed
     # The agent's client declares no capabilities, so the server makes no requests of it.
     sampling = {**initialize, "capabilities": {"sampling": {}}}
     verdict = middleware.evaluate_http(facts(message("initialize", sampling)))
@@ -338,6 +336,69 @@ def test_messages_the_server_could_read_otherwise_are_refused(
     middleware: PolicyMiddleware, facts: Callable[..., HttpRequestFacts], body: bytes, code: str
 ) -> None:
     assert middleware.evaluate_http(facts(body)).reason_code == code
+
+
+REQUESTS: dict[str, dict[str, object]] = {
+    "tools/call": {"name": READ_TOOL, "arguments": {"query": "SNOVA"}},
+    "resources/read": {"uri": "eprint:2026/1"},
+    "prompts/get": {"name": "summarize", "arguments": {"topic": "SNOVA"}},
+    "tools/list": {"cursor": "page-2"},
+    "initialize": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {}},
+}
+NOTIFICATIONS: dict[str, dict[str, object]] = {
+    "notifications/initialized": {},
+    "notifications/roots/list_changed": {},
+    "notifications/cancelled": {"requestId": 7, "reason": "stopped"},
+    "notifications/progress": {"progressToken": "t", "progress": 1, "total": 2, "message": "m"},
+}
+"""What MCP defines for the messages an agent's client may send, with every parameter."""
+
+
+def _cases(*keys: str) -> set[str]:
+    return {variant for key in keys for variant in (key.upper(), key.capitalize())} - {*keys}
+
+
+@pytest.mark.parametrize("identity", ["id", "ID", None])
+@pytest.mark.parametrize("method", [*REQUESTS, *NOTIFICATIONS])
+def test_a_message_passes_only_with_the_fields_mcp_defines(
+    middleware: PolicyMiddleware,
+    facts: Callable[..., HttpRequestFacts],
+    method: str,
+    identity: str | None,
+) -> None:
+    """A request needs its ``id`` and a notification has none; neither passes with a field
+    beside its own, at the top level or in ``params``: a server that ignores the case of
+    keys would read ``NAME`` or ``Method`` instead of what the policy decided."""
+    params = {**REQUESTS, **NOTIFICATIONS}[method]
+    whole: dict[str, object] = {"jsonrpc": "2.0", "method": method, "params": params}
+    if identity is not None:
+        whole[identity] = 7
+    plain = {
+        "every parameter": whole,
+        "_meta": {**whole, "params": {**params, "_meta": {"trace": "t"}}},
+    }
+    if not params:
+        plain["no params"] = {key: value for key, value in whole.items() if key != "params"}
+    changed = {
+        **{f"top-level {key}": {**whole, key: "x"} for key in _cases("jsonrpc", "method")},
+        **{f"top-level {key}": {**whole, key: {}} for key in _cases("params")},
+        **{f"top-level {key}": {**whole, key: 8} for key in _cases("id") - {identity}},
+        "top-level extra": {**whole, "extra": "x"},
+        **{
+            f"params {key}": {**whole, "params": {**params, key: DENIED_TOOL}}
+            for key in {*_cases("_meta", *params), "extra", "task"}
+        },
+    }
+    codes = {
+        name: middleware.evaluate_http(facts(json.dumps(sent).encode())).reason_code
+        for name, sent in {**plain, **changed}.items()
+    }
+    defined = identity == ("id" if method in REQUESTS else None)
+    assert {name for name, code in codes.items() if code != "request_unclassifiable"} == (
+        set(plain) if defined else set()
+    )
+    if defined:
+        assert {codes[name] for name in plain} == {""}  # admitted
 
 
 @pytest.mark.parametrize(

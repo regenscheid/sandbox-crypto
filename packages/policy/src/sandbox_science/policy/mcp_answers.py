@@ -1,12 +1,11 @@
 # SPDX-License-Identifier: MIT
-"""What both MCP enforcement points change in a server's answers before a caller sees them.
+"""What the platform changes in an MCP server's answers before a caller sees them.
 
-The MCP proxy and the policy middleware (D98) share these rules, so that an agent sees the
-same through either:
+The policy middleware (D98) and the harness's client share these rules:
 
 - **Listings lose denied tools** (lab 39, B5). Each tool of a ``tools/list`` page is judged
   as a call by name alone; a tool the policy denies is dropped, so the agent is never
-  offered what it can never call. Every kept tool carries the enforcement point's word on
+  offered what it can never call. Every kept tool carries the middleware's word on
   its class (``EFFECT_META``) and whether a call of it asks a person first
   (``ESCALATES_META``), over anything the server put there.
 - **Binary content is withheld.** Image and audio blocks and blob resources never pass

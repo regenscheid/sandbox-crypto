@@ -196,14 +196,14 @@ def read_call(
         raise McpRequestError(REQUEST_UNCLASSIFIABLE, "one JSON-RPC request or notification")
     params = cast("dict[str, object] | None", raw)
     try:
-        if name == "initialize":
+        if "id" not in message:
+            # A notification, whatever method it names: only those a client sends pass.
+            forwarded = mcp_wire.notification_params(name, params)
+        elif name == "initialize":
             forwarded = _initialize_params(params)
-            encoded = mcp_wire.dumps(forwarded)
-        elif "id" in message:
-            forwarded = mcp_wire.forwarded_params(name, params)
-            encoded = mcp_wire.dumps(forwarded) if forwarded is not None else b""
         else:
-            encoded = mcp_wire.dumps(params) if params is not None else b""
+            forwarded = mcp_wire.forwarded_params(name, params)
+        encoded = mcp_wire.dumps(forwarded) if forwarded is not None else b""
     except McpWireError as exc:
         raise McpRequestError(REQUEST_UNCLASSIFIABLE, str(exc)) from exc
     if len(encoded) > max_argument_bytes:
