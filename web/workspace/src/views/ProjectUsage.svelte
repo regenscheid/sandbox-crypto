@@ -68,8 +68,10 @@
       type="button"
       aria-pressed={span === value}
       class:active={span === value}
-      onclick={() => (span = value)}>{text}</button
+      onclick={() => (span = value)}
     >
+      {text}
+    </button>
   {/each}
 </div>
 <PollStatus phase={view.phase} hasData={data !== null} what="The usage figures are" />
@@ -121,8 +123,10 @@
     {/each}
     <p class="muted">
       By role and model, beside the platform's other counts, see the <a
-        href={monitorHref(projectId)}>Monitor</a
-      >.
+        href={monitorHref(projectId)}
+      >
+        Monitor
+      </a>.
     </p>
   </section>
 
@@ -132,13 +136,13 @@
       <p class="muted">No session used a model {span === 'all' ? '' : 'in this window'}.</p>
     {:else}
       <table>
-        <thead
-          ><tr
-            ><th>Session</th><th>Cost</th><th>Tokens</th><th>Calls</th><th>Check-ins</th><th
-              >Loops</th
-            ><th>Waiting</th></tr
-          ></thead
-        >
+        <thead>
+          <tr>
+            <th>Session</th><th>Cost</th><th>Tokens</th><th>Calls</th><th>Check-ins</th><th>
+              Loops
+            </th><th>Waiting</th>
+          </tr>
+        </thead>
         <tbody>
           {#each data.sessions as row (row.session)}
             <tr class="session-row">

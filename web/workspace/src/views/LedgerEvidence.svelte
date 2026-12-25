@@ -57,9 +57,9 @@
         <li>
           <strong>{evidenceKind(link)}</strong>:
           {#if quote}
-            quote of {#if quote.reference.href}<a href={quote.reference.href}
-                >{quote.reference.text}</a
-              >{:else}{quote.reference.text}{/if}, {quote.where}{#if quote.pdf}:
+            quote of {#if quote.reference.href}<a href={quote.reference.href}>
+                {quote.reference.text}
+              </a>{:else}{quote.reference.text}{/if}, {quote.where}{#if quote.pdf}:
               <a href={quote.pdf}>open the PDF at page {quote.page}</a>{/if}
             <pre class="quote" aria-label="The quoted text, exactly">{quote.text}</pre>
             <QuoteCitations
@@ -74,13 +74,15 @@
               loading={citations.loading}
             />
           {:else}
-            {#if target.href}<a href={target.href}>{target.text}</a
-              >{:else}{target.text}{/if}{requesterNote(link)}
+            {#if target.href}<a href={target.href}>
+                {target.text}
+              </a>{:else}{target.text}{/if}{requesterNote(link)}
           {/if}
           {#if link.scope}<p class="scope">Scope: {link.scope}</p>{/if}
           <p class="muted">
-            Added in <a href={ledgerEntryHref(projectId, entry.handle, link.added)}>r{link.added}</a
-            >
+            Added in <a href={ledgerEntryHref(projectId, entry.handle, link.added)}>
+              r{link.added}
+            </a>
           </p>
         </li>
       {/each}
@@ -90,9 +92,9 @@
       <ErrorMessage error={citations.error} />
     {/if}
     {#if entry.evidence.length > shown.length}
-      <button type="button" onclick={() => (all = true)}
-        >Show all {entry.evidence.length} evidence links</button
-      >
+      <button type="button" onclick={() => (all = true)}>
+        Show all {entry.evidence.length} evidence links
+      </button>
     {/if}
   {/if}
 {/if}

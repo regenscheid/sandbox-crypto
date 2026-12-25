@@ -26,9 +26,9 @@
   <h3>Links to it <span class="muted">({links.total})</span></h3>
   <LedgerLinks {projectId} groups={linksByKind(shown)} direction="in" />
   {#if links.next !== null}
-    <button type="button" disabled={links.loading} onclick={() => list.more()}
-      >More links to it</button
-    >
+    <button type="button" disabled={links.loading} onclick={() => list.more()}>
+      More links to it
+    </button>
   {/if}
 {:else}
   <p class="muted">No entry links to it.</p>

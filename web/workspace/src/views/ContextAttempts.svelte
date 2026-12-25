@@ -50,10 +50,11 @@
     {#each items as item (item.run)}
       <li>
         {#if item.run === run}<strong>Selected: {item.run}</strong>
-        {:else if item.saved}<a href={runHref(project, session, item.run)} onclick={close}
-            >{item.run}</a
-          >{:else}<span>{item.run} (no saved run record; use history across continuations)</span
-          >{/if}
+        {:else if item.saved}<a href={runHref(project, session, item.run)} onclick={close}>
+            {item.run}
+          </a>{:else}<span>
+            {item.run} (no saved run record; use history across continuations)
+          </span>{/if}
         — {item.outcome ?? 'no terminal outcome recorded'}
         {#if item.epoch !== null}
           · epoch {item.epoch}{/if}
@@ -61,7 +62,7 @@
       </li>
     {/each}
   </ul>
-  {#if after !== null}<button type="button" disabled={loading} onclick={() => void load()}
-      >{loading ? 'Loading attempts…' : items.length ? 'Next attempts' : 'Load attempts'}</button
-    >{/if}
+  {#if after !== null}<button type="button" disabled={loading} onclick={() => void load()}>
+      {loading ? 'Loading attempts…' : items.length ? 'Next attempts' : 'Load attempts'}
+    </button>{/if}
 </details>

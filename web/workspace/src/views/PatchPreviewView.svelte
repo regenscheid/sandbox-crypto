@@ -40,9 +40,9 @@
       label="The text after the patch, exactly as it would be saved"
     />
   {/if}
-  <button disabled={busy || !preview.allowed} onclick={onapply}
-    >Apply reviewed patch to revision {preview.base}</button
-  >
+  <button disabled={busy || !preview.allowed} onclick={onapply}>
+    Apply reviewed patch to revision {preview.base}
+  </button>
   <button disabled={busy} onclick={onclose}>Close preview</button>
 </section>
 

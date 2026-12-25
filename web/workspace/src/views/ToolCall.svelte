@@ -70,9 +70,9 @@
       {#if showRecord}
         {#if stored}
           <p class="muted">
-            Some fields are omitted or shortened here. The full record is preserved in project <code
-              >{visible(stored.project)}</code
-            >
+            Some fields are omitted or shortened here. The full record is preserved in project <code>
+              {visible(stored.project)}
+            </code>
             as <code>{visible(stored.message)}</code>.
           </p>
         {/if}

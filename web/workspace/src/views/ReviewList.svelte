@@ -49,10 +49,10 @@
 {#if panel.off}<p role="status" class="off">{visible(offText(panel.off))}</p>{/if}
 {#if panel.unreviewed.length}
   <details role="status" class="unreviewed">
-    <summary
-      >Left unreviewed: {panel.unreviewed.length}
-      {panel.unreviewed.length === 1 ? 'stretch' : 'stretches'} of the session, after failed reviews</summary
-    >
+    <summary>
+      Left unreviewed: {panel.unreviewed.length}
+      {panel.unreviewed.length === 1 ? 'stretch' : 'stretches'} of the session, after failed reviews
+    </summary>
     <ul>
       {#each panel.unreviewed as window, index (index)}<li>{unreviewedText(window)}</li>{/each}
     </ul>
@@ -78,16 +78,19 @@
         aria-pressed={chosen}
         aria-expanded={chosen}
         onclick={() => (chosen ? browser.deselect() : void browser.select(review))}
-        >{reviewLine(review)}</button
       >
-      <span class="muted"
-        >{outcomeText(review.state, leftUnreviewed(panel.unreviewed, review.review_id))}.</span
-      >
+        {reviewLine(review)}
+      </button>
+      <span class="muted">
+        {outcomeText(review.state, leftUnreviewed(panel.unreviewed, review.review_id))}.
+      </span>
       {#if run}<a
           class="review-place"
           href={runHref(projectId, sessionId, run)}
-          onclick={(event) => showRun(event, run)}>In the conversation</a
-        >{/if}
+          onclick={(event) => showRun(event, run)}
+        >
+          In the conversation
+        </a>{/if}
       {#if review.summary}<p class="summary">{visible(review.summary)}</p>{/if}
       {#if chosen && panel.selected}<ReviewDetail
           {panel}
@@ -99,9 +102,9 @@
         />{/if}
     </li>{/each}
 </ul>
-{#if panel.reviews.next}<button disabled={busy} onclick={() => browser.reviews.more()}
-    >Load more reviews</button
-  >{/if}
+{#if panel.reviews.next}<button disabled={busy} onclick={() => browser.reviews.more()}>
+    Load more reviews
+  </button>{/if}
 
 <style>
   .reviews {

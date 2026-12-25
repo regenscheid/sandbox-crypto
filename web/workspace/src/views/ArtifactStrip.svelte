@@ -45,19 +45,19 @@
     {#each strip.chips as chip (chip.path)}
       <li>
         {#snippet face()}
-          {#if chip.thumbnail && chip.entry}<span class="artifact-thumb"
-              ><FigureImage
+          {#if chip.thumbnail && chip.entry}<span class="artifact-thumb">
+              <FigureImage
                 {projectId}
                 artifact={chip.entry.artifact_id}
                 revision={chip.entry.revision}
                 sha256={chip.entry.sha256}
                 alt={chip.path}
-              /></span
-            >{:else}<Icon name={ICONS[chip.kind]} size={15} />{/if}
+              />
+            </span>{:else}<Icon name={ICONS[chip.kind]} size={15} />{/if}
           <span class="artifact-name"><bdi>{chip.name}</bdi></span>
-          <small
-            >{chip.kindText}{#if chip.size}&nbsp;· {chip.size}{/if}</small
-          >
+          <small>
+            {chip.kindText}{#if chip.size}&nbsp;· {chip.size}{/if}
+          </small>
         {/snippet}
         {#if chip.entry && show}
           {@const entry = chip.entry}
@@ -66,20 +66,21 @@
             class="artifact-chip"
             title={chip.path}
             data-kind={chip.kind}
-            onclick={() => show(entry)}>{@render face()}</button
+            onclick={() => show(entry)}
           >
+            {@render face()}
+          </button>
         {:else}
-          <span class="artifact-chip unlisted" title={chip.path} data-kind={chip.kind}
-            >{@render face()}{#if !chip.entry}<small class="not-listed">not yet listed</small
-              >{/if}</span
-          >
+          <span class="artifact-chip unlisted" title={chip.path} data-kind={chip.kind}>
+            {@render face()}{#if !chip.entry}<small class="not-listed">not yet listed</small>{/if}
+          </span>
         {/if}
       </li>
     {/each}
     {#if strip.more}<li>
-        <a class="artifact-more" href={filesHref(projectId, sessionId, run)}
-          >{strip.more} more {strip.more === 1 ? 'file' : 'files'}</a
-        >
+        <a class="artifact-more" href={filesHref(projectId, sessionId, run)}>
+          {strip.more} more {strip.more === 1 ? 'file' : 'files'}
+        </a>
       </li>{/if}
   </ul>
   {#if listing?.error}<p class="muted artifact-strip-error">

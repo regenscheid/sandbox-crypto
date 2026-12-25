@@ -138,21 +138,23 @@
 
 <nav class="workspace-sidebar" aria-label="Workspace navigation">
   <div class="sidebar-top">
-    <a class="workspace-brand" href="#/" onclick={close}
-      ><BrandMark /><span>Cryptography Atlas</span></a
-    >
+    <a class="workspace-brand" href="#/" onclick={close}>
+      <BrandMark /><span>Cryptography Atlas</span>
+    </a>
     {#if hide}<button
         class="nav-toggle"
         type="button"
         aria-label="Hide navigation"
         aria-controls="workspace-navigation"
         aria-expanded="true"
-        onclick={hide}><Icon name="sidebar" /></button
-      >{/if}
+        onclick={hide}
+      >
+        <Icon name="sidebar" />
+      </button>{/if}
   </div>
   {#await projects then listed}
-    <label class="project-choice"
-      ><span>Project</span><select
+    <label class="project-choice">
+      <span>Project</span><select
         id="project-choice"
         aria-label="Choose project"
         value={projectId ?? ''}
@@ -165,11 +167,12 @@
       >
         <option value="" disabled>Choose a project</option>
         {#each listed.projects as project (project.project_id)}
-          {#if !('error' in project)}<option value={project.project_id}>{project.project_id}</option
-            >{/if}
+          {#if !('error' in project)}<option value={project.project_id}>
+              {project.project_id}
+            </option>{/if}
         {/each}
-      </select></label
-    >
+      </select>
+    </label>
   {:catch error}<ErrorMessage {error} />{/await}
   {#if projectId}
     <div class="sidebar-section sessions">
@@ -206,25 +209,25 @@
             required
           />
           <div class="new-session-actions">
-            <button type="submit" class="primary-button" disabled={creating}
-              >{creating ? 'Opening…' : 'Open'}</button
-            ><button type="button" onclick={() => (naming = false)}>Cancel</button>
+            <button type="submit" class="primary-button" disabled={creating}>
+              {creating ? 'Opening…' : 'Open'}
+            </button><button type="button" onclick={() => (naming = false)}>Cancel</button>
           </div>
           <p class="muted">Runs in the project's shared environment.</p>
           {#if failure}<ErrorMessage error={failure} />{/if}
         </form>
       {:else}
-        <button type="button" class="new-session-button" onclick={startNaming}
-          ><Icon name="plus" size={14} />New session</button
-        >
+        <button type="button" class="new-session-button" onclick={startNaming}>
+          <Icon name="plus" size={14} />New session
+        </button>
       {/if}
     </div>
     <div class="sidebar-section">
       <span class="eyebrow">Project</span>
       {#each links as link (link.label)}
-        <a href={link.href} onclick={close} aria-current={link.current ? 'page' : undefined}
-          ><Icon name={link.icon} /><span class="session-name">{link.label}</span></a
-        >
+        <a href={link.href} onclick={close} aria-current={link.current ? 'page' : undefined}>
+          <Icon name={link.icon} /><span class="session-name">{link.label}</span>
+        </a>
       {/each}
     </div>
   {/if}
@@ -233,17 +236,19 @@
         href={settingsHref(projectId)}
         onclick={close}
         aria-current={route.view === 'settings' ? 'page' : undefined}
-        ><Icon name="settings" />Settings</a
-      >{/if}
+      >
+        <Icon name="settings" />Settings
+      </a>{/if}
     <a
       href={managedHref()}
       onclick={close}
       aria-current={route.view === 'managed' ? 'page' : undefined}
-      ><Icon name="connector" />Connectors &amp; skills</a
     >
-    <a href="#/" onclick={close} aria-current={route.view === 'projects' ? 'page' : undefined}
-      ><Icon name="projects" />All projects</a
-    >
+      <Icon name="connector" />Connectors &amp; skills
+    </a>
+    <a href="#/" onclick={close} aria-current={route.view === 'projects' ? 'page' : undefined}>
+      <Icon name="projects" />All projects
+    </a>
     {#if viewer.current}<p class="signed-in" aria-label="Signed in as">
         Signed in as <strong>{viewerName(viewer.current)}</strong>{#if !viewer.current.admin}
           <span class="muted">(not an admin)</span>{/if}

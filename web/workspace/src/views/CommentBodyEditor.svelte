@@ -69,18 +69,18 @@
       </p>
       {#if correctionOutdated(draft, source, expected)}
         <p>
-          Your body draft is retained. <button onclick={useCurrent}
-            >Use current body and thread revisions</button
-          >
+          Your body draft is retained. <button onclick={useCurrent}>
+            Use current body and thread revisions
+          </button>
         </p>
       {/if}
-      <label
-        >Comment body Markdown<textarea
+      <label>
+        Comment body Markdown<textarea
           aria-label={`Edit comment body ${initial.entry_id}`}
           bind:value={draft.body}
           maxlength="8192"
-          rows="5"></textarea></label
-      >
+          rows="5"></textarea>
+      </label>
       <HiddenBanner text={draft.body} />
       <p>
         An empty body removes its formulas from the current body; the original and corrections
@@ -90,8 +90,10 @@
         onclick={() => {
           editing = false;
           bodyCorrectionDrafts.clear(key);
-        }}>Discard body draft</button
+        }}
       >
+        Discard body draft
+      </button>
     </fieldset>
   {:else}<button onclick={open}>Edit this comment body</button>{/if}
 {/if}

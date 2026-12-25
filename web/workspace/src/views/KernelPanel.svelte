@@ -89,9 +89,9 @@
         <strong>Previous observation; current state is unknown.</strong>
       </p>{/if}
     <p class="muted">
-      Worker receipt time: <time datetime={viewState.data.observed_at}
-        >{formatTime(viewState.data.observed_at)}</time
-      >. This is an observation time, not an atomic state or freshness guarantee.
+      Worker receipt time: <time datetime={viewState.data.observed_at}>
+        {formatTime(viewState.data.observed_at)}
+      </time>. This is an observation time, not an atomic state or freshness guarantee.
     </p>
     <p>
       Environment revision observed: <code>{viewState.data.current_revision ?? 'unknown'}</code>

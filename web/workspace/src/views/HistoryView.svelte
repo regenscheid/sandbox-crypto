@@ -97,18 +97,20 @@
               aria-current={item.number === selected ? 'true' : undefined}
               onclick={() => choose(history, item.number)}
             >
-              <span class="timeline-head"
-                ><strong>Revision {item.number}</strong>{#if item.number === info.head}<span
-                    class="pill">Current</span
-                  >{/if}<span class="muted when" title={formatTime(item.created_at)}
-                  >{dayAndTime(item.created_at)}</span
-                ></span
-              >
-              <span class="who" title={describeAuthor(item.author)}
-                >{authorName(item.author)}{item.accepted_by
+              <span class="timeline-head">
+                <strong>Revision {item.number}</strong>{#if item.number === info.head}<span
+                    class="pill"
+                  >
+                    Current
+                  </span>{/if}<span class="muted when" title={formatTime(item.created_at)}>
+                  {dayAndTime(item.created_at)}
+                </span>
+              </span>
+              <span class="who" title={describeAuthor(item.author)}>
+                {authorName(item.author)}{item.accepted_by
                   ? `, accepted by ${authorName(item.accepted_by).toLowerCase()}`
-                  : ''}</span
-              >
+                  : ''}
+              </span>
               {#if item.reason}<span class="reason">{visible(item.reason)}</span>{/if}
               <span class="muted summary">{summarizeChanges(item)}</span>
             </button>
@@ -124,17 +126,21 @@
                 type="button"
                 role="tab"
                 aria-selected={mode === 'changes'}
-                onclick={() => (mode = 'changes')}>Changes</button
-              ><button
+                onclick={() => (mode = 'changes')}
+              >
+                Changes
+              </button><button
                 type="button"
                 role="tab"
                 aria-selected={mode === 'document'}
-                onclick={() => (mode = 'document')}>Document</button
+                onclick={() => (mode = 'document')}
               >
+                Document
+              </button>
             </div>
             {#if mode === 'changes'}
-              <label class="against"
-                >Compared with <select
+              <label class="against">
+                Compared with <select
                   value={against === null ? '' : String(against)}
                   onchange={(event) => {
                     const value = event.currentTarget.value;
@@ -142,22 +148,23 @@
                   }}
                 >
                   {#each revisions as item (item.number)}
-                    {#if item.number !== selected}<option value={String(item.number)}
-                        >revision {item.number}{item.number === chosen.parent
+                    {#if item.number !== selected}<option value={String(item.number)}>
+                        revision {item.number}{item.number === chosen.parent
                           ? ' (the one before)'
                           : item.number === info.head
                             ? ' (current)'
-                            : ''}</option
-                      >{/if}
+                            : ''}
+                      </option>{/if}
                   {/each}
-                  {#if chosen.parent === null}<option value="">nothing (the first revision)</option
-                    >{/if}
-                </select></label
-              >
+                  {#if chosen.parent === null}<option value="">
+                      nothing (the first revision)
+                    </option>{/if}
+                </select>
+              </label>
             {/if}
-            <a class="button-link" href={documentHref(projectId, info.document_id, selected)}
-              >{selected === info.head ? 'Open' : 'Open to restore'}</a
-            >
+            <a class="button-link" href={documentHref(projectId, info.document_id, selected)}>
+              {selected === info.head ? 'Open' : 'Open to restore'}
+            </a>
           </div>
           {#await pair}
             <p class="muted">Loading revision {selected}…</p>
@@ -218,20 +225,20 @@
                       {:else}
                         <li class="change {change.kind}">
                           <div class="change-head">
-                            <span class="pill {change.kind}"
-                              >{{
+                            <span class="pill {change.kind}">
+                              {{
                                 added: 'Added',
                                 removed: 'Removed',
                                 changed: 'Edited',
                                 moved: 'Moved',
-                              }[change.kind]}</span
-                            ><span class="muted"
-                              >{change.passage === 'heading'
+                              }[change.kind]}
+                            </span><span class="muted">
+                              {change.passage === 'heading'
                                 ? 'heading'
                                 : change.passage}{change.section && change.passage !== 'heading'
                                 ? ` in “${visible(change.section)}”`
-                                : ''}</span
-                            >
+                                : ''}
+                            </span>
                           </div>
                           {#if change.kind === 'changed' && change.diff}<pre
                               class="diff">{#each change.diff as part, n (n)}{#if part.kind === 'removed'}<del
@@ -270,13 +277,14 @@
             <div class="patch-head">
               <strong title={describeAuthor(patch.author)}>{authorName(patch.author)}</strong>
               <span class="muted">{formatTime(patch.created_at)} · on revision {patch.base}</span>
-              <span class="pill" class:waiting={patch.state === 'suggested'}
-                >{patchState(patch.state)}</span
-              >
+              <span class="pill" class:waiting={patch.state === 'suggested'}>
+                {patchState(patch.state)}
+              </span>
               {#if patch.revision}<a
                   href={documentHref(projectId, info.document_id, patch.revision)}
-                  >became revision {patch.revision}</a
-                >{/if}
+                >
+                  became revision {patch.revision}
+                </a>{/if}
             </div>
             {#if patch.reason}<p>{visible(patch.reason)}</p>{/if}
             {#if reviewable(patch)}

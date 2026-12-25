@@ -53,12 +53,13 @@
       <div class="agent-heading">
         {#if brief.entry}<a
             href={ledgerEntryHref(projectId, brief.entry.handle, brief.entry.revision ?? undefined)}
-            ><strong>{brief.entry.handle}</strong></a
-          >{:else}<strong>Check</strong>{/if}
+          >
+            <strong>{brief.entry.handle}</strong>
+          </a>{:else}<strong>Check</strong>{/if}
         <span class="pill {shown.tone}">{shown.text}</span>
-        <span class="muted"
-          >{check.ended_at ? clock(check.ended_at) : `since ${clock(check.started_at)}`}</span
-        >
+        <span class="muted">
+          {check.ended_at ? clock(check.ended_at) : `since ${clock(check.started_at)}`}
+        </span>
       </div>
       {#if brief.task && !brief.entry}<p class="agent-task">{firstLine(brief.task, 240)}</p>{/if}
       {#if result?.summary}<p class="agent-detail">{firstLine(result.summary, 320)}</p>{/if}

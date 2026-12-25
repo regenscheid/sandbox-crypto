@@ -114,19 +114,19 @@
       {base === null ? 'Define a frontier category' : `Revise ${base.category}, r${base.revision}`}
     </h3>
     {#if base === null}
-      <label
-        >Name, such as key-recovery
-        <input bind:value={draft.category} maxlength="128" autocomplete="off" /></label
-      >
+      <label>
+        Name, such as key-recovery
+        <input bind:value={draft.category} maxlength="128" autocomplete="off" />
+      </label>
     {/if}
-    <label
-      >Target: what the results are about, such as a scheme and parameter set
-      <textarea bind:value={draft.target} maxlength={MAX_NOTE} rows="2"></textarea></label
-    >
-    <label
-      >Kind of result, such as key recovery cost or a bound
-      <textarea bind:value={draft.kind} maxlength={MAX_NOTE} rows="2"></textarea></label
-    >
+    <label>
+      Target: what the results are about, such as a scheme and parameter set
+      <textarea bind:value={draft.target} maxlength={MAX_NOTE} rows="2"></textarea>
+    </label>
+    <label>
+      Kind of result, such as key recovery cost or a bound
+      <textarea bind:value={draft.kind} maxlength={MAX_NOTE} rows="2"></textarea>
+    </label>
     <fieldset>
       <legend>Measures, each with its unit and whether lower or higher is better</legend>
       <p class="muted">
@@ -140,30 +140,33 @@
           <label>Unit <input bind:value={measure.unit} maxlength={MAX_UNIT} /></label>
           <span role="radiogroup" aria-label="Which is better">
             {#each ['lower', 'higher'] as const as direction (direction)}
-              <label class="direction"
-                ><input
+              <label class="direction">
+                <input
                   type="radio"
                   name={`${form}-direction-${index}`}
                   value={direction}
                   bind:group={measure.direction}
                 />
-                {direction} is better</label
-              >
+                {direction} is better
+              </label>
             {/each}
           </span>
           <button
             type="button"
             disabled={draft.measures.length === 1}
-            onclick={() => draft.measures.splice(index, 1)}>Remove</button
+            onclick={() => draft.measures.splice(index, 1)}
           >
+            Remove
+          </button>
         </p>
       {/each}
       <button
         type="button"
         disabled={draft.measures.length >= MAX_MEASURES}
         onclick={() => draft.measures.push({ name: '', unit: '', direction: 'lower' })}
-        >Add a measure</button
       >
+        Add a measure
+      </button>
     </fieldset>
     <fieldset>
       <legend>Condition keys, such as attack_model or cost_model</legend>
@@ -178,13 +181,15 @@
       <button
         type="button"
         disabled={draft.conditions.length >= MAX_CONDITIONS}
-        onclick={() => draft.conditions.push('')}>Add a condition key</button
+        onclick={() => draft.conditions.push('')}
       >
+        Add a condition key
+      </button>
     </fieldset>
-    <label
-      >Your reason
-      <textarea bind:value={draft.reason} maxlength={MAX_NOTE} rows="2"></textarea></label
-    >
+    <label>
+      Your reason
+      <textarea bind:value={draft.reason} maxlength={MAX_NOTE} rows="2"></textarea>
+    </label>
     <p>
       <button type="button" onclick={review}>Review…</button>
       <button type="button" onclick={oncancel}>Cancel</button>
@@ -208,20 +213,20 @@
       {#if latest}
         <ApprovalText text={categoryText(latest)} label="The category as it is now" />
         <p>
-          <button type="button" onclick={againstLatest}
-            >Review my draft as a revision of r{latest.revision}</button
-          >
+          <button type="button" onclick={againstLatest}>
+            Review my draft as a revision of r{latest.revision}
+          </button>
         </p>
       {/if}
     {:else if saving.error}
       <ErrorMessage error={saving.error} />
     {/if}
     <p>
-      <button type="button" disabled={saving.busy || conflict !== null} onclick={save}
-        >{reviewing.expected === undefined
+      <button type="button" disabled={saving.busy || conflict !== null} onclick={save}>
+        {reviewing.expected === undefined
           ? `Define ${reviewing.category}`
-          : `Save r${reviewing.expected + 1}`}</button
-      >
+          : `Save r${reviewing.expected + 1}`}
+      </button>
       <button
         type="button"
         disabled={saving.busy}
@@ -229,8 +234,10 @@
           reviewing = null;
           conflict = null;
           latest = null;
-        }}>Back to the draft</button
+        }}
       >
+        Back to the draft
+      </button>
       <button type="button" disabled={saving.busy} onclick={oncancel}>Cancel</button>
     </p>
   {/if}

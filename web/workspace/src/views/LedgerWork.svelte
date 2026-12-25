@@ -86,15 +86,19 @@
                 onclick={() => {
                   assessing = { claim: record.record_id, verdict: 'accepted' };
                   notice = null;
-                }}>Accept…</button
+                }}
               >
+                Accept…
+              </button>
               <button
                 type="button"
                 onclick={() => {
                   assessing = { claim: record.record_id, verdict: 'rejected' };
                   notice = null;
-                }}>Reject…</button
+                }}
               >
+                Reject…
+              </button>
             </p>
           {/if}
         {/if}

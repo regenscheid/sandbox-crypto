@@ -109,12 +109,13 @@
       class="revision"
       aria-current={revision.revision === entry.revision ? 'true' : undefined}
       onclick={() => choose(revision)}
-      ><strong>{revision.revision}</strong><span
-        >{revision.deleted
-          ? 'deleted'
-          : `${sizeText(revision.size)} · ${formatTime(revision.created_at)}`}</span
-      ></button
     >
+      <strong>{revision.revision}</strong><span>
+        {revision.deleted
+          ? 'deleted'
+          : `${sizeText(revision.size)} · ${formatTime(revision.created_at)}`}
+      </span>
+    </button>
   </li>
 {/snippet}
 
@@ -123,27 +124,30 @@
     <button type="button" class="link-button" onclick={close}>← Artifacts</button>
     <div class="viewer-title">
       <strong><bdi>{parts.name}</bdi></strong>
-      <small class="muted"
-        ><bdi>{parts.folder || '/'}</bdi> · {kindText(entry)} · revision {entry.revision}</small
-      >
+      <small class="muted">
+        <bdi>{parts.folder || '/'}</bdi> · {kindText(entry)} · revision {entry.revision}
+      </small>
     </div>
-    {#if markdown && text !== null}<button type="button" onclick={() => (source = !source)}
-        >{source ? 'Rendered' : 'Source'}</button
-      >{/if}
+    {#if markdown && text !== null}<button type="button" onclick={() => (source = !source)}>
+        {source ? 'Rendered' : 'Source'}
+      </button>{/if}
     {#if formatted !== null}<button
         type="button"
         aria-pressed={!asSaved}
         title="Laid out for reading; every value as saved"
-        onclick={() => (asSaved = !asSaved)}>{asSaved ? 'Format' : 'As saved'}</button
-      >{/if}
+        onclick={() => (asSaved = !asSaved)}
+      >
+        {asSaved ? 'Format' : 'As saved'}
+      </button>{/if}
     {#if pdf}<a
         class="button-link"
         href={pdfHref(projectId, entry.artifact_id, entry.revision, entry.sha256)}
-        >Open in the PDF viewer</a
-      >{/if}
-    {#if entry.content_retained && !entry.deleted}<a class="button-link" href={download} download
-        >Download</a
-      >{/if}
+      >
+        Open in the PDF viewer
+      </a>{/if}
+    {#if entry.content_retained && !entry.deleted}<a class="button-link" href={download} download>
+        Download
+      </a>{/if}
   </div>
   <div class="viewer-body">
     <div class="viewer-content">
@@ -215,8 +219,10 @@
       {#if revisions.next !== null}<button
           type="button"
           disabled={revisions.loading}
-          onclick={() => history.more()}>Older revisions</button
-        >{/if}
+          onclick={() => history.more()}
+        >
+          Older revisions
+        </button>{/if}
       {#if older}<ol class="revision-list" aria-label="The revision shown">
           {@render listed(entry)}
         </ol>{/if}

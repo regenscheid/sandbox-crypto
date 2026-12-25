@@ -31,12 +31,12 @@
   <ul class="waiting-messages" aria-label="Held work requests">
     {#each requests as request (request.request_id)}
       <li class="bubble">
-        <span class="meta"
-          >Work request on a document · {requestState(
+        <span class="meta">
+          Work request on a document · {requestState(
             request,
             others?.(request.root, request.request_id) ?? [],
-          )}</span
-        >
+          )}
+        </span>
         <span class="text">{request.text}</span>
         {#if settle && settleable(request.release)}
           <HeldActions

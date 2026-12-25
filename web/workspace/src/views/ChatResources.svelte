@@ -113,8 +113,9 @@
               class="subtle"
               aria-expanded={selected === item.request_id}
               onclick={() => (selected = selected === item.request_id ? null : item.request_id)}
-              >Review resource allowance</button
             >
+              Review resource allowance
+            </button>
             {#if selected === item.request_id}
               <ResourceAllowance {path} {item} />
             {/if}
@@ -123,9 +124,9 @@
       {/each}
     </ul>
     {#if after}<button onclick={() => (after = '')}>Latest check-ins</button>{/if}
-    {#if page.next_after}<button onclick={() => (after = page.next_after ?? '')}
-        >Older check-ins</button
-      >{/if}
+    {#if page.next_after}<button onclick={() => (after = page.next_after ?? '')}>
+        Older check-ins
+      </button>{/if}
   </details>
 {/if}
 

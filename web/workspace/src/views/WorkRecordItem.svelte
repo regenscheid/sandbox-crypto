@@ -53,18 +53,20 @@
 
 <li class="work">
   <p>
-    <strong class:claimed={record.ending === 'obstruction_claimed'}
-      >{reopened ?? endingText(record)}</strong
-    >{#if record.decision}<span class="muted">
+    <strong class:claimed={record.ending === 'obstruction_claimed'}>
+      {reopened ?? endingText(record)}
+    </strong>{#if record.decision}<span class="muted">
         (it had been obstructed by {#if ENTRY_NAME.test(record.decision)}<a
-            href={ledgerEntryHref(projectId, record.decision)}>{record.decision}</a
-          >{:else}{visible(record.decision)}{/if})</span
-      >{/if}
+            href={ledgerEntryHref(projectId, record.decision)}
+          >
+            {record.decision}
+          </a>{:else}{visible(record.decision)}{/if})
+      </span>{/if}
     <StandingBadge {projectId} standing={record.standing} />
-    <span class="muted"
-      >on r{record.entry_revision}, {formatTime(record.created)}, by {authorText(record.author)}
-      · <code>{record.record_id}</code></span
-    >
+    <span class="muted">
+      on r{record.entry_revision}, {formatTime(record.created)}, by {authorText(record.author)}
+      · <code>{record.record_id}</code>
+    </span>
   </p>
   {#if detail}
     <p>
@@ -77,8 +79,10 @@
   {#if produced.length}
     <p>
       Produced: {#each produced as entry, index (index)}{index > 0 ? ', ' : ''}{#if entry.href}<a
-            href={entry.href}>{entry.text}</a
-          >{:else}{entry.text}{/if}{/each}
+            href={entry.href}
+          >
+            {entry.text}
+          </a>{:else}{entry.text}{/if}{/each}
     </p>
   {/if}
   {#if references.length}
@@ -86,10 +90,11 @@
     <ul class="links">
       {#each references as reference, index (index)}
         <li>
-          {#if reference.href}<a href={reference.href}>{reference.text}</a
-            >{:else}{reference.text}{/if}{#if reference.note}: <span class="tried"
-              >{reference.note}</span
-            >{/if}
+          {#if reference.href}<a href={reference.href}>
+              {reference.text}
+            </a>{:else}{reference.text}{/if}{#if reference.note}: <span class="tried">
+              {reference.note}
+            </span>{/if}
         </li>
       {/each}
     </ul>
@@ -99,10 +104,11 @@
       {#if provenance.basis !== null}Basis: {provenance.basis}.{/if}
       {#if provenance.anchors.length}Anchored on {#each provenance.anchors as anchor, i (i)}{i > 0
             ? '; '
-            : ''}{#if anchor.href}<a href={anchor.href}>{anchor.text}</a
-            >{:else}{anchor.text}{/if}{#if anchor.quote !== null}: “<span class="tried"
-              >{anchor.quote}</span
-            >”{/if}{/each}.{/if}
+            : ''}{#if anchor.href}<a href={anchor.href}>
+              {anchor.text}
+            </a>{:else}{anchor.text}{/if}{#if anchor.quote !== null}: “<span class="tried">
+              {anchor.quote}
+            </span>”{/if}{/each}.{/if}
     </p>
   {/if}
   {#if record.part_of}<p class="muted">Part of work record {visible(record.part_of)}</p>{/if}

@@ -32,9 +32,9 @@
       <ul>
         {#each found.retired as item, index (index)}
           <li>
-            {item.count} in {#if item.href}<a href={item.href}>{item.text}</a>{:else}<bdi
-                >{item.text}</bdi
-              >{/if}
+            {item.count} in {#if item.href}<a href={item.href}>{item.text}</a>{:else}<bdi>
+                {item.text}
+              </bdi>{/if}
           </li>
         {/each}
       </ul>

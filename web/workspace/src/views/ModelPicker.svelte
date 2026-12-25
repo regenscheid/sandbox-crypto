@@ -88,11 +88,9 @@
       onclick={() => (open = !open)}
     >
       <strong>{visible(main.alias)}</strong>
-      {#if option?.effort_supported !== false}<span class="muted"
-          >{main.deployment_default
-            ? 'Deployment default'
-            : effortLabel(main.reasoning_effort)}</span
-        >{/if}
+      {#if option?.effort_supported !== false}<span class="muted">
+          {main.deployment_default ? 'Deployment default' : effortLabel(main.reasoning_effort)}
+        </span>{/if}
       <Icon name="down" size={14} />
     </button>
   {/if}
@@ -110,11 +108,12 @@
               disabled={saving}
               onclick={() =>
                 choose(candidate.alias, main.reasoning_effort, main.deployment_default)}
-              ><span>{visible(candidate.alias)}</span>{#if candidate.alias === main.alias}<Icon
+            >
+              <span>{visible(candidate.alias)}</span>{#if candidate.alias === main.alias}<Icon
                   name="check"
                   size={14}
-                />{/if}</button
-            >
+                />{/if}
+            </button>
           {/each}
         </div>
       </div>
@@ -129,8 +128,10 @@
                 aria-checked={main.deployment_default}
                 title={onMessages === null ? undefined : `${onMessages} on the Messages API`}
                 disabled={saving}
-                onclick={() => choose(main.alias, null, true)}>Deployment default</button
+                onclick={() => choose(main.alias, null, true)}
               >
+                Deployment default
+              </button>
             {/if}
             {#each [null, ...settings.known_efforts] as effort (effort ?? '')}
               <button
@@ -138,8 +139,10 @@
                 role="radio"
                 aria-checked={!main.deployment_default && main.reasoning_effort === effort}
                 disabled={saving}
-                onclick={() => choose(main.alias, effort)}>{effortLabel(effort)}</button
+                onclick={() => choose(main.alias, effort)}
               >
+                {effortLabel(effort)}
+              </button>
             {/each}
           </div>
         </div>

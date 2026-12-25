@@ -99,8 +99,9 @@
       checks are kept.
     </p>
     <div class="actions">
-      {#if stop}<button class="primary-button" disabled={busy} onclick={stop}>Stop retrying</button
-        >{/if}
+      {#if stop}<button class="primary-button" disabled={busy} onclick={stop}>
+          Stop retrying
+        </button>{/if}
       <button disabled={busy} onclick={resume}>Retry now</button>
     </div>
   </section>
@@ -143,8 +144,10 @@
           title={stopTitle}
           onclick={() => {
             if (shownRoot !== null) void stopResearch?.(shownRoot);
-          }}>Stop this research</button
-        >{/if}
+          }}
+        >
+          Stop this research
+        </button>{/if}
     </div>
   </section>
 {/if}

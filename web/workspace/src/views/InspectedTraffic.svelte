@@ -56,9 +56,9 @@
           <ul class="traffic-findings">
             {#each answer.findings as finding, index (index)}
               <li>
-                <span class="pill" class:failed={finding.action === 'block'}
-                  >{visible(finding.name)} · {finding.action}</span
-                >
+                <span class="pill" class:failed={finding.action === 'block'}>
+                  {visible(finding.name)} · {finding.action}
+                </span>
                 <span class="muted">at character {finding.offset}</span>
                 <pre class="traffic-text">{visible(finding.excerpt)}</pre>
               </li>

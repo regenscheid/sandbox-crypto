@@ -74,16 +74,19 @@
     {#if listed.page.entries.length === 0}<p class="muted">{empty}</p>{:else}
       <ul class="entries">
         {#each listed.page.entries.slice(0, SHOWN) as entry (entry.entry_id)}<li>
-            <a href={ledgerEntryHref(projectId, entry.handle)}
-              ><span class="handle">{entry.handle}</span> {visible(entry.title)}</a
-            >
+            <a href={ledgerEntryHref(projectId, entry.handle)}>
+              <span class="handle">{entry.handle}</span>
+              {visible(entry.title)}
+            </a>
             <span class="muted">{statusText(entry.status)} · {formatTime(entry.updated)}</span>
           </li>{/each}
       </ul>
       {#if listed.page.entries.length > SHOWN || listed.page.next_after}<a
           class="more"
-          href={ledgerEntryHref(projectId, listed.page.entries[0]!.handle)}>More in the ledger</a
-        >{/if}
+          href={ledgerEntryHref(projectId, listed.page.entries[0]!.handle)}
+        >
+          More in the ledger
+        </a>{/if}
     {/if}
   {:catch error}
     <h2>{title}</h2>
@@ -144,27 +147,28 @@
         {@const listed = ordered(project.sessions)}
         {#await working(project.sessions) then busy}
           <ul class="sessions">
-            {#each everySession ? listed : listed.slice(0, SESSIONS) as session (session.session_id)}<li
-              >
+            {#each everySession ? listed : listed.slice(0, SESSIONS) as session (session.session_id)}<li>
                 <a href={sessionHref(projectId, session.session_id)}>{session.session_id}</a>
-                {#if busy.has(session.session_id)}<span class="state working">Working now</span
-                  >{:else if session.closed_at}<span class="state">Closed</span>{:else}<span
-                    class="state">Open</span
-                  >{/if}
-                <span class="muted"
-                  >{session.runs}
-                  {session.runs === 1 ? 'run' : 'runs'} · opened {formatTime(
-                    session.opened_at,
-                  )}</span
-                >
+                {#if busy.has(session.session_id)}<span class="state working">
+                    Working now
+                  </span>{:else if session.closed_at}<span class="state">Closed</span>{:else}<span
+                    class="state"
+                  >
+                    Open
+                  </span>{/if}
+                <span class="muted">
+                  {session.runs}
+                  {session.runs === 1 ? 'run' : 'runs'} · opened {formatTime(session.opened_at)}
+                </span>
               </li>{/each}
           </ul>
           {#if listed.length > SESSIONS}<button
               type="button"
               class="link-button"
               onclick={() => (everySession = !everySession)}
-              >{everySession ? 'Show fewer' : `Show all ${listed.length}`}</button
-            >{/if}
+            >
+              {everySession ? 'Show fewer' : `Show all ${listed.length}`}
+            </button>{/if}
         {/await}
       {/if}
     </section>
@@ -181,14 +185,14 @@
               .filter((item) => !item.deleted)
               .sort((a, b) => b.created_at.localeCompare(a.created_at))
               .slice(0, SHOWN) as found (found.document_id)}<li>
-                <a href={documentHref(projectId, found.document_id)}
-                  >{visible(found.title || found.name)}</a
-                >
-                <span class="muted"
-                  >{found.scope === 'project'
+                <a href={documentHref(projectId, found.document_id)}>
+                  {visible(found.title || found.name)}
+                </a>
+                <span class="muted">
+                  {found.scope === 'project'
                     ? 'Project'
-                    : `Session ${visible(found.session_id ?? '')}`} · revision {found.head}</span
-                >
+                    : `Session ${visible(found.session_id ?? '')}`} · revision {found.head}
+                </span>
               </li>{/each}
           </ul>
         {/if}

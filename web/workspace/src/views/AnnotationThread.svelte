@@ -109,8 +109,10 @@
   {#if show && thread.status === 'open' && (thread.attachment.status === 'current' || thread.attachment.status === 'moved')}<button
       type="button"
       class="link-button"
-      onclick={show}>Show in the text</button
-    >{/if}
+      onclick={show}
+    >
+      Show in the text
+    </button>{/if}
   <!-- What the thread is on, first: its words or its formula, as the text has them. -->
   {#if thread.anchor.kind !== 'block' && thread.anchor.quote}<blockquote
       class="anchor-quote thread-quote"
@@ -118,15 +120,13 @@
       {visible(thread.anchor.quote)}
     </blockquote>{/if}
   <details open={thread.attachment.status === 'stale' || thread.attachment.status === 'orphaned'}>
-    <summary
-      >Anchor and original context{thread.anchor.quote_truncated
-        ? ' (bounded excerpt)'
-        : ''}</summary
-    >
+    <summary>
+      Anchor and original context{thread.anchor.quote_truncated ? ' (bounded excerpt)' : ''}
+    </summary>
     <p class="muted">
-      Anchored to <a href={documentHref(projectId, documentId, thread.anchor.revision)}
-        >revision {thread.anchor.revision}</a
-      >; thread revision {thread.revision}. {describeAuthor(thread.opener)}
+      Anchored to <a href={documentHref(projectId, documentId, thread.anchor.revision)}>
+        revision {thread.anchor.revision}
+      </a>; thread revision {thread.revision}. {describeAuthor(thread.opener)}
     </p>
     <p class="muted">
       Thread history uses the displayed document's macro context for diagnostic rendering. Immutable
@@ -140,8 +140,10 @@
   </details>
   {#if earlier.available(thread.entries_before !== null)}<button
       disabled={busy}
-      onclick={() => earlier.read()}>Load earlier thread entries</button
-    >{/if}
+      onclick={() => earlier.read()}
+    >
+      Load earlier thread entries
+    </button>{/if}
   <!-- Each failure shows beside its own control, so a newer one is never hidden. -->
   {#if read.error}<ErrorMessage error={read.error} />{/if}
   {#each threadEntries(earlier.entries(), thread.entries) as entry (entry.entry_id)}
@@ -166,11 +168,11 @@
         {/if}
         {#if entry.body_source.revision !== undefined}
           <details>
-            <summary
-              >Current body revision {entry.body_source.revision} · {entry.body_source.author
+            <summary>
+              Current body revision {entry.body_source.revision} · {entry.body_source.author
                 ? describeAuthor(entry.body_source.author)
-                : 'legacy ownership unknown'}</summary
-            ><Markdown source={entry.body_source.body ?? ''} {macros} /><HiddenBanner
+                : 'legacy ownership unknown'}
+            </summary><Markdown source={entry.body_source.body ?? ''} {macros} /><HiddenBanner
               text={entry.body_source.body ?? ''}
               links
             />
@@ -190,9 +192,9 @@
             .payload.body_revision}.
         </p>{/if}
       {#if entry.payload.revision}<p>
-          Made <a href={documentHref(projectId, documentId, entry.payload.revision)}
-            >revision {entry.payload.revision}</a
-          >; changed blocks: {(entry.payload.changed_blocks ?? []).join(', ') || 'none'}. Outside
+          Made <a href={documentHref(projectId, documentId, entry.payload.revision)}>
+            revision {entry.payload.revision}
+          </a>; changed blocks: {(entry.payload.changed_blocks ?? []).join(', ') || 'none'}. Outside
           the anchor (including changes whose scope cannot be proved): {(
             entry.payload.outside_anchor ?? []
           ).join(', ') || 'none'}.
@@ -214,43 +216,48 @@
           ? 'held for you: send it again or discard it in the session’s chat'
           : `${request.state}${request.delivered_run ? ` in ${request.delivered_run}` : ''}`}.
     </p>{/each}
-  <button disabled={busy} onclick={() => mutate(thread.status === 'open' ? 'resolve' : 'reopen')}
-    >{thread.status === 'open' ? 'Resolve thread' : 'Reopen thread'}</button
-  >
+  <button disabled={busy} onclick={() => mutate(thread.status === 'open' ? 'resolve' : 'reopen')}>
+    {thread.status === 'open' ? 'Resolve thread' : 'Reopen thread'}
+  </button>
   <details>
     <summary>Reply{thread.opener.kind === 'user' ? ' or edit your opening comment' : ''}</summary>
     <fieldset disabled={busy}>
-      <label
-        >Action <select bind:value={draft.mode}
-          ><option value="reply">Reply</option>{#if thread.opener.kind === 'user'}<option
-              value="edit">Append an edit to your opening comment</option
-            >{/if}</select
-        ></label
-      >
+      <label>
+        Action <select bind:value={draft.mode}>
+          <option value="reply">Reply</option>{#if thread.opener.kind === 'user'}<option
+              value="edit"
+            >
+              Append an edit to your opening comment
+            </option>{/if}
+        </select>
+      </label>
       <p>
         Based on thread revision {draft.expected}. {#if draft.expected !== thread.revision}<button
-            onclick={() => (draft.expected = thread.revision)}>Use current thread revision</button
-          > Your draft is retained.{/if}
+            onclick={() => (draft.expected = thread.revision)}
+          >
+            Use current thread revision
+          </button> Your draft is retained.{/if}
       </p>
-      <label
-        >Reply Markdown<textarea
+      <label>
+        Reply Markdown<textarea
           aria-label={`Reply ${thread.thread_id}`}
           bind:value={draft.body}
           maxlength="8192"
-          rows="4"></textarea></label
-      >
+          rows="4"></textarea>
+      </label>
       <HiddenBanner text={draft.body} />
-      <label
-        >Address to main agent <select bind:value={draft.session}
-          ><option value="">No work request</option
-          >{#each sessions as item (item.session_id)}<option value={item.session_id}
-              >{item.session_id}</option
-            >{/each}</select
-        ></label
-      >
-      <button disabled={!draft.body.trim()} onclick={() => mutate(draft.mode)}
-        >Post {draft.mode}</button
-      ><button onclick={discard}>Discard reply draft</button>
+      <label>
+        Address to main agent <select bind:value={draft.session}>
+          <option value="">No work request</option>{#each sessions as item (item.session_id)}<option
+              value={item.session_id}
+            >
+              {item.session_id}
+            </option>{/each}
+        </select>
+      </label>
+      <button disabled={!draft.body.trim()} onclick={() => mutate(draft.mode)}>
+        Post {draft.mode}
+      </button><button onclick={discard}>Discard reply draft</button>
     </fieldset>
   </details>
   {#if !persisted}<p role="alert">

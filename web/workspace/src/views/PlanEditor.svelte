@@ -107,44 +107,45 @@
   >
     <fieldset disabled={disabled || reviewing}>
       {#each fields as field (field.key)}
-        <label
-          >{field.label}<textarea
+        <label>
+          {field.label}<textarea
             rows={field.max === 128 ? 2 : 3}
             maxlength={field.max * 2}
             value={field.value}
-            oninput={(event) => editor?.edit(field.key, event.currentTarget.value)}
-          ></textarea></label
-        >
+            oninput={(event) => editor?.edit(field.key, event.currentTarget.value)}></textarea>
+        </label>
         <HiddenBanner text={field.value} />
       {/each}
-      <label
-        >Reason for the change<textarea
+      <label>
+        Reason for the change<textarea
           rows="2"
           maxlength="8192"
           value={draft?.reason ?? 'User plan edit'}
-          oninput={(event) => editor?.reason(event.currentTarget.value)}></textarea></label
-      >
+          oninput={(event) => editor?.reason(event.currentTarget.value)}></textarea>
+      </label>
     </fieldset>
     <div class="actions">
-      <button type="submit" disabled={!view?.eligible || view.busy || reviewing}
-        >{view?.busy
+      <button type="submit" disabled={!view?.eligible || view.busy || reviewing}>
+        {view?.busy
           ? 'Saving…'
           : uncertain
             ? 'Retry exact save'
             : review
               ? 'Review and save plan text…'
-              : 'Save plan text'}</button
-      >
+              : 'Save plan text'}
+      </button>
       {#if changed && !uncertain}
-        <button type="button" {disabled} onclick={() => editor?.adopt()}
-          >Keep draft; use current version</button
-        >
+        <button type="button" {disabled} onclick={() => editor?.adopt()}>
+          Keep draft; use current version
+        </button>
       {/if}
       {#if !uncertain}<button
           type="button"
           disabled={disabled || !!draft?.retained}
-          onclick={() => editor?.loadCurrent()}>Load current; retain draft</button
-        >{/if}
+          onclick={() => editor?.loadCurrent()}
+        >
+          Load current; retain draft
+        </button>{/if}
     </div>
   </form>
   {#if reviewing}
@@ -169,8 +170,9 @@
       type="button"
       disabled={!view?.eligible || view.busy || !view.canContinue}
       onclick={() => editor?.continueCurrent()}
-      >Continue from current; keep earlier save unresolved</button
     >
+      Continue from current; keep earlier save unresolved
+    </button>
     {#if !view?.canContinue}<p class="muted">
         A fresh current observation is required. Only one earlier unresolved save can be retained.
       </p>{/if}
@@ -178,12 +180,12 @@
   {#if draft?.retained}
     <details>
       <summary>Retained draft from version {draft.retained.base.version}</summary>
-      {#each textFields(draft.retained.body) as field (field.key)}<label
-          >{field.label}<textarea readonly rows="2" value={field.value}></textarea></label
-        >{/each}
-      <label
-        >Earlier reason<textarea readonly rows="2" value={draft.retained.reason}></textarea></label
-      >
+      {#each textFields(draft.retained.body) as field (field.key)}<label>
+          {field.label}<textarea readonly rows="2" value={field.value}></textarea>
+        </label>{/each}
+      <label>
+        Earlier reason<textarea readonly rows="2" value={draft.retained.reason}></textarea>
+      </label>
     </details>
   {/if}
   {#if draft?.unresolved}
@@ -194,13 +196,12 @@
         Based on version {draft.unresolved.base.version}. Save reference:
         <code>{draft.unresolved.operation_id}</code>
       </p>
-      {#each textFields(draft.unresolved.body) as field (field.key)}<label
-          >{field.label}<textarea readonly rows="2" value={field.value}></textarea></label
-        >{/each}
-      <label
-        >Earlier reason<textarea readonly rows="2" value={draft.unresolved.reason}
-        ></textarea></label
-      >
+      {#each textFields(draft.unresolved.body) as field (field.key)}<label>
+          {field.label}<textarea readonly rows="2" value={field.value}></textarea>
+        </label>{/each}
+      <label>
+        Earlier reason<textarea readonly rows="2" value={draft.unresolved.reason}></textarea>
+      </label>
     </details>
   {/if}
 </details>

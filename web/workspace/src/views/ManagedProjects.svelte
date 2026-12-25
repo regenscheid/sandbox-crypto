@@ -35,10 +35,10 @@
         <th scope="col">Project</th>
         <th scope="col">Connectors</th>
         {#each servers as server (server.name)}
-          <th scope="col"
-            ><code>{visible(server.name)}</code>{#if server.meta.status === 'disabled'}
-              <span class="muted">(disabled)</span>{/if}</th
-          >
+          <th scope="col">
+            <code>{visible(server.name)}</code>{#if server.meta.status === 'disabled'}
+              <span class="muted">(disabled)</span>{/if}
+          </th>
         {/each}
       </tr>
     </thead>
@@ -48,12 +48,13 @@
         {@const projectBlock = blocked ?? fileBlock(project.connector_project)}
         <tr>
           <th scope="row">
-            {#if project.known}<a href={mcpHref(project.project)}>{visible(project.project)}</a
-              >{:else}{visible(project.project)}
+            {#if project.known}<a href={mcpHref(project.project)}>
+                {visible(project.project)}
+              </a>{:else}{visible(project.project)}
               <span class="problem">not a project of this deployment</span>{/if}
-            {#if project.connector}<span class="muted"
-                >· connector {project.connector.connected ? 'connected' : 'down'}</span
-              >{/if}
+            {#if project.connector}<span class="muted">
+                · connector {project.connector.connected ? 'connected' : 'down'}
+              </span>{/if}
           </th>
           <td>
             {#if on}

@@ -43,31 +43,36 @@
     href={contentHref}
     download={view.path.split('/').pop()}
     title={`Download ${visible(view.path)}, ${revisionText(view)}`}
-    ><svg
+  >
+    <svg
       width="13"
       height="13"
       viewBox="0 0 16 16"
       fill="none"
       stroke="currentColor"
       stroke-width="1.5"
-      aria-hidden="true"><path d="M4 1.5h5.5L13 5v9.5H4z M9.5 1.5V5H13"></path></svg
-    ><bdi>{label}</bdi></a
-  >{/snippet}
+      aria-hidden="true"
+    >
+      <path d="M4 1.5h5.5L13 5v9.5H4z M9.5 1.5V5H13"></path>
+    </svg><bdi>{label}</bdi>
+  </a>{/snippet}
 
 <!-- A plain file link sits in its sentence with nothing around it: no space before what follows. -->
 {#if inline && !view.latest && !failed}<span
     class="figure-reference inline"
     role="figure"
-    aria-label={label}>{@render fileLink()}</span
-  >{:else}
+    aria-label={label}
+  >
+    {@render fileLink()}
+  </span>{:else}
   <span class="figure-reference" class:inline role="figure" aria-label={label}>
     {#if view.shown === 'broken'}
       <span class="problem">Not drawn: <bdi>{visible(view.path)}</bdi> ({view.reason}).</span>
     {:else if !drawing}
       <code>![{label}]({visible(view.path)})</code>
-      <button type="button" aria-expanded="false" onclick={() => (drawing = true)}
-        >Draw this figure</button
-      >
+      <button type="button" aria-expanded="false" onclick={() => (drawing = true)}>
+        Draw this figure
+      </button>
     {:else if view.shown === 'image'}
       <FigureImage
         {projectId}
@@ -106,8 +111,10 @@
               } finally {
                 moving = false;
               }
-            }}>Move the pin to r{view.latest}</button
+            }}
           >
+            Move the pin to r{view.latest}
+          </button>
         {/if}
         {#if failed}<span class="problem">The pin was not moved: {failed}</span>{/if}
       </span>

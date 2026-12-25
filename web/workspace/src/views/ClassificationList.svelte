@@ -37,16 +37,16 @@
     {#each found as item (item.server)}
       <button type="button" class="classification-row" onclick={() => onopen(item.server)}>
         <strong>{visible(item.server)}</strong>
-        <span
-          >{item.source.kind === 'catalog'
+        <span>
+          {item.source.kind === 'catalog'
             ? 'Checked-in file'
-            : `Project revision ${item.source.revision?.slice(0, 12) ?? ''}`}</span
-        >
+            : `Project revision ${item.source.revision?.slice(0, 12) ?? ''}`}
+        </span>
         <span class="muted">{when(item)}</span>
         <span>{item.tools.length} tools</span>
-        {#if item.drift}<span class="pill warn"
-            >{item.drift.held ? 'Drift · calls held' : 'Drift'}</span
-          >{:else}<span class="pill ok">No drift</span>{/if}
+        {#if item.drift}<span class="pill warn">
+            {item.drift.held ? 'Drift · calls held' : 'Drift'}
+          </span>{:else}<span class="pill ok">No drift</span>{/if}
       </button>
     {:else}<p class="muted">No configured service has a classification here.</p>{/each}
   {/if}

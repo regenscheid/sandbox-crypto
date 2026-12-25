@@ -36,11 +36,11 @@
     {#if tag}<span class="job-tag" title="Job sandbox: profile and phase">{tag}</span>{/if}
     <strong>{job.purpose}</strong>
     <span class="job-state">{job.state}</span>
-    <span class="muted"
-      >{jobElapsed(job.elapsed_seconds)}{#if job.attempts.length}, {jobElapsed(
+    <span class="muted">
+      {jobElapsed(job.elapsed_seconds)}{#if job.attempts.length}, {jobElapsed(
           job.elapsed_total_seconds,
-        )} in all attempts{/if}</span
-    >
+        )} in all attempts{/if}
+    </span>
     {#if !finishedStates.has(job.state) && oncancel}
       <button disabled={cancelling} onclick={oncancel}>
         {cancelling ? 'Cancelling…' : 'Cancel job'}
@@ -128,9 +128,9 @@
               Found by the next attempt: {#each attempt.survived as file, i}{#if i > 0},
                 {/if}<code>{file.path}</code>{/each}{attempt.survived_truncated ? ', …' : ''}
             {:else}
-              <span class="muted"
-                >The next attempt found no file changed since this one was queued.</span
-              >
+              <span class="muted">
+                The next attempt found no file changed since this one was queued.
+              </span>
             {/if}
           </li>
         {/each}

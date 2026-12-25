@@ -123,16 +123,20 @@
           ? 'ok'
           : latest.state === 'failed'
             ? 'failed'
-            : 'warn'}">{latest.state.replaceAll('_', ' ')}</span
-      >{/if}
+            : 'warn'}"
+      >
+        {latest.state.replaceAll('_', ' ')}
+      </span>{/if}
     {#if label}<span class="pill info">file {visible(label)}</span>{/if}
   </header>
   <dl class="facts">
     <dt>From</dt>
     <dd>
       {source.kind === 'git' ? 'git' : 'an archive'}
-      <code title={visible(source.origin)}>{visible(source.host ?? source.origin)}</code
-      >{#if source.path}, directory <code>{visible(source.path)}</code>{/if}{#if source.ref}, ref
+      <code title={visible(source.origin)}>
+        {visible(source.host ?? source.origin)}
+      </code>{#if source.path}, directory <code>{visible(source.path)}</code>{/if}{#if source.ref},
+        ref
         <code>{visible(source.ref)}</code>{/if}
     </dd>
     <dt>Model pass</dt>
@@ -141,8 +145,8 @@
     <dd>
       {latest ? fetchLine(latest, source.host, overview.source_schemes) : 'Never fetched.'}
       {#if latest && passLine(latest.detail)}<span class="muted">
-          {passLine(latest.detail)}.</span
-        >{/if}
+          {passLine(latest.detail)}.
+        </span>{/if}
     </dd>
     {#if signed.length}
       <dt>Signature</dt>
@@ -156,15 +160,16 @@
       {#if revision}
         <code>{(revision.commit ?? revision.archive_sha256 ?? '').slice(0, 12)}</code>, {revision.skills}
         skills, {formatTime(revision.created)} · {licenseLine(revision.license)}
-        <span class="muted"
-          >· from <code>{visible(revision.origin)}</code>{#if revision.ref}
-            at <code>{visible(revision.ref)}</code>{/if}</span
-        >
+        <span class="muted">
+          · from <code>{visible(revision.origin)}</code>{#if revision.ref}
+            at <code>{visible(revision.ref)}</code>{/if}
+        </span>
         {#if revision.other_origin}<span
             class="pill warn"
             title="Fetched from another origin than the source's now: before its origin changed, or imported under its name from elsewhere"
-            >another origin</span
-          >{/if}
+          >
+            another origin
+          </span>{/if}
       {:else}None yet: a project can pin it once it is fetched.{/if}
     </dd>
     <dt>Pinned in</dt>
@@ -196,11 +201,9 @@
     </dd>
   </dl>
   {#if revision}
-    <button type="button" class="link-button" onclick={() => void showReport()}
-      >{report
-        ? 'Hide the fetched revision’s report'
-        : 'Show the fetched revision’s report'}</button
-    >
+    <button type="button" class="link-button" onclick={() => void showReport()}>
+      {report ? 'Hide the fetched revision’s report' : 'Show the fetched revision’s report'}
+    </button>
   {/if}
   {#if reportError}<ErrorMessage error={reportError} />{/if}
   {#if report && shown}
@@ -236,16 +239,20 @@
           type="button"
           disabled={busy || blocked !== null}
           title={blocked ?? undefined}
-          onclick={() => void fetchIt(true)}>Cancel fetch</button
+          onclick={() => void fetchIt(true)}
         >
+          Cancel fetch
+        </button>
       {:else}
         <button
           type="button"
           class="primary-button"
           disabled={busy || blocked !== null}
           title={blocked ?? 'Fetch its ref now; a fetch never moves a pin'}
-          onclick={() => void fetchIt(false)}>{busy ? 'Asking…' : 'Fetch'}</button
+          onclick={() => void fetchIt(false)}
         >
+          {busy ? 'Asking…' : 'Fetch'}
+        </button>
       {/if}
     {/if}
     {#if source.revisions.length}
@@ -256,25 +263,28 @@
         title={blocked}
       >
         <h4>Pin {visible(source.name)} in a project</h4>
-        <label
-          >Project <select
+        <label>
+          Project <select
             value={pinProject}
             onchange={(event) => (pinProject = event.currentTarget.value)}
-            ><option value="" disabled>Choose a project</option
-            >{#each projects as item (item.project)}<option value={item.project}
-                >{visible(item.project)}</option
-              >{/each}</select
-          ></label
-        >
-        <label
-          >Revision <select
+          >
+            <option value="" disabled>
+              Choose a project
+            </option>{#each projects as item (item.project)}<option value={item.project}>
+                {visible(item.project)}
+              </option>{/each}
+          </select>
+        </label>
+        <label>
+          Revision <select
             value={chosen?.import_id ?? ''}
             onchange={(event) => (pinRevision = Number(event.currentTarget.value))}
-            >{#each source.revisions as item (item.import_id)}<option value={item.import_id}
-                >{revisionLine(item)}</option
-              >{/each}</select
-          ></label
-        >
+          >
+            {#each source.revisions as item (item.import_id)}<option value={item.import_id}>
+                {revisionLine(item)}
+              </option>{/each}
+          </select>
+        </label>
         {#if chosen}<p class="muted">{licenseLine(chosen.license)}</p>
           {#if chosen.other_origin}<p class="problem">
               This revision was fetched from another origin than the source's now, {visible(
@@ -291,8 +301,10 @@
             type="button"
             class="primary-button"
             disabled={pinBusy || !pinProject || chosen === null}
-            onclick={() => void pinIt()}>{pinBusy ? 'Pinning…' : 'Pin'}</button
+            onclick={() => void pinIt()}
           >
+            {pinBusy ? 'Pinning…' : 'Pin'}
+          </button>
           <button type="button" disabled={pinBusy} onclick={() => (pinning = false)}>Cancel</button>
         </div>
       </Popover>

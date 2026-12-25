@@ -47,33 +47,36 @@
   {#await loading}<p>Loading the file settings…</p>{:then}
     <fieldset>
       <legend>Record</legend>
-      <label
-        ><input type="radio" bind:group={form.recording} value="all" /> every file a call writes, except
-        the patterns below</label
-      >
-      <label
-        ><input type="radio" bind:group={form.recording} value="results" /> results only: published files
-        and delegated runs' declared results</label
-      >
+      <label>
+        <input type="radio" bind:group={form.recording} value="all" /> every file a call writes, except
+        the patterns below
+      </label>
+      <label>
+        <input type="radio" bind:group={form.recording} value="results" /> results only: published files
+        and delegated runs' declared results
+      </label>
     </fieldset>
-    <label
-      >Ignore patterns, one a line, as in <code>.gitignore</code><textarea
+    <label>
+      Ignore patterns, one a line, as in <code>.gitignore</code><textarea
         aria-label="Ignore patterns"
         rows="8"
-        bind:value={form.text}></textarea></label
-    >
+        bind:value={form.text}></textarea>
+    </label>
     {#if problem}<p role="alert">{problem}</p>{/if}
-    <button type="button" onclick={() => (form.text = patternsText(defaults))}
-      >Use the defaults</button
-    >
+    <button type="button" onclick={() => (form.text = patternsText(defaults))}>
+      Use the defaults
+    </button>
     <p>Based on revision {form.expected}. Current revision {form.head}.</p>
     {#if form.expected !== form.head}<button
         type="button"
-        onclick={() => (form.expected = form.head)}>Use the current revision</button
+        onclick={() => (form.expected = form.head)}
       >
+        Use the current revision
+      </button>
       <p>Your settings are kept; review them before saving.</p>{/if}
-    <button disabled={saving.busy || problem !== null} onclick={save}>Save the file settings</button
-    >
+    <button disabled={saving.busy || problem !== null} onclick={save}>
+      Save the file settings
+    </button>
     {#if form.status}<p role="status">{form.status}</p>{/if}
   {:catch caught}<ErrorMessage error={caught} />{/await}
   {#if saving.error}<ErrorMessage error={saving.error} />{/if}

@@ -43,9 +43,9 @@
 {#if defined}
   <p role="status">
     You defined
-    {#if CATEGORY_NAME.test(defined.category)}<a href={categoryHref(projectId, defined.category)}
-        >{defined.category}</a
-      >{:else}{defined.category}{/if}, r{defined.revision}{defined.replayed
+    {#if CATEGORY_NAME.test(defined.category)}<a href={categoryHref(projectId, defined.category)}>
+        {defined.category}
+      </a>{:else}{defined.category}{/if}, r{defined.revision}{defined.replayed
       ? ' (already saved: the server replayed its answer)'
       : ''}.
   </p>
@@ -59,9 +59,9 @@
 <ul>
   {#each categories.items as item (item.category)}
     <li>
-      {#if CATEGORY_NAME.test(item.category)}<a href={categoryHref(projectId, item.category)}
-          >{item.category}</a
-        >{:else}{item.category}{/if}: {item.target}; {item.kind}
+      {#if CATEGORY_NAME.test(item.category)}<a href={categoryHref(projectId, item.category)}>
+          {item.category}
+        </a>{:else}{item.category}{/if}: {item.target}; {item.kind}
       <span class="muted">(r{item.revision} by {writerText(item.author)})</span>
     </li>
   {/each}

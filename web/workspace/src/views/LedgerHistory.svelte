@@ -117,16 +117,18 @@
   type="button"
   disabled={pages.loading || !history.available()}
   onclick={() => history.read()}
-  >{history.started ? 'Load earlier revisions' : 'Read its revisions'}</button
 >
+  {history.started ? 'Load earlier revisions' : 'Read its revisions'}
+</button>
 {#if revisions.length}
   <ul class="history">
     {#each revisions as revision (revision.revision)}
       <li>
         {#if revision.revision === shown}<strong>Revision {revision.revision}</strong> (shown){:else}<a
             href={ledgerEntryHref(projectId, handle, revision.revision)}
-            >Revision {revision.revision}</a
-          >{/if}: {statusText(revision.status)}{revision.statement_changed
+          >
+            Revision {revision.revision}
+          </a>{/if}: {statusText(revision.status)}{revision.statement_changed
           ? ', statement changed'
           : ''}. {revision.title}
         <p class="muted">
@@ -165,15 +167,14 @@
   {#if cleared.length >= LISTED}
     <p class="muted">The latest {cleared.length} cleared flags are listed; earlier ones are not.</p>
   {/if}
-  <label class="reason"
-    >Reason for reopening (required)
-    <textarea bind:value={reason} maxlength={MAX_REASON} rows="3" disabled={saving.busy}
-    ></textarea></label
-  >
+  <label class="reason">
+    Reason for reopening (required)
+    <textarea bind:value={reason} maxlength={MAX_REASON} rows="3" disabled={saving.busy}></textarea>
+  </label>
   <p>
-    <button type="button" disabled={saving.busy || chosen.length === 0} onclick={reopen}
-      >Reopen the {chosen.length} selected</button
-    >
+    <button type="button" disabled={saving.busy || chosen.length === 0} onclick={reopen}>
+      Reopen the {chosen.length} selected
+    </button>
   </p>
   {#if problem}<p class="problem" role="alert">{problem}</p>{/if}
   {#if saving.error}<ErrorMessage error={saving.error} />{/if}

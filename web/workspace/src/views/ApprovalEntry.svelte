@@ -35,9 +35,9 @@
     <span class="eyebrow">The policy entry the project's next policy revision needs</span>
     <div class="copyable">
       <pre>{visible(yaml)}</pre>
-      <button type="button" onclick={() => void copy('entry', yaml)}
-        >{copied === 'entry' ? 'Copied' : 'Copy'}</button
-      >
+      <button type="button" onclick={() => void copy('entry', yaml)}>
+        {copied === 'entry' ? 'Copied' : 'Copy'}
+      </button>
     </div>
     {#if compared}<p class="muted">
         Compared with the policy revision in force, <code>{visible(compared)}</code>.
@@ -47,9 +47,9 @@
     <span class="eyebrow">The operator's command</span>
     <div class="copyable">
       <pre>{visible(command)}</pre>
-      <button type="button" onclick={() => void copy('command', command)}
-        >{copied === 'command' ? 'Copied' : 'Copy'}</button
-      >
+      <button type="button" onclick={() => void copy('command', command)}>
+        {copied === 'command' ? 'Copied' : 'Copy'}
+      </button>
     </div>
   {:else if yaml}
     <p class="muted">

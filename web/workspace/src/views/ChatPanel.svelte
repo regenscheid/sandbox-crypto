@@ -685,12 +685,14 @@
     <div bind:this={content}>
       {#if chat}
         {#if chat.earlier > 0 || readingEarlier}
-          <button type="button" class="show-earlier" onclick={showEarlier}
-            >{#if readingEarlier}Reading earlier messages…{:else}Show earlier messages<span
+          <button type="button" class="show-earlier" onclick={showEarlier}>
+            {#if readingEarlier}Reading earlier messages…{:else}Show earlier messages<span
                 class="muted"
-                >&nbsp;· {chat.earlier} {chat.earlier === 1 ? 'exchange' : 'exchanges'}</span
-              >{/if}</button
-          >
+              >
+                &nbsp;· {chat.earlier}
+                {chat.earlier === 1 ? 'exchange' : 'exchanges'}
+              </span>{/if}
+          </button>
         {/if}
         {#if chat.runs.length === 0 && waiting.length === 0}
           <div class="chat-welcome">
@@ -785,8 +787,8 @@
           {matches}
           choose={(index) => complete(index)}
         />
-        <label
-          ><span class="sr-only">Message to the main agent</span><textarea
+        <label>
+          <span class="sr-only">Message to the main agent</span><textarea
             aria-label="Message to the main agent"
             aria-autocomplete="list"
             aria-controls={completion.trigger ? listbox : undefined}
@@ -811,8 +813,8 @@
                 void send();
               }
             }}
-            rows="2"></textarea></label
-        >
+            rows="2"></textarea>
+        </label>
         <div class="composer-bar">
           <div class="model-picker">
             <button
@@ -822,8 +824,10 @@
               aria-haspopup="menu"
               aria-expanded={attachMenu}
               disabled={sending.busy}
-              onclick={() => (attachMenu = !attachMenu)}><Icon name="plus" size={18} /></button
+              onclick={() => (attachMenu = !attachMenu)}
             >
+              <Icon name="plus" size={18} />
+            </button>
             {#if attachMenu}<div class="model-popover attach-menu" role="menu">
                 <button
                   type="button"
@@ -832,16 +836,20 @@
                   onclick={() => {
                     attachMenu = false;
                     attach?.pick();
-                  }}>Upload files…</button
-                ><button
+                  }}
+                >
+                  Upload files…
+                </button><button
                   type="button"
                   role="menuitem"
                   class="model-option"
                   onclick={() => {
                     attachMenu = false;
                     attach?.stored();
-                  }}>Attach a stored file</button
+                  }}
                 >
+                  Attach a stored file
+                </button>
                 <div class="composer-note">Or drop files on the box · up to 100 MiB each</div>
               </div>{/if}
           </div>
@@ -853,11 +861,12 @@
             disabled={cannotSend}
             title="Send (Ctrl / ⌘ + Enter)"
             onclick={send}
-            >{#if sending.busy}Sending…{:else if next}Send as the answer{:else}<Icon
+          >
+            {#if sending.busy}Sending…{:else if next}Send as the answer{:else}<Icon
                 name="send"
                 size={16}
-              /><span class="sr-only">Send message</span>{/if}</button
-          >
+              /><span class="sr-only">Send message</span>{/if}
+          </button>
         </div>
       </div>
       <HiddenBanner text={draft.text} />

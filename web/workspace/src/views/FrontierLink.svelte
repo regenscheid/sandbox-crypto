@@ -23,8 +23,10 @@
 </script>
 
 {#snippet entry(handle: string)}{#if ENTRY_NAME.test(handle)}<a
-      href={ledgerEntryHref(projectId, handle)}>{handle}</a
-    >{:else}{handle}{/if}{/snippet}
+      href={ledgerEntryHref(projectId, handle)}
+    >
+      {handle}
+    </a>{:else}{handle}{/if}{/snippet}
 
 <li>
   {@render entry(link.handle)} dominates {@render entry(link.target)} by a link: {link.reason ||

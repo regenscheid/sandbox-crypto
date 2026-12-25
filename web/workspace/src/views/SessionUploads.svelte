@@ -66,13 +66,15 @@
 <PollStatus phase={view.phase} hasData={view.data !== null} what="Uploaded files" />
 <ul class="upload-list">
   {#each files as file (file.upload_id)}<li>
-      <a href={uploadsApi.download(file)} download>{file.filename}</a><small
-        >{formatFileSize(file.size)} · Original</small
-      >
+      <a href={uploadsApi.download(file)} download>{file.filename}</a><small>
+        {formatFileSize(file.size)} · Original
+      </small>
       {#if /\.(md|markdown|txt|tex)$/i.test(file.filename) && file.size <= 1024 * 1024}<button
           disabled={busy}
-          onclick={() => edit(file)}>Open as document</button
-        >{/if}
+          onclick={() => edit(file)}
+        >
+          Open as document
+        </button>{/if}
     </li>{:else}{#if view.data}<li class="muted">
         {query.trim()
           ? 'No loaded uploads match this search.'
@@ -87,6 +89,8 @@
       earlier = [...earlier, ...view.data!.uploads];
       after = view.data!.next_after!;
       view = initialPoll();
-    }}>More uploads</button
-  >{/if}
+    }}
+  >
+    More uploads
+  </button>{/if}
 {#if error}<ErrorMessage {error} />{/if}

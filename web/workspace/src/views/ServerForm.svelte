@@ -201,34 +201,37 @@
   <form id={`${id}-server`} bind:this={form} onsubmit={submit} autocomplete="off">
     <h4>{adding ? 'Add a server' : `Change ${server?.name}`}</h4>
     {#if adding}
-      <label
-        >Name <input
+      <label>
+        Name <input
           bind:value={name}
           required
           maxlength="56"
           pattern="[a-z0-9]([a-z0-9\-]*[a-z0-9])?"
           title="Lower-case letters, digits and '-', as a policy names a server"
           disabled={stored}
-        /></label
-      >
+        />
+      </label>
     {/if}
-    <label
-      >URL <input
+    <label>
+      URL <input
         type="url"
         bind:value={url}
         placeholder="https://… (empty: each project's policy declares it)"
         disabled={stored}
-      /></label
-    >
+      />
+    </label>
     <label>MCP revision <input bind:value={revision} required disabled={stored} /></label>
-    <label
-      >Authentication <select bind:value={auth} disabled={stored}
-        ><option value="headers">Headers (such as Cloudflare Access's)</option><option
-          value="bearer">An API key or token in one header</option
-        ><option value="oauth">OAuth, by signing in</option><option value="none">None</option
-        ></select
-      ></label
-    >
+    <label>
+      Authentication <select bind:value={auth} disabled={stored}>
+        <option value="headers">Headers (such as Cloudflare Access's)</option><option
+          value="bearer"
+        >
+          An API key or token in one header
+        </option><option value="oauth">OAuth, by signing in</option><option value="none">
+          None
+        </option>
+      </select>
+    </label>
     {#if auth === 'headers'}
       <fieldset>
         <legend>Headers, each with the provider key it takes</legend>
@@ -243,24 +246,27 @@
             {#if rows.length > 1}<button
                 type="button"
                 aria-label="Remove this header"
-                onclick={() => (rows = rows.filter((_, other) => other !== at))}>×</button
-              >{/if}
+                onclick={() => (rows = rows.filter((_, other) => other !== at))}
+              >
+                ×
+              </button>{/if}
           </div>
         {/each}
-        <button type="button" onclick={() => (rows = [...rows, { header: '', key: '' }])}
-          >Add a header</button
-        >
+        <button type="button" onclick={() => (rows = [...rows, { header: '', key: '' }])}>
+          Add a header
+        </button>
       </fieldset>
     {:else if auth === 'bearer'}
       <label>Header <input bind:value={header} required /></label>
-      <label>Provider key <input bind:value={bearerKey} required placeholder="NOTES_TOKEN" /></label
-      >
-      <label
-        >Scheme <input bind:value={scheme} placeholder="Bearer (empty: the value alone)" /></label
-      >
+      <label>
+        Provider key <input bind:value={bearerKey} required placeholder="NOTES_TOKEN" />
+      </label>
+      <label>
+        Scheme <input bind:value={scheme} placeholder="Bearer (empty: the value alone)" />
+      </label>
     {:else if auth === 'oauth'}
-      <label
-        >Scopes <input
+      <label>
+        Scopes <input
           bind:value={scopes}
           placeholder="space-separated; empty: as the server asks"
         />
@@ -273,18 +279,18 @@
       </p>
     {/if}
     <label>Purpose <textarea bind:value={about} maxlength="200" rows="2"></textarea></label>
-    <label class="check"
-      ><input type="checkbox" bind:checked={index} /> The tool index lists its tools one by one</label
-    >
+    <label class="check">
+      <input type="checkbox" bind:checked={index} /> The tool index lists its tools one by one
+    </label>
   </form>
   {#if withValues && keys.length}
     <fieldset class="values">
       <legend>Values, sealed in this browser and never shown again</legend>
       {#each keys as key (key)}
-        <label
-          >{key}
-          <SecretField bind:value={values[key]} onenter={() => form.requestSubmit()} /></label
-        >
+        <label>
+          {key}
+          <SecretField bind:value={values[key]} onenter={() => form.requestSubmit()} />
+        </label>
       {/each}
       <p class="muted">Leave them empty to set the credential later from the server's row.</p>
     </fieldset>
@@ -310,9 +316,9 @@
   {#if moved}<p class="problem" role="alert">
       {server?.name ?? 'The server'} changed since this form read it, and nothing was saved: another admin,
       the CLI or a file changed it.
-      <button type="button" class="link-button" onclick={reload}
-        >Reload the form with its current values</button
-      >
+      <button type="button" class="link-button" onclick={reload}>
+        Reload the form with its current values
+      </button>
     </p>{/if}
   {#if stored && failure}<p class="problem" role="alert">
       The server is stored; its credential was not set. Set it from its row.
@@ -320,8 +326,8 @@
   {#if failure instanceof SealingError}<p class="problem" role="alert">{failure.message}.</p>
   {:else if failure}<ErrorMessage error={failure} />{/if}
   <div class="buttons">
-    <button type="submit" form={`${id}-server`} class="primary-button" disabled={busy || moved}
-      >{busy
+    <button type="submit" form={`${id}-server`} class="primary-button" disabled={busy || moved}>
+      {busy
         ? 'Saving…'
         : doubted && suspect
           ? adding
@@ -329,8 +335,8 @@
             : 'Save anyway'
           : adding
             ? 'Add server'
-            : 'Save'}</button
-    >
+            : 'Save'}
+    </button>
     <button
       type="button"
       disabled={busy}
@@ -338,8 +344,10 @@
         empty();
         if (stored) done();
         else cancel();
-      }}>{stored ? 'Close' : 'Cancel'}</button
+      }}
     >
+      {stored ? 'Close' : 'Cancel'}
+    </button>
   </div>
 </div>
 

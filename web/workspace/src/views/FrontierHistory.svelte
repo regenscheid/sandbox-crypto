@@ -59,8 +59,8 @@
   {#if history.loading}<p class="muted">Loading…</p>{/if}
   {#if history.error}<ErrorMessage error={history.error} />{/if}
   {#if history.next !== null}
-    <button type="button" disabled={history.loading} onclick={() => list.more()}
-      >Older changes</button
-    >
+    <button type="button" disabled={history.loading} onclick={() => list.more()}>
+      Older changes
+    </button>
   {/if}
 {/if}
