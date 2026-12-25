@@ -28,9 +28,10 @@ and inserting each document of ``archive_docs`` again under its ``doc``: a saved
 ``text``, or for a message the ``Entry.searched`` of its row. ``search`` ranks the
 texts that hold every word of a query by BM25, those that also hold the whole query
 first; then those that hold the whole query inside longer words, newest first; and,
-when those are fewer than asked for, those that hold any of its words. ``coverage``
-says what a scope's indexes hold. The retrievals' own calls and results are kept but
-not indexed: they copy what the indexes cover.
+when those are fewer than asked for, those that hold any of its words. ``holding`` asks
+the trigram index alone for the texts that hold a substring, oldest first, unranked, and
+``held`` reads one. ``coverage`` says what a scope's indexes hold. The retrievals' own
+calls and results are kept but not indexed: they copy what the indexes cover.
 
 The session view reads the archive with ``messages`` and ``message``: an ``Archived``
 message is its ``entry`` as the run added it, with its ID, its position, its run, its
@@ -305,6 +306,23 @@ class Found:
     matched: dict[str, int]
     """How many texts of the scope each way of matching that ran found, up to
     ``COUNTED``: ``all_words``, ``whole_query`` and ``any_word``."""
+
+
+@dataclass(frozen=True)
+class Held:
+    """A text ``Archive.holding`` found, by its place: a message, or a file saved behind
+    one."""
+
+    doc: int
+    """The text's own number, which only grows: of two texts, the later was added later."""
+    message_id: str
+    session: str
+    position: int
+    run: str
+    kind: str
+    source: str | None
+    """A notice's source, or the tool a result answers."""
+    created: str
 
 
 @dataclass(frozen=True)
@@ -962,6 +980,71 @@ class Archive:
             hits = [_hit(db, doc, how, score, needles) for doc, how, score in ranked[:limit]]
         return Found(hits, matched)
 
+    def holding(
+        self,
+        project: str,
+        texts: Sequence[str],
+        *,
+        beside: Mapping[str, Sequence[str]] = {},
+        kinds: Sequence[str],
+        tools: Set[str] | None = None,
+        without: Set[str] = frozenset(),
+        limit: int = CANDIDATES,
+    ) -> list[Held]:
+        """The project's indexed texts that hold one of ``texts``, or both a key of
+        ``beside`` and one of its texts, each of at least 3 characters, in messages of
+        ``kinds``: the oldest first, at most ``limit`` of them and never more than
+        ``CANDIDATES``. Of tools' results, those of ``tools`` alone, when given, and none of
+        the tools ``without`` names. The trigram index finds a substring wherever it is, so
+        a text may hold it inside a longer one (``2023/148`` inside ``2023/1487``): ``held``
+        reads the text, which tells."""
+        wanted = [_phrase(text) for text in texts]
+        for other, those in beside.items():
+            wanted.append(f"({_phrase(other)} AND ({' OR '.join(map(_phrase, those))}))")
+        if not wanted:
+            raise ControlError(INVALID_REQUEST, "a substring search needs a text")
+        named = "SELECT value FROM json_each(?)"
+        among = f"m.source IN ({named}) AND " if tools is not None else ""
+        with self.control.read() as tx:
+            rows = tx.sql.execute(
+                "SELECT d.doc, d.message_id, m.session, m.position, m.run, m.kind, m.source, "
+                "m.created "
+                "FROM archive_trigrams "
+                + _JOINED.format("archive_trigrams")
+                + f"m.project = ? AND m.kind IN ({named}) AND (m.kind != 'tool_result' OR "
+                f"{among}coalesce(m.source, '') NOT IN ({named})) "
+                # The index's own order: a text that many hold ends the search early.
+                "ORDER BY archive_trigrams.rowid LIMIT ?",
+                (
+                    " OR ".join(wanted),
+                    project,
+                    json.dumps(list(kinds)),
+                    *((json.dumps(sorted(tools)),) if tools is not None else ()),
+                    json.dumps(sorted(without)),
+                    max(1, min(limit, CANDIDATES)),
+                ),
+            ).fetchall()
+        return [Held(*row) for row in rows]
+
+    def held(self, found: Held) -> Entry:
+        """A text ``holding`` found, as an entry: the message's content and calls, without
+        the model's payloads beside them, or the saved file's text as the content."""
+        with self.control.read() as tx:
+            role, content, calls = tx.sql.execute(
+                "SELECT m.role, CASE WHEN d.path IS NULL THEN m.content ELSE d.text END, "
+                "CASE WHEN d.path IS NULL THEN m.tool_calls END FROM archive_docs d "
+                "JOIN archive_messages m ON m.project = d.project "
+                "AND m.message_id = d.message_id WHERE d.doc = ?",
+                (found.doc,),
+            ).fetchone()
+        return Entry(
+            role,
+            found.kind,
+            content,
+            source=found.source,
+            tool_calls=tuple(json.loads(calls or "[]")),
+        )
+
     def coverage(
         self,
         project: str,
@@ -1058,6 +1141,14 @@ def _query(query: str) -> tuple[list[str], str | None, list[str]]:
     whole = " ".join(query.replace('"', " ").split())
     exact = f'"{whole}"' if len(whole) >= 3 else None
     return ['"' + term.replace('"', '""') + '"' for term in found], exact, [whole, *found]
+
+
+def _phrase(text: str) -> str:
+    """``text`` as an FTS5 string for the trigram index."""
+    text = " ".join(text.split())
+    if len(text) < 3:
+        raise ControlError(INVALID_REQUEST, "a substring search needs 3 characters")
+    return '"' + text.replace('"', '""') + '"'
 
 
 def _ranked(

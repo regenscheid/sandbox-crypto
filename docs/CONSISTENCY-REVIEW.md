@@ -302,6 +302,98 @@ outputs, automatically discovered file contents and a shell artifact inventory a
 coverage incomplete. No missing-evidence assessment can become a failing missing-action
 finding, and an incomplete/unchecked window cannot become passed.
 
+Before that first call the platform also checks cited identifiers (CR-51,
+`consistency/identifiers.py`), in the same items, each document and entry at the latest
+revision the review holds, and, in a run's final review, in its final answer (the newest
+`transcript` item of role assistant; no other message is checked). `cited` reads the IACR
+ePrint reports, DOIs and arXiv IDs that a text names, as people, Markdown and LaTeX write
+them, each as one key (`papers.py`), and the DOI of an arXiv paper as that paper; it leaves
+out NIST publications and RFCs, by their DOIs too. Of a document it reads the blocks that
+hold no other block, so that a citation in a list is read once. A bare `2023/1487` is an
+ePrint report only in a paragraph, list item, table row or field that also says ePrint or
+IACR, and an arXiv ID is one only beside the word, its address or an `arxiv` field.
+
+`Sightings` looks for each work in the project's archive, through the trigram index
+(`Archive.holding`: the texts that hold one of the ways a source writes it, oldest first),
+and reads what stands around each hit, since `2023/148` is inside `2023/1487`. A source
+writes a work in more ways than a citation does (`_written`): an ePrint report as DBLP has
+it, an article whose volume is the year and whose page is the number (`ePrint Arch. 2022:
+214`, `page 214, 2022`, `ePrint Arch. (2022) 214`, or in the fields of BibTeX or JSON),
+looked for only in texts that also say ePrint, as `page 214` is in many others; the forms
+are those 24 BibTeX styles print, measured against the project's own references; and, in a PDF, a DOI, a report's number or
+its address broken over two lines, with what `pdf_pages` puts before the second. The first
+proof ends the look. A review looks up at most 200 works, the final answer's first and those
+an open finding is about last, goes through at most 50 texts a look, and reads about 8
+million characters in all, each text once; a look that one of these bounds ended decides
+nothing. A work was seen when one of these holds it:
+
+- **Outside text**: a result of a connector's tool, a PDF tool or `skills`, without the
+  notices that rode on it (`_result`); a failed or refused call's result counts for
+  nothing. When the call itself sent the identifier, as its tool record says, a line of
+  the answer, or an object of its JSON, must bring the work back (`_answered`): the
+  request repeated in quotes, in a `query` or `missing` member or as the address asked
+  for does not, nor does one that says there is none (`No paper with id …`, `… is not
+  held`, `"found": false`, `Not found: …`). A page fetched from the work's address brings
+  it back without repeating the identifier, unless it reports an error status. Four kinds
+  of answer decide nothing. One neither refuses nor has a paper's record, a year or the
+  pages of its text (`_DATED`; a page's copyright year leaves the check unsure, but only a
+  year that is not one says a paper came back, `_RECORD`): of the answers collected
+  from the research servers on 2026-12-24 to calls that asked for one paper, none of the
+  19 refusals had either, and 69 of the 70 that brought the paper had one. One has a
+  record and does not bring the identifier back, because the library files the paper
+  under another, or as `paper_citations` answers (`_answered` for a call whose argument
+  names one paper, `_ONE`; `_asked` for an answer without the identifier). The third is
+  the page of a search whose address holds the identifier after its `?`, unless it
+  refuses. The fourth has a record and the identifier only in quotes, but where a record
+  shows its own: under a name such as `ID`, in a table's cell or at the start of a list's
+  item (`_LABELLED`). A paper the library returned under another identifier than the one
+  the call gave, alone and in a form `papers.exact_paper` knows, was seen under both
+  (`Register.filed`, from the `aliases` kept with the library's reads since 2026-11-26).
+- **The user's words**, from before any agent's message held the identifier: a message, an
+  answer in their own words (`users_words`), the name of a file they attached
+  (`2022-214.pdf`, `_files`; no other text's), a comment on a document, or a revision of a
+  document or ledger entry that they wrote or imported and that brought it in, which no
+  revision before it held. What they say of it afterwards counts for nothing: a question
+  about an invented citation would otherwise mark its finding fixed.
+- **The research sandbox's output**, from before any agent's message held the identifier:
+  of `shell`, `python`, `sage`, the tools that read and search files or the job tools. A
+  script that holds the identifier and fetches its address, or anything from an archive or
+  index of papers (`_ARCHIVES`), decides nothing (`_asked`).
+- **What the project was given**: the memory the user accepted, a skill every run starts
+  with, and, while the archive lacks runs that ran before it existed (`Archive.coverage`),
+  any revision of a document or ledger entry from before its first message.
+
+The harness's other tools show agents their own records and are no source (`OUTSIDE` names
+those that are), nor are an agent's own messages, a delegation's brief, result or outcome,
+the state blocks and the folds. A PDF an agent compiled does count, as the platform cannot
+tell it from a downloaded one (LG-16).
+
+The works nothing showed become `warn` `reference` findings of the review: one for the
+answer, each document or each entry that is the first to cite one of them, at most 3 a
+review, the last of which names the works of the places that have none, each with its place,
+and is about those too. What the newest revision no longer cites is left out (`_newer`). A
+finding is anchored to the blocks, the fields or the answer that cite its works, in the
+other places that cite them too: at most 8 anchors, those where a place first cites a work
+before the rest. Its statement says it is the platform's own check, names at most 8
+identifiers and counts the rest, with where they are cited; says that whether the works
+exist the check cannot tell; names the other places (`Cited too in …`) and the lookups that
+did not return them; and never names a near match. The finding's first
+`review_transitions` row keeps all the works it is about (`identifiers`), which are part of
+its identity: a reviewer's own `reference` finding on the same block is another finding. The
+record read from `…/findings/<finding>` carries those works, so the workspace names the
+check rather than the review's model wherever it shows the finding, however long its
+history grows. The
+successor an `unresolved` re-check leaves is about them too. A work is not reported again in
+the project while such a finding is open or once it was dismissed.
+
+Each time it runs, the check also marks `fixed` each open finding of its own in the
+session whose works are all settled (`_close`; actor `platform:reference`, with how each
+was), and takes away its queued re-check. A work is settled once it was seen, or once no
+document and no ledger entry of the project holds it at its newest revision; the latter
+not for a finding with an answer among its anchors. The reviewer's first message lists
+the findings recorded, with the copied numbers (`platform_findings`), and those marked
+fixed (`platform_fixed`). A failure of the check is logged and leaves the review running.
+
 The [immutable artifact inventory](ARTIFACTS.md#explicit-publication-consistency-consumer)
 provides durable explicit-publication events and copied, exact raw UTF-8 source up
 to 64 KiB. Per-session feed/cursor commits are atomic and bounded. Unsupported media,
@@ -378,7 +470,7 @@ store enforces:
 | Status | Meaning | Set by |
 | --- | --- | --- |
 | `open` | Raised, and not settled | The review controller, for a review or a check; the user |
-| `fixed` | A re-check on a later revision found it resolved, or the math or figure check passed | The review controller on the reviewer's `resolved`, the math check, the figure check; the user |
+| `fixed` | A re-check on a later revision found it resolved, the math or figure check passed, or every work a cited-identifiers finding is about was seen since or is cited no longer | The review controller on the reviewer's `resolved`, the math check, the figure check, the cited-identifiers check; the user |
 | `dismissed` | Set aside with a reason | The main agent (`dismiss`); the user |
 | `superseded` | Replaced by a later review's finding, which `superseded_by` names | The review controller; the user |
 | `stale` | What it reviewed has a newer revision and no re-check ran in its session | The platform at the session's close; the user |
@@ -404,7 +496,8 @@ strictly later than what the finding reviewed (`Marks.later`): a later revision 
 document, artifact or entry its anchors name, or an archive message after its review's
 snapshot. An unrelated document or the reviewed revision itself is refused, and an
 execution's output counts only as the later tool-result message that holds it. The
-finding stays as it is, and only a re-check or the user makes it `fixed`. A queued re-check is dispatched
+finding stays as it is, and only a re-check, the user or, for a finding of its own, the
+cited-identifiers check makes it `fixed`. A queued re-check is dispatched
 with the next review, as a `confirmation` review (the review type keeps its name), whose
 snapshot holds the finding, its anchors, the later revisions or messages, and the
 author's explanation as the author's. The reviewer answers with `review_decide`:
@@ -498,7 +591,7 @@ review of a closing raised after the run's rounds, reach the next run as counts
 (`sandbox-notice-review-counts-3`), counts of open findings by severity, which point to
 `review_findings` and the review panel and say that following one up is the run's
 choice, never required (CR-16 as amended). Only open findings that are not at their
-re-flag bound are offered (`sandbox-notice-review-findings-2`); a dismissed or stale
+re-flag bound are offered (`sandbox-notice-review-findings-3`); a dismissed or stale
 one is not, and only open findings delivered to the run start a response round (CR-29 as
 amended). An agent's own fix or dismissal is not delivered back to the session's runs: in
 lab 40 the agent read its rebuttal as a new notice and rebutted again, seven times, until

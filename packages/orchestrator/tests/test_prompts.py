@@ -230,6 +230,9 @@ GOLDEN = {
     "sandbox-notice-review-findings-2": (
         "9e4659970a1e74fe7bedc00b01ee88617d668680ed96723dbcfb90495a790207"
     ),
+    "sandbox-notice-review-findings-3": (
+        "c4d88b09dccc38dc909f232d35e35ccacd505a9bbd0e521b3f73dace169aa1b9"
+    ),
     "sandbox-notice-review-counts-3": (
         "dfe8661e41ed5d39580aa412d49c6e115480bb04e4d468affe2d6d4f5edc8c64"
     ),
@@ -483,7 +486,7 @@ def test_each_rule_is_said_once_and_tool_rules_are_in_their_tools() -> None:
     (search,) = [spec for spec in HISTORY_SPECS if spec.name == "history_search"]
     for rule, description in (
         ("naming the revision you made if you changed the document", reply.description),
-        ("queues its re-check, which alone makes it fixed", respond.description),
+        ("the re-check makes it fixed, not the claim", respond.description),
         ("read its anchors with history_read", PROPOSALS.description),
         ("No hit means no match in that scope", search.description),
         ("Use it before downloading", ADMIT_HOSTS.description),

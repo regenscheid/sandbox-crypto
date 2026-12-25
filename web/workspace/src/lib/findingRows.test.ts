@@ -16,7 +16,7 @@ import {
   STATEMENT_CHARS,
 } from './findingRows';
 import type { RunEvent } from './api-types';
-import type { Finding, FindingStatus, LatestRecheck } from './reviews';
+import type { Finding, FindingStatus, LatestRecheck, Transition } from './reviews';
 
 const finding = (more: Partial<Finding> = {}): Finding => ({
   finding_id: 'finding-1',
@@ -41,6 +41,16 @@ const recheck = (answer: LatestRecheck['answer'], why = ''): LatestRecheck => ({
   messages: [],
   reviewer: { alias: null, resolved_model: null, rubric: 'r' },
   at: 0,
+});
+
+const step = (more: Partial<Transition>): Transition => ({
+  revision: 1,
+  status: 'open',
+  actor: 'review:review-1',
+  reason: 'finding created',
+  payload: {},
+  created: 0,
+  ...more,
 });
 
 describe('noticeFindings', () => {
@@ -109,6 +119,34 @@ describe('findingRow', () => {
     expect(titled('note').severityLabel).toBe('Note');
     expect(titled('odd').severityLabel).toBe('odd');
   });
+  it('titles what the check of cited identifiers raised as a citation to check', () => {
+    const row = (identifiers: Record<string, string> | null) =>
+      findingRow(
+        'p1',
+        's1',
+        // The works are the finding's own, not a row of a history page that may not hold it.
+        finding({ severity: 'warn', category: 'reference', identifiers, history: [] }),
+        2,
+      );
+    const raised = row({ 'eprint:2023/9999': 'ePrint 2023/9999' });
+    expect(raised.severityLabel).toBe('Citation to check');
+    expect(raised.severityMeaning).toBe('a citation to check, or to correct');
+    expect(raised.words.says).toBe('the check says');
+    expect(raised.words.by).toBe('Platform');
+    // A reviewer that read the paper says more: that the citation is wrong.
+    expect(row(null).severityLabel).toBe('Needs correction');
+    expect(row(null).words.says).toBe('reviewer says');
+    expect(row(null).words.by).toBe('Reviewer');
+  });
+
+  it("says the math check's words are not a reviewer's either", () => {
+    const row = findingRow('p1', 's1', finding({ category: 'math', origin: 'math' }), 2);
+    expect(row.words).toEqual({
+      by: 'Platform',
+      says: 'the check says',
+      title: "The check's words, shown as text",
+    });
+  });
   it('says an open finding whose last re-check could not decide is so', () => {
     const row = findingRow(
       'p1',
@@ -128,6 +166,28 @@ describe('findingRow', () => {
     );
     expect(row.recheck).toBe('Last re-check resolved');
     expect(findingRow('p1', 's1', finding(), 2).recheck).toBeNull();
+  });
+  it('says who made a finding fixed without a re-check, and why', () => {
+    const fixed = (more: Partial<Transition>, latest_recheck: LatestRecheck | null = null) =>
+      findingRow(
+        'p1',
+        's1',
+        finding({
+          status: 'fixed',
+          latest_recheck,
+          history: [step({}), step({ revision: 2, status: 'fixed', ...more })],
+        }),
+        2,
+      ).recheck;
+    const reason = 'Every identifier it names has since been seen: ePrint 2022/214 in msg-7.';
+    const undecided = recheck('inconclusive', 'It cannot tell.');
+    expect(fixed({ actor: 'platform:reference', reason }, undecided)).toBe(
+      `Fixed by the check of cited identifiers: ${reason}`,
+    );
+    expect(fixed({ actor: 'user:user', reason: 'It is right.' })).toBe(
+      'Fixed by the user: It is right.',
+    );
+    expect(fixed({ answer: 'resolved' }, recheck('resolved'))).toBe('Last re-check resolved');
   });
   it('links a ledger anchor to the entry at its revision, and a document block to it', () => {
     const row = findingRow(

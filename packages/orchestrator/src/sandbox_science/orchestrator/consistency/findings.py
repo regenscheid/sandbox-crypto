@@ -433,14 +433,29 @@ class Marks:
         )
 
 
-def dedupe_of(category: str, anchors: list[Json]) -> str:
+def dedupe_of(category: str, anchors: list[Json], identifiers: Json | None = None) -> str:
     """A finding's semantic identity. It excludes snapshot-local IDs, so the same pinned
-    revision reviewed in another window re-flags rather than duplicating a finding."""
+    revision reviewed in another window re-flags rather than duplicating a finding. The
+    ``identifiers`` a finding of the check of cited identifiers is about (``create``) are
+    part of it, so that a reviewer's finding on the same place is another."""
     identities = [
         {k: v for k, v in a.items() if k not in ("evidence", "review", "sha256", "complete")}
         for a in anchors
     ]
-    return digest(dump([category, sorted(identities, key=dump)]))
+    dedupe = digest(dump([category, sorted(identities, key=dump)]))
+    return dedupe if identifiers is None else digest(dump([dedupe, sorted(identifiers)]))
+
+
+def _identifiers(db: sqlite3.Connection, finding: str) -> Json | None:
+    """The works a finding of the check of cited identifiers is about (``create``), which
+    the successor a re-check leaves is about too: its remedy promises that the check marks
+    it fixed (CR-51). None for any other finding."""
+    row = db.execute(
+        "SELECT json_extract(payload,'$.identifiers') FROM review_transitions "
+        "WHERE finding_id=? AND revision=1",
+        (finding,),
+    ).fetchone()
+    return None if row is None or row[0] is None else json.loads(row[0])
 
 
 def _first_error(error: ValidationError) -> str:
@@ -501,6 +516,9 @@ class Findings:
             "AND parent=?",
             (finding,),
         ).fetchone()[0]
+        # The works the check of cited identifiers raised it about (CR-51): what says, to
+        # the reader as to a re-check, that no model read the citation.
+        result["identifiers"] = _identifiers(db, finding)
         result["source"] = (
             {"kind": "math", "check": result["math_check_id"]}
             if result["origin"] == "math"
@@ -931,10 +949,20 @@ class Findings:
             "reflags": flags,
         }
 
-    def create(self, project: str, session: str, review: str, owner: str, raw: object) -> Json:
+    def create(
+        self,
+        project: str,
+        session: str,
+        review: str,
+        owner: str,
+        raw: object,
+        *,
+        identifiers: Json | None = None,
+    ) -> Json:
         """A reviewer's finding: a new one, a reflag of the open one with the same
         semantic identity, or, while that one awaits its response's decision, a
-        deferred reflag."""
+        deferred reflag. ``identifiers``: the works a finding of the platform's check of
+        cited identifiers is about (CR-51), which its first record keeps (``dedupe_of``)."""
         try:
             value = FindingInput.model_validate(raw)
         except ValidationError:
@@ -948,7 +976,7 @@ class Findings:
             }
         )
         anchors = [self.validate_anchor(project, session, review, a) for a in value.anchors]
-        dedupe = dedupe_of(value.category, anchors)
+        dedupe = dedupe_of(value.category, anchors, identifiers)
         fingerprint = digest(dump(value.model_dump(mode="json")))
         actor = f"review:{review}"
         with self.store.documents.control.write() as tx:
@@ -982,7 +1010,15 @@ class Findings:
                     else None
                 )
                 result = self._raise(
-                    db, project, session, review, value, anchors, dedupe, incomplete=incomplete
+                    db,
+                    project,
+                    session,
+                    review,
+                    value,
+                    anchors,
+                    dedupe,
+                    incomplete=incomplete,
+                    identifiers=identifiers,
                 )
                 if replaced is not None:
                     self.transition(
@@ -1129,6 +1165,7 @@ class Findings:
         incomplete: bool = False,
         supersedes: str | None = None,
         reason: str = "Reviewer raised this finding.",
+        identifiers: Json | None = None,
     ) -> Json:
         """A new reviewer finding, with its first transition and event. One that rests on
         missing evidence is open and never interrupts the author (CR-6)."""
@@ -1166,6 +1203,7 @@ class Findings:
                 "review": review,
                 "assessment": {key: found[key] for key in _ASSESSMENT},
                 **({"missing_evidence": True} if incomplete else {}),
+                **({"identifiers": identifiers} if identifiers is not None else {}),
             },
             notify=not incomplete,
         )
@@ -1977,6 +2015,7 @@ class Findings:
                 recheck=record,
                 columns={"latest_recheck": record, "recheck": None},
             )
+        identifiers = _identifiers(db, found["finding_id"])
         successor = self._raise(
             db,
             found["project"],
@@ -1991,10 +2030,11 @@ class Findings:
                 operation_id=value.operation_id,
             ),
             anchors,
-            dedupe_of(found["category"], anchors),
+            dedupe_of(found["category"], anchors, identifiers),
             supersedes=found["finding_id"],
             reason=f"The re-check of {found['finding_id']} found it unresolved on the new "
             "revision.",
+            identifiers=identifiers,
         )
         db.execute(
             "INSERT INTO review_records(review_id,kind,payload,created) VALUES(?,'recheck',?,?)",

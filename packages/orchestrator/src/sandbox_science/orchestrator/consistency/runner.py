@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import math
 from collections.abc import Sequence
 from typing import Final, Literal, cast, get_args
@@ -32,6 +33,7 @@ from sandbox_science.orchestrator.view_image import ImageViewer, Viewed, framed
 
 from .citations import record_citation
 from .findings import Findings
+from .identifiers import cited_identifiers
 from .models import REVIEWER_MAX_REPLAY_NATIVE_BYTES, Category, ReviewConfig, ReviewerFinish
 from .numbers import copied_numbers
 from .prompt_bundle import assemble_reviewer, recheck_pin
@@ -45,6 +47,8 @@ from .rubric import (
     RUBRIC_VERSION,
 )
 from .store import MANIFEST_PAGE, Json, ReviewStore, agent_text, clipped, dump, is_final
+
+_log = logging.getLogger(__name__)
 
 READ_CHARACTERS: Final = 16000
 """The most characters one ``review_read`` returns, and how many it returns by default."""
@@ -533,10 +537,18 @@ class ReviewerRunner:
         bundle = assemble_reviewer(
             RUBRIC, RUBRIC_VERSION, self.specs, self.memory, recheck_pin(RECHECK_VERSION, RECHECK)
         )
-        # The platform's check of copied numbers comes first, and needs no model (CR-39).
-        copied = await threaded(
+        # The platform's own checks come first, and need no model (CR-39, CR-51).
+        checked = await threaded(
             copied_numbers, self.store, self.project, self.session, self.review, self.owner
         )
+        fixed: list[str] = []
+        try:
+            cited, fixed = await threaded(
+                cited_identifiers, self.store, self.project, self.session, self.review, self.owner
+            )
+            checked += cited
+        except Exception:  # it never costs the review its run
+            _log.exception("the check of cited identifiers failed in review %s", self.review)
         calls, _ = await threaded(self.store.calls_left, self.project, self.session, self.review, 1)
         opening: Json = {
             "review": self.review,
@@ -560,13 +572,23 @@ class ReviewerRunner:
                 "that a later outcome, fix, report, or action is missing. In particular, do "
                 "not create a completion finding based on its absence from this snapshot."
             )
-        if copied:
+        if checked:
             opening["platform_findings"] = {
                 "about": (
                     "The platform compared the numbers the snapshot states with those its "
-                    "artifacts hold and recorded these findings; do not record them again."
+                    "artifacts hold, and the identifiers it cites with what a source returned "
+                    "in this project, and recorded these findings; do not record them again."
                 ),
-                "findings": copied,
+                "findings": checked,
+            }
+        if fixed:
+            opening["platform_fixed"] = {
+                "about": (
+                    "The platform marked these findings of its own fixed, since a source has "
+                    "returned each identifier they are about, or no document or ledger entry "
+                    "cites it any longer; do not decide them or record them again."
+                ),
+                "findings": fixed,
             }
         messages: list[Message] = [
             {"role": "system", "content": bundle.system},

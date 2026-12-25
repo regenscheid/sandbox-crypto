@@ -80,9 +80,10 @@ ReviewOutcome = Literal[
 ]
 FindingStatus = Literal["open", "fixed", "dismissed", "superseded", "stale"]
 """A finding's status (CR-41): ``open`` until settled; ``fixed`` on a re-check's
-``resolved``, a math check's pass or the user's word; ``dismissed`` by the main agent or
-the user, with a reason; ``superseded`` by a later review's finding, which it links to;
-``stale`` when what it reviewed was replaced and no re-check ran in its session."""
+``resolved``, on the pass of the platform's check that raised it or on the user's word;
+``dismissed`` by the main agent or the user, with a reason; ``superseded`` by a later
+review's finding, which it links to; ``stale`` when what it reviewed was replaced and no
+re-check ran in its session."""
 FINDING_STATUSES: Final[tuple[FindingStatus, ...]] = (
     "open",
     "fixed",
