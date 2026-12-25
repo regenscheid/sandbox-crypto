@@ -8,7 +8,7 @@
      beside a standing constraint, the user's words it quotes, which code found word for
      word in the user's message. Only props, so a test renders it on the server. -->
 <script lang="ts">
-  import type { EntryView, SourceRead } from '../lib/api-types';
+  import type { EntryView, LedgerTargets, SourceRead } from '../lib/api-types';
   import { statusText } from '../lib/ledger';
   import { provenanceView, readText, standingView, stateFields } from '../lib/researchState';
   import { visible } from '../lib/text';
@@ -17,10 +17,16 @@
     projectId,
     entry,
     read = [],
-  }: { projectId: string; entry: EntryView; read?: SourceRead[] } = $props();
+    targets,
+  }: {
+    projectId: string;
+    entry: EntryView;
+    read?: SourceRead[];
+    targets?: LedgerTargets;
+  } = $props();
   const standing = $derived(standingView(projectId, entry.standing));
   const state = $derived(stateFields(entry));
-  const provenance = $derived(provenanceView(projectId, entry));
+  const provenance = $derived(provenanceView(projectId, entry, targets));
   const quotes = $derived(provenance.anchors.filter((anchor) => anchor.quote !== null));
   const shown = $derived(
     provenance.basis !== null ||
@@ -60,7 +66,7 @@
     {#if provenance.anchors.length}
       <dt>Anchors</dt>
       <dd>
-        <ul>
+        <ul class="anchors">
           {#each provenance.anchors as anchor, i (i)}<li>
               {@render link(anchor)}{#if anchor.quote !== null && !provenance.constraint}: “<bdi
                   class="text">{anchor.quote}</bdi
@@ -120,6 +126,9 @@
 <style>
   .text {
     white-space: pre-wrap;
+  }
+  .text,
+  .anchors {
     overflow-wrap: anywhere;
   }
   .standing.impossible {

@@ -8,7 +8,7 @@
      and the page says what the change did. -->
 <script lang="ts">
   import { api } from '../lib/api';
-  import type { FrontierGroup, FrontierView } from '../lib/api-types';
+  import type { FrontierGroup, FrontierView, LedgerTargets } from '../lib/api-types';
   import { moreText, uniqueGroups, windowText } from '../lib/frontier';
   import { emptyList, PagedList } from '../lib/pagedList';
   import { frontierHref, ledgerHref, projectHref } from '../lib/router';
@@ -25,6 +25,8 @@
   const groups = $state(emptyList<FrontierGroup, string>());
   /** The frontier as its first page of groups read it: all but its groups. */
   let read = $state<FrontierView | null>(null);
+  /** What names the files the evidence of the results read pins. */
+  const targets = $state<LedgerTargets>({ sessions: {}, paths: {} });
   /** The candidates read: the proposed results made before this result number, or the newest. */
   let before = $state<number | null>(null);
   /** The windows of candidates read before this one, the latest first, to go back to. */
@@ -37,6 +39,7 @@
       next: found.next_groups_key,
       shown: () => {
         if (after === null) read = found.frontier;
+        Object.assign(targets.paths, found.targets.paths);
       },
     };
   });
@@ -123,7 +126,7 @@
 {/if}
 
 {#each shown as group (group.key)}
-  <Group {projectId} {group} {measures} {done} />
+  <Group {projectId} {group} {measures} {targets} {done} />
 {:else}
   {#if read}<p class="muted">No result of this category is eligible or a candidate yet.</p>{/if}
 {/each}
@@ -145,7 +148,7 @@
     they were recorded.
   </p>
   {#each read.unplaced as result (result.entry_id)}
-    <Result {projectId} {result} {measures} {done} />
+    <Result {projectId} {result} {measures} {targets} {done} />
   {/each}
   {#if read.unplaced_more}<p class="muted">
       {moreText({ more: { unplaced: read.unplaced_more } }, 'unplaced')}

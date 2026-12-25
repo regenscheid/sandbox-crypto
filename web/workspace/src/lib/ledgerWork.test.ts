@@ -69,16 +69,26 @@ describe('a work record', () => {
     );
   });
 
-  it('names each reference, leading to a document block at its revision', () => {
+  it('names each reference, leading to a file or a document block at its revision', () => {
     const sha = 'ab'.repeat(32);
-    expect(referenceView('p1', { delegation: 'del-1', note: 'its outcome' })).toEqual({
+    const targets = { sessions: { 'del-1': 's1' }, paths: { 'art-1@2': 'shared/ff.json' } };
+    const delegation = { delegation: 'del-1', note: 'its outcome' };
+    expect(referenceView('p 1', delegation, [], targets)).toEqual({
+      text: 'the outcome of delegation del-1',
+      href: '#/projects/p%201/sessions/s1/agents/del-1',
+      note: 'its outcome',
+    });
+    expect(referenceView('p1', delegation)).toEqual({
       text: 'the outcome of delegation del-1',
       href: null,
       note: 'its outcome',
     });
-    expect(referenceView('p1', { artifact: 'art-1', revision: 2, sha256: sha }).text).toBe(
-      'artifact art-1 r2, sha256 abababababab…',
-    );
+    const file = { artifact: 'art-1', revision: 2, sha256: sha };
+    expect(referenceView('p1', file, [], targets)).toMatchObject({
+      text: 'shared/ff.json r2, sha256 abababababab…',
+      href: '#/projects/p1/artifacts/art-1/revisions/2',
+    });
+    expect(referenceView('p1', file).text).toBe('artifact art-1 r2, sha256 abababababab…');
     expect(referenceView('p 1', { document: 'doc-1', revision: 3, block: 'b4' })).toMatchObject({
       text: 'document doc-1 r3, block b4',
       href: '#/projects/p%201/documents/doc-1/revisions/3/blocks/b4',

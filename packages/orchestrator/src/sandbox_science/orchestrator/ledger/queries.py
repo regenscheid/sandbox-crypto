@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+from collections.abc import Iterable
 from datetime import UTC, datetime
 from typing import Any, Final
 
@@ -40,6 +41,7 @@ from .models import (
     GateClause,
     GateDecision,
     GateView,
+    LedgerTargets,
     QuoteChecks,
     Standing,
     WorkPage,
@@ -547,6 +549,38 @@ def work_page(
         records=records,
         next_before=records[-1].position if more else None,
     )
+
+
+def targets(db: sqlite3.Connection, project: str, places: Iterable[Json]) -> LedgerTargets:
+    """The sessions of the reviews and delegations and the paths of the artifact revisions
+    among ``places``, each named as a reference or an anchor names it: ``{"delegation": …}``,
+    or ``{"artifact": …, "revision": …}``. One the project does not hold is left out."""
+    sessions: dict[str, str] = {}
+    paths: dict[str, str] = {}
+    for place in places:
+        if "review" in place:
+            review = place["review"]
+            found = db.execute(
+                "SELECT session FROM review_runs WHERE review_id=? AND project=?",
+                (review, project),
+            )
+            sessions.update((review, session) for (session,) in found)
+        elif "delegation" in place:
+            delegation = place["delegation"]
+            found = db.execute(
+                "SELECT session_id FROM delegations WHERE delegation_id=? AND project_id=?",
+                (delegation, project),
+            )
+            sessions.update((delegation, session) for (session,) in found)
+        elif "artifact" in place:
+            artifact, revision = place["artifact"], place.get("revision")
+            found = db.execute(
+                "SELECT json_extract(record,'$.path') FROM artifact_revisions "
+                "WHERE artifact=? AND number=? AND project=?",
+                (artifact, revision, project),
+            )
+            paths.update((f"{artifact}@{revision}", path) for (path,) in found)
+    return LedgerTargets(sessions=sessions, paths=paths)
 
 
 def frontier_view(

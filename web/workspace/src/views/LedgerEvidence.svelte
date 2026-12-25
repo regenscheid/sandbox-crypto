@@ -8,7 +8,7 @@
      type, scope and quote are the author's assertion, shown as text. -->
 <script lang="ts">
   import { api } from '../lib/api';
-  import type { EntryView, LedgerCitations } from '../lib/api-types';
+  import type { EntryView, LedgerCitations, LedgerTargets } from '../lib/api-types';
   import { quoteChecks } from '../lib/citations';
   import { Detail, noDetail } from '../lib/detail';
   import {
@@ -17,12 +17,17 @@
     evidenceState,
     evidenceTarget,
     quoteView,
+    requesterNote,
   } from '../lib/ledgerEvidence';
   import { ledgerEntryHref } from '../lib/router';
   import ErrorMessage from './ErrorMessage.svelte';
   import QuoteCitations from './QuoteCitations.svelte';
 
-  let { projectId, entry }: { projectId: string; entry: EntryView } = $props();
+  let {
+    projectId,
+    entry,
+    targets,
+  }: { projectId: string; entry: EntryView; targets?: LedgerTargets } = $props();
   let all = $state(false);
   const held = $derived(evidenceState(entry));
   const shown = $derived(all ? entry.evidence : entry.evidence.slice(0, EVIDENCE_SHOWN));
@@ -47,7 +52,7 @@
   {:else}
     <ul class="evidence">
       {#each shown as link (link.evidence_id)}
-        {@const target = evidenceTarget(projectId, link)}
+        {@const target = evidenceTarget(projectId, link, targets)}
         {@const quote = quoteView(projectId, link)}
         <li>
           <strong>{evidenceKind(link)}</strong>:
@@ -68,7 +73,10 @@
                   })}
               loading={citations.loading}
             />
-          {:else if target.href}<a href={target.href}>{target.text}</a>{:else}{target.text}{/if}
+          {:else}
+            {#if target.href}<a href={target.href}>{target.text}</a
+              >{:else}{target.text}{/if}{requesterNote(link)}
+          {/if}
           {#if link.scope}<p class="scope">Scope: {link.scope}</p>{/if}
           <p class="muted">
             Added in <a href={ledgerEntryHref(projectId, entry.handle, link.added)}>r{link.added}</a
@@ -90,6 +98,9 @@
 {/if}
 
 <style>
+  .evidence li {
+    overflow-wrap: anywhere;
+  }
   .quote {
     white-space: pre-wrap;
     overflow-wrap: anywhere;

@@ -202,6 +202,8 @@ async def test_an_artifacts_revisions_come_newest_first_with_its_tombstone(
     ]  # fmt: skip
     assert found["next_before"] is None
     assert all(r["result"] for r in found["revisions"])
+    # The page that shows one revision reads these alone, and needs the viewer's state.
+    assert found["viewer"] is True
     assert (await workspace.get(path, params={"before": "x"})).status == 400
     for elsewhere in (
         "/api/v0/projects/p1/artifacts/art-missing/revisions",
@@ -237,5 +239,5 @@ def test_the_client_reads_every_revision_page_the_route_can_send() -> None:
         content_retained=False, content_note="too_large", kind="execution_record",
         session_id="s" * 128, run_id="r" * 128, role="delegated", tool_call="c" * 128,
     )  # fmt: skip
-    page = RevisionListing(revisions=[entry] * 20, next_before=999999999)
+    page = RevisionListing(revisions=[entry] * 20, next_before=999999999, viewer=True)
     assert len(dumps(page.model_dump(mode="json")).encode()) <= int(found[1]) * 1024

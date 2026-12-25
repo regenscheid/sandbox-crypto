@@ -52,6 +52,8 @@
     // Its first read reads `entry` itself: only `artifactId` says when to read again.
     void untrack(() => history.restart());
   });
+  /** Whether the revision shown is older than those listed: it is then listed below them. */
+  const older = $derived(entry.revision < (revisions.items.at(-1)?.revision ?? 0));
   const download = $derived(
     `/api/v0/projects/${encodeURIComponent(projectId)}/artifacts/${encodeURIComponent(entry.artifact_id)}/revisions/${entry.revision}/content?sha256=${encodeURIComponent(entry.sha256)}`,
   );
@@ -99,6 +101,22 @@
     return () => controller.abort();
   });
 </script>
+
+{#snippet listed(revision: ArtifactEntry)}
+  <li>
+    <button
+      type="button"
+      class="revision"
+      aria-current={revision.revision === entry.revision ? 'true' : undefined}
+      onclick={() => choose(revision)}
+      ><strong>{revision.revision}</strong><span
+        >{revision.deleted
+          ? 'deleted'
+          : `${sizeText(revision.size)} · ${formatTime(revision.created_at)}`}</span
+      ></button
+    >
+  </li>
+{/snippet}
 
 <section class="artifact-viewer" aria-label="File viewer">
   <div class="viewer-bar">
@@ -190,21 +208,7 @@
       </dl>
       <span class="eyebrow">Revisions</span>
       <ol class="revision-list">
-        {#each revisions.items as revision (revision.revision)}
-          <li>
-            <button
-              type="button"
-              class="revision"
-              aria-current={revision.revision === entry.revision ? 'true' : undefined}
-              onclick={() => choose(revision)}
-              ><strong>{revision.revision}</strong><span
-                >{revision.deleted
-                  ? 'deleted'
-                  : `${sizeText(revision.size)} · ${formatTime(revision.created_at)}`}</span
-              ></button
-            >
-          </li>
-        {/each}
+        {#each revisions.items as revision (revision.revision)}{@render listed(revision)}{/each}
       </ol>
       {#if revisions.loading}<p class="muted">Loading…</p>{/if}
       {#if revisions.error}<ErrorMessage error={revisions.error} />{/if}
@@ -213,6 +217,9 @@
           disabled={revisions.loading}
           onclick={() => history.more()}>Older revisions</button
         >{/if}
+      {#if older}<ol class="revision-list" aria-label="The revision shown">
+          {@render listed(entry)}
+        </ol>{/if}
     </aside>
   </div>
 </section>
@@ -278,6 +285,7 @@
   }
   .gutter {
     flex: none;
+    max-height: none; /* as tall as the text */
     text-align: right;
     color: var(--muted);
     user-select: none;

@@ -14,6 +14,7 @@ import type {
   FrontierResult,
 } from './api-types';
 import {
+  artifactLinks,
   conditionsText,
   confirmedText,
   indicatorsText,
@@ -157,10 +158,34 @@ describe('the frontier in words', () => {
     });
     expect(indicatorsText(shown)).toEqual([
       'Evidence: proof, finite test',
-      'Artifacts: art-1 r4',
       '1 open finding, 2 open flags',
     ]);
     expect(indicatorsText(result({ evidence_types: [] }))[0]).toBe('No evidence');
+  });
+
+  it('names the files its evidence pins by path, each leading to it at its revision', () => {
+    const pinned = result({
+      artifacts: [
+        { artifact_id: 'art-1', revision: 4 },
+        { artifact_id: 'art-2', revision: 1 },
+      ],
+    });
+    const targets = { sessions: {}, paths: { 'art-1@4': HOSTILE } };
+    expect(artifactLinks('p 1', pinned, targets)).toEqual([
+      { text: `${HOSTILE} r4`, href: '#/projects/p%201/artifacts/art-1/revisions/4' },
+      { text: 'artifact art-2 r1', href: '#/projects/p%201/artifacts/art-2/revisions/1' },
+    ]);
+    const html = render(ResultCard, {
+      props: { projectId: 'p1', result: pinned, measures: [], targets, done: async () => {} },
+    }).body;
+    expect(inspect(html)).toEqual({
+      hrefs: [
+        '#/projects/p1/ledger/R-1/revisions/2',
+        '#/projects/p1/artifacts/art-1/revisions/4',
+        '#/projects/p1/artifacts/art-2/revisions/1',
+      ],
+      hostile: false,
+    });
   });
 
   it('says which candidates were read', () => {

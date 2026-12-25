@@ -6,13 +6,17 @@ own entries only, and the read routes' guards."""
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from sandbox_science.contracts import ExecutionContext
+from sandbox_science.orchestrator.artifacts import ArtifactInventory
+from sandbox_science.orchestrator.consistency.store import ReviewStore
 from sandbox_science.orchestrator.context.history import Archive, RunArchive
+from sandbox_science.orchestrator.delegation.records import Delegation, DelegationRecords, Ending
 from sandbox_science.orchestrator.documents import DocumentStore, store_path
 from sandbox_science.orchestrator.documents.models import Author
 from sandbox_science.orchestrator.hooks import Appended
@@ -29,6 +33,7 @@ from sandbox_science.workspace.ledger import (
 
 from .ledger_support import AnchoredLedger as Ledger
 from .route_support import ClientFactory, assert_security_headers, error_of, origin, workspace
+from .test_pdf_viewer import publish
 
 MAIN = Author(kind="agent", session_id="a", run_id="run-1", role="main", model="scripted")
 BASE = "/api/v0/projects/p1/ledger"
@@ -144,6 +149,73 @@ async def test_an_entry_reads_with_its_links_at_any_revision(
         await (await client.get(BASE + "/I-1", params={"incoming_after": "1"})).json()
     )
     assert (later.entry.incoming, later.entry.incoming_total) == ([], 1)
+
+
+async def test_what_an_entry_and_its_records_name_opens_from_beside_them(
+    aiohttp_client: ClientFactory, state_dir: Path, static_dir: Path
+) -> None:
+    """LG-34: the entry and work reads answer the session of each review and delegation,
+    and the path of each file, that evidence, references and anchors name. The records come
+    as the ledger keeps them: the user assesses a claim's evidence as its exact text (LG-7)."""
+    documents = DocumentStore(store_path(state_dir))
+    try:
+        inventory, ledger = ArtifactInventory(documents), Ledger(documents)
+        output, log = (
+            publish(inventory, f"op-{path}", path, b"16\n", "text/plain")
+            for path in ("ff.txt", "log.txt")
+        )
+        assert output is not None
+        assert log is not None
+        pinned = {"artifact": output.artifact_id, "revision": 1}
+        anchors = [{"artifact": log.artifact_id, "revision": 1}]
+        reviews = ReviewStore(documents)
+        reviews.observe("p1", "a", "k", "transcript", {"run": "r"}, {"content": "There are 16."})
+        review = reviews.dispatch("p1", "a", "terminal", author_run="r", owner="o", alias="m")
+        claim = {"type": "claim", "origin": "project", "title": "For 17", "statement": "$a=1$."}
+        made = ledger.change(
+            "p1", {"operation_id": "claim", "reason": "Recorded.", "changes": [claim]}, MAIN
+        )
+        delegation = "dlg-" + "1" * 24
+        checked = {"entry": made.entries[0].entry_id, "handle": "C-1", "revision": 1}
+        delegations = DelegationRecords(documents)
+        delegations.start(
+            "p1",
+            "a",
+            Delegation(
+                delegation_id=delegation, parent="root", run="child", kind="check",
+                brief={"task": "Check it.", "note": "", "inputs": [], "check": checked},
+                started_at=datetime(2026, 10, 15, tzinfo=UTC),
+            ),
+        )  # fmt: skip
+        delegations.end("p1", "a", delegation, Ending("returned", "answered"))
+        evidence = [
+            {"role": "supports", "type": "exact_computation", **pinned},
+            {"role": "supports", "type": "proof", "review": review},
+            {"role": "independent_check", "type": "proof", "delegation": delegation, "checked": 1},
+        ]
+        change = {"entry": "C-1", "expected": 1, "evidence": evidence, "anchors": anchors}
+        ledger.change(
+            "p1", {"operation_id": "evidence", "reason": "Recorded.", "changes": [change]}, MAIN
+        )
+        cited = [{"delegation": delegation, "note": "As returned."}, pinned]
+        record = {"entry": "C-1", "tried": "Swept.", "ending": "limit", "limit": "time",
+                  "references": cited, "anchors": anchors}  # fmt: skip
+        ledger.change("p1", {"operation_id": "work", "reason": "Recorded.", "work": [record]}, MAIN)
+        kept, work = ledger.entry("p1", "C-1"), ledger.work("p1", "C-1")
+    finally:
+        documents.close()
+    client = await workspace(aiohttp_client, state_dir, static_dir)
+    paths = {
+        f"{output.artifact_id}@1": "sessions/a/ff.txt",
+        f"{log.artifact_id}@1": "sessions/a/log.txt",
+    }
+    entry = LedgerEntry.model_validate(await (await client.get(BASE + "/C-1")).json())
+    assert entry.entry == kept
+    assert entry.targets.sessions == {review: "a", delegation: "a"}
+    assert entry.targets.paths == paths
+    page = LedgerWork.model_validate(await (await client.get(BASE + "/C-1/work")).json())
+    assert page.work == work
+    assert (page.targets.sessions, page.targets.paths) == ({delegation: "a"}, paths)
 
 
 @pytest.mark.parametrize(
@@ -562,7 +634,12 @@ async def test_a_frontier_through_the_workspace(
             "fields": {"category": "key-recovery", "conditions": {"model": "classical"},
                        "measures": {"time": 105}},
         }  # fmt: skip
-        ledger.change("p1", {"operation_id": "r1", "reason": "r", "changes": [candidate]}, MAIN)
+        file = publish(ArtifactInventory(documents), "op-t", "t.txt", b"105\n", "text/plain")
+        assert file is not None
+        rests = {"role": "supports", "type": "exact_computation",
+                 "artifact": file.artifact_id, "revision": 1}  # fmt: skip
+        resting = {**candidate, "evidence": [rests]}
+        ledger.change("p1", {"operation_id": "r1", "reason": "r", "changes": [resting]}, MAIN)
         quantum = {**candidate["fields"], "conditions": {"model": "quantum"}}
         more = [candidate, {**candidate, "fields": quantum}]
         ledger.change("p1", {"operation_id": "r2", "reason": "r", "changes": more}, MAIN)
@@ -577,6 +654,9 @@ async def test_a_frontier_through_the_workspace(
         ["R-2", "R-1"],
     )
     assert first.candidates[-1].statement == "Time $2^{105}$."
+    # R-1's evidence pins a file, which the answer names by its path (LG-34).
+    assert first.candidates[-1].artifacts == [{"artifact_id": file.artifact_id, "revision": 1}]
+    assert answer.targets.paths == {f"{file.artifact_id}@1": "sessions/a/t.txt"}
     assert answer.next_groups_after is None
     monkeypatch.setattr(frontier, "SHOWN_RESULTS", 1)
     page = FrontierAnswer.model_validate(

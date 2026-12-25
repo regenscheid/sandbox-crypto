@@ -6,11 +6,13 @@
  * change the ledger through their tools.
  */
 import type { Author } from './api';
-import type { EntryLink, EntrySummary, EntryView } from './api-types';
+import type { EntryLink, EntrySummary, EntryView, LedgerTargets } from './api-types';
 import { describeAuthor } from './authors';
 import { visible } from './text';
 import { PagedList, type ListState } from './pagedList';
 import {
+  agentHref,
+  artifactRevisionHref,
   CATEGORY_NAME,
   categoryHref,
   documentHref,
@@ -153,6 +155,36 @@ export function linkTarget(
             href: findingHref(project, link.session, link.target_id),
           };
   }
+}
+
+/**
+ * A recorded file at the revision a record pins, leading to the file at that revision. Its
+ * path, which the server answers beside the record, names it; without one, its ID does.
+ */
+export function fileTarget(
+  project: string,
+  artifact: string,
+  revision: number | null,
+  targets?: LedgerTargets,
+): LinkTarget {
+  const path = targets?.paths[`${artifact}@${revision}`];
+  return {
+    text: `${visible(path ?? `artifact ${artifact}`)} r${revision ?? '?'}`,
+    href: revision === null ? null : artifactRevisionHref(project, artifact, revision),
+  };
+}
+
+/**
+ * A delegation's card, in the session the server answers beside the record that names the
+ * delegation; null for one the project does not hold.
+ */
+export function delegationHref(
+  project: string,
+  delegation: string,
+  targets?: LedgerTargets,
+): string | null {
+  const session = targets?.sessions[delegation];
+  return session === undefined ? null : agentHref(project, session, delegation);
 }
 
 /** Links grouped by kind, in the order of `LINK_WORDS`, each group in stored order. */

@@ -104,7 +104,8 @@
             label: 'Artifacts',
             href: artifactsHref(projectId),
             icon: 'artifact',
-            current: route.view === 'artifacts' || route.view === 'pdf',
+            current:
+              route.view === 'artifacts' || route.view === 'artifact' || route.view === 'pdf',
           },
           {
             label: 'Ledger',

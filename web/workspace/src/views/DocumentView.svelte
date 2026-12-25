@@ -11,6 +11,7 @@
 <script lang="ts">
   import { untrack } from 'svelte';
   import { api, type CommentThread, type DocumentRevision } from '../lib/api';
+  import type { DocumentBlock } from '../lib/api-types';
   import { guardedWrite } from '../lib/mutation';
   import type { Mismatch } from '../lib/attach';
   import { describeAuthor } from '../lib/authors';
@@ -46,12 +47,15 @@
   } = $props();
   /**
    * Bring the block into view and mark it. The text renders after the article mounts, so
-   * the block is looked for again as it changes, until it is found.
+   * the block is looked for again as it changes, until it is found. The paragraph of a
+   * list's item may have no element of its own: then the item is brought and marked.
    */
-  function focusBlock(node: HTMLElement, wanted: string | null) {
-    let id = wanted;
+  function focusBlock(node: HTMLElement, wanted: DocumentBlock | undefined) {
+    let block = wanted;
+    const element = (id: string | null | undefined) =>
+      id ? node.querySelector(`[data-block="${CSS.escape(id)}"]`) : null;
     const apply = (): boolean => {
-      const found = id ? node.querySelector(`[data-block="${CSS.escape(id)}"]`) : null;
+      const found = element(block?.id) ?? element(block?.parent);
       for (const marked of node.querySelectorAll('.focused'))
         if (marked !== found) marked.classList.remove('focused');
       if (!found || found.classList.contains('focused')) return found !== null;
@@ -64,8 +68,8 @@
     });
     if (!apply()) watcher.observe(node, { childList: true, subtree: true });
     return {
-      update(next: string | null) {
-        id = next;
+      update(next: DocumentBlock | undefined) {
+        block = next;
         if (!apply()) watcher.observe(node, { childList: true, subtree: true });
       },
       destroy: () => watcher.disconnect(),
@@ -557,7 +561,7 @@
               <p>The document was deleted in this revision. Its earlier revisions remain.</p>
             {:else}
               <!-- Only a block of this revision is looked for; another is said to be missing. -->
-              {@const known = block !== null && found.blocks.some((item) => item.id === block)}
+              {@const known = found.blocks.find((item) => item.id === block)}
               {#if block !== null && !known}<p role="status">
                   Block {block} is not in this revision; the link may name an earlier one.
                 </p>{/if}
@@ -582,11 +586,7 @@
                     >
                   </div>
                 {/if}
-                <article
-                  class="document"
-                  use:focusBlock={known ? block : null}
-                  use:watchSelection={found}
-                >
+                <article class="document" use:focusBlock={known} use:watchSelection={found}>
                   <Markdown
                     source={found.text}
                     document={input}

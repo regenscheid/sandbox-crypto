@@ -9,8 +9,8 @@
  * and the issue as the exact text it holds for.
  */
 import { ApiError } from './api';
-import type { EntryView, WorkRecord } from './api-types';
-import type { LinkTarget } from './ledger';
+import type { EntryView, LedgerTargets, WorkRecord } from './api-types';
+import { delegationHref, fileTarget, type LinkTarget } from './ledger';
 import { documentHref, ENTRY_NAME, ledgerEntryHref } from './router';
 import { visible } from './text';
 
@@ -118,30 +118,32 @@ const name = (value: unknown): string | null =>
   typeof value === 'string' && value !== '' ? value : null;
 
 /**
- * A reference as the view shows it: a delegation's outcome, an artifact revision with
- * the start of its SHA-256, a document block at its revision (leading to it), or another
- * work record, named with its ending when it is one read.
+ * A reference as the view shows it: a delegation's outcome, leading to its card, a file at
+ * its revision with the start of its SHA-256 or a document block at its revision, each
+ * leading to it, or another work record, named with its ending when it is one read.
  */
 export function referenceView(
   project: string,
   reference: Record<string, unknown>,
   read: readonly WorkRecord[] = [],
+  targets?: LedgerTargets,
 ): ReferenceView {
   const note = typeof reference.note === 'string' ? visible(reference.note) : '';
   const revision = count(reference.revision);
   const delegation = name(reference.delegation);
   if (delegation !== null) {
-    return { text: `the outcome of delegation ${visible(delegation)}`, href: null, note };
+    return {
+      text: `the outcome of delegation ${visible(delegation)}`,
+      href: delegationHref(project, delegation, targets),
+      note,
+    };
   }
   const artifact = name(reference.artifact);
   if (artifact !== null) {
     const digest =
       typeof reference.sha256 === 'string' ? `, sha256 ${reference.sha256.slice(0, 12)}…` : '';
-    return {
-      text: `artifact ${visible(artifact)} r${revision ?? '?'}${visible(digest)}`,
-      href: null,
-      note,
-    };
+    const file = fileTarget(project, artifact, revision, targets);
+    return { text: `${file.text}${visible(digest)}`, href: file.href, note };
   }
   const document = name(reference.document);
   if (document !== null) {

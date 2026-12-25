@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 import { describe, expect, it } from 'vitest';
 import {
+  artifactRevisionHref,
   categoryHref,
   documentHref,
   findingHref,
@@ -86,7 +87,17 @@ describe('routes', () => {
     [`#/projects/p1/artifacts/art-1/revisions/0/${SHA}`, { view: 'missing' }],
     [`#/projects/p1/artifacts/art-1/revisions/2/${SHA.toUpperCase()}`, { view: 'missing' }],
     ['#/projects/p1/artifacts/art-1/revisions/2/abc', { view: 'missing' }],
-    ['#/projects/p1/artifacts/art-1/revisions/2', { view: 'missing' }],
+    [
+      '#/projects/p1/artifacts/art-1/revisions/2',
+      { view: 'artifact', project: 'p1', artifact: 'art-1', revision: 2 },
+    ],
+    [
+      '#/projects/p1/artifacts/art-1/revisions/999999999',
+      { view: 'artifact', project: 'p1', artifact: 'art-1', revision: 999999999 },
+    ],
+    ['#/projects/p1/artifacts/art-1/revisions/0', { view: 'missing' }],
+    ['#/projects/p1/artifacts/art-1/revisions/1000000000', { view: 'missing' }],
+    ['#/projects/p1/artifacts/art-1/revisions', { view: 'missing' }],
     ['#/projects/p1/memory', { view: 'memory', project: 'p1' }],
     ['#/projects/p1/documents', { view: 'documents', project: 'p1' }],
     ['#/projects/p1/artifacts', { view: 'artifacts', project: 'p1' }],
@@ -165,6 +176,12 @@ describe('routes', () => {
       page: null,
     });
     expect(parseRoute(pdfHref('p 1', 'art/1', 3, SHA, 7))).toMatchObject({ page: 7 });
+    expect(parseRoute(artifactRevisionHref('p 1', 'art/1', 3))).toEqual({
+      view: 'artifact',
+      project: 'p 1',
+      artifact: 'art/1',
+      revision: 3,
+    });
     expect(parseRoute(ledgerHref('p 1'))).toEqual({ view: 'ledger', project: 'p 1' });
     expect(parseRoute(memoryHref('p/1'))).toEqual({ view: 'memory', project: 'p/1' });
     expect(parseRoute(findingHref('p 1', 's/1', 'f#2'))).toEqual({

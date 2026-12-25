@@ -6,7 +6,7 @@
 <script lang="ts">
   import { untrack } from 'svelte';
   import { api } from '../lib/api';
-  import type { EntryView, WorkRecord } from '../lib/api-types';
+  import type { EntryView, LedgerTargets, WorkRecord } from '../lib/api-types';
   import { assessable, WORK_PAGE, type Assessing } from '../lib/ledgerWork';
   import { emptyList, PagedList } from '../lib/pagedList';
   import ErrorMessage from './ErrorMessage.svelte';
@@ -38,11 +38,20 @@
     await changed();
   }
   const records = $state(emptyList<WorkRecord, number>());
+  /** What opens and names the delegations and files the records read name. */
+  const targets = $state<LedgerTargets>({ sessions: {}, paths: {} });
   // The entry view is keyed by the entry and revision it shows, so its ID never changes here.
   const id = untrack(() => entry.entry_id);
   const list = new PagedList(records, async (before) => {
     const found = await api.ledgerWork(projectId, id, before, WORK_PAGE);
-    return { items: found.work.records, next: found.work.next_before };
+    return {
+      items: found.work.records,
+      next: found.work.next_before,
+      shown: () => {
+        Object.assign(targets.sessions, found.targets.sessions);
+        Object.assign(targets.paths, found.targets.paths);
+      },
+    };
   });
   void list.reload();
   let seen = untrack(() => changes);
@@ -59,7 +68,7 @@
 {#if records.items.length}
   <ul class="work-records">
     {#each records.items as record (record.record_id)}
-      <Record {projectId} {record} read={records.items}>
+      <Record {projectId} {record} read={records.items} {targets}>
         {#if assessable(entry, record)}
           {#if assessing?.claim === record.record_id}
             <Assessment

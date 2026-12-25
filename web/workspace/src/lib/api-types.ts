@@ -1389,6 +1389,7 @@ export interface FrontierAnswer {
   frontier: FrontierView;
   next_groups_after: number | null;
   next_groups_key: string | null;
+  targets: LedgerTargets;
 }
 
 /** A page of a project's frontier categories. */
@@ -1782,6 +1783,7 @@ export interface LedgerEntry {
   observed_at: string;
   entry: EntryView;
   read: SourceRead[];
+  targets: LedgerTargets;
 }
 
 /** The gate for one ledger entry as it reads now (LG-17). */
@@ -1805,11 +1807,18 @@ export interface LedgerListing {
   page: EntryPage;
 }
 
+/** What opens the reviews and delegations, and names the files, that evidence, references and anchors name by ID alone (LG-34). The workspace answers it beside the records, which stay as the ledger keeps them, as agents read them. */
+export interface LedgerTargets {
+  sessions: Record<string, string>;
+  paths: Record<string, string>;
+}
+
 /** A page of the work records on a ledger entry, newest first (LG-6). */
 export interface LedgerWork {
   project_id: string;
   observed_at: string;
   work: WorkPage;
+  targets: LedgerTargets;
 }
 
 export interface LicenseObservation {
@@ -2963,6 +2972,7 @@ export interface RevisionInfo {
 export interface RevisionListing {
   revisions: ArtifactEntry[];
   next_before: number | null;
+  viewer: boolean;
 }
 
 /** One recorded package and its declared license, including unchanged packages. */

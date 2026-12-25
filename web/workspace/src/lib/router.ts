@@ -13,8 +13,10 @@
  *   `…/revisions/<number>` one of its revisions, and `…/revisions/<number>/blocks/<block>`
  *   that revision with one block in focus (a finding's anchor, say);
  * - `#/projects/<project>/documents/<document>/history` who changed what in it;
- * - `#/projects/<project>/artifacts/<artifact>/revisions/<number>/<sha256>` a published
- *   PDF in the viewer, and `…/pages/<page>` opened at a page (a quote's);
+ * - `#/projects/<project>/artifacts/<artifact>/revisions/<number>` one recorded file at
+ *   exactly that revision, in the file viewer, as a ledger entry's evidence leads to it,
+ *   and `…/revisions/<number>/<sha256>` a published PDF in the viewer, with
+ *   `…/pages/<page>` opened at a page (a quote's);
  * - `#/projects/<project>/files/<session>/<run>` the project's artifacts that a run
  *   recorded, as a delegation's files link to them;
  * - `#/projects/<project>/memory` the project memory: its entries and the proposals that
@@ -56,6 +58,7 @@ export type Route =
       block: string | null;
     }
   | { view: 'history'; project: string; document: string }
+  | { view: 'artifact'; project: string; artifact: string; revision: number }
   | {
       view: 'pdf';
       project: string;
@@ -96,6 +99,9 @@ function decoded(part: string): string | null {
     return null;
   }
 }
+
+/** The largest revision a route names, which is the server's own limit. */
+export const MAX_REVISION = 999999999;
 
 function revision(part: string | undefined): number | null {
   return part !== undefined && /^[1-9][0-9]{0,8}$/.test(part) ? Number(part) : null;
@@ -188,6 +194,10 @@ export function parseRoute(hash: string): Route {
         : null;
     if (number !== null && (parts.length === 6 || block !== null))
       return { view: 'document', project, document: name, revision: number, block };
+  }
+  if (parts[2] === 'artifacts' && parts[4] === 'revisions' && parts.length === 6) {
+    const number = revision(parts[5]);
+    if (number !== null) return { view: 'artifact', project, artifact: name, revision: number };
   }
   if (
     parts[2] === 'artifacts' &&
@@ -311,6 +321,11 @@ export function historyHref(project: string, document: string): string {
   return `${documentHref(project, document)}/history`;
 }
 
+/** One recorded file at exactly that revision, in the file viewer. */
+export function artifactRevisionHref(project: string, artifact: string, revision: number): string {
+  return `${projectHref(project)}/artifacts/${encodeURIComponent(artifact)}/revisions/${revision}`;
+}
+
 /** A published PDF revision in the viewer; at `page`, opened at that page. */
 export function pdfHref(
   project: string,
@@ -319,7 +334,7 @@ export function pdfHref(
   sha256: string,
   page?: number,
 ) {
-  const base = `${projectHref(project)}/artifacts/${encodeURIComponent(artifact)}/revisions/${revision}/${sha256}`;
+  const base = `${artifactRevisionHref(project, artifact, revision)}/${sha256}`;
   return page === undefined ? base : `${base}/pages/${page}`;
 }
 

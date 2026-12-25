@@ -80,12 +80,14 @@ function answer(
   groups: FrontierGroup[],
   next: string | null,
   fields: Partial<View> = {},
+  paths: Record<string, string> = {},
 ): FrontierAnswer {
   return {
     project_id: 'p1',
     observed_at: 'now',
     next_groups_after: null,
     next_groups_key: next,
+    targets: { sessions: {}, paths },
     frontier: {
       category: {
         category: 'key-recovery',
@@ -156,6 +158,35 @@ describe('the frontier view', () => {
     expect(queries).toEqual(['', after(PRIMAL)]);
     expect(headings(root)).toEqual(['attack: primal', 'attack: dual']);
     expect(button(root, 'More groups')).toBeUndefined();
+  });
+
+  it('names the files its results rest on by the paths each page answers', async () => {
+    const resting = (handle: string, artifact_id: string) =>
+      result(handle, { artifacts: [{ artifact_id, revision: 1 }] });
+    server({
+      '': answer(
+        [group('primal', { best: [resting('R-1', 'art-1')] })],
+        PRIMAL,
+        { unplaced: [resting('R-3', 'art-3')] },
+        { 'art-1@1': 'shared/primal.json', 'art-3@1': 'shared/old.json' },
+      ),
+      [after(PRIMAL)]: answer(
+        [group('dual', { best: [resting('R-2', 'art-2')] })],
+        null,
+        {},
+        { 'art-2@1': 'shared/dual.json' },
+      ),
+    });
+    const root = show();
+    await settle();
+    button(root, 'More groups')!.click();
+    await settle();
+    const files = [...root.querySelectorAll('a')].filter((a) => a.textContent?.includes('.json'));
+    expect(files.map((a) => [a.textContent, a.getAttribute('href')])).toEqual([
+      ['shared/primal.json r1', '#/projects/p1/artifacts/art-1/revisions/1'],
+      ['shared/dual.json r1', '#/projects/p1/artifacts/art-2/revisions/1'],
+      ['shared/old.json r1', '#/projects/p1/artifacts/art-3/revisions/1'],
+    ]);
   });
 
   it('reads older candidates, window by window, and back to the newest', async () => {

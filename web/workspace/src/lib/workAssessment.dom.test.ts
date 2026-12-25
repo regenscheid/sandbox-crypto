@@ -139,6 +139,7 @@ function server(state: {
           project_id: 'p1',
           observed_at: 'now',
           work: { entry_id: ID, handle: 'I-1', records: state.records, next_before: null },
+          targets: { sessions: {}, paths: {} },
         });
       }
       if (url.endsWith('/gate')) {

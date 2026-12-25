@@ -6,9 +6,15 @@
  * revision of it, each result's measures, marks and indicators, and the warning about
  * groups that look alike. Everything an agent wrote is shown as text.
  */
-import type { CategoryMeasure, CategoryRevised, FrontierGroup, FrontierResult } from './api-types';
+import type {
+  CategoryMeasure,
+  CategoryRevised,
+  FrontierGroup,
+  FrontierResult,
+  LedgerTargets,
+} from './api-types';
 import { formatTime } from './format';
-import { authorText } from './ledger';
+import { authorText, fileTarget, type LinkTarget } from './ledger';
 import { EVIDENCE_TYPE_WORDS } from './ledgerEvidence';
 import { codePoint, visible } from './text';
 
@@ -97,21 +103,29 @@ export function disputedText(result: Pick<FrontierResult, 'revision'>): string {
   return `Disputed: shown as r${result.revision}, the revision before it was disputed.`;
 }
 
-/** A result's indicators in words: its evidence types, pinned artifacts, open findings and flags. */
+/** A result's indicators in words: its evidence types, open findings and flags. */
 export function indicatorsText(result: FrontierResult): string[] {
   const types = result.evidence_types.map(
     (type) => EVIDENCE_TYPE_WORDS[type as keyof typeof EVIDENCE_TYPE_WORDS] ?? type,
   );
-  const pinned = result.artifacts.map((artifact) => {
-    const { artifact_id, revision } = artifact;
-    return `${String(artifact_id)} r${String(revision)}`;
-  });
   const count = (n: number, one: string) => `${n} ${one}${n === 1 ? '' : 's'}`;
   return [
     types.length ? `Evidence: ${types.join(', ')}` : 'No evidence',
-    ...(pinned.length ? [`Artifacts: ${pinned.join(', ')}`] : []),
     `${count(result.open_findings, 'open finding')}, ${count(result.open_flags, 'open flag')}`,
   ];
+}
+
+/** The files a result's evidence pins, each leading to that file at its revision. */
+export function artifactLinks(
+  project: string,
+  result: FrontierResult,
+  targets?: LedgerTargets,
+): LinkTarget[] {
+  return result.artifacts.map(({ artifact_id, revision }) => {
+    const at =
+      Number.isSafeInteger(revision) && (revision as number) >= 1 ? (revision as number) : null;
+    return fileTarget(project, String(artifact_id), at, targets);
+  });
 }
 
 /**

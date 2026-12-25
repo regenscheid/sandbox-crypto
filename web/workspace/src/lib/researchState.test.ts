@@ -164,9 +164,24 @@ describe('where a revision comes from', () => {
     expect(
       anchorView('p1', { message: 'msg-1', kind: 'tool_result', start: 0, end: 80 }).text,
     ).toBe('tool result msg-1, characters 0–80');
-    expect(
-      anchorView('p1', { artifact: 'artifact-1', revision: 2, sha256: 'ab'.repeat(32) }).text,
-    ).toBe('artifact artifact-1 r2 (sha256 abababababab…)');
+    // A file it observed, and the delegation whose outcome the platform recorded.
+    const targets = {
+      sessions: { 'dlg-1': 's1' },
+      paths: { 'artifact-1@2': 'sessions/s1/ff.json' },
+    };
+    const file = { artifact: 'artifact-1', revision: 2, sha256: 'ab'.repeat(32) };
+    expect(anchorView('p 1', file, targets)).toEqual({
+      text: 'sessions/s1/ff.json r2 (sha256 abababababab…)',
+      href: '#/projects/p%201/artifacts/artifact-1/revisions/2',
+      quote: null,
+    });
+    expect(anchorView('p1', file).text).toBe('artifact artifact-1 r2 (sha256 abababababab…)');
+    expect(anchorView('p1', { delegation: 'dlg-1' }, targets)).toEqual({
+      text: 'the outcome of delegation dlg-1',
+      href: '#/projects/p1/sessions/s1/agents/dlg-1',
+      quote: null,
+    });
+    expect(anchorView('p1', { delegation: 'dlg-1' }).href).toBeNull();
     expect(anchorView('p1', { memory: 'mem-3', revision: 2 })).toEqual({
       text: 'memory entry mem-3 r2',
       href: '#/projects/p1/memory',
