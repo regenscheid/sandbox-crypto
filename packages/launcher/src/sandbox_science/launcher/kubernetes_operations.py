@@ -209,7 +209,8 @@ class Operator:
             )
             + " > plan.json",
             "# 2. Find the sandbox's claim (workspace-SANDBOX); nothing may mount it now. Then"
-            " the node its volume is bound to (NODE), printed by the third command: a claim"
+            " the node its volume is bound to (NODE), printed by the `get pvc CLAIM`"
+            " command below: a claim"
             " bound before its first consumer has none, and then leave --node out of step 3"
             " altogether, since the option takes a node name and an empty one is refused. Then"
             " the claim's directory the sandbox mounts (SUB_PATH), empty for its root: a sandbox"
@@ -490,7 +491,8 @@ class Operator:
             " environment and holds it stopped (no expiry); prints the plan.",
             line(self._restore_plan(manifest, target)) + " > restore.json",
             "# 2. Find the new sandbox's claim (workspace-SANDBOX); nothing may mount it now."
-            " Then the node its volume is bound to (NODE), printed by the third command: a claim"
+            " Then the node its volume is bound to (NODE), printed by the `get pvc CLAIM`"
+            " command below: a claim"
             " bound before its first consumer has none, and then leave --node out of step 3"
             " altogether, since the option takes a node name and an empty one is refused. Then"
             " the claim's directory the sandbox mounts (SUB_PATH), empty for its root: a target"
