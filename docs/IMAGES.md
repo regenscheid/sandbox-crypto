@@ -170,8 +170,8 @@ Every download is pinned and checked:
 
 | Source | Pin | Check | License |
 | --- | --- | --- | --- |
-| Ubuntu 24.04 | `docker.io/library/ubuntu:24.04@sha256:534baea6a22c03a63003dbc8dbe78fe34bc0d7e595d9a9dc9834884ff530eb55` (24.04.5, 2026-09-17) | Image digest | Ubuntu's packages, each under its own license |
-| Ubuntu packages | The archive as it was at snapshot `20261010T000000Z` ([snapshot.ubuntu.com](https://snapshot.ubuntu.com)); the record lists each version | apt's signed indexes | Each package's own (`/usr/share/doc/*/copyright`) |
+| Ubuntu 24.04 | `docker.io/library/ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09` (24.04.5, rebuilt 2026-12-14) | Image digest | Ubuntu's packages, each under its own license |
+| Ubuntu packages | The archive as it was at snapshot `20261222T000000Z` ([snapshot.ubuntu.com](https://snapshot.ubuntu.com)); the record lists each version | apt's signed indexes | Each package's own (`/usr/share/doc/*/copyright`) |
 | micromamba | Release `2.9.0-0` from `mamba-org/micromamba-releases`, a static binary | Its published SHA-256 | BSD-3-Clause, with bundled libraries under MIT, OpenSSL and similar terms |
 | Conda packages | `images/<profile>/conda-lock.yml`: every package from conda-forge for linux-64 and linux-aarch64 | Each package's SHA-256, which micromamba checks | Each package's own; listed in the record |
 | G6K | `fplll/g6k` at `c71e084dd003e1ffbfe8c91a7211b0ce9da22245` (2025-11-09, version 0.1.2) | Git commit hash | GPL-2.0-or-later |
