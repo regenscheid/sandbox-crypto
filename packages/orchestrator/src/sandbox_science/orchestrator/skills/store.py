@@ -29,6 +29,7 @@ from sandbox_science.orchestrator.pricing import CostSource, source_of
 from . import allow
 from .builtin import BUILTIN, DELEGATING, PLATFORM, ROLES
 from .packs import (
+    HIDDEN_SECONDS,
     LINK_SECONDS,
     NAME,
     SHORT,
@@ -665,22 +666,34 @@ class SkillStore:
 
 def _read(files: tuple[PackFile, ...]) -> dict[str, Any]:
     """What an import's report says of its files' text, whose reading takes seconds for a
-    pack at its limits."""
+    pack at its limits. Each check has its own processor time and says which files it left
+    out, since a pack made to be slow can take all of it."""
     report: dict[str, Any] = {}
+    warnings: list[str] = []
     links, unchecked = broken_links(files)
     if links:
         # Relative links that name no file of the snapshot (SK-32).
         report["broken_links"] = _capped(links)
     if unchecked:
-        more = f" and {len(unchecked) - 1} more" if len(unchecked) > 1 else ""
-        report["warnings"] = [
-            f"checking links stopped after {LINK_SECONDS:g} s: those of "
-            f"{unchecked[0][:200]}{more} are not checked"
-        ]
-    if marked := hidden(files):
+        warnings.append(_stopped("checking links", LINK_SECONDS, unchecked, "checked"))
+    marked, unscanned = hidden(files)
+    if marked:
         # Shown as code points wherever a run is given them (SK-14).
         report["hidden_characters"] = _capped(marked)
+    if unscanned:
+        warnings.append(
+            _stopped("looking for hidden characters", HIDDEN_SECONDS, unscanned, "scanned")
+        )
+    if warnings:
+        report["warnings"] = warnings
     return report
+
+
+def _stopped(what: str, seconds: float, left: list[str], done: str) -> str:
+    """The warning for a check that stopped at its time limit, naming the first file it
+    left out and counting the rest."""
+    more = f" and {len(left) - 1} more" if len(left) > 1 else ""
+    return f"{what} stopped after {seconds:g} s: those of {left[0][:200]}{more} are not {done}"
 
 
 def _add(

@@ -100,8 +100,34 @@ def test_a_deep_path_costs_no_more_than_its_length() -> None:
 
 
 @pytest.mark.parametrize("char", ["\0", "\ufe0f"])
-def test_hidden_characters_are_counted_in_time_linear_in_the_text(char: str) -> None:
+def test_hidden_characters_are_counted_in_time_linear_in_the_text(
+    monkeypatch: pytest.MonkeyPatch, char: str
+) -> None:
+    monkeypatch.setattr(packs, "HIDDEN_SECONDS", math.inf)
     assert_linear(lambda text: hidden(_files({"a/SKILL.md": text})), char)
+
+
+def test_a_scan_for_hidden_characters_past_its_time_says_which_files_it_left_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A pack of 32 MiB of variation selectors, within every other limit, took 11 s of a
+    worker thread: every one of them must be read to say whether it selects an emoji. On a
+    clock that moves on by a second each time it is read: what was scanned before the
+    limit is reported, and the warning names the next file and counts the rest."""
+    files = {"alpha/SKILL.md": SKILL + "\u200b"}
+    files |= {f"alpha/{name}.md": "\u200b" for name in ("a", "b", "c")}
+    reads = itertools.count()
+    monkeypatch.setattr(packs, "LINK_SECONDS", math.inf)  # the links are checked throughout
+    monkeypatch.setattr(time, "thread_time", lambda: next(reads))
+    report = _report(tmp_path / "state", files)
+    assert [item["path"] for item in report["hidden_characters"]] == [
+        "alpha/SKILL.md",
+        "alpha/a.md",
+    ]
+    assert report["warnings"] == [
+        "looking for hidden characters stopped after 2 s: those of alpha/b.md and 1 more "
+        "are not scanned"
+    ]
 
 
 @pytest.mark.parametrize(

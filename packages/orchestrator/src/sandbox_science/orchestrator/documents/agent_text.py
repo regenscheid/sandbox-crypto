@@ -120,6 +120,20 @@ def hidden_characters(text: str) -> list[tuple[int, str]]:
     ]
 
 
+def hidden_count(text: str) -> int:
+    """How many characters of ``text`` are hidden, counted without their positions, which
+    a text of nothing else would build one tuple each for (``hidden_characters``). Only a
+    variation selector needs its place, which says whether it selects an emoji."""
+    marks = {char for char in set(text) if is_hidden(char)}
+    counted = sum(text.count(char) for char in marks if char != _SELECTOR)
+    if _SELECTOR in marks:
+        at = text.find(_SELECTOR)
+        while at >= 0:
+            counted += not _selects_emoji(text, at)
+            at = text.find(_SELECTOR, at + 1)
+    return counted
+
+
 def hidden_references(text: str) -> list[tuple[int, str, str]]:
     """Each character reference that a rendering shows as a hidden character: its
     position, the first hidden character it gives (a named one can give two, such as a

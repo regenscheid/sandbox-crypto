@@ -33,6 +33,7 @@ from sandbox_science.orchestrator.control.errors import UNAVAILABLE
 from sandbox_science.orchestrator.documents.agent_text import (
     CHIPS,
     hidden_characters,
+    hidden_count,
     is_hidden,
     newlines,
     visible,
@@ -193,6 +194,13 @@ def body(text: str) -> str:
     return found[2] if found is not None else text
 
 
+HIDDEN_SECONDS: Final = 2.0
+"""The processor time the scan for a pack's hidden characters may take, as the check of
+its links has (``LINK_SECONDS``). A pack of 32 MiB, the most one holds, takes about 0.1 s
+of ordinary text, and 11 s of variation selectors, whose every place must be read to say
+whether it selects an emoji."""
+
+
 def served(text: str) -> str:
     """Pack text as a run is given it: line ends made line feeds, as kept text's are, then
     each hidden character, and each that can pass for other text, written as its code
@@ -200,17 +208,24 @@ def served(text: str) -> str:
     return visible(newlines(text))
 
 
-def hidden(files: tuple[PackFile, ...]) -> list[dict[str, Any]]:
-    """The text files with hidden characters, and how many each has, for the report."""
+def hidden(files: tuple[PackFile, ...]) -> tuple[list[dict[str, Any]], list[str]]:
+    """The text files with hidden characters, and how many each has, for the report; then
+    the files not scanned, once the scan had taken ``HIDDEN_SECONDS``. A pack of 32 MiB of
+    variation selectors, within every other limit, took 11 s of a worker thread."""
+    limit = time.thread_time() + HIDDEN_SECONDS
     found: list[dict[str, Any]] = []
+    unscanned: list[str] = []
     for file in files:
         try:
             text = file.content.decode()
         except UnicodeDecodeError:
             continue  # binary: read as such, never shown as text
-        if count := len(hidden_characters(newlines(text))):  # a CR line end is no secret
+        if time.thread_time() > limit:
+            unscanned.append(file.path)
+            continue
+        if count := hidden_count(newlines(text)):  # a CR line end is no secret
             found.append({"path": file.path, "characters": count})
-    return found
+    return found, unscanned
 
 
 _SCHEME: Final = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*:")
