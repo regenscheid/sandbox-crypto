@@ -261,7 +261,7 @@ The rest of the application config also needs these Mac-specific corrections:
    (`ghcr.io/regenscheid/sandbox-crypto/orchestrator:6bb73871` and
    `6bb738718cdde53199aacfd580eae005e983e3f9`); the launcher rejects a mismatch.
 5. Build the web application and math checker in this checkout. They need
-   Node.js 22.12 or newer; use 22.13 or newer for figure checks:
+   Node.js 22.13 or newer:
 
    ```sh
    cd web/workspace
