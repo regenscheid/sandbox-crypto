@@ -10,6 +10,8 @@ import { revisionOf } from '../editor/revisionTesting';
 import DocumentView from '../views/DocumentView.svelte';
 import type { CommentThread, DocumentRevision } from './api';
 import { documentDrafts } from './drafts';
+import { places } from './places';
+import { followLink } from './placesTesting';
 import { reactiveProps } from './reactiveProps.svelte';
 
 const mounted: ReturnType<typeof mount>[] = [];
@@ -168,6 +170,17 @@ it.each([
   const marked = await shown(() => root.querySelector('.focused'));
   expect([marked.tagName, marked.textContent!.trim()]).toEqual([tag, words]);
 });
+it.each([
+  ['a link names, into view', false],
+  ['the page was left with, not into view, on coming back', true],
+])('brings the block %s', async (_, back) => {
+  const scrolled = vi.spyOn(Element.prototype, 'scrollIntoView').mockImplementation(() => {});
+  vi.spyOn(places, 'holds').mockReturnValue(back);
+  server();
+  const { root } = await open({ revision: 1, block: 'b2' });
+  await shown(() => root.querySelector('.focused'));
+  expect(scrolled).toHaveBeenCalledTimes(back ? 0 : 1);
+});
 const rich = (root: HTMLElement) =>
   root.querySelector<HTMLElement>('[aria-label="Rich document editor"]');
 const button = (root: HTMLElement, name: string) =>
@@ -206,6 +219,31 @@ it('lands in the editor on the current revision, with the comments beside it', a
   await settle();
   expect(root.querySelector('.document-reading')).toBeNull();
   expect(rich(root)).toBe(editor);
+});
+
+it('opens on Back in the view the user left it in, and in the editor from a link', async () => {
+  server();
+  history.replaceState(null, '', '#/projects/p1/documents/doc-1');
+  const end = places.follow(() => {});
+  const first = await open();
+  await shown(() => rich(first.root));
+  button(first.root, 'Reading view')!.click();
+  await settle();
+  const leave = async (hash: string) => {
+    followLink(hash);
+    await unmount(mounted.pop()!);
+    document.body.innerHTML = '';
+  };
+  await leave('#/projects/p1/ledger');
+  history.back();
+  const again = await open();
+  await shown(() => again.root.querySelector('.document-reading'));
+  expect(rich(again.root)).toBeNull();
+  await leave('#/projects/p1/documents/doc-1');
+  const fresh = await open();
+  await shown(() => rich(fresh.root));
+  expect(fresh.root.querySelector('.document-reading')).toBeNull();
+  end();
 });
 
 it('opens an earlier revision, and a block a link names, in the reading view', async () => {

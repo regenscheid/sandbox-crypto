@@ -13,6 +13,7 @@
   import { chatApi } from '../lib/chat';
   import { formatCost, formatTime } from '../lib/format';
   import { statusText } from '../lib/ledger';
+  import { places } from '../lib/places';
   import {
     artifactsHref,
     documentHref,
@@ -39,7 +40,8 @@
   const SHOWN = 5;
   /** The sessions listed before "Show all", and the open ones asked whether they work. */
   const SESSIONS = 6;
-  let everySession = $state(false);
+  let everySession = $state(places.kept<boolean>('sessions') ?? false);
+  $effect(() => places.keep('sessions', () => everySession));
   const ordered = (sessions: readonly ProjectSession[]) =>
     [...sessions].sort(
       (a, b) =>

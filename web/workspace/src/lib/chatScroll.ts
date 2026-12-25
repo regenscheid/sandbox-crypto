@@ -22,10 +22,15 @@ export const FOLLOW_SLACK = 72;
 const end = (box: Box): number => Math.max(0, box.scrollHeight - box.clientHeight);
 
 export class ChatScroll {
-  #following = true;
+  #following: boolean;
   /** Where the newest output was when last looked at, and where the box was scrolled to. */
   #end = 0;
   #top = 0;
+
+  /** `following` is false for a reader who comes back to a place further up. */
+  constructor(following = true) {
+    this.#following = following;
+  }
 
   /** Whether new output keeps the bottom in view; otherwise Jump to latest shows. */
   get following(): boolean {

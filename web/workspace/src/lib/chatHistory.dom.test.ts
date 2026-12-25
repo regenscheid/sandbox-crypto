@@ -9,6 +9,8 @@ import type { ChatMessage, PendingApproval, Question, RunEvent } from './api-typ
 import { PAGE } from './chat';
 import { foldTranscript } from './conversation';
 import { FIGURES_PER_TEXT } from './figureRefs';
+import { places } from './places';
+import { followLink } from './placesTesting';
 
 vi.mock('./conversation', { spy: true });
 
@@ -177,6 +179,9 @@ function session(count: number) {
     /** The reviewer's findings offered to a run: one item with a card for each. */
     findings: (number: number, ...ids: string[]) =>
       add(number, 'notice', { source: 'reviews', ids: ids.map((id) => `${id}-r1`) }),
+    /** Delegations of the run that ended, told of at once: an item for each. */
+    outcomes: (number: number, ...ids: string[]) =>
+      add(number, 'notice', { source: 'delegations', ids }),
     /** Two steps in a run: one folded group. */
     steps: (number: number) => {
       for (const id of ['a', 'b']) {
@@ -275,10 +280,10 @@ async function panel(work: ReturnType<typeof session>) {
   });
   vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function (this: Element) {
     // The box is below the page's header.
-    if (this === box) return { top: 50, bottom: 50 + size.view } as DOMRect;
+    if (this === box) return { top: 50, bottom: 50 + size.view, height: size.view } as DOMRect;
     const all = items();
     const at = 50 + total(all.slice(0, all.indexOf(this))) - box.scrollTop;
-    return { top: at, bottom: at + tall(this) } as DOMRect;
+    return { top: at, bottom: at + tall(this), height: tall(this) } as DOMRect;
   });
   const seen = { top: 0, height: 0, view: 0 };
   /** The scroll event of the frame, its callbacks, then the observer of what changed size. */
@@ -603,6 +608,164 @@ describe('a reader further up', () => {
     size.foot = 300;
     frame();
     expect(gap()).toBe(0);
+  });
+});
+
+describe('a reader who opens another page', () => {
+  let end: () => void;
+  beforeEach(() => {
+    history.replaceState(null, '', '#/session');
+    end = places.follow(() => {});
+  });
+  afterEach(() => {
+    followLink('#/');
+    end();
+  });
+  function leave({ component, target }: Awaited<ReturnType<typeof panel>>): void {
+    followLink('#/evidence');
+    mounted.splice(mounted.indexOf(component), 1);
+    unmount(component);
+    target.remove();
+  }
+  /** Runs 6 to 15 of a session, five of them earlier ones, and question 10 on screen. */
+  async function reading() {
+    const work = session(15);
+    const first = await panel(work);
+    first.button('Show earlier messages')!.click();
+    await first.settle();
+    first.scrollTo(700);
+    expect(first.at(10)).toBe(100);
+    return { work, first };
+  }
+  const wheel = (deltaY: number, deltaX = 0) => new WheelEvent('wheel', { deltaY, deltaX });
+
+  it('is where they were on Back, whatever came meanwhile', async () => {
+    const { work, first } = await reading();
+    leave(first);
+    work.answer(15);
+    work.start(16);
+    history.back();
+    const { box, size, frame, poll, runs, at, gap, button } = await panel(work);
+    expect(runs()).toEqual([6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16].map(runName));
+    expect(at(10)).toBe(100);
+    expect(button('Jump to latest')).toBeDefined();
+    // Cards and pictures above take their heights, a swipe to go back runs out, more comes.
+    size.message.set(7, 300);
+    frame();
+    box.dispatchEvent(wheel(2, -60));
+    size.message.set(8, 300);
+    frame();
+    work.answer(16);
+    await poll();
+    expect(at(10)).toBe(100);
+    button('Jump to latest')!.click();
+    frame();
+    expect(gap()).toBe(0);
+  });
+
+  it('is taken nowhere once they go on from there', async () => {
+    const { work, first } = await reading();
+    leave(first);
+    history.back();
+    const { box, size, frame, at } = await panel(work);
+    box.dispatchEvent(wheel(100));
+    size.message.set(7, 300);
+    frame();
+    expect(at(10)).toBe(400);
+  });
+
+  it('follows the newest output on Back if they did, with the earlier ones shown', async () => {
+    const { work, first } = await reading();
+    first.button('Jump to latest')!.click();
+    first.frame();
+    leave(first);
+    work.answer(15);
+    history.back();
+    const { poll, runs, gap, button } = await panel(work);
+    expect(runs()).toEqual([6, 7, 8, 9, 10, 11, 12, 13, 14, 15].map(runName));
+    expect(gap()).toBe(0);
+    expect(button('Jump to latest')).toBeUndefined();
+    work.answer(15);
+    await poll();
+    expect(gap()).toBe(0);
+  });
+
+  it('finds the newest output when they follow a link to the session', async () => {
+    const { work, first } = await reading();
+    leave(first);
+    followLink('#/session');
+    const { runs, gap } = await panel(work);
+    expect(runs()).toEqual([11, 12, 13, 14, 15].map(runName));
+    expect(gap()).toBe(0);
+  });
+
+  it('is there, too, when they had left again or turned the wheel before it was read', async () => {
+    const { work, first } = await reading();
+    leave(first);
+    history.back();
+    work.gate = new Promise(() => {});
+    leave(await panel(work));
+    history.back();
+    let go!: () => void;
+    work.gate = new Promise((resolve) => (go = resolve));
+    const { box, settle, runs, at } = await panel(work);
+    expect(runs()).toEqual([]);
+    box.dispatchEvent(wheel(-100));
+    go();
+    await settle();
+    expect(at(10)).toBe(100);
+  });
+
+  it('is at the item they read once that is read, however long its run is', async () => {
+    const work = session(12);
+    // More than one read of the chat brings.
+    work.calls(10, 6 * PAGE);
+    for (let answer = 1; answer <= 4; answer++) work.answer(10, `Answer ${answer}.`);
+    const first = await panel(work);
+    await first.poll();
+    const last = ({ box }: typeof first) =>
+      [...box.querySelectorAll('.transcript > li')].find((item) =>
+        item.textContent!.includes('Answer 4.'),
+      );
+    first.scrollTo(1000);
+    expect(last(first)!.getBoundingClientRect().top - 50).toBe(200);
+    leave(first);
+    // Until it is read they are at what is there of the run, and may leave again.
+    history.back();
+    const second = await panel(work);
+    expect(last(second)).toBeUndefined();
+    expect(second.at(10)).toBe(200);
+    leave(second);
+    history.back();
+    const back = await panel(work);
+    await back.poll();
+    expect(last(back)!.getBoundingClientRect().top - 50).toBe(200);
+  });
+
+  it('is at the outcome they read, though the notice of it told of another', async () => {
+    const work = session(12);
+    work.outcomes(10, 'd-1', 'd-2');
+    const first = await panel(work);
+    // Question 10 and the first are on screen, the second below it.
+    first.scrollTo(400);
+    expect(first.at(10)).toBe(0);
+    expect(first.at(11)).toBe(600);
+    leave(first);
+    history.back();
+    expect((await panel(work)).at(10)).toBe(0);
+  });
+
+  it('finds the card they read in at the top, now that it is closed again', async () => {
+    const work = session(12);
+    work.steps(10);
+    const first = await panel(work);
+    const card = ({ box }: typeof first) => box.querySelector('.work-card')!.closest('li')!;
+    first.press(first.box.querySelector('.work-card > summary')!);
+    first.scrollTo(900);
+    expect(card(first).getBoundingClientRect().top - 50).toBe(-300);
+    leave(first);
+    history.back();
+    expect(card(await panel(work)).getBoundingClientRect().top - 50).toBe(0);
   });
 });
 
