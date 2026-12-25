@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Final
 
 import pytest
+import yaml as pyyaml
 from markdown_it.token import Token
 
 from sandbox_science.orchestrator.documents import blocks
@@ -352,6 +353,26 @@ def test_front_matter_that_is_not_a_title_and_macros_is_reported(yaml: str, prob
     assert found.problems
     assert problem in " ".join(found.problems)
     assert found.macros == {}
+
+
+@pytest.mark.parametrize("raised", [OverflowError, ValueError, RecursionError])
+def test_front_matter_whose_loader_raises_is_reported_on_every_version(
+    monkeypatch: pytest.MonkeyPatch, raised: type[BaseException]
+) -> None:
+    """PyYAML's scanner raises on its own, before any value is made, and what it raises
+    depends on the interpreter: for an escape past a C int (``"\\UFFFFFFFF"``) an
+    ``OverflowError`` on Python 3.12 and a ``ValueError`` on 3.13 and 3.14. The case above
+    therefore guards the ``OverflowError`` on 3.12 alone, which a pull request does not
+    run, so this one makes the loader raise each on whatever version runs it. Unreported,
+    it is raised out of saving a document, which the workspace answers as an internal
+    error."""
+
+    def raising(*_: object, **__: object) -> object:
+        raise raised("from the loader")
+
+    monkeypatch.setattr(pyyaml, "load", raising)
+    found = read_front_matter("title: T\n")
+    assert found.problems == ("the front matter is not YAML: from the loader",)
 
 
 def test_front_matter_only_at_the_start_of_the_text() -> None:
