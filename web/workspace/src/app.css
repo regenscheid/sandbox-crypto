@@ -953,6 +953,9 @@ h2 {
 .workspace-shell {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
+  /* The window's height, whatever is in it: a row as tall as the navigation would push the
+     foot of the page out of a low window, where nothing scrolls back to it. */
+  grid-template-rows: minmax(0, 1fr);
   height: 100dvh;
   overflow: hidden;
 }
