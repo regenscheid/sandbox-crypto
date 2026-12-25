@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 import pytest
 from markdown_it.token import Token
@@ -117,7 +117,13 @@ def test_a_text_may_end_in_an_empty_line_of_a_quote(last: str, ends: str) -> Non
     text = f"> | $a$ |{ends}> | --- |{ends}{last}"
     for documents in (True, False):
         found, ended = (parse(end, documents=documents) for end in (text, text + "\n"))
-        assert (found.text, found.blocks, found.spans) == (text, ended.blocks, ended.spans)
+        # The parse reads the text with its line breaks made line feeds, as the parser
+        # package does before it reads anything.
+        assert (found.text, found.blocks, found.spans) == (
+            text.replace("\r\n", "\n"),
+            ended.blocks,
+            ended.spans,
+        )
 
 
 @pytest.mark.parametrize("last", [">", "> ", "\t>", "  >"])
@@ -130,6 +136,42 @@ def test_a_text_whose_lines_end_in_carriage_returns_alone_parses(last: str) -> N
         parsed = parse(text, documents=documents)
         assert [block.kind for block in parsed.blocks] == ["quote", "table"]
         assert [span.tex for span in parsed.spans] == ["a"]
+
+
+_LINES: Final = (
+    "a\r- b",
+    "# H\r> q",
+    "Note.\r\rMore.",
+    "a\r```\rx\r```",
+    "a\r| b |\r| - |",
+    "> q $x$\r> >",
+    "> ::: lemma\r> >",
+    "> | $a$ |\r> | --- |\r> >",
+    "> | a |\r> | - |\r>",
+    "- one\r  - two $y$\r- three",
+    "::: lemma\rIn it.\r:::\r\rAfter.",
+    "$$\rx = 1\r$$\r\r\\(z\\) too.",
+)
+"""Texts whose lines end in lone carriage returns, as a comment's body may: each block
+after the first began on a line the builder's table of line starts did not hold."""
+
+
+@pytest.mark.parametrize("text", _LINES, ids=range(len(_LINES)))
+@pytest.mark.parametrize("documents", [True, False], ids=["documents", "comments"])
+def test_the_three_kinds_of_line_end_are_read_alike(text: str, documents: bool) -> None:
+    """A lone carriage return and a carriage return with a line feed are line ends to the
+    parser package, which makes them line feeds before it reads anything. So the same text
+    in all three has the same blocks, with the same text, and the same formulas: eight of
+    these twelve raised an ``IndexError``, which a client is answered as an internal
+    error, and the carriage-return-and-line-feed forms cut each block's text one character
+    short for every line end before it."""
+    feeds = parse(text.replace("\r", "\n"), documents=documents)
+    for kind in ("\r", "\r\n"):
+        found = parse(text.replace("\r", kind), documents=documents)
+        assert [(block.kind, block.text) for block in found.blocks] == [
+            (block.kind, block.text) for block in feeds.blocks
+        ]
+        assert [span.tex for span in found.spans] == [span.tex for span in feeds.spans]
 
 
 def test_the_shared_cases_cover_the_profile() -> None:
