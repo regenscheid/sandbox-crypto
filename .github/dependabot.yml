@@ -39,6 +39,11 @@ updates:
       # experimental. Drop this entry when it no longer does, and move to 7 then.
       - dependency-name: "typescript"
         update-types: ["version-update:semver-major"]
+      # From 5.58.1 on Svelte runs some effects in the wrong order, or not at all, and the
+      # app's own tests do not notice: sveltejs/svelte#19371, #19360 and #19865, all still
+      # open in 5.63.0. Drop this entry when they are fixed, and move to that release then.
+      - dependency-name: "svelte"
+        update-types: ["version-update:semver-minor", "version-update:semver-patch"]
     groups:
       npm-minor-and-patch:
         update-types: ["minor", "patch"]
