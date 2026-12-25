@@ -1954,7 +1954,7 @@ s3 = [
 
 [package.metadata]
 requires-dist = [
-    { name = "aiohttp", specifier = ">=3.10" },
+    { name = "aiohttp", specifier = ">=3.14" },
     { name = "boto3", marker = "extra == 's3'", specifier = ">=1.36,<2" },
     { name = "ipykernel", marker = "extra == 'kernels'", specifier = ">=6.29" },
     { name = "jupyter-client", marker = "extra == 'kernels'", specifier = ">=8.6" },
@@ -1978,7 +1978,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
-    { name = "aiohttp", specifier = ">=3.10" },
+    { name = "aiohttp", specifier = ">=3.14" },
     { name = "pyjwt", extras = ["crypto"], specifier = ">=2.9" },
     { name = "sandbox-science-contracts", editable = "packages/contracts" },
     { name = "sandbox-science-orchestrator", editable = "packages/orchestrator" },

@@ -453,8 +453,8 @@ async def test_a_gate_refuses_tool_calls_by_their_effect_class() -> None:
 
 @pytest.mark.parametrize("kind", ["recursion_depth_exceeded", "recursion_loop"])
 def test_a_value_nested_too_deep_is_left_out_whole(kind: str) -> None:
-    """The error has a new name since pydantic 2.14.3, and the orchestrator image's pydantic
-    is older. By a name ``prune`` did not know, it took only the innermost level each time,
+    """The error has a new name since pydantic 2.14.3; a value that contains itself keeps the
+    old one. By a name ``prune`` did not know, it took only the innermost level each time,
     so the value stayed too deep and nothing of its summary was kept."""
     error = ValidationError.from_exception_data(
         "summary", [{"type": kind, "loc": ("found", 0, 0, 0), "input": "bottom"}]

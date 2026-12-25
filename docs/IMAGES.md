@@ -183,7 +183,7 @@ Every download is pinned and checked:
 
 The services' wheels are built by `uv build` with the packages' build backend, hatchling, which uv takes from PyPI (or its cache) as for any build of the repository's packages. It is not pinned, but it only assembles the packages' own files and metadata into the wheels.
 
-Versions in the orchestrator image: Python 3.14.11, aiohttp 3.14.5, pydantic 2.14.4 with pydantic-core 2.50.5, PyYAML 6.0.5 with LibYAML (`yaml` 0.2.7), google-re2 1.1.20261208, and the Markdown parser, markdown-it-py 4.2.0 with mdurl 0.1.2 and mdit-py-plugins 0.6.1. These are the minor versions in `uv.lock` (only the minor version must match), whose PyYAML is 6.0.4: the image takes 6.0.5, which fixes CVE-2026-142207, a quadratic parse of base-60 integer scalars in `safe_load`. Of their dependencies only multidict differs: conda-forge's 7.2.1, against 6.9.1 in `uv.lock`. conda-forge's multidict and frozenlist are built for each platform and Python (`linux-64` and `linux-aarch64`, `py314`), not as `noarch` packages.
+Versions in the orchestrator image: Python 3.14.11, aiohttp 3.14.5, pydantic 2.14.4 with pydantic-core 2.50.5, PyYAML 6.0.5 with LibYAML (`yaml` 0.2.7), google-re2 1.1.20261208, and the Markdown parser, markdown-it-py 4.2.0 with mdurl 0.1.2 and mdit-py-plugins 0.6.1. These are the versions in `uv.lock` too (a test holds the minor versions together). PyYAML before 6.0.5 has CVE-2026-142207, a quadratic parse of base-60 integer scalars in `safe_load`. conda-forge's multidict and frozenlist are built for each platform and Python (`linux-64` and `linux-aarch64`, `py314`), not as `noarch` packages.
 
 Notable versions in crypto-base: Python 3.14.10, SageMath 10.9, PARI 2.17.3, fpylll 0.6.4, fplll 5.5.0, FLINT 3.3.1, Singular 4.4.1, GAP 4.15.1, Maxima 5.49.0, GCC 15.3, Cython 3.3.1, TeX Live 2023 (Ubuntu `2023.20240207-1`), poppler-utils 24.02.0, qpdf 11.9.0. The `sage` metapackage's dependencies, which the environment lists, bring R too; OpenJDK, which came with Jmol, is gone ([prefix layout](#prefix-layout)).
 
@@ -265,6 +265,8 @@ After locking, review the diff, build, and update `licenses.txt` if the build as
 crypto-base's `pari-elldata` entries were added to its lockfile by hand, from conda-lock's solve of the amended `environment.yml`, because a fresh solve would also have moved about a hundred other packages; the lockfile's `content_hash` lines are the ones conda-lock computed for that environment file, and the next full `lock.sh` run replaces both. Nothing in the build or the tests reads `content_hash`.
 
 tornado moved to 6.6.2 in both research lockfiles the same way, for its security fixes: it is now named in each `environment.yml` with that floor, `conda-lock lock --update tornado` solved over the existing lockfile, and only tornado's two entries and the `content_hash` lines were taken from that solve. A lockfile may therefore be older than its `environment.yml`; a test checks that every locked version still meets the file's constraints.
+
+orchestrator's lockfile of 2026-12-25 was solved against conda-forge's repodata as it stood on 2026-12-11, so that nothing in it was younger than two weeks. `lock.sh` has no switch for such a date: a fresh solve the same day also moves multidict (7.3.0) and the GCC runtime libraries.
 
 ## Tests
 

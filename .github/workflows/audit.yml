@@ -85,7 +85,7 @@ jobs:
         run: |
           set -u
           for lock in images/*/conda-lock.yml; do
-            uv run --no-project --with pyyaml==6.0.3 --with packaging==26.3 python -I - "$lock" \
+            uv run --no-project --with pyyaml==6.0.5 --with packaging==26.4 python -I - "$lock" \
               "${RUNNER_TEMP}/conda-$(basename "$(dirname "$lock")")" <<'EOF'
           import sys, yaml
           from packaging.version import InvalidVersion, Version

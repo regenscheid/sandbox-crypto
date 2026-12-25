@@ -9,7 +9,9 @@ UI. Mac launch, restart and Resume have not yet passed native acceptance; see
 
 ## What you need before starting
 
-- An Apple Silicon Mac and a native ARM64 terminal. OpenShell v0.1.12's MicroVM
+- An Apple Silicon Mac with macOS 15 or later, and a native ARM64 terminal.
+  `google-re2`, which the launcher needs, has no wheel for older releases since
+  1.1.20261208, and building it needs Bazel. OpenShell v0.1.12's MicroVM
   runtime uses macOS Hypervisor.framework; this path does not use Docker Desktop
   for research sandboxes. `uname -m` must print `arm64`, not `x86_64` under Rosetta.
 - Homebrew, Git and internet access to GitHub Releases and GHCR. OpenShell's
