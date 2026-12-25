@@ -184,7 +184,7 @@ if command == ["sandbox", "create"]:
     if state.get("fail_create_after"):
         fail("synthetic creation response lost")
     if state.get("create_waits") and sandboxes[name]["phase"] != "Ready":
-        # As OpenShell 0.1.12's command does, --detach or not: it waits for the sandbox
+        # As OpenShell's command does, --detach or not: it waits for the sandbox
         # to be provisioned until its own idle deadline, OPENSHELL_PROVISION_TIMEOUT.
         limit = os.environ.get("OPENSHELL_PROVISION_TIMEOUT")
         state.setdefault("provision_timeouts", []).append(limit)
@@ -239,7 +239,7 @@ elif command == ["sandbox", "delete"]:
     if state.get("fail_delete"):
         fail("synthetic deletion failed")
     if state.get("delete_pending") or "delete_pending_reads" in state:
-        # As OpenShell 0.1.12 does: "deletion accepted; cleanup is pending". The sandbox
+        # As OpenShell does: "deletion accepted; cleanup is pending". The sandbox
         # stays, Deleting, for good or for that many reads.
         sandboxes[argv[2]]["phase"] = "Deleting"
         if "delete_pending_reads" in state:
@@ -1333,6 +1333,12 @@ async def test_only_the_gateways_not_found_for_the_name_means_absent(
         # As 0.1.12's CLI says them on babbage: a stopped gateway, and a name already taken.
         "Error:   \u00d7 connect error: transport error",
         "Error:   \u00d7 sandbox 'ss-0123456789abcdef' already exists",
+        # As 0.1.14's say a failed connection, by its source: with the cause, and a
+        # certificate it does not trust as an error of its own.
+        "Error:   \u00d7 connect error: transport error: tcp connect error: Connection refused\n"
+        "  │ (os error 111)",
+        "Error:   \u00d7 TLS error: gateway TLS connection failed: transport error: invalid peer\n"
+        "  │ certificate: UnknownIssuer",
         "gateway 'babbage' not found",
         "error: /home/user/.config/openshell/client.pem: file not found",
         "sandbox research-1 not found",
@@ -1347,7 +1353,7 @@ async def test_other_failures_never_count_as_absence(setup: Setup, said: str) ->
 
 
 async def test_sandbox_names_fit_openshells_limit_and_are_random() -> None:
-    # OpenShell refuses names over 19 characters (v0.1.3 in lab 12, unchanged in v0.1.12),
+    # OpenShell refuses names over 19 characters (v0.1.3 in lab 12, unchanged in v0.1.14),
     # and uses "--" itself.
     # A name derived from the ID had room for 32 bits of a hash, so another ID could be
     # found to share it (review of D78); 64 random bits cannot be matched.

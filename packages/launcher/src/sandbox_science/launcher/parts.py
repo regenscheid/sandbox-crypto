@@ -30,6 +30,8 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from sandbox_science.contracts.openshell_version import OPENSHELL_VM_VERSION
+
 from . import openshell_version, toml, unit
 from .config import LauncherConfig, LauncherError
 from .state import Layout, ensure_token, write_private
@@ -79,7 +81,7 @@ def check(config: LauncherConfig) -> None:
             f"no web app build at {config.workspace.static}: in web/workspace, run "
             "npm ci --ignore-scripts && npm run build"
         )
-    cli_problem = openshell_version.problem(config.openshell.cli)
+    cli_problem = openshell_version.problem(config.openshell.cli, OPENSHELL_VM_VERSION)
     if cli_problem is not None:
         problems.append(cli_problem)
     names = [WORKER, HARNESS, WORKSPACE, "sandbox-science-control"]

@@ -246,7 +246,7 @@ def _identity(identity: Identity, what: str) -> dict[str, bytes]:
 
 
 def _cli_tree(gateway: str, endpoint: str, identity: dict[str, bytes]) -> dict[str, bytes]:
-    """The OpenShell 0.1.12 CLI's profile tree, as ``openshell gateway add`` writes it
+    """The OpenShell 0.1.14 CLI's profile tree, as ``openshell gateway add`` writes it
     (``gateway_port`` 0 when the endpoint's URL carries the port)."""
     metadata = {
         "name": gateway,
@@ -1220,7 +1220,7 @@ def _json(document: object) -> bytes:
 def _gateway_values(site: Site, bundle: BundleConfig) -> str:
     """The OpenShell chart's values that register the middleware with the gateway. The
     gateway reads ``tls_ca_cert_path`` itself and ships the PEM to the supervisors inside
-    their configuration (OpenShell 0.1.12 ``openshell-server/src/config_file/mod.rs``), so only
+    their configuration (OpenShell 0.1.14 ``openshell-server/src/config_file/mod.rs``), so only
     the gateway's Pod mounts the CA, from a ConfigMap. The chart takes literal dotted keys
     under ``gatewayConfig``; a nested ``openshell:`` map renders invalid TOML. Every value
     is a validated name, so none needs quoting."""
@@ -1459,9 +1459,11 @@ token, generate a new directory, replace every Secret and recreate the Pods.{sea
 1. `sh secrets.sh`, then render and apply the bundle (docs/KUBERNETES-PREP.md step 8).
    Then register the middleware with the gateway. The gateway restarts, and it connects to
    the middleware at startup and exits if it cannot, so the bundle's pool must be running
-   first. The command names OpenShell {OPENSHELL_VERSION}'s chart: on a gateway that runs
-   an earlier release it is that release's upgrade too, which migrates the gateway's
-   database, so follow the upgrade's order first (docs/KUBERNETES-PREP.md step 5):
+   first. The command names OpenShell {OPENSHELL_VERSION}'s chart, and `global.image.tag` in
+   `openshell-values.yaml` must name the same release: the chart runs whatever release
+   the tag names. On a gateway that runs an earlier release the command is its upgrade
+   too, which can migrate the gateway's database, so follow the upgrade's order first
+   (docs/KUBERNETES-PREP.md step 5):
 
 {fence}sh
 kubectl -n {gateway_ns} create configmap {name}-middleware-ca \\

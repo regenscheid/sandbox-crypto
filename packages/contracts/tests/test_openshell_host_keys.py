@@ -11,7 +11,7 @@ from sandbox_science.contracts.openshell_host_keys import PINS, config_home, for
 
 
 def pin(home: Path, gateway: str, sandbox: str, workspace: str = "default") -> Path:
-    """A pin as OpenShell 0.1.12 names it (``ssh_host_key.rs``)."""
+    """A pin as OpenShell names it (``ssh_host_key.rs``, 0.1.12 to 0.1.14)."""
     path = home / PINS / gateway / f"openshell-{sandbox}.{workspace}"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("# openshell\n")

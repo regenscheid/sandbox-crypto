@@ -171,7 +171,7 @@ REFUSALS: Final = frozenset(
     }
 )
 """The statuses with which the gateway refuses a request it validated: InvalidArgument,
-FailedPrecondition, PermissionDenied and Unauthenticated. OpenShell 0.1.12 checks a
+FailedPrecondition, PermissionDenied and Unauthenticated. OpenShell checks a
 sandbox's spec, driver configuration and admission before it records the sandbox."""
 _SANDBOX_COMMAND: Final = ("sleep", "infinity")
 _POLICY_TIMEOUT: Final = 120
@@ -185,7 +185,7 @@ MAX_NOTICES: Final = 10
 MAX_RECORDED: Final = 512
 """Decisions kept per environment: every admitted one, then the newest refusals."""
 DELETE_TIMEOUT: Final = 120.0
-"""Seconds a sandbox may stay after a delete the gateway accepted (OpenShell 0.1.12:
+"""Seconds a sandbox may stay after a delete the gateway accepted (OpenShell's CLI:
 "deletion accepted; cleanup is pending") before the deletion counts as unconfirmed."""
 
 JOB_ENVIRONMENT: Final = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,109}-job-[0-9a-f]{12}$")
@@ -207,7 +207,7 @@ class ScheduleTimeoutError(WorkerError):
 
 
 _PROVISION_TIMEOUT: Final = "sandbox provisioning timed out"
-"""How OpenShell 0.1.12's ``sandbox create`` reports its own provisioning deadline."""
+"""How OpenShell's ``sandbox create`` reports its own provisioning deadline."""
 
 
 def _not_placed(timeout: float) -> ScheduleTimeoutError:
@@ -244,7 +244,7 @@ def printable(text: str, limit: int = 255) -> str:
 def new_sandbox_name() -> str:
     """A fresh OpenShell sandbox name: the prefix and 64 random bits, in 19 characters.
 
-    OpenShell v0.1.12 takes at most 19 characters, a DNS label without the ``--``
+    OpenShell takes at most 19 characters, a DNS label without the ``--``
     (``OPENSHELL_SEPARATOR``) it uses between the segments of routable names, so the
     sandbox is what follows the last ``--`` of its Kubernetes objects' names (the
     operator's cleanup reads them so). A name derived from the environment ID left
@@ -1850,7 +1850,7 @@ class Environments:
 
     async def _deleted(self, info: EnvironmentInfo) -> None:
         """Wait, within ``delete_timeout``, until the gateway reports no sandbox under the
-        environment's name: OpenShell 0.1.12 may accept a deletion and finish it after
+        environment's name: OpenShell may accept a deletion and finish it after
         the command returns. A sandbox still there at the bound, or another one under
         the name, leaves the deletion unconfirmed (``unavailable``)."""
         deadline = self.clock.monotonic() + self.delete_timeout
@@ -2409,7 +2409,7 @@ class Environments:
             raise _not_placed(timeout) from exc
 
     async def _create_within(self, args: Sequence[str], timeout: float, deadline: float) -> None:
-        """Run ``sandbox create`` within a schedule timeout. OpenShell 0.1.12's command
+        """Run ``sandbox create`` within a schedule timeout. OpenShell's command
         waits for the sandbox to be provisioned, even with ``--detach``, until its own
         idle deadline (``OPENSHELL_PROVISION_TIMEOUT``, 300 s by default, renewed by
         each progress event): the command is given the schedule timeout as that deadline

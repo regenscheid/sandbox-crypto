@@ -25,7 +25,11 @@ import yaml
 from pydantic import ValidationError
 
 from sandbox_science.contracts.classifications import RuntimeClassifications
-from sandbox_science.contracts.openshell_version import OPENSHELL_VERSION_OUTPUT
+from sandbox_science.contracts.openshell_version import (
+    OPENSHELL_VERSION,
+    OPENSHELL_VERSION_OUTPUT,
+    OPENSHELL_VM_VERSION,
+)
 from sandbox_science.launcher import openshell_version, runtime_owner
 from sandbox_science.launcher.config import LauncherError
 from sandbox_science.launcher.runtime_manager import (
@@ -1035,7 +1039,7 @@ def test_the_manager_starts_its_logging_when_it_serves(
     monkeypatch.setattr(
         operations, "load", lambda path: SimpleNamespace(openshell=SimpleNamespace(cli="x"))
     )
-    monkeypatch.setattr(openshell_version, "require", lambda cli: None)
+    monkeypatch.setattr(openshell_version, "require", lambda cli, release: None)
 
     async def serve(settings: object) -> None:
         return None
@@ -1045,13 +1049,17 @@ def test_the_manager_starts_its_logging_when_it_serves(
     assert set_up == ["runtime-manager"]
 
 
+@pytest.mark.parametrize("release", ["0.1.3", OPENSHELL_VM_VERSION])
 def test_the_manager_refuses_another_release_of_the_openshell_cli(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    release: str,
 ) -> None:
     from sandbox_science.launcher.runtime_manager import operations
 
     cli = tmp_path / "openshell"
-    cli.write_text("#!/bin/sh\necho openshell 0.1.3\n")
+    cli.write_text(f"#!/bin/sh\necho openshell {release}\n")
     cli.chmod(0o755)
     monkeypatch.setattr(
         operations, "load", lambda path: SimpleNamespace(openshell=SimpleNamespace(cli=str(cli)))
@@ -1062,7 +1070,7 @@ def test_the_manager_refuses_another_release_of_the_openshell_cli(
 
     monkeypatch.setattr(operations, "serve", serve)
     assert operations.main(["--settings", str(tmp_path / "x.json"), "serve"]) == 1
-    assert "needs OpenShell" in capsys.readouterr().err
+    assert f"needs OpenShell {OPENSHELL_VERSION}" in capsys.readouterr().err
 
 
 def noted(site: Site, kind: str | None) -> Callable[[], bool]:
@@ -1104,6 +1112,7 @@ def test_serve_stays_up_while_the_gateway_refuses_at_start(tmp_path: Path) -> No
         tmp_path / "bin" / "openshell",
         FAKE_OPENSHELL=tmp_path / "openshell.json",
         FAKE_JOURNAL=tmp_path / "journal",
+        FAKE_OPENSHELL_VERSION=OPENSHELL_VERSION,
     )
     (tmp_path / "openshell.json").write_text(
         json.dumps({"providers": [], "sandboxes": {}, "behaviour": "gateway-refuses"})

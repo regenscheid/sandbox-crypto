@@ -8,7 +8,8 @@ it starts, as one does when its sandbox stops; with ``forward-exits-always``, ev
 does; with ``create-fails``, ``sandbox create`` fails and makes nothing; with
 ``get-fails``, ``sandbox get`` cannot reach the gateway; with ``provider-fails``,
 ``provider create`` and ``update`` fail; with ``old-version``, ``--version`` names
-OpenShell 0.1.3.
+OpenShell 0.1.3, where it names a machine's release or the one ``FAKE_OPENSHELL_VERSION``
+gives.
 
 ``provider create`` and ``update`` read their credentials from the environment, as
 ``--credential KEY`` does, and say the values on stdout and stderr, as a careless CLI
@@ -123,7 +124,7 @@ from typing import Any
 
 import yaml
 
-from sandbox_science.contracts.openshell_version import OPENSHELL_VERSION_OUTPUT
+from sandbox_science.contracts.openshell_version import OPENSHELL_VM_VERSION
 
 args = sys.argv[1:]
 state_file = Path(os.environ["FAKE_OPENSHELL"])
@@ -154,7 +155,8 @@ FORGED_CANARY = json.dumps(
     separators=(",", ":"),
 )
 if args == ["--version"]:  # not a call: no journal, no state; "old-version" is another release
-    print("openshell 0.1.3" if "old-version" in behaviour else OPENSHELL_VERSION_OUTPUT)
+    release = os.environ.get("FAKE_OPENSHELL_VERSION", OPENSHELL_VM_VERSION)
+    print(f"openshell {'0.1.3' if 'old-version' in behaviour else release}")
     sys.exit(0)
 
 

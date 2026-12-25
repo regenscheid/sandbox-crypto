@@ -32,16 +32,16 @@ VERSION_FILE = (
 
 
 def pinned_release() -> str:
-    """The OpenShell release Sandbox Science is built against: ``OPENSHELL_VERSION`` in
-    ``contracts/openshell_version.py``, the one place that names it. Read as text, since
-    this helper runs with a bare python3 and imports no package."""
+    """The OpenShell release of a machine that runs its sandboxes in microVMs:
+    ``OPENSHELL_VM_VERSION`` in ``contracts/openshell_version.py``, the one place that names
+    it. Read as text, since this helper runs with a bare python3 and imports no package."""
     found = re.search(
-        r'^OPENSHELL_VERSION: Final = "([0-9]+\.[0-9]+\.[0-9]+)"$',
+        r'^OPENSHELL_VM_VERSION: Final = "([0-9]+\.[0-9]+\.[0-9]+)"$',
         VERSION_FILE.read_text(encoding="utf-8"),
         re.MULTILINE,
     )
     if found is None:
-        raise SystemExit(f"no OPENSHELL_VERSION in {VERSION_FILE}")
+        raise SystemExit(f"no OPENSHELL_VM_VERSION in {VERSION_FILE}")
     return found[1]
 
 

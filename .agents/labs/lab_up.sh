@@ -8,9 +8,9 @@ LAB="$HOME/.local/state/openshell-lab"
 test ! -e "$LAB" || { echo "lab exists: $LAB" >&2; exit 1; }
 if ss -ltn | grep -qE ':(8090|8080|8100|50051|17670)\b'; then echo "a lab port is busy" >&2; exit 1; fi
 mkdir -p "$LAB" && chmod 700 "$LAB"
-# The release is OPENSHELL_VERSION in contracts/openshell_version.py, as personal_up.sh reads it.
-OS_VERSION=$(sed -n 's/^OPENSHELL_VERSION: Final = "\([0-9][0-9.]*\)"$/\1/p' "$R/packages/contracts/src/sandbox_science/contracts/openshell_version.py")
-test -n "$OS_VERSION" || { echo "no OPENSHELL_VERSION" >&2; exit 1; }
+# The release is OPENSHELL_VM_VERSION in contracts/openshell_version.py, as personal_up.sh reads it.
+OS_VERSION=$(sed -n 's/^OPENSHELL_VM_VERSION: Final = "\([0-9][0-9.]*\)"$/\1/p' "$R/packages/contracts/src/sandbox_science/contracts/openshell_version.py")
+test -n "$OS_VERSION" || { echo "no OPENSHELL_VM_VERSION" >&2; exit 1; }
 printf 'export OS_BIN="$HOME/.local/opt/openshell-%s/bin"\n' "$OS_VERSION" > "$LAB/env.sh"
 cat >> "$LAB/env.sh" <<'EOF'
 export LAB="$HOME/.local/state/openshell-lab"

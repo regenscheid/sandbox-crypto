@@ -80,16 +80,19 @@ manifests on 2026-10-20:
   major and `>=22.12` engine. Both architecture checksums come from the
   [official SHA256 manifest](https://nodejs.org/dist/v24.22.2/SHASUMS256.txt) and the
   version/date from the [official release index](https://nodejs.org/dist/index.json).
-- OpenShell CLI **v0.1.12** (in both images, checked 2026-12-12) for AMD64 and ARM64 uses
+- OpenShell CLI **v0.1.14** (in both images, checked 2026-12-25) for AMD64 and ARM64 uses
   the official Linux musl assets `openshell-x86_64-unknown-linux-musl.tar.gz` and
   `openshell-aarch64-unknown-linux-musl.tar.gz`, pinned by SHA-256 from the
-  [release checksum file](https://github.com/ai-openshell/openshell/releases/download/v0.1.12/openshell-checksums-sha256.txt),
-  matching the [release](https://github.com/ai-openshell/openshell/releases/tag/v0.1.12) and
-  the 0.1.12 that [babbage](../../docs/PERSONAL-BABBAGE.md) runs. The assets carry GitHub
-  build provenance for `ai-openshell/openshell` (`gh attestation verify`), from the release
-  workflow on `main` at the tag's commit. Its upstream LICENSE is pinned by SHA-256 at the
-  v0.1.12 tag commit (unchanged since v0.1.3). The gateway, drivers and supervisor must
-  independently match that release.
+  [release checksum file](https://github.com/ai-openshell/openshell/releases/download/v0.1.14/openshell-checksums-sha256.txt),
+  matching the [release](https://github.com/ai-openshell/openshell/releases/tag/v0.1.14) and
+  the cluster's gateway and supervisor, which must independently be that release
+  ([babbage](../../docs/PERSONAL-BABBAGE.md) runs its own, earlier one). The assets carry
+  GitHub build provenance for `ai-openshell/openshell` (`gh attestation verify`), from the
+  release workflow on `main`. Since 0.1.13 it names the commit the workflow ran at
+  (`90520bd8`) instead of the tag's (`7cccb5af`, its parent), which the workflow checks out
+  to build ([upstream issue 6873](https://github.com/ai-openshell/openshell/issues/6873)), so
+  it binds the assets to the repository and its workflow but not to the tag. Its upstream
+  LICENSE is pinned by SHA-256 at the v0.1.14 tag commit (unchanged since v0.1.3).
 
 The native archives' upstream LICENSE files remain in the images. Python and web
 dependencies retain their checked package notices. Startup/configuration, state

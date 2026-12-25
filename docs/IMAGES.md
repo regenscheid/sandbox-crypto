@@ -2,7 +2,7 @@
 
 Separate [trusted service targets](../images/trusted/README.md) prepare
 the Kubernetes control/workspace/runtime-manager (`trusted-app`) and worker/middleware
-(`trusted-worker`) services; both carry the OpenShell CLI v0.1.12. The worker image also
+(`trusted-worker`) services; both carry the OpenShell CLI v0.1.14. The worker image also
 carries the native shims, as the research images do (`scheduler-shim`, `signal-shim` below),
 built for its own architecture, and uploads them to a sandbox whose image lacks them; it has
 no compiler ([worker](WORKER.md#running-under-openshell)). Use

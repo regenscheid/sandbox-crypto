@@ -47,6 +47,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from sandbox_science.contracts.clock import wait_or_sleep
+from sandbox_science.contracts.openshell_version import OPENSHELL_VM_VERSION
 
 from . import (
     connectors,
@@ -201,7 +202,7 @@ def prepare(config: LauncherConfig) -> int:
     release then refuses. So a CLI of another release stops here, before anything is
     written or started, where ``up`` would refuse it only afterwards.
     """
-    openshell_version.require(config.openshell.cli)
+    openshell_version.require(config.openshell.cli, OPENSHELL_VM_VERSION)
     layout = Layout(config.state_dir)
     layout.make()
     held = instance.try_lock(layout)
