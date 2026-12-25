@@ -51,6 +51,7 @@ from sandbox_science.policy_middleware.service import (
 )
 from sandbox_science.policy_middleware.settings import load_settings
 from sandbox_science.policy_middleware.store import PolicyStore
+from sandbox_science.testing import assert_linear
 
 SANDBOX = "sbx-0001"
 HOST = "mcp.example.invalid"
@@ -792,17 +793,18 @@ def test_a_finding_near_the_end_of_the_text_drops_a_token_the_next_piece_may_con
 
 
 def test_a_pattern_that_backtracks_in_python_is_linear_on_a_servers_answer() -> None:
-    inspection = Inspection(
-        RecordingSink(), patterns=(InspectionPattern(name="slow", regex=r"\w+\w+!"),)
-    )
     slow = Compiled.of(InspectionPattern(name="slow", regex=r"\w+\w+!"))
-    tracked = Tracked(SANDBOX, {"project": "p"}, 1, (slow,), ("k",))
-    inspection.expect("r", tracked)
-    answer = inspection.answer("r", SANDBOX, status=200, media="application/json")
-    assert answer is not None
-    started = time.perf_counter()
-    answer.feed(b"a" * 200_000)
-    assert time.perf_counter() - started < 1
+
+    def read(text: str) -> None:
+        inspection = Inspection(
+            RecordingSink(), patterns=(InspectionPattern(name="slow", regex=r"\w+\w+!"),)
+        )
+        inspection.expect("r", Tracked(SANDBOX, {"project": "p"}, 1, (slow,), ("k",)))
+        answer = inspection.answer("r", SANDBOX, status=200, media="application/json")
+        assert answer is not None
+        answer.feed(text.encode())
+
+    assert_linear(read, "a", size=200_000)
 
 
 def test_one_sandbox_cannot_push_out_anothers_calls(events: EventStore) -> None:
@@ -980,38 +982,43 @@ def test_one_sandbox_takes_at_most_its_share_and_alert_only_servers_pass_unread(
 RUNS = ["a", "Z", "7", "_", "-", ".", "/", "+", "=", "~", " ", '"', "\\", ":", "{", "\n", "é", "!"]
 
 
+# What the next two keep out, a cut that trimmed a run of token characters with a regular
+# expression, cost 1,700 times as much and more for 64 times the text.
 @pytest.mark.parametrize("char", RUNS)
 def test_redaction_is_linear_on_a_64_kib_run_of_any_character(char: str) -> None:
     redactor = Redactor(known=("knownsecretvalue42",))
-    text = char * 65_536
-    started = time.perf_counter()
-    cut(text, 60_000)
-    redactor.text(text)
-    redactor.scan(text, "json")
-    redactor.scan(text, "escaped")
-    redactor.scan(text, "pem")
-    redactor.window(text, 30_000, 30_200)
-    redactor.window(text, 30_000, 30_200, spans=[])
-    redactor.json_text(json.dumps({"q": text}).encode())
-    assert time.perf_counter() - started < 0.5, repr(char)
+
+    def redact(text: str) -> None:
+        middle = len(text) // 2
+        cut(text, len(text) * 9 // 10)
+        redactor.text(text)
+        redactor.scan(text, "json")
+        redactor.scan(text, "escaped")
+        redactor.scan(text, "pem")
+        redactor.window(text, middle, middle + 200)
+        redactor.window(text, middle, middle + 200, spans=[])
+        redactor.json_text(json.dumps({"q": text}).encode())
+
+    assert_linear(redact, char)
 
 
 @pytest.mark.parametrize(
-    "text",
+    ("opening", "unit"),
     [
-        '{"client_secret": "' + "a" * 65_536,
-        '\\"api_key\\": \\"' + "b" * 65_536,
-        "-----BEGIN PRIVATE KEY-----" + "c" * 65_536,
-        "eyJ" + "d" * 65_536,
-        '"token":' * 8_000,
-        "password=" * 7_000,
+        ('{"client_secret": "', "a"),
+        ('\\"api_key\\": \\"', "b"),
+        ("-----BEGIN PRIVATE KEY-----", "c"),
+        ("eyJ", "d"),
+        ("", '"token":'),
+        ("", "password="),
     ],
 )
-def test_redaction_is_linear_on_long_open_secrets(text: str) -> None:
-    started = time.perf_counter()
-    Redactor().text(text)
-    cut(text, 60_000)
-    assert time.perf_counter() - started < 0.5
+def test_redaction_is_linear_on_long_open_secrets(opening: str, unit: str) -> None:
+    def redact(text: str) -> None:
+        Redactor().text(text)
+        cut(text, len(text) * 9 // 10)
+
+    assert_linear(redact, unit, opening)
 
 
 def test_a_secret_named_value_longer_than_the_margin_never_shows_in_a_finding(
@@ -1317,10 +1324,7 @@ def test_decoding_keeps_the_per_answer_bounds() -> None:
 @pytest.mark.parametrize("unit", ["\\n", "\\\\", "\\u0041", "\\ud83d\\ude00", "\\q", "\\u00z"])
 def test_decoding_is_linear_in_the_text(unit: str) -> None:
     slow = InspectionPattern(name="slow", regex=r"\w+\w+!")
-    data = (unit * (200_000 // len(unit))).encode()
-    started = time.perf_counter()
-    read_answer(data, patterns=(slow,))
-    assert time.perf_counter() - started < 3
+    assert_linear(lambda text: read_answer(text.encode(), patterns=(slow,)), unit, size=200_000)
 
 
 def test_a_block_pattern_matches_an_escaped_payload_and_refuses_a_whole_answer(
