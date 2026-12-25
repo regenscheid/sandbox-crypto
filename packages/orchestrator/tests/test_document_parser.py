@@ -276,6 +276,7 @@ def test_macros_that_could_expand_without_bound_are_left_out() -> None:
             "  \\hash: '##1 #1'",
             "  \\defines: \\def\\x{1}",
             "  \\sq: '#1 \\cdot #1'",
+            "  \\link: '\\href{#1}'",
             "  \\loop: \\loop x",
             "  \\ping: \\pong",
             "  \\pong: \\ping",
@@ -294,6 +295,7 @@ def test_macros_that_could_expand_without_bound_are_left_out() -> None:
     assert found.problems == (
         "macro \\defines defines another (\\def): it is left out",
         "macro \\sq uses #1 more than once: it is left out",
+        "macro \\link uses \\href, which is off here: it is left out",
         "macro \\loop expands into itself: it is left out",
         "macro \\ping expands into itself: it is left out",
         "macro \\pong expands into itself: it is left out",

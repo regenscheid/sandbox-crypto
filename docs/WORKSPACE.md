@@ -411,6 +411,7 @@ Choose a recorded session's main agent to queue a work request. Workbook documen
 
 - the effective context has at most 200 macros, each a control sequence defined in at most 1,000 characters;
 - a macro whose definition defines another, as `\def` does, or uses one of its arguments more than once, which would let it multiply what it is given, is left out;
+- so is a macro with a command that KaTeX runs only when trusted, as `\href`: it does nothing here, and KaTeX reads a `%` in its link as a character, so a formula could define macros where the check sees a comment;
 - the server also leaves out a macro that expands into itself, or to more than 2,000 characters with the macros it uses expanded, and warns of each on the revision;
 - and as KaTeX renders a formula, each expansion of one of the document's macros counts its definition's characters: a formula whose macros expand to more than 2,000 characters in all is shown as written, with why.
 

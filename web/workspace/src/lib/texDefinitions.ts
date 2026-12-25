@@ -181,6 +181,17 @@ export function definesMacros(tex: string): string | null {
 }
 
 /**
+ * The first command in `tex` that KaTeX runs only when trusted, or null. No macro of a
+ * document may have one (macros.ts): a formula that uses the macro does not name the
+ * command, so `commandNames` would take a `%` in its argument for a comment, and miss a
+ * definition after it.
+ */
+export function needsTrust(tex: string): string | null {
+  for (const name of commandNames(tex)) if (TRUSTED_ONLY.has(name)) return name;
+  return null;
+}
+
+/**
  * Whether a repair of `original` is one to show: it defines no macro, and it brings in no
  * command that KaTeX gates by trust that the original did not have. Removals can join the
  * pieces of one (`\hr\label{a}ef` would become `\href`), and a model can be steered.
