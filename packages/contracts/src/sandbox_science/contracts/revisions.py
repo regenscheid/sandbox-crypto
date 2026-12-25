@@ -234,8 +234,10 @@ class EnvironmentRevision(Contract):
     notes: tuple[RevisionNote, ...] = Field(default=(), max_length=MAX_REVISION_NOTES)
     """What the worker was told about the change beyond its packages: for a new image's
     base under a retained workspace layer, the packages installed in the layer that the
-    new base leaves without a dependency, or that stay over a base version (docs/IMAGES.md,
-    "The environment outside the workspace")."""
+    new base leaves without a dependency, that stay over a base version, or that its
+    Python no longer sees; or, where the layer could not be moved onto the new base, that
+    the records may name an older image's versions, and why (docs/IMAGES.md, "The
+    environment outside the workspace")."""
     recorded_at: datetime
 
 

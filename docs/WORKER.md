@@ -794,6 +794,18 @@ sandbox: it is disposable, and its job fails and releases it
 a missing layout from an uncertain transport failure when the prefix Python cannot
 start. Metadata fingerprints detect continuity, not every installed byte's integrity.
 
+A rebuilt image under a retained workspace is a change of packages the worker
+accounts for, not drift: the layer's own half of the fingerprint is unchanged, or is
+one the executor's report of the layer's move names (`layer_rebase`, its `before`),
+and the base it reports matches the fingerprint's second half
+([images](IMAGES.md#the-environment-outside-the-workspace-b11)). The worker counts
+one revision for it, whose notes are the move's, and counts it once however many
+starts report the same move. Where such a start meets a `workspace-prefix` hold, the
+revision is counted first and the hold ends against it, in one transaction, so the
+restoration the executor must acknowledge names the packages there are. A move that
+failed is logged as a warning and noted on that revision: the environment runs with
+the records of an older image's base until a later start moves the layer.
+
 After the operator restores the original prefix, an explicit capabilities/files
 reconnect can recheck even a surviving held daemon. Only exact original identity,
 the held/current known revision and a clean journal clear the prefix-specific

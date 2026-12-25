@@ -226,7 +226,8 @@ rewrite the workspace, and a layer or link pointing anywhere else fails the layo
 like a missing prefix. Checkpoints keep links as links.
 
 Restoring the original prefix and known package fingerprint can release that
-specific hold. A durable pending acknowledgement survives a worker restart; the
+specific hold, and so does a rebuilt image under the held workspace, against the
+revision its new base makes ([worker](WORKER.md#persistent-research-prefix-continuity)). A durable pending acknowledgement survives a worker restart; the
 executor revalidates the restored state before aligning its cached baseline, and
 the worker records the acknowledged package epoch before admitting execution or
 new package changes. Unfinished package journals and unrelated recovery holds
@@ -296,7 +297,10 @@ The seed init container mounts the claim at `/mnt/openshell-workspace`, leaving
 image `/sandbox` visible as the source. The [pinned seed algorithm (v0.1.3 source; not re-read for v0.1.7, v0.1.10 or v0.1.12)](https://github.com/NVIDIA/OpenShell/blob/e1f3c82caa3ed3b65de22889ae7ef32a774878ef/crates/openshell-sandbox/src/main.rs#L1669)
 copies file bytes, preserves symlinks without following them, normalizes ownership
 permissions and fsyncs, then writes its initialized sentinel. It does not resume
-partial copies. The agent later mounts that claim over `/sandbox`; the real prefix
+partial copies. It keeps no file times, so the layer's copies of the base's package
+records count as the layer's own packages in the package fingerprint until the layer
+first moves onto a new image's base, which settles them and reports the half the
+layer read before ([images](IMAGES.md#the-environment-outside-the-workspace-b11)). The agent later mounts that claim over `/sandbox`; the real prefix
 there survives pod replacement, while the image's `/opt` compatibility symlink
 still resolves into it.
 

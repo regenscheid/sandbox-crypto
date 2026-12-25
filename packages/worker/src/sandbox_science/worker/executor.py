@@ -954,11 +954,12 @@ class Executor:
         self.packages = provisioning.State(root / ".executor" / "provisioning")
         self.places = provisioning.Places.here()
         self.rebased: Message | None = None
-        """How this executor moved its workspace layer onto a new image's base, if it did."""
+        """What the worker has to know of the workspace layer's move onto this image's base,
+        by this executor or an earlier one, or why it failed (``rebase``)."""
         if (below := self.places.base_prefix) is not None:
             # This process finds the kernelspecs, which are the base's, as its kernels do.
             os.environ["JUPYTER_PATH"] = jupyter_path(os.environ, below)
-            self.rebased = rebase(self.places, below, self.packages)
+            self.rebased = rebase(self.places, self.packages)
         self.provisioning: provisioning.Config | None = None
         """None when the wrappers could not be written: package commands then run as they are."""
         self.wrapped: list[str] = []
@@ -2600,37 +2601,42 @@ def tool_environment(
 
 
 IMAGE_RECORD: Final = Path("/usr/share/sandbox-science/image.json")
+MAX_LAYER_ERROR: Final = 300
 
 
-def rebase(places: provisioning.Places, below: str, packages: provisioning.State) -> Message | None:
+def rebase(places: provisioning.Places, packages: provisioning.State) -> Message | None:
     """Move a workspace layer onto the image's base when the image changed under it, before
-    anything reads its packages (provisioning.rebase_layer); None otherwise. A failure is
-    reported and leaves the layer as it was found, for the layout check to judge."""
+    anything reads its packages (provisioning.rebase_layer). Returns what the worker has to
+    know of the layer's moves, of this start or an earlier one (provisioning.layer_move);
+    None for a layer that never moved. A move that fails leaves a layer that runs, with
+    package records of the old base; its ``error`` goes to the worker, since a daemon's
+    stderr goes nowhere, and the next start tries again."""
     layer = Path(sys.prefix)
     if not os.path.lexists(layer / provisioning.LAYER_MARKER):
         return None
     revision = "unknown"
     with contextlib.suppress(OSError, ValueError, AttributeError):
         revision = str(json.loads(IMAGE_RECORD.read_text()).get("revision", "unknown"))[:128]
+    failure: Message = {}
     try:
         identity = provisioning.base_identity(places)
-        if not provisioning.over_another_base(layer, identity):
-            return None
-        # A package command holds the environment's lock exclusively while it changes the
-        # layer: wait for it (briefly) before moving the layer under it.
-        held = packages.lock_within(provisioning.LAYER_LOCK_WAIT)
-        if held is None:
-            raise provisioning.LayerLockError(
-                "a package command has held the environment's lock for more than"
-                f" {provisioning.LAYER_LOCK_WAIT:g} s"
-            )
-        try:
-            return provisioning.rebase_layer(layer, Path(below), identity, revision)
-        finally:
-            os.close(held)
+        if provisioning.over_another_base(layer, identity):
+            # A package command holds the environment's lock exclusively while it changes the
+            # layer: wait for it (briefly) before moving the layer under it.
+            held = packages.lock_within(provisioning.LAYER_LOCK_WAIT)
+            if held is None:
+                raise provisioning.LayerLockError(
+                    "a package command has held the environment's lock for more than"
+                    f" {provisioning.LAYER_LOCK_WAIT:g} s"
+                )
+            try:
+                provisioning.rebase_layer(places, identity, revision)
+            finally:
+                os.close(held)
     except (OSError, ValueError) as exc:
         print(f"executor: the layer stays over its old base: {exc}", file=sys.stderr)
-        return None
+        failure = {"error": str(exc)[:MAX_LAYER_ERROR]}
+    return {**(provisioning.layer_move(places) or {}), **failure} or None
 
 
 def jupyter_path(env: Mapping[str, str], below: str) -> str:

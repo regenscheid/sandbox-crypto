@@ -24,6 +24,7 @@ lock serializes cooperating commands; it is no security boundary.
 from __future__ import annotations
 
 import contextlib
+import csv
 import errno
 import fcntl
 import hashlib
@@ -33,7 +34,6 @@ import os
 import platform
 import re
 import shlex
-import shutil
 import signal
 import socket
 import stat
@@ -41,7 +41,7 @@ import sys
 import tempfile
 import time
 import urllib.parse
-from collections.abc import Generator, Iterable, Mapping, Sequence
+from collections.abc import Collection, Generator, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from email.parser import HeaderParser
 from pathlib import Path
@@ -499,23 +499,31 @@ def fingerprint(places: Places) -> str:
     record requests: an install that links nothing changes nothing (CP-16).
 
     Over a base environment the first half is the layer's digest and the second the
-    base's identity, by its packages' names, never their files' times: an image rebuilt
-    with the same packages leaves the fingerprint as it was, and one with others changes
-    only its second half, which the worker tells from a change in the layer
-    (prefix_continuity.accept).
+    base's identity, by its packages' names, never their files' times. The layer's half
+    leaves out the copies of base records it can tell from the layer's own: those with the
+    base's time, as an image writes them, or with ``COPY_TIME``. So another base under a
+    layer changes only the second half, which the worker tells from a change in the layer
+    (prefix_continuity.accept), except where a seed or a restored checkpoint gave the
+    image's copies other times: there they count until the layer first moves, and the
+    move's report says how the layer read before (``layer_move``).
     """
-    copies: Mapping[str, int] = {}
-    if places.base_conda_meta is not None:
-        copies = _base_times(places.base_conda_meta)
-        layer = Places(places.conda_meta, places.site, places.user)
-        return _digest(layer, copies)[:16] + base_identity(places)[:16]
-    return _digest(places, copies)
+    if places.base_conda_meta is None:
+        return _digest(places)
+    return _layer_half(places) + base_identity(places)[:16]
 
 
-def _digest(places: Places, copies: Mapping[str, int]) -> str:
-    """``fingerprint``'s digest, leaving out the layer's copies of base records: a record in
-    ``conda_meta`` with a base record's name and time (``copies``), which the base's identity
-    covers, and which a new base rewrites (``rebase_layer``)."""
+def _layer_half(places: Places, copies: Collection[str] = ()) -> str:
+    """The layer's half of the fingerprint; ``copies`` names more records to leave out."""
+    layer = Places(places.conda_meta, places.site, places.user)
+    return _digest(layer, _base_times(places.base_conda_meta or ""), copies)[:16]
+
+
+def _digest(
+    places: Places, times: Mapping[str, int] | None = None, copies: Collection[str] = ()
+) -> str:
+    """``fingerprint``'s digest. Over a base, ``times`` holds its records' times: the copies
+    of base records are left out, which the base's identity covers and a new base rewrites
+    (``rebase_layer``)."""
     digest = hashlib.sha256()
     for place in places.all():
         try:
@@ -530,7 +538,11 @@ def _digest(places: Places, copies: Mapping[str, int]) -> str:
                 info = entry.stat(follow_symlinks=False)
             except OSError:
                 continue
-            if place == places.conda_meta and copies.get(name) == info.st_mtime_ns:
+            if (
+                times is not None
+                and place == places.conda_meta
+                and (name in copies or info.st_mtime_ns in (times.get(name), COPY_TIME))
+            ):
                 continue
             line = f"{place}\0{name}\0{info.st_size}\0{info.st_mtime_ns}\n"
             digest.update(line.encode("utf-8", "surrogateescape"))
@@ -1265,14 +1277,24 @@ class Config:
     places: Places
 
 
-def _replace(target: Path, data: bytes, mode: int = 0o644) -> None:
-    """Write a file whole: readers see the old content or the new, never part of it."""
+def _replace(
+    target: Path,
+    data: bytes,
+    mode: int = 0o644,
+    *,
+    prefix: str = ".tmp-",
+    time_ns: int | None = None,
+) -> None:
+    """Write a file whole: readers see the old content or the new, never part of it, nor
+    the new without its modification time ``time_ns``."""
     target.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary = tempfile.mkstemp(dir=target.parent, prefix=".tmp-")
+    descriptor, temporary = tempfile.mkstemp(dir=target.parent, prefix=prefix)
     try:
         with os.fdopen(descriptor, "wb") as handle:
             handle.write(data)
         os.chmod(temporary, mode)
+        if time_ns is not None:
+            os.utime(temporary, ns=(time_ns, time_ns))
         os.replace(temporary, target)
     except BaseException:
         with contextlib.suppress(OSError):
@@ -1382,6 +1404,25 @@ SLIM: Final = ("files", "paths_data")
 BASE_RECORD: Final = "sandbox_science"
 """The key that marks a base package's record in the layer (prefix_layout.BASE_RECORD)."""
 LAYER_MARKER: Final = ".sandbox-science-layer"
+"""Names the base the layer is over: ``version``, ``base``, ``revision`` and ``identity``, as
+the image writes them. A move adds ``moving`` until it ends, and ``moved``: ``before``, the
+layer's halves of the fingerprint as moves found them; ``own``, its half since; ``notes``."""
+COPY_TIME: Final = 978_307_200 * 10**9
+"""The time (2001-01-01 UTC, in nanoseconds) of every copy of a base record written here: the
+fingerprint knows a copy by it over any base. The base's own time would do so only until the
+next image, whose records have other times even when its packages are the same."""
+MOVE_FILES: Final = ".sandbox-science-move-"
+"""How a file's name begins until it is renamed into place in the layer. A start that was
+killed leaves one at most, which the next move removes."""
+MAX_LAYER_NOTES: Final = 16
+MAX_LAYER_NOTES_BYTES: Final = 2560
+"""Of the marker, which the layout check reads up to 4096 bytes (workspace_prefix.py)."""
+MAX_LAYER_HALVES: Final = 8
+
+
+def _listed(value: object) -> list[str]:
+    """A record's list of strings; empty for anything else, which research code may leave."""
+    return [str(item) for item in cast(list[object], value)] if isinstance(value, list) else []
 
 
 def _script(path: Path) -> bool:
@@ -1406,9 +1447,7 @@ def _layer_entry(base: Path, relative: str) -> bool:
 
 def slim_record(base: Path, record: Mapping[str, object]) -> dict[str, object]:
     """A base package's record in the layer: its files are the layer's entries for it."""
-    files = record.get("files")
-    listed = [str(item) for item in cast(list[object], files)] if isinstance(files, list) else []
-    own = [relative for relative in listed if _layer_entry(base, relative)]
+    own = [relative for relative in _listed(record.get("files")) if _layer_entry(base, relative)]
     kept = {key: value for key, value in record.items() if key not in SLIM}
     return kept | {"files": own, BASE_RECORD: "base"}
 
@@ -1420,10 +1459,9 @@ def repair_layer(layer: Path, base: Path) -> list[str]:
     A Conda transaction that replaces a base package removes the layer's record and
     entries first; when it fails afterwards, micromamba cannot put the old package back,
     whose files it never had. The base still holds that package, so the record says so
-    again, with the base's time, as the layer was written, and the package fingerprint
-    reads as before. Package commands run this after a failed command only. A package whose
-    distribution Conda left in the layer without a record is left to the lockfile, which
-    lists that distribution as it is.
+    again, and the package fingerprint leaves it out as before. Package commands run this
+    after a failed command only. A package whose distribution Conda left in the layer
+    without a record is left to the lockfile, which lists that distribution as it is.
     """
     meta = layer / "conda-meta"
     present: set[str] = set()
@@ -1431,11 +1469,7 @@ def repair_layer(layer: Path, base: Path) -> list[str]:
         for entry in scan:
             if entry.name.endswith(".json"):
                 present.add(entry.name.removesuffix(".json").rsplit("-", 2)[0])
-    orphans = {
-        _project(name.rsplit("-", 1)[0])
-        for site in layer.glob("lib/python3*/site-packages")
-        for name in _conda_installed(str(site))
-    }
+    orphans = _conda_projects(layer)
     restored: list[str] = []
     with os.scandir(base / "conda-meta") as scan:
         missing = sorted(
@@ -1445,50 +1479,75 @@ def repair_layer(layer: Path, base: Path) -> list[str]:
             and entry.name.removesuffix(".json").rsplit("-", 2)[0] not in present
         )
     for name in missing:
-        source = base / "conda-meta" / name
-        data = read_regular(source, MAX_META_BYTES)
-        record: object = json.loads(data) if data is not None else None
-        if not isinstance(record, dict):
+        record = _record_file(base / "conda-meta" / name)
+        if record is None or _projects(record) & orphans:
             continue
-        fields = cast(Message, record)
-        owns = [
-            entry.removesuffix(".dist-info").rsplit("-", 1)[0]
-            for entry in (
-                _site_entry(path)
-                for path in cast(list[object], fields.get("files") or [])
-                if isinstance(path, str)
-            )
-            if entry is not None and entry.endswith(".dist-info")
-        ]
-        if {_project(project) for project in owns} & orphans:
-            continue
-        _write_copy(base, layer, name, fields)
-        restored.append(str(fields.get("name", name)))
+        slim = slim_record(base, record)
+        for relative in _listed(slim["files"]):
+            if not os.path.lexists(layer / relative):
+                _make_entry(base, layer, relative)
+        _write_copy(layer, name, slim)
+        restored.append(str(record.get("name", name)))
     return restored
 
 
+def _conda_projects(layer: Path, owned: Collection[str] = ()) -> set[str]:
+    """The projects of the distributions Conda installed in the layer, but for those named in
+    ``owned``."""
+    return {
+        _project(name.rsplit("-", 1)[0])
+        for site in layer.glob("lib/python3*/site-packages")
+        for name in _conda_installed(str(site))
+        if f"{name}.dist-info" not in owned
+    }
+
+
+def _projects(record: Mapping[str, object]) -> set[str]:
+    """The projects of the distributions a Conda package holds, by its record's files."""
+    entries = (_site_entry(path) for path in _listed(record.get("files")))
+    return {
+        _project(entry.removesuffix(".dist-info").rsplit("-", 1)[0])
+        for entry in entries
+        if entry is not None and entry.endswith(".dist-info")
+    }
+
+
+def _has_entry(base: Path, layer: Path, relative: str) -> bool:
+    """Whether the layer's ``relative`` is its entry for the base's: the link, or a copy of
+    the script. Of a copy's mode only its execute bit counts: a seed may change the rest."""
+    source, target = base / relative, layer / relative
+    if not _script(source):
+        return target.is_symlink() and os.readlink(target) == str(source)
+    return (
+        _script(target)
+        and target.stat().st_size == source.stat().st_size
+        and target.read_bytes() == source.read_bytes()
+        and os.access(target, os.X_OK) == os.access(source, os.X_OK)
+    )
+
+
 def _make_entry(base: Path, layer: Path, relative: str) -> None:
-    """The layer's entry for the base's ``relative``, unless the layer has one: a copy of a
-    script, else a link."""
-    target = layer / relative
-    if os.path.lexists(target):
+    """The layer's entry for the base's ``relative``, whole or not at all, in place of what
+    is there: a copy of a script, else a link."""
+    source, target = base / relative, layer / relative
+    if _script(source):
+        mode = stat.S_IMODE(source.stat().st_mode)
+        _replace(target, source.read_bytes(), mode, prefix=MOVE_FILES)
         return
     target.parent.mkdir(parents=True, exist_ok=True)
-    if _script(base / relative):
-        shutil.copyfile(base / relative, target)
-        os.chmod(target, stat.S_IMODE((base / relative).stat().st_mode))
-    else:
-        target.symlink_to(base / relative)
+    temporary = target.with_name(MOVE_FILES + target.name)
+    with contextlib.suppress(FileNotFoundError):
+        temporary.unlink()
+    temporary.symlink_to(source)
+    os.replace(temporary, target)
 
 
-def _write_copy(base: Path, layer: Path, name: str, fields: Mapping[str, object]) -> None:
-    """The layer's copy of the base record ``name``, with its entries and the base's time."""
-    slim = slim_record(base, fields)
-    for relative in cast(list[str], slim["files"]):
-        _make_entry(base, layer, relative)
-    _replace(layer / "conda-meta" / name, (json.dumps(slim) + "\n").encode())
-    info = (base / "conda-meta" / name).stat()
-    os.utime(layer / "conda-meta" / name, ns=(info.st_atime_ns, info.st_mtime_ns))
+def _write_copy(layer: Path, name: str, slim: Mapping[str, object]) -> None:
+    """The layer's copy ``slim`` of the base record ``name``, with ``COPY_TIME``."""
+    data = (json.dumps(slim) + "\n").encode()
+    target = layer / "conda-meta" / name
+    if read_regular(target, len(data)) != data or target.stat().st_mtime_ns != COPY_TIME:
+        _replace(target, data, prefix=MOVE_FILES, time_ns=COPY_TIME)
 
 
 def _record_file(path: Path) -> Message | None:
@@ -1514,13 +1573,16 @@ def layer_lock(
 ) -> Generator[None]:
     """Hold the exclusive lock on moving ``layer`` to a new base, waiting up to ``wait`` seconds.
 
-    The lock is a file beside the layer (``.<name>.lock`` in its directory, on the
-    workspace's own file system, where ``flock`` holds between processes), so two executors
-    started on the same workspace, such as after a restart, take turns. Research code can
-    delete the file; the holder checks after locking that the file is still the one it
-    holds, and locks the new one if not. Raises ``LayerLockError`` when the wait ends.
+    The lock is a file beside the layer's directory (``<name>.lock``), on the workspace's
+    own file system, where ``flock`` holds between processes, so two executors started on
+    the same workspace, such as after a restart, take turns. The images reach the layer
+    through a link in a directory nobody can write (``/opt/sandbox-science``), so the lock
+    is the one place that follows it. Research code can delete the file; the holder checks
+    after locking that the file is still the one it holds, and locks the new one if not.
+    Raises ``LayerLockError`` when the wait ends.
     """
-    path = layer.with_name(f".{layer.name}.lock")
+    directory = Path(os.path.realpath(layer))
+    path = directory.with_name(f"{directory.name}.lock")
     deadline = time.monotonic() + wait
     flags = os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW
     while True:
@@ -1549,68 +1611,118 @@ def layer_lock(
 
 
 def over_another_base(layer: Path, identity: str) -> bool:
-    """Whether the layer's marker names a base other than ``identity``."""
+    """Whether the layer's marker names a base other than ``identity``, or says that a move
+    began and did not end, which can leave the layer over neither."""
     marker = _record_file(layer / LAYER_MARKER)
-    return marker is not None and marker.get("identity") != identity
+    return marker is not None and (
+        marker.get("identity") != identity or marker.get("moving") is True
+    )
 
 
 def rebase_layer(
-    layer: Path, base: Path, identity: str, revision: str, *, wait: float = LAYER_LOCK_WAIT
-) -> Message | None:
-    """Move the layer onto a new image's base; None when it is over this base already.
+    places: Places, identity: str, revision: str, *, wait: float = LAYER_LOCK_WAIT
+) -> bool:
+    """Move the layer onto the image's base, whose identity is ``identity``; return whether
+    it moved, which it does not when it is over this base already.
 
-    Starters take turns (``layer_lock``): one that waited finds the layer moved and returns
-    None. A lock held for longer than ``wait`` seconds raises ``LayerLockError``.
+    Starters take turns (``layer_lock``): one that waited finds the layer moved. A lock held
+    for longer than ``wait`` seconds raises ``LayerLockError``.
 
     A retained workspace under a rebuilt image keeps its layer, whose copies of the base's
-    records, links and copied scripts are the old base's. They are replaced by the new
-    base's, for every base package the layer has not replaced itself: a package installed in
-    the layer keeps its record and files. Entries of packages the new base dropped go, links
-    into the base that no longer resolve too; the pins become the new base's and Python's;
-    the marker names the new base. Returns the identities and notes for the revision this
-    makes: packages installed in the layer that the new base leaves without a dependency, or
-    that stay over the new base's version of the same package.
+    records, links and copied scripts are the old base's. They become the new base's, for
+    every base package the layer has not replaced itself: a package installed in the layer,
+    by Conda, pip or uv, keeps its record and files, and what the new base has in ``bin``
+    and ``lib`` for a package Conda replaced stays out. Entries of packages the new base
+    dropped go, links into the base that no longer resolve too; the pins become the new
+    base's and Python's; the marker names the new base, and holds what ``layer_move``
+    reports.
+
+    A start can be killed at any moment of this, and the next one finishes it. Nothing the
+    new base still has is ever missing, the interpreter's link above all, which starts the
+    next executor; each file is replaced whole; the old records go after the entries only
+    they name, and the new ones come before theirs; and the marker says that a move began
+    until it ends, so that the next start works through the layer again even when the image
+    went back to the old base meanwhile. The layer's paths are used as given, never
+    resolved: the fingerprint counts them.
     """
-    marker = _record_file(layer / LAYER_MARKER)
-    if marker is None or marker.get("identity") == identity:
-        return None
+    layer = Path(places.conda_meta).parent
+    if places.base_prefix is None or not over_another_base(layer, identity):
+        return False
     with layer_lock(layer, wait=wait):
-        return _move_layer(layer, base, identity, revision)
+        if not over_another_base(layer, identity):
+            return False
+        _move_layer(places, layer, Path(places.base_prefix), identity, revision)
+        return True
 
 
-def _move_layer(layer: Path, base: Path, identity: str, revision: str) -> Message | None:
-    """``rebase_layer``'s work, under the layer's lock: the marker is read again, since a
-    starter that held the lock first may have moved the layer."""
-    marker = _record_file(layer / LAYER_MARKER)
-    if marker is None or marker.get("identity") == identity:
-        return None
+def _move_layer(places: Places, layer: Path, base: Path, identity: str, revision: str) -> None:
+    """``rebase_layer``'s work, under the layer's lock."""
+    records = {path.name: _record_file(path) for path in (base / "conda-meta").glob("*.json")}
+    below = {name: record for name, record in sorted(records.items()) if record is not None}
+    if not below:
+        raise OSError(errno.ENOENT, "no package records", str(base / "conda-meta"))
     meta = layer / "conda-meta"
+    for folder in (layer, meta, layer / "bin", layer / "lib"):
+        with contextlib.suppress(FileNotFoundError), os.scandir(folder) as scan:
+            for entry in list(scan):
+                if entry.name.startswith(MOVE_FILES):
+                    os.unlink(entry.path)
     own: dict[str, Message] = {}
-    copies: list[tuple[Path, Message]] = []
+    copies: dict[str, Message] = {}
     for path in sorted(meta.glob("*.json")):
         record = _record_file(path)
         if record is None:
             continue
         if record.get(BASE_RECORD) == "base":
-            copies.append((path, record))
+            copies[path.name] = record
         else:
             own[str(record.get("name"))] = record
-    protected = {
-        str(item)
-        for record in own.values()
-        for item in cast(list[object], record.get("files") or [])
+    marker = _begin_move(places, layer, copies)
+
+    slims = {name: slim_record(base, record) for name, record in below.items()}
+    installed = [relative for record in own.values() for relative in _listed(record.get("files"))]
+    owned = {entry for relative in installed if (entry := _site_entry(relative)) is not None}
+    # Base packages the layer has its own of: replaced by Conda, or left without a record by
+    # a transaction that failed (repair_layer).
+    orphans = _conda_projects(layer, owned)
+    replaced = {
+        name
+        for name, record in below.items()
+        if str(record.get("name")) in own or _projects(record) & orphans
     }
-    for path, record in copies:
-        for item in cast(list[object], record.get("files") or []):
-            relative = str(item)
-            target = layer / relative
-            if relative not in protected and _layer_entry(layer, relative):
-                with contextlib.suppress(FileNotFoundError):
-                    if target.is_symlink() or target.is_file():
-                        target.unlink()
-        path.unlink()
+    entries: set[str] = set()
     for folder in ("bin", "lib"):
-        with contextlib.suppress(OSError), os.scandir(layer / folder) as scan:
+        with os.scandir(base / folder) as scan:
+            relatives = [f"{folder}/{entry.name}" for entry in scan]
+        entries |= {relative for relative in relatives if _layer_entry(base, relative)}
+    out: set[str] = set()
+    kept: set[str] = set()
+    for name, slim in slims.items():
+        (out if name in replaced else kept).update(_listed(slim["files"]))
+    entries -= out - kept
+
+    # What stays the layer's: its packages' files, and what was put there by hand, which
+    # neither a copy nor the image names and which is not a link into the base.
+    theirs = {*installed, *_pip_files(layer)}
+    known = {relative for record in copies.values() for relative in _listed(record.get("files"))}
+    known |= {relative for relative in _pip_files(base) if _layer_entry(base, relative)}
+    missing: list[str] = []
+    for relative in sorted(entries - theirs):
+        target = layer / relative
+        if _has_entry(base, layer, relative):
+            continue
+        linked = target.is_symlink() and os.readlink(target).startswith(f"{base}/")
+        if os.path.lexists(target) and not linked and (relative not in known or target.is_dir()):
+            theirs.add(relative)
+        else:
+            missing.append(relative)
+
+    for relative in sorted(known - entries - theirs):
+        target = layer / relative
+        if _layer_entry(layer, relative) and (target.is_symlink() or target.is_file()):
+            target.unlink()
+    for folder in ("bin", "lib"):
+        with contextlib.suppress(FileNotFoundError), os.scandir(layer / folder) as scan:
             for entry in list(scan):
                 if (
                     entry.is_symlink()
@@ -1618,50 +1730,145 @@ def _move_layer(layer: Path, base: Path, identity: str, revision: str) -> Messag
                     and not os.path.exists(entry.path)
                 ):
                     os.unlink(entry.path)
-    names = set(own)
-    over: dict[str, str] = {}
-    pins: list[str] = []
-    for path in sorted((base / "conda-meta").glob("*.json")):
-        record = _record_file(path)
-        if record is None:
+    old: dict[str, set[str]] = {}
+    for name, record in copies.items():
+        old.setdefault(str(record.get("name")), set()).add(name)
+    for name, slim in slims.items():
+        if name in replaced:
             continue
-        name = str(record.get("name"))
-        if name == "python":
-            pins.append(f"python=={record.get('version')}={record.get('build')}")
-        if name in own:
-            if record.get("version") != own[name].get("version"):
-                over[name] = str(record.get("version"))
-            continue
-        _write_copy(base, layer, path.name, record)
-        names.add(name)
-    for folder in ("bin", "lib"):
-        with contextlib.suppress(OSError), os.scandir(base / folder) as scan:
-            for entry in list(scan):
-                relative = f"{folder}/{entry.name}"
-                if _layer_entry(base, relative):
-                    _make_entry(base, layer, relative)
-    pinned = base / "conda-meta" / "pinned"
-    lines = pinned.read_text().splitlines() if pinned.exists() else []
-    _replace(meta / "pinned", "".join(f"{line}\n" for line in [*lines, *pins]).encode())
+        files = [relative for relative in _listed(slim["files"]) if relative not in theirs]
+        _write_copy(layer, name, {**slim, "files": files})
+        for stale in old.pop(str(slim.get("name")), set()) - {name}:
+            (meta / stale).unlink()
+    for stale in sorted(name for names in old.values() for name in names):
+        (meta / stale).unlink()
+    for relative in missing:
+        _make_entry(base, layer, relative)
+
+    empty: Message = {}
+    python = next((record for record in below.values() if record.get("name") == "python"), empty)
+    pinned = read_regular(base / "conda-meta" / "pinned", MAX_META_BYTES) or b""
+    pins = pinned.decode("utf-8", "replace").splitlines()
+    if python:
+        pins.append(f"python=={python.get('version')}={python.get('build')}")
+    _replace(meta / "pinned", "".join(f"{pin}\n" for pin in pins).encode(), prefix=MOVE_FILES)
+    config = read_regular(layer / "pyvenv.cfg", MAX_META_BYTES)
+    if config is not None and python:
+        version = f"version = {python.get('version')}".encode()
+        config = re.sub(rb"(?m)^version *=.*$", lambda _: version, config)
+        _replace(layer / "pyvenv.cfg", config, prefix=MOVE_FILES)
+    for site in places.site:
+        Path(site).mkdir(parents=True, exist_ok=True)
+    moved = cast(Message, marker["moved"])
+    marker |= {
+        "revision": revision,
+        "identity": identity,
+        "moved": {**moved, "notes": _move_notes(places, own, owned, list(below.values()))},
+    }
+    del marker["moving"]
+    _write_marker(layer, marker)
+
+
+def _begin_move(places: Places, layer: Path, copies: Collection[str]) -> Message:
+    """Say in the marker that a move began, and how the layer reads before it, then give the
+    copies ``COPY_TIME``: the layer's half of the fingerprint is its own packages' from here
+    on, however the move goes. The halves of moves before this one stay as long as those
+    packages are the same, for a worker that never heard of them."""
+    marker = _record_file(layer / LAYER_MARKER) or {}
+    moved = marker.get("moved")
+    last = cast(Message, moved) if isinstance(moved, dict) else {}
+    own = _layer_half(places, copies)
+    before = _listed(last.get("before")) if last.get("own") == own else []
+    before = list(dict.fromkeys([*before, _layer_half(places)]))[-MAX_LAYER_HALVES:]
+    marker |= {"moving": True, "moved": {"before": before, "own": own}}
+    _write_marker(layer, marker)
+    for name in copies:
+        os.utime(layer / "conda-meta" / name, ns=(COPY_TIME, COPY_TIME), follow_symlinks=False)
+    return marker
+
+
+def _write_marker(layer: Path, marker: Message) -> None:
+    _replace(layer / LAYER_MARKER, (json.dumps(marker) + "\n").encode(), prefix=MOVE_FILES)
+
+
+def _pip_files(prefix: Path) -> set[str]:
+    """The files of the distributions in ``prefix``, by their ``RECORD``: in the layer, what
+    pip and uv installed there; in the base, what the image's distributions own, whose
+    scripts in ``bin`` no Conda record may name (g6k's, in crypto-base)."""
+    found: set[str] = set()
+    for record in prefix.glob("lib/python3*/site-packages/*.dist-info/RECORD"):
+        site = record.parent.parent.relative_to(prefix)
+        data = read_regular(record, MAX_META_BYTES) or b""
+        with contextlib.suppress(csv.Error):
+            for row in csv.reader(data.decode("utf-8", "replace").splitlines()):
+                if row:
+                    found.add(os.path.normpath(os.path.join(site, row[0])))
+    return found
+
+
+def _move_notes(
+    places: Places, own: Mapping[str, Message], owned: set[str], below: Sequence[Message]
+) -> list[str]:
+    """What the user of a moved layer should know: packages installed in it that stay over
+    the new base's version of the same package, that the new base leaves without a
+    dependency, or that its Python does not see. As many as the marker holds."""
+    versions = {str(record.get("name")): str(record.get("version")) for record in below}
     notes: list[str] = []
-    for name, record in sorted(own.items()):
-        if name in over:
+    for site in sorted(Path(places.conda_meta).parent.glob("lib/python3*/site-packages")):
+        seen = str(site) in places.site
+        found = [path for path in site.iterdir() if path.name.endswith((".dist-info", ".egg-info"))]
+        if found and not seen:
             notes.append(
-                f"{name} {record.get('version')}, installed in the layer, stays over the new"
-                f" base's {over[name]}"
+                f"the packages installed in the layer for {site.parent.name} ({len(found)}) are not"
+                " seen by the new base's Python: install them again"
             )
-        for depend in cast(list[object], record.get("depends") or []):
-            needed = str(depend).split()[0] if str(depend).split() else ""
-            if needed and not needed.startswith("__") and needed not in names:
+    for name, record in sorted(own.items()):
+        installed = f"{name} {record.get('version')}, installed in the layer,"
+        if versions.get(name, str(record.get("version"))) != str(record.get("version")):
+            notes.append(f"{installed} stays over the new base's {versions[name]}")
+        for depend in _listed(record.get("depends")):
+            needed = (depend.split() or [""])[0]
+            if needed and not needed.startswith("__") and needed not in {*own, *versions}:
                 notes.append(
-                    f"{name} {record.get('version')}, installed in the layer, needs {depend},"
-                    " which neither the layer nor the new base has"
+                    f"{installed} needs {depend}, which neither the layer nor the new base has"
                 )
-    _replace(
-        layer / LAYER_MARKER,
-        (json.dumps({**marker, "revision": revision, "identity": identity}) + "\n").encode(),
-    )
-    return {"from": marker.get("identity"), "to": identity, "notes": notes[:16]}
+    bases = {
+        _project(item["name"]): item["version"]
+        for directory in places.base_site
+        for item in _distributions(directory, "prefix", set(), keep_conda=True)[0]
+    }
+    for directory in places.site:
+        for item in _distributions(directory, "prefix", owned, keep_conda=True)[0]:
+            version = bases.get(_project(item["name"]), item["version"])
+            if version != item["version"]:
+                notes.append(
+                    f"{item['name']} {item['version']}, installed in the layer, stays over the"
+                    f" new base's {version}"
+                )
+    kept = list(notes)
+    while len(kept) > MAX_LAYER_NOTES or len(json.dumps(kept)) > MAX_LAYER_NOTES_BYTES:
+        kept.pop()
+    if len(kept) < len(notes):
+        kept[-1:] = [f"and {len(notes) - len(kept) + 1} more such packages"]
+    return kept
+
+
+def layer_move(places: Places) -> Message | None:
+    """What the worker has to know of the layer's moves onto new bases, from its marker:
+    ``before``, the layer's halves of the fingerprint as those moves found them, by which it
+    recognises the packages it knew (prefix_continuity.LayerMove), and ``notes`` for the
+    revision the last move makes. None for a layer that never moved, or whose own packages
+    changed since, which the worker has seen.
+
+    Every start reports it, not only the one that moved the layer. The worker may never hear
+    from that one: it was killed, or it was the first in a new sandbox, which the worker
+    shuts down unheard, to recycle the sandbox (connections.py)."""
+    marker = _record_file(Path(places.conda_meta).parent / LAYER_MARKER) or {}
+    moved = marker.get("moved")
+    fields = cast(Message, moved) if isinstance(moved, dict) else {}
+    if not fields or fields.get("own") != _layer_half(places):
+        return None
+    return {"before": _listed(fields.get("before")), "notes": _listed(fields.get("notes"))}
 
 
 def _link(link: Path, target: Path) -> None:

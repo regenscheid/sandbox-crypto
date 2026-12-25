@@ -42,7 +42,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -127,6 +127,12 @@ Message = dict[str, Any]
 
 class CheckError(Exception):
     """A check's expectation did not hold."""
+
+
+def _differing(found: Mapping[str, object], wanted: Mapping[str, object]) -> list[str]:
+    """The names the two differ on, at most eight, for a check's message."""
+    names = sorted(name for name in {*found, *wanted} if found.get(name) != wanted.get(name))
+    return [f"{name} {found.get(name)} not {wanted.get(name)}" for name in names[:8]]
 
 
 def expect(condition: bool, message: str) -> None:
@@ -475,6 +481,119 @@ class Checks:
             for name in names
         )
         return f"{entries} entries ({size} bytes) in {LAYER}, over {len(records)} base packages"
+
+    def layer_moves(self) -> str:
+        """A rebuilt image under a kept workspace: given an older base's marker, a copy of a
+        base record with an older version, a record and program of a package that base had,
+        a changed script copy and a lost library link, the executor's start moves the layer
+        onto this image's base, and the start after it moves nothing (docs/IMAGES.md, "A new
+        base under a kept layer")."""
+        marker = LAYER / ".sandbox-science-layer"
+        fields = json.loads(marker.read_text())
+        identity, revision = fields["identity"], fields["revision"]
+        copies = {
+            path: json.loads(path.read_text()) for path in (LAYER / "conda-meta").glob("*.json")
+        }
+        stale, record = next(
+            (path, found)
+            for path, found in sorted(copies.items())
+            if any(name.startswith("lib/") for name in found.get("files", []))
+        )
+        link = next(name for name in record["files"] if name.startswith("lib/"))
+        script = next(
+            path
+            for path in sorted((LAYER / "bin").iterdir())
+            if path.is_file() and not path.is_symlink() and path.read_bytes()[:2] == b"#!"
+        )
+        copied = script.read_bytes()
+        gone = LAYER / "conda-meta" / "sandbox-science-gone-1.0-0.json"
+        program = LAYER / "bin" / "sandbox-science-gone"
+        # An older base under the layer, as a rebuilt image leaves it.
+        marker.write_text(json.dumps({**fields, "identity": hashlib.sha256(b"older").hexdigest()}))
+        stale.write_text(json.dumps({**record, "version": "0.0.0"}))
+        gone.write_text(
+            json.dumps(
+                {
+                    "name": "sandbox-science-gone",
+                    "version": "1.0",
+                    "build": "0",
+                    "files": [f"bin/{program.name}"],
+                    "sandbox_science": "base",
+                }
+            )
+        )
+        program.write_text("#!/bin/sh\necho a program of the older base\n")
+        script.write_bytes(copied + b"# the older base's copy\n")
+        (LAYER / link).unlink()
+
+        moved, first = self.start_moved()
+        try:
+            expect(isinstance(moved, dict), f"no report of the move: {moved}")
+            told = moved if isinstance(moved, dict) else {}
+            halves = told.get("before")
+            expect("error" not in told, f"the move failed: {told.get('error')}")
+            expect(
+                isinstance(halves, list) and all(re.fullmatch(r"[0-9a-f]{16}", h) for h in halves),
+                f"the move reports {told}",
+            )
+            found = json.loads(marker.read_text())
+            expect(
+                (found["identity"], found["base"]) == (identity, fields["base"]),
+                f"the marker names {found}",
+            )
+            expect(found["revision"] == revision, f"the marker's revision is {found['revision']}")
+            expect(json.loads(stale.read_text()) == record, f"{stale} is not the base's record")
+            expect(not gone.exists() and not os.path.lexists(program), "the dropped package stayed")
+            expect(script.read_bytes() == copied, f"{script} is not the base's script")
+            expect(
+                os.path.islink(LAYER / link) and os.readlink(LAYER / link) == str(BASE / link),
+                f"{LAYER / link} is not a link to the base's",
+            )
+            expect((Path(f"{LAYER}.lock")).is_file(), f"no lock file beside {LAYER}")
+            # The records are the base's again, so the lockfile is the packages there are.
+            versions = {
+                below["name"]: (below["version"], below["build"])
+                for path in (BASE / "conda-meta").glob("*.json")
+                for below in [json.loads(path.read_text())]
+            }
+            listed = {
+                str(package["name"]): (str(package["version"]), str(package["build"]))
+                for package in first["lockfile"]["conda"]
+            }
+            expect(
+                listed == versions,
+                f"the lockfile differs from the base: {_differing(listed, versions)}",
+            )
+        except CheckError:
+            marker.write_text(json.dumps(fields))  # leave the layer for the checks that follow
+            raise
+        again, second = self.start_moved()
+        expect(again == moved, f"a second start reports {again}")
+        expect(
+            second["hello"]["environment"] == first["hello"]["environment"],
+            "a second start changed the packages",
+        )
+        expect(json.loads(marker.read_text()) == found, "a second start changed the marker")
+        return (
+            f"the layer moved back onto {identity[:12]} over {len(copies)} base packages, from"
+            f" {halves}; its records, scripts and links are the base's, and a second start"
+            " moved nothing"
+        )
+
+    def start_moved(self) -> tuple[object, Message]:
+        """Start an executor of its own, as a restart does, and close it again: its report of
+        the layer's move, its hello and its lockfile."""
+        EXECUTOR_DIR.mkdir(parents=True, exist_ok=True)
+        for name in WORKER_FILES:
+            shutil.copyfile(self.worker_files / name, EXECUTOR_DIR / name)
+        PROJECT.mkdir(parents=True, exist_ok=True)
+        client = Executor(EXECUTOR_DIR / "executor.py", PROJECT, Path("/tmp/executor.log"))  # noqa: S108
+        try:
+            hello = client.open()
+            lockfile = client.request("lockfile", wait=120)
+        finally:
+            client.close()
+        return hello.get("layer_rebase"), {"hello": hello, "lockfile": lockfile["lockfile"]}
 
     def landlock(self) -> str:
         """The ruleset is in effect: a system file outside OpenShell's baseline is unreadable."""
@@ -1032,7 +1151,7 @@ def planned(profile: str, *, landlock: bool, network: bool) -> list[str]:
     """The checks for a profile, in order; each is the ``Checks`` method of the same name."""
     names = ["identity", "filesystem", *(["landlock"] if landlock else []), "record"]
     if profile in ("minimal", "crypto-base"):
-        names.append("layer")
+        names += ["layer", "layer-moves"]
     if profile == "orchestrator":
         # The harness's image: no executor or kernels, and nothing installed at runtime.
         harness = ["harness-cli", "harness-imports", "no-kernels", "harness-state", "harness-run"]
