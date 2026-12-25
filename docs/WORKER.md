@@ -795,12 +795,19 @@ a missing layout from an uncertain transport failure when the prefix Python cann
 start. Metadata fingerprints detect continuity, not every installed byte's integrity.
 
 A rebuilt image under a retained workspace is a change of packages the worker
-accounts for, not drift: the layer's own half of the fingerprint is unchanged, or is
-one the executor's report of the layer's move names (`layer_rebase`, its `before`),
-and the base it reports matches the fingerprint's second half
-([images](IMAGES.md#the-environment-outside-the-workspace-b11)). The worker counts
-one revision for it, whose notes are the move's, and counts it once however many
-starts report the same move. Where such a start meets a `workspace-prefix` hold, the
+accounts for, not drift: the base it reports matches the fingerprint's second half,
+and the layer's own half of the fingerprint is unchanged, or is one the executor's
+report of the layer's move names (`layer_rebase`, its `before`), or that report says
+the layer has moved onto the very base this start reports (its `base`)
+([images](IMAGES.md#the-environment-outside-the-workspace-b11)). The last is the only
+evidence a move can offer for a half the worker never recorded, which a seed that kept
+no file times leaves behind, and the executor reports a move only while the layer's
+own packages are as the move found them. Research code shares the sandbox and can
+write the marker: the claim buys it a revision over the new base in place of a hold
+for a change of its own packages, and no more — not the prefix identity, not a
+revision undone, not what the lockfile then lists, and no other hold. The alternative
+is a hold no rollback can clear. The worker counts one revision for it, whose notes
+are the move's, and counts it once however many starts report the same move. Where such a start meets a `workspace-prefix` hold, the
 revision is counted first and the hold ends against it, in one transaction, so the
 restoration the executor must acknowledge names the packages there are. A move that
 failed is logged as a warning and noted on that revision: the environment runs with

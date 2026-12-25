@@ -469,6 +469,18 @@ def _package(
     _record(base, name, version, "0", files)
 
 
+def _distribution(base: Path, name: str, version: str, script: str, line: str) -> None:
+    """A distribution pip installed into the base, with a script in ``bin`` its ``RECORD``
+    names and no Conda record of its own (g6k's, in crypto-base)."""
+    site = f"lib/python3.14/site-packages/{name}-{version}.dist-info"
+    _write(base / site / "METADATA", f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n")
+    _write(base / site / "INSTALLER", "pip\n")
+    _write(base / f"bin/{script}", f"#!/opt/sandbox-science/bin/python3.14\n{line}\n")
+    (base / f"bin/{script}").chmod(0o755)
+    rows = [f"../../../bin/{script},sha256=x,1", f"{name}-{version}.dist-info/METADATA,sha256=y,2"]
+    _write(base / site / "RECORD", "".join(f"{row}\n" for row in rows))
+
+
 def _fingerprint(layer: Path, base: Path) -> str:
     """The package fingerprint, in a process of its own: provisioning remembers a base's
     identity and times for the life of a process, as the base cannot change under it."""
@@ -999,6 +1011,147 @@ def test_a_hand_written_program_and_a_malformed_record_do_not_stop_a_move(
     assert json.loads((layer / "conda-meta/python-3.14.8-h0.json").read_text())["files"] == [
         "bin/python3.14"
     ]
+
+
+def test_what_no_record_of_the_layers_claims_stays_and_the_move_says_so(
+    base: Path, tmp_path: Path
+) -> None:
+    """A researcher patches a tool in the environment's ``bin``. A base distribution's
+    ``RECORD`` says what the base holds, never what the layer's entry of that name is, so a
+    file no record of the layer's own claims is the layer's: it stays, and the move notes that
+    this image's own file of that name is not what runs. An entry a copy of a base record
+    claims is that package's, and follows it."""
+    from sandbox_science.worker import provisioning
+
+    _package(base, "sympy", "1.14.0", script=True)
+    _distribution(base, "g6k", "0.1.2", "bkz.py", "bkz_tour()")
+    layer = _make(base, tmp_path)
+    # The image copies every script in the base's bin, those no Conda record owns included.
+    assert (layer / "bin/bkz.py").is_file()
+    for name in ("bkz.py", "sympy-tool"):
+        path = layer / "bin" / name
+        path.write_bytes(path.read_bytes() + f"# my own change to {name}\n".encode())
+    mine = (layer / "bin/bkz.py").read_bytes()
+    # The image is rebuilt, with newer versions of both.
+    rebuilt = tmp_path / "rebuilt"
+    shutil.copytree(base, rebuilt, symlinks=True)
+    shutil.rmtree(base)
+    rebuilt.rename(base)
+    for path in (base / "conda-meta").glob("sympy-*"):
+        path.unlink()
+    shutil.rmtree(base / "lib/python3.14/site-packages/sympy-1.14.0.dist-info")
+    shutil.rmtree(base / "lib/python3.14/site-packages/g6k-0.1.2.dist-info")
+    (base / "bin/sympy-tool").unlink()
+    _package(base, "sympy", "1.15.0", script=True)
+    _distribution(base, "g6k", "0.1.3", "bkz.py", "bkz_tour_again()")
+    places = _places(base, layer)
+    assert provisioning.rebase_layer(places, layout.base_identity(base), "rev-2") is True
+    move = provisioning.layer_move(places)
+    assert move is not None
+    assert (layer / "bin/bkz.py").read_bytes() == mine
+    assert move["notes"] == [
+        "bin/bkz.py, which no record of the layer's claims, stays: this image's own file of"
+        " that name is not what runs"
+    ]
+    # sympy's script is the layer's copy of a base package's, which the copy's record names:
+    # it follows that package, or the record would name a version that is not what runs.
+    assert (layer / "bin/sympy-tool").read_text().endswith("# 1.15.0\n")
+    # A base that dropped the distribution altogether leaves the script as it is, as before.
+    shutil.rmtree(base / "lib/python3.14/site-packages/g6k-0.1.3.dist-info")
+    (base / "bin/bkz.py").unlink()
+    assert provisioning.rebase_layer(places, layout.base_identity(base), "rev-3") is True
+    assert (layer / "bin/bkz.py").read_bytes() == mine
+
+
+def test_a_move_is_reported_though_the_layer_holds_a_record_no_reader_can_parse(
+    base: Path, tmp_path: Path
+) -> None:
+    """The move's report is the only word the worker gets of it, so it must survive a layer
+    research code has written in: a copy of a base record that no reader can parse counts as
+    the layer's own until the move rewrites it, so the half the move ends on is the one it
+    says it ends on."""
+    from sandbox_science.worker import provisioning
+
+    own, layer, identity = _kept_pair(base, tmp_path / "unparsed")
+    (layer / "conda-meta/gmp-6.3.0-h1.json").write_text("{not json")
+    places = _places(own, layer)
+    assert provisioning.rebase_layer(places, identity, "rev-2") is True
+    move = provisioning.layer_move(places)
+    assert move is not None
+    assert move["base"] == identity
+    copy = layer / "conda-meta/gmp-6.3.0-h1.json"
+    assert json.loads(copy.read_text())["name"] == "gmp"
+    assert copy.stat().st_mtime_ns == provisioning.COPY_TIME
+    # The start after it reports the same move, and moves nothing.
+    assert provisioning.rebase_layer(places, identity, "rev-2") is False
+    assert provisioning.layer_move(places) == move
+
+
+def test_a_directory_in_the_way_of_the_moves_own_names_does_not_stop_it(
+    base: Path, tmp_path: Path
+) -> None:
+    """Research code can make a directory where the move writes a file through a name of its
+    own. The move removes it, as it removes a file a killed start left: nothing in the layer
+    may leave a workspace over its old base's records for good."""
+    from sandbox_science.worker import provisioning
+
+    own, layer, identity = _kept_pair(base, tmp_path / "stray")
+    stray = layer / "bin" / f"{provisioning.MOVE_FILES}python"
+    (stray / "deep").mkdir(parents=True)
+    _write(stray / "deep/file")
+    (layer / "conda-meta" / f"{provisioning.MOVE_FILES}gmp-6.3.0-h1.json").mkdir()
+    places = _places(own, layer)
+    assert provisioning.rebase_layer(places, identity, "rev-2") is True
+    assert not os.path.lexists(stray)
+    assert not os.path.lexists(layer / "conda-meta" / f"{provisioning.MOVE_FILES}gmp-6.3.0-h1.json")
+    assert (layer / "bin/sympy-tool").read_text().endswith("# 1.15.0\n")
+    assert provisioning.layer_move(places) is not None
+
+
+def test_a_seeded_layer_a_failed_command_repaired_is_still_accounted_for(
+    base: Path, tmp_path: Path
+) -> None:
+    """The upgrade this change creates, on Kubernetes: a workspace seeded without file times
+    whose layer today's worker repaired after a failed package command, so one copy of a base
+    record carries that base's time and the others the seed's. Which of them counted in the
+    half the worker recorded depended on the old base's times, so no later start can compute
+    that half again, and the move's ``before`` cannot name it. The worker accounts for the
+    change by the move onto the base the start reports, and without that report it does not
+    (prefix_continuity.base_changed)."""
+    from sandbox_science.worker import prefix_continuity, provisioning
+
+    own, layer, identity = _kept_pair(base, tmp_path / "repaired")
+    old = tmp_path / "repaired" / "old-base"
+    for path in (layer / "conda-meta").glob("*.json"):
+        os.utime(path, ns=(10**18, 10**18))  # a seed keeps no times
+    # What today's repair_layer leaves: the copy carries the old base's record time, which
+    # that base's start left out of the layer's half and this base's records no longer carry.
+    when = (old / "conda-meta/sympy-1.14.0-0.json").stat().st_mtime_ns
+    os.utime(layer / "conda-meta/sympy-1.14.0-0.json", ns=(when, when))
+    known = _fingerprint(layer, old).split()[0]
+    places = _places(own, layer)
+    assert provisioning.rebase_layer(places, identity, "rev-2") is True
+    move = provisioning.layer_move(places)
+    assert move is not None
+    now = _fingerprint(layer, own).split()[0]
+    assert known[:16] not in move["before"]
+    assert (now[:16], now[16:]) != (known[:16], known[16:])
+    told = {
+        "protocol": 1,
+        "path": "/sandbox/.sandbox-science-prefix",
+        "identity": "prefix-" + "1" * 32,
+        "fingerprint": now,
+        "journal_pending": False,
+        "seeded": identity,
+        "base": identity,
+    }
+    prefix = prefix_continuity.PrefixDescription.model_validate(told)
+    reported = prefix_continuity.LayerMove.read(move)
+    assert prefix_continuity.base_changed(prefix, known, reported) is True
+    assert reported.explains(known, now) is True
+    # A start that reports no such move leaves the environment held, as any change in the
+    # layer's own packages that nothing accounts for does.
+    assert prefix_continuity.base_changed(prefix, known, prefix_continuity.LayerMove()) is False
 
 
 def test_the_executor_leaves_the_layer_while_a_package_command_holds_the_environment(

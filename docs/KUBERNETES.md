@@ -299,8 +299,10 @@ copies file bytes, preserves symlinks without following them, normalizes ownersh
 permissions and fsyncs, then writes its initialized sentinel. It does not resume
 partial copies. It keeps no file times, so the layer's copies of the base's package
 records count as the layer's own packages in the package fingerprint until the layer
-first moves onto a new image's base, which settles them and reports the half the
-layer read before ([images](IMAGES.md#the-environment-outside-the-workspace-b11)). The agent later mounts that claim over `/sandbox`; the real prefix
+first moves onto a new image's base, which settles them and reports the base it moved
+onto and the halves it found; the worker accounts for the layer by that report, since
+no start can compute the half it recorded here again
+([images](IMAGES.md#the-environment-outside-the-workspace-b11)). The agent later mounts that claim over `/sandbox`; the real prefix
 there survives pod replacement, while the image's `/opt` compatibility symlink
 still resolves into it.
 

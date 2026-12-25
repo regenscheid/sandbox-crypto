@@ -34,6 +34,7 @@ import os
 import platform
 import re
 import shlex
+import shutil
 import signal
 import socket
 import stat
@@ -1405,15 +1406,17 @@ BASE_RECORD: Final = "sandbox_science"
 """The key that marks a base package's record in the layer (prefix_layout.BASE_RECORD)."""
 LAYER_MARKER: Final = ".sandbox-science-layer"
 """Names the base the layer is over: ``version``, ``base``, ``revision`` and ``identity``, as
-the image writes them. A move adds ``moving`` until it ends, and ``moved``: ``before``, the
-layer's halves of the fingerprint as moves found them; ``own``, its half since; ``notes``."""
+the image writes them, and which a move brings to the base it moved the layer onto. A move
+adds ``moving`` until it ends, and ``moved``: ``before``, the layer's halves of the fingerprint
+as moves found them; ``own``, its half once the move ended; ``notes``."""
 COPY_TIME: Final = 978_307_200 * 10**9
 """The time (2001-01-01 UTC, in nanoseconds) of every copy of a base record written here: the
 fingerprint knows a copy by it over any base. The base's own time would do so only until the
 next image, whose records have other times even when its packages are the same."""
 MOVE_FILES: Final = ".sandbox-science-move-"
 """How a file's name begins until it is renamed into place in the layer. A start that was
-killed leaves one at most, which the next move removes."""
+killed leaves one at most, which the next move removes, a directory of that name included:
+research code may make one, and nothing in the layer may stop every later move."""
 MAX_LAYER_NOTES: Final = 16
 MAX_LAYER_NOTES_BYTES: Final = 2560
 """Of the marker, which the layout check reads up to 4096 bytes (workspace_prefix.py)."""
@@ -1635,7 +1638,10 @@ def rebase_layer(
     and ``lib`` for a package Conda replaced stays out. Entries of packages the new base
     dropped go, links into the base that no longer resolve too; the pins become the new
     base's and Python's; the marker names the new base, and holds what ``layer_move``
-    reports.
+    reports. A file in ``bin`` or ``lib`` that no record of the layer's own claims is the
+    layer's: research code's own program, and the layer's copy of a script that only a base
+    distribution's ``RECORD`` names (g6k's, in crypto-base). It stays as it is, and the move
+    notes that this image's file of that name is not what runs.
 
     A start can be killed at any moment of this, and the next one finishes it. Nothing the
     new base still has is ever missing, the interpreter's link above all, which starts the
@@ -1665,7 +1671,13 @@ def _move_layer(places: Places, layer: Path, base: Path, identity: str, revision
     for folder in (layer, meta, layer / "bin", layer / "lib"):
         with contextlib.suppress(FileNotFoundError), os.scandir(folder) as scan:
             for entry in list(scan):
-                if entry.name.startswith(MOVE_FILES):
+                if not entry.name.startswith(MOVE_FILES):
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    # Research code may leave a directory in the way of a name the move
+                    # writes through; unlinking one fails, and would stop every later move.
+                    shutil.rmtree(entry.path, ignore_errors=True)
+                else:
                     os.unlink(entry.path)
     own: dict[str, Message] = {}
     copies: dict[str, Message] = {}
@@ -1701,12 +1713,15 @@ def _move_layer(places: Places, layer: Path, base: Path, identity: str, revision
         (out if name in replaced else kept).update(_listed(slim["files"]))
     entries -= out - kept
 
-    # What stays the layer's: its packages' files, and what was put there by hand, which
-    # neither a copy nor the image names and which is not a link into the base.
+    # What stays the layer's: its packages' files, and everything no record of the layer's own
+    # claims, which is what research code put there by hand, as long as it is not a link into
+    # the base. The base's own RECORD files say what the base holds, never what the layer's
+    # entry of that name is: a copy the layer has for a base distribution's script is claimed
+    # by nothing in the layer, so it stays, and the move says that it stays over the base's.
     theirs = {*installed, *_pip_files(layer)}
     known = {relative for record in copies.values() for relative in _listed(record.get("files"))}
-    known |= {relative for relative in _pip_files(base) if _layer_entry(base, relative)}
     missing: list[str] = []
+    shadowing: list[str] = []
     for relative in sorted(entries - theirs):
         target = layer / relative
         if _has_entry(base, layer, relative):
@@ -1714,6 +1729,7 @@ def _move_layer(places: Places, layer: Path, base: Path, identity: str, revision
         linked = target.is_symlink() and os.readlink(target).startswith(f"{base}/")
         if os.path.lexists(target) and not linked and (relative not in known or target.is_dir()):
             theirs.add(relative)
+            shadowing.append(relative)
         else:
             missing.append(relative)
 
@@ -1763,7 +1779,14 @@ def _move_layer(places: Places, layer: Path, base: Path, identity: str, revision
     marker |= {
         "revision": revision,
         "identity": identity,
-        "moved": {**moved, "notes": _move_notes(places, own, owned, list(below.values()))},
+        "moved": {
+            **moved,
+            # The half as the layer reads now that the move has written every record: what
+            # _begin_move computed left out the copies by name, and a record no reader can
+            # parse is in neither that set nor this one (``layer_move`` compares them).
+            "own": _layer_half(places),
+            "notes": _move_notes(places, own, owned, list(below.values()), shadowing),
+        },
     }
     del marker["moving"]
     _write_marker(layer, marker)
@@ -1773,7 +1796,10 @@ def _begin_move(places: Places, layer: Path, copies: Collection[str]) -> Message
     """Say in the marker that a move began, and how the layer reads before it, then give the
     copies ``COPY_TIME``: the layer's half of the fingerprint is its own packages' from here
     on, however the move goes. The halves of moves before this one stay as long as those
-    packages are the same, for a worker that never heard of them."""
+    packages are the same, for a worker that never heard of them.
+
+    The ``own`` written here is provisional: the end of the move writes the half the layer
+    reads then, which is the one every later start compares against."""
     marker = _record_file(layer / LAYER_MARKER) or {}
     moved = marker.get("moved")
     last = cast(Message, moved) if isinstance(moved, dict) else {}
@@ -1793,8 +1819,7 @@ def _write_marker(layer: Path, marker: Message) -> None:
 
 def _pip_files(prefix: Path) -> set[str]:
     """The files of the distributions in ``prefix``, by their ``RECORD``: in the layer, what
-    pip and uv installed there; in the base, what the image's distributions own, whose
-    scripts in ``bin`` no Conda record may name (g6k's, in crypto-base)."""
+    pip and uv installed there, which keeps its files through a move."""
     found: set[str] = set()
     for record in prefix.glob("lib/python3*/site-packages/*.dist-info/RECORD"):
         site = record.parent.parent.relative_to(prefix)
@@ -1807,11 +1832,16 @@ def _pip_files(prefix: Path) -> set[str]:
 
 
 def _move_notes(
-    places: Places, own: Mapping[str, Message], owned: set[str], below: Sequence[Message]
+    places: Places,
+    own: Mapping[str, Message],
+    owned: set[str],
+    below: Sequence[Message],
+    shadowing: Sequence[str] = (),
 ) -> list[str]:
     """What the user of a moved layer should know: packages installed in it that stay over
     the new base's version of the same package, that the new base leaves without a
-    dependency, or that its Python does not see. As many as the marker holds."""
+    dependency, or that its Python does not see; and the layer's own files that stay in
+    place of the new base's (``shadowing``). As many as the marker holds."""
     versions = {str(record.get("name")): str(record.get("version")) for record in below}
     notes: list[str] = []
     for site in sorted(Path(places.conda_meta).parent.glob("lib/python3*/site-packages")):
@@ -1845,20 +1875,28 @@ def _move_notes(
                     f"{item['name']} {item['version']}, installed in the layer, stays over the"
                     f" new base's {version}"
                 )
+    for relative in shadowing:
+        notes.append(
+            f"{relative}, which no record of the layer's claims, stays: this image's own file"
+            " of that name is not what runs"
+        )
     kept = list(notes)
     while len(kept) > MAX_LAYER_NOTES or len(json.dumps(kept)) > MAX_LAYER_NOTES_BYTES:
         kept.pop()
     if len(kept) < len(notes):
-        kept[-1:] = [f"and {len(notes) - len(kept) + 1} more such packages"]
+        kept[-1:] = [f"and {len(notes) - len(kept) + 1} more such notes"]
     return kept
 
 
 def layer_move(places: Places) -> Message | None:
     """What the worker has to know of the layer's moves onto new bases, from its marker:
-    ``before``, the layer's halves of the fingerprint as those moves found them, by which it
-    recognises the packages it knew (prefix_continuity.LayerMove), and ``notes`` for the
-    revision the last move makes. None for a layer that never moved, or whose own packages
-    changed since, which the worker has seen.
+    ``base``, the base the layer has moved onto, which the worker checks against the one it is
+    told the layer runs over (prefix_continuity.base_changed); ``before``, the layer's halves
+    of the fingerprint as those moves found them; and ``notes`` for the revision the last move
+    makes. None for a layer that never moved, and for one whose own packages changed since,
+    which the worker has seen. While a move has not finished, the base named is still the one
+    the layer came from, so the worker does not read the report as a move onto the base the
+    layer runs over now.
 
     Every start reports it, not only the one that moved the layer. The worker may never hear
     from that one: it was killed, or it was the first in a new sandbox, which the worker
@@ -1866,9 +1904,14 @@ def layer_move(places: Places) -> Message | None:
     marker = _record_file(Path(places.conda_meta).parent / LAYER_MARKER) or {}
     moved = marker.get("moved")
     fields = cast(Message, moved) if isinstance(moved, dict) else {}
-    if not fields or fields.get("own") != _layer_half(places):
+    identity = marker.get("identity")
+    if not fields or fields.get("own") != _layer_half(places) or not isinstance(identity, str):
         return None
-    return {"before": _listed(fields.get("before")), "notes": _listed(fields.get("notes"))}
+    return {
+        "base": identity,
+        "before": _listed(fields.get("before")),
+        "notes": _listed(fields.get("notes")),
+    }
 
 
 def _link(link: Path, target: Path) -> None:

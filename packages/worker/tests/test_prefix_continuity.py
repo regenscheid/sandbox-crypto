@@ -162,7 +162,7 @@ def test_a_new_base_under_a_retained_layer_is_a_new_revision_not_a_hold(tmp_path
             " nor the new base has",
             "a line\nwith a break",
         ]
-        rebase = {"before": ["1" * 16], "notes": [*notes, 7]}
+        rebase = {"base": REBUILT, "before": ["1" * 16], "notes": [*notes, 7]}
         worker.hello(
             description(rebuilt, seeded=REBUILT, base=REBUILT), rebuilt, NEXT, layer_rebase=rebase
         )
@@ -188,17 +188,23 @@ def test_a_new_base_under_a_retained_layer_is_a_new_revision_not_a_hold(tmp_path
         worker.store.close()
 
 
-def test_a_layer_the_seed_made_count_is_recognised_by_the_halves_the_move_found(tmp_path: Path):
+def test_a_layer_the_seed_made_count_is_recognised_by_the_move_onto_this_base(tmp_path: Path):
     """A workspace seeded file by file holds the image's copies of the base's records with
     the seed's times, which the layer's own digest counts until the layer first moves
-    (provisioning.fingerprint). The move says how the layer read before it, so the worker
-    knows the packages it recorded in that half, and the start is a revision, not a hold."""
+    (provisioning.fingerprint). The move settles them, onto a half no start recorded and the
+    move cannot compute from the new base: the report that the layer moved onto the base this
+    start runs over is what accounts for it, so the start is a revision, not a hold."""
     worker = Worker(tmp_path)
     try:
         worker.hello(description(LAYER_A, seeded=SEEDED, base=SEEDED), LAYER_A)
-        # The move settles those copies: the layer's half becomes its own packages' alone.
         settled = "9" * 16 + REBUILT[:16]
-        rebase = {"before": ["1" * 16], "notes": ["jq 1.8, installed in the layer, stays"]}
+        # The halves the move found name neither the recorded one nor the settled one: which
+        # of the layer's copies counted depended on the old base's record times.
+        rebase = {
+            "base": REBUILT,
+            "before": ["7" * 16],
+            "notes": ["jq 1.8, installed in the layer, stays"],
+        }
         worker.hello(
             description(settled, seeded=REBUILT, base=REBUILT), settled, NEXT, layer_rebase=rebase
         )
@@ -211,36 +217,85 @@ def test_a_layer_the_seed_made_count_is_recognised_by_the_halves_the_move_found(
         worker.store.close()
 
 
-def test_a_half_no_move_accounts_for_still_holds(tmp_path: Path):
-    """Only the halves the move reports stand for the packages the worker knew."""
+@pytest.mark.parametrize("told", ["none", "another-base", "failed", "malformed"])
+def test_a_changed_half_no_move_onto_this_base_accounts_for_still_holds(tmp_path: Path, told: str):
+    """A changed half the move does not name needs a move onto the base the start reports to
+    stand for the layer's own packages being unchanged. A move that names another base did not
+    put these records here: one that failed moved nothing, and one that did not finish leaves
+    the marker naming the base it came from."""
     worker = Worker(tmp_path)
     try:
         worker.hello(description(LAYER_A, seeded=SEEDED, base=SEEDED), LAYER_A)
         settled = "9" * 16 + REBUILT[:16]
-        rebase = {"before": ["8" * 16], "notes": []}
-        worker.hello(
-            description(settled, seeded=REBUILT, base=REBUILT), settled, NEXT, layer_rebase=rebase
-        )
+        rebase = {
+            "none": None,
+            "another-base": {"base": SEEDED, "before": ["7" * 16], "notes": []},
+            "failed": {"error": "[Errno 28] no space left on device", "notes": []},
+            "malformed": {"base": "not an identity", "before": ["7" * 16]},
+        }[told]
+        extra = {} if rebase is None else {"layer_rebase": rebase}
+        worker.hello(description(settled, seeded=REBUILT, base=REBUILT), settled, NEXT, **extra)
         assert worker.revision().fingerprint == LAYER_A
         assert worker.store.package_status("env") == ("needs_recovery", "workspace-prefix", 0)
     finally:
         worker.store.close()
 
 
+def test_a_moved_layer_is_never_held_where_no_start_can_bring_its_half_back(tmp_path: Path):
+    """The shape this change creates, reproduced in containers (minimal 2c057abb to 0cf3c22b5,
+    a workspace seeded without file times whose layer a failed package command repaired): once
+    the layer has moved, its half is its own packages' alone, and neither a rollback nor a
+    roll-forward brings the recorded half back. Each start accounts for the packages it finds
+    by the move it reports, so the environment never waits on a hold nothing can clear."""
+    worker = Worker(tmp_path)
+    settled = "9" * 16
+    onto = {"base": REBUILT, "before": ["7" * 16], "notes": ["jq 1.8 stays over the base's 1.7"]}
+    back = {"base": SEEDED, "before": ["7" * 16, settled], "notes": []}
+    try:
+        worker.hello(description(LAYER_A, seeded=SEEDED, base=SEEDED), LAYER_A)
+        rebuilt, rolled = settled + REBUILT[:16], settled + SEEDED[:16]
+        for number, (fingerprint, base, rebase) in enumerate(
+            [(rebuilt, REBUILT, onto), (rolled, SEEDED, back), (rebuilt, REBUILT, onto)], 1
+        ):
+            worker.hello(
+                description(fingerprint, seeded=base, base=base),
+                fingerprint,
+                f"inc-{number:024d}",
+                layer_rebase=rebase,
+            )
+            assert worker.store.package_status("env") is None, f"start {number} was held"
+            assert (worker.revision().revision, worker.revision().fingerprint) == (
+                number,
+                fingerprint,
+            )
+        entry = worker.store.revision_entry("env", 1)
+        assert entry is not None
+        assert entry.notes == ("jq 1.8 stays over the base's 1.7",)
+    finally:
+        worker.store.close()
+
+
+@pytest.mark.parametrize("half", ["as it was", "settled by the move"])
 def test_a_held_workspace_whose_image_changed_under_it_counts_its_packages_and_is_released(
-    tmp_path: Path,
+    tmp_path: Path, half: str
 ):
     """A workspace held for a lost prefix comes back under a rebuilt image: the packages it
     reports are a revision of their own, with the move's notes, and the hold ends against
-    that revision, which the restoration the executor must acknowledge names."""
+    that revision, which the restoration the executor must acknowledge names. The layer's own
+    half may be as the worker knew it, or one the move settled, which no start recorded."""
     worker = Worker(tmp_path)
     try:
         worker.hello(description(LAYER_A, seeded=SEEDED, base=SEEDED), LAYER_A)
         drifted = "2" * 16 + SEEDED[:16]
         worker.hello(description(drifted, seeded=SEEDED, base=SEEDED), drifted, NEXT)
         assert worker.store.package_status("env") == ("needs_recovery", "workspace-prefix", 0)
-        rebuilt = "1" * 16 + REBUILT[:16]
-        rebase = {"before": ["1" * 16], "notes": ["toolz 1.0, installed in the layer, stays"]}
+        own = "1" * 16 if half == "as it was" else "9" * 16
+        rebuilt = own + REBUILT[:16]
+        rebase = {
+            "base": REBUILT,
+            "before": ["1" * 16],
+            "notes": ["toolz 1.0, installed in the layer, stays"],
+        }
         worker.hello(
             description(rebuilt, seeded=REBUILT, base=REBUILT), rebuilt, NEXT, layer_rebase=rebase
         )
@@ -274,11 +329,15 @@ def test_a_held_workspace_whose_image_changed_under_it_counts_its_packages_and_i
         worker.store.close()
 
 
+@pytest.mark.parametrize("half", ["as it was", "settled before it failed"])
 def test_a_layer_that_could_not_be_moved_is_logged_and_noted_on_its_revision(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, half: str
 ):
     """The move happens where no operator looks, so its failure travels in hello: the worker
-    logs it and the environment's revision says the records may be an older image's."""
+    logs it and the environment's revision says the records may be an older image's. A move
+    that failed after it had settled the layer's copies leaves a half the worker does not
+    know, which the halves it names account for: the environment keeps running, with that
+    note, rather than waiting on a hold."""
     worker = Worker(tmp_path)
     try:
         with caplog.at_level("WARNING"):
@@ -291,13 +350,14 @@ def test_a_layer_that_could_not_be_moved_is_logged_and_noted_on_its_revision(
         assert "no space left on device" in caplog.text
         # Revision 0 keeps no notes: it is the packages as first seen, not a change.
         assert worker.revision().revision == 0
-        rebuilt = "1" * 16 + REBUILT[:16]
+        rebuilt = ("1" * 16 if half == "as it was" else "9" * 16) + REBUILT[:16]
         worker.hello(
             description(rebuilt, seeded=REBUILT, base=REBUILT),
             rebuilt,
             NEXT,
             layer_rebase={"before": ["1" * 16], "error": "[Errno 30] Read-only file system"},
         )
+        assert worker.store.package_status("env") is None
         entry = worker.store.revision_entry("env", 1)
         assert entry is not None
         assert entry.notes == (

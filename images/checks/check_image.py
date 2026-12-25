@@ -485,9 +485,9 @@ class Checks:
     def layer_moves(self) -> str:
         """A rebuilt image under a kept workspace: given an older base's marker, a copy of a
         base record with an older version, a record and program of a package that base had,
-        a changed script copy and a lost library link, the executor's start moves the layer
-        onto this image's base, and the start after it moves nothing (docs/IMAGES.md, "A new
-        base under a kept layer")."""
+        a changed script copy, a file of the layer's own no record claims and a lost library
+        link, the executor's start moves the layer onto this image's base, and the start after
+        it moves nothing (docs/IMAGES.md, "A new base under a kept layer")."""
         marker = LAYER / ".sandbox-science-layer"
         fields = json.loads(marker.read_text())
         identity, revision = fields["identity"], fields["revision"]
@@ -500,12 +500,29 @@ class Checks:
             if any(name.startswith("lib/") for name in found.get("files", []))
         )
         link = next(name for name in record["files"] if name.startswith("lib/"))
-        script = next(
+        scripts = [
             path
             for path in sorted((LAYER / "bin").iterdir())
             if path.is_file() and not path.is_symlink() and path.read_bytes()[:2] == b"#!"
-        )
+        ]
+        claimed = {name for found in copies.values() for name in found.get("files", [])}
+        script = next(path for path in scripts if f"bin/{path.name}" in claimed)
         copied = script.read_bytes()
+        # A file of the layer's own that no record of the layer claims: the researcher's own
+        # program, and the layer's copy of a script only a base distribution's RECORD names
+        # (g6k's, in crypto-base). minimal has no such name.
+        mine = next(
+            (
+                path
+                for path in scripts
+                if f"bin/{path.name}" not in claimed and (BASE / "bin" / path.name).is_file()
+            ),
+            None,
+        )
+        change = b"# the researcher's own change\n"
+        patched = b"" if mine is None else mine.read_bytes() + change
+        if mine is not None:
+            mine.write_bytes(patched)
         gone = LAYER / "conda-meta" / "sandbox-science-gone-1.0-0.json"
         program = LAYER / "bin" / "sandbox-science-gone"
         # An older base under the layer, as a rebuilt image leaves it.
@@ -536,6 +553,15 @@ class Checks:
                 isinstance(halves, list) and all(re.fullmatch(r"[0-9a-f]{16}", h) for h in halves),
                 f"the move reports {told}",
             )
+            # The base it reports having moved onto is this image's, which is what lets the
+            # worker account for the layer's half (prefix_continuity.base_changed).
+            expect(told.get("base") == identity, f"the move reports the base {told.get('base')}")
+            if mine is not None:
+                expect(mine.read_bytes() == patched, f"{mine} is not the layer's own file")
+                expect(
+                    any(f"bin/{mine.name}," in str(note) for note in told.get("notes", [])),
+                    f"the move's notes do not name bin/{mine.name}: {told.get('notes')}",
+                )
             found = json.loads(marker.read_text())
             expect(
                 (found["identity"], found["base"]) == (identity, fields["base"]),
@@ -566,6 +592,8 @@ class Checks:
             )
         except CheckError:
             marker.write_text(json.dumps(fields))  # leave the layer for the checks that follow
+            if mine is not None:
+                mine.write_bytes(patched.removesuffix(change))
             raise
         again, second = self.start_moved()
         expect(again == moved, f"a second start reports {again}")
@@ -574,10 +602,13 @@ class Checks:
             "a second start changed the packages",
         )
         expect(json.loads(marker.read_text()) == found, "a second start changed the marker")
+        if mine is not None:  # leave the layer as the image wrote it
+            mine.write_bytes(patched.removesuffix(change))
+        own = "no file of the layer's own" if mine is None else f"the layer's own {mine.name}"
         return (
             f"the layer moved back onto {identity[:12]} over {len(copies)} base packages, from"
-            f" {halves}; its records, scripts and links are the base's, and a second start"
-            " moved nothing"
+            f" {halves}; its records, scripts and links are the base's, {own} stayed, and a"
+            " second start moved nothing"
         )
 
     def start_moved(self) -> tuple[object, Message]:
