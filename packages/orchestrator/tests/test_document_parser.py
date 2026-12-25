@@ -258,6 +258,8 @@ def test_front_matter_gives_the_title_and_macros() -> None:
         ("title: !!timestamp soon", "a value cannot be read as timestamp"),
         pytest.param("title: 1" + ":59" * 200 + ".5", "cannot be read as float", id="float"),
         pytest.param("title: 0x" + "f" * 4000, "not YAML", id="hexadecimal"),
+        # The scanner raises before any value is made: an OverflowError on Python 3.12.
+        pytest.param('title: "\\UFFFFFFFF"', "not YAML", id="escape-past-a-c-int"),
         ("[" * 200 + "]" * 200, ""),
     ],
 )

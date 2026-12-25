@@ -147,7 +147,7 @@ def read_skill(directory: str, content: bytes) -> Skill | str:
         fields = cast(dict[str, object], _clean(cast(object, data), "the front matter"))
     except _RefusedError as refused:
         return str(refused)
-    except (yaml.YAMLError, RecursionError, ValueError, TypeError):
+    except (yaml.YAMLError, RecursionError, ValueError, TypeError, OverflowError):
         return "the front matter is not valid YAML without aliases"
     name, description = fields.pop("name", None), fields.pop("description", None)
     if not isinstance(name, str) or not NAME.fullmatch(name):

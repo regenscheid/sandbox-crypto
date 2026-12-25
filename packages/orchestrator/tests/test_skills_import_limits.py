@@ -323,6 +323,10 @@ def test_an_archive_that_lists_a_path_twice_is_refused(tmp_path: Path) -> None:
         ("description: d\nx: !!timestamp soon", "not valid YAML"),
         pytest.param("description: d\nx: 1" + ":59" * 200 + ".5", "not valid YAML", id="float"),
         pytest.param("description: d\nx: 0x" + "f" * 4000, "not valid YAML", id="hexadecimal"),
+        # The scanner raises before any value is made: an OverflowError on Python 3.12.
+        pytest.param(
+            'description: d\nx: "\\UFFFFFFFF"', "not valid YAML", id="escape-past-a-c-int"
+        ),
     ],
 )
 def test_front_matter_is_read_strictly(front: str, reason: str) -> None:

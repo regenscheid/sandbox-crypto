@@ -83,8 +83,10 @@ uses a macro with one, KaTeX could define macros that the browser's check does n
 
 
 class NoAliases(yaml.SafeLoader):
-    """The safe loader, refusing aliases. What it raises for a value it cannot read is a
-    ``YAMLError`` or a ``ValueError``, not whatever its reading ran into."""
+    """The safe loader, refusing aliases. What it raises for a value it makes is a
+    ``YAMLError`` or a ``ValueError``, not whatever its reading ran into. Its scanner
+    raises on its own, before any value is made, and on Python 3.12 an ``OverflowError``
+    for an escape past a C int (``"\\UFFFFFFFF"``), so every caller catches that too."""
 
     def compose_node(self, parent: Any, index: Any) -> Any:
         if self.check_event(yaml.AliasEvent):
@@ -119,7 +121,7 @@ def read_front_matter(content: str) -> FrontMatter:
         )
     try:
         data: object = yaml.load(content, Loader=NoAliases)  # noqa: S506 - a safe loader
-    except (yaml.YAMLError, RecursionError, ValueError) as exc:
+    except (yaml.YAMLError, RecursionError, ValueError, OverflowError) as exc:
         return FrontMatter(problems=(f"the front matter is not YAML: {str(exc)[:200]}",))
     if data is None:
         return FrontMatter()
