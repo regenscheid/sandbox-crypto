@@ -10,7 +10,7 @@
 # and update licenses.txt if the build asks for it.
 set -euo pipefail
 
-CONDA_LOCK_VERSION=4.0.2
+CONDA_LOCK_VERSION=4.1.0
 
 here=$(cd "$(dirname "$0")" && pwd)
 if [ -n "${CONDA_LOCK:-}" ]; then

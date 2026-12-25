@@ -256,7 +256,7 @@ In the orchestrator image the Conda prefix takes 239 MB, mostly Python itself; t
 
 `images/lock.sh [profile…]` solves `images/<profile>/environment.yml` again into `conda-lock.yml`, for linux-64 and linux-aarch64; without arguments, for every profile.
 
-- It runs conda-lock 4.0.2 from a throwaway environment (`uvx`), or the executable `CONDA_LOCK` names.
+- It runs conda-lock 4.1.0 from a throwaway environment (`uvx`), or the executable `CONDA_LOCK` names.
 - It solves with the micromamba release the Containerfile pins, checked against the same SHA-256.
 - The solve assumes Ubuntu 24.04's glibc (2.39) and generic CPUs (`images/common/virtual-packages.yml`).
 
