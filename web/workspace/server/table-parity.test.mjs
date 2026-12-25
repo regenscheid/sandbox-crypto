@@ -45,13 +45,25 @@ function corpus() {
   return sources;
 }
 
+/** The white space a reference's label may hold, and that may stand between `]:` and the
+ * address of its definition. */
+const WHITE_SPACE = [
+  '\ufeff', '\x1c', '\x1f', '\x85', '\x0b', '\f', '\xa0', '\u2009', '\u202f', '\u3000',
+  ' ', '  ', '\t', '\n', '',
+];
+
+/** The two of `WHITE_SPACE` the parsers read differently between `]:` and an address; the
+ * test below pins what each reads, and the generator leaves them out so that the rest is
+ * compared. Both sides skip spaces and tabs there and nothing else (markdown-it 15.1's and
+ * markdown-it-py 4.2's `isSpace`); what differs is the URL parse under `normalizeLink`,
+ * which strips the ends with its own language's notion of white space. */
+const SEPARATOR_APART = ['\x85', '\ufeff'];
+
 /** Documents of references and definitions, their labels alike but for white space of every
  * kind, or of nothing else. A formula in a label shows only where the label finds nothing. */
 function references() {
-  const whitespace = [
-    '\ufeff', '\x1c', '\x1f', '\x85', '\x0b', '\f', '\xa0', '\u2009', '\u202f', '\u3000',
-    ' ', '  ', '\t', '\n', '',
-  ];
+  const whitespace = WHITE_SPACE;
+  const separators = whitespace.filter((space) => !SEPARATOR_APART.includes(space));
   let seed = 0x2f1b;
   const choose = (items) => {
     seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
@@ -69,7 +81,7 @@ function references() {
       ]);
     const address = choose([`https://example.org/${i}`, `<https://example.org/${i}>`, 'notes.md']);
     const title = choose(['', ' "A title"', '\n(a title)', ' "A title" and more']);
-    const definition = `[${label()}]:${choose([' ', '\n', '\xa0', ''])}${address}${title}`;
+    const definition = `[${label()}]:${choose(separators)}${address}${title}`;
     const placed = choose([
       (text) => text,
       (text) => '> ' + text.replaceAll('\n', '\n> '),
@@ -94,10 +106,10 @@ function links(tokens) {
   });
 }
 
-/** Compare the two parsers on each source; those from `unique` on hold each formula once. */
-function compare(sources, unique) {
+/** The server's parse of each source, as `scripts/document_parser_parity.py` projects it. */
+function serverParse(sources) {
   const root = fileURLToPath(new URL('../../../', import.meta.url));
-  const expected = JSON.parse(
+  return JSON.parse(
     execFileSync('uv', ['run', '--locked', 'python', 'scripts/document_parser_parity.py'], {
       cwd: root,
       input: JSON.stringify(sources),
@@ -106,6 +118,11 @@ function compare(sources, unique) {
       timeout: 30000,
     }),
   );
+}
+
+/** Compare the two parsers on each source; those from `unique` on hold each formula once. */
+function compare(sources, unique) {
+  const expected = serverParse(sources);
   sources.forEach((source, index) => {
     const tokens = documentParser.parse(source, {});
     const browser = blockMap(source, tokens);
@@ -170,4 +187,38 @@ it('matches full blocks, math, source extents and attached IDs in a seeded Unico
 it('matches references and their definitions, whatever white space their labels hold', () => {
   const sources = references();
   compare(sources, sources.length);
+}, 30000);
+
+/** What each side reads of a definition whose address `space` stands before: the blocks of
+ * `Before.` / the definition / the text that uses it. A definition shows nothing, so two
+ * blocks mean the line was read as one, and three that it was read as a paragraph. */
+function definitionBlocks(spaces) {
+  const sources = spaces.map(
+    (space) => `Before.\n\n[a]:${space}https://example.org/d\n\nSee [a] and $x$.\n`,
+  );
+  const expected = serverParse(sources);
+  return sources.map((source, index) => ({
+    browser: blockMap(source, documentParser.parse(source, {})).blocks.length,
+    server: expected[index].blocks.length,
+  }));
+}
+
+it('reads a definition after the same white space as the server, but for two characters', () => {
+  // The corpus above cannot reach this white space, so it is compared here character by
+  // character: a definition the two sides read differently takes no server ID, and its
+  // block and the ones after it show the reading view's LD-9 note.
+  const together = WHITE_SPACE.filter((space) => !SEPARATOR_APART.includes(space));
+  definitionBlocks(together).forEach(({ browser, server }, index) => {
+    expect([together[index], browser]).toEqual([together[index], server]);
+  });
+  // The two it reads apart, as each reads them today. U+0085 is white space to Python's
+  // `str.strip`, which the server's URL parse ends the address with, and not to
+  // JavaScript's `String.prototype.trim`, which the browser's uses; U+FEFF is the reverse.
+  // Aligning them would mean matching the two languages' own sets inside `normalizeLink`,
+  // which every link of every text goes through; the server's parse is the record either
+  // way, so no saved document's block IDs turn on it.
+  expect(definitionBlocks(SEPARATOR_APART)).toEqual([
+    { browser: 3, server: 2 }, // U+0085: a definition to the server, a paragraph here
+    { browser: 2, server: 3 }, // U+FEFF: a definition here, a paragraph to the server
+  ]);
 }, 30000);
