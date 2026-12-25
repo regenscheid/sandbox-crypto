@@ -20,7 +20,7 @@ from typing import Any
 
 import pytest
 
-from sandbox_science.contracts.openshell_version import OPENSHELL_VERSION
+from sandbox_science.contracts.openshell_version import OPENSHELL_VERSION, OPENSHELL_VM_VERSION
 from sandbox_science.launcher import unit
 
 SCRIPTS = Path(__file__).resolve().parents[3] / "scripts"
@@ -80,9 +80,9 @@ OPENSHELL = {
     "openshell-gateway": "pass",
     "openshell": r"""
 import os, sys
-from sandbox_science.contracts.openshell_version import OPENSHELL_VERSION_OUTPUT
+from sandbox_science.contracts.openshell_version import OPENSHELL_VM_VERSION
 if sys.argv[1:] == ["--version"]:
-    print(os.environ.get("FAKE_OPENSHELL_SAYS", OPENSHELL_VERSION_OUTPUT))
+    print(os.environ.get("FAKE_OPENSHELL_SAYS", f"openshell {OPENSHELL_VM_VERSION}"))
 if sys.argv[1:3] == ["gateway", "list"]:
     print("openshell 127.0.0.1:17680")
 if sys.argv[1:3] == ["provider", "list"]:
@@ -572,11 +572,15 @@ def test_a_bad_option_is_a_usage_error(instance: Instance) -> None:
     assert instance.run("personal_down.sh", "--bogus").returncode == 2
 
 
-@pytest.mark.parametrize("says", ["openshell 0.1.3", "openshell 0.1.50", ""])
+@pytest.mark.parametrize(
+    "says",
+    # The cluster's release has no microVM driver, so this instance refuses it too.
+    ["openshell 0.1.3", "openshell 0.1.50", f"openshell {OPENSHELL_VERSION}", ""],
+)
 def test_up_starts_nothing_on_another_release_of_openshell(instance: Instance, says: str) -> None:
     done = instance.run("personal_up.sh", FAKE_OPENSHELL_SAYS=says)
     assert done.returncode == 1
-    assert f"needs OpenShell {OPENSHELL_VERSION}" in done.stderr
+    assert f"needs OpenShell {OPENSHELL_VM_VERSION}" in done.stderr
     assert instance.started() == []
 
 
@@ -589,5 +593,6 @@ def test_the_openshell_directory_defaults_to_the_pinned_releases(instance: Insta
     )  # fmt: skip
     # No such release is installed under the test's home: the message names where it looked.
     assert done.returncode == 1
-    assert f"{instance.home}/.local/opt/openshell-{OPENSHELL_VERSION}/bin/openshell" in done.stderr
+    looked_in = f"{instance.home}/.local/opt/openshell-{OPENSHELL_VM_VERSION}/bin/openshell"
+    assert looked_in in done.stderr
     assert instance.started() == []

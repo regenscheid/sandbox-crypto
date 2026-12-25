@@ -475,6 +475,33 @@ def test_production_cli_reports_local_only_and_does_not_read_tokens(tmp_path, re
     assert "remote_retention=not_established recovery_set=incomplete" in capsys.readouterr().out
 
 
+def test_production_cli_takes_a_directory_of_a_claim_when_told(tmp_path, retained, capsys):
+    """OpenShell 0.1.13 and later write no sentinel in it."""
+    settings, _ = retained
+    root = tmp_path / "claim" / "sandbox"
+    root.parent.mkdir()
+    tree(root)
+    (root / ".openshell-initialized").unlink()
+    config = tmp_path / "worker.toml"
+    config.write_text(
+        f'state_dir = "{settings.state_dir}"\ntoken_file = "not-a-real-token"\n'
+        "[openshell]\nisolation_tier = 3\n"
+    )
+
+    def run(action: str, workspace: Path, checkpoint: str, *options: str) -> int:
+        words = ["--settings", str(config), "--environment", "e", "--architecture", "arm64"]
+        words += ["--checkpoint", str(tmp_path / checkpoint), "--workspace", str(workspace)]
+        return main(["workspace-checkpoint", action, *words, "--exclusive-offline-mount", *options])
+
+    assert run("create", root, "refused") == 1
+    assert "openshell-initialized" in capsys.readouterr().err
+    assert run("create", root, "checkpoint", "--subdirectory") == 0
+    assert run("restore", tmp_path / "refused-too", "checkpoint") == 1
+    restored = tmp_path / "restored"
+    assert run("restore", restored, "checkpoint", "--subdirectory") == 0
+    assert (restored / "research/result").read_text() == "retained result"
+
+
 def test_large_file_stream_buffers_are_bounded(tmp_path):
     root = tmp_path / "sandbox"
     tree(root)

@@ -268,6 +268,12 @@ async def test_a_creation_the_gateway_refused_is_rolled_back_at_once(
         "Error:   \u00d7 connect error: transport error",
         "Error:   \u00d7 sandbox 'up10' already exists\n  │\n  │ hint: delete it first with:"
         " openshell sandbox delete <name>\n  │ or use a different name",
+        # As 0.1.14's say a failed connection, by its source: with the cause, and a
+        # certificate it does not trust as an error of its own.
+        "Error:   \u00d7 connect error: transport error: tcp connect error: Connection refused\n"
+        "  │ (os error 111)",
+        "Error:   \u00d7 TLS error: gateway TLS connection failed: transport error: invalid peer\n"
+        "  │ certificate: UnknownIssuer",
         # A create that gave up on its own retries of a busy gateway (0.1.11) has no status:
         # the report is the last status's message and the count (create_retry.rs).
         "Error:   \u00d7 acquire sandbox mutation lock timed out waiting for a concurrent"

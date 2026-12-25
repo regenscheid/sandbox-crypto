@@ -1,6 +1,6 @@
 {
   "direct": {
-    "README.md": "41c5bea6a53ce0dbc32dc8eae483e01ee77a504415b303a5a346a70b9fd0973a",
+    "README.md": "54321e593f304f11c71b10e293b8a43484a87490601f07bd91983eba76b50e43",
     "bootstrap/policy.yaml": "80ef51d3d1d089b65c783e76cd27e5eb85be2b5f2158cb0942a8dba0f6c88db4",
     "gateway/middleware-ca.crt": "d098ab5e44b9aabb755f76d806598f43573c662b35e4a2eab1e312ec9ad195e2",
     "gateway/openshell-values-middleware.yaml": "eae2b625a8e172a879bd58aa70c8fcde629feaf60f2063b897b12e4b8e2ad590",
@@ -50,7 +50,7 @@
     "secrets/workspace/worker-token": "d098ab5e44b9aabb755f76d806598f43573c662b35e4a2eab1e312ec9ad195e2"
   },
   "plain": {
-    "README.md": "6ac1efc081fca0242c906fae3485f6b8795438d374c5e3d616a9326d8813406a",
+    "README.md": "228fda5097dfb5560511935d39fe15e662e496ec1d4fe44db23369a02cbefd9c",
     "bootstrap/policy.yaml": "80ef51d3d1d089b65c783e76cd27e5eb85be2b5f2158cb0942a8dba0f6c88db4",
     "gateway/middleware-ca.crt": "d098ab5e44b9aabb755f76d806598f43573c662b35e4a2eab1e312ec9ad195e2",
     "gateway/openshell-values-middleware.yaml": "eae2b625a8e172a879bd58aa70c8fcde629feaf60f2063b897b12e4b8e2ad590",

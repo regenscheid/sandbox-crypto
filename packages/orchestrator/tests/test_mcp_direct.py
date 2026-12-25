@@ -351,11 +351,11 @@ async def test_an_allowed_read_tool_answers_over_an_event_stream(gateway: Gatewa
     assert {(call["session"], call["run"], call["project"]) for call in calls} == {
         ("s-1", "main-1", "crypto")
     }
-    assert [call["method"] for call in calls] == [
-        "initialize",
-        "notifications/initialized",
-        "tools/list",
-        "tools/call",
+    assert [(call["method"], call["outcome"]) for call in calls] == [
+        ("initialize", "admitted"),
+        ("notifications/initialized", "admitted"),
+        ("tools/list", "admitted"),
+        ("tools/call", "admitted"),
     ]
 
 

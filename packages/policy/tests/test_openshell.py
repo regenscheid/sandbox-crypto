@@ -44,9 +44,13 @@ from sandbox_science.policy.openshell import (
     Binary,
     Compiled,
     CompileError,
+    CredentialBinding,
+    DenyEntry,
     Endpoint,
     FilesystemPolicy,
     LandlockPolicy,
+    McpSettings,
+    NetworkPolicy,
     OpenShellPolicy,
     OrchestratorTarget,
     SandboxFilesystem,
@@ -76,8 +80,8 @@ RANGES = admission_ranges(EXAMPLE, OPEN)
 """The public ranges less the floor's public metadata address, as compiled for EXAMPLE."""
 HEADER = "apiVersion: sandbox-science/v0alpha1\nkind: ProjectPolicy\nmetadata: {name: test}\n"
 
-# Fields of OpenShell's authored schema (v0.1.12) that the compiler may emit. OpenShell
-# rejects unknown fields, so a typo here would break policy loads.
+# Fields of OpenShell's authored schema (v0.1.12 and v0.1.14) that the compiler may emit.
+# OpenShell rejects unknown fields, so a typo here would break policy loads.
 ALLOWED_KEYS = {
     "version",
     "filesystem_policy",
@@ -1532,11 +1536,14 @@ def test_credentials_are_not_bound_where_the_library_forbids() -> None:
     )
 
 
-# OpenShell v0.1.12 refuses a policy whose endpoints are ambiguous
+# OpenShell refuses a policy whose endpoints are ambiguous
 # (openshell-policy/src/ambiguity.rs): endpoints that overlap on host and port
-# must agree on their connection settings, and where neither has the more
-# specific path, on how requests are handled, including the credential binding.
-# This is a port of that check for the fields the compiler emits.
+# must agree on their connection settings. Where their paths overlap too, the
+# one with the more specific path decides how a request is handled, and since
+# v0.1.13 it may not be looser than the other; where neither is more specific
+# they must agree, including on the credential binding. This is a port of
+# v0.1.14's check for the fields the compiler emits, whose endpoints all name a
+# host. Among those it refuses every policy that v0.1.12 refuses.
 
 
 def _host_tokens(pattern: str) -> list[str | bool]:
@@ -1605,8 +1612,63 @@ def _contributes_metadata(endpoint: Endpoint) -> bool:
     return (
         endpoint.protocol != "tcp"
         or bool(endpoint.allowed_ips)
+        or endpoint.tls is not None
         or endpoint.credential_binding is not None
     )
+
+
+def _ranges(endpoint: Endpoint) -> set[str]:
+    return {ip.strip().lower() for ip in endpoint.allowed_ips or ()}
+
+
+def _mcp_options(endpoint: Endpoint) -> tuple[set[str], int, bool]:
+    """An MCP endpoint's revisions, its body limit and whether tool names are strict, with
+    OpenShell's defaults."""
+    options = endpoint.mcp or McpSettings(versions=("2025-11-25",))
+    return set(options.versions), options.max_body_bytes or 65536, options.strict_tool_names
+
+
+def _disagreements(left: Endpoint, right: Endpoint) -> dict[str, bool]:
+    """How two endpoints whose paths are equally specific differ."""
+    bindings = {e.credential_binding and e.credential_binding.provider for e in (left, right)}
+    found = {
+        "protocol": left.protocol != right.protocol,
+        "enforcement": left.enforcement != right.enforcement,
+        "allow_encoded_slash": bool(left.allow_encoded_slash) != bool(right.allow_encoded_slash),
+        "credential_binding.provider": len(bindings) > 1,
+    }
+    if left.protocol == right.protocol == "mcp":
+        (versions, limit, strict), other = _mcp_options(left), _mcp_options(right)
+        found |= {
+            "mcp.versions": versions != other[0],
+            "json_rpc_max_body_bytes": limit != other[1],
+            "mcp.strict_tool_names": strict != other[2],
+        }
+    return found
+
+
+def _looser(narrower: Endpoint, broader: Endpoint) -> dict[str, bool]:
+    """How the endpoint with the more specific path is less strict than the other. Its
+    credential binding is its own."""
+    if broader.protocol == "tcp":
+        return {}
+    if narrower.protocol != broader.protocol and (
+        narrower.protocol == "tcp" or (broader.protocol != "rest" and broader.deny_rules)
+    ):
+        return {"protocol": True}
+    found = {
+        "enforcement": broader.enforcement == "enforce" and narrower.enforcement != "enforce",
+        "allow_encoded_slash": bool(narrower.allow_encoded_slash)
+        and not broader.allow_encoded_slash,
+    }
+    if narrower.protocol == broader.protocol == "mcp":
+        (versions, limit, strict), other = _mcp_options(narrower), _mcp_options(broader)
+        found |= {
+            "mcp.versions": versions != other[0],
+            "json_rpc_max_body_bytes": limit > other[1],
+            "mcp.strict_tool_names": other[2] and not strict,
+        }
+    return found
 
 
 def openshell_ambiguities(policy: OpenShellPolicy) -> list[str]:
@@ -1616,51 +1678,31 @@ def openshell_ambiguities(policy: OpenShellPolicy) -> list[str]:
         for name, entry in policy.network_policies.items()
         for index, endpoint in enumerate(entry.endpoints)
     ]
+    assert all(endpoint.host for _, endpoint in endpoints), "the port handles named hosts only"
     found: list[str] = []
     for (left_name, left), (right_name, right) in itertools.combinations(endpoints, 2):
         if not set(left.ports) & set(right.ports) or not openshell_hosts_overlap(
             left.host, right.host
         ):
             continue
-        pairs: dict[str, tuple[object, object]] = {
-            "transparent_tcp_eligible": (left.protocol == "tcp", right.protocol == "tcp"),
-            "allowed_ips": (
-                sorted({ip.strip().lower() for ip in left.allowed_ips or ()}),
-                sorted({ip.strip().lower() for ip in right.allowed_ips or ()}),
-            ),
+        conflicts = {
+            "transparent_tcp_eligible": (left.protocol == "tcp") != (right.protocol == "tcp"),
+            "tls": left.tls != right.tls,
+            "allowed_ips": _ranges(left) != _ranges(right),
         }
         if (
             _contributes_metadata(left)
             and _contributes_metadata(right)
             and _paths_overlap(left.path, right.path)
-            and _path_specificity(left.path) == _path_specificity(right.path)
         ):
-            pairs |= {
-                "protocol": (left.protocol, right.protocol),
-                "enforcement": (left.enforcement or "audit", right.enforcement or "audit"),
-                "allow_encoded_slash": (
-                    bool(left.allow_encoded_slash),
-                    bool(right.allow_encoded_slash),
-                ),
-                "credential_binding.provider": (
-                    left.credential_binding.provider if left.credential_binding else "",
-                    right.credential_binding.provider if right.credential_binding else "",
-                ),
-            }
-            if left.protocol == right.protocol == "mcp":
-                pairs |= {
-                    "json_rpc_max_body_bytes": (
-                        (left.mcp and left.mcp.max_body_bytes) or 65536,
-                        (right.mcp and right.mcp.max_body_bytes) or 65536,
-                    ),
-                    "mcp.strict_tool_names": (
-                        left.mcp.strict_tool_names if left.mcp else True,
-                        right.mcp.strict_tool_names if right.mcp else True,
-                    ),
-                }
-        conflicts = sorted(field for field, (a, b) in pairs.items() if a != b)
-        if conflicts:
-            found.append(f"{left_name} {left.host} vs {right_name} {right.host}: {conflicts}")
+            rank = _path_specificity(left.path) - _path_specificity(right.path)
+            if rank == 0:
+                conflicts |= _disagreements(left, right)
+            else:
+                conflicts |= _looser(left, right) if rank > 0 else _looser(right, left)
+        fields = sorted(field for field, conflict in conflicts.items() if conflict)
+        if fields:
+            found.append(f"{left_name} {left.host} vs {right_name} {right.host}: {fields}")
     return found
 
 
@@ -1718,6 +1760,71 @@ def test_the_ambiguity_port_reproduces_the_lab_refusal() -> None:
     assert any(
         "credential_binding.provider" in conflict for conflict in openshell_ambiguities(composed)
     )
+
+
+WILDCARD = Endpoint(host="**.example.org", ports=(443,), protocol="rest", enforcement="enforce")
+CREDENTIAL = Endpoint(
+    host="api.example.org",
+    ports=(443,),
+    path="/**",
+    protocol="rest",
+    enforcement="enforce",
+    credential_binding=CredentialBinding(provider="token"),
+)
+MCP = Endpoint(
+    host="api.example.org",
+    ports=(443,),
+    path="/mcp",
+    protocol="mcp",
+    enforcement="enforce",
+    mcp=McpSettings(versions=("2025-11-25",)),
+)
+MCP_ANYWHERE = MCP.model_copy(update={"path": None})
+OLDER = McpSettings(versions=("2025-06-18",))
+LARGER = McpSettings(versions=("2025-11-25",), max_body_bytes=65537)
+LAX = McpSettings(versions=("2025-11-25",), strict_tool_names=False)
+
+
+@pytest.mark.parametrize(
+    ("first", "changed", "second", "change", "conflicts"),
+    [
+        # Two endpoints of one host, the second with the more specific path.
+        (WILDCARD, {}, CREDENTIAL, {}, []),
+        (WILDCARD, {}, CREDENTIAL, {"enforcement": None}, ["enforcement"]),
+        (WILDCARD, {}, CREDENTIAL, {"allow_encoded_slash": True}, ["allow_encoded_slash"]),
+        (WILDCARD, {"allow_encoded_slash": True}, CREDENTIAL, {}, []),
+        (WILDCARD, {"enforcement": None}, CREDENTIAL, {}, []),
+        (WILDCARD, {}, MCP, {}, []),
+        (WILDCARD, {}, MCP, {"enforcement": None}, ["enforcement"]),
+        (MCP_ANYWHERE, {}, CREDENTIAL, {}, []),
+        (MCP_ANYWHERE, {"deny_rules": (DenyEntry(method="**"),)}, CREDENTIAL, {}, ["protocol"]),
+        (MCP_ANYWHERE, {}, MCP, {"mcp": OLDER}, ["mcp.versions"]),
+        (MCP_ANYWHERE, {}, MCP, {"mcp": LARGER}, ["json_rpc_max_body_bytes"]),
+        (MCP_ANYWHERE, {"mcp": LARGER}, MCP, {}, []),
+        (MCP_ANYWHERE, {}, MCP, {"mcp": LAX}, ["mcp.strict_tool_names"]),
+        (MCP_ANYWHERE, {"mcp": LAX}, MCP, {}, []),
+        # Equally specific ones, and the settings of a connection, whatever the paths.
+        (MCP, {}, MCP, {"mcp": OLDER}, ["mcp.versions"]),
+        (WILDCARD, {}, CREDENTIAL, {"path": None}, ["credential_binding.provider"]),
+        (WILDCARD, {"protocol": "tcp"}, WILDCARD, {"protocol": "tcp", "tls": "skip"}, ["tls"]),
+        (WILDCARD, {}, CREDENTIAL, {"allowed_ips": ("1.0.0.0/8",)}, ["allowed_ips"]),
+    ],
+)
+def test_the_ambiguity_port_judges_as_openshell_does(
+    first: Endpoint,
+    changed: dict[str, object],
+    second: Endpoint,
+    change: dict[str, object],
+    conflicts: list[str],
+) -> None:
+    """What v0.1.14's own ``find_endpoint_ambiguities`` says of each pair (2026-12-25)."""
+    pair = (first.model_copy(update=changed), second.model_copy(update=change))
+    for endpoints in (pair, pair[::-1]):
+        entry = NetworkPolicy(name="pair", endpoints=endpoints, binaries=(Binary(path="/**"),))
+        found = openshell_ambiguities(OpenShellPolicy(network_policies={"pair": entry}))
+        assert [text.rpartition(": ")[2] for text in found] == (
+            [str(conflicts)] if conflicts else []
+        )
 
 
 def test_compiled_policies_are_not_ambiguous() -> None:

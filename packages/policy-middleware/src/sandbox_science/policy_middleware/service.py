@@ -373,7 +373,7 @@ class MiddlewareService:
         streamed = pb.HTTP_RESPONSE_BODY_MODE_STREAM_BYTES in modes
         if check is not None and preflight.status_code == 200:
             if media == "text/event-stream" and not whole:
-                # OpenShell (0.1.7 to 0.1.12) never offers an event stream whole: it passes
+                # OpenShell (0.1.7 to 0.1.14) never offers an event stream whole: it passes
                 # unrewritten, recorded, and the agent runtime's client filters it and reports
                 # it for drift (D98). Inspection still reads it as it streams.
                 check.unread()

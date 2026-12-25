@@ -18,6 +18,7 @@ from typing import Any
 import pytest
 from aiohttp import web
 
+from sandbox_science.contracts.openshell_version import OPENSHELL_VERSION
 from sandbox_science.contracts.worker import PROTOCOL_HEADER, PROTOCOL_VERSION
 from sandbox_science.launcher.runtime_manager.control import ControlClient, ControlError, Health
 from sandbox_science.testing import eventually
@@ -131,7 +132,10 @@ async def test_manager_bootstraps_reconnects_revokes_orphans_and_replaces(
         json.dumps({"profile": "orchestrator", "revision": REVISION})
     )
     cli = openshell_stand_in(
-        tmp_path / "bin" / "openshell", FAKE_OPENSHELL=state, FAKE_JOURNAL=tmp_path / "journal"
+        tmp_path / "bin" / "openshell",
+        FAKE_OPENSHELL=state,
+        FAKE_JOURNAL=tmp_path / "journal",
+        FAKE_OPENSHELL_VERSION=OPENSHELL_VERSION,
     )
     document: dict[str, Any] = settings_document(
         tmp_path, manager_url=f"https://localhost:{ports[1]}", ca=tls.certificate, cli=cli

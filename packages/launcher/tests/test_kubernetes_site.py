@@ -766,11 +766,13 @@ def test_the_gateway_values_mount_the_ca_and_register_the_middleware(tmp_path):
         f"  --version {OPENSHELL_VERSION} -n openshell"
     ) in readme
     assert "ghcr.io/nvidia" not in readme
-    # On a gateway of an earlier release that command is its upgrade, which migrates the
-    # gateway's database: the README says so before the command.
+    # The operator's own values hold the images' tag, which the chart's version does not
+    # move. And on a gateway of an earlier release that command is its upgrade, which can
+    # migrate the gateway's database. The README says both before the command.
     upgrade = readme.index("helm upgrade openshell")
     warning = readme.index(f"The command names OpenShell {OPENSHELL_VERSION}'s chart")
     assert warning < upgrade
+    assert "`global.image.tag` in\n   `openshell-values.yaml`" in readme[warning:upgrade]
     assert "docs/KUBERNETES-PREP.md step 5" in readme[warning:upgrade]
 
 
@@ -1435,7 +1437,8 @@ BEFORE_CONNECTORS: dict[str, dict[str, str]] = json.loads(
 """What ``site`` writes and the bundle renders for ``bundle_values(direct=...)`` with the
 code at ``7a7b5a85``, the integration branch's last before connector sandboxes were
 merged into it (``9cacf2fe``'s, with OpenShell 0.1.12), file by file as
-``fresh_left_out`` reduces each."""
+``fresh_left_out`` reduces each. Only ``README.md`` is newer: it names OpenShell 0.1.14's
+chart, and since then the images' tag that goes with it."""
 
 
 def fresh_left_out(output: Path) -> dict[str, str]:

@@ -141,11 +141,17 @@ def _resources(checkpoint: Checkpoint) -> dict[str, object]:
 
 
 def checkpoint_job(
-    config: BundleConfig, plan: CheckpointPlan, claim: str, node: str | None
+    config: BundleConfig,
+    plan: CheckpointPlan,
+    claim: str,
+    node: str | None,
+    sub_path: str | None = None,
 ) -> dict[str, object]:
     """One checkpoint Job for ``plan``, reading the claim ``claim`` (in the sandbox
     namespace) on ``node``, the volume's node; without a node the scheduler follows the
-    volume's own affinity. ``generateName`` makes ``kubectl apply`` refuse it."""
+    volume's own affinity. ``sub_path`` is the claim's directory that holds the workspace,
+    as the sandbox's own container mounts it; without one it is the claim's root.
+    ``generateName`` makes ``kubectl apply`` refuse it."""
     checkpoint, _ = _checkpoint(config)
     if plan.capture != "suspended_pvc":
         raise ValueError("a checkpoint Job reads a suspended sandbox's volume")
@@ -161,6 +167,7 @@ def checkpoint_job(
         },
         command=["capture-upload"],
         claim=claim,
+        sub_path=sub_path,
         read_only=True,
         secret=("upload-key", checkpoint.upload_secret),
         profile=checkpoint.upload_profile,
@@ -171,7 +178,12 @@ def checkpoint_job(
 
 
 def restore_job(
-    config: BundleConfig, plan: RestorePlan, claim: str, node: str | None, attempt: str
+    config: BundleConfig,
+    plan: RestorePlan,
+    claim: str,
+    node: str | None,
+    attempt: str,
+    sub_path: str | None = None,
 ) -> dict[str, object]:
     """One restore Job for ``plan``: the fresh target's claim mounted read-write, the
     restore key's Secret (read-only on the kept bucket), everything else as a checkpoint
@@ -194,6 +206,7 @@ def restore_job(
         },
         command=["restore-write"],
         claim=claim,
+        sub_path=sub_path,
         read_only=False,
         secret=("restore-key", checkpoint.restore_secret),
         profile=checkpoint.restore_profile,
@@ -211,6 +224,7 @@ def _job(
     variables: dict[str, str],
     command: list[str],
     claim: str,
+    sub_path: str | None,
     read_only: bool,
     secret: tuple[str, str],
     profile: str,
@@ -244,6 +258,7 @@ def _job(
             *command,
             "--workspace",
             WORKSPACE,
+            *(["--subdirectory"] if sub_path else []),
             "--timeout",
             str(checkpoint.deadline_seconds),
         ],
@@ -260,7 +275,12 @@ def _job(
         "resources": _resources(checkpoint),
         "terminationMessagePolicy": "File",
         "volumeMounts": [
-            {"name": "workspace", "mountPath": WORKSPACE, "readOnly": read_only},
+            {
+                "name": "workspace",
+                "mountPath": WORKSPACE,
+                "readOnly": read_only,
+                **({"subPath": sub_path} if sub_path else {}),
+            },
             {"name": secret[0], "mountPath": CREDENTIALS, "readOnly": True},
             {"name": "scratch", "mountPath": "/tmp"},  # noqa: S108 - bounded Pod volume
         ],

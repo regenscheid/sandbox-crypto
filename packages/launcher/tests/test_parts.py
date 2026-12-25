@@ -16,7 +16,7 @@ from typing import Any
 
 import pytest
 
-from sandbox_science.contracts.openshell_version import OPENSHELL_VERSION
+from sandbox_science.contracts.openshell_version import OPENSHELL_VERSION, OPENSHELL_VM_VERSION
 from sandbox_science.launcher import cli, openshell_version, orchestrator, parts, skills
 from sandbox_science.launcher.config import LauncherError, load_config
 from sandbox_science.launcher.state import (
@@ -333,9 +333,10 @@ def _openshell(config: Any, script: str) -> None:
     [
         "echo openshell 0.1.3",
         "echo openshell 0.1.50",
-        f"echo openshell {OPENSHELL_VERSION}-pre.1",
+        f"echo openshell {OPENSHELL_VERSION}",  # the cluster's, which has no microVM driver
+        f"echo openshell {OPENSHELL_VM_VERSION}-pre.1",
         "echo",
-        f"echo openshell {OPENSHELL_VERSION}; exit 1",
+        f"echo openshell {OPENSHELL_VM_VERSION}; exit 1",
         "sleep 0.1; exit 0",
     ],
 )
@@ -346,7 +347,7 @@ def test_check_refuses_an_openshell_cli_of_another_release(
     _openshell(config, script)
     with pytest.raises(LauncherError) as error:
         parts.check(config)
-    assert f"needs OpenShell {OPENSHELL_VERSION}" in str(error.value)
+    assert f"needs OpenShell {OPENSHELL_VM_VERSION}" in str(error.value)
     assert config.openshell.cli in str(error.value)
 
 
@@ -360,11 +361,11 @@ def test_prepare_refuses_an_openshell_cli_of_another_release_before_it_writes(
     _openshell(config, "echo openshell 0.1.3")
     with pytest.raises(LauncherError) as error:
         cli.prepare(config)
-    assert f"needs OpenShell {OPENSHELL_VERSION}" in str(error.value)
+    assert f"needs OpenShell {OPENSHELL_VM_VERSION}" in str(error.value)
     assert config.openshell.cli in str(error.value)
     assert not layout.worker_settings.exists()
     assert capsys.readouterr().out == ""
-    _openshell(config, f"echo openshell {OPENSHELL_VERSION}")
+    _openshell(config, f"echo openshell {OPENSHELL_VM_VERSION}")
     assert cli.prepare(config) == 0
     assert layout.worker_settings.is_file()
     assert f"worker_settings={layout.worker_settings}" in capsys.readouterr().out
@@ -374,7 +375,7 @@ def test_check_accepts_the_pinned_openshell_cli_and_names_a_missing_one(
     make_config: Any, commands: Path
 ) -> None:
     config = load_config(make_config({"bin_dir": str(commands)}))
-    for said in (f"openshell {OPENSHELL_VERSION}", f"openshell v{OPENSHELL_VERSION}"):
+    for said in (f"openshell {OPENSHELL_VM_VERSION}", f"openshell v{OPENSHELL_VM_VERSION}"):
         _openshell(config, f"echo {said}")
         parts.check(config)
     Path(config.openshell.cli).unlink()

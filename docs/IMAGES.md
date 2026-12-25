@@ -2,7 +2,7 @@
 
 Separate [trusted service targets](../images/trusted/README.md) prepare
 the Kubernetes control/workspace/runtime-manager (`trusted-app`) and worker/middleware
-(`trusted-worker`) services; both carry the OpenShell CLI v0.1.12. The worker image also
+(`trusted-worker`) services; both carry the OpenShell CLI v0.1.14. The worker image also
 carries the native shims, as the research images do (`scheduler-shim`, `signal-shim` below),
 built for its own architecture, and uploads them to a sandbox whose image lacks them; it has
 no compiler ([worker](WORKER.md#running-under-openshell)). Use
@@ -105,7 +105,7 @@ OpenShell copies the image's `/sandbox` into every new environment's workspace, 
 
 ### Prefix layout
 
-OpenShell copies the image's `/sandbox` into every new environment's workspace (on Kubernetes, a volume, by its init container's `seed-workspace`, which writes and syncs each file and must finish within a fixed 5-minute grace; [Kubernetes](KUBERNETES.md#persistent-research-prefix-increment)). Images before the [layer](#the-environment-outside-the-workspace-b11) seeded their whole environment, so the research images leave out of it what a sandbox never reads and keep what no runtime install may change in a read-only path (the owner's decision of 2026-10-24). Both still apply to the base: trimming keeps the image smaller, and workspaces seeded from those earlier images link to the frozen trees. `images/common/prefix_layout.py` does it, as root, in the build step that installs the lockfile, so that no image layer keeps what it removes or moves; the record step checks the result with the layer's (`prefix_layout.py check … --layer`) and fails the build otherwise.
+OpenShell copies the image's `/sandbox` into every new environment's workspace (on Kubernetes, a volume, by its init container, which writes and syncs each file and must finish within a fixed 5-minute grace; [Kubernetes](KUBERNETES.md#persistent-research-prefix-increment)). Images before the [layer](#the-environment-outside-the-workspace-b11) seeded their whole environment, so the research images leave out of it what a sandbox never reads and keep what no runtime install may change in a read-only path (the owner's decision of 2026-10-24). Both still apply to the base: trimming keeps the image smaller, and workspaces seeded from those earlier images link to the frozen trees. `images/common/prefix_layout.py` does it, as root, in the build step that installs the lockfile, so that no image layer keeps what it removes or moves; the record step checks the result with the layer's (`prefix_layout.py check … --layer`) and fails the build otherwise.
 
 **Trimmed** (both research profiles):
 

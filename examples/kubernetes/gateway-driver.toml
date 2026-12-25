@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-# Illustrative OpenShell v0.1.12 gateway fragment (gateway TOML, not worker config)
+# Illustrative OpenShell v0.1.14 gateway fragment (gateway TOML, not worker config)
 # for profile placement. Helm: server.drivers.kubernetes.allowDriverConfig,
 # server.drivers.kubernetes.resourceAdmission.enabled and server.defaultRuntimeClassName.
 [openshell.drivers.kubernetes]
@@ -7,11 +7,12 @@
 allow_driver_config = true
 # Applied to sandbox pods whose request names no RuntimeClass.
 default_runtime_class_name = "kata"
-# allowed_pod_labels stays empty (0.1.12's default, which refuses every Pod label a caller
+# allowed_pod_labels stays empty (0.1.14's default, which refuses every Pod label a caller
 # sets): the worker sets none. Job sandboxes (D93) carry sandbox-science.io/job-sandbox=true
 # on the OpenShell sandbox itself (`sandbox create --label`), which needs no allowance.
-# [openshell.drivers.kubernetes.warm_pool] stays off, its default (0.1.12): the worker and
-# the runtime manager create every sandbox without a template, which no pool serves.
+# There is no [openshell.drivers.kubernetes.warm_pool]: OpenShell keeps a pool only for a
+# sandbox template that asks for one (0.1.14 has no switch for it), and the worker and the
+# runtime manager create every sandbox without a template.
 
 [openshell.drivers.kubernetes.resource_admission]
 # Every RuntimeClass, PriorityClass and PVC a profile names must carry
