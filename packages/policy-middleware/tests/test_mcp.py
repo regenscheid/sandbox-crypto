@@ -275,26 +275,37 @@ def test_the_session_and_run_are_attribution_not_part_of_the_request(
 
 
 @pytest.mark.parametrize(
-    "headers",
+    ("headers", "code"),
     [
-        pytest.param((JSON_TYPE,), id="no-session"),
-        pytest.param((JSON_TYPE, ("sandbox-science-session", "s 42")), id="malformed-session"),
+        pytest.param((JSON_TYPE,), "attribution_missing", id="no-session"),
         pytest.param(
-            (JSON_TYPE, *ATTRIBUTION, ("sandbox-science-session", "s-9")), id="two-sessions"
+            (JSON_TYPE, ("sandbox-science-session", "s 42")),
+            "attribution_missing",
+            id="malformed-session",
+        ),
+        pytest.param(
+            (JSON_TYPE, *ATTRIBUTION, ("sandbox-science-session", "s-9")),
+            "attribution_missing",
+            id="two-sessions",
         ),
         pytest.param(
             (JSON_TYPE, ("sandbox-science-session", "s-1"), ("sandbox-science-run", "../x")),
+            "attribution_missing",
             id="bad-run",
         ),
+        # Neither a Content-Type nor a session: the body is judged first, so a request whose
+        # body cannot be judged is refused whoever sent it.
+        pytest.param((("sandbox-science-run", "main-1"),), "request_unclassifiable", id="neither"),
     ],
 )
 def test_a_call_must_say_whose_it_is(
     middleware: PolicyMiddleware,
     facts: Callable[..., HttpRequestFacts],
     headers: tuple[tuple[str, str], ...],
+    code: str,
 ) -> None:
     verdict = middleware.evaluate_http(facts(tool_call(READ_TOOL), headers=headers))
-    assert verdict.reason_code == "attribution_missing"
+    assert verdict.reason_code == code
 
 
 def test_arguments_over_the_bound_are_refused(
@@ -502,8 +513,13 @@ def test_a_body_a_named_charset_turns_into_another_message_is_refused(
         pytest.param("application/json; charset=", False, id="charset-empty"),
         pytest.param('application/json; charset="utf-8', False, id="charset-half-quoted"),
         pytest.param("application/json; charset=utf-8; charset=utf-7", False, id="two-charsets"),
-        # Another parameter, or another media type: not what MCP's transport sends.
+        pytest.param("application/json; charset", False, id="charset-no-value"),
+        # Another parameter, or another media type: not what MCP's transport sends. The
+        # parameter must be named charset, whatever its value says: a server reading
+        # `boundary=utf-8` has been told nothing and defaults to UTF-8, but a later one
+        # need not, and the middleware answers for one media type and one charset only.
         pytest.param("application/json; boundary=x", False, id="other-parameter"),
+        pytest.param("application/json; boundary=utf-8", False, id="other-parameter-utf-8"),
         pytest.param("application/json;", False, id="empty-parameter"),
         pytest.param("application/json, text/plain", False, id="two-types"),
         pytest.param("application/jsonrequest", False, id="json-request"),
@@ -550,9 +566,11 @@ def test_the_body_is_described_once_and_uncoded(
         headers = typed("application/json", ("content-encoding", coding))
         verdict = middleware.evaluate_http(facts(body, headers=headers))
         assert verdict.reason_code == "request_unclassifiable", coding
-    # identity is no coding at all.
-    coded = typed("application/json", ("content-encoding", "identity"))
-    assert middleware.evaluate_http(facts(body, headers=coded)).allowed
+    # identity is no coding at all, and a coding is matched without regard to its case or
+    # the space around it, as a server reading the header does.
+    for coding in ("identity", "IDENTITY", " Identity "):
+        coded = typed("application/json", ("content-encoding", coding))
+        assert middleware.evaluate_http(facts(body, headers=coded)).allowed, coding
 
 
 @pytest.mark.parametrize(
