@@ -94,7 +94,7 @@ import type { Processor } from 'unified';
 import type { MacroSet } from '../lib/macros';
 import { renderFormulaAlone, whenMathTime } from '../lib/markdown';
 import { MAX_RICH_SOURCE, type FormatName } from '../lib/richDraft';
-import { readDialect, type Dialect } from './dialect';
+import { tryReadDialect, type Dialect } from './dialect';
 import {
   dialectFromMarkdown,
   dialectSyntax,
@@ -742,6 +742,10 @@ function formulaAt(view: EditorView, at?: number): { node: ProseNode; position: 
 /** The longest that typing goes on unchecked. */
 const SETTLE_WITHIN = 2000;
 
+/** Why the Rich view has no reading of a text to show it by. */
+const UNREAD = (why: string | null): string =>
+  why === null ? 'this document was not read' : `this document could not be read (${why})`;
+
 /** Open the Rich view on `initial` in `root`. */
 export async function createRichEditor(
   root: HTMLElement,
@@ -754,7 +758,15 @@ export async function createRichEditor(
   /** The view and what it keeps of the document are set up: it may be decorated. */
   let standing = false;
   let editable = true;
-  const reading: Reading = { dialect: null };
+  const reading: Reading = { dialect: null, unread: null };
+
+  // The Rich view shows a document by the renderer's reading of it (dialect.ts), so a text
+  // that reading cannot be had of has no view here, and the Source view stands in: this
+  // document's current revision lands in the editor, and the renderer shows such a text as
+  // written rather than stopping the page (markdown.ts). Read before the view is built,
+  // since an error thrown while Milkdown builds it leaves `create` pending for good.
+  const first = tryReadDialect(initial);
+  if (first.dialect === null) throw new Error(UNREAD(first.unread));
 
   // The renderer's own reading of each text goes before the parse that takes it.
   const dialect = $remark(
@@ -780,7 +792,13 @@ export async function createRichEditor(
         const parse = this.parser;
         if (parse === undefined) throw new Error('the Markdown parser is not set up');
         this.parser = (document, file) => {
-          reading.dialect = readDialect(document);
+          // Never throws: an error raised while Milkdown builds or updates the view leaves
+          // it half made. `read` below stops instead, with the reason, and the caller shows
+          // the Source view. The first text was read above, and reading one is pure, so the
+          // parse the view is built from takes that reading rather than making it again.
+          const got = document === initial ? first : tryReadDialect(document);
+          reading.dialect = got.dialect;
+          reading.unread = got.unread;
           return parse(document, file);
         };
       },
@@ -916,7 +934,7 @@ export async function createRichEditor(
       reads.delete(text);
     } else {
       const tree = remark.parse(text) as Root;
-      if (reading.dialect === null) throw new Error('the document was not read');
+      if (reading.dialect === null) throw new Error(UNREAD(reading.unread));
       // The tree as parsed keeps each character's place; the preset's own passes, which
       // rewrite it, run on a copy.
       const shown = remark.runSync(structuredClone(tree), text) as MarkdownNode;
@@ -938,6 +956,7 @@ export async function createRichEditor(
       // markers, and not through `this.parser` above: it would look for formulas where
       // the text read last has them.
       reading.dialect = null;
+      reading.unread = null;
       text = serialize(solid(doc));
       spelled.set(doc, text);
     }

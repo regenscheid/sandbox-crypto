@@ -290,9 +290,11 @@ def _utf8_json(value: str) -> bool:
         return False
     if not semicolon:
         return True
-    name, equals, charset = parameter.partition("=")
-    if name.strip().lower() != "charset" or not equals:
+    name, _, charset = parameter.partition("=")
+    if name.strip().lower() != "charset":
         return False
+    # A parameter with no value at all leaves an empty charset, which the set below refuses,
+    # so nothing further is needed to tell `charset` from `charset=utf-8`.
     text = charset.strip()
     if len(text) > 1 and text.startswith('"') and text.endswith('"'):
         text = text[1:-1]

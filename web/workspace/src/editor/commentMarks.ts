@@ -14,7 +14,7 @@ import { commentAnchor } from '../lib/commentAnchors';
 import type { CommentThread, DocumentRevision } from '../lib/api';
 import type { DocumentBlock } from '../lib/api-types';
 import type { ReaderAnchor } from '../lib/documentSelection';
-import { readDialect } from './dialect';
+import { tryReadDialect } from './dialect';
 
 /** A passage of the document's text, in UTF-16 units. */
 export interface TextRange {
@@ -68,7 +68,11 @@ export function placeRevision(revision: DocumentRevision): Placement {
     const last = lines[lines.length - 1]!;
     blocks.set(block.id, { block, lines, start: lines[0]!.at, end: last.at + last.length });
   }
-  const dialect = readDialect(text);
+  const { dialect } = tryReadDialect(text);
+  // No reading of the text: place its blocks and no formula, so no formula anchor is
+  // guessed. The editor shows the Source view for such a document (DocumentEditor), where
+  // the Rich view's marks do not arise.
+  if (dialect === null) return { revision, blocks, formulas: [] };
   const formulas: PlacedFormula[] = [
     ...[...dialect.spans.values()].map((span) => ({
       start: span.start,

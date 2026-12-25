@@ -52,6 +52,10 @@ SUB_PATH = (
     'jsonpath={.spec.podTemplate.spec.containers[*].volumeMounts[?(@.name=="workspace")].subPath}'
 )
 """``Operator.sub_path_of`` as ``kubectl get`` prints it, for the steps run by hand."""
+NODE_PATH = "jsonpath={.metadata.annotations." + SELECTED_NODE.replace(".", r"\.") + "}"
+"""The node in ``Operator.claim_of`` as ``kubectl get`` prints it, for the same steps: the
+claim's own annotation, which ``get pvc -o wide`` does not show. Empty for a claim bound
+before its first consumer, which has no node."""
 WORKER_SETTINGS = f"{PRIVATE}/worker.toml"
 _MANIFEST = re.compile(r"^checkpoint_manifest=([0-9a-f]{64})\b", re.MULTILINE)
 _TREE = re.compile(r"^restore_tree=([0-9a-f]{64}) restore_attempt=([0-9a-f]{32})\b", re.MULTILINE)
@@ -204,11 +208,16 @@ class Operator:
                 )
             )
             + " > plan.json",
-            "# 2. Find the sandbox's claim (workspace-SANDBOX) and its node; nothing may mount"
-            " it now. Then the claim's directory the sandbox mounts (SUB_PATH), empty for its"
-            " root: a sandbox made by OpenShell 0.1.12 or earlier has none, and the quotes"
-            " below keep the option's argument in place when it is empty.",
+            "# 2. Find the sandbox's claim (workspace-SANDBOX); nothing may mount it now. Then"
+            " the node its volume is bound to (NODE), printed by the `get pvc CLAIM`"
+            " command below: a claim"
+            " bound before its first consumer has none, and then leave --node out of step 3"
+            " altogether, since the option takes a node name and an empty one is refused. Then"
+            " the claim's directory the sandbox mounts (SUB_PATH), empty for its root: a sandbox"
+            " made by OpenShell 0.1.12 or earlier has none, and the quotes below keep that"
+            " option's argument in place when it is empty.",
             line([*self.kubectl, "-n", sandbox_ns, "get", "pvc,pods", "-o", "wide"]),
+            line([*self.kubectl, "-n", sandbox_ns, "get", "pvc", "CLAIM", "-o", NODE_PATH]),
             line([*self.kubectl, "-n", sandbox_ns, "get", SANDBOX_KIND, "SANDBOX", "-o", SUB_PATH]),
             "# 3. Render the Job (it mounts the claim read-only and the Secret "
             f"{checkpoint.upload_secret}) and create it.",
@@ -481,11 +490,16 @@ class Operator:
             "# 1. The worker reads the kept checkpoint back in full, creates the target"
             " environment and holds it stopped (no expiry); prints the plan.",
             line(self._restore_plan(manifest, target)) + " > restore.json",
-            "# 2. Find the new sandbox's claim (workspace-SANDBOX) and its node; nothing may"
-            " mount it now. Then the claim's directory the sandbox mounts (SUB_PATH), empty for"
-            " its root: a target made before the upgrade, or after a rollback, has none, and"
-            " the quotes below keep the option's argument in place when it is empty.",
+            "# 2. Find the new sandbox's claim (workspace-SANDBOX); nothing may mount it now."
+            " Then the node its volume is bound to (NODE), printed by the `get pvc CLAIM`"
+            " command below: a claim"
+            " bound before its first consumer has none, and then leave --node out of step 3"
+            " altogether, since the option takes a node name and an empty one is refused. Then"
+            " the claim's directory the sandbox mounts (SUB_PATH), empty for its root: a target"
+            " made before the upgrade, or after a rollback, has none, and the quotes below keep"
+            " that option's argument in place when it is empty.",
             line([*self.kubectl, "-n", sandbox_ns, "get", "pvc,pods", "-o", "wide"]),
+            line([*self.kubectl, "-n", sandbox_ns, "get", "pvc", "CLAIM", "-o", NODE_PATH]),
             line([*self.kubectl, "-n", sandbox_ns, "get", SANDBOX_KIND, "SANDBOX", "-o", SUB_PATH]),
             "# 3. A new attempt for the Job; render the Job (it mounts the claim read-write"
             " and the restore Secret), create the Secret for it, create the Job, journal it.",

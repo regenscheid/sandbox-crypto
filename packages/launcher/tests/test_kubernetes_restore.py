@@ -175,6 +175,38 @@ def test_the_printed_restore_job_command_takes_a_workspace_at_the_claims_root(tm
     assert "subPath" not in workspace_mount(json.loads((tmp_path / "job.json").read_text()))
 
 
+def test_the_printed_restore_job_command_takes_a_claim_without_a_node(tmp_path):
+    """A target's claim bound before its first consumer carries no selected-node annotation,
+    so step 2 prints no node and ``--apply`` passes none. The option cannot be quoted empty,
+    as SUB_PATH is, so step 2 says to leave it out (see the checkpoint steps)."""
+    config = tmp_path / "bundle.toml"
+    config.write_text(toml.dumps(with_checkpoint(restore_secret=RESTORE_SECRET)))
+    (tmp_path / "restore.json").write_text(a_restore().model_dump_json())
+    _, _, operator = restore_run()
+    steps = operator.restore_steps(MANIFEST, "crypto-restored")
+    printed = (
+        "get pvc CLAIM -o"
+        r" 'jsonpath={.metadata.annotations.volume\.kubernetes\.io/selected-node}'"
+    )
+    assert any(printed in step for step in steps)
+    arguments = printed_job_command(
+        steps,
+        "restore-job",
+        left_out=("NODE",),
+        CONFIG=str(config),
+        CLAIM="workspace-t",
+        SUB_PATH="sandbox",
+        ATTEMPT=ATTEMPT,
+    )
+    arguments = [
+        str(tmp_path / word) if word in ("restore.json", "job.json") else word for word in arguments
+    ]
+    assert kubernetes_cli.main(arguments) == 0
+    rendered = json.loads((tmp_path / "job.json").read_text())
+    assert "affinity" not in rendered["spec"]["template"]["spec"]
+    assert workspace_mount(rendered)["subPath"] == "sandbox"
+
+
 # The site's restore key
 
 

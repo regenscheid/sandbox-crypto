@@ -1612,7 +1612,11 @@ plan.json --claim CLAIM [--node NODE] [--sub-path "SUB_PATH"] --output job.json`
 from a plan; the printed steps show how to read `SUB_PATH`, which is empty for a claim's root,
 as every sandbox made by OpenShell 0.1.12 or earlier has. The printed steps quote it, so that
 an empty value still gives the option its argument; `--sub-path ""` and leaving the option out
-render the same Job.
+render the same Job. `--node` is the opposite case: it is checked against a node name, so an
+empty one is refused and quoting does not help. A claim bound before its first consumer carries
+no `volume.kubernetes.io/selected-node` annotation; the printed steps read that annotation, and
+where it is empty the option is left out of the command altogether, which renders a Job with no
+node affinity.
 
 The operator needs the rights in [preparation, step 13](KUBERNETES-PREP.md#13-workspace-checkpoints-and-cleanup-qualification);
 the worker and every bundle Pod keep none. Creating a Job in the sandbox namespace amounts to

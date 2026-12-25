@@ -23,6 +23,7 @@ import { bareTex } from '../lib/blockmap';
 import { CONTAINER } from '../lib/documentrules';
 import { newDocumentParser } from '../lib/markdown';
 import type { MathMeta } from '../lib/mathdelimiters';
+import { visible } from '../lib/text';
 
 /** What one of the document's own blocks is. */
 export type DialectKind = 'math' | 'front_matter' | 'container_open' | 'container_close';
@@ -235,4 +236,25 @@ export function readDialect(source: string): Dialect {
     }
   }
   return { blocks, spans, formulas, unplaced };
+}
+
+/** What `readDialect` read, or why it could not. */
+export interface DialectReading {
+  dialect: Dialect | null;
+  /** Why the renderer's parser could not read the text, when it could not; else null. */
+  unread: string | null;
+}
+
+/**
+ * `readDialect`, guarded as the renderer is (markdown.ts, `renderText`). An error here
+ * would stop the page's update and no text on it would show, and the Rich view is where a
+ * document's current revision lands. A text it cannot read has no dialect to place things
+ * by, so the editor shows the Source view, which places nothing, and says why.
+ */
+export function tryReadDialect(source: string): DialectReading {
+  try {
+    return { dialect: readDialect(source), unread: null };
+  } catch (error) {
+    return { dialect: null, unread: visible(String(error)) };
+  }
 }

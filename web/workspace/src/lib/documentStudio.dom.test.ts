@@ -2,14 +2,17 @@
 /**
  * The document page as a place to write: it lands in the editor on a document's current
  * revision, stays there after a save, follows a newer revision while nothing is unsaved,
- * and marks in the text what the comments beside it are on.
+ * marks in the text what the comments beside it are on, and stands the Source view in for a
+ * document the Rich view cannot read.
  */
+import type { MarkdownIt } from 'markdown-it';
 import { flushSync, mount, unmount } from 'svelte';
 import { afterEach, expect, it, vi } from 'vitest';
 import { revisionOf } from '../editor/revisionTesting';
 import DocumentView from '../views/DocumentView.svelte';
 import type { CommentThread, DocumentRevision } from './api';
 import { documentDrafts } from './drafts';
+import { documentParser, parser } from './markdown';
 import { places } from './places';
 import { followLink } from './placesTesting';
 import { reactiveProps } from './reactiveProps.svelte';
@@ -423,4 +426,58 @@ it('marks the text of an open thread, and shows the thread when its text is chos
   button(root, 'Rich')!.click();
   await shown(() => editor.textContent?.includes('Changed.'));
   expect(editor.querySelector('[data-thread]')).toBeNull();
+});
+
+/**
+ * The parser the editor reads a document's dialect with throws on any text holding `fails`.
+ * That is a parser of its own (`dialect.ts`), so the renderer's two keep reading as ever:
+ * the reading view, the hidden-character banner and this test's server are unaffected, and
+ * the only parse left failing is the one the landing view of a current revision makes.
+ */
+function failTheDialectParse(): void {
+  const shared = Object.getPrototypeOf(documentParser) as { parse: MarkdownIt['parse'] };
+  const parse = shared.parse;
+  vi.spyOn(shared, 'parse').mockImplementation(function (this: MarkdownIt, source, env) {
+    if (this !== documentParser && this !== parser && source.includes('fails'))
+      throw new RangeError('Invalid <string> length');
+    return parse.call(this, source, env);
+  });
+}
+
+it('stands the Source view in for a document the Rich view cannot read, and says why', async () => {
+  failTheDialectParse();
+  const unreadable = first.replace('holds', 'fails');
+  server().revise(unreadable);
+  const { root } = await open();
+  const notice = await shown(() => root.querySelector('.rich-notice'));
+  expect(notice.textContent).toContain(
+    'The Rich view could not open: this document could not be read ' +
+      '(RangeError: Invalid <string> length)',
+  );
+  // The draft is the whole document, to write on in Source, and the page shows as ever.
+  expect(draft(root).value).toBe(unreadable);
+  expect(button(root, 'Source')!.getAttribute('aria-pressed')).toBe('true');
+  expect(rich(root)).toBeNull();
+  expect(meta(root)).toContain('revision 2');
+  expect(button(root, 'Save')).toBeDefined();
+});
+
+it('stands the Source view in when a draft being written stops being readable', async () => {
+  failTheDialectParse();
+  const unreadable = first.replace('holds', 'fails');
+  server();
+  const { root } = await open();
+  await shown(() => rich(root));
+  await type(root, unreadable);
+  button(root, 'Rich')!.click();
+  const notice = await shown(() => root.querySelector('.rich-notice'));
+  expect(notice.textContent).toContain(
+    'The Rich view could not show this draft: this document could not be read ' +
+      '(RangeError: Invalid <string> length)',
+  );
+  // The Rich view never takes a draft it has no reading of: a formula shown there as plain
+  // text would be saved as plain text.
+  expect(button(root, 'Source')!.getAttribute('aria-pressed')).toBe('true');
+  expect(root.querySelector('.rich-pane')?.hasAttribute('hidden')).toBe(true);
+  expect(draft(root).value).toBe(unreadable);
 });

@@ -262,18 +262,35 @@ def test_checkpoint_job_command_writes_one_private_job(tmp_path, capsys):
     assert workspace_mount(nested)["subPath"] == "sandbox"
 
 
-def printed_job_command(steps: Sequence[str], command: str, **values: str) -> list[str]:
+def printed_job_command(
+    steps: Sequence[str], command: str, *, left_out: Sequence[str] = (), **values: str
+) -> list[str]:
     """The arguments a shell makes of the ``sandbox-science-kubernetes`` line of a printed
     step list, once an operator has written ``values`` over its placeholders.
 
     The substitution is textual and the words are split afterwards, as a pasted line is:
     an empty value whose placeholder the line leaves bare disappears from the command.
+
+    ``left_out`` names the placeholders step 2 found nothing for and says to leave out,
+    option and all, which is what an operator does with one that cannot be quoted empty
+    (``--node`` takes a node name, and an empty one is refused rather than ignored). Each
+    must stand bare in the line, so that quoting it instead is caught, and a comment among
+    the steps must say to leave its option out, where the operator reads it.
     """
     (line,) = [step for step in steps if step.startswith(f"sandbox-science-kubernetes {command}")]
-    named = {word.strip("\"'") for word in line.split() if word.strip("\"'").isupper()}
-    assert named <= set(values), (
-        f"the printed {command} line also names {sorted(named - set(values))}"
-    )
+    words = line.split()
+    named = {word.strip("\"'") for word in words if word.strip("\"'").isupper()}
+    allowed = set(values) | set(left_out)
+    assert named <= allowed, f"the printed {command} line also names {sorted(named - allowed)}"
+    for name in left_out:
+        assert name in words, f"the printed {command} line does not leave {name} bare"
+        at = words.index(name)
+        option = words[at - 1]
+        assert option.startswith("--"), f"{name} is not the argument of an option"
+        said = [step for step in steps if step.startswith("#") and f"leave {option} out" in step]
+        assert said, f"no step says to leave {option} out when there is no {name}"
+        del words[at - 1 : at + 1]
+    line = " ".join(words)
     for name, value in values.items():
         line = line.replace(name, value)
     return shlex.split(line)[1:]
@@ -304,6 +321,42 @@ def test_the_printed_checkpoint_job_command_takes_a_workspace_at_the_claims_root
     ]
     assert kubernetes_cli.main(arguments) == 0
     assert "subPath" not in workspace_mount(json.loads((tmp_path / "job.json").read_text()))
+
+
+def test_the_printed_checkpoint_job_command_takes_a_claim_without_a_node(tmp_path):
+    """A workspace claim bound before its first consumer carries no selected-node annotation,
+    so step 2 prints no node and ``--apply`` passes none either. Unlike SUB_PATH the option
+    cannot be quoted empty: it is checked against a node name, and an empty one is refused.
+    So step 2 says to leave it out, and the Job must render without it: by step 3 the
+    environment is stopped and held, and an argument error would leave the operator there."""
+    from sandbox_science.launcher import toml
+
+    config = tmp_path / "bundle.toml"
+    config.write_text(toml.dumps(with_checkpoint()))
+    (tmp_path / "plan.json").write_text(a_plan().model_dump_json())
+    steps = operator(Kubectl({})).checkpoint_steps("crypto-main", "amd64", None)
+    # The command that prints it, beside the one for SUB_PATH, so step 2 can be followed:
+    # the node is an annotation of the claim, which `get pvc,pods -o wide` does not show.
+    printed = (
+        "get pvc CLAIM -o"
+        r" 'jsonpath={.metadata.annotations.volume\.kubernetes\.io/selected-node}'"
+    )
+    assert any(printed in step for step in steps)
+    arguments = printed_job_command(
+        steps,
+        "checkpoint-job",
+        left_out=("NODE",),
+        CONFIG=str(config),
+        CLAIM="workspace-a",
+        SUB_PATH="sandbox",
+    )
+    arguments = [
+        str(tmp_path / word) if word in ("plan.json", "job.json") else word for word in arguments
+    ]
+    assert kubernetes_cli.main(arguments) == 0
+    rendered = json.loads((tmp_path / "job.json").read_text())
+    assert "affinity" not in rendered["spec"]["template"]["spec"]
+    assert workspace_mount(rendered)["subPath"] == "sandbox"
 
 
 # The bundle
