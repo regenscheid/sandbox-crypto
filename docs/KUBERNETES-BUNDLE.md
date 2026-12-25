@@ -1569,6 +1569,17 @@ and the upload bucket's settings are its environment (`SS_CHECKPOINT_PLAN`,
 Pod with the Job's labels would get the same egress; the worker never sets
 `app.kubernetes.io` labels on sandboxes.
 
+Where a workspace is in its claim depends on the OpenShell release that made the sandbox.
+Until 0.1.12 it is the claim's root, with the `.openshell-initialized` file OpenShell writes
+once it has copied the image's files. From 0.1.13 on it is the claim's directory `sandbox`,
+which belongs to the sandbox user alone (mode 0700) and has no such file. A sandbox keeps its
+place for good, so a cluster can hold both. Checkpoint and restore Jobs mount what the
+sandbox's own container mounts: the commands read it from the `Sandbox` (`subPath` of that
+container's `workspace` mount), never from the volume, whose content is the
+sandbox's, and tell the worker's command with `--subdirectory`. A checkpoint of either place
+restores into a sandbox made by 0.1.13 or later. A checkpoint of a directory has no such file
+and does not restore at a claim's root: the Job fails, and the target stays held.
+
 One command does it all. The promotion runs on the operator's machine with the keeper key,
 so that machine's checkout needs the S3 SDK: `uv sync --extra s3` (or `--all-extras`); with
 keeper files given, the command asks the local `sandbox-science-worker` that will run the
@@ -1584,10 +1595,11 @@ AWS_PROFILE=checkpoint-keeper sandbox-science-kubernetes checkpoint --config pri
 
 With `--apply` it runs, with the operator's kubeconfig: the plan (`kubectl exec` into the
 pool's worker container), the claim and its node (`volume.kubernetes.io/selected-node`),
-refusing while any Pod mounts the claim; `kubectl create` of the Job; polling until it
-succeeds or fails; its log for the manifest; the worker's verification; then it prints the
-Job's log (`job <name>: …` lines, the manifest and any skipped files) and deletes the Job,
-whose finished Pod would otherwise hold the claim (a failed deletion is reported and the
+refusing while any Pod mounts the claim, and the workspace's place in it; `kubectl create` of
+the Job; polling until it succeeds or fails; its log for the manifest; the worker's
+verification; then it prints the Job's log (`job <name>: …` lines, the manifest and any
+skipped files) and deletes the Job, whose finished Pod would otherwise hold the claim (a
+failed deletion is reported and the
 run goes on; the Job's TTL removes it later); the promotion (locally, `sandbox-science-worker
 checkpoint promote`); the worker's second verification. The claim is found by its owning
 `Sandbox`, whose name OpenShell prefixes with its workspace (see [cleanup](#cleanup)).
@@ -1596,7 +1608,8 @@ that cleanup fails too, the error says so after the run's own error. Without the
 stops after the first verification and prints the two remaining commands. `--operator`
 names who runs it in the worker's records (by default `kubectl auth whoami` and the local
 account); `--context` picks the kubeconfig context. Step by step, `checkpoint-job --plan
-plan.json --claim CLAIM [--node NODE] --output job.json` renders one Job from a plan.
+plan.json --claim CLAIM [--node NODE] [--sub-path SUB_PATH] --output job.json` renders one Job
+from a plan; the printed steps show how to read `SUB_PATH`, which is empty for a claim's root.
 
 The operator needs the rights in [preparation, step 13](KUBERNETES-PREP.md#13-workspace-checkpoints-and-cleanup-qualification);
 the worker and every bundle Pod keep none. Creating a Job in the sandbox namespace amounts to
@@ -1645,18 +1658,21 @@ next use. A restore never writes into an existing environment, so it cannot over
    service-account token, no service links, no `fsGroup`, read-only root, no capabilities,
    `RuntimeDefault` seccomp, pinned to the volume's node), as the same `run_as_user` and
    `run_as_group` as the checkpoint Job, with the
-   checkpoint Jobs' labels so the same NetworkPolicy gives it DNS and the store only. An
-   OpenShell workspace volume's root belongs to root, with the sandbox Pod's `fsGroup` as
-   its group, group-writable and set-group-ID (mkfs made it for root; the kubelet's
+   checkpoint Jobs' labels so the same NetworkPolicy gives it DNS and the store only. A
+   workspace that is a directory of its claim belongs to the sandbox user, whom the Job runs
+   as; one that belongs to root is refused, since OpenShell did not make it. A claim's root
+   belongs to root, with the sandbox Pod's `fsGroup` as its group, group-writable and
+   set-group-ID (mkfs made it for root; the kubelet's
    `fsGroup` did the rest), and every file under it to the sandbox user: the Job writes
-   that root through its group, so `run_as_group` must be that `fsGroup`, and never
+   such a root through its group, so `run_as_group` must be that `fsGroup`, and never
    changes the root's owner, group or mode. It also accepts a root its user owns, and
    refuses any other owner, a root-owned root of another group or one without group
    write and the set-group-ID bit, so a wrong setting fails before anything is removed. It
    mounts the target's claim **read-write** and the **restore key**'s Secret, read-only on
    the kept bucket; it never sees the upload bucket. It refuses a volume that is neither
-   OpenShell's seed of a fresh workspace (the `.openshell-initialized` sentinel and no prefix
-   identity) nor its own restore's earlier attempt (a `.sandbox-science-restore` marker with
+   OpenShell's seed of a fresh workspace (no prefix identity and, at a claim's root, the
+   `.openshell-initialized` file) nor its own restore's earlier attempt (a
+   `.sandbox-science-restore` marker with
    the restore's ID, written first), unless the volume already holds exactly the plan's tree
    (an earlier attempt finished writing; it then only reports it). It then empties the
    volume (keeping a root `lost+found` another user owns, which the digest also leaves
@@ -1673,12 +1689,12 @@ next use. A restore never writes into an existing environment, so it cannot over
    executor adopts the restored prefix identity as the environment's baseline. A mismatch
    records the restore `failed`, which keeps the target held.
 
-OpenShell 0.1.12 creates every sandbox Pod with `fsGroup` set to the sandbox's group and
+OpenShell creates every sandbox Pod with `fsGroup` set to the sandbox's group and
 `fsGroupChangePolicy: OnRootMismatch`, so on each start the kubelet gives every file of the
 volume the group and group read and write (and every directory the set-group-ID bit) only
 when the root's group, group bits or set-group-ID bit are not what `fsGroup` makes them. The
-restore never changes the root, so the kubelet leaves the restored files as written: a file
-the sandbox made `600` stays `600`. OpenShell 0.1.12's driver configuration has no field for
+restore never changes the claim's root, so the kubelet leaves the restored files as written: a
+file the sandbox made `600` stays `600`. OpenShell's driver configuration has no field for
 the Pod's security context, so the policy is OpenShell's. The tree digest keeps the group
 bits: the worker compares it before the sandbox ever starts on the restored volume, so no
 later `fsGroup` pass can make a verified restore fail, and ignoring them would let a restore
@@ -1694,7 +1710,8 @@ sandbox-science-kubernetes restore --config private.toml --discard RESTORE_ID --
 ```
 
 With `--apply` it runs the plan (`kubectl exec` into the pool's worker container, under the
-worker's read-only key), finds the target's claim and node (refusing while a Pod mounts it),
+worker's read-only key), finds the target's claim, its node and the workspace's place in it
+(refusing while a Pod mounts the claim),
 checks first, before planning, that the `--restore-key` files can be read and that no Secret
 of the restore Secret's name exists (a server-side dry run of its create, which the API
 server refuses with AlreadyExists, so the operator needs no right to read Secrets; a

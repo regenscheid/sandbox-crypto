@@ -50,6 +50,7 @@ from sandbox_science.contracts.workspace_checkpoint import CheckpointPlan, Resto
 
 from . import checkpoint_jobs, checkpoint_remote, checkpoint_restore
 from .checkpoint_capture import capture_upload
+from .checkpoint_cli import SUBDIRECTORY
 from .checkpoint_records import DEFAULT_KEEP, EXPIRY_LEASE, CheckpointRecords
 from .checkpoint_s3 import load, parse
 from .checkpoint_transport import MAX_CHUNKS
@@ -76,6 +77,7 @@ def parser(command: argparse.ArgumentParser) -> None:
         "capture-upload", help="(the checkpoint Job) stream a mounted workspace to the store"
     )
     capture.add_argument("--workspace", type=Path, required=True)
+    capture.add_argument("--subdirectory", action="store_true", help=SUBDIRECTORY)
     capture.add_argument("--timeout", type=float, default=3600)
     verify = actions.add_parser("verify", help="read a checkpoint back in full and record it")
     verify.add_argument("--checkpoint-id", required=True)
@@ -129,6 +131,7 @@ def parser(command: argparse.ArgumentParser) -> None:
     restore.add_argument("--timeout", type=float, default=3600)
     write = actions.add_parser("restore-write", help="(the restore Job) write a checkpoint")
     write.add_argument("--workspace", type=Path, required=True)
+    write.add_argument("--subdirectory", action="store_true", help=SUBDIRECTORY)
     write.add_argument("--timeout", type=float, default=3600)
     attempt = actions.add_parser("restore-attempt", help="a new restore Job attempt's nonce")
     attempt.add_argument("--restore-id", required=True)
@@ -222,7 +225,12 @@ def _capture(args: argparse.Namespace) -> int:
         raise ValueError("the checkpoint's hold has expired; plan it again")
     storage = parse(_variable(STORAGE_VARIABLE))
     identity, receipt, written = capture_upload(
-        args.workspace, planned.source, storage, planned.capture, timeout=args.timeout
+        args.workspace,
+        planned.source,
+        storage,
+        planned.capture,
+        subdirectory=args.subdirectory,
+        timeout=args.timeout,
     )
     line = (
         f"checkpoint_manifest={identity} checkpoint_id={planned.checkpoint_id}"
@@ -244,7 +252,9 @@ def _restore_write(args: argparse.Namespace) -> int:
     nonce = _variable(ATTEMPT_VARIABLE)
     if re.fullmatch(r"[0-9a-f]{32}", nonce) is None:
         raise ValueError(f"{ATTEMPT_VARIABLE} is not an attempt's nonce")
-    tree, receipt = checkpoint_restore.write(args.workspace, planned, storage, timeout=args.timeout)
+    tree, receipt = checkpoint_restore.write(
+        args.workspace, planned, storage, subdirectory=args.subdirectory, timeout=args.timeout
+    )
     written = (
         "already_written=true"
         if receipt is None

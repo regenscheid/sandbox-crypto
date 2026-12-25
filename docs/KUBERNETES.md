@@ -293,11 +293,15 @@ are `cleanup`'s too (`--without-checkpoint`: a runtime volume holds only replace
 scratch and configuration).
 
 The seed init container mounts the claim at `/mnt/openshell-workspace`, leaving
-image `/sandbox` visible as the source. The [pinned seed algorithm (v0.1.3 source; not re-read for v0.1.7, v0.1.10 or v0.1.12)](https://github.com/NVIDIA/OpenShell/blob/e1f3c82caa3ed3b65de22889ae7ef32a774878ef/crates/openshell-sandbox/src/main.rs#L1669)
+image `/sandbox` visible as the source. The [seed algorithm (v0.1.14 source)](https://github.com/ai-openshell/openshell/blob/v0.1.14/crates/openshell-sandbox/src/main.rs#L1877)
 copies file bytes, preserves symlinks without following them, normalizes ownership
-permissions and fsyncs, then writes its initialized sentinel. It does not resume
-partial copies. The agent later mounts that claim over `/sandbox`; the real prefix
-there survives pod replacement, while the image's `/opt` compatibility symlink
+permissions and fsyncs. Since v0.1.13 it copies into `.sandbox.seeding` on the claim and
+renames that to `sandbox`, mode 0700, once the copy is whole; an interrupted copy starts over
+at the next start. The agent mounts that directory over `/sandbox`. A sandbox made by v0.1.12
+or earlier keeps its stored Pod template and with it the older way: its files are at the
+claim's root, with an `.openshell-initialized` file written last, and a partial copy is not
+resumed ([where checkpoints find them](KUBERNETES-BUNDLE.md#workspace-checkpoints)). Either
+way the real prefix survives pod replacement, while the image's `/opt` compatibility symlink
 still resolves into it.
 
 ## Storage lifecycle
@@ -342,7 +346,7 @@ is at least 70% full. Its private resumable cursor never grants
 retention authority; unknown or corrupt copies remain local. See
 [artifact maintenance](ARTIFACT-S3.md).
 Complete offline workspace checkpoints now capture native packages, journals,
-research files, initialization sentinel, modes and link topology with bounded
+research files, modes and link topology with bounded
 streaming. Trusted create/restore requires the original sandbox to be Stopped and
 an operator-declared exclusive offline mount. Receipts bind the original image,
 placement, prefix identity and package fingerprint. Restore publishes a verified

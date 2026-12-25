@@ -26,7 +26,9 @@ unknown or mismatched sandbox is refused. No active/paused operation identity or
 package recovery hold is removed by archival or restoration.
 
 The complete tree includes installed native packages, research data, journals,
-prefix identity and the `.openshell-initialized` sentinel. Preserve file and
+prefix identity and, where the workspace is its claim's root, the
+`.openshell-initialized` sentinel (amended 2026-12-25: OpenShell 0.1.13 and later keep a new
+workspace in a directory of its claim, without one). Preserve file and
 directory modes, symlink text without following it, and existing hardlink topology.
 Do not follow filesystem links out of the tree. Leave sockets, FIFOs and devices out
 and list them in the receipt (amended 2026-10-28, C4), never claiming they were captured,

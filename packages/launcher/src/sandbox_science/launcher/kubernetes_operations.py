@@ -47,6 +47,11 @@ OPENSHELL_SEPARATOR = "--"
 ``workspace-<workspace>--<sandbox>``). The worker's sandbox names never contain it
 (``worker.environments.OPENSHELL_SEPARATOR``; a test compares them, the launcher never
 imports the worker), so the sandbox is what follows its last occurrence."""
+SANDBOX_KIND = "sandboxes.agents.x-k8s.io"
+SUB_PATH = (
+    'jsonpath={.spec.podTemplate.spec.containers[*].volumeMounts[?(@.name=="workspace")].subPath}'
+)
+"""``Operator.sub_path_of`` as ``kubectl get`` prints it, for the steps run by hand."""
 WORKER_SETTINGS = f"{PRIVATE}/worker.toml"
 _MANIFEST = re.compile(r"^checkpoint_manifest=([0-9a-f]{64})\b", re.MULTILINE)
 _TREE = re.compile(r"^restore_tree=([0-9a-f]{64}) restore_attempt=([0-9a-f]{32})\b", re.MULTILINE)
@@ -199,12 +204,15 @@ class Operator:
                 )
             )
             + " > plan.json",
-            "# 2. Find the sandbox's claim and its node; nothing may mount it now.",
+            "# 2. Find the sandbox's claim (workspace-SANDBOX) and its node; nothing may mount"
+            " it now. Then the claim's directory the sandbox mounts (SUB_PATH), empty for its"
+            " root.",
             line([*self.kubectl, "-n", sandbox_ns, "get", "pvc,pods", "-o", "wide"]),
+            line([*self.kubectl, "-n", sandbox_ns, "get", SANDBOX_KIND, "SANDBOX", "-o", SUB_PATH]),
             "# 3. Render the Job (it mounts the claim read-only and the Secret "
             f"{checkpoint.upload_secret}) and create it.",
             "sandbox-science-kubernetes checkpoint-job --config CONFIG --plan plan.json "
-            "--claim CLAIM --node NODE --output job.json",
+            "--claim CLAIM --node NODE --sub-path SUB_PATH --output job.json",
             line([*self.kubectl, "create", "-f", "job.json", "-o", "name"]),
             "# 4. Wait for it and read the manifest's SHA-256 from its log.",
             line(
@@ -275,6 +283,27 @@ class Operator:
         node = _annotations(found[0]).get(SELECTED_NODE)
         return claim, node
 
+    def sub_path_of(self, sandbox: str) -> str | None:
+        """The directory of its claim that ``sandbox`` mounts as its workspace, or None for
+        the claim's root. OpenShell 0.1.13 and later make a directory; a sandbox made by an
+        earlier release keeps its claim's root for good. Read from the ``Sandbox``, not from
+        the volume, whose content is the sandbox's."""
+        mounts = [
+            mount
+            for item in self.get(SANDBOX_KIND)
+            if worker_sandbox(_name(item)) == sandbox
+            for container in _items(_pod_spec(item).get("containers"))
+            for mount in _items(container.get("volumeMounts"))
+            if mount.get("name") == "workspace"
+        ]
+        if len(mounts) != 1:
+            raise OperationError(
+                f"expected one Sandbox object of sandbox {sandbox} that mounts its workspace,"
+                f" found {len(mounts)}"
+            )
+        path = mounts[0].get("subPath")
+        return str(path) if path else None
+
     def run_checkpoint(
         self,
         environment: str,
@@ -307,7 +336,8 @@ class Operator:
         claim = ""
         try:
             claim, node = self.claim_of(plan.source.sandbox)
-            job = checkpoint_job(self.config, plan, claim, node)
+            sub_path = self.sub_path_of(plan.source.sandbox)
+            job = checkpoint_job(self.config, plan, claim, node, sub_path)
             created = self.run(
                 [*self.kubectl, "create", "-f", "-", "-o", "name"], json.dumps(job).encode()
             )
@@ -450,8 +480,11 @@ class Operator:
             "# 1. The worker reads the kept checkpoint back in full, creates the target"
             " environment and holds it stopped (no expiry); prints the plan.",
             line(self._restore_plan(manifest, target)) + " > restore.json",
-            "# 2. Find the new sandbox's claim and its node; nothing may mount it now.",
+            "# 2. Find the new sandbox's claim (workspace-SANDBOX) and its node; nothing may"
+            " mount it now. Then the claim's directory the sandbox mounts (SUB_PATH), empty for"
+            " its root.",
             line([*self.kubectl, "-n", sandbox_ns, "get", "pvc,pods", "-o", "wide"]),
+            line([*self.kubectl, "-n", sandbox_ns, "get", SANDBOX_KIND, "SANDBOX", "-o", SUB_PATH]),
             "# 3. A new attempt for the Job; render the Job (it mounts the claim read-write"
             " and the restore Secret), create the Secret for it, create the Job, journal it.",
             line(
@@ -460,7 +493,7 @@ class Operator:
                 )
             ),
             "sandbox-science-kubernetes restore-job --config CONFIG --plan restore.json "
-            "--claim CLAIM --node NODE --attempt ATTEMPT --output job.json",
+            "--claim CLAIM --node NODE --sub-path SUB_PATH --attempt ATTEMPT --output job.json",
             line(
                 self._create_secret(
                     checkpoint.restore_secret or "RESTORE_SECRET", Path("RESTORE_KEY_DIR")
@@ -561,6 +594,7 @@ class Operator:
         made = False
         try:
             claim, node = self.claim_of(plan.target.sandbox)
+            sub_path = self.sub_path_of(plan.target.sandbox)
             raw = self.run(
                 self.exec_worker(
                     "restore-attempt", "--restore-id", plan.restore_id, "--by", self.actor
@@ -571,7 +605,7 @@ class Operator:
             if found is None:
                 raise OperationError("the worker gave no attempt for the Job")
             attempt = found[1]
-            job = restore_job(self.config, plan, claim, node, attempt)
+            job = restore_job(self.config, plan, claim, node, attempt, sub_path)
             if key is not None:
                 self._create_restore_secret(secret, key)
                 made = True
@@ -730,7 +764,7 @@ class Operator:
             self.get("pv", namespaced=False),
             self.get("pvc"),
             self.get("pods"),
-            self.get("sandboxes.agents.x-k8s.io"),
+            self.get(SANDBOX_KIND),
             self.inventory(),
             self.sandbox_namespace,
             datetime.now(UTC),
@@ -1133,6 +1167,11 @@ def _sandbox_owner(item: dict[str, object]) -> str | None:
 
 def _items(value: object) -> list[dict[str, object]]:
     return [_dict(item) for item in cast(list[object], value)] if isinstance(value, list) else []
+
+
+def _pod_spec(sandbox: dict[str, object]) -> dict[str, object]:
+    """The spec of the Pod a ``Sandbox`` stores."""
+    return _dict(_dict(_dict(sandbox.get("spec")).get("podTemplate")).get("spec"))
 
 
 def _job_claims(job: dict[str, object]) -> set[str]:

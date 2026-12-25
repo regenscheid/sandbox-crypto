@@ -375,7 +375,7 @@ FS_GROUP_ROOT = 0o2070
 write and search for the Pod's group."""
 
 
-def check_root(info: os.stat_result, uid: int, gid: int) -> None:
+def check_root(info: os.stat_result, uid: int, gid: int, *, subdirectory: bool = False) -> None:
     """Refuse a target root the restore Job, running as ``uid``/``gid`` with no
     capabilities, does not own and cannot write through its group.
 
@@ -385,11 +385,17 @@ def check_root(info: os.stat_result, uid: int, gid: int) -> None:
     through its group, so it needs ``run_as_group`` to be that group and never changes the
     root's owner, group or mode. A root the Job's user owns is written as its owner. Any
     other owner, or a root-owned root of another group or without group write, is refused
-    before anything is removed."""
+    before anything is removed.
+
+    A workspace that is a ``subdirectory`` of its claim belongs to the sandbox user, who
+    alone may enter it. One that belongs to root is not OpenShell's: the kubelet makes a
+    ``subPath`` that is missing."""
     if not stat.S_ISDIR(info.st_mode):
         raise ValueError("the target volume's root is not a directory")
     if info.st_uid == uid:
         return
+    if subdirectory and info.st_uid == 0:
+        raise ValueError("the target workspace belongs to root: OpenShell did not make it")
     if info.st_uid != 0:
         raise ValueError(
             f"the target volume belongs to uid {info.st_uid} and this Job runs as uid"
@@ -413,17 +419,20 @@ def write(
     restore: RestorePlan,
     storage: Storage,
     *,
+    subdirectory: bool = False,
     timeout: float = 3600,
     clock: Clock = SYSTEM_CLOCK,
 ) -> tuple[str, CheckpointReceipt | None]:
     """Empty the target volume and write the checkpoint into it; the tree digest of what
     is then on the volume, and the receipt. Refuses a volume that is neither OpenShell's
-    seed of a fresh workspace (its sentinel, no prefix identity) nor this restore's own
-    earlier attempt (its marker), unless it already holds exactly the plan's tree (an
-    earlier attempt finished writing): then it only reports it, with no receipt. Refuses
-    a root the Job can neither write as its owner nor through its group (``check_root``);
-    the root's own owner, group and mode are never changed."""
-    check_root(os.stat(root, follow_symlinks=False), os.getuid(), os.getgid())
+    seed of a fresh workspace (its sentinel at a claim's root, no prefix identity) nor this
+    restore's own earlier attempt (its marker), unless it already holds exactly the plan's
+    tree (an earlier attempt finished writing): then it only reports it, with no receipt.
+    Refuses a root the Job can neither write as its owner nor through its group
+    (``check_root``); the root's own owner, group and mode are never changed."""
+    check_root(
+        os.stat(root, follow_symlinks=False), os.getuid(), os.getgid(), subdirectory=subdirectory
+    )
     marker = root / MARKER
     if marker.is_symlink() or (marker.exists() and _read_marker(marker) != restore.restore_id):
         raise ValueError("the target volume carries another restore's marker")
@@ -434,14 +443,14 @@ def write(
             raise ValueError(
                 "the target volume is not a fresh workspace: its prefix has an identity"
             )
-        if not os.path.lexists(root / SEED_SENTINEL):
+        if not subdirectory and not os.path.lexists(root / SEED_SENTINEL):
             raise ValueError("the target volume is not an initialized workspace")
         install(marker, restore.restore_id.encode() + b"\n")
     clear(root, keep=frozenset({MARKER}))
     receipt = checkpoint_remote.extract(
         storage, restore.manifest_sha256, restore.source, root, timeout=timeout, clock=clock
     )
-    check_prefix(root, restore.source)
+    check_prefix(root, restore.source, subdirectory=subdirectory)
     sync(root)
     tree = describe(root, exclude=frozenset({MARKER}))
     marker.unlink()

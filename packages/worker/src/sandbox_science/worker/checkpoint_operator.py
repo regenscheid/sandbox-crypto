@@ -145,9 +145,11 @@ def retained_source(
     )
 
 
-def check_prefix(root: Path, source: CheckpointSource) -> None:
-    sentinel = read(root / ".openshell-initialized", 128)
-    if sentinel != b"initialized\n":
+def check_prefix(root: Path, source: CheckpointSource, *, subdirectory: bool = False) -> None:
+    """Refuse a tree that is not ``source``'s workspace, whole. At a claim's root OpenShell
+    writes a sentinel once it has copied the image's files. A ``subdirectory`` of the claim,
+    which OpenShell 0.1.13 and later make instead, has none: it is moved into place whole."""
+    if not subdirectory and read(root / ".openshell-initialized", 128) != b"initialized\n":
         raise ValueError("checkpoint workspace initialization sentinel is missing or invalid")
     if source.require_workspace_prefix:
         prefix = root / ".sandbox-science-prefix"
@@ -229,6 +231,8 @@ async def operate(
     directory: Path,
     workspace: Path | None,
     exclusive: bool,
+    *,
+    subdirectory: bool = False,
 ) -> CheckpointReceipt:
     """The operator owns mount exclusivity; this command owns only its new output files."""
     with StateLock(settings.state_dir):
@@ -268,14 +272,14 @@ async def operate(
         stage = journal / "tree"
         try:
             if action == "create":
-                check_prefix(root, source)
+                check_prefix(root, source, subdirectory=subdirectory)
                 skipped: list[SkippedEntry] = []
                 with (directory / "archive.bin").open("xb") as handle:
                     os.chmod(directory / "archive.bin", 0o600)
                     summary = encode(root, source, handle, skipped=skipped)
                     handle.flush()
                     os.fsync(handle.fileno())
-                check_prefix(root, source)
+                check_prefix(root, source, subdirectory=subdirectory)
                 expected = CheckpointReceipt(
                     source=source,
                     created_at=datetime.now(UTC),
@@ -295,7 +299,7 @@ async def operate(
                 stage.mkdir(mode=0o700)
                 with (directory / "archive.bin").open("rb") as handle:
                     _matches(decode(handle, source, stage), expected)
-                check_prefix(stage, source)
+                check_prefix(stage, source, subdirectory=subdirectory)
             if retained_source(settings, environment, architecture) != source:
                 raise ValueError("checkpoint retained binding changed during the operation")
             receipt_bytes = expected.model_dump_json().encode()

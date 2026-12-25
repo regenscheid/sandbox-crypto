@@ -33,6 +33,8 @@ from .kubernetes_checkpoint import checkpoint_job, restore_job
 from .kubernetes_config import BundleConfig, BundleError, load, skipped_checks
 from .kubernetes_operations import OperationError, Operator, report, run_command, whoami
 
+SUB_PATH = "the claim's directory the sandbox mounts (its volumeMounts.subPath), if it names one"
+
 
 def write_bundle(path: Path, content: bytes) -> None:
     """Atomically expose a new private file; never replace an existing destination."""
@@ -91,6 +93,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     job.add_argument("--plan", type=Path, required=True, help="the worker's checkpoint plan")
     job.add_argument("--claim", required=True, help="the sandbox's workspace claim")
     job.add_argument("--node", help="the volume's node (volume.kubernetes.io/selected-node)")
+    job.add_argument("--sub-path", help=SUB_PATH)
     job.add_argument("--output", type=Path, required=True)
     checkpoint = commands.add_parser(
         "checkpoint", help="checkpoint one environment's workspace (prints unless --apply)"
@@ -106,6 +109,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     restore_render.add_argument("--plan", type=Path, required=True, help="the worker's plan")
     restore_render.add_argument("--claim", required=True, help="the target's workspace claim")
     restore_render.add_argument("--node", help="the volume's node")
+    restore_render.add_argument("--sub-path", help=SUB_PATH)
     restore_render.add_argument("--attempt", required=True, help="the worker's attempt nonce")
     restore_render.add_argument("--output", type=Path, required=True)
     for command in (checkpoint, cleanup, restore):
@@ -180,11 +184,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             try:
                 if args.command == "checkpoint-job":
                     plan = CheckpointPlan.model_validate_json(args.plan.read_bytes())
-                    rendered = checkpoint_job(load(args.config), plan, args.claim, args.node)
+                    rendered = checkpoint_job(
+                        load(args.config), plan, args.claim, args.node, args.sub_path
+                    )
                 else:
                     restoring = RestorePlan.model_validate_json(args.plan.read_bytes())
                     rendered = restore_job(
-                        load(args.config), restoring, args.claim, args.node, args.attempt
+                        load(args.config),
+                        restoring,
+                        args.claim,
+                        args.node,
+                        args.attempt,
+                        args.sub_path,
                     )
             except (ValidationError, ValueError) as exc:
                 print(f"error: {exc}", file=sys.stderr)

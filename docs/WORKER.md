@@ -1057,8 +1057,11 @@ tree. Sockets, FIFOs and devices are left out and listed in the receipt (at most
 a `lost+found` directory at the root that another user owns (the filesystem's, kind
 `other`), which a restore also leaves in place; a regular file the reader cannot open fails
 the capture, naming it. Restores never set set-user-ID or set-group-ID bits on a file; a directory keeps its set-group-ID bit, which only passes its group on to new entries. Ownership becomes the invoking operator's;
-timestamps, extended attributes and ACLs are outside this format. The initialized
-workspace sentinel and required native prefix marker must match the retained state.
+timestamps, extended attributes and ACLs are outside this format. The required native
+prefix marker must match the retained state, and a workspace at its claim's root must have
+OpenShell's initialized sentinel. A sandbox made by OpenShell 0.1.13 or later has its
+workspace in the claim's directory `sandbox`, without a sentinel: name that directory as the
+`--workspace` of `create`, and give both `create` and `restore` `--subdirectory`.
 Source metadata is checked during reads and again after the whole capture.
 
 Restore requires a destination that does not yet exist and an adjacent new
@@ -1161,7 +1164,7 @@ the worker's part in its container, beside the serving worker, with
 | Command | Where | What |
 | --- | --- | --- |
 | `plan --environment E --architecture A --by WHO` | worker container | Holds the environment, suspends it through the worker's own API if it runs (`POST /v1/environments/{id}/suspend` with the pool token; the TLS peer must present exactly the worker's certificate), confirms OpenShell says `Stopped`, prints the plan JSON |
-| `capture-upload --workspace DIR` | the Job | Streams the tree into the upload bucket from `SS_CHECKPOINT_PLAN` and `SS_CHECKPOINT_STORAGE`; prints and writes to `/dev/termination-log` `checkpoint_manifest=<sha256>` |
+| `capture-upload --workspace DIR [--subdirectory]` | the Job | Streams the tree into the upload bucket from `SS_CHECKPOINT_PLAN` and `SS_CHECKPOINT_STORAGE`; prints and writes to `/dev/termination-log` `checkpoint_manifest=<sha256>`. `--subdirectory`, here and for `restore-write`: the workspace is [a directory of its claim](KUBERNETES-BUNDLE.md#workspace-checkpoints), not its root |
 | `verify --checkpoint-id ID --manifest H --storage F --stage upload\|kept --by WHO` | worker container | Reads every byte back against the plan's binding and records `verified` (upload) or `kept`; prints the workspace's prune candidates |
 | `promote --from F --to F --manifest H` | operator's machine | Copies a checkpoint into the kept bucket inside the store, chunks first, manifest last; never overwrites a kept object that reads back exactly, and copies only the version it hashed (`CopySourceIfMatch`), then hashes the copy |
 | `delete-objects --storage F --manifest H [--chunks-file F]` | operator's machine | Removes the chunks no other manifest in the bucket names, then the manifest last; with the worker's recorded list it finishes even once the manifest is gone |
@@ -1172,7 +1175,7 @@ the worker's part in its container, beside the serving worker, with
 | `release-hold --checkpoint-id ID --reason R --by WHO` | worker container | Lifts a hold early, recording who and why |
 | `restore-plan --manifest H --target ENV --storage F --by WHO` (or `--resume ID`) | worker container | Reads the kept checkpoint back in full and computes its tree digest, creates the target environment (new, or recorded deleted) through its own API, records the restore, which holds the sandbox stopped with no expiry, suspends it and checks nothing has run in it (an execution that ended failed or cancelled without reaching an executor, such as one the held target refused, does not count); prints the restore plan. `--resume` prints an unfinished restore's plan again |
 | `restore-attempt --restore-id ID --by WHO` | worker container | A new Job attempt's nonce; only the latest attempt, with no failure after it, is verified |
-| `restore-write --workspace DIR` | the restore Job | Empties the target volume (OpenShell's seed, or this restore's earlier attempt) and writes the checkpoint from the kept bucket (`SS_RESTORE_PLAN`, `SS_RESTORE_ATTEMPT`, `SS_CHECKPOINT_STORAGE`), checking every chunk, never setting set-user-ID or set-group-ID bits on a file, and never changing the volume root's owner, group or mode; a volume already holding the plan's tree is only reported. Refuses a root it can write neither as its owner nor through its group (a root-owned root must have the Job's group, group write and the set-group-ID bit, as the sandbox Pod's fsGroup makes it). Prints `restore_tree=<sha256> restore_attempt=<nonce>` |
+| `restore-write --workspace DIR [--subdirectory]` | the restore Job | Empties the target volume (OpenShell's seed, or this restore's earlier attempt) and writes the checkpoint from the kept bucket (`SS_RESTORE_PLAN`, `SS_RESTORE_ATTEMPT`, `SS_CHECKPOINT_STORAGE`), checking every chunk, never setting set-user-ID or set-group-ID bits on a file, and never changing the volume root's owner, group or mode; a volume already holding the plan's tree is only reported. Refuses a root it can write neither as its owner nor through its group (a root-owned root must have the Job's group, group write and the set-group-ID bit, as the sandbox Pod's fsGroup makes it), and a directory of the claim that belongs to root. Prints `restore_tree=<sha256> restore_attempt=<nonce>` |
 | `restore-verify --restore-id ID --attempt N --tree H --by WHO` | worker container | Accepts only the current attempt, once its Job is journaled (`restore-record --phase job` naming the attempt); compares the Job's digest with its own and that the target is still the fresh, stopped sandbox; records `restored` (the sandbox may start) or `failed` (it stays held, the attempt void) |
 | `restore-record --restore-id ID --phase job\|failed --detail JSON --by WHO` | worker container | Journals a restore Job, or a failure outside the worker's checks (the target stays held) |
 | `restore-discard --restore-id ID --reason R --by WHO` | worker container | Ends an unfinished restore, deleting its target environment through its own API only if the environment is still bound to the sandbox the restore created |

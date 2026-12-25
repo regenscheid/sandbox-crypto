@@ -45,6 +45,7 @@ from sandbox_science.launcher.kubernetes_site import plan as site_plan
 from sandbox_science.launcher.kubernetes_site_config import load as load_site
 from sandbox_science.worker import checkpoint_jobs_cli, environments
 from sandbox_science.worker.checkpoint_s3 import Storage, parse
+from sandbox_science.worker.cli import main as worker_main
 
 from .test_kubernetes_bundle import values
 from .test_kubernetes_site import site_file, site_values
@@ -218,6 +219,29 @@ def test_the_job_refuses_unsafe_inputs(claim, node, plan):
         checkpoint_job(configured(), plan, claim, node)
 
 
+def workspace_mount(rendered: dict[str, Any]) -> dict[str, Any]:
+    (container,) = rendered["spec"]["template"]["spec"]["containers"]
+    (mount,) = [m for m in container["volumeMounts"] if m["name"] == "workspace"]
+    return mount
+
+
+def test_the_job_mounts_the_directory_of_the_claim_its_sandbox_mounts(monkeypatch, capsys):
+    """OpenShell 0.1.13 and later keep a workspace in a directory of its claim; a sandbox
+    made before keeps the claim's root. The worker's command is told which."""
+    monkeypatch.delenv(PLAN_VARIABLE, raising=False)
+    root = job()
+    assert "subPath" not in workspace_mount(root)
+    config = configured()
+    nested = checkpoint_job(config, a_plan(), "workspace-ss-0123", "node-a", "sandbox")
+    nested = json.loads(json.dumps(nested))
+    assert workspace_mount(nested) == {**workspace_mount(root), "subPath": "sandbox"}
+    for rendered, told in ((root, False), (nested, True)):
+        command = rendered["spec"]["template"]["spec"]["containers"][0]["command"]
+        assert ("--subdirectory" in command) is told
+        assert worker_main(command[1:]) == 1  # the worker knows every option of it
+        assert PLAN_VARIABLE in capsys.readouterr().err
+
+
 def test_checkpoint_job_command_writes_one_private_job(tmp_path, capsys):
     config = tmp_path / "bundle.toml"
     from sandbox_science.launcher import toml
@@ -230,6 +254,11 @@ def test_checkpoint_job_command_writes_one_private_job(tmp_path, capsys):
     assert json.loads(output.read_text())["kind"] == "Job"
     assert output.stat().st_mode & 0o077 == 0
     assert kubernetes_cli.main([*arguments, "--claim", "workspace-a", "--output", str(output)]) == 1
+    assert "subPath" not in workspace_mount(json.loads(output.read_text()))
+    arguments += ["--claim", "workspace-a", "--output", str(tmp_path / "nested.json")]
+    assert kubernetes_cli.main([*arguments, "--sub-path", "sandbox"]) == 0
+    nested = json.loads((tmp_path / "nested.json").read_text())
+    assert workspace_mount(nested)["subPath"] == "sandbox"
 
 
 # The bundle
@@ -435,6 +464,21 @@ def pod(claim: str) -> dict[str, Any]:
     }
 
 
+def sandbox_object(name: str, sub_path: str | None = None) -> dict[str, Any]:
+    """OpenShell's ``Sandbox``, whose agent container mounts the claim's root (until 0.1.12)
+    or a directory of it (since)."""
+    mount = {"name": "workspace", "mountPath": "/sandbox"}
+    if sub_path is not None:
+        mount["subPath"] = sub_path
+    seed = {"name": "workspace", "mountPath": "/mnt/openshell-workspace"}
+    runtime = {"name": "openshell-runtime", "mountPath": "/opt/openshell", "subPath": "bin"}
+    pod_spec = {
+        "initContainers": [{"name": "workspace-init", "volumeMounts": [seed]}],
+        "containers": [{"name": "agent", "volumeMounts": [runtime, mount]}],
+    }
+    return {"metadata": {"name": name}, "spec": {"podTemplate": {"spec": pod_spec}}}
+
+
 def operator(kubectl: Kubectl) -> Operator:
     return Operator(
         configured(), "test-operator", run=kubectl, sleep=lambda _s: None, out=lambda _l: None
@@ -460,6 +504,7 @@ def test_one_checkpoint_command_plans_creates_waits_and_has_the_worker_verify():
                 }
             ),
             "get pods": listing(pod("someone-else")),
+            "get sandboxes": listing(sandbox_object("default--ss-0123456789abcdef")),
             "create -f -": b"job.batch/research-checkpoint-x1\n",
             "get job research-checkpoint-x1": json.dumps({"status": {"succeeded": 1}}).encode(),
             "logs job/research-checkpoint-x1": f"checkpoint_manifest={MANIFEST} id=x\n".encode(),
@@ -515,6 +560,7 @@ def test_a_failed_checkpoint_lifts_its_hold(failure):
             "checkpoint plan": a_plan().model_dump_json().encode(),
             "get pvc": listing(pvc(claim, "ss-0123456789abcdef", "pv-1")),
             "get pods": listing(pod(claim if failure == "mounted" else "other")),
+            "get sandboxes": listing(sandbox_object("default--ss-0123456789abcdef")),
             "create -f -": b"job.batch/research-checkpoint-x1\n",
             "get job": json.dumps(
                 {"status": {"failed": 1} if failure == "job-failed" else {"succeeded": 1}}
@@ -544,6 +590,7 @@ def test_a_failed_cleanup_after_a_failed_checkpoint_reports_both_errors():
             "checkpoint plan": a_plan().model_dump_json().encode(),
             "get pvc": listing(pvc(claim, "ss-0123456789abcdef", "pv-1")),
             "get pods": listing(),
+            "get sandboxes": listing(sandbox_object("default--ss-0123456789abcdef")),
             "create -f -": b"job.batch/research-checkpoint-x1\n",
             "get job": json.dumps({"status": {"failed": 1}}).encode(),
             "logs job/": b"error: unreadable file 'research/secret'\n",
@@ -614,6 +661,9 @@ def test_without_apply_the_checkpoint_steps_are_printed(tmp_path, capsys, monkey
     assert "checkpoint plan --environment crypto-main" in printed
     assert "research-checkpoint-upload" in printed  # the Secret it references
     assert "--stage kept" in printed
+    # The operator reads where the sandbox's workspace is in its claim, and passes it on.
+    assert "get sandboxes.agents.x-k8s.io SANDBOX -o 'jsonpath={.spec.podTemplate" in printed
+    assert "--claim CLAIM --node NODE --sub-path SUB_PATH" in printed
 
 
 def environment(
@@ -1091,6 +1141,32 @@ def test_the_checkpoint_command_finds_the_claim_by_its_openshell_owner():
         operator(kubectl).claim_of(SANDBOX)
 
 
+@pytest.mark.parametrize("sub_path", [None, "sandbox"])
+def test_the_checkpoint_command_mounts_the_claim_as_the_sandbox_does(sub_path):
+    """Sandboxes made before and after OpenShell 0.1.13 live side by side in one cluster."""
+    sandboxes = listing(
+        sandbox_object("default--ss-another", None if sub_path else "sandbox"),
+        sandbox_object(f"default--{SANDBOX}", sub_path),
+    )
+    kubectl, _, _ = checkpoint_run(**{"get sandboxes": sandboxes})
+    created = json.loads(next(stdin for c, stdin in kubectl.commands if "create" in c and stdin))
+    assert workspace_mount(created).get("subPath") == sub_path
+
+
+def test_no_job_is_made_for_a_sandbox_whose_workspace_mount_is_unknown():
+    unmounted = sandbox_object(f"default--{SANDBOX}")
+    unmounted["spec"]["podTemplate"]["spec"]["containers"][0]["volumeMounts"].pop()
+    twice = [sandbox_object(f"{workspace}--{SANDBOX}") for workspace in ("default", "other")]
+    for sandboxes, found in (
+        ([], 0),
+        ([sandbox_object(f"default--x{SANDBOX}")], 0),
+        ([unmounted], 0),
+        (twice, 2),
+    ):
+        with pytest.raises(OperationError, match=f"mounts its workspace, found {found}"):
+            checkpoint_run(**{"get sandboxes": listing(*sandboxes)})
+
+
 # Retiring a deleted environment's last checkpoints (finding 2)
 
 
@@ -1289,6 +1365,7 @@ def checkpoint_run(**answers: bytes | Exception) -> tuple[Kubectl, list[str], st
             "checkpoint plan": a_plan().model_dump_json().encode(),
             "get pvc": listing(pvc(claim, f"default--{SANDBOX}", "pv-1")),
             "get pods": listing(),
+            "get sandboxes": listing(sandbox_object(f"default--{SANDBOX}")),
             "create -f -": b"job.batch/research-checkpoint-x1\n",
             "get job": json.dumps({"status": {"succeeded": 1}}).encode(),
             "logs job/": f'checkpoint_manifest={MANIFEST} skipped=1\nskipped fifo "p"\n'.encode(),
