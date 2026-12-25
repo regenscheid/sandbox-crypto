@@ -111,6 +111,7 @@
           {:else if current(item) && !item.decision && item.renewable && ['tokens', 'turns', 'elapsed_seconds', 'cost', 'loop', 'retained_bytes'].includes(item.resource) && ['paused', 'blocked'].includes(item.work_state)}
             <button
               class="subtle"
+              aria-expanded={selected === item.request_id}
               onclick={() => (selected = selected === item.request_id ? null : item.request_id)}
               >Review resource allowance</button
             >

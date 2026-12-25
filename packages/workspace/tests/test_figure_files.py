@@ -10,7 +10,6 @@ Files are published through the inventory's public methods, as the harness does.
 from __future__ import annotations
 
 import struct
-import time
 import zlib
 from pathlib import Path
 from typing import Any
@@ -21,6 +20,7 @@ import pytest
 from sandbox_science.orchestrator.artifacts import ArtifactInventory
 from sandbox_science.orchestrator.documents import DocumentStore, store_path
 from sandbox_science.orchestrator.projects import ProjectStore
+from sandbox_science.testing import assert_linear
 from sandbox_science.workspace.app import create_app
 from sandbox_science.workspace.preview import (
     MAX_IMAGE_PIXELS,
@@ -217,17 +217,16 @@ def test_the_svg_check_is_linear_on_hostile_prologs() -> None:
     """Review of #492, H1: thousands of comments, unclosed ones and long doctypes are
     checked in a time that grows with their length only."""
     hostile = [
-        "<!---->" * 200_000 + "<svg/>",
-        "<!--" * 200_000,
-        "<!-- -" * 200_000 + "<svg/>",
-        "<?xml" + " " * 1_000_000,
-        "<!DOCTYPE svg" + " a" * 500_000,
-        " " * 2_000_000 + "<svg/>",
+        ("", "<!---->", "<svg/>", True),
+        ("", "<!--", "", False),
+        ("", "<!-- -", "<svg/>", False),
+        ("<?xml", " ", "", False),
+        ("<!DOCTYPE svg", " a", "", False),
+        ("", " ", "<svg/>", True),
     ]
-    start = time.monotonic()
-    found = [svg_begins(text) for text in hostile]
-    assert time.monotonic() - start < 2.0
-    assert found == [True, False, False, False, False, True]
+    for opening, unit, closing, begins in hostile:
+        assert svg_begins(opening + unit * 200_000 + closing) is begins
+        assert_linear(svg_begins, unit, opening, closing, size=1_400_000)
     assert text_problem("image/svg+xml", ("<!---->" * 200_000 + "<svg/>").encode()) is None
 
 

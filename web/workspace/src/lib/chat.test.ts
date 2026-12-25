@@ -103,7 +103,7 @@ function server() {
       };
     },
   };
-  return { state, asked, feed: new ChatFeed(reads) };
+  return { state, asked, reads, feed: new ChatFeed(reads) };
 }
 
 describe("a session's chat, polled", () => {
@@ -387,6 +387,214 @@ describe("a session's chat, polled", () => {
     state.events.set('r2', [event(1, 'started')]);
     const view = await feed.read();
     expect(view.runs.at(-1)).toMatchObject({ run: 'r2', events: [event(1, 'started')] });
+  });
+});
+
+describe('the earlier runs of a conversation', () => {
+  const runName = (number: number) => `r${String(number).padStart(2, '0')}`;
+  const names = (from: number, to: number) =>
+    Array.from({ length: to - from + 1 }, (_, index) => runName(from + index));
+
+  /** A session of `count` answered runs, one message each. */
+  function session(count: number) {
+    const made = server();
+    for (let number = 1; number <= count; number++) {
+      const run = runName(number);
+      made.state.messages.push(message(number, 'delivered', run));
+      made.state.events.set(run, [
+        event(1, 'started'),
+        event(2, 'user', { message_id: `m${number}` }),
+        event(3, 'stopped', { stopped: 'answered' }),
+      ]);
+      made.state.runState.set(run, 'ended');
+    }
+    return made;
+  }
+
+  it(`adds the ${MAX_RUNS} runs before the oldest shown, and then keeps that one`, async () => {
+    const { state, feed } = session(12);
+    let view = await feed.read();
+    expect(view.runs.map((run) => run.run)).toEqual(names(8, 12));
+    expect([view.earlier, view.opened]).toEqual([7, 0]);
+    feed.showEarlier();
+    view = await feed.read();
+    expect(view.runs.map((run) => run.run)).toEqual(names(3, 12));
+    expect([view.earlier, view.opened]).toEqual([2, 5]);
+    // A run starting no longer pushes the oldest shown out of the window.
+    state.messages.push(message(13, 'queued', 'r13'));
+    state.lease = 'r13';
+    state.events.set('r13', [event(1, 'started')]);
+    view = await feed.read();
+    expect(view.runs.map((run) => run.run)).toEqual([...names(3, 12), 'r13']);
+    expect([view.earlier, view.opened]).toEqual([2, 5]);
+  });
+
+  it('takes no run away from a reader further up, until they are back', async () => {
+    const { state, reads } = session(12);
+    let further = false;
+    const feed = new ChatFeed(reads, () => further);
+    const shown = async () => (await feed.read()).runs.map((run) => run.run);
+    expect(await shown()).toEqual(names(8, 12));
+    further = true;
+    for (let number = 13; number <= 14; number++) {
+      state.messages.push(message(number, 'delivered', runName(number)));
+      state.events.set(runName(number), [event(1, 'started')]);
+      expect(await shown()).toEqual(names(8, number));
+    }
+    // None they asked for, so the newest are all there is to see again.
+    further = false;
+    const view = await feed.read();
+    expect(view.runs.map((run) => run.run)).toEqual(names(10, 14));
+    expect([view.earlier, view.opened]).toEqual([9, 0]);
+  });
+
+  it('gives a reader further up another run for one that is no longer named', async () => {
+    const { state, reads } = session(12);
+    state.messages[11] = message(12, 'held', 'r12');
+    const feed = new ChatFeed(reads, () => true);
+    expect((await feed.read()).runs.map((run) => run.run)).toEqual(names(8, 12));
+    // Sent again, the message leaves the run it was offered to.
+    state.messages[11] = message(12, 'queued');
+    feed.recheck();
+    expect((await feed.read()).runs.map((run) => run.run)).toEqual(names(7, 11));
+  });
+
+  it('keeps the runs shown when the session no longer names the oldest', async () => {
+    const { state, feed } = session(12);
+    state.messages[2] = message(3, 'held', 'r03');
+    state.events.set(
+      'r03',
+      Array.from({ length: 5 * PAGE + 1 }, (_, index) => event(index + 1, 'model')),
+    );
+    await feed.read();
+    feed.showEarlier();
+    const opened = await feed.read();
+    expect(opened.runs.map((run) => run.run)).toEqual(names(3, 12));
+    expect(opened.reading).toBe(true);
+    // Sent again, the message leaves the run it was offered to, which nothing else names.
+    state.messages[2] = message(3, 'queued');
+    feed.recheck();
+    const view = await feed.read();
+    expect(view.runs.map((run) => run.run)).toEqual(names(4, 12));
+    expect([view.earlier, view.opened, view.reading]).toEqual([2, 4, false]);
+  });
+
+  it('adds no more and no less than that for each press', async () => {
+    const { feed } = session(20);
+    await feed.read();
+    feed.showEarlier();
+    feed.showEarlier();
+    const view = await feed.read();
+    expect(view.runs).toHaveLength(3 * MAX_RUNS);
+    expect(view.earlier).toBe(5);
+  });
+
+  it('loses no press made while a read is under way, and counts it once', async () => {
+    const { reads, feed } = session(12);
+    await feed.read();
+    const listing = reads.messages;
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    reads.messages = async (after) => {
+      await held;
+      return listing(after);
+    };
+    const reading = feed.read();
+    feed.showEarlier();
+    release();
+    expect((await reading).runs).toHaveLength(2 * MAX_RUNS);
+    reads.messages = listing;
+    // The panel reads again at once after the press; that read adds nothing more.
+    expect((await feed.read()).runs).toHaveLength(2 * MAX_RUNS);
+  });
+
+  it('says the runs it added are being read until their events are read', async () => {
+    const { state, feed } = session(12);
+    // One run added has more events than a single read takes.
+    state.events.set(
+      'r07',
+      Array.from({ length: 5 * PAGE + 1 }, (_, index) => event(index + 1, 'model')),
+    );
+    expect((await feed.read()).reading).toBe(false);
+    feed.showEarlier();
+    expect((await feed.read()).reading).toBe(true);
+    expect((await feed.read()).reading).toBe(false);
+  });
+
+  it('is done reading a run that has no events to read', async () => {
+    const { reads, feed } = session(12);
+    const events = reads.events;
+    reads.events = async (run, after) => {
+      if (run === 'r05') throw new ApiError(404, 'not_found', 'no events');
+      return events(run, after);
+    };
+    await feed.read();
+    feed.showEarlier();
+    const view = await feed.read();
+    expect(view.runs).toHaveLength(2 * MAX_RUNS);
+    expect(view.reading).toBe(false);
+  });
+
+  it('reads the runs all at once, and waits for each though one fails', async () => {
+    const { asked, reads, feed } = session(12);
+    await feed.read();
+    asked.length = 0;
+    const events = reads.events;
+    const waiting: (() => void)[] = [];
+    reads.events = async (run, after) => {
+      await new Promise<void>((resolve) => waiting.push(resolve));
+      if (run === 'r05') throw new ApiError(503, 'unavailable', 'the worker is away');
+      return events(run, after);
+    };
+    feed.showEarlier();
+    const settled = vi.fn();
+    const reading = feed.read().finally(settled);
+    reading.catch(() => undefined);
+    await vi.waitFor(() => expect(waiting).toHaveLength(MAX_RUNS));
+    // The failed one is told last: a read still going would write into the next poll's.
+    const [last, ...rest] = waiting;
+    for (const go of rest) go();
+    await new Promise((resolve) => setTimeout(resolve));
+    expect(settled).not.toHaveBeenCalled();
+    last!();
+    await expect(reading).rejects.toThrow('the worker is away');
+    // What the others wrote is kept: the next read asks only for the one that failed.
+    reads.events = events;
+    asked.length = 0;
+    const view = await feed.read();
+    expect(asked.filter((one) => one.startsWith('events'))).toEqual(['events r05 0']);
+    expect(view.runs).toHaveLength(2 * MAX_RUNS);
+    expect(view.reading).toBe(false);
+  });
+
+  it('gives what nothing was read of again as the same objects', async () => {
+    const { state, feed } = session(6);
+    const first = await feed.read();
+    expect((await feed.read()).runs).toBe(first.runs);
+    state.messages.push(message(7, 'queued', 'r07'));
+    state.lease = 'r07';
+    state.events.set('r07', [event(1, 'started')]);
+    const next = await feed.read();
+    expect(next.runs.at(-1)!.run).toBe('r07');
+    expect(next.runs[0]).toBe(first.runs[1]);
+  });
+
+  it('shows each message once in the window it opens, however wide', async () => {
+    const { state, feed } = session(7);
+    // The second run resumed the first, restating its task: the chat leaves that out, so
+    // the message shows in the first run alone once the window reaches it.
+    state.events.set('r02', [
+      event(1, 'user', { message_ids: ['m1'], text: 'text 1' }),
+      event(2, 'stopped', { stopped: 'answered' }),
+    ]);
+    let view = await feed.read();
+    expect(shownMessages(view.runs).shown.has('m1')).toBe(false);
+    feed.showEarlier();
+    view = await feed.read();
+    expect(view.runs.map((run) => run.run)).toEqual(names(1, 7));
+    const { shown, repeated } = shownMessages(view.runs);
+    expect(shown.has('m1')).toBe(true);
+    expect([...(repeated.get('r02') ?? [])]).toEqual([1]);
   });
 });
 

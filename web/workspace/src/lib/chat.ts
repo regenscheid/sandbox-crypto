@@ -154,9 +154,18 @@ export interface ChatView {
    * it is not asked, or the worker does not say.
    */
   environment: EnvironmentState | null;
-  /** The runs shown, oldest first; the last is the current one (RS-16). */
+  /** The runs shown, oldest first; the last is the current one (RS-16). A run that nothing
+   * was read of since the last view is the same object, and so is the list when none was. */
   runs: WatchedRun[];
-  /** The session's latest questions to the user, open and closed, oldest first. */
+  /** How many runs older than those shown the session has: what Show earlier messages
+   * adds, `MAX_RUNS` at a time. */
+  earlier: number;
+  /** How many of the runs shown, from the oldest, Show earlier messages added. */
+  opened: number;
+  /** Whether runs it added are still being read. */
+  reading: boolean;
+  /** The session's latest questions to the user, open and closed, oldest first; the same
+   * list as in the last view while those open are the same. */
   questions: Question[];
   /** The session's work requests held for the user, as its held messages are, oldest
    * first (RS-6b, RS-12). */
@@ -201,7 +210,8 @@ export function isContinuation(
 /** A run name's start time, as the service writes it: ``20261022T014900864922Z-run-…``. */
 const STARTED = /^\d{8}T\d{6}\d*Z-/;
 
-/** The most runs the panel shows; earlier ones are in the session's run list. */
+/** The runs the panel shows to begin with, and how many more Show earlier messages adds
+ * each time; the session's run list holds them all. */
 export const MAX_RUNS = 5;
 
 /** Every this many polls, held messages are read again (another tab may resume them). */
@@ -216,10 +226,12 @@ const settled = (message: ChatMessage) => message.state !== 'queued';
  * A session's chat as one poll reads it (`Poller`, poller.ts). Each read adds what is new:
  * messages from the oldest queued one, and the events of every run shown that may still
  * write some. The runs shown are those the messages name (the run that last offered each,
- * so a cancelled or interrupted run stays) and the one holding the session, oldest first,
- * at most `MAX_RUNS`: a run that ends between two polls is read to its end before the next
- * one is shown below it. A run is not asked again once it has ended and its events are
- * read, or once it no longer holds the session without having ended (interrupted).
+ * so a cancelled or interrupted run stays) and the one holding the session, oldest first:
+ * the newest `MAX_RUNS` until `showEarlier` widens the window, and more while the user reads
+ * further up (`held`), so that a run starting takes nothing away from under them. A run that
+ * ends between two polls is read to its end before the next one is shown below it. A run is
+ * not asked again once it has ended and its events are read, or once it no longer holds the
+ * session without having ended (interrupted).
  */
 export class ChatFeed {
   #messages = new Map<string, ChatMessage>();
@@ -232,6 +244,17 @@ export class ChatFeed {
   #lease: RunLease | null = null;
   /** The session's main runs, as last read (``ChatReads.runs``). */
   #roots: string[] = [];
+  /** Every run of the conversation, oldest first, as the last read named them. */
+  #named: string[] = [];
+  /** How many of them are older than the window. */
+  #earlier = 0;
+  /** The oldest run the user asked to see (`showEarlier`); until they ask, the window is
+   * the newest `MAX_RUNS`, sliding while it is not `held`. */
+  #from: string | null = null;
+  /** The runs `showEarlier` added, and whether the events of each have been read. */
+  #opened = new Map<string, boolean>();
+  /** The runs of the last view. */
+  #shown: WatchedRun[] = [];
   #service = false;
   #environment: EnvironmentState | null = null;
   #questions: Question[] = [];
@@ -242,11 +265,39 @@ export class ChatFeed {
   #recheck = false;
   #polls = 0;
 
-  constructor(private readonly reads: ChatReads) {}
+  constructor(
+    private readonly reads: ChatReads,
+    /** Whether the oldest run shown is to stay when a run starts, asked at each read. */
+    private readonly held: () => boolean = () => false,
+  ) {}
 
   /** Read held messages again at the next poll (after Resume, Send again or Discard). */
   recheck(): void {
     this.#recheck = true;
+  }
+
+  /**
+   * Show the `MAX_RUNS` runs before the oldest shown, and keep the oldest from then on: a
+   * run starting no longer pushes it out. The window moves back with the call itself,
+   * whether or not a read is under way, so no press is lost or counted twice; the next read
+   * reads the runs added.
+   */
+  showEarlier(): void {
+    const next = Math.max(0, this.#earlier - MAX_RUNS);
+    this.#from = this.#named[next] ?? null;
+    for (const run of this.#named.slice(next, this.#earlier)) this.#opened.set(run, false);
+    this.#earlier = next;
+  }
+
+  /** Where the window begins: at the newest `MAX_RUNS`, or, while it is held or once the user
+   * asked for more, no later than the oldest run shown or asked for. When the session no longer
+   * names that one (a held message sent again leaves the run it was offered to), the oldest it
+   * still names of those shown counts. */
+  #start(named: readonly string[]): number {
+    const newest = Math.max(0, named.length - MAX_RUNS);
+    if (this.#from === null && !this.held()) return newest;
+    const oldest = named.findIndex((run) => run === this.#from || this.#runs.has(run));
+    return oldest === -1 ? newest : Math.min(oldest, newest);
   }
 
   async read(signal?: AbortSignal): Promise<ChatView> {
@@ -287,33 +338,48 @@ export class ChatFeed {
       }
     }
     this.#follow();
-    for (const run of this.#runs.values()) {
-      if (this.#finished.has(run.run)) continue;
-      for (let page = 0; page < PAGES_PER_READ; page++) {
-        let found: EventPage;
-        try {
-          found = await this.reads.events(run.run, run.events.at(-1)?.seq ?? 0, signal);
-        } catch (caught) {
-          // A run the session names before it has written anything is not known yet:
-          // read again at the next poll, rather than end the whole chat as missing.
-          if (caught instanceof ApiError && caught.status === 404) break;
-          throw caught;
-        }
-        run.state = found.state;
-        run.events = [...run.events, ...found.events];
-        if (found.events.length < PAGE) {
-          this.#settle(run);
-          break;
-        }
+    // At once, so that long earlier runs do not keep back what the current one writes. All
+    // are waited for, a failed one too: none is still being read when the next poll begins.
+    const reading = [...this.#runs.values()].filter((run) => !this.#finished.has(run.run));
+    const read = await Promise.allSettled(reading.map((run) => this.#readRun(run, signal)));
+    for (const one of read) if (one.status === 'rejected') throw one.reason;
+    return this.#view();
+  }
+
+  /** Read what a run wrote since it was last read, some pages at a time. */
+  async #readRun(run: WatchedRun, signal?: AbortSignal): Promise<void> {
+    for (let page = 0; page < PAGES_PER_READ; page++) {
+      let found: EventPage;
+      try {
+        found = await this.reads.events(run.run, run.events.at(-1)?.seq ?? 0, signal);
+      } catch (caught) {
+        // A run the session names before it has written anything is not known yet:
+        // read again at the next poll, rather than end the whole chat as missing.
+        if (!(caught instanceof ApiError && caught.status === 404)) throw caught;
+        this.#caughtUp(run.run);
+        return;
+      }
+      if (found.events.length > 0 || found.state !== run.state) {
+        run = { ...run, state: found.state, events: [...run.events, ...found.events] };
+        this.#runs.set(run.run, run);
+      }
+      if (found.events.length < PAGE) {
+        this.#settle(run);
+        this.#caughtUp(run.run);
+        return;
       }
     }
-    return this.#view();
+  }
+
+  /** Every event a run has now is read: one `showEarlier` added is no longer being read. */
+  #caughtUp(run: string): void {
+    if (this.#opened.has(run)) this.#opened.set(run, true);
   }
 
   /**
    * The open questions each poll; the latest whole, closed ones too, only at the first
    * read and when the open ones changed, as when one closed, so a closed question shows
-   * how it closed.
+   * how it closed. An open one's record changes only as it closes.
    */
   async #readQuestions(
     read: NonNullable<ChatReads['questions']>,
@@ -325,13 +391,7 @@ export class ChatFeed {
         .map((question) => question.question_id)
         .join(' ');
     const open = (await read(true, signal)).questions;
-    if (this.#openSeen !== null && ids(open) === this.#openSeen) {
-      const fresh = new Map(open.map((question) => [question.question_id, question]));
-      this.#questions = this.#questions.map(
-        (question) => fresh.get(question.question_id) ?? question,
-      );
-      return;
-    }
+    if (this.#openSeen !== null && ids(open) === this.#openSeen) return;
     this.#questions = (await read(false, signal)).questions;
     this.#openSeen = ids(this.#questions);
   }
@@ -348,11 +408,12 @@ export class ChatFeed {
   }
 
   /**
-   * The runs to show, rebuilt each poll: the newest `MAX_RUNS` of those the messages name
-   * (the run that delivered each, or else the one that last offered it), in the order of
-   * their first message, the session's main runs, and the run holding the session. Run
-   * names begin with their start time, so when all do, they are shown in that order. A run
-   * kept keeps its events; one older than the window is not shown again.
+   * The runs to show, rebuilt each poll: those the messages name (the run that delivered
+   * each, or else the one that last offered it), in the order of their first message, the
+   * session's main runs, and the run holding the session, from where the window begins
+   * (`#start`) to the newest. Run names begin with their start time, so when all do, they
+   * are shown in that order. A run kept keeps its events; one that left the window is read
+   * anew when `showEarlier` brings it back.
    */
   #follow(): void {
     const named: string[] = [];
@@ -363,8 +424,10 @@ export class ChatFeed {
     for (const run of this.#roots) if (!named.includes(run)) named.push(run);
     if (this.#lease && !named.includes(this.#lease.run)) named.push(this.#lease.run);
     if (named.every((run) => STARTED.test(run))) named.sort();
+    this.#named = named;
+    this.#earlier = this.#start(named);
     const shown = new Map<string, WatchedRun>();
-    for (const run of named.slice(-MAX_RUNS))
+    for (const run of named.slice(this.#earlier))
       shown.set(run, this.#runs.get(run) ?? { run, state: 'active', events: [] });
     for (const run of this.#runs.keys())
       if (!shown.has(run)) {
@@ -388,14 +451,19 @@ export class ChatFeed {
 
   #view(): ChatView {
     const messages = [...this.#messages.values()].sort((a, b) => a.number - b.number);
-    const runs = [...this.#runs.values()].map((run) => ({ ...run, events: [...run.events] }));
+    const runs = [...this.#runs.values()];
+    if (runs.length !== this.#shown.length || runs.some((run, index) => run !== this.#shown[index]))
+      this.#shown = runs;
     return {
       messages,
       lease: this.#lease,
       service: this.#service,
       environment: this.#environment,
-      runs,
-      questions: [...this.#questions],
+      runs: this.#shown,
+      earlier: this.#earlier,
+      opened: runs.findLastIndex((run) => this.#opened.has(run.run)) + 1,
+      reading: this.#named.slice(this.#earlier).some((run) => this.#opened.get(run) === false),
+      questions: this.#questions,
       requests: [...this.#requests],
     };
   }

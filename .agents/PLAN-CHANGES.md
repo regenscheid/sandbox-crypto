@@ -2,6 +2,7 @@
 
 ## 2026-12-24
 
+- Cited identifiers are checked before a review (CR-51, the owner's pick from the improvement list; [consistency review](../docs/specs/consistency-review.md#cited-identifiers)): the platform looks for each ePrint report, DOI and arXiv ID that the ledger, a document or a final answer cites in what the project has seen, and records a `reference` finding for those no source returned. CR-25 amended: the check marks its own findings fixed once every work was seen or is cited no longer. NIST publications and RFCs are left out: in the trial every note on one was false.
 - CI's shards are divided test by test (`--shard-by=test`), no longer by test module as the entry of 2026-11-01 has it: the slow tier (four shards) and the nightly repeats (seven) since 2026-12-16, the fast tier (three) and the whole suite on each Python (six) from today. Divided by module, a shard's time followed the modules it drew, and twice the shard with the launcher's connector and runtime-manager modules passed its deadline with no test failing.
 
 ## 2026-12-23

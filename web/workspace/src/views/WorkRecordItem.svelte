@@ -7,7 +7,7 @@
      the server; `children` holds what the entry view offers on it (an assessment). -->
 <script lang="ts">
   import type { Snippet } from 'svelte';
-  import type { WorkRecord } from '../lib/api-types';
+  import type { LedgerTargets, WorkRecord } from '../lib/api-types';
   import { formatTime } from '../lib/format';
   import { authorText, provenanceText } from '../lib/ledger';
   import {
@@ -26,12 +26,15 @@
     projectId,
     record,
     read = [],
+    targets,
     children,
   }: {
     projectId: string;
     record: WorkRecord;
     /** The records read with it, to name a record it assesses or cites. */
     read?: readonly WorkRecord[];
+    /** What opens and names the delegations and files the record names. */
+    targets?: LedgerTargets;
     children?: Snippet;
   } = $props();
   const detail = $derived(detailText(record, read));
@@ -41,9 +44,11 @@
     check?.session && CATEGORY_NAME.test(check.session) ? treeHref(projectId, check.session) : null,
   );
   const produced = $derived(producedLinks(projectId, record));
-  const references = $derived(record.references.map((r) => referenceView(projectId, r, read)));
+  const references = $derived(
+    record.references.map((r) => referenceView(projectId, r, read, targets)),
+  );
   const reopened = $derived(reopenedText(record));
-  const provenance = $derived(provenanceView(projectId, record));
+  const provenance = $derived(provenanceView(projectId, record, targets));
 </script>
 
 <li class="work">
@@ -114,6 +119,7 @@
     border-top: 1px solid var(--border, #9996);
     padding: 0.4em 0;
     list-style: none;
+    overflow-wrap: anywhere;
   }
   .work p {
     margin: 0.2em 0;

@@ -123,6 +123,9 @@ export interface Finding {
   } & Record<string, Json>)[];
   history?: Transition[];
   history_before?: number | null;
+  /** The works the check of cited identifiers raised it about (CR-51), each by its key as
+   * the citation writes it; null for every other finding. */
+  identifiers?: Record<string, string> | null;
   /** What it reviewed, each at the revision reviewed beside its current one (CR-46). */
   reviewed_revisions?: ReviewedRevision[];
   response_generation?: number;

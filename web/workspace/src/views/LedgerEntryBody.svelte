@@ -5,7 +5,7 @@
      leading where it points. All of it is shown as text, the statement
      through the Markdown component. -->
 <script lang="ts">
-  import type { EntryView, SourceRead } from '../lib/api-types';
+  import type { EntryView, LedgerTargets, SourceRead } from '../lib/api-types';
   import Markdown from '../lib/Markdown.svelte';
   import HiddenBanner from './HiddenBanner.svelte';
   import { formatTime } from '../lib/format';
@@ -24,12 +24,15 @@
     projectId,
     entry,
     read = [],
+    targets,
     changed = async () => {},
   }: {
     projectId: string;
     entry: EntryView;
     /** For a reference: how far the project's sessions read its sources (CM-12). */
     read?: SourceRead[];
+    /** What opens and names the reviews, delegations and files the entry names. */
+    targets?: LedgerTargets;
     /** Read the entry again, after the user's change to it. */
     changed?: () => Promise<void>;
   } = $props();
@@ -64,7 +67,7 @@
 </dl>
 
 <LedgerFlags {projectId} {entry} {changed} />
-<ResearchState {projectId} {entry} {read} />
+<ResearchState {projectId} {entry} {read} {targets} />
 
 <h2>Statement</h2>
 <Markdown
@@ -87,7 +90,7 @@
   </dl>
 {/if}
 
-<LedgerEvidence {projectId} {entry} />
+<LedgerEvidence {projectId} {entry} {targets} />
 <LedgerCheck {projectId} {entry} {changed} />
 <LedgerFindings {projectId} findings={entry.findings} />
 

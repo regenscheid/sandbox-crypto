@@ -8,7 +8,7 @@
  * the reviewer's text, shown as text with every hidden character as its code point.
  */
 import type { Json } from './api';
-import { anchorView, statusClass, statusLabel, severityText } from './findingView';
+import { actorText, anchorView, statusClass, statusLabel, severityText } from './findingView';
 import type { Finding } from './reviews';
 import { findingHref, ledgerEntryHref } from './router';
 import { visible } from './text';
@@ -58,6 +58,13 @@ const SEVERITY_LABELS: Readonly<Record<string, string>> = {
   note: 'Note',
 };
 
+/** Whether the check of cited identifiers raised it (CR-51), or a re-check left it in the
+ * place of one it raised. The check knows only that no source returned the works: they may
+ * well exist, and the citation be right. */
+function unseenWorks(finding: Pick<Finding, 'identifiers'>): boolean {
+  return (finding.identifiers ?? null) !== null;
+}
+
 /** What a finding's row shows, from the finding as it is now. */
 export interface FindingRowView {
   id: string;
@@ -65,7 +72,8 @@ export interface FindingRowView {
   chipClass: string;
   severity: string;
   /** The severity in words for the row's title: "Serious problem", "Needs correction" or
-   * "Note" (the owner's comment of 2026-12-14: "fail · method" read oddly). */
+   * "Note" (the owner's comment of 2026-12-14: "fail · method" read oddly), or "Citation to
+   * check". */
   severityLabel: string;
   /** What the severity means (CR-18), for the title's tooltip. */
   severityMeaning: string;
@@ -77,13 +85,28 @@ export interface FindingRowView {
   moreAnchors: number;
   /** The finding that replaced it, when one did. */
   successor: { id: string; href: string } | null;
-  /** The latest re-check's answer in words, or null when none ran. */
+  /** The latest re-check's answer in words, or who else made the finding fixed and why;
+   * null when neither is so. */
   recheck: string | null;
   /** The full card, in the session's review panel. */
   card: string;
   /** The finding moved on since the revision the notice offered. */
   revised: boolean;
+  /** Whose words the statement is: a reviewer model's, or the platform's own check's. The
+   * row names its region by it, and says it before the statement. */
+  words: { by: string; says: string; title: string };
 }
+
+const REVIEWER = {
+  by: 'Reviewer',
+  says: 'reviewer says',
+  title: "The reviewer's words, shown as text",
+};
+const PLATFORM = {
+  by: 'Platform',
+  says: 'the check says',
+  title: "The check's words, shown as text",
+};
 
 const text = (value: Json | undefined): string =>
   typeof value === 'string' || typeof value === 'number' ? String(value) : '';
@@ -102,8 +125,14 @@ export function rowAnchor(project: string, anchor: Finding['anchors'][number]): 
   return { text: visible(view.text), href };
 }
 
-/** The latest re-check's answer: resolved, unresolved, or "open, last re-check inconclusive". */
-export function recheckLine(finding: Pick<Finding, 'status' | 'latest_recheck'>): string | null {
+/** The latest re-check's answer: resolved, unresolved, or "open, last re-check inconclusive".
+ * Of a finding made fixed without one: by whom, and why. */
+export function recheckLine(
+  finding: Pick<Finding, 'status' | 'latest_recheck' | 'history'>,
+): string | null {
+  const step = finding.history?.at(-1);
+  if (finding.status === 'fixed' && step?.status === 'fixed' && !step.answer)
+    return `Fixed by ${actorText(step.actor)}: ${visible(step.reason.trim())}`;
   const last = finding.latest_recheck;
   if (!last) return null;
   const why = last.why.trim() ? `: ${visible(last.why.trim())}` : '';
@@ -125,13 +154,18 @@ export function findingRow(
   const cut = statement.length > STATEMENT_CHARS;
   const anchors = finding.anchors.map((anchor) => rowAnchor(project, anchor));
   const successor = finding.superseded_by ?? finding.latest_recheck?.successor ?? null;
+  const toCheck = unseenWorks(finding);
   return {
     id: visible(finding.finding_id),
     chip: statusLabel(finding),
     chipClass: statusClass(finding.status),
     severity: visible(finding.severity),
-    severityLabel: SEVERITY_LABELS[finding.severity] ?? visible(finding.severity),
-    severityMeaning: severityText(finding.severity),
+    severityLabel: toCheck
+      ? 'Citation to check'
+      : (SEVERITY_LABELS[finding.severity] ?? visible(finding.severity)),
+    severityMeaning: toCheck
+      ? 'a citation to check, or to correct'
+      : severityText(finding.severity),
     category: visible(finding.category.replaceAll('_', ' ')),
     statement: visible(cut ? `${statement.slice(0, STATEMENT_CHARS - 1)}…` : statement),
     cut,
@@ -143,6 +177,8 @@ export function findingRow(
     recheck: recheckLine(finding),
     card: findingHref(project, session, finding.finding_id),
     revised: finding.revision > noticed,
+    words:
+      toCheck || finding.origin === 'math' || finding.origin === 'figure' ? PLATFORM : REVIEWER,
   };
 }
 
@@ -166,7 +202,8 @@ export const REFRESH_AT_MOST = 20;
  * `$state`; a test passes a plain object.
  */
 export class SessionFindings {
-  #wanted: string[] = [];
+  /** The findings each run's rows show, in the order of the rows. */
+  #wanted = new Map<string, readonly string[]>();
   #read = new Set<string>();
 
   constructor(
@@ -176,15 +213,11 @@ export class SessionFindings {
     private readonly wanted: () => void = () => {},
   ) {}
 
-  /** The findings the rows show; those new to the list are read at the next refresh. */
-  want(ids: Iterable<string>): void {
-    let added = false;
-    for (const id of ids)
-      if (!this.#wanted.includes(id)) {
-        this.#wanted.push(id);
-        added = true;
-      }
-    if (added) this.wanted();
+  /** The findings a run's rows show; those new to them are read at the next refresh. */
+  want(run: string, ids: readonly string[]): void {
+    const known = this.#wanted.get(run) ?? [];
+    this.#wanted.set(run, ids);
+    if (ids.some((id) => !known.includes(id) && !this.#read.has(id))) this.wanted();
   }
 
   /** Read every finding again at the next refresh: one may have changed. */
@@ -193,10 +226,14 @@ export class SessionFindings {
     this.wanted();
   }
 
-  /** Read those not read yet, and with `live` the latest shown again. */
-  async refresh(live: boolean, signal?: AbortSignal): Promise<void> {
-    const latest = this.#wanted.slice(-REFRESH_AT_MOST);
-    const due = this.#wanted.filter((id) => !this.#read.has(id) || (live && latest.includes(id)));
+  /** Read those not read yet of the `runs` the conversation shows, oldest first, and with
+   * `live` the latest of them again: by their place there, as earlier runs are added later. */
+  async refresh(live: boolean, runs: readonly string[], signal?: AbortSignal): Promise<void> {
+    const rows = runs.flatMap((run) => this.#wanted.get(run) ?? []);
+    const newest = [...new Set(rows.reverse())];
+    const due = newest.filter(
+      (id, index) => !this.#read.has(id) || (live && index < REFRESH_AT_MOST),
+    );
     await Promise.all(
       due.map(async (id) => {
         try {

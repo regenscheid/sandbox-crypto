@@ -88,13 +88,13 @@ it('opens a review under its entry, links its work in the conversation, and sums
   entries[1]!.querySelector('button')!.click();
   await settle();
   expect(target.querySelector('[aria-label="Review detail"]')).toBeNull();
-  // Its link brings the run it checked into view when the conversation shows it...
+  // Its link brings the run it checked into view when the conversation shows it, at once...
   const place = (entry: HTMLLIElement) => entry.querySelector<HTMLAnchorElement>('.review-place')!;
   expect(place(entries[1]!).getAttribute('href')).toBe('#/projects/p1/sessions/s1/runs/name-a');
   const event = new MouseEvent('click', { bubbles: true, cancelable: true });
   place(entries[1]!).dispatchEvent(event);
   expect(event.defaultPrevented).toBe(true);
-  expect(shown.scrollIntoView).toHaveBeenCalled();
+  expect(shown.scrollIntoView).toHaveBeenCalledWith({ block: 'start' });
   // ... and otherwise is the run's transcript, which the session opens in its pane.
   const other = new MouseEvent('click', { bubbles: true, cancelable: true });
   place(entries[0]!).dispatchEvent(other);

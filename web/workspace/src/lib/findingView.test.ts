@@ -358,6 +358,7 @@ describe('the finding card, after review', () => {
     expect(actorText('user:user')).toBe('the user');
     expect(actorText('platform:math')).toBe('the math check');
     expect(actorText('platform:figure')).toBe('the figure check');
+    expect(actorText('platform:reference')).toBe('the check of cited identifiers');
     expect(severityText('warn')).toBe('a claim that needs correction or qualification');
     const finding = { review_id: 'rv-1' } as Finding;
     expect(raisedText(finding, undefined)).toBe('Raised by review rv-1.');
@@ -370,6 +371,11 @@ describe('the finding card, after review', () => {
     } as Review;
     expect(raisedText(finding, review)).toBe(
       'Raised by terminal review rv-1: model-r, alias reviewer, rubric r2.',
+    );
+    // The check of cited identifiers runs before the review's first turn.
+    const checked = { ...finding, identifiers: { 'eprint:2023/9999': 'ePrint 2023/9999' } };
+    expect(raisedText(checked, review)).toBe(
+      "Raised by the platform's check of cited identifiers, in review rv-1.",
     );
   });
 
@@ -533,7 +539,9 @@ describe('the finding card, for each status', () => {
 
   it('describes the new behaviour and offers the revisions field only for a fix', () => {
     const text = html({ status: 'open' });
-    expect(text).toContain('A claimed fix queues a re-check; only a re-check or the user');
+    expect(text).toContain(
+      "only a re-check, the user or, for a finding of its own, the platform's check makes a finding fixed",
+    );
     expect(text).not.toContain('unconfirmed until a confirmation review');
     expect(text).not.toContain('Changed document revisions');
     findingDrafts.save('p:s:finding-s', {

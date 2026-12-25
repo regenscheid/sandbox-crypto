@@ -827,6 +827,9 @@ def lifecycle(answers: dict[str, Any], expected: dict[str, Any]) -> None:
             after.pop(column)
         # Whether its re-check's tries ran out (CR-42 as amended), said since: none here.
         assert after.pop("recheck_ended") is None
+        # The works a finding of the check of cited identifiers is about (CR-51), recorded
+        # since: no finding here is one of its.
+        assert after.pop("identifiers") is None
         for old, new in zip(before["history"], after["history"], strict=True):
             former = old["status"]
             old["status"] = legacy[former]

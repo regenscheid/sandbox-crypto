@@ -93,8 +93,12 @@ it('lets the user extend a paused root soft cap by one step', async () => {
   );
   const target = view();
   await settle();
-  button(target, 'Review resource allowance').click();
+  const review = button(target, 'Review resource allowance');
+  // The conversation leaves a fold where it is as it opens, and knows one by this.
+  expect(review.getAttribute('aria-expanded')).toBe('false');
+  review.click();
   await settle();
+  expect(review.getAttribute('aria-expanded')).toBe('true');
   button(target, 'Approve 20,000,000 more tokens').click();
   await settle();
   expect(writes).toEqual([

@@ -618,7 +618,12 @@ class Dispatcher:
         try:
             if message.get("event") == "revision":
                 # Its lockfile is checked in a thread; this executor's next events wait.
+                attempt = live.execution.attempt_id
                 await self.packages.revised(environment_id, live, message)
+                if live.execution.attempt_id != attempt:
+                    # Lost and started again meanwhile: the cursor is the next attempt's now,
+                    # whose daemon numbers its events from one (``job_restarts``).
+                    return
             else:
                 self._apply(live, environment_id, message)
             if (

@@ -7,7 +7,8 @@ helpers live here.
 """
 
 from .clock import FakeClock
+from .growth import assert_linear
 from .waiting import eventually
 from .worker_api import WorkerApi, fake_worker_app
 
-__all__ = ["FakeClock", "WorkerApi", "eventually", "fake_worker_app"]
+__all__ = ["FakeClock", "WorkerApi", "assert_linear", "eventually", "fake_worker_app"]

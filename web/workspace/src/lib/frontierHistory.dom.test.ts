@@ -72,6 +72,7 @@ const frontier: FrontierAnswer = {
   observed_at: 'now',
   next_groups_after: null,
   next_groups_key: null,
+  targets: { sessions: {}, paths: {} },
   frontier: {
     category: {
       category: 'key-recovery',

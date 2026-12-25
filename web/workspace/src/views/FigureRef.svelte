@@ -65,7 +65,9 @@
       <span class="problem">Not drawn: <bdi>{visible(view.path)}</bdi> ({view.reason}).</span>
     {:else if !drawing}
       <code>![{label}]({visible(view.path)})</code>
-      <button type="button" onclick={() => (drawing = true)}>Draw this figure</button>
+      <button type="button" aria-expanded="false" onclick={() => (drawing = true)}
+        >Draw this figure</button
+      >
     {:else if view.shown === 'image'}
       <FigureImage
         {projectId}

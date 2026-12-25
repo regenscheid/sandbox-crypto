@@ -923,6 +923,17 @@ class WorkPage(Contract):
     next_before: int | None = None
 
 
+class LedgerTargets(Contract):
+    """What opens the reviews and delegations, and names the files, that evidence,
+    references and anchors name by ID alone (LG-34). The workspace answers it beside the
+    records, which stay as the ledger keeps them, as agents read them."""
+
+    sessions: dict[str, str]
+    """The session of each review and delegation, by its ID."""
+    paths: dict[str, str]
+    """The path of each artifact revision, by ``<artifact>@<revision>``."""
+
+
 SHOWN_CHECKS: Final = 20
 """The most citation checks a quote shows, newest first."""
 

@@ -226,6 +226,7 @@ class PackageChanges:
                     MAX_REVISIONS,
                 )
             return
+        channel = live.channel  # its sender's: the execution may have another after the check
         managed = message.get("managed")
         cause = message.get("cause")
         attempt, origin = (
@@ -259,13 +260,13 @@ class PackageChanges:
             operation=origin if managed is True else None,
         )
         if (
-            live.channel is not None
+            channel is not None
             and (connection := self.connections.get(environment_id)) is not None
-            and connection.channel is live.channel
+            and connection.channel is channel
         ):
             self.store.kernel_starts.epoch(
                 environment_id,
-                live.channel.incarnation,
+                channel.incarnation,
                 message.get("package_epoch"),
                 message.get("fingerprint"),
                 remember=True,

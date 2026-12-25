@@ -10,6 +10,11 @@ sessions read its sources (``read``, from the read register: CM-12, LG-15); ``GE
 …/ledger/{entry}/history`` its revisions, newest first, before ``before``. An entry is
 named by its ID or its handle. Reads go through the read-only control store.
 
+An entry's evidence and anchors, and a work record's references and anchors, name reviews,
+delegations and files by ID alone. For the reader to open them, the entry and work reads
+answer beside the records (``targets``) the session of each review and delegation and the
+path of each file.
+
 A session's fold proposals (CM-15): ``GET /api/v0/projects/{project}/sessions/{session}/
 proposals`` lists those waiting; ``POST …/proposals/{proposal}/accepted`` accepts one
 with the user's authority under an ``operation_id``, and ``POST …/dismissed`` dismisses
@@ -37,6 +42,7 @@ from sandbox_science.orchestrator.ledger.models import (
     FlagCause,
     FlagID,
     GateView,
+    LedgerTargets,
     WorkPage,
 )
 from sandbox_science.orchestrator.ledger.proposals import FoldProposals, ProposalView
@@ -86,6 +92,8 @@ class LedgerEntry(Contract):
     observed_at: AwareDatetime
     entry: EntryView
     read: list[SourceRead] = Field(default_factory=list[SourceRead])
+    targets: LedgerTargets
+    """What its evidence and anchors name."""
 
 
 class LedgerGate(Contract):
@@ -110,6 +118,8 @@ class LedgerWork(Contract):
     project_id: Identifier
     observed_at: AwareDatetime
     work: WorkPage
+    targets: LedgerTargets
+    """What the records' references and anchors name."""
 
 
 class FoldProposalList(Contract):
@@ -212,11 +222,13 @@ async def entry(request: web.Request) -> web.Response:
         found = ledger.entry(
             project, reference, None if raw is None else int(raw), incoming_after=after
         )
+        held = [{link.target: link.target_id, "revision": link.revision} for link in found.evidence]
         return LedgerEntry(
             project_id=project,
             observed_at=datetime.now(UTC),
             entry=found,
             read=[SourceRead.model_validate(read) for read in ledger.reads(project, found)],
+            targets=ledger.targets(project, [*held, *found.anchors]),
         ).model_dump_json()
 
     return await read_answer(request, project, read)
@@ -281,8 +293,12 @@ async def work_read(request: web.Request) -> web.Response:
         found = ledger.work(
             project, reference, before=None if before is None else int(before), limit=limit
         )
+        cited = [place for r in found.records for place in (*r.references, *r.anchors)]
         return LedgerWork(
-            project_id=project, observed_at=datetime.now(UTC), work=found
+            project_id=project,
+            observed_at=datetime.now(UTC),
+            work=found,
+            targets=ledger.targets(project, cited),
         ).model_dump_json()
 
     return await read_answer(request, project, read)

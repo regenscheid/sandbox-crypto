@@ -9,7 +9,9 @@
      text hides nothing. With `quiet`, for a whole rendered
      document: shown only when it hides something, a link's address being in plain view
      on hover; it lists every link only for a short text, and otherwise only the links
-     with a title, which the rendering hides. -->
+     with a title, which the rendering hides. A screen reader is told of a banner as it
+     appears, unless `announced` is off: in the conversation, whose log reads out what is
+     new in it, and which adds earlier messages without a word. -->
 <script lang="ts">
   import { linksIn, plainLink, renderingHides, type FoundLink } from '../lib/approval';
   import { hiddenPlaces, visible } from '../lib/text';
@@ -18,7 +20,8 @@
     text,
     links = false,
     quiet = false,
-  }: { text: string; links?: boolean; quiet?: boolean } = $props();
+    announced = true,
+  }: { text: string; links?: boolean; quiet?: boolean; announced?: boolean } = $props();
   /** Longer than this, a quiet banner leaves out the links without a title. */
   const SHORT = 4000;
   const places = $derived(hiddenPlaces(text));
@@ -65,7 +68,7 @@
 {#if shown && folded}
   <div class="hidden-banner folded">{@render closed('Links')}</div>
 {:else if shown}
-  <div role="status" class="hidden-banner">
+  <div role={announced ? 'status' : undefined} class="hidden-banner">
     {#if places.length > 0}
       <p>{heading}</p>
       <ul class="places">

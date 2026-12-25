@@ -265,6 +265,7 @@ describe('the history', () => {
               project_id: 'p1',
               observed_at: 'now',
               work: { entry_id: 'e', handle: 'X-1', records: [], next_before: null },
+              targets: { sessions: {}, paths: {} },
             }),
           );
         if (url.endsWith('/gate')) {

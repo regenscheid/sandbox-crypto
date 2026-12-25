@@ -331,6 +331,18 @@ class Register:
                 return str(message)
         return None
 
+    def filed(self, project: str, kind: str, source: str) -> tuple[str, str] | None:
+        """The first read that returned a paper asked for under this key and named it by
+        another (its ``aliases``): its archived message and its tool."""
+        with self.control.read() as tx:
+            return tx.sql.execute(
+                "SELECT message_id, tool FROM source_reads WHERE project = ? "
+                "AND instr(detail, '\"aliases\"') > 0 AND EXISTS (SELECT 1 FROM "
+                "json_each(detail, '$.aliases') WHERE json_extract(value, '$[0]') = ? "
+                "AND json_extract(value, '$[1]') = ?) ORDER BY rowid LIMIT 1",
+                (project, kind, source),
+            ).fetchone()
+
     def unplaced(self, project: str, session: str) -> Json:
         """How many of a session's reads were connector reads no descriptor placed, of
         all its reads (CM-12a)."""

@@ -9,8 +9,15 @@
  * standing constraint quotes, which code found word for word in the user's message). All of
  * it is agents' text, shown with each character a person may not see as its code point.
  */
-import type { EntrySummary, EntryView, SourceRead, Standing, WorkRecord } from './api-types';
-import { type LinkTarget, statusText } from './ledger';
+import type {
+  EntrySummary,
+  EntryView,
+  LedgerTargets,
+  SourceRead,
+  Standing,
+  WorkRecord,
+} from './api-types';
+import { delegationHref, fileTarget, type LinkTarget, statusText } from './ledger';
 import {
   documentHref,
   ENTRY_NAME,
@@ -179,8 +186,13 @@ const text = (value: unknown): string | null =>
   typeof value === 'string' && value !== '' ? value : null;
 
 /** An anchor as the ledger keeps it, in words. */
-export function anchorView(project: string, anchor: Record<string, unknown>): AnchorView {
-  const revision = number(anchor.revision);
+export function anchorView(
+  project: string,
+  anchor: Record<string, unknown>,
+  targets?: LedgerTargets,
+): AnchorView {
+  const named = number(anchor.revision);
+  const revision = named !== null && named >= 1 ? named : null;
   const at = revision === null ? '' : ` r${revision}`;
   const message = text(anchor.message);
   if (message !== null) {
@@ -200,7 +212,17 @@ export function anchorView(project: string, anchor: Record<string, unknown>): An
   if (artifact !== null) {
     const digest = text(anchor.sha256);
     const sha = digest === null ? '' : ` (sha256 ${digest.slice(0, 12)}…)`;
-    return { text: visible(`artifact ${artifact}${at}${sha}`), href: null, quote: null };
+    const file = fileTarget(project, artifact, revision, targets);
+    return { text: `${file.text}${visible(sha)}`, href: file.href, quote: null };
+  }
+  const delegation = text(anchor.delegation);
+  if (delegation !== null) {
+    // The platform's own record of what a delegated run returned.
+    return {
+      text: `the outcome of delegation ${visible(delegation)}`,
+      href: delegationHref(project, delegation, targets),
+      quote: null,
+    };
   }
   const document = text(anchor.document);
   const block = text(anchor.block);
@@ -257,6 +279,7 @@ export function provenanceView(
   project: string,
   record: Pick<EntryView, 'basis' | 'anchors'> &
     Partial<Pick<EntryView, 'type' | 'status' | 'author'>>,
+  targets?: LedgerTargets,
 ): { basis: string | null; anchors: AnchorView[]; constraint: boolean; accepted: boolean } {
   const accepted = acceptedFromFold(record);
   const words = record.basis === null ? null : (BASIS_WORDS[record.basis] ?? visible(record.basis));
@@ -265,7 +288,7 @@ export function provenanceView(
     : words;
   return {
     basis,
-    anchors: record.anchors.map((anchor) => anchorView(project, anchor)),
+    anchors: record.anchors.map((anchor) => anchorView(project, anchor, targets)),
     accepted,
     // A decision in effect on the user's words is a standing constraint (CM-16), and so is
     // one the user accepted from a fold's proposal.

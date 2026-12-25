@@ -13,7 +13,9 @@ import { visible } from './text';
 
 const STATUSES: Readonly<Record<string, string>> = {
   open: 'Open: raised and not settled; it needs a fix, a dismissal or a decision.',
-  fixed: 'Fixed: a re-check found it resolved on a later revision, or the user set it. Settled.',
+  fixed:
+    "Fixed: a re-check or a check of the platform's found it resolved, or the user set it. " +
+    'Settled.',
   dismissed:
     'Dismissed: the agent or the user set it aside with a reason, kept beside it. An ' +
     "agent's dismissal stays unresolved for the gate until a review accepts the reason or " +
@@ -200,6 +202,7 @@ export function actorText(actor: string): string {
   if (kind === 'user') return 'the user';
   if (actor === 'platform:math') return 'the math check';
   if (actor === 'platform:figure') return 'the figure check';
+  if (actor === 'platform:reference') return 'the check of cited identifiers';
   if (kind === 'platform') return `the platform (${id})`;
   if (kind === 'harness') return 'the harness';
   return actor;
@@ -226,6 +229,9 @@ export function severityText(severity: string): string {
 /** Which review raised a finding, and how (CR-17), as far as the reviews loaded say. */
 export function raisedText(finding: Finding, review: Review | undefined): string {
   if (finding.review_id === null) return 'Raised by the platform.';
+  // Its check runs before the review's first turn, and no model of that review read it.
+  if (finding.identifiers)
+    return `Raised by the platform's check of cited identifiers, in review ${finding.review_id}.`;
   if (!review) return `Raised by review ${finding.review_id}.`;
   const model = review.resolved_model ?? 'an unknown model';
   const alias = review.alias ? `, alias ${review.alias}` : '';

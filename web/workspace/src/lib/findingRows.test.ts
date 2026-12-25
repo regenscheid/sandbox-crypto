@@ -11,11 +11,12 @@ import {
   noticeFindings,
   onFindingChange,
   announceFindingChange,
+  REFRESH_AT_MOST,
   SessionFindings,
   STATEMENT_CHARS,
 } from './findingRows';
 import type { RunEvent } from './api-types';
-import type { Finding, FindingStatus, LatestRecheck } from './reviews';
+import type { Finding, FindingStatus, LatestRecheck, Transition } from './reviews';
 
 const finding = (more: Partial<Finding> = {}): Finding => ({
   finding_id: 'finding-1',
@@ -40,6 +41,16 @@ const recheck = (answer: LatestRecheck['answer'], why = ''): LatestRecheck => ({
   messages: [],
   reviewer: { alias: null, resolved_model: null, rubric: 'r' },
   at: 0,
+});
+
+const step = (more: Partial<Transition>): Transition => ({
+  revision: 1,
+  status: 'open',
+  actor: 'review:review-1',
+  reason: 'finding created',
+  payload: {},
+  created: 0,
+  ...more,
 });
 
 describe('noticeFindings', () => {
@@ -108,6 +119,34 @@ describe('findingRow', () => {
     expect(titled('note').severityLabel).toBe('Note');
     expect(titled('odd').severityLabel).toBe('odd');
   });
+  it('titles what the check of cited identifiers raised as a citation to check', () => {
+    const row = (identifiers: Record<string, string> | null) =>
+      findingRow(
+        'p1',
+        's1',
+        // The works are the finding's own, not a row of a history page that may not hold it.
+        finding({ severity: 'warn', category: 'reference', identifiers, history: [] }),
+        2,
+      );
+    const raised = row({ 'eprint:2023/9999': 'ePrint 2023/9999' });
+    expect(raised.severityLabel).toBe('Citation to check');
+    expect(raised.severityMeaning).toBe('a citation to check, or to correct');
+    expect(raised.words.says).toBe('the check says');
+    expect(raised.words.by).toBe('Platform');
+    // A reviewer that read the paper says more: that the citation is wrong.
+    expect(row(null).severityLabel).toBe('Needs correction');
+    expect(row(null).words.says).toBe('reviewer says');
+    expect(row(null).words.by).toBe('Reviewer');
+  });
+
+  it("says the math check's words are not a reviewer's either", () => {
+    const row = findingRow('p1', 's1', finding({ category: 'math', origin: 'math' }), 2);
+    expect(row.words).toEqual({
+      by: 'Platform',
+      says: 'the check says',
+      title: "The check's words, shown as text",
+    });
+  });
   it('says an open finding whose last re-check could not decide is so', () => {
     const row = findingRow(
       'p1',
@@ -127,6 +166,28 @@ describe('findingRow', () => {
     );
     expect(row.recheck).toBe('Last re-check resolved');
     expect(findingRow('p1', 's1', finding(), 2).recheck).toBeNull();
+  });
+  it('says who made a finding fixed without a re-check, and why', () => {
+    const fixed = (more: Partial<Transition>, latest_recheck: LatestRecheck | null = null) =>
+      findingRow(
+        'p1',
+        's1',
+        finding({
+          status: 'fixed',
+          latest_recheck,
+          history: [step({}), step({ revision: 2, status: 'fixed', ...more })],
+        }),
+        2,
+      ).recheck;
+    const reason = 'Every identifier it names has since been seen: ePrint 2022/214 in msg-7.';
+    const undecided = recheck('inconclusive', 'It cannot tell.');
+    expect(fixed({ actor: 'platform:reference', reason }, undecided)).toBe(
+      `Fixed by the check of cited identifiers: ${reason}`,
+    );
+    expect(fixed({ actor: 'user:user', reason: 'It is right.' })).toBe(
+      'Fixed by the user: It is right.',
+    );
+    expect(fixed({ answer: 'resolved' }, recheck('resolved'))).toBe('Last re-check resolved');
   });
   it('links a ledger anchor to the entry at its revision, and a document block to it', () => {
     const row = findingRow(
@@ -180,17 +241,44 @@ describe('SessionFindings', () => {
     const read = vi.fn(async (id: string) => finding({ finding_id: id }));
     const wanted = vi.fn();
     const findings = new SessionFindings(state, read, wanted);
-    findings.want(['finding-1', 'finding-2']);
-    findings.want(['finding-1']);
+    findings.want('r1', ['finding-1', 'finding-2']);
+    // The run writes on, and its rows are as they were: nothing new to read at once.
+    findings.want('r1', ['finding-1', 'finding-2']);
     expect(wanted).toHaveBeenCalledTimes(1);
-    await findings.refresh(false);
+    await findings.refresh(false, ['r1']);
     expect(read).toHaveBeenCalledTimes(2);
-    await findings.refresh(false);
+    // Offered again in a later run, a finding has one record, read already.
+    findings.want('r2', ['finding-1']);
+    expect(wanted).toHaveBeenCalledTimes(1);
+    await findings.refresh(false, ['r1', 'r2']);
     expect(read).toHaveBeenCalledTimes(2);
     read.mockImplementation(async (id: string) => finding({ finding_id: id, status: 'fixed' }));
-    await findings.refresh(true);
+    await findings.refresh(true, ['r1', 'r2']);
     expect(read).toHaveBeenCalledTimes(4);
     expect(state.found['finding-1']!.status).toBe('fixed');
+  });
+  it('reads the latest of the conversation again, not those shown last', async () => {
+    const read = vi.fn(async (id: string) => finding({ finding_id: id }));
+    const findings = new SessionFindings(emptyFindings(), read);
+    const named = (run: string, count: number) =>
+      Array.from({ length: count }, (_, index) => `${run}-${index}`);
+    findings.want('r3', ['r3-0', 'r3-1']);
+    await findings.refresh(true, ['r3']);
+    // Two earlier runs come in above, with more findings than one refresh reads again; the
+    // first of them was offered in the oldest run too.
+    findings.want('r1', ['r3-0', ...named('r1', REFRESH_AT_MOST)]);
+    findings.want('r2', named('r2', REFRESH_AT_MOST - 3));
+    await findings.refresh(false, ['r1', 'r2', 'r3']);
+    read.mockClear();
+    await findings.refresh(true, ['r1', 'r2', 'r3']);
+    expect(read.mock.calls.map(([id]) => id).sort()).toEqual(
+      ['r1-19', ...named('r2', REFRESH_AT_MOST - 3), 'r3-0', 'r3-1'].sort(),
+    );
+    // A run that left the conversation is read no more, changed or not.
+    findings.invalidate();
+    read.mockClear();
+    await findings.refresh(true, ['r3']);
+    expect(read.mock.calls.map(([id]) => id).sort()).toEqual(['r3-0', 'r3-1']);
   });
   it('reads them all again after a change, and keeps a failure beside the row', async () => {
     const state = emptyFindings();
@@ -198,16 +286,16 @@ describe('SessionFindings', () => {
       throw new Error('not found');
     });
     const findings = new SessionFindings(state, read);
-    findings.want(['finding-1']);
-    await findings.refresh(false);
+    findings.want('r1', ['finding-1']);
+    await findings.refresh(false, ['r1']);
     expect(state.failed['finding-1']).toBe('not found');
     read.mockImplementation(async () => finding());
     const off = onFindingChange('p1', 's1', () => findings.invalidate());
     announceFindingChange('p1', 'other');
-    await findings.refresh(false);
+    await findings.refresh(false, ['r1']);
     expect(read).toHaveBeenCalledTimes(1);
     announceFindingChange('p1', 's1');
-    await findings.refresh(false);
+    await findings.refresh(false, ['r1']);
     off();
     expect(state.found['finding-1']!.status).toBe('open');
     expect(state.failed['finding-1']).toBeUndefined();

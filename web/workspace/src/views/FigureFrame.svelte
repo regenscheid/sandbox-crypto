@@ -198,6 +198,7 @@
       referrerpolicy="no-referrer"
       title={alt}
       class:pending={!drawn}
+      inert={!drawn}
       style:height="{drawn ? height : 0}px"
       onload={loaded}
     ></iframe>
@@ -208,12 +209,16 @@
 </div>
 
 <style>
+  /* The height is the page's: the border goes round it, not into it. */
   iframe {
     display: block;
-    width: 100%;
+    box-sizing: content-box;
+    width: calc(100% - 2px);
     border: 1px solid var(--border, #ccc);
   }
+  /* Out of sight until it is drawn, and `inert` out of reach, but not `visibility: hidden`:
+     Chromium never let the viewer's frame draw a PDF's page while it was hidden that way. */
   iframe.pending {
-    visibility: hidden;
+    opacity: 0;
   }
 </style>

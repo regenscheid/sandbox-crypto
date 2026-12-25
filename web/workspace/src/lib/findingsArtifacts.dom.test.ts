@@ -96,11 +96,11 @@ it('updates a row in the conversation when its finding is read again', async () 
     findings,
   });
   expect(target.textContent).toContain('Reading the finding…');
-  await findings.refresh(false);
+  await findings.refresh(false, ['run-1']);
   flushSync();
   expect(target.querySelector('.finding-chip')!.textContent).toBe('Open');
   read.mockImplementation(async () => finding({ status: 'fixed', revision: 3 }));
-  await findings.refresh(true);
+  await findings.refresh(true, ['run-1']);
   flushSync();
   expect(target.querySelector('.finding-chip')!.textContent).toBe('Fixed');
 });

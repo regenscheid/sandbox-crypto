@@ -13,6 +13,7 @@ import asyncio
 import contextlib
 import hashlib
 import hmac
+import itertools
 import json
 import os
 import re
@@ -50,6 +51,11 @@ MAX_RECORDS = 4096
 MAX_ACTIVE = 128
 PAGE_EVENTS = 32
 AUTH_TIMEOUT = 10.0
+START_TRIES = 100
+"""The tries, one every 0.05 s, a bridge gives the daemon it started to serve."""
+CLEAN_TRIES = 300
+"""The tries it gives one that still runs: a daemon serves only once it has ended what a
+dead one left, which a sandbox with very many processes makes slow."""
 PUSH_BUFFER = 1024 * 1024
 """Bytes the bridge may have unsent before the daemon pushes nothing more and the
 worker's replay brings the rest, so a bridge that stops reading never holds up the
@@ -531,8 +537,14 @@ class Daemon:
         )
 
     async def serve(self) -> None:
+        # Bound first, so that a second daemon of this endpoint fails here, but serving only
+        # once what follows is over: a job accepted before then would note its session among
+        # those of the dead daemon's jobs, and be killed with them.
         server = await asyncio.start_unix_server(
-            self.client, address(self.token, self.root), limit=executor.MAX_REQUEST
+            self.client,
+            address(self.token, self.root),
+            limit=executor.MAX_REQUEST,
+            start_serving=False,
         )
         # A dead daemon cannot own jobs any more. Reap this endpoint's old incarnation
         # marks, with start-time checks against PID reuse, and the sessions its jobs
@@ -556,6 +568,7 @@ class Daemon:
             loop.add_signal_handler(signum, self.stop.set)
         try:
             async with server:
+                await server.start_serving()
                 await self.stop.wait()
         finally:
             self.stopping = True
@@ -646,13 +659,14 @@ async def bridge(
             raise RuntimeError("bootstrap pipe unavailable") from None
         process.stdin.write((token + "\n").encode())
         process.stdin.close()
-        for attempt in range(100):
+        for tries in itertools.count(1):
             await asyncio.sleep(0.05)
             try:
                 connection = await connect(token, root)
                 break
             except (ConnectionRefusedError, FileNotFoundError):
-                if attempt == 99:
+                patience = CLEAN_TRIES if process.poll() is None else START_TRIES
+                if tries >= patience or incoming.at_eof():  # or its worker closed it
                     process.terminate()
                     await asyncio.to_thread(process.wait, timeout=5)
                     raise

@@ -4,7 +4,7 @@
 import { flushSync, mount, unmount } from 'svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import LedgerEntryView from '../views/LedgerEntryView.svelte';
-import type { EntryView, WorkRecord } from './api-types';
+import type { EntryView, LedgerTargets, WorkRecord } from './api-types';
 
 const mounted: ReturnType<typeof mount>[] = [];
 afterEach(() => {
@@ -79,8 +79,17 @@ const record = (n: number, fields: Partial<WorkRecord> = {}): WorkRecord => ({
   ...fields,
 });
 
-/** The entry, its gate, and its work records by `before` (a status for a failed read). */
-function server(shown: EntryView, pages: Record<string, WorkRecord[] | number>): string[] {
+const NONE: LedgerTargets = { sessions: {}, paths: {} };
+
+/**
+ * The entry, its gate, and its work records by `before` (a status for a failed read), with
+ * what each page's records name, and the entry (`entry`).
+ */
+function server(
+  shown: EntryView,
+  pages: Record<string, WorkRecord[] | number>,
+  targets: Record<string, LedgerTargets> = {},
+): string[] {
   const urls: string[] = [];
   vi.stubGlobal(
     'fetch',
@@ -90,7 +99,8 @@ function server(shown: EntryView, pages: Record<string, WorkRecord[] | number>):
         new Response(JSON.stringify(value), { status });
       const found = new URL(url, 'http://localhost');
       if (found.pathname.endsWith('/work')) {
-        const page = pages[found.searchParams.get('before') ?? ''];
+        const before = found.searchParams.get('before') ?? '';
+        const page = pages[before];
         if (typeof page === 'number' || page === undefined) {
           return reply({ error: { kind: 'unavailable', message: 'no work now' } }, page ?? 404);
         }
@@ -104,6 +114,7 @@ function server(shown: EntryView, pages: Record<string, WorkRecord[] | number>):
             records: page,
             next_before: next === 1 ? null : next,
           },
+          targets: targets[before] ?? NONE,
         });
       }
       if (found.pathname.endsWith('/gate')) {
@@ -122,7 +133,12 @@ function server(shown: EntryView, pages: Record<string, WorkRecord[] | number>):
           },
         });
       }
-      return reply({ project_id: 'p1', observed_at: 'now', entry: shown });
+      return reply({
+        project_id: 'p1',
+        observed_at: 'now',
+        entry: shown,
+        targets: targets.entry ?? NONE,
+      });
     }),
   );
   return urls;
@@ -164,6 +180,63 @@ describe('the work records on an entry', () => {
     ]);
     expect(tried(root)).toEqual(['Attempt 3.', 'Attempt 2.', 'Attempt 1.']);
     expect(button(root, 'Older work records')).toBeUndefined();
+  });
+
+  it('open, with the entry, what they rest on, as each answer names it', async () => {
+    const shown: EntryView = {
+      ...entry('claim'),
+      anchors: [{ artifact: 'art-1', revision: 1 }],
+      evidence: [
+        {
+          evidence_id: 'ev-1',
+          role: 'independent_check',
+          type: 'proof',
+          target: 'delegation',
+          target_id: 'dlg-1',
+          revision: null,
+          block: null,
+          span: null,
+          sha256: null,
+          checked: 1,
+          locator: null,
+          scope: null,
+          added: 2,
+          handle: null,
+        },
+      ],
+    };
+    server(
+      shown,
+      {
+        '': [record(2, { references: [{ delegation: 'dlg-2' }] })],
+        '2': [
+          record(1, {
+            references: [{ artifact: 'art-2', revision: 3 }],
+            anchors: [{ delegation: 'dlg-3' }],
+          }),
+        ],
+      },
+      {
+        entry: { sessions: { 'dlg-1': 's1' }, paths: { 'art-1@1': 'shared/log.txt' } },
+        '': { sessions: { 'dlg-2': 's2' }, paths: {} },
+        '2': { sessions: { 'dlg-3': 's3' }, paths: { 'art-2@3': 'shared/ff.json' } },
+      },
+    );
+    const root = show();
+    await settle();
+    button(root, 'Older work records')!.click();
+    await settle();
+    const links = Object.fromEntries(
+      [...root.querySelectorAll('a')].map((a) => [a.textContent, a.getAttribute('href')]),
+    );
+    expect(links).toMatchObject({
+      'shared/log.txt r1': '#/projects/p1/artifacts/art-1/revisions/1',
+      'delegation dlg-1': '#/projects/p1/sessions/s1/agents/dlg-1',
+      // The first page's stay open once an older page is read.
+      'the outcome of delegation dlg-2': '#/projects/p1/sessions/s2/agents/dlg-2',
+      'shared/ff.json r3': '#/projects/p1/artifacts/art-2/revisions/3',
+      'the outcome of delegation dlg-3': '#/projects/p1/sessions/s3/agents/dlg-3',
+    });
   });
 
   it('are not read for an entry that holds none', async () => {

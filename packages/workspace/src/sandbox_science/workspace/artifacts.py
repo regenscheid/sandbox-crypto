@@ -9,7 +9,8 @@ Routes (docs/specs/pdf-viewer.md, PV-4):
   recorded files, or both, of a session or a run, with a path that has ``TEXT`` (research
   artifacts, RA-37); and says whether the viewer is on.
 - ``GET /api/v0/projects/{project}/artifacts/{artifact}/revisions?before=N`` lists one
-  artifact's revisions, the newest first, twenty at a time, tombstones included (RA-37).
+  artifact's revisions, the newest first, twenty at a time, tombstones included (RA-37),
+  and says whether the viewer is on, for the page that shows one revision.
 - ``GET /api/v0/projects/{project}/artifacts/{artifact}/revisions/{revision}/viewer
   ?sha256=HEX`` mints a capability for that exact revision of a PDF and answers the viewer's
   URL on the preview origin, which opens it for 10 minutes (PV-3).
@@ -80,6 +81,8 @@ class RevisionListing(Contract):
     revisions: list[ArtifactEntry]
     next_before: int | None
     """The next page's cursor, a revision number; ``None`` at the end."""
+    viewer: bool
+    """Whether the PDF viewer's origin is on, for the page that shows one revision."""
 
 
 class ArtifactListing(Contract):
@@ -210,6 +213,7 @@ async def revisions(request: web.Request) -> web.Response:
         raise ProjectError(ErrorKind.INVALID_REQUEST, "invalid revision cursor")
     before = int(raw_before) if raw_before else None
     context = request.app[CONTEXT]
+    on = request.app.get(PREVIEW) is not None
 
     def read() -> str:
         context.projects.get(project)
@@ -217,7 +221,9 @@ async def revisions(request: web.Request) -> web.Response:
         found, next_before = inventory.history(project, artifact, before=before)
         result = artifact in inventory.results(project, [artifact])
         answer = RevisionListing(
-            revisions=[_entry(revision, result) for revision in found], next_before=next_before
+            revisions=[_entry(revision, result) for revision in found],
+            next_before=next_before,
+            viewer=on,
         )
         return dumps(answer.model_dump(mode="json"))
 

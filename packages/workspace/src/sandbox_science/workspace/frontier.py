@@ -6,7 +6,8 @@ categories, in the order they were defined (``after``, ``limit``); ``GET
 …/frontier/{category}`` its frontier: the best known results under each set of
 conditions, with those dominated, not compared and the candidates (LG-20 to LG-23), as
 many as ``limit`` groups from ``groups_after`` on, and the first ``SHOWN_RESULTS`` of
-each kind of result in a group, with how many more;
+each kind of result in a group, with how many more, and beside them the path of each file
+their evidence pins (``targets``);
 ``GET …/frontier/{category}/definition`` one category, at its current revision or
 ``revision``; ``GET …/frontier/{category}/history`` its changes to the best known, newest
 first (``before``, ``limit``), and ``GET …/frontier/{category}/past?at=`` its best known
@@ -18,7 +19,7 @@ from __future__ import annotations
 
 import re
 from datetime import UTC, datetime
-from typing import Final
+from typing import Any, Final
 
 from aiohttp import web
 from pydantic import AwareDatetime
@@ -34,6 +35,7 @@ from sandbox_science.orchestrator.ledger.models import (
     FrontierHistory,
     FrontierPast,
     FrontierView,
+    LedgerTargets,
 )
 from sandbox_science.orchestrator.projects import ProjectError
 
@@ -73,6 +75,9 @@ class FrontierAnswer(Contract):
     """The key of the page's last group, when more follow: ``groups_after_key`` reads
     on from it, whatever changed between reads."""
     """Where the next page of groups begins; none on the last."""
+    targets: LedgerTargets
+    """The paths of the files the evidence of the results listed pins. A result names no
+    review or delegation, so there is no session."""
 
 
 class FrontierHistoryAnswer(Contract):
@@ -153,21 +158,35 @@ async def frontier(request: web.Request) -> web.Response:
         end = first + limit
         page = ordered[first:end]
         more = len(ordered) > end
+        shown = view.model_copy(
+            update={
+                "groups": [_shown(group) for group in page],
+                "unplaced": view.unplaced[:SHOWN_RESULTS],
+                "unplaced_more": max(0, len(view.unplaced) - SHOWN_RESULTS),
+            }
+        )
         return FrontierAnswer(
             project_id=project,
             observed_at=datetime.now(UTC),
-            frontier=view.model_copy(
-                update={
-                    "groups": [_shown(group) for group in page],
-                    "unplaced": view.unplaced[:SHOWN_RESULTS],
-                    "unplaced_more": max(0, len(view.unplaced) - SHOWN_RESULTS),
-                }
-            ),
+            frontier=shown,
             next_groups_after=start + limit if more and after_key is None else None,
             next_groups_key=page[-1].key if more and page else None,
+            targets=ledger.targets(project, _files(shown)),
         ).model_dump_json()
 
     return await read_answer(request, project, read)
+
+
+def _files(shown: FrontierView) -> list[dict[str, Any]]:
+    """The files the evidence of the results in ``shown`` pins, each as an anchor names one."""
+    results = list(shown.unplaced)
+    for group in shown.groups:
+        results += [*group.best, *group.dominated, *group.not_compared, *group.candidates]
+    return [
+        {"artifact": file["artifact_id"], "revision": file["revision"]}
+        for result in results
+        for file in result.artifacts
+    ]
 
 
 def _past(found: FrontierPast) -> FrontierPast:

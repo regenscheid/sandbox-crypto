@@ -113,9 +113,9 @@ AUTHOR_SPECS = (
         (
             "Main agent only, on an open finding: fix names the revisions, or for a "
             "finding on messages the later message, that address it and queues its "
-            "re-check, which alone makes it fixed; dismiss sets it aside with a reason of "
-            f"at most {DISMISSAL_CHARACTERS:,} characters, which the user and the next "
-            "review see."
+            "re-check: the re-check makes it fixed, not the claim; dismiss sets it aside "
+            f"with a reason of at most {DISMISSAL_CHARACTERS:,} characters, which the user "
+            "and the next review see."
         ),
         {
             "finding": {"type": "string"},

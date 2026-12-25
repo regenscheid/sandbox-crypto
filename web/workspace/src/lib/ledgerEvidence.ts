@@ -6,10 +6,17 @@
  * in the workspace. The target is the platform's record; the role, type and scope are what
  * the author asserts, and are shown as text.
  */
-import type { EntryFinding, EvidenceLink } from './api-types';
+import type { EntryFinding, EvidenceLink, LedgerTargets } from './api-types';
 import type { LinkTarget } from './ledger';
-import { statusText } from './ledger';
-import { documentHref, ENTRY_NAME, findingHref, ledgerEntryHref, pdfHref } from './router';
+import { delegationHref, fileTarget, statusText } from './ledger';
+import {
+  documentHref,
+  ENTRY_NAME,
+  findingHref,
+  ledgerEntryHref,
+  pdfHref,
+  reviewHref,
+} from './router';
 import { visible } from './text';
 
 /** An evidence link's role, in words. */
@@ -35,11 +42,18 @@ export const EVIDENCE_TYPE_WORDS: Record<EvidenceLink['type'], string> = {
 export const EVIDENCE_SHOWN = 50;
 
 /**
- * Where an evidence link's pinned target leads: an entry at the revision it pins, or a
- * document block at its revision. An artifact revision (named with the start of its
- * SHA-256) and a review are named: the workspace has no page for either by ID alone.
+ * Where an evidence link's pinned target leads: an entry at the revision it pins, a
+ * document block at its revision, a file at its revision, named by its path with the start
+ * of its SHA-256, or a review or a delegation's card in its session. The server answers the
+ * paths and the sessions beside the entry (`targets`): a file without a path is named by
+ * its ID and still leads to its page, and a review or a delegation without a session, which
+ * the project does not hold, is only named.
  */
-export function evidenceTarget(project: string, link: EvidenceLink): LinkTarget {
+export function evidenceTarget(
+  project: string,
+  link: EvidenceLink,
+  targets?: LedgerTargets,
+): LinkTarget {
   const pinned = link.revision === null ? '' : ` r${link.revision}`;
   switch (link.target) {
     case 'entry': {
@@ -51,8 +65,9 @@ export function evidenceTarget(project: string, link: EvidenceLink): LinkTarget 
       };
     }
     case 'artifact': {
+      const file = fileTarget(project, link.target_id, link.revision, targets);
       const digest = link.sha256 === null ? '' : ` (sha256 ${link.sha256.slice(0, 12)}…)`;
-      return { text: `artifact ${link.target_id}${pinned}${digest}`, href: null };
+      return { text: `${file.text}${digest}`, href: file.href };
     }
     case 'block': {
       const span = link.span === null ? '' : `, math span ${link.span}`;
@@ -64,10 +79,18 @@ export function evidenceTarget(project: string, link: EvidenceLink): LinkTarget 
             : documentHref(project, link.target_id, link.revision, link.block),
       };
     }
-    case 'review':
-      return { text: `review ${link.target_id}`, href: null };
+    case 'review': {
+      const session = targets?.sessions[link.target_id];
+      return {
+        text: `review ${link.target_id}`,
+        href: session === undefined ? null : reviewHref(project, session, link.target_id),
+      };
+    }
     case 'delegation':
-      return { text: `delegation ${link.target_id}${checkedBy(link.locator)}`, href: null };
+      return {
+        text: `delegation ${link.target_id}${checkedBy(link.locator)}`,
+        href: delegationHref(project, link.target_id, targets),
+      };
     case 'quote': {
       const name = link.handle ?? link.target_id;
       const where = quoteWhere(link.locator);
@@ -81,19 +104,20 @@ export function evidenceTarget(project: string, link: EvidenceLink): LinkTarget 
   }
 }
 
-/**
- * What a delegation's check returned, as its link records it: its verdict and status, and
- * the note its parent gave the checker, which is the requester's note, not evidence (LG-17).
- */
+/** What a delegation's check returned, as its link records it: its verdict and status. */
 export function checkedBy(locator: Record<string, unknown> | null): string {
   if (locator === null) return '';
   const said = [locator.verdict, locator.status].filter((v) => typeof v === 'string');
-  const outcome = said.length > 0 ? ` (${said.join(', ')})` : ` (${String(locator.ended)})`;
-  const note =
-    typeof locator.note === 'string'
-      ? `; the requester's note, not evidence: “${locator.note}”`
-      : '';
-  return `${outcome}${note}`;
+  return said.length > 0 ? ` (${said.join(', ')})` : ` (${String(locator.ended)})`;
+}
+
+/**
+ * The note a delegation's parent gave the checker, which is the requester's note, not
+ * evidence (LG-17), so it stands after the link and is no part of it; empty for none.
+ */
+export function requesterNote(link: EvidenceLink): string {
+  const note = link.target === 'delegation' ? link.locator?.note : null;
+  return typeof note === 'string' ? `; the requester's note, not evidence: “${visible(note)}”` : '';
 }
 
 /** The identifiers a library quote's reference names, such as `eprint 2015/625`. */

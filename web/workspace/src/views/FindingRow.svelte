@@ -5,7 +5,8 @@
   as its code point, its anchors in words with links to the document block or the ledger
   entry, the successor that replaced it, the latest re-check's answer, and the full card in
   the session's review panel. It shows the finding as last read, so a status set after the
-  notice (a re-check, the author or the user) shows here too.
+  notice (a re-check, the author or the user) shows here too. It has no live role of its own:
+  the conversation's log reads out what is new in it, and adds earlier rows without a word.
 -->
 <script lang="ts">
   import { findingRow, type FindingNotice } from '../lib/findingRows';
@@ -32,7 +33,10 @@
   const row = $derived(finding ? findingRow(projectId, sessionId, finding, notice.revision) : null);
 </script>
 
-<article class="finding-row" aria-label={`Reviewer finding ${visible(notice.finding)}`}>
+<article
+  class="finding-row"
+  aria-label={`${row?.words.by ?? 'Reviewer'} finding ${visible(notice.finding)}`}
+>
   {#if row}
     <header>
       <span class={`finding-chip ${row.chipClass}`}>{row.chip}</span>
@@ -40,8 +44,8 @@
       <span class="muted">· {row.category}</span>
       <a class="finding-card-link" href={row.card}>Details</a>
     </header>
-    <p class="finding-statement" title="The reviewer's words, shown as text">
-      <span class="finding-says">reviewer says</span>
+    <p class="finding-statement" title={row.words.title}>
+      <span class="finding-says">{row.words.says}</span>
       {row.statement}
     </p>
     {#if row.anchors.length}<ul class="finding-anchors" aria-label="Where">
@@ -65,7 +69,7 @@
         >Details</a
       >
     </header>
-    <p class="muted" role={failed ? 'alert' : 'status'}>
+    <p class="muted">
       {failed ? `It could not be read: ${failed}` : 'Reading the finding…'}
     </p>
   {/if}

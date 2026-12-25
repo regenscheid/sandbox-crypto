@@ -145,13 +145,13 @@ describe('the chat', () => {
       'Read [2026/260](https://eprint.iacr.org/2026/260) and [the PDF](https://eprint.iacr.org/2026/260.pdf).',
     );
     expect(plain).toContain('hidden-banner folded');
-    expect(plain).not.toContain('role="status"');
     expect(plain).toMatch(/<details class="plain-links[^"]*"><summary[^>]*>Links \(2\)<\/summary>/);
     expect(plain).toContain('https://eprint.iacr.org/2026/260.pdf');
     const disguised = reply(
       'Read [eprint.iacr.org/2026/260](https://evil.example/260) and [the PDF](https://eprint.iacr.org/2026/260.pdf).',
     );
-    expect(disguised).toContain('role="status"');
+    expect(disguised).toContain('class="hidden-banner');
+    expect(disguised).not.toContain('hidden-banner folded');
     expect(disguised).toContain('Links that may not lead where their words say');
     expect(disguised).toContain('https://evil.example/260');
     expect(disguised).toMatch(/<summary[^>]*>Other links \(1\)<\/summary>/);

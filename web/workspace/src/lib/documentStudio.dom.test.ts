@@ -158,6 +158,16 @@ async function open(
   await settle();
   return { root, given };
 }
+it.each([
+  ['a paragraph', 'b2', 'P', 'Prose.'],
+  ["a list's item, for the paragraph in it", 'b7', 'LI', 'Two.'],
+  ["the paragraph in a list's item", 'b12', 'P', 'Four.'],
+])('marks %s that a link names', async (_, block, tag, words) => {
+  server().revise('# Notes\n\nProse.\n\n- One.\n- Two.\n\n1. Three.\n\n2. Four.\n');
+  const { root } = await open({ revision: 2, block });
+  const marked = await shown(() => root.querySelector('.focused'));
+  expect([marked.tagName, marked.textContent!.trim()]).toEqual([tag, words]);
+});
 const rich = (root: HTMLElement) =>
   root.querySelector<HTMLElement>('[aria-label="Rich document editor"]');
 const button = (root: HTMLElement, name: string) =>

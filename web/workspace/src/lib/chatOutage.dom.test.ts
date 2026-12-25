@@ -87,7 +87,7 @@ it('shows a message once across the runs it was given to, with its held state', 
   const bubbles = [...target.querySelectorAll('.user-message')];
   expect(bubbles).toHaveLength(1);
   expect(bubbles[0]!.textContent).toContain('test');
-  expect(bubbles[0]!.querySelector('[role="status"]')?.textContent).toBe(
+  expect(bubbles[0]!.querySelector('.held')?.textContent).toBe(
     'Held: the model service could not be reached, and nothing retries it. Resume sends it once more when the service is back',
   );
   const notes = [...target.querySelectorAll('.transcript-note.problem')].map((n) => n.textContent);
@@ -112,7 +112,7 @@ it('offers Send again and Discard for a held message no Resume would send', () =
     mount(ChatRun, { target, props: { run, held: new Map([['m1', stopped]]), settle } }),
   );
   flushSync();
-  expect(target.querySelector('[role="status"]')?.textContent).toBe(
+  expect(target.querySelector('.held')?.textContent).toBe(
     'Held: you stopped its research before it answered it. Send it again, or discard it',
   );
   expect(asked(target)).toEqual(['Send again', 'Discard']);

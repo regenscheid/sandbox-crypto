@@ -29,6 +29,7 @@ from sandbox_science.orchestrator.worker_client import WorkerAPIError, WorkerCli
 
 from .ledger_support import AnchoredLedger as Ledger
 from .scripted import ToolCall
+from .test_ledger_evidence import publish
 
 CONTEXT = ExecutionContext(project_id="p", session_id="s", environment_id="env")
 OTHER = ExecutionContext(project_id="p", session_id="s2", environment_id="env2")
@@ -593,6 +594,36 @@ async def test_a_delegated_run_adds_evidence_from_a_results_file(ledger: Ledger)
         ("independent_check", "C-2", 1)
     ]
     assert read["asserted_only"] is False
+
+
+@pytest.mark.asyncio
+async def test_a_read_gives_an_evidence_link_as_it_is_kept(ledger: Ledger, tmp_path: Path) -> None:
+    """An agent reads these fields of a link, in this order, and no other: what the
+    workspace opens and names its target with (``LedgerTargets``) is no part of it."""
+    artifact, digest = publish(ledger, tmp_path)
+    claim = {"type": "claim", "origin": "project", "title": "K", "statement": "s"}
+    item = {"role": "supports", "type": "finite_test", "artifact": artifact, "revision": 1}
+    made = await use(
+        tool(ledger), "ledger_change", reason="r", changes=[claim | {"evidence": [item]}]
+    )
+    assert "entries" in made, made
+    (link,) = (await use(tool(ledger), "ledger_read", entry="C-1"))["evidence"]
+    assert list(link.items()) == [
+        ("evidence_id", link["evidence_id"]),
+        ("role", "supports"),
+        ("type", "finite_test"),
+        ("target", "artifact"),
+        ("target_id", artifact),
+        ("revision", 1),
+        ("block", None),
+        ("span", None),
+        ("sha256", digest),
+        ("checked", None),
+        ("scope", None),
+        ("added", 1),
+        ("handle", None),
+        ("locator", None),
+    ]
 
 
 @pytest.mark.asyncio

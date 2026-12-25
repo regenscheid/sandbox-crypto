@@ -173,6 +173,11 @@
         was used.
       </p>
       {#if finding.source?.excluded}<p role="status">{String(finding.source.excluded)}</p>{/if}
+    {:else if finding.identifiers}<p>
+        Mechanical check of cited identifiers: no source of this project returned the
+        {Object.keys(finding.identifiers).length === 1 ? 'work' : 'works'} it names, which may well exist.
+        No reviewer model was used.
+      </p>
     {/if}
     {#each finding.macro_context?.problems ?? [] as problem}<p role="status">
         {problem} Display uses a diagnostic context.
@@ -183,7 +188,9 @@
           ? "The math check's statement"
           : finding.origin === 'figure'
             ? "The figure check's statement"
-            : "The reviewer's statement"}
+            : finding.identifiers
+              ? "The check's statement"
+              : "The reviewer's statement"}
       </h4>
       <Markdown source={finding.statement} {macros} />
       <HiddenBanner text={finding.statement} links />
@@ -301,8 +308,8 @@
           ? 'The math checker confirms accepted or removed formulas; unavailable evidence does not resolve a finding.'
           : finding.origin === 'figure'
             ? 'The figure check confirms accepted or removed figures; an unavailable check does not resolve a finding.'
-            : 'A claimed fix queues a re-check; only a re-check or the user makes a finding fixed.'} Setting
-        a status, or dismissing, is your explicit decision: give the reason in the explanation.
+            : "A claimed fix queues a re-check; only a re-check, the user or, for a finding of its own, the platform's check makes a finding fixed."}
+        Setting a status, or dismissing, is your explicit decision: give the reason in the explanation.
       </p>
       <!-- What the user decides on, exactly as agents read it (threat model, A3): the
            statement, the remedy and the latest explanation an agent gave. -->

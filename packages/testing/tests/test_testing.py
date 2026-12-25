@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""The fake clock and the waiting helper."""
+"""The fake clock, the waiting helper and the check of linear time."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from sandbox_science.contracts import Clock, wait_or_sleep
-from sandbox_science.testing import FakeClock, eventually
+from sandbox_science.testing import FakeClock, assert_linear, eventually
 
 
 def test_time_moves_only_when_advanced() -> None:
@@ -110,3 +110,16 @@ async def test_eventually_returns_the_value_and_reports_a_timeout() -> None:
     assert await eventually(answer) == 7
     with pytest.raises(AssertionError, match=r"the queue drained did not hold within 0\.02 s"):
         await eventually(lambda: False, timeout=0.02, describe="the queue drained")
+
+
+def test_only_work_that_grows_with_its_text_alone_is_linear() -> None:
+    def linear(text: str) -> int:
+        return sum(1 for char in text if char == "a")
+
+    def quadratic(text: str) -> int:
+        return sum(text.count("b", at) for at in range(len(text)))
+
+    assert_linear(linear, "a")
+    assert_linear(linear, "a", "(", ")")
+    with pytest.raises(AssertionError, match="for 64 times the text"):
+        assert_linear(quadratic, "a", size=16_384)

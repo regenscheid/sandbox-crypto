@@ -306,6 +306,11 @@ describe('the evidence and findings on an entry', () => {
         evidence({ target: 'artifact', target_id: HOSTILE, sha256: HOSTILE }),
         evidence({ target: 'block', target_id: 'javascript:x', block: HOSTILE, span: HOSTILE }),
         evidence({ target: 'review', target_id: HOSTILE }),
+        evidence({
+          target: 'delegation',
+          target_id: 'dlg-1',
+          locator: { ended: HOSTILE, note: HOSTILE },
+        }),
         evidence({ role: 'independent_check', checked: 2, scope: '\u202eevil' }),
       ],
       findings: [
@@ -321,7 +326,11 @@ describe('the evidence and findings on an entry', () => {
         } satisfies EntryFinding,
       ],
     });
-    const html = render(LedgerEntryBody, { props: { projectId: 'p1', entry } }).body;
+    const targets = {
+      sessions: { [HOSTILE]: 'javascript:alert(1)', 'dlg-1': 's1' },
+      paths: { [`${HOSTILE}@2`]: HOSTILE },
+    };
+    const html = render(LedgerEntryBody, { props: { projectId: 'p1', entry, targets } }).body;
     const found = inspect(html);
     expect(found.hostile).toBe(false);
     for (const href of found.hrefs) expect(href.startsWith('#/projects/'), href).toBe(true);
@@ -334,6 +343,18 @@ describe('the evidence and findings on an entry', () => {
     expect(found.hrefs).toContain(
       '#/projects/p1/documents/javascript%3Ax/revisions/2/blocks/' + encodeURIComponent(HOSTILE),
     );
+    // The file at the revision pinned, and the review in the session the server names.
+    expect(found.hrefs).toContain(
+      '#/projects/p1/artifacts/' + encodeURIComponent(HOSTILE) + '/revisions/2',
+    );
+    expect(found.hrefs).toContain(
+      '#/projects/p1/sessions/javascript%3Aalert(1)/reviews/' + encodeURIComponent(HOSTILE),
+    );
+    // A delegation's link ends before the note its parent wrote, which is shown after it.
+    const [, label] = /sessions\/s1\/agents\/dlg-1">(.*?)<\/a>/.exec(html)!;
+    expect(label).toMatch(/^delegation dlg-1 \(/);
+    expect(label).not.toContain('note');
+    expect(html).toContain("; the requester's note, not evidence: “");
   });
 
   it('say "asserted only" for a claim or result without evidence, and nothing for other types', () => {

@@ -12,7 +12,7 @@ import hashlib
 import json
 import re
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from typing import Any, cast
@@ -54,6 +54,7 @@ from .models import (
     FrontierPast,
     FrontierView,
     GateView,
+    LedgerTargets,
     Mutation,
     MutationResult,
     WorkPage,
@@ -98,6 +99,12 @@ class Ledger:
         from sandbox_science.orchestrator.context.history.reads import reference_reads  # no cycle
 
         return reference_reads(self.control, project, view.fields)
+
+    def targets(self, project: str, places: Iterable[Json]) -> LedgerTargets:
+        """The sessions of the reviews and delegations and the paths of the artifact
+        revisions that ``places`` name, for the workspace alone (LG-34)."""
+        with self.control.read() as tx:
+            return queries.targets(tx.sql, project, places)
 
     def entry(
         self,

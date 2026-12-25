@@ -19,7 +19,7 @@ from sandbox_science.orchestrator.ledger.tool import LedgerTool
 from .ledger_support import AnchoredLedger as Ledger
 from .test_ledger import DELEGATED, MAIN, NEW, change, events
 from .test_ledger import ledger as ledger
-from .test_ledger_evidence import publish
+from .test_ledger_evidence import publish, review
 
 REVIEWER = Author(kind="agent", session_id="s", run_id="r3", role="reviewer")
 
@@ -49,6 +49,31 @@ def ended(ledger: Ledger, delegation: str = "dlg-" + "0" * 24) -> str:
     records.start("p", "s", made)
     records.end("p", "s", delegation, Ending("returned", "answered", "Done."))
     return delegation
+
+
+def test_targets_open_and_name_what_the_project_holds(ledger: Ledger, tmp_path: Path) -> None:
+    """LG-34: the session of each review and delegation a record names and the path of each
+    file, for the workspace. One the project does not hold is left out, and fails nothing."""
+    artifact, digest = publish(ledger, tmp_path)
+    reviewed, delegation = review(ledger), ended(ledger)
+    named: list[dict[str, Any]] = [
+        {"review": reviewed, "revision": None},
+        {"delegation": delegation, "note": "As returned."},
+        {"artifact": artifact, "revision": 1, "sha256": digest},
+        {"message": "msg-0123456789abcdef", "kind": "user"},
+    ]
+    found = ledger.targets("p", named)
+    assert found.sessions == {reviewed: "s", delegation: "s"}
+    assert found.paths == {f"{artifact}@1": "sessions/s/ff.json"}
+    gone = [
+        {"review": "review-gone"},
+        {"delegation": "dlg-" + "9" * 24},
+        {"artifact": artifact, "revision": 2},
+        {"artifact": artifact},
+    ]
+    for project, missing in (("p", gone), ("q", named)):
+        nothing = ledger.targets(project, missing)
+        assert (nothing.sessions, nothing.paths) == ({}, {})
 
 
 def test_a_limit_leaves_its_issue_open_and_reads_newest_first(ledger: Ledger) -> None:

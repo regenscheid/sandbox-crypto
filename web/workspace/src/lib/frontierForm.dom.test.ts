@@ -299,6 +299,7 @@ describe('the category form', () => {
             observed_at: 'now',
             next_groups_after: null,
             next_groups_key: null,
+            targets: { sessions: {}, paths: {} },
             frontier: {
               category: shown,
               groups: [],

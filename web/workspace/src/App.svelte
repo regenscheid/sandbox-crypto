@@ -32,6 +32,7 @@
   import LoggedOut from './views/LoggedOut.svelte';
   import DocumentsPage from './views/DocumentsPage.svelte';
   import ArtifactsPage from './views/ArtifactsPage.svelte';
+  import ArtifactRevisionView from './views/ArtifactRevisionView.svelte';
   import SettingsPage from './views/SettingsPage.svelte';
   import ManagedPage from './views/ManagedPage.svelte';
 
@@ -169,7 +170,8 @@
       class:ledger-main={route.view === 'ledger' ||
         route.view === 'entry' ||
         route.view === 'documents' ||
-        route.view === 'artifacts'}
+        route.view === 'artifacts' ||
+        route.view === 'artifact'}
       tabindex="-1"
     >
       <ProjectMath projectId={routeProject || null}>
@@ -291,6 +293,14 @@
         {:else if route.view === 'frontier'}
           {#key `${route.project}/${route.category}`}
             <FrontierView projectId={routeProject} category={route.category} />
+          {/key}
+        {:else if route.view === 'artifact'}
+          {#key `${route.project}/${route.artifact}`}
+            <ArtifactRevisionView
+              projectId={routeProject}
+              artifactId={route.artifact}
+              revision={route.revision}
+            />
           {/key}
         {:else if route.view === 'pdf'}
           {#key `${route.project}/${route.artifact}/${route.revision}/${route.sha256}/${route.page}`}

@@ -435,6 +435,58 @@ def test_a_store_without_fts5_or_trigrams_does_not_open(
     assert not (tmp_path / "control.sqlite3").exists()
 
 
+def test_the_texts_that_hold_a_substring_are_listed_oldest_first(state: Path) -> None:
+    """CR-51: ``holding`` finds one of several substrings wherever it is in a word, or one
+    beside another, in the messages of the kinds and tools asked for and in the files saved
+    behind them, in one project; ``held`` reads what it found."""
+    projects = ProjectStore(state)
+    try:
+        projects.create("another", "minimal", "sha256:" + "c" * 64)
+        projects.open_session("another", "t", dedicated=False)
+        archive = Archive(projects.control)
+        call = {"id": "c", "type": "function", "function": {"name": "shell", "arguments": "{}"}}
+        saved = {"call-output/x/stdout.txt": "a long listing: 2022/2140 and 2022/214"}
+        entries = (
+            Entry("assistant", "assistant", "I recall 2022/214.", tool_calls=(call,)),
+            Entry("tool", "tool_result", "a sample", source="shell", saved=saved),
+            Entry("tool", "tool_result", "IACR Cryptol. ePrint Arch. 2022: 214", source="dblp"),
+            Entry("tool", "tool_result", "of 2022/214", source="document_read"),
+        )
+        said, listed, found, shown = (
+            archive.append(PROJECT, SESSION, "run-1", entry).message_id for entry in entries
+        )
+        archive.append("another", "t", "run-2", entries[0])
+        either = ("2022/214", "2022: 214")
+        every = ("assistant", "tool_result")
+        held = archive.holding(PROJECT, either, kinds=every)
+        assert [text.message_id for text in held] == [said, listed, found, shown]
+        assert [archive.held(text).content for text in held] == [
+            "I recall 2022/214.",
+            saved["call-output/x/stdout.txt"],
+            entries[2].content,
+            entries[3].content,
+        ]
+        assert [len(archive.held(text).tool_calls) for text in held] == [1, 0, 0, 0]
+        assert archive.holding(PROJECT, either, kinds=every, limit=2) == held[:2]
+        assert archive.holding(PROJECT, ("2022: 214",), kinds=every) == [held[2]]
+        beside = {"eprint": ("2022/214", "2022: 214"), "a long": ("2022/214",)}
+        assert archive.holding(PROJECT, (), beside=beside, kinds=every) == held[1:3]
+        assert archive.holding(PROJECT, ("I recall",), beside=beside, kinds=every) == held[:3]
+        assert archive.holding(PROJECT, either, kinds=("assistant",)) == [held[0]]
+        sandbox = archive.holding(PROJECT, either, kinds=every, tools=frozenset({"shell"}))
+        assert sandbox == held[:2]
+        outside = archive.holding(
+            PROJECT, either, kinds=("tool_result",), without=frozenset({"shell", "document_read"})
+        )
+        assert outside == [held[2]]
+        with pytest.raises(ControlError, match="3 characters"):
+            archive.holding(PROJECT, ("22",), kinds=every)
+        with pytest.raises(ControlError, match="needs a text"):
+            archive.holding(PROJECT, (), kinds=every)
+    finally:
+        projects.close()
+
+
 def test_filtered_scan_keeps_scope_and_releases_its_read_between_rows(state: Path) -> None:
     projects = ProjectStore(state)
     other = ProjectStore(state)

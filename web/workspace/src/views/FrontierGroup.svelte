@@ -4,7 +4,12 @@
      first, each kind with how many the answer leaves out. Only props, so a test renders it
      on the server. -->
 <script lang="ts">
-  import type { CategoryMeasure, FrontierGroup, FrontierResult } from '../lib/api-types';
+  import type {
+    CategoryMeasure,
+    FrontierGroup,
+    FrontierResult,
+    LedgerTargets,
+  } from '../lib/api-types';
   import { conditionsText, moreText } from '../lib/frontier';
   import Result from './FrontierResult.svelte';
 
@@ -12,11 +17,14 @@
     projectId,
     group,
     measures,
+    targets,
     done,
   }: {
     projectId: string;
     group: FrontierGroup;
     measures: readonly CategoryMeasure[];
+    /** What names the files the results' evidence pins. */
+    targets?: LedgerTargets;
     /** After the user's drop of a link: what to say, and the frontier read again. */
     done: (text: string) => Promise<void>;
   } = $props();
@@ -24,7 +32,7 @@
 
 {#snippet results(kind: string, items: readonly FrontierResult[])}
   {#each items as result (result.entry_id)}
-    <Result {projectId} {result} {measures} {done} />
+    <Result {projectId} {result} {measures} {targets} {done} />
   {/each}
   {#if moreText(group, kind)}<p class="muted">{moreText(group, kind)}</p>{/if}
 {/snippet}

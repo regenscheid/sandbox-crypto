@@ -48,7 +48,13 @@
 
 {#if shown.value}
   {@const entry = shown.value.entry}
-  <LedgerEntryBody {projectId} {entry} read={shown.value.read} {changed} />
+  <LedgerEntryBody
+    {projectId}
+    {entry}
+    read={shown.value.read}
+    targets={shown.value.targets}
+    {changed}
+  />
   <LedgerGate {projectId} entryId={entry.entry_id} shown={entry.revision} {changes} />
   {#if holdsWork(entry.type)}<LedgerWork {projectId} {entry} {changes} {changed} />{/if}
   <LedgerHistory
