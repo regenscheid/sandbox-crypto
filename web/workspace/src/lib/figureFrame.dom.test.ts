@@ -5,7 +5,7 @@
 // at most eight draw at once, and a figure not drawn in time is removed and named. And
 // what a library drew is made inert before it is shown.
 import { flushSync, mount, unmount } from 'svelte';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import FigureFrame from '../views/FigureFrame.svelte';
 import { sanitized } from '../figures/sanitize';
 import { charting, CHARTS_AT_ONCE, Slots } from './figures';
@@ -132,11 +132,14 @@ describe('an SVG in the figure frame', () => {
     );
     flushSync();
     expect(frame.style.height).toBe('0px');
+    // Until it is drawn neither a click, the keyboard nor a screen reader reaches it.
+    expect(frame.hasAttribute('inert')).toBe(true);
     window.dispatchEvent(
       new MessageEvent('message', { data: status(), origin: PREVIEW, source: framed }),
     );
     flushSync();
     expect(target.querySelector('iframe')!.style.height).toBe('320px');
+    expect(target.querySelector('iframe')!.hasAttribute('inert')).toBe(false);
   });
 
   it('takes later sizes once drawn, clamped, one every 200 ms: a frame whose first size is 0', async () => {
@@ -191,12 +194,18 @@ describe('an SVG in the figure frame', () => {
   });
 
   it('is removed, and named, when it is not drawn in time', async () => {
+    vi.useFakeTimers();
+    onTestFinished(() => void vi.useRealTimers());
+    const pass = async (milliseconds: number) => {
+      flushSync();
+      await vi.advanceTimersByTimeAsync(milliseconds);
+      flushSync();
+    };
     serve({ kind: 'svg', url: `${PREVIEW}/figures/#w=x`, capability: CAP });
     const target = show({ limit: 20 });
-    await settle();
+    for (let i = 0; i < 8; i++) await pass(0);
     expect(target.querySelector('iframe')).not.toBeNull();
-    await new Promise((resolve) => setTimeout(resolve, 40));
-    flushSync();
+    await pass(40);
     expect(target.querySelector('iframe')).toBeNull();
     expect(target.textContent).toContain('not drawn within 0.02 seconds');
   });
