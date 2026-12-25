@@ -55,7 +55,7 @@
     "mdast-util-to-markdown": "2.2.6",
     "micromark-util-types": "2.0.3",
     "prettier": "3.10.2",
-    "prettier-plugin-svelte": "4.1.1",
+    "prettier-plugin-svelte": "4.2.0",
     "svelte-check": "4.7.9",
     "typescript": "6.0.3",
     "unified": "11.0.5",

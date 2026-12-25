@@ -807,7 +807,7 @@ describe('the earlier runs', () => {
     await settle();
     expect(runs()).toEqual([3, 4, 5, 6, 7, 8, 9, 10, 11, 12].map(runName));
     expect(at(8)).toBe(was);
-    expect(button('Show earlier messages')!.textContent).toContain('2 exchanges');
+    expect(button('Show earlier messages')!.textContent).toMatch(/2\s+exchanges/);
     // A card in the runs added is read later, and then takes its height.
     size.message.set(7, 150);
     frame();
