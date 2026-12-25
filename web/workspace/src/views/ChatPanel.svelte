@@ -11,7 +11,7 @@
   question, and the box says so.
 -->
 <script lang="ts">
-  import { untrack } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import {
     CONTINUATION_AUTHOR,
     ChatFeed,
@@ -31,6 +31,8 @@
     type SettleAction,
     type WatchedRun,
   } from '../lib/chat';
+  import { ChatPlace } from '../lib/chatPlace';
+  import { ChatScroll } from '../lib/chatScroll';
   import { attachmentDrafts, attachmentMessage } from '../lib/uploads';
   import { uploadDraft } from '../lib/uploadDrafts.svelte';
   import ChatAttachments from './ChatAttachments.svelte';
@@ -76,6 +78,11 @@
     sessionArtifacts,
   } from '../lib/completion';
   import CompletionList from './CompletionList.svelte';
+
+  /** The cards at the foot of the conversation that wait for the user: the queued and held
+   * messages, the held work requests, the stopped research, the requests to approve and the
+   * open questions. Their buttons act at once, so a press on one is watched (`pressed`). */
+  const CARDS = '.waiting-messages, .stopped-card, .permission, .hold, .question.open';
 
   let {
     projectId,
@@ -166,7 +173,9 @@
       ? attachmentDrafts.save(scope, $state.snapshot(attachments))
       : attachmentDrafts.clear(scope);
   });
-  let view = $state<PollState<ChatView>>(initialPoll());
+  // Raw, so that a run nothing was read of stays the same object: its transcript is not made
+  // again at each poll.
+  let view = $state.raw<PollState<ChatView>>(initialPoll());
   let feed: ChatFeed | null = null;
   let feedPoller: Poller<ChatView> | null = null;
   /** The message being sent, shown at once until the chat reads it back (`id`). */
@@ -183,7 +192,8 @@
   // Messages not yet in a run's transcript: queued, held or refused. Each message shows
   // once, however many runs it was given to (the owner, 2026-12-15).
   const waiting = $derived(chat ? pendingMessages(chat.messages, chat.runs) : []);
-  const transcripts = $derived(chat ? shownMessages(chat.runs) : null);
+  const runs = $derived(chat?.runs ?? null);
+  const transcripts = $derived(runs ? shownMessages(runs) : null);
   // The messages the current run was started for go above it, the rest under it.
   const before = $derived(chat ? startedBy(waiting, chat.runs.at(-1)) : []);
   const after = $derived(waiting.filter((message) => !before.includes(message)));
@@ -226,6 +236,15 @@
   const starting = $derived(chat ? startingText(chat, waiting) : null);
   const combined = $derived(attachmentMessage(draft.text, attachments));
   const bytes = $derived(messageBytes(combined));
+  const questions = $derived(chat?.questions ?? null);
+  /** The closed questions of each run that has any. */
+  const closedQuestions = $derived.by(() => {
+    const found = new Map<string, Question[]>();
+    for (const question of questions ?? [])
+      if (question.state !== 'open')
+        found.set(question.run, [...(found.get(question.run) ?? []), question]);
+    return found;
+  });
   const open = $derived(chat ? openQuestions(chat.questions) : []);
   /** The question a message answers now: the oldest open one of the run holding the session. */
   const next = $derived(chat ? answering(chat.questions, chat.lease) : null);
@@ -250,17 +269,53 @@
   $effect(() => {
     const project = projectId,
       session = sessionId;
+    let read: object | null = null;
     return new Poller(
       (signal) => api.permissionRequests(project, session, signal),
       (value) => {
+        // Each read that came back, once. A read that begins, one that failed and one the
+        // hidden page paused all carry the last list again, with the requests answered since.
+        if (value.phase !== 'observed' || !value.data || value.data === read) return;
+        read = value.data;
         // A workspace without approvals answers no list: none wait.
-        const requests = value.data?.requests;
+        const requests = value.data.requests;
         if (Array.isArray(requests)) permissions = requests.filter((item) => !item.timed_out);
-        const truncated = value.data?.truncated;
-        if (value.data) unlisted = typeof truncated === 'number' && truncated > 0 ? truncated : 0;
+        const truncated = value.data.truncated;
+        unlisted = typeof truncated === 'number' && truncated > 0 ? truncated : 0;
       },
       { intervalMs: 2000 },
     ).watch();
+  });
+  /** The cards that wait for an answer at the foot: which they are, and where the lowest of
+   * them sits. One that comes or goes, and anything that moves them without the reader's
+   * doing — a held message above them, the box grown shorter — may put a button under a
+   * press meant for another's (`pressed`, `cardsPlaced`). */
+  const cards = $derived(
+    [
+      ...waiting.map((message) => message.message_id),
+      ...requests.map((request) => request.request_id),
+      ...permissions.map((request) => `${request.source}:${request.kind}:${request.seq}`),
+      ...open.map((question) => question.question_id),
+    ].join(' '),
+  );
+  let cardsAt = -1;
+  let cardsMoved = -Infinity;
+  /** Take where the cards are now. `moved` where the reader did not put them there: a scroll
+   * of theirs leaves what they are about to press where their eyes have it. */
+  function cardsPlaced(moved: boolean): void {
+    // The lowest of them, which every card above moves with: each is a child of the
+    // conversation, and they are its last, so the look is a few matches long.
+    const shown = [...(content?.children ?? [])];
+    const last = shown.reverse().find((item) => item.matches(CARDS)) ?? null;
+    const at = last ? Math.round(last.getBoundingClientRect().top) : -1;
+    if (at === cardsAt) return;
+    cardsAt = at;
+    if (moved) cardsMoved = performance.now();
+  }
+  $effect(() => {
+    void cards;
+    cardsMoved = performance.now();
+    cardsPlaced(false);
   });
   /** The session's automatic continuations, which the conversation shows folded. */
   const continuations = $derived(
@@ -307,6 +362,7 @@
       (signal) =>
         findings.refresh(
           untrack(() => (chat?.lease ?? null) !== null),
+          untrack(() => (chat?.runs ?? []).map((run) => run.run)),
           signal,
         ),
       () => {},
@@ -328,16 +384,172 @@
   const live = (run: WatchedRun) =>
     run.state === 'active' && chat?.lease?.run === run.run && waitingOn === 0;
 
+  // The conversation follows its newest output while the reader is there (chatScroll.ts),
+  // and otherwise keeps their place as the runs above it change (chatPlace.ts). Cards,
+  // pictures and math take their heights at times of their own, so its size is watched, and
+  // its box's, rather than the chat's reads.
+  let history = $state<HTMLDivElement | null>(null);
+  let content = $state<HTMLDivElement | null>(null);
+  const scroll = new ChatScroll();
+  const place = new ChatPlace();
+  let following = $state(true);
+  /** Show whether new output is followed. Jump to latest goes once it is: a keyboard that
+   * was on it goes on in the conversation. */
+  function showFollowing(): void {
+    if (scroll.following && document.activeElement?.matches('.jump-latest'))
+      history?.focus({ preventScroll: true });
+    following = scroll.following;
+  }
+  /** When the reader last set out upwards, or moved a finger. A smooth scroll takes a moment
+   * to get anywhere: what arrives in it is not to take them down first. */
+  let setOut = -Infinity;
+  const settingOut = () => performance.now() - setOut < 200;
+  /** Whether text is selected in the conversation, or from it past its edge. */
+  function selecting(): boolean {
+    const selection = window.getSelection();
+    return (
+      history !== null &&
+      selection !== null &&
+      !selection.isCollapsed &&
+      selection.getRangeAt(0).intersectsNode(history)
+    );
+  }
+  function scrolled(): void {
+    if (!history) return;
+    place.scrolled(history);
+    scroll.scrolled(history);
+    cardsPlaced(false);
+    showFollowing();
+  }
+  /** The conversation or its box changed size. */
+  function resized(): void {
+    if (!history) return;
+    scroll.grewAbove(place.keep(history));
+    const to = scroll.resized(history, selecting() || settingOut());
+    if (to !== null) {
+      // From a pixel above: a browser that had to scroll back as the last lines went, such
+      // as "Loading…", would else return to where it was once the conversation grows.
+      history.scrollTop = to - 1;
+      history.scrollTop = to;
+      place.forget();
+    }
+    cardsPlaced(true);
+    showFollowing();
+  }
+  /** Go to the newest output and follow it again. */
+  function toLatest(): void {
+    if (!history) return;
+    // Text left selected further up would keep the page from following.
+    if (selecting()) window.getSelection()?.removeAllRanges();
+    place.forget();
+    setOut = -Infinity;
+    history.scrollTop = scroll.latest(history);
+    showFollowing();
+  }
+  /** Whether a fold is open. A button that gives way to what it opens, as Draw this figure
+   * does, is gone. */
+  const isOpen = (fold: Element) =>
+    !fold.isConnected || fold.matches('[open] > summary, [aria-expanded="true"]');
+  $effect(() => {
+    const box = history,
+      inside = content;
+    if (!box || !inside) return;
+    const sizes = new ResizeObserver(resized);
+    sizes.observe(box);
+    sizes.observe(inside);
+    let pointerDown = -Infinity;
+    const pressed = (event: MouseEvent) => {
+      // Begun after the cards' last move and within half a second of it: meant for what was
+      // there before. A key's press has no detail, and answers the card that has the focus.
+      if (
+        event.detail > 0 &&
+        cardsMoved <= pointerDown &&
+        pointerDown - cardsMoved < 500 &&
+        (event.target as Element).closest(`:is(${CARDS}) button`)
+      ) {
+        event.stopPropagation();
+        return;
+      }
+      place.forget();
+      // A menu opens over the conversation and is no fold of it.
+      const fold = (event.target as Element).closest(
+        'summary, [aria-expanded]:not([aria-haspopup])',
+      );
+      // In the next frame it is open or closed, and the observer above not yet told.
+      if (fold)
+        requestAnimationFrame(() => {
+          scroll.folded(box, isOpen(fold));
+          showFollowing();
+        });
+    };
+    const moved = (event: Event) => {
+      place.forget();
+      // With Ctrl held, a wheel changes the size of the page's text and goes nowhere.
+      const { deltaY, ctrlKey } = event as WheelEvent;
+      if (event.type === 'touchmove' || (deltaY < 0 && !ctrlKey)) setOut = performance.now();
+      if (event.type === 'pointerdown') pointerDown = performance.now();
+    };
+    const typed = (event: KeyboardEvent) => {
+      place.forget();
+      if (['PageUp', 'Home', 'ArrowUp'].includes(event.key)) setOut = performance.now();
+      // The browser's own scroll to the end stops short of what is written meanwhile.
+      if (event.key !== 'End' || event.target !== box || event.shiftKey) return;
+      event.preventDefault();
+      toLatest();
+    };
+    const listening = new AbortController();
+    const { signal } = listening;
+    // Before the cards' own handlers.
+    box.addEventListener('click', pressed, { signal, capture: true });
+    box.addEventListener('keydown', typed, { signal });
+    for (const input of ['wheel', 'touchmove', 'pointerdown'])
+      box.addEventListener(input, moved, { signal, passive: true });
+    return () => {
+      sizes.disconnect();
+      listening.abort();
+    };
+  });
+  /** The runs the user asked to see are being read. */
+  let readingEarlier = $state(false);
+  /** Add the runs before the oldest shown, read at once. */
+  function showEarlier(): void {
+    feed?.showEarlier();
+    readingEarlier = true;
+    feedPoller?.poke();
+  }
+  // Just before an update that changes which runs are above, as earlier ones arrive, and
+  // just after it.
+  $effect.pre(() => {
+    const oldest = chat?.runs[0]?.run;
+    const box = untrack(() => history);
+    if (!box) return;
+    const changing = box.querySelector<HTMLElement>('.transcript')?.dataset.run !== oldest;
+    if (changing || untrack(() => readingEarlier)) place.mark(box);
+  });
+  $effect(() => {
+    const box = untrack(() => history);
+    if (!chat || !box) return;
+    // The observer is not told when what came below is as tall as what left above.
+    if (place.kept) untrack(resized);
+    // The button goes once the first run is shown and read, and leaves its focus to the box.
+    if (!chat.reading && !chat.earlier && document.activeElement?.matches('.show-earlier'))
+      box.focus({ preventScroll: true });
+    readingEarlier = chat.reading;
+  });
+
   $effect(() => {
     const project = projectId,
       session = sessionId;
     view = initialPoll();
-    const reading = new ChatFeed({
-      messages: (after, signal) => chatApi.messages(project, session, after, signal),
-      events: (run, after, signal) => chatApi.events(project, session, run, after, signal),
-      questions: (open, signal) => questionsApi.list(project, session, open, signal),
-      runs: (signal) => api.session(project, session, signal).then((detail) => detail.runs),
-    });
+    const reading = new ChatFeed(
+      {
+        messages: (after, signal) => chatApi.messages(project, session, after, signal),
+        events: (run, after, signal) => chatApi.events(project, session, run, after, signal),
+        questions: (open, signal) => questionsApi.list(project, session, open, signal),
+        runs: (signal) => api.session(project, session, signal).then((detail) => detail.runs),
+      },
+      () => !scroll.following,
+    );
     feed = reading;
     const poller = (feedPoller = new Poller(
       (signal) => reading.read(signal),
@@ -369,6 +581,8 @@
     // the draft stays for the user to read the chat again.
     const answers = next?.question_id ?? null;
     outgoing = { text, id: null };
+    // The message goes to the foot of the conversation, and the reader with it.
+    void tick().then(toLatest);
     const sent = await submit(sending, async () => {
       const answer = await sendMessage(projectId, sessionId, text, undefined, answers, files);
       // An answer to a question shows with the question, not as a message.
@@ -415,11 +629,6 @@
     const request = () => chatApi.stopResearch(projectId, sessionId, root).then(() => undefined);
     if (await submit(asking, request)) feed?.recheck();
   }
-  function closedOf(run: WatchedRun): Question[] {
-    return (chat?.questions ?? []).filter(
-      (question) => question.run === run.run && question.state !== 'open',
-    );
-  }
   async function answer(question: Question, body: AnswerBody) {
     await questionsApi.answer(projectId, sessionId, question.question_id, body);
   }
@@ -427,6 +636,30 @@
 
 {#snippet closedQuestion(question: Question)}
   <ChatQuestion {question} {now} answer={(body) => answer(question, body)} />
+{/snippet}
+{#snippet transcript(run: WatchedRun)}
+  <ChatRun
+    {run}
+    {projectId}
+    questions={closedQuestions.get(run.run)}
+    question={closedQuestion}
+    live={live(run)}
+    {now}
+    {subagents}
+    {showAgents}
+    {continuations}
+    {sessionId}
+    {findings}
+    {artifacts}
+    {showArtifact}
+    {tree}
+    {showAgent}
+    repeated={transcripts?.repeated.get(run.run)}
+    held={marked}
+    {settle}
+    busy={asking.busy}
+    {others}
+  />
 {/snippet}
 
 <svelte:window
@@ -441,93 +674,98 @@
 <section class="chat" aria-label="Chat with the main agent">
   <!-- The scroll region must be keyboard reachable without moving focus to every message. -->
   <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-  <div class="chat-history" role="log" aria-label="Conversation" tabindex="0">
-    <PollStatus phase={view.phase} hasData={chat !== null} what="Chat views" />
-    {#if chat}
-      {#if chat.runs.length === 0 && waiting.length === 0}
-        <div class="chat-welcome">
-          <BrandMark size={48} />
-          <h2>Where shall we begin?</h2>
-          <p>Explore a problem, investigate a paper, or develop a new research direction.</p>
-          <p class="muted">
-            Your plan, documents, and research agents stay alongside the conversation.
-          </p>
+  <div
+    class="chat-history"
+    role="log"
+    aria-label="Conversation"
+    tabindex="0"
+    bind:this={history}
+    onscroll={scrolled}
+  >
+    <div bind:this={content}>
+      {#if chat}
+        {#if chat.earlier > 0 || readingEarlier}
+          <button type="button" class="show-earlier" onclick={showEarlier}
+            >{#if readingEarlier}Reading earlier messages…{:else}Show earlier messages<span
+                class="muted"
+                >&nbsp;· {chat.earlier} {chat.earlier === 1 ? 'exchange' : 'exchanges'}</span
+              >{/if}</button
+          >
+        {/if}
+        {#if chat.runs.length === 0 && waiting.length === 0}
+          <div class="chat-welcome">
+            <BrandMark size={48} />
+            <h2>Where shall we begin?</h2>
+            <p>Explore a problem, investigate a paper, or develop a new research direction.</p>
+            <p class="muted">
+              Your plan, documents, and research agents stay alongside the conversation.
+            </p>
+          </div>
+        {/if}
+        <!-- A screen reader reads out what is added to the log. The earlier runs are added
+             in here instead, a part that is there before them and is not read out. -->
+        <div class="earlier-runs" aria-live="off">
+          {#each chat.runs.slice(0, chat.opened) as run (run.run)}{@render transcript(run)}{/each}
         </div>
-      {/if}
-      {#each chat.runs as run, index (run.run)}
-        {#if index === chat.runs.length - 1 && before.length}<ChatWaiting messages={before} />{/if}
-        <ChatRun
-          {run}
-          {projectId}
-          questions={closedOf(run)}
-          question={closedQuestion}
-          live={live(run)}
-          {now}
-          {subagents}
-          {showAgents}
-          {continuations}
-          {sessionId}
-          {findings}
-          {artifacts}
-          {showArtifact}
-          {tree}
-          {showAgent}
-          repeated={transcripts?.repeated.get(run.run)}
-          held={marked}
+        {#each chat.runs.slice(chat.opened) as run (run.run)}
+          {#if run === chat.runs.at(-1) && before.length}<ChatWaiting messages={before} />{/if}
+          {@render transcript(run)}
+        {/each}
+        <ChatWaiting
+          messages={after}
+          {starting}
+          sending={echo}
+          waitingForModel={modelUnavailable !== null}
           {settle}
           busy={asking.busy}
           {others}
         />
-      {/each}
-      <ChatWaiting
-        messages={after}
-        {starting}
-        sending={echo}
-        waitingForModel={modelUnavailable !== null}
-        {settle}
-        busy={asking.busy}
-        {others}
-      />
-      <HeldRequests {requests} settle={settleRequest} busy={asking.busy} {others} />
-      <ChatRecovery
-        {projectId}
-        {sessionId}
-        {held}
-        busy={asking.busy}
-        {closed}
-        {resume}
-        {stop}
-        {stopResearch}
-        {heldRoots}
-      />
-      {#if asking.error}<ErrorMessage error={asking.error} />{/if}
-    {/if}
-    {#each permissions as request (`${request.source}:${request.kind}:${request.seq}`)}
-      {#if request.kind === 'hold'}
-        <ChatHold {request} answer={(decision) => answerPermission(request, decision)} />
-      {:else}
-        <ChatPermission
-          {request}
-          call={requestCall(chat?.runs ?? [], request)}
-          answer={(decision) => answerPermission(request, decision)}
+        <HeldRequests {requests} settle={settleRequest} busy={asking.busy} {others} />
+        <ChatRecovery
+          {projectId}
+          {sessionId}
+          {held}
+          busy={asking.busy}
+          {closed}
+          {resume}
+          {stop}
+          {stopResearch}
+          {heldRoots}
         />
+        {#if asking.error}<ErrorMessage error={asking.error} />{/if}
       {/if}
-    {/each}
-    {#if unlisted}<p role="status" class="muted unlisted">
-        {unlisted} more {unlisted === 1 ? 'request' : 'requests'} not shown: the project has more waiting
-        than one listing carries, and they show as earlier ones are answered.
-      </p>{/if}
-    {#each open as question (question.question_id)}
-      <ChatQuestion
-        {question}
-        {now}
-        byMessage={!closed && next?.question_id === question.question_id}
-        live={question.run === chat?.lease?.run}
-        answer={(body) => answer(question, body)}
-      />
-    {/each}
+      {#each permissions as request (`${request.source}:${request.kind}:${request.seq}`)}
+        {#if request.kind === 'hold'}
+          <ChatHold {request} answer={(decision) => answerPermission(request, decision)} />
+        {:else}
+          <ChatPermission
+            {request}
+            call={requestCall(chat?.runs ?? [], request)}
+            answer={(decision) => answerPermission(request, decision)}
+          />
+        {/if}
+      {/each}
+      {#if unlisted}<p role="status" class="muted unlisted">
+          {unlisted} more {unlisted === 1 ? 'request' : 'requests'} not shown: the project has more waiting
+          than one listing carries, and they show as earlier ones are answered.
+        </p>{/if}
+      {#each open as question (question.question_id)}
+        <ChatQuestion
+          {question}
+          {now}
+          byMessage={!closed && next?.question_id === question.question_id}
+          live={question.run === chat?.lease?.run}
+          answer={(body) => answer(question, body)}
+        />
+      {/each}
+    </div>
   </div>
   <div class="chat-composer">
+    <!-- Here it shows wherever in the conversation the reader is. -->
+    <PollStatus phase={view.phase} hasData={chat !== null} what="Chat views" />
+    {#if !following}
+      <button type="button" class="jump-latest" onclick={toLatest}>Jump to latest</button>
+    {/if}
     {#if !closed}
       {#if next}<p role="status" class="hint">
           Your message will answer: <q>{hintText(next.text)}</q>{#if waitingOn > 1}
@@ -652,6 +890,26 @@
     flex-direction: column;
     min-height: 0;
     height: 100%;
+  }
+  .chat-composer {
+    position: relative;
+  }
+  /* Over the foot of the conversation, which ends where the message box begins. */
+  .jump-latest {
+    position: absolute;
+    bottom: 100%;
+    left: 50%;
+    transform: translateX(-50%);
+    margin-bottom: 10px;
+    border-radius: 16px;
+    box-shadow: var(--shadow);
+    font-size: 13px;
+  }
+  .show-earlier {
+    display: block;
+    margin: 0 auto 22px;
+    font-size: 13px;
+    border-radius: 16px;
   }
   label {
     display: block;

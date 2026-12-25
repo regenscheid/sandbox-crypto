@@ -104,16 +104,6 @@
   const entries = $derived(
     chatEntries(run.events).filter((entry) => !(entry.kind === 'user' && repeated.has(entry.seq))),
   );
-  /** The held message each user entry shows, by its `seq`. */
-  const holding = $derived(
-    new Map(
-      entries.flatMap((entry) => {
-        if (entry.kind !== 'user') return [];
-        const found = entry.messages.map((id) => held.get(id)).find((item) => item !== undefined);
-        return found ? [[entry.seq, found] as const] : [];
-      }),
-    ),
-  );
   const placed = $derived(placeQuestions(entries, questions));
   const items = $derived(
     foldTranscript(entries, run.events, new Set(questions.map((asked) => asked.tool_call))),
@@ -140,7 +130,8 @@
     const shown = items.flatMap((item) =>
       item.kind === 'findings' ? item.findings.map((one) => one.finding) : [],
     );
-    if (shown.length) untrack(() => findings?.want(shown));
+    const name = run.run;
+    if (shown.length) untrack(() => findings?.want(name, shown));
   });
   // The run's artifact list, for its strips: read once, and again while it runs.
   $effect(() => {
@@ -171,10 +162,10 @@
       </li>
     {:else if item.kind === 'user'}
       {@const split = splitAttachments(item.text)}
-      {@const waits = holding.get(item.seq)}
-      <li class="bubble user-message">
+      {@const waits = item.messages.map((id) => held.get(id)).find((one) => one !== undefined)}
+      <li class="bubble user-message" data-messages={item.messages.join(' ')}>
         <h3 class="sr-only">You</h3>
-        {#if waits}<p class="meta held" role="status">
+        {#if waits}<p class="meta held">
             {messageState(waits, false, others?.(waits.root, waits.message_id) ?? [])}
           </p>{/if}
         {#if waits && settle && waits.state === 'held' && settleable(waits.release)}
@@ -182,7 +173,7 @@
         {/if}
         {#if split.text.trim()}<Markdown source={split.text} pins={item.pins} {projectId} />{/if}
         <FileChips files={split.files} />
-        <HiddenBanner text={item.text} links />
+        <HiddenBanner text={item.text} links announced={false} />
       </li>
     {:else if item.kind === 'reply'}
       <li class="assistant-message">
@@ -190,7 +181,7 @@
           {agents.self}{#if clock(item.at)}&nbsp;· {clock(item.at)}{/if}
         </h3>
         <Markdown source={item.text} pins={item.pins} {projectId} />
-        <HiddenBanner text={item.text} links />
+        <HiddenBanner text={item.text} links announced={false} />
       </li>
     {:else if item.kind === 'work'}
       <li>

@@ -123,8 +123,9 @@ describe('the chat feed', () => {
         return { questions: open ? openQuestions(listed) : listed, run: null };
       },
     });
-    expect((await feed.read()).questions).toEqual(listed);
-    expect((await feed.read()).questions).toEqual(listed);
+    const first = (await feed.read()).questions;
+    expect(first).toEqual(listed);
+    expect((await feed.read()).questions).toBe(first);
     expect(asked).toEqual(['open', 'whole', 'open']); // nothing changed: the open ones only
     listed = [listed[0]!, question({ state: 'answered' })];
     const view = await feed.read(); // the open one closed: the whole, to show how

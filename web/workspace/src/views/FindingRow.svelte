@@ -5,7 +5,8 @@
   as its code point, its anchors in words with links to the document block or the ledger
   entry, the successor that replaced it, the latest re-check's answer, and the full card in
   the session's review panel. It shows the finding as last read, so a status set after the
-  notice (a re-check, the author or the user) shows here too.
+  notice (a re-check, the author or the user) shows here too. It has no live role of its own:
+  the conversation's log reads out what is new in it, and adds earlier rows without a word.
 -->
 <script lang="ts">
   import { findingRow, type FindingNotice } from '../lib/findingRows';
@@ -65,7 +66,7 @@
         >Details</a
       >
     </header>
-    <p class="muted" role={failed ? 'alert' : 'status'}>
+    <p class="muted">
       {failed ? `It could not be read: ${failed}` : 'Reading the finding…'}
     </p>
   {/if}

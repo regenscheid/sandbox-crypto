@@ -1366,8 +1366,10 @@ h2 {
   background: var(--accent-soft);
 }
 
-/* The conversation. */
+/* The conversation. What is placed absolutely in it, as the headings for screen readers,
+   is placed against it: against the page it would make the page as tall as all of it. */
 .chat-history {
+  position: relative;
   flex: 1;
   min-height: 0;
   overflow-y: auto;
@@ -1399,6 +1401,9 @@ h2 {
 }
 .transcript + .transcript {
   margin-top: 22px;
+}
+.earlier-runs > .transcript {
+  margin-bottom: 22px;
 }
 .transcript > li {
   margin: 0;

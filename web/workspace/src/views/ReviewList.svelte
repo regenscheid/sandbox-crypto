@@ -37,7 +37,9 @@
     const shown = document.querySelector(`[data-run="${CSS.escape(name)}"]`);
     if (!shown) return;
     event.preventDefault();
-    shown.scrollIntoView({ block: 'start', behavior: 'smooth' });
+    // At once: on its way, a smooth scroll is still at the newest output, which the
+    // conversation follows as more arrives.
+    shown.scrollIntoView({ block: 'start' });
     shown.classList.add('run-pointed');
     setTimeout(() => shown.classList.remove('run-pointed'), 1600);
   }

@@ -166,7 +166,8 @@ export const REFRESH_AT_MOST = 20;
  * `$state`; a test passes a plain object.
  */
 export class SessionFindings {
-  #wanted: string[] = [];
+  /** The findings each run's rows show, in the order of the rows. */
+  #wanted = new Map<string, readonly string[]>();
   #read = new Set<string>();
 
   constructor(
@@ -176,15 +177,11 @@ export class SessionFindings {
     private readonly wanted: () => void = () => {},
   ) {}
 
-  /** The findings the rows show; those new to the list are read at the next refresh. */
-  want(ids: Iterable<string>): void {
-    let added = false;
-    for (const id of ids)
-      if (!this.#wanted.includes(id)) {
-        this.#wanted.push(id);
-        added = true;
-      }
-    if (added) this.wanted();
+  /** The findings a run's rows show; those new to them are read at the next refresh. */
+  want(run: string, ids: readonly string[]): void {
+    const known = this.#wanted.get(run) ?? [];
+    this.#wanted.set(run, ids);
+    if (ids.some((id) => !known.includes(id) && !this.#read.has(id))) this.wanted();
   }
 
   /** Read every finding again at the next refresh: one may have changed. */
@@ -193,10 +190,14 @@ export class SessionFindings {
     this.wanted();
   }
 
-  /** Read those not read yet, and with `live` the latest shown again. */
-  async refresh(live: boolean, signal?: AbortSignal): Promise<void> {
-    const latest = this.#wanted.slice(-REFRESH_AT_MOST);
-    const due = this.#wanted.filter((id) => !this.#read.has(id) || (live && latest.includes(id)));
+  /** Read those not read yet of the `runs` the conversation shows, oldest first, and with
+   * `live` the latest of them again: by their place there, as earlier runs are added later. */
+  async refresh(live: boolean, runs: readonly string[], signal?: AbortSignal): Promise<void> {
+    const rows = runs.flatMap((run) => this.#wanted.get(run) ?? []);
+    const newest = [...new Set(rows.reverse())];
+    const due = newest.filter(
+      (id, index) => !this.#read.has(id) || (live && index < REFRESH_AT_MOST),
+    );
     await Promise.all(
       due.map(async (id) => {
         try {

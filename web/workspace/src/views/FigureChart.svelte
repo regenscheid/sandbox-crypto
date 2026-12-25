@@ -26,7 +26,9 @@
   {:else if drawing}
     <FigureFrame {projectId} chart={{ source: chart.source, data: chart.data }} alt="Chart" />
   {:else}
-    <button type="button" onclick={() => (drawing = true)}>Draw this chart</button>
+    <button type="button" aria-expanded="false" onclick={() => (drawing = true)}
+      >Draw this chart</button
+    >
   {/if}
   {#if chart.check}
     {@const check = chart.check}

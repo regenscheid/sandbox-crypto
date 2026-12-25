@@ -11,6 +11,7 @@ import {
   noticeFindings,
   onFindingChange,
   announceFindingChange,
+  REFRESH_AT_MOST,
   SessionFindings,
   STATEMENT_CHARS,
 } from './findingRows';
@@ -180,17 +181,44 @@ describe('SessionFindings', () => {
     const read = vi.fn(async (id: string) => finding({ finding_id: id }));
     const wanted = vi.fn();
     const findings = new SessionFindings(state, read, wanted);
-    findings.want(['finding-1', 'finding-2']);
-    findings.want(['finding-1']);
+    findings.want('r1', ['finding-1', 'finding-2']);
+    // The run writes on, and its rows are as they were: nothing new to read at once.
+    findings.want('r1', ['finding-1', 'finding-2']);
     expect(wanted).toHaveBeenCalledTimes(1);
-    await findings.refresh(false);
+    await findings.refresh(false, ['r1']);
     expect(read).toHaveBeenCalledTimes(2);
-    await findings.refresh(false);
+    // Offered again in a later run, a finding has one record, read already.
+    findings.want('r2', ['finding-1']);
+    expect(wanted).toHaveBeenCalledTimes(1);
+    await findings.refresh(false, ['r1', 'r2']);
     expect(read).toHaveBeenCalledTimes(2);
     read.mockImplementation(async (id: string) => finding({ finding_id: id, status: 'fixed' }));
-    await findings.refresh(true);
+    await findings.refresh(true, ['r1', 'r2']);
     expect(read).toHaveBeenCalledTimes(4);
     expect(state.found['finding-1']!.status).toBe('fixed');
+  });
+  it('reads the latest of the conversation again, not those shown last', async () => {
+    const read = vi.fn(async (id: string) => finding({ finding_id: id }));
+    const findings = new SessionFindings(emptyFindings(), read);
+    const named = (run: string, count: number) =>
+      Array.from({ length: count }, (_, index) => `${run}-${index}`);
+    findings.want('r3', ['r3-0', 'r3-1']);
+    await findings.refresh(true, ['r3']);
+    // Two earlier runs come in above, with more findings than one refresh reads again; the
+    // first of them was offered in the oldest run too.
+    findings.want('r1', ['r3-0', ...named('r1', REFRESH_AT_MOST)]);
+    findings.want('r2', named('r2', REFRESH_AT_MOST - 3));
+    await findings.refresh(false, ['r1', 'r2', 'r3']);
+    read.mockClear();
+    await findings.refresh(true, ['r1', 'r2', 'r3']);
+    expect(read.mock.calls.map(([id]) => id).sort()).toEqual(
+      ['r1-19', ...named('r2', REFRESH_AT_MOST - 3), 'r3-0', 'r3-1'].sort(),
+    );
+    // A run that left the conversation is read no more, changed or not.
+    findings.invalidate();
+    read.mockClear();
+    await findings.refresh(true, ['r3']);
+    expect(read.mock.calls.map(([id]) => id).sort()).toEqual(['r3-0', 'r3-1']);
   });
   it('reads them all again after a change, and keeps a failure beside the row', async () => {
     const state = emptyFindings();
@@ -198,16 +226,16 @@ describe('SessionFindings', () => {
       throw new Error('not found');
     });
     const findings = new SessionFindings(state, read);
-    findings.want(['finding-1']);
-    await findings.refresh(false);
+    findings.want('r1', ['finding-1']);
+    await findings.refresh(false, ['r1']);
     expect(state.failed['finding-1']).toBe('not found');
     read.mockImplementation(async () => finding());
     const off = onFindingChange('p1', 's1', () => findings.invalidate());
     announceFindingChange('p1', 'other');
-    await findings.refresh(false);
+    await findings.refresh(false, ['r1']);
     expect(read).toHaveBeenCalledTimes(1);
     announceFindingChange('p1', 's1');
-    await findings.refresh(false);
+    await findings.refresh(false, ['r1']);
     off();
     expect(state.found['finding-1']!.status).toBe('open');
     expect(state.failed['finding-1']).toBeUndefined();

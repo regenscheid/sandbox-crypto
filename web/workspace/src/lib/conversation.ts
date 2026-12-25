@@ -83,7 +83,16 @@ export interface BackgroundItem {
  * message, a child's outcome, a finding) is a new member of the union.
  */
 export type TranscriptItem =
-  | { kind: 'user'; seq: number; at: string; text: string; pins: Pins; message: string | null }
+  | {
+      kind: 'user';
+      seq: number;
+      at: string;
+      text: string;
+      pins: Pins;
+      message: string | null;
+      /** Every message it shows, by ID. */
+      messages: string[];
+    }
   | { kind: 'reply'; seq: number; at: string; text: string; pins: Pins }
   | { kind: 'work'; seq: number; from: string; to: string; steps: WorkStep[] }
   | BackgroundItem
@@ -267,6 +276,7 @@ export function foldTranscript(
         text: entry.text,
         pins: entry.pins,
         message: entry.message,
+        messages: entry.messages,
       });
     } else if (entry.kind === 'assistant') {
       if (entry.calls.length === 0) {
