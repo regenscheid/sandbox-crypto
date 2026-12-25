@@ -44,7 +44,7 @@ launcher runtime bytes are unchanged by the notice emission.
 
 The service operator supplies absolute paths to Node, the launcher and bundle
 when constructing `MathChecker`. Node 22.12 or newer is required; the web CI
-job uses 24.20.0. Node is not bundled into Python wheels or the orchestrator
+job uses 24.24.0. Node is not bundled into Python wheels or the orchestrator
 image. No save hook or fallback
 silently enables the checker when those paths are absent.
 

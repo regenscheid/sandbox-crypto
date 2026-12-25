@@ -170,12 +170,12 @@ Every download is pinned and checked:
 
 | Source | Pin | Check | License |
 | --- | --- | --- | --- |
-| Ubuntu 24.04 | `docker.io/library/ubuntu:24.04@sha256:534baea6a22c03a63003dbc8dbe78fe34bc0d7e595d9a9dc9834884ff530eb55` (24.04.5, 2026-09-17) | Image digest | Ubuntu's packages, each under its own license |
-| Ubuntu packages | The archive as it was at snapshot `20261010T000000Z` ([snapshot.ubuntu.com](https://snapshot.ubuntu.com)); the record lists each version | apt's signed indexes | Each package's own (`/usr/share/doc/*/copyright`) |
-| micromamba | Release `2.9.0-0` from `mamba-org/micromamba-releases`, a static binary | Its published SHA-256 | BSD-3-Clause, with bundled libraries under MIT, OpenSSL and similar terms |
+| Ubuntu 24.04 | `docker.io/library/ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09` (24.04.5, rebuilt 2026-12-14) | Image digest | Ubuntu's packages, each under its own license |
+| Ubuntu packages | The archive as it was at snapshot `20261222T000000Z` ([snapshot.ubuntu.com](https://snapshot.ubuntu.com)); the record lists each version | apt's signed indexes | Each package's own (`/usr/share/doc/*/copyright`) |
+| micromamba | Release `2.10.0-0` from `mamba-org/micromamba-releases`, a static binary | Its published SHA-256 | BSD-3-Clause, with bundled libraries under MIT, OpenSSL and similar terms |
 | Conda packages | `images/<profile>/conda-lock.yml`: every package from conda-forge for linux-64 and linux-aarch64 | Each package's SHA-256, which micromamba checks | Each package's own; listed in the record |
 | G6K | `fplll/g6k` at `c71e084dd003e1ffbfe8c91a7211b0ce9da22245` (2025-11-09, version 0.1.2) | Git commit hash | GPL-2.0-or-later |
-| lattice-estimator | `malb/lattice-estimator` at `53da5982597709ba0fdf94ea37a84d822310fd84` (2026-08-19) | Git commit hash | LGPL-3.0-or-later |
+| lattice-estimator | `malb/lattice-estimator` at `67e4e7d7f658b572128c22698a0fb6226e1e8358` (2026-11-27) | Git commit hash | LGPL-3.0-or-later |
 | pdf_oxide | 0.3.78 wheels from PyPI (`images/crypto-base/requirements.txt`) | pip `--require-hashes` | MIT OR Apache-2.0 |
 | The harness (orchestrator) | `packages/contracts` and `packages/orchestrator` from this checkout, built into wheels by `build.sh` | Not downloaded: the image's tag and record name the commit, `-dirty` when the sources have uncommitted changes | MIT |
 
@@ -183,7 +183,7 @@ Every download is pinned and checked:
 
 The services' wheels are built by `uv build` with the packages' build backend, hatchling, which uv takes from PyPI (or its cache) as for any build of the repository's packages. It is not pinned, but it only assembles the packages' own files and metadata into the wheels.
 
-Versions in the orchestrator image: Python 3.14.10, aiohttp 3.14.5, pydantic 2.14.1 with pydantic-core 2.50.1, PyYAML 6.0.3 with LibYAML (`yaml` 0.2.5), and the Markdown parser, markdown-it-py 4.2.0 with mdurl 0.1.2 and mdit-py-plugins 0.6.1. These are the minor versions in `uv.lock`, which has aiohttp 3.14.4 and pydantic 2.14.2 with pydantic-core 2.50.2 (only the minor version must match). Of their dependencies only multidict differs: conda-forge's 7.2.1, against 6.9.1 in `uv.lock`. conda-forge's multidict and frozenlist are built for each platform and Python (`linux-64` and `linux-aarch64`, `py314`), not as `noarch` packages.
+Versions in the orchestrator image: Python 3.14.11, aiohttp 3.14.5, pydantic 2.14.4 with pydantic-core 2.50.5, PyYAML 6.0.5 with LibYAML (`yaml` 0.2.7), google-re2 1.1.20261208, and the Markdown parser, markdown-it-py 4.2.0 with mdurl 0.1.2 and mdit-py-plugins 0.6.1. These are the minor versions in `uv.lock` (only the minor version must match), whose PyYAML is 6.0.4: the image takes 6.0.5, which fixes CVE-2026-142207, a quadratic parse of base-60 integer scalars in `safe_load`. Of their dependencies only multidict differs: conda-forge's 7.2.1, against 6.9.1 in `uv.lock`. conda-forge's multidict and frozenlist are built for each platform and Python (`linux-64` and `linux-aarch64`, `py314`), not as `noarch` packages.
 
 Notable versions in crypto-base: Python 3.14.10, SageMath 10.9, PARI 2.17.3, fpylll 0.6.4, fplll 5.5.0, FLINT 3.3.1, Singular 4.4.1, GAP 4.15.1, Maxima 5.49.0, GCC 15.3, Cython 3.3.1, TeX Live 2023 (Ubuntu `2023.20240207-1`), poppler-utils 24.02.0, qpdf 11.9.0. The `sage` metapackage's dependencies, which the environment lists, bring R too; OpenJDK, which came with Jmol, is gone ([prefix layout](#prefix-layout)).
 
@@ -256,13 +256,15 @@ In the orchestrator image the Conda prefix takes 239 MB, mostly Python itself; t
 
 `images/lock.sh [profile…]` solves `images/<profile>/environment.yml` again into `conda-lock.yml`, for linux-64 and linux-aarch64; without arguments, for every profile.
 
-- It runs conda-lock 4.0.2 from a throwaway environment (`uvx`), or the executable `CONDA_LOCK` names.
+- It runs conda-lock 4.1.0 from a throwaway environment (`uvx`), or the executable `CONDA_LOCK` names.
 - It solves with the micromamba release the Containerfile pins, checked against the same SHA-256.
 - The solve assumes Ubuntu 24.04's glibc (2.39) and generic CPUs (`images/common/virtual-packages.yml`).
 
 After locking, review the diff, build, and update `licenses.txt` if the build asks for it.
 
 crypto-base's `pari-elldata` entries were added to its lockfile by hand, from conda-lock's solve of the amended `environment.yml`, because a fresh solve would also have moved about a hundred other packages; the lockfile's `content_hash` lines are the ones conda-lock computed for that environment file, and the next full `lock.sh` run replaces both. Nothing in the build or the tests reads `content_hash`.
+
+tornado moved to 6.6.2 in both research lockfiles the same way, for its security fixes: it is now named in each `environment.yml` with that floor, `conda-lock lock --update tornado` solved over the existing lockfile, and only tornado's two entries and the `content_hash` lines were taken from that solve. A lockfile may therefore be older than its `environment.yml`; a test checks that every locked version still meets the file's constraints.
 
 ## Tests
 
